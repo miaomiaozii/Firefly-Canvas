@@ -47,23 +47,6 @@ class ProjectConversationTaskRunner:
         self.accepting = True
         self.workers = [asyncio.create_task(self._worker_loop(), name=f'firefly-conversation-worker-{index}') for index in range(self.WORKER_COUNT)]
 
-    def admission_error(self, project_id: str, node_id: str, request_id: str, *, canvas: Optional[Dict[str, Any]]=None, pending_keys: Optional[set[Tuple[str, str, str]]]=None) -> Optional[Dict[str, Any]]:
-        task_key = (str(project_id), str(node_id), str(request_id))
-        with PROJECT_CONVERSATION_TASKS_LOCK:
-            current = PROJECT_CONVERSATION_TASKS.get(task_key)
-            if current is not None and (not current.done()):
-                return None
-            active = {key for key, value in PROJECT_CONVERSATION_TASKS.items() if not value.done()}
-        pending = pending_keys if pending_keys is not None else _app_main.conversation_pending_task_keys(project_id, canvas=canvas, include_all_projects=True)
-        combined = (active | pending) - {task_key}
-        if len(combined) >= _app_main.PROJECT_CONVERSATION_MAX_PENDING:
-            return {'code': 'conversation_queue_global_full', 'message': '对话队列已满，请稍后重试'}
-        if sum((key[0] == task_key[0] for key in combined)) >= _app_main.PROJECT_CONVERSATION_MAX_PER_PROJECT:
-            return {'code': 'conversation_queue_project_full', 'message': '该项目的对话队列已满，请稍后重试'}
-        if sum((key[:2] == task_key[:2] for key in combined)) >= _app_main.PROJECT_CONVERSATION_MAX_PER_NODE:
-            return {'code': 'conversation_queue_node_full', 'message': '该对话节点的待处理消息已达上限'}
-        return None
-
     def submit(self, project_id: str, node_id: str, request_id: str, *, adapter=None, allow_persisted_overage: bool=False, pending_keys: Optional[set[Tuple[str, str, str]]]=None) -> bool:
         loop = self.loop
         queue = self.queue

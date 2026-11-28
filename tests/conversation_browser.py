@@ -1,7 +1,6 @@
-"""Exercise Issue #13 through the shipped canvas in real headless Chrome.
+"""Trace the retired conversation card through the shipped canvas and ASGI app.
 
-The HTTP server and ProjectStore are fresh temporary fixtures.  The browser
-never sees a real project library, API key, .env file, or external model.
+Only synthetic, completed history is seeded; no admission shim or provider is used.
 """
 
 from __future__ import annotations
@@ -46,6 +45,11 @@ HTML_PAGE_PATH = "/static/smart-canvas.html"
 CLIENT_SCRIPT_URL = "/tests/conversation_browser_client.js"
 INJECT_PATHS = {HTML_PAGE_PATH}
 VIEWPORTS = [(1424, 805), (1008, 673)]
+OFFLINE_BROWSER_ARGS = [
+    "--proxy-server=127.0.0.1:1",
+    "--proxy-bypass-list=127.0.0.1",
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+]
 
 
 def find_browser() -> Path:
@@ -212,6 +216,7 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
             "images": [{"asset_id": assets["audio"], "kind": "audio", "name": "reference.wav"}],
         },
     ]
+    selected_text = "保留这段可提取的提示词片段"
     conversation = {
         "id": "conversation-1",
         "type": "smart-conversation",
@@ -220,18 +225,25 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
         "w": 390,
         "h": 430,
         "title": "Conversation",
+        "conversation_adapter": {"provider": "synthetic", "model": "historical-model"},
         "messages": [
             {
                 "id": "message-user-1",
+                "request_id": "legacy-browser-completed",
                 "role": "user",
+                "status": "completed",
                 "text": "请先分析这组三个参考素材。",
-                "references": [],
+                "references": [
+                    {"asset_id": asset_id, "kind": kind} for kind, asset_id in assets.items()
+                ],
                 "created_at": 1,
             },
             {
                 "id": "message-assistant-1",
+                "request_id": "legacy-browser-completed",
                 "role": "assistant",
-                "text": "参考素材已收到；保留这段可提取的提示词片段。",
+                "status": "completed",
+                "text": f"参考素材已收到；{selected_text}。<b data-legacy-witness>原文</b>",
                 "references": [],
                 "created_at": 2,
             },
@@ -266,7 +278,7 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
     store.flush(project["id"])
     return {
         "project_id": project["id"],
-        "selected_text": "参考素材已收到；保留这段可提取的提示词片段。",
+        "selected_text": selected_text,
         **{f"{key}_asset": value for key, value in assets.items()},
     }
 
@@ -291,11 +303,8 @@ class ConversationBrowserServer:
         self.lifespan_messages = []
         self.lifespan_error = None
         self.lifespan_future = None
-        self.delayed_conversation_response = False
-        self.delayed_conversation_response_lock = threading.Lock()
-        # 三种语义：显式 Path→用之；显式 None→禁用注入（test 覆盖）；未传→构造时读
-        # harness.CLIENT_SCRIPT 模块属性（agent/canvas/local-edit 等 10+ 旧套件的注入机制，
-        # 3377b2b 误把默认参数绑死导致它们静默跑错 client）。
+        self.conversation_requests: list[dict[str, str]] = []
+        # Resolve the default at construction so shared suites can override the module-level client.
         self.client_script = CLIENT_SCRIPT if client_script is _CLIENT_SCRIPT_UNSET else client_script
         owner = self
         if self.client_script is not None and not self.client_script.is_file():
@@ -368,6 +377,10 @@ class ConversationBrowserServer:
             def forward_to_production(self):
                 body = self.read_body()
                 scope = self.asgi_scope(body)
+                path = scope["path"]
+                if path.startswith("/api/project-library/") and "/conversation/" in path:
+                    with owner.condition:
+                        owner.conversation_requests.append({"method": self.command, "path": path})
                 messages = []
                 received = False
 
@@ -387,13 +400,6 @@ class ConversationBrowserServer:
                 try:
                     future = asyncio.run_coroutine_threadsafe(invoke(), owner.asgi_loop)
                     future.result(timeout=120)
-                    if self.command == "POST" and "/conversation/" in scope["path"] and scope["path"].endswith("/messages"):
-                        with owner.delayed_conversation_response_lock:
-                            delay_response = not owner.delayed_conversation_response
-                            if delay_response:
-                                owner.delayed_conversation_response = True
-                        if delay_response:
-                            time.sleep(16)
                     self.send_asgi_messages(messages)
                 except Exception as exc:
                     self.send_json({"detail": f"生产 ASGI 路由失败：{exc}"}, 500)
@@ -592,14 +598,14 @@ def load_production_app(root: Path, store: ProjectStore, *, runtime_root: Path |
     if previous_store is not None and previous_store is not store:
         previous_store.close()
 
-    async def fake_project_conversation_adapter(request):
-        references = [item for item in request.get("references") or [] if isinstance(item, dict)]
-        audio_references = [item for item in references if item.get("kind") == "audio" and item.get("asset_id")]
-        if not audio_references:
-            raise AssertionError("browser fake adapter did not receive the connected audio asset_id")
-        return {"text": "离线假适配器回复：已保留这轮参考上下文。", "model": "offline-browser-model"}
+    adapter_calls = []
 
-    production_main.project_conversation_adapter = fake_project_conversation_adapter
+    async def reject_unexpected_conversation_adapter(request):
+        adapter_calls.append({key: request.get(key) for key in ("node_id", "request_id")})
+        raise AssertionError("read-only browser fixtures must never invoke the conversation adapter")
+
+    production_main.project_conversation_adapter = reject_unexpected_conversation_adapter
+    production_main.app.state.conversation_adapter_calls = adapter_calls
     production_main.sync_static_html_versions = lambda: None
     production_lifespan = production_main.app.router.lifespan_context
 
@@ -664,6 +670,33 @@ def launch(browser: Path, server: ConversationBrowserServer, viewport: tuple[int
         remove_profile(profile)
 
 
+def checked_legacy_result(server, result, project_id, before, *, collapsed_id=None):
+    after = server.store.open_project(project_id)["canvas"]
+    after_nodes = {node["id"]: node for node in after["nodes"]}
+    expected_nodes = {node["id"]: node for node in before["nodes"] if node["type"] == "smart-conversation"}
+    if collapsed_id is not None:
+        # The deliberate collapse/expand edits also update canvas touch metadata.
+        touched = after_nodes.get(collapsed_id, {}).get("userTouchedAt")
+        expected_nodes[collapsed_id] = dict(expected_nodes[collapsed_id], conversation_collapsed=False)
+        if type(touched) is int and touched > 0:
+            expected_nodes[collapsed_id]["userTouchedAt"] = touched
+    checks = {
+        "savedLegacyNodesIntact": expected_nodes == {
+            node_id: node for node_id, node in after_nodes.items() if node["type"] == "smart-conversation"
+        },
+        "savedConnectionsIntact": before["connections"] == after["connections"],
+        "completedHistoryDoesNotSendOrPoll": not server.conversation_requests,
+        "noConversationAdapterCalls": not server.app.state.conversation_adapter_calls,
+    }
+    result["pythonChecks"] = checks
+    result["conversationRequests"] = server.conversation_requests
+    result["conversationAdapterCalls"] = server.app.state.conversation_adapter_calls
+    result["pass"] = result["pass"] and all(checks.values())
+    if not result["pass"]:
+        raise RuntimeError(json.dumps(result, ensure_ascii=False, indent=2))
+    return result
+
+
 def main():
     browser = find_browser()
     print(f"browser={browser}", flush=True)
@@ -678,7 +711,10 @@ def main():
             server.start()
             print("server started", flush=True)
             try:
-                results.append(launch(browser, server, viewport, fixture))
+                project_id = fixture["project_id"]
+                before = store.open_project(project_id)["canvas"]
+                result = launch(browser, server, viewport, fixture, extra_args=OFFLINE_BROWSER_ARGS)
+                results.append(checked_legacy_result(server, result, project_id, before, collapsed_id="conversation-1"))
             finally:
                 server.close()
                 store.close()

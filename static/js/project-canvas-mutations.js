@@ -408,14 +408,6 @@
         return JSON.stringify(stable({nodes, history, others}));
     }
 
-    async function requestAfterProjectCanvasFlush(options){
-        if(typeof options?.flush !== 'function') throw new Error('canvas flush is required');
-        if(typeof options?.request !== 'function') throw new Error('request callback is required');
-        const saved = await options.flush();
-        if(saved !== true) throw new Error(options.failureMessage || '项目画布保存失败，请重试');
-        return options.request();
-    }
-
     async function flushProjectCanvasMutations(options){
         const send = options?.send;
         if(typeof send !== 'function') throw new Error('mutation sender is required');
@@ -478,7 +470,6 @@
         flushProjectCanvasMutations,
         rebaseProjectCanvasMutations,
         rebaseProjectCanvasResponse,
-        requestAfterProjectCanvasFlush,
         mutationsFromCanvas,
         snapshotFromCanvas,
         durableSnapshotFromCanvas,

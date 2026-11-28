@@ -1152,20 +1152,11 @@ function resumeSmartPersistencePendingTasks(canvasNodes){
     (canvasNodes || []).forEach(node => smartGenerationSubmissions(node).forEach(s => liveKeys.add(s.idempotencyKey)));
     for(const key of [...smartPendingPersistenceKeys]) if(!liveKeys.has(key)) smartPendingPersistenceKeys.delete(key);
 }
-// Queue a failed save gate, or EVERY new conversation intent. Conversation can
-// omit the closure: both first send and reload use its registered rebuilder.
-// scheduleSave persists the node record; save-settle dispatches under one claim.
+// Persist the node mark so the action can resume after saving or reloading.
 function queueSmartPendingActionResume(kind, nodeId, replay, payload){
     if(!nodeId) return null;
     smartPendingActionResumeSeq += 1;
-    const conversationKey = kind === 'conversation'
-        ? JSON.stringify([payload.projectId, String(nodeId), payload.requestId]) : '';
-    if(conversationKey){
-        for(const pending of smartPendingActionResumes.values()){
-            if(pending.kind === kind && pending.nodeId === String(nodeId) && pending.payload?.requestId === payload.requestId) return pending.actionId;
-        }
-    }
-    const actionId = conversationKey ? `action-conversation-${conversationKey}` : `action-${kind}-${smartPendingActionResumeSeq}`;
+    const actionId = `action-${kind}-${smartPendingActionResumeSeq}`;
     const entry = {actionId, kind:String(kind || ''), nodeId:String(nodeId), replay, payload:payload === undefined ? null : payload, createdAt:Date.now(), releasing:false};
     smartPendingActionResumes.set(actionId, entry);
     mirrorPendingActionToStorage(entry);

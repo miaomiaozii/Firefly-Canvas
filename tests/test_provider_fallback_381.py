@@ -235,25 +235,28 @@ class ConversationNodeAdapterTests(unittest.TestCase):
                     self.assertIn('默认', str(raised.exception.detail))
                 upstream.assert_not_awaited()
 
-    def test_node_adapter_keeps_empty_provider(self):
+    def test_saved_node_adapter_keeps_empty_provider_during_recovery(self):
         with tempfile.TemporaryDirectory() as tmp, \
-             closing(ProjectStore(Path(tmp) / 'projects', snapshot_delay=0.01)) as store:
-            with patch.object(main, 'FIREFLY_PROJECT_STORE', store):
-                project = store.create_project('offline')
-                node = {'id': 'conversation', 'type': 'smart-conversation', 'x': 0, 'y': 0,
-                        'messages': [], 'conversation_adapter': {'model': 'm-chat'}}
-                store.apply_mutations(project['id'], [{'op': 'upsert_node', 'node': node}], base_revision=0)
-                for index, settings in enumerate(({}, {'provider': ''}, {'model': 'm-chat'})):
-                    with self.subTest(settings=settings):
-                        message = {'role': 'user', 'status': 'pending', 'request_id': f'offline-{index}',
-                                   'text': '你好', 'references': []}
-                        canvas, _ = asyncio.run(main.persist_project_conversation_pending(
-                            project['id'], node['id'], message, node_adapter=settings))
-                        saved = next(item for item in canvas['nodes'] if item['id'] == node['id'])
-                        adapter = saved['conversation_adapter']
-                        self.assertEqual(adapter.get('provider', ''), '')
-                        self.assertEqual('provider' in adapter, index > 0)
-                        self.assertEqual(adapter['model'], 'm-chat')
+             closing(ProjectStore(Path(tmp) / 'projects', snapshot_delay=0.01)) as store, \
+             patch.object(main, 'FIREFLY_PROJECT_STORE', store):
+            for settings in ({'model': 'm-chat'}, {'provider': '', 'model': 'm-chat'}):
+                with self.subTest(settings=settings):
+                    project_id = store.create_project('offline')['id']
+                    receipt = {'id': 'saved-user', 'role': 'user', 'status': 'pending',
+                               'request_id': 'saved', 'text': '你好', 'references': []}
+                    node = {'id': 'conversation', 'type': 'smart-conversation', 'x': 0, 'y': 0,
+                            'messages': [receipt], 'conversation_adapter': settings}
+                    store.apply_mutations(project_id, [{'op': 'upsert_node', 'node': node}], base_revision=0)
+                    store.flush(project_id)
+                    adapter = AsyncMock(return_value={'text': 'offline reply'})
+                    self.assertTrue(asyncio.run(main.run_project_conversation_task(
+                        project_id, node['id'], 'saved', adapter=adapter)))
+                    adapter.assert_awaited_once()
+                    self.assertEqual(adapter.await_args.args[0]['provider'], '')
+                    self.assertEqual(adapter.await_args.args[0]['model'], 'm-chat')
+                    saved = store.canvas(project_id)['nodes'][0]
+                    self.assertEqual(saved['conversation_adapter'], settings)
+                    self.assertEqual(saved['messages'][-1]['text'], 'offline reply')
 
     def test_node_adapter_forwards_explicit_provider(self):
         canvas_llm = AsyncMock(return_value={'text': 'ok', 'model': 'm-chat'})

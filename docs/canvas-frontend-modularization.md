@@ -23,7 +23,7 @@
 | **节点操作** | ~18 | `createImageNodeAt`(1857)、`moveNode`(8408)、`deleteNode`(15144) | 状态 | P2c |
 | **媒体/历史** | ~157 | `scheduleMediaArchive`(311)、`cascadeArchiveDeletedMedia`(7237)、历史面板/回收站系列 | 状态 | P2d（最大） |
 | **Agent 节点** | ~40 | `handleAgent`(11505)、`createSmartAgentNode` 等 | 状态 | P2e（可选并入 P2） |
-| **对话节点** | ~30 | `sendConversation`(13923) 等 | 状态 | P2f（可选并入 P2） |
+| **对话节点（历史兼容）** | ~30（P0 快照） | 现行保留只读旧卡、提示词提取、对话面板入口与已受理请求的状态恢复；不再创建节点或发送新消息（#520、#523） | 状态 | P2f（P0 原规划） |
 | **渲染/同步** | ~80 | `syncCanvas`(12954)、`renderCanvas`、`render*`(51) | 状态 | 留主脚本（核心） |
 | **其余**（prompt/run/save/edit/toggle 等） | ~1000+ | 杂项 | 混合 | 留主脚本，后续按需 |
 

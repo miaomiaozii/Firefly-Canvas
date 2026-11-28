@@ -527,7 +527,7 @@
         {
           "module": "tests/test_conversation_ownership_392.py",
           "ordinal": 1,
-          "ast_sha256": "d4f94c2ccdde77ccdefabb52830964ab1213bcb71625c73b8881f0ac2de56e96"
+          "ast_sha256": "c1b68f2d580e4b7717f247b0e1391f60ff04a3ce2424ff4c638458436b1b7bb1"
         }
       ]
     },
@@ -993,22 +993,6 @@
         }
       ]
     },
-    "finalize_visible_project_conversation_terminal": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "app/routers/api_project_library.py",
-          "ordinal": 1,
-          "ast_sha256": "69e45dcd3cf51933cec495d0dc5549918fffffce628633aa369fd9a299360ee3"
-        },
-        {
-          "module": "app/services/conversation.py",
-          "ordinal": 1,
-          "ast_sha256": "b445d45c05ea326d90bac34266e1435c2c03c736399624f748c8ece4ad1b7219"
-        }
-      ]
-    },
     "find_asset_category_with_library": {
       "category": "逻辑已经分叉",
       "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
@@ -1196,17 +1180,12 @@
     },
     "image_bytes": {
       "category": "逻辑已经分叉",
-      "basis": "存在 5 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 4 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/conversation_browser.py",
           "ordinal": 1,
           "ast_sha256": "3b09bc1db10fe65f71ba74855643bfd71ad27f4fe0d52cd61f4a7af222a9fef7"
-        },
-        {
-          "module": "tests/conversation_ui_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "6be9fa02448eef489fd7dc963bfb6b423d92482884b1dc02039786e16f0e3143"
         },
         {
           "module": "tests/generation_lifecycle_browser.py",
@@ -1407,7 +1386,7 @@
         {
           "module": "tests/node_e2e_browser.py",
           "ordinal": 1,
-          "ast_sha256": "fc4d07fdf90968494d5e1f045e0eac3b1f618892f52287451dd73d6184e73910"
+          "ast_sha256": "b308cac6149e53d98d37ce288590a0a15605367a3b2f8c4b4a5e6fc0a50c858d"
         },
         {
           "module": "tests/node_flow_browser.py",
@@ -1500,7 +1479,7 @@
     },
     "load_app": {
       "category": "逻辑已经分叉",
-      "basis": "存在 21 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 20 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/agent_fork_browser.py",
@@ -1546,11 +1525,6 @@
           "module": "tests/connectivity_browser.py",
           "ordinal": 1,
           "ast_sha256": "ddfee06aa03dd53cb8849ca0ceb5abb423d1384bf1d149d3b805fd8d35cab0f2"
-        },
-        {
-          "module": "tests/conversation_ui_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "1b1cdceb67c998fbbc51170d5fc82fab5cd50e6c397b6f6d6de14269d2d3deb2"
         },
         {
           "module": "tests/crash_recovery_browser.py",
@@ -1864,12 +1838,12 @@
         {
           "module": "tests/conversation_browser.py",
           "ordinal": 1,
-          "ast_sha256": "603cdd63bd126262c76c8df5d5f37c08d6aebb6b7cd309fd0314851018519332"
+          "ast_sha256": "38bccaf13bb7a10e3966d2eff0dc46eba459c38f01e69ca7911106b0d516cf55"
         },
         {
           "module": "tests/conversation_ui_browser.py",
           "ordinal": 1,
-          "ast_sha256": "983576a622786383ac10f224c3146536ee2934f2305fc538c1718a68e1d7a574"
+          "ast_sha256": "693e5c85d7577f85effc6bb9345b1b9b41cdda9380c31c09ddfb5ec700caa77b"
         },
         {
           "module": "tests/core_surface_browser.py",
@@ -2407,22 +2381,6 @@
         }
       ]
     },
-    "persist_project_conversation_pending": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "app/routers/api_project_library.py",
-          "ordinal": 1,
-          "ast_sha256": "d63b8d6dda350fff8949adee2fae8804e5050d04d29d6db2d1d7ae2b602f7eaa"
-        },
-        {
-          "module": "app/services/conversation.py",
-          "ordinal": 1,
-          "ast_sha256": "58b6505d17c584bef9b9ef66ea59f2e22f7575a73d80a948ab1dd40c3a0ea60a"
-        }
-      ]
-    },
     "persisted_json_references_media_path": {
       "category": "逻辑已经分叉",
       "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
@@ -2587,22 +2545,6 @@
           "module": "app/services/agents.py",
           "ordinal": 1,
           "ast_sha256": "aee61c8f906252a0ceaf2d63450fb6abb96b50b3ec76c2d61e0373fc78131a88"
-        }
-      ]
-    },
-    "project_conversation_connected_references": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "app/routers/api_project_library.py",
-          "ordinal": 1,
-          "ast_sha256": "b8586c4a587dd54ec8c6db1a2d8e43eca959d6d4a6a5eb8d80a13a9803e6cb68"
-        },
-        {
-          "module": "app/services/agents.py",
-          "ordinal": 1,
-          "ast_sha256": "4c7b39d348cd49bec823918dd6402fcb2c05da951e20d4ab565b26ab42ddb284"
         }
       ]
     },
@@ -3506,7 +3448,7 @@
         {
           "module": "tests/test_conversation_ownership_392.py",
           "ordinal": 1,
-          "ast_sha256": "fa295320f4b8f124d0d006244412cba3c4b431336e09ae1c4c7476864e309b70"
+          "ast_sha256": "4d67c04d4d0a04ad82245afaa28d0a64933d0d8ff775970cb3ed0e2005aae6e4"
         },
         {
           "module": "tests/trash_panel_browser.py",
@@ -3603,12 +3545,12 @@
         {
           "module": "tests/conversation_browser.py",
           "ordinal": 1,
-          "ast_sha256": "21cf2928557f3e9473f41af937d5988666bf51e91df1c44b7e87cd58fac4bb5d"
+          "ast_sha256": "34406fa42bf9e6e8f192b144b2651d63103a239bfd2f6bf03d4228fa37ee936d"
         },
         {
           "module": "tests/conversation_ui_browser.py",
           "ordinal": 1,
-          "ast_sha256": "03dde62d60940187d96f386385b5d97118ce4bde7101de369ae31c536e28f61a"
+          "ast_sha256": "9f05f4d4fb107797666023e2ec879f5701b4c397f6670079c393e763e4022089"
         },
         {
           "module": "tests/core_surface_browser.py",
@@ -3673,7 +3615,7 @@
         {
           "module": "tests/node_e2e_browser.py",
           "ordinal": 1,
-          "ast_sha256": "479de0c59f0e5da2e2dd0a50ebadc8f85ee7b34fbe036ae0c1ee6c5d57ee0c8a"
+          "ast_sha256": "4976785ed82e925212c6ea4c41ac73d8ce17ad12608a20713784cc29d3b3230e"
         },
         {
           "module": "tests/node_flow_browser.py",

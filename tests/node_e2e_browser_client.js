@@ -66,8 +66,14 @@
         return Boolean(card);
     }
     function waitNode(type){
-        const idPrefix = type === 'image' ? 'smart' : type === 'prompt' ? 'prompt' : type === 'conversation' ? 'conversation' : type === 'agent' ? 'agent' : type === 'local-edit' ? 'local-edit' : type === 'loop' ? 'loop' : 'group';
+        const idPrefix = type === 'image' ? 'smart' : type === 'prompt' ? 'prompt' : type === 'agent' ? 'agent' : type === 'local-edit' ? 'local-edit' : type === 'loop' ? 'loop' : 'group';
         return waitFor(() => [...document.querySelectorAll('.image-node')].some(el => String(el.dataset.id || '').startsWith(idPrefix)), 8000);
+    }
+    function assertLegacyHistory(phase){
+        const card = nodeEl('seed-legacy-conversation')?.querySelector('.conversation-node-card');
+        const text = card?.querySelector('.conversation-node-message[data-role="assistant"][data-status="completed"] .conversation-node-message-text')?.textContent;
+        assertion(`${phase}: seeded legacy conversation remains read-only`, text === '合成的旧对话记录'
+            && !card.querySelector('[data-conversation-send], [data-conversation-input], [data-conversation-retry]'), text);
     }
     function setInput(el, value){
         if(!el) return;
@@ -90,7 +96,8 @@
     async function runInitial(){
         if(!await waitForLoaded()) return;
         const created = {};
-        for(const type of ['image','prompt','conversation','agent','local-edit','loop','group']){
+        assertLegacyHistory('initial open');
+        for(const type of ['image','prompt','agent','local-edit','loop','group']){
             const clicked = createViaMenu(type);
             const appeared = await waitNode(type);
             created[type] = {clicked, appeared};
@@ -187,6 +194,7 @@
         if(!await waitForLoaded()) return;
         const restoredNodes = await waitFor(() => [...document.querySelectorAll('.image-node')].length >= 9, 20000);
         assertion('reload restores all nodes', restoredNodes, [...document.querySelectorAll('.image-node')].length);
+        assertLegacyHistory('reload');
         const connCount = () => (evalCanvas()?.connections || []).length;
         const restoredConns = await waitFor(() => connCount() > 0, 20000);
         const edgePaths = document.querySelectorAll('#world path').length;

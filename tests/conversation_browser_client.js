@@ -15,6 +15,14 @@
     } catch(error) {
         reloadState = null;
     }
+    const assistantText = `参考素材已收到；${expected.selectedText}。<b data-legacy-witness>原文</b>`;
+    const media = [
+        ['image', 'reference.png', 'image/png', [137, 80, 78, 71]],
+        ['video', 'reference.avi', 'video/x-msvideo', [65, 86, 73, 32], 8],
+        ['audio', 'reference.wav', 'audio/wav', [87, 65, 86, 69], 8],
+    ];
+    const legacyCreateSelector = '[data-create-type="conversation"], [data-create-type="smart-conversation"]';
+    const composerSelector = '[data-conversation-input], [data-conversation-send], [data-conversation-retry], textarea, input, [contenteditable="true"]';
     const resultId = `issue13-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     const result = {
         kind: 'final',
@@ -73,14 +81,83 @@
     function nextFrame(){
         return new Promise(resolve => requestAnimationFrame(() => resolve()));
     }
-    async function selectContents(element){
+    async function selectPromptFragment(element){
+        const textNode = element.firstChild;
+        const offset = textNode?.textContent.indexOf(expected.selectedText) ?? -1;
+        if(textNode?.nodeType !== Node.TEXT_NODE || !expected.selectedText || offset < 0){
+            throw new Error('seeded prompt fragment is missing from the message text');
+        }
         const selection = window.getSelection();
         const range = document.createRange();
-        range.selectNodeContents(element);
+        range.setStart(textNode, offset);
+        range.setEnd(textNode, offset + expected.selectedText.length);
         selection.removeAllRanges();
         selection.addRange(range);
         await nextFrame();
         return selection.toString();
+    }
+    function visibleMessages(conversation){
+        return [...conversation.querySelectorAll('.conversation-node-message')].map(message => [
+            message.dataset.messageId, message.dataset.role, message.dataset.status,
+            message.querySelector('.conversation-node-message-text')?.textContent,
+        ]);
+    }
+    function assertReadOnlyHistory(conversation, phase){
+        const messages = visibleMessages(conversation);
+        const seeded = [
+            ['message-user-1', 'user', 'completed', '请先分析这组三个参考素材。'],
+            ['message-assistant-1', 'assistant', 'completed', assistantText],
+        ];
+        assertion(`${phase}: both saved turns are visible with correct roles/status and escaped text`,
+            JSON.stringify(messages) === JSON.stringify(seeded) && !conversation.querySelector('[data-legacy-witness]'), messages);
+        const controls = [...conversation.querySelectorAll(composerSelector)].map(element => element.outerHTML);
+        assertion(`${phase}: legacy card has no composer, send or retry affordance`, controls.length === 0, controls);
+        const chips = [...conversation.querySelectorAll('.conversation-node-reference')].map(chip => [chip.dataset.referenceKind, chip.title]);
+        assertion(`${phase}: card has exactly the direct image, video and audio references`,
+            JSON.stringify(chips.sort()) === JSON.stringify(media.map(([kind, name]) => [kind, name]).sort()), chips);
+    }
+    async function assertDirectMedia(canvas){
+        const root = `/api/project-library/${encodeURIComponent(expected.projectId)}/media`;
+        for(const [kind, name, mime, signature, offset=0] of media){
+            const asset = canvas.nodes?.find(node => node.id === `reference-${kind}`)?.images?.[0];
+            if(!asset?.asset_id){
+                assertion(`direct ${kind} resolves to project media`, false, asset);
+                continue;
+            }
+            const response = await fetch(`${root}/${encodeURIComponent(asset.asset_id)}`);
+            const contentType = response.headers.get('content-type');
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            assertion(`direct ${kind} resolves to project media`, response.ok && asset.name === name
+                && contentType?.split(';')[0] === mime && signature.every((byte, index) => bytes[offset + index] === byte),
+                {status:response.status, assetId:asset.asset_id, contentType, size:bytes.length});
+        }
+    }
+    async function assertDockOpens(conversation){
+        const actions = [];
+        function witness(event){
+            const port = event.ports[0];
+            if(event.source !== window || event.origin !== location.origin
+                || event.data?.channel !== 'firefly.chat-dock.lifecycle.v1' || !port) return;
+            const action = event.data.action;
+            actions.push(action);
+            if(action === 'hello') port.postMessage({ok:true, supported:true, version:'legacy-browser-witness'});
+            else port.postMessage({ok:action === 'open-direct'});
+            port.close();
+        }
+        const dock = conversation.querySelector('[data-conversation-dock]');
+        const before = visibleMessages(conversation);
+        // Reply only to the real lifecycle channel; never load an extension or a provider.
+        window.addEventListener('message', witness);
+        try {
+            dock?.click();
+            const opened = await waitFor(() => actions.includes('open-direct'), 6000);
+            assertion('legacy card activates Dock through the real lifecycle bridge', opened && actions.join(',') === 'hello,open-direct', actions);
+            await nextFrame();
+            assertion('Dock activation does not open install help or change history', !document.querySelector('#smartChatDockHelp')?.open
+                && JSON.stringify(visibleMessages(document.querySelector('.conversation-smart-node'))) === JSON.stringify(before), actions);
+        } finally {
+            window.removeEventListener('message', witness);
+        }
     }
     function extractionMenu(){
         return document.querySelector('[data-extract-prompt-selection]');
@@ -115,65 +192,36 @@
         const loaded = await waitFor(() => document.querySelector('#smartTitle')?.textContent.includes('Issue 13 对话画布'), 15000);
         assertion('real product page loaded the temporary project canvas', loaded, document.querySelector('#smartTitle')?.textContent || '');
         const conversation = document.querySelector('.conversation-smart-node');
-        assertion('canvas renders an independent conversation node', Boolean(conversation), document.querySelectorAll('.conversation-smart-node').length);
+        const legacyCount = document.querySelectorAll('.conversation-smart-node').length;
+        assertion('canvas renders exactly the seeded independent conversation node', conversation?.dataset.id === 'conversation-1' && legacyCount === 1, legacyCount);
         if(!conversation) return;
+        assertReadOnlyHistory(conversation, 'initial open');
+        const createTypes = [...document.querySelectorAll('#createMenu [data-create-type]')].map(item => item.dataset.createType);
+        assertion('creation menu still offers prompt and Dock but cannot create the retired node',
+            createTypes.includes('prompt') && createTypes.includes('chat-dock') && !document.querySelector(legacyCreateSelector), createTypes);
+        const promptCountBeforeExtraction = document.querySelectorAll('.prompt-smart-node').length;
+        assertion('opening legacy history does not automatically copy it to a prompt', promptCountBeforeExtraction === 1, promptCountBeforeExtraction);
+        await assertDockOpens(conversation);
 
-        assertion('conversation renders durable multi-turn history', document.querySelectorAll('.conversation-node-message').length === 2, document.querySelectorAll('.conversation-node-message').length);
-        const referenceKinds = [...document.querySelectorAll('.conversation-node-reference')].map(item => item.dataset.referenceKind).sort();
-        assertion('conversation shows every explicitly connected media reference', referenceKinds.join(',') === 'audio,image,video', referenceKinds);
-
-        const promptCountBeforeSend = document.querySelectorAll('.prompt-smart-node').length;
-        const input = conversation.querySelector('[data-conversation-input]');
-        const send = conversation.querySelector('[data-conversation-send]');
-        assertion('conversation exposes a local message composer', Boolean(input && send), {input:Boolean(input), send:Boolean(send)});
-        if(!input || !send) return;
-        input.value = '继续说明参考素材之间的关系。';
-        input.dispatchEvent(new Event('input', {bubbles:true}));
-        send.click();
-        send.click();
-        const sent = await waitFor(() => document.querySelectorAll('.conversation-node-message').length === 4, 25000);
-        assertion('conversation sends a second turn through the local adapter boundary', sent, document.querySelectorAll('.conversation-node-message').length);
-        assertion('assistant reply is stored in the same node history', document.querySelector('.conversation-node-message[data-role="assistant"]:last-of-type')?.textContent.includes('离线假适配器回复'), document.querySelectorAll('.conversation-node-message[data-role="assistant"]').length);
-        assertion('same-node duplicate send is suppressed while pending', document.querySelectorAll('.conversation-node-message').length === 4, document.querySelectorAll('.conversation-node-message').length);
-        assertion('conversation history is not automatically copied to a prompt node', document.querySelectorAll('.prompt-smart-node').length === promptCountBeforeSend, document.querySelectorAll('.prompt-smart-node').length);
-        const timeoutMerged = await waitForSavedCanvasNode('conversation-1', 5000, node => (node.messages || []).length === 4);
-        const timeoutMessages = (timeoutMerged.node?.messages || []).slice(-2);
-        const timeoutRequestIds = [...new Set(timeoutMessages.map(message => message.request_id).filter(Boolean))];
-        assertion('timed-out POST rebase keeps one server-identified user for its request', timeoutMessages.length === 2
-            && timeoutRequestIds.length === 1
-            && timeoutMessages.filter(message => message.role === 'user').length === 1
-            && timeoutMessages.every(message => !String(message.id || '').startsWith('local-'))
-            && timeoutMessages.every(message => message.status !== 'pending'), timeoutMessages);
-        const liveInput = document.querySelector('.conversation-smart-node [data-conversation-input]');
-        const liveSend = document.querySelector('.conversation-smart-node [data-conversation-send]');
-        liveInput.value = '超时恢复后继续发送。';
-        liveInput.dispatchEvent(new Event('input', {bubbles:true}));
-        liveSend.click();
-        const continuedAfterTimeout = await waitFor(() => document.querySelectorAll('.conversation-node-message').length === 6, 10000);
-        assertion('conversation can continue after the timed-out request is reconciled', continuedAfterTimeout, document.querySelectorAll('.conversation-node-message').length);
-
-        // Real browser/HTTP out-of-order regression: fetch the current server
-        // canvas, synthesize an older response that omits the newest turn, and
-        // pass it through the product response handler.  The revision
-        // watermark must reject it without changing the rendered history.
+        // A late receipt canvas must not overwrite history, even with new admission retired.
         const currentResponse = await fetch(`/api/project-library/${encodeURIComponent(expected.projectId)}`);
         const currentData = currentResponse.ok ? await currentResponse.json() : {};
         const currentCanvas = currentData.canvas || {};
-        const staleCanvas = JSON.parse(JSON.stringify(currentCanvas));
-        staleCanvas.revision = Math.max(0, Number(currentCanvas.revision || 0) - 1);
-        const staleNode = (staleCanvas.nodes || []).find(item => item.id === 'conversation-1');
-        if(staleNode?.messages?.length) staleNode.messages = staleNode.messages.slice(0, -1);
-        const beforeStaleCount = document.querySelectorAll('.conversation-node-message').length;
+        const staleCanvas = structuredClone(currentCanvas);
+        staleCanvas.revision = Number(currentCanvas.revision) - 1;
+        const staleNode = staleCanvas.nodes?.find(item => item.id === 'conversation-1');
+        const omitted = staleNode?.messages?.pop();
+        const beforeStale = visibleMessages(document.querySelector('.conversation-smart-node'));
         const staleApplied = window.__issue13ApplyConversationCanvasResponse?.(staleCanvas);
         await nextFrame();
-        assertion('older HTTP canvas response is rejected without losing newer conversation turns', staleApplied === false
-            && document.querySelectorAll('.conversation-node-message').length === beforeStaleCount, {
-            staleApplied,
-            before:beforeStaleCount,
-            after:document.querySelectorAll('.conversation-node-message').length,
-            currentRevision:currentCanvas.revision,
-            staleRevision:staleCanvas.revision,
+        const afterStale = visibleMessages(document.querySelector('.conversation-smart-node'));
+        assertion('older HTTP canvas response is rejected without losing newer conversation turns', currentResponse.ok
+            && staleCanvas.revision >= 0 && omitted?.id === 'message-assistant-1' && staleApplied === false
+            && beforeStale.length === 2 && JSON.stringify(beforeStale) === JSON.stringify(afterStale), {
+            staleApplied, omitted:omitted?.id, before:beforeStale, after:afterStale,
+            currentRevision:currentCanvas.revision, staleRevision:staleCanvas.revision,
         });
+        await assertDirectMedia(currentCanvas);
 
         await waitFor(() => document.querySelector('#projectSaveState')?.dataset.state === 'saved', 5000);
         const sourceMessageElement = () => document.querySelector('.conversation-node-message-text[data-message-id="message-assistant-1"]');
@@ -182,22 +230,26 @@
         if(!sourceMessage) return;
         assertion('message uses context-menu semantics rather than a false button role', sourceMessage.getAttribute('role') !== 'button' && sourceMessage.getAttribute('aria-haspopup') === 'menu', {role:sourceMessage.getAttribute('role'), haspopup:sourceMessage.getAttribute('aria-haspopup')});
         window.getSelection()?.removeAllRanges();
+        sourceMessage.click();
+        sourceMessage = sourceMessageElement();
         sourceMessage.focus();
+        sourceMessage.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
         sourceMessage.dispatchEvent(new KeyboardEvent('keydown', {key:'F10', shiftKey:true, bubbles:true, cancelable:true}));
         await sleep(120);
         assertion('Shift+F10 without a selection does not open extraction', !extractionMenu()?.classList.contains('open'), extractionMenu()?.className || 'closed');
         await openExtractionMenu(sourceMessage);
         await sleep(120);
         assertion('right click without a selection does not open extraction', !extractionMenu()?.classList.contains('open'), extractionMenu()?.className || 'closed');
-        assertion('no-selection activation never creates a prompt', document.querySelectorAll('.prompt-smart-node').length === promptCountBeforeSend, document.querySelectorAll('.prompt-smart-node').length);
-        await selectContents(sourceMessage);
+        assertion('no-selection activation never creates a prompt', document.querySelectorAll('.prompt-smart-node').length === promptCountBeforeExtraction, document.querySelectorAll('.prompt-smart-node').length);
+        await selectPromptFragment(sourceMessage);
         sourceMessage.focus();
         sourceMessage.dispatchEvent(new KeyboardEvent('keydown', {key:'F10', shiftKey:true, bubbles:true, cancelable:true}));
         const keyboardMenuOpen = await waitFor(() => extractionMenu()?.classList.contains('open'), 1500);
         assertion('Shift+F10 opens prompt extraction without a pointer', keyboardMenuOpen, extractionMenu()?.className || 'closed');
         extractionMenu()?.querySelector('[data-extract-prompt-action]')?.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
+        assertion('Escape closes the keyboard-opened extraction menu', !extractionMenu()?.classList.contains('open'), extractionMenu()?.className || 'closed');
         sourceMessage = sourceMessageElement();
-        const selected = await selectContents(sourceMessage);
+        const selected = await selectPromptFragment(sourceMessage);
         const menuOpen = await openExtractionMenu(sourceMessage);
         const menu = extractionMenu();
         const menuItem = menu?.querySelector('[data-extract-prompt-action]');
@@ -206,22 +258,22 @@
         assertion('extraction menu moves focus to its keyboard action', document.activeElement === menuItem, document.activeElement?.outerHTML || '');
 
         menuItem?.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
-        assertion('Escape closes the extraction menu', !(await waitFor(() => extractionMenu()?.classList.contains('open'), 800)), extractionMenu()?.className || 'closed');
+        assertion('Escape closes the pointer-opened extraction menu', !extractionMenu()?.classList.contains('open'), extractionMenu()?.className || 'closed');
         sourceMessage = sourceMessageElement();
-        await selectContents(sourceMessage);
+        await selectPromptFragment(sourceMessage);
         const reopenedForOutsideClick = await openExtractionMenu(sourceMessage);
         document.body.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}));
         assertion('outside click closes the extraction menu', reopenedForOutsideClick && !(await waitFor(() => extractionMenu()?.classList.contains('open'), 800)), extractionMenu()?.className || 'closed');
 
         sourceMessage = sourceMessageElement();
-        await selectContents(sourceMessage);
+        await selectPromptFragment(sourceMessage);
         await openExtractionMenu(sourceMessage);
         extractionMenu()?.querySelector('[data-extract-prompt-action]')?.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
-        const extracted = await waitFor(() => document.querySelectorAll('.prompt-smart-node').length === promptCountBeforeSend + 1, 2500);
+        const extracted = await waitFor(() => document.querySelectorAll('.prompt-smart-node').length === promptCountBeforeExtraction + 1, 2500);
         assertion('keyboard extraction creates one new prompt node', extracted, document.querySelectorAll('.prompt-smart-node').length);
         if(!extracted) return;
         const promptNodes = [...document.querySelectorAll('.prompt-smart-node')];
-        const extractedNode = promptNodes[promptNodes.length - 1];
+        const extractedNode = promptNodes.find(node => node.dataset.id !== 'prompt-existing');
         const promptText = extractedNode.querySelector('.prompt-node-text')?.value || '';
         assertion('new prompt contains only the selected text', promptText === selected && promptText === expected.selectedText, {selected, expected:expected.selectedText, actual:promptText});
         assertion('new prompt preserves source node and message identifiers', extractedNode.dataset.sourceNodeId === 'conversation-1' && extractedNode.dataset.sourceMessageId === 'message-assistant-1', {node:extractedNode.dataset.sourceNodeId, message:extractedNode.dataset.sourceMessageId});
@@ -232,7 +284,7 @@
         assertion('extracted prompt has no automatic graph connection', touchedEdges.length === 0, touchedEdges);
         assertion('extracted prompt persists without chat messages', Boolean(savedNode) && !Object.prototype.hasOwnProperty.call(savedNode, 'messages'), savedNode || null);
         assertion('saved prompt preserves source identifiers', Boolean(savedNode) && savedNode.source_node_id === 'conversation-1' && savedNode.source_message_id === 'message-assistant-1', savedNode || null);
-        assertion('extracted prompt does not include the rest of chat history', !promptText.includes('请先分析') && !promptText.includes('离线假适配器回复'), promptText);
+        assertion('extracted prompt does not include the rest of either turn', !promptText.includes('请先分析') && !promptText.includes('参考素材已收到') && !promptText.includes('原文'), promptText);
         assertion('selection was read from the rendered message rather than a global session list', selected === expected.selectedText && !document.querySelector('.conversation-global-list'), {selected, globalList:Boolean(document.querySelector('.conversation-global-list'))});
 
         const collapseButton = document.querySelector('.conversation-smart-node [data-conversation-collapse]');
@@ -262,21 +314,21 @@
         const loaded = await waitFor(() => document.querySelector('#smartTitle')?.textContent.includes('Issue 13 对话画布'), 15000);
         assertion('reopened project retains its product title after reload', loaded, document.querySelector('#smartTitle')?.textContent || '');
         const conversation = document.querySelector('.conversation-smart-node');
-        assertion('reopened DOM contains the same independent conversation node', Boolean(conversation), document.querySelectorAll('.conversation-smart-node').length);
+        assertion('reopened DOM contains the same independent conversation node', conversation?.dataset.id === 'conversation-1', conversation?.dataset.id);
         const reopenedCollapse = conversation?.querySelector('[data-conversation-collapse]');
         const reopenedPanel = conversation?.querySelector('[data-conversation-panel]');
         assertion('reopened conversation restores collapsed state and accessible semantics', reopenedPanel?.hidden === true && reopenedCollapse?.getAttribute('aria-expanded') === 'false', {hidden:reopenedPanel?.hidden, expanded:reopenedCollapse?.getAttribute('aria-expanded')});
         reopenedCollapse?.click();
         const expandedAfterReload = await waitFor(() => document.querySelector('.conversation-smart-node [data-conversation-panel]')?.hidden === false, 1500);
         assertion('collapsed conversation can be expanded after reload', expandedAfterReload && document.querySelector('.conversation-smart-node [data-conversation-collapse]')?.getAttribute('aria-expanded') === 'true', expandedAfterReload);
-        assertion('reopened DOM restores all durable turns', document.querySelectorAll('.conversation-node-message').length === 6, document.querySelectorAll('.conversation-node-message').length);
-        const referenceKinds = [...document.querySelectorAll('.conversation-node-reference')].map(item => item.dataset.referenceKind).sort();
-        assertion('reopened DOM restores explicit image video and audio references', referenceKinds.join(',') === 'audio,image,video', referenceKinds);
+        if(conversation) assertReadOnlyHistory(document.querySelector('.conversation-smart-node'), 'after reload and expansion');
+        const expandedSave = await waitForSavedCanvasNode('conversation-1', 5000, node => node.conversation_collapsed !== true);
+        assertion('reopened conversation expansion persists', Boolean(expandedSave.node), expandedSave.node?.conversation_collapsed);
         const prompt = [...document.querySelectorAll('.prompt-smart-node')].find(node => node.dataset.id === reloadState?.promptId);
         assertion('reopened DOM restores the extracted prompt node', Boolean(prompt), document.querySelectorAll('.prompt-smart-node').length);
         if(prompt){
             const text = prompt.querySelector('.prompt-node-text')?.value || '';
-            assertion('reopened prompt retains only the selected source text', text === expected.selectedText && !text.includes('请先分析') && !text.includes('离线假适配器回复'), text);
+            assertion('reopened prompt retains only the selected source text', text === expected.selectedText, text);
             assertion('reopened prompt retains source node and message identifiers', prompt.dataset.sourceNodeId === 'conversation-1' && prompt.dataset.sourceMessageId === 'message-assistant-1', {node:prompt.dataset.sourceNodeId, message:prompt.dataset.sourceMessageId});
         }
         const reopenedCanvas = await waitForSavedCanvasNode(reloadState?.promptId || '');
@@ -285,6 +337,8 @@
         const touchedEdges = (saved.canvas?.connections || []).filter(edge => edge.from === savedNode?.id || edge.to === savedNode?.id);
         assertion('reopened saved prompt still has no graph connection', Boolean(savedNode) && touchedEdges.length === 0, touchedEdges);
         assertion('reopened saved prompt still has no chat history field', Boolean(savedNode) && !Object.prototype.hasOwnProperty.call(savedNode, 'messages'), savedNode || null);
+        assertion('reopened saved prompt retains the exact snippet and provenance', savedNode?.text === expected.selectedText
+            && savedNode.source_node_id === 'conversation-1' && savedNode.source_message_id === 'message-assistant-1', savedNode || null);
         assertion('reopened project has no global conversation list', !document.querySelector('.conversation-global-list'), Boolean(document.querySelector('.conversation-global-list')));
     }
     window.addEventListener('error', event => {

@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +14,6 @@ from fastapi.testclient import TestClient
 
 import main
 from firefly_projects import ProjectStore
-from tests.conversation_legacy_admission import with_legacy_conversation_admission
 
 
 class _ConversationNodeTests(unittest.TestCase):
@@ -101,6 +101,35 @@ class _ConversationNodeTests(unittest.TestCase):
         self.store.flush(project["id"])
         return project, media, conversation, prompt
 
+    def _save_node(self, project, node, **fields):
+        canvas = self.store.canvas(project['id'])
+        current = next(item for item in canvas['nodes'] if item['id'] == node['id'])
+        self.store.apply_mutations(
+            project['id'], [{'op': 'upsert_node', 'node': {**current, **fields}}], base_revision=canvas['revision'],
+        )
+        self.store.flush(project['id'])
+
+    def _save_receipts(self, project, node, *receipts):
+        canvas = self.store.canvas(project['id'])
+        current = next(item for item in canvas['nodes'] if item['id'] == node['id'])
+        self._save_node(project, node, messages=[*current['messages'], *receipts])
+
+    def _save_pending(self, project, node, request_id, text, **fields):
+        self._save_receipts(project, node, {
+            'id': f'user-{request_id}', 'role': 'user', 'status': 'pending', 'request_id': request_id,
+            'text': text, 'references': [], **fields,
+        })
+
+    def _wait_for_task(self, endpoint, request_id, *, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        response = None
+        while time.monotonic() < deadline:
+            response = self.client.get(f'{endpoint}/{request_id}')
+            if response.status_code == 200 and response.json().get('status') in {'completed', 'failed'}:
+                return response
+            time.sleep(0.02)
+        self.fail(f'conversation task did not finish: {response.text if response is not None else "no response"}')
+
 
 class ConversationNodePublicRouteTests(_ConversationNodeTests):
     def test_retired_post_preserves_legacy_history_and_does_not_admit_new_work(self):
@@ -138,21 +167,61 @@ class ConversationNodePublicRouteTests(_ConversationNodeTests):
         self.assertEqual(canvas, before)
 
 
+    def test_public_status_recovers_only_saved_receipts_without_rebilling_or_resurrection(self):
+        project, _, node, _ = self._seed_conversation_canvas()
+        project_id, node_id = project['id'], node['id']
+        endpoint = f'/api/project-library/{project_id}/conversation/{node_id}/messages'
+        for key in ('pending', 'ready', 'dispatching', 'lost'):
+            self._save_pending(project, node, key, f'Saved {key}')
+        local = {'id': 'local-only', 'role': 'user', 'request_id': 'only', 'status': 'pending', 'text': 'Local only'}
+        outbox = {'kind': 'conversation', 'payload': {'requestId': 'only', 'text': local['text']}}
+        canvas = self.store.canvas(project_id)
+        saved_node = next(item for item in canvas['nodes'] if item['id'] == node_id)
+        self._save_node(project, node, messages=[
+            *[item for item in saved_node['messages'] if item['request_id'] != 'lost'], local,
+        ], pendingActionResumes=[outbox], userTouchedAt=42)
+        paid = {'id': 'paid', 'role': 'assistant', 'status': 'completed', 'request_id': 'ready', 'text': 'Paid result'}
+        main.save_project_conversation_durable(project_id, node_id, 'ready', {
+            'state': 'ready', 'ready': {'user_message_id': 'user-ready', 'assistant': paid},
+        })
+        main.save_project_conversation_durable(project_id, node_id, 'dispatching', {
+            'state': 'dispatching', 'user_message_id': 'user-dispatching',
+        })
+        before = self.store.canvas(project_id)
+
+        async def provider(request):
+            self.assertEqual(request['request_id'], 'pending')
+            return {'text': 'Recovered pending result'}
+
+        with patch.object(main, 'project_conversation_adapter', side_effect=provider) as adapter:
+            for key in ('only', 'lost'):
+                self.assertEqual(self.client.post(endpoint, json={'request_id': key}).status_code, 410)
+                self.assertEqual(self.client.get(f'{endpoint}/{key}').status_code, 404)
+            self.assertEqual(self.store.canvas(project_id), before)
+            pending = self._wait_for_task(endpoint, 'pending').json()
+            ready = self._wait_for_task(endpoint, 'ready').json()
+            dispatching = self._wait_for_task(endpoint, 'dispatching').json()
+            adapter.assert_awaited_once()
+        self.assertEqual((pending['status'], pending['message']['id']), ('completed', 'user-pending'))
+        self.assertEqual(pending['assistant']['text'], 'Recovered pending result')
+        self.assertEqual((ready['status'], ready['message']['id']), ('completed', 'user-ready'))
+        self.assertEqual(ready['assistant'], paid)
+        self.assertEqual((dispatching['status'], dispatching['message']['id']), ('failed', 'user-dispatching'))
+        self.assertIn('不会自动重试', dispatching['assistant']['text'])
+        for key in ('pending', 'ready', 'dispatching'):
+            self.assertFalse(main.project_conversation_durable_path(project_id, node_id, key).exists())
+        with closing(ProjectStore(self.store.root)) as reopened:
+            persisted = reopened.canvas(project_id)
+        after = next(item for item in persisted['nodes'] if item['id'] == node_id)
+        self.assertEqual(persisted['connections'], before['connections'])
+        self.assertEqual(after['userTouchedAt'], 42)
+        self.assertEqual(after['pendingActionResumes'], [outbox])
+        self.assertIn(local, after['messages'])
+        self.assertNotIn('lost', [item['request_id'] for item in after['messages']])
+
+
 class ConversationNodeApiContractTests(_ConversationNodeTests):
-    def _client_app(self):
-        return with_legacy_conversation_admission(super()._client_app())
-
-    def _wait_for_task(self, endpoint, request_id, *, timeout=3.0):
-        deadline = time.monotonic() + timeout
-        response = None
-        while time.monotonic() < deadline:
-            response = self.client.get(f"{endpoint}/{request_id}")
-            if response.status_code == 200 and response.json().get("status") in {"completed", "failed"}:
-                return response
-            time.sleep(0.02)
-        self.fail(f"conversation task did not finish: {response.text if response is not None else 'no response'}")
-
-    def test_project_conversation_persists_multiturn_text_and_connected_multimodal_references(self):
+    def test_saved_multiturn_recovery_preserves_text_and_multimodal_references(self):
         project, media, conversation, prompt = self._seed_conversation_canvas()
         adapter_requests = []
 
@@ -161,14 +230,16 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             return {"text": f"假适配器回复第 {len(request['messages'])} 次", "model": "offline-fake"}
 
         endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            first = self.client.post(endpoint, json={"text": "请先分析这些参考素材", "provider": "fake", "request_id": "request-multiturn-1"})
-            self.assertEqual(first.status_code, 200, first.text)
-            self.assertEqual(first.json()["status"], "pending")
-            self._wait_for_task(endpoint, "request-multiturn-1")
-            second = self.client.post(endpoint, json={"text": "再给我一个可编辑的方向", "provider": "fake", "request_id": "request-multiturn-2"})
-            self.assertEqual(second.status_code, 200, second.text)
-            self._wait_for_task(endpoint, "request-multiturn-2")
+        references = [
+            {'asset_id': item['asset_id'], 'kind': kind, 'name': f'reference.{extension}'}
+            for item, kind, extension in zip(media, ['image', 'video', 'audio'], ['png', 'mp4', 'mp3'])
+        ]
+        self._save_node(project, conversation, conversation_adapter={'provider': 'fake'})
+        self._save_pending(project, conversation, 'request-multiturn-1', '请先分析这些参考素材', references=references)
+        self._save_pending(project, conversation, 'request-multiturn-2', '再给我一个可编辑的方向', references=references)
+        with patch.object(main, 'project_conversation_adapter', side_effect=fake_adapter):
+            self.assertEqual(self._wait_for_task(endpoint, 'request-multiturn-1').json()['status'], 'completed')
+            self.assertEqual(self._wait_for_task(endpoint, 'request-multiturn-2').json()['status'], 'completed')
 
         self.assertEqual(len(adapter_requests), 2)
         self.assertEqual(
@@ -201,18 +272,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         self.assertNotIn("data:", encoded)
         self.assertNotIn("base64", encoded.lower())
 
-    def test_conversation_adapter_fields_are_bounded_and_node_level_for_500_node_canvas(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        for field, value in (
-            ("provider", "p" * 81),
-            ("model", "m" * 201),
-            ("ms_model", "s" * 201),
-            ("system_prompt", "x" * 12001),
-        ):
-            response = self.client.post(endpoint, json={"text": "bounded", "request_id": f"bound-{field}", field: value})
-            self.assertEqual(response.status_code, 422, (field, response.text))
-
+    def test_conversation_adapter_fields_remain_node_level_for_500_node_canvas(self):
         nodes = [
             {
                 "id": f"capacity-conversation-{index}", "type": "smart-conversation",
@@ -242,7 +302,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
                 "ms_model": "legacy-ms", "system_prompt": "legacy-system",
             },
         }
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], user))
+        self._save_receipts(project, conversation, user)
         captured = []
         async def fake_adapter(request):
             captured.append(request)
@@ -252,62 +312,6 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         self.assertEqual(captured[0]["model"], "legacy-model")
         self.assertEqual(captured[0]["ms_model"], "legacy-ms")
         self.assertEqual(captured[0]["system_prompt"], "legacy-system")
-
-    def test_conversation_only_uses_directly_connected_project_media_and_ignores_injected_foreign_refs(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        other_project = self.store.create_project("另一个项目")
-        other_media = self.store.import_media(other_project["id"], b"foreign", "foreign.png", "image/png")
-        adapter_requests = []
-
-        async def fake_adapter(request):
-            adapter_requests.append(request)
-            return {"text": "没有隐式参考", "model": "offline-fake"}
-
-        endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            response = self.client.post(endpoint, json={
-                "text": "只看当前消息",
-                "references": [{"asset_id": other_media["asset_id"], "kind": "image"}],
-                "request_id": "request-foreign-reference",
-            })
-        self.assertEqual(response.status_code, 200, response.text)
-        self._wait_for_task(endpoint, "request-foreign-reference")
-        self.assertEqual(adapter_requests[0]["references"], [])
-        self.assertEqual(adapter_requests[0]["messages"][0]["references"], [])
-
-    def test_conversation_ignores_media_reached_through_a_group(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        group = {
-            "id": "media-group",
-            "type": "smart-group",
-            "x": 220,
-            "y": 120,
-            "w": 320,
-            "h": 240,
-            "items": ["image-source"],
-        }
-        current_revision = self.store.canvas(project["id"])["revision"]
-        self.store.apply_mutations(
-            project["id"],
-            [
-                {"op": "upsert_node", "node": group},
-                {"op": "upsert_edge", "edge": {"id": "group-conversation", "from": group["id"], "to": conversation["id"], "kind": "input"}},
-            ],
-            base_revision=current_revision,
-        )
-        self.store.flush(project["id"])
-        adapter_requests = []
-
-        async def fake_adapter(request):
-            adapter_requests.append(request)
-            return {"text": "只接受直连素材", "model": "offline-fake"}
-
-        endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            response = self.client.post(endpoint, json={"text": "不要读取分组成员", "request_id": "request-group-reference"})
-        self.assertEqual(response.status_code, 200, response.text)
-        self._wait_for_task(endpoint, "request-group-reference")
-        self.assertEqual(adapter_requests[0]["references"], [])
 
     def test_project_conversation_adapter_does_not_duplicate_current_message(self):
         project, media, conversation, _prompt = self._seed_conversation_canvas()
@@ -592,8 +596,9 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         request_id = "request-concurrent-1"
         endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
         status_endpoint = f"{endpoint}/{request_id}"
+        self._save_pending(project, conversation, request_id, '先持久化再调用')
         with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            first = self.client.post(endpoint, json={"text": "先持久化再调用", "request_id": request_id})
+            first = self.client.get(status_endpoint)
             self.assertIn(first.status_code, {200, 202}, first.text)
             self.assertEqual(first.json()["status"], "pending")
             self.assertTrue(adapter_started.wait(2))
@@ -624,7 +629,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             self.assertIsNotNone(completed)
             self.assertEqual(completed.json().get("status"), "completed", completed.text)
 
-            duplicate = self.client.post(endpoint, json={"text": "先持久化再调用", "request_id": request_id})
+            duplicate = self.client.get(status_endpoint)
             self.assertEqual(duplicate.status_code, 200, duplicate.text)
             self.assertEqual(duplicate.json().get("status"), "completed")
 
@@ -657,9 +662,10 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
                 raise main.RevisionConflict(self.store.canvas(project_id))
             return original_project_store_call(method, *args, **kwargs)
 
+        self._save_pending(project, conversation, request_id, '冲突后继续合并')
         with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter), \
              patch.object(main, "project_store_call", side_effect=conflict_after_adapter):
-            started = self.client.post(endpoint, json={"text": "冲突后继续合并", "request_id": request_id})
+            started = self.client.get(f'{endpoint}/{request_id}')
             self.assertEqual(started.status_code, 200, started.text)
             deadline = time.monotonic() + 5
             snapshot = None
@@ -685,7 +691,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             "text": "冲突耗尽仍保留恢复记录",
             "references": [],
         }
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], user))
+        self._save_receipts(project, conversation, user)
         calls = []
 
         async def fake_adapter(_request):
@@ -719,10 +725,12 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             return {"text": "第二轮回答"}
 
         endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
+        self._save_pending(project, conversation, 'fifo-1', '第一轮')
         with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            self.assertEqual(self.client.post(endpoint, json={"text": "第一轮", "request_id": "fifo-1"}).status_code, 200)
+            self.assertEqual(self.client.get(f'{endpoint}/fifo-1').status_code, 200)
             self.assertTrue(first_started.wait(2))
-            self.assertEqual(self.client.post(endpoint, json={"text": "第二轮", "request_id": "fifo-2"}).status_code, 200)
+            self._save_pending(project, conversation, 'fifo-2', '第二轮')
+            self.assertEqual(self.client.get(f'{endpoint}/fifo-2').status_code, 200)
             time.sleep(0.1)
             self.assertEqual([item["request_id"] for item in requests], ["fifo-1"])
             release_first.set()
@@ -735,10 +743,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
     def test_polling_later_pending_after_restart_schedules_earlier_fifo_turn(self):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
         for request_id, message_id, text in (("restart-fifo-1", "restart-fifo-user-1", "先前轮"), ("restart-fifo-2", "restart-fifo-user-2", "后续轮")):
-            asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], {
-                "id": message_id, "role": "user", "status": "pending", "request_id": request_id,
-                "text": text, "references": [], "adapter": {"provider": "fake"},
-            }))
+            self._save_pending(project, conversation, request_id, text, id=message_id, adapter={'provider': 'fake'})
         calls = []
         async def fake_adapter(request):
             calls.append(request)
@@ -760,15 +765,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
         request_ids = [f"restart-cap-{index}" for index in range(1, 6)]
         for index, request_id in enumerate(request_ids, 1):
-            asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], {
-                "id": f"restart-cap-user-{index}",
-                "role": "user",
-                "status": "pending",
-                "request_id": request_id,
-                "text": f"重启恢复第{index}轮",
-                "references": [],
-                "adapter": {"provider": "fake"},
-            }))
+            self._save_pending(project, conversation, request_id, f'重启恢复第{index}轮', adapter={'provider': 'fake'})
 
         runner = main.PROJECT_CONVERSATION_RUNNER
         node_key = (project["id"], conversation["id"])
@@ -828,9 +825,11 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
 
         first_endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
         second_endpoint = f"/api/project-library/{project['id']}/conversation/{other['id']}/messages"
+        self._save_pending(project, conversation, 'parallel-1', '节点一')
+        self._save_pending(project, other, 'parallel-2', '节点二')
         with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            self.client.post(first_endpoint, json={"text": "节点一", "request_id": "parallel-1"})
-            self.client.post(second_endpoint, json={"text": "节点二", "request_id": "parallel-2"})
+            self.assertEqual(self.client.get(f'{first_endpoint}/parallel-1').status_code, 200)
+            self.assertEqual(self.client.get(f'{second_endpoint}/parallel-2').status_code, 200)
             self.assertTrue(both_started.wait(2), started)
             release.set()
             self._wait_for_task(first_endpoint, "parallel-1", timeout=5)
@@ -840,7 +839,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
         request_id = "restart-ready"
         user = {"id": "restart-user", "role": "user", "status": "pending", "request_id": request_id, "text": "重启前请求", "references": []}
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], user))
+        self._save_receipts(project, conversation, user)
         ready = {"user_message_id": "restart-user", "assistant": {"id": "restart-assistant", "role": "assistant", "status": "completed", "request_id": request_id, "text": "重启前已付费结果", "references": [], "created_at": 1}}
         main.save_project_conversation_durable(project["id"], conversation["id"], request_id, {"state": "ready", "ready": ready})
         main.PROJECT_CONVERSATION_READY_RESULTS.clear()
@@ -860,7 +859,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
         request_id = "restart-ready-rebind"
         old_user = {"id": "old-user", "role": "user", "status": "pending", "request_id": request_id, "text": "旧请求", "references": []}
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], old_user))
+        self._save_receipts(project, conversation, old_user)
         assistant = {"id": "ready-assistant", "role": "assistant", "status": "completed", "request_id": request_id, "text": "已付费结果", "references": [], "created_at": 1}
         main.save_project_conversation_durable(project["id"], conversation["id"], request_id, {
             "state": "ready", "ready": {"user_message_id": old_user["id"], "assistant": assistant},
@@ -871,7 +870,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         self.store.apply_mutations(project["id"], [{"op": "upsert_node", "node": replacement}], base_revision=current["revision"])
         self.store.flush(project["id"])
         new_user = {"id": "new-user", "role": "user", "status": "pending", "request_id": request_id, "text": "重试请求", "references": []}
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], new_user))
+        self._save_receipts(project, conversation, new_user)
         main.PROJECT_CONVERSATION_TASKS.clear()
         main.PROJECT_CONVERSATION_READY_RESULTS.clear()
         calls = []
@@ -881,8 +880,6 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             raise AssertionError("ready result should be rebound without adapter recall")
 
         endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        started = self.client.get(f"{endpoint}/{request_id}")
-        self.assertEqual(started.status_code, 200, started.text)
         with patch.object(main, "project_conversation_adapter", side_effect=must_not_call):
             snapshot_response = self._wait_for_task(endpoint, request_id)
         self.assertEqual(calls, [])
@@ -896,7 +893,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
         request_id = "restart-uncertain"
         user = {"id": "uncertain-user", "role": "user", "status": "pending", "request_id": request_id, "text": "可能已计费", "references": []}
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], user))
+        self._save_receipts(project, conversation, user)
         main.save_project_conversation_durable(project["id"], conversation["id"], request_id, {"state": "dispatching", "user_message_id": "uncertain-user"})
         main.PROJECT_CONVERSATION_READY_RESULTS.clear()
         calls = []
@@ -975,8 +972,9 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             await asyncio.to_thread(release.wait, 3)
             return {"text": "终态回复"}
         endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
+        self._save_pending(project, conversation, 'lifecycle-active', '生命周期阻断')
         with patch.object(main, "project_conversation_adapter", side_effect=blocking_adapter):
-            self.client.post(endpoint, json={"text": "生命周期阻断", "request_id": "lifecycle-active"})
+            self.assertEqual(self.client.get(f'{endpoint}/lifecycle-active').status_code, 200)
             self.assertTrue(started.wait(2))
             exported = self.client.get(f"/api/project-library/{project['id']}/export")
             trashed = self.client.delete(f"/api/project-library/{project['id']}")
@@ -1012,10 +1010,11 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         async def fake_adapter(_request):
             return {"text": "终态已写入"}
 
+        self._save_pending(project, conversation, request_id, '制造清理窗口')
         try:
             with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter), \
                  patch.object(main, "forget_project_conversation_durable", side_effect=delay_first_worker_cleanup):
-                started = self.client.post(endpoint, json={"text": "制造清理窗口", "request_id": request_id})
+                started = self.client.get(f'{endpoint}/{request_id}')
                 self.assertEqual(started.status_code, 200, started.text)
                 self.assertTrue(cleanup_started.wait(2))
                 terminal = self.client.get(f"{endpoint}/{request_id}")
@@ -1037,7 +1036,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             "text": "终态已落盘但sidecar未删",
             "references": [],
         }
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], user))
+        self._save_receipts(project, conversation, user)
         assistant = {
             "id": "stale-ready-assistant",
             "role": "assistant",
@@ -1073,7 +1072,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
         request_id = "lifecycle-restart-ready"
         user = {"id": "lifecycle-user", "role": "user", "status": "pending", "request_id": request_id, "text": "已付费待恢复", "references": []}
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], user))
+        self._save_receipts(project, conversation, user)
         ready = {"user_message_id": "lifecycle-user", "assistant": {"id": "lifecycle-assistant", "role": "assistant", "status": "completed", "request_id": request_id, "text": "已付费结果", "references": [], "created_at": 1}}
         main.save_project_conversation_durable(project["id"], conversation["id"], request_id, {"state": "ready", "ready": ready})
         main.PROJECT_CONVERSATION_READY_RESULTS.clear()
@@ -1097,7 +1096,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
         request_id = "canvas-only-pending"
         user = {"id": "canvas-only-user", "role": "user", "status": "pending", "request_id": request_id, "text": "待恢复", "references": []}
-        asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], user))
+        self._save_receipts(project, conversation, user)
         main.PROJECT_CONVERSATION_TASKS.clear()
         main.PROJECT_CONVERSATION_READY_RESULTS.clear()
         self.assertFalse(main.project_conversation_durable_path(project["id"], conversation["id"], request_id).exists())
@@ -1109,211 +1108,53 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         ))
         self.assertEqual(self.client.get(f"/api/project-library/{project['id']}/export").status_code, 200)
 
-    def test_node_queue_cap_rejects_without_calling_adapter(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        started = threading.Event()
-        release = threading.Event()
-        calls = []
-        async def fake_adapter(request):
-            calls.append(request)
-            started.set()
-            await asyncio.to_thread(release.wait, 3)
-            return {"text": "完成"}
-        endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        with patch.object(main, "PROJECT_CONVERSATION_MAX_PER_NODE", 1), patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            self.assertEqual(self.client.post(endpoint, json={"text": "占满", "request_id": "cap-1"}).status_code, 200)
-            self.assertTrue(started.wait(2))
-            rejected = self.client.post(endpoint, json={"text": "拒绝", "request_id": "cap-2"})
-            self.assertEqual(rejected.status_code, 429, rejected.text)
-            self.assertEqual(rejected.json()["detail"]["code"], "conversation_queue_node_full")
-            release.set()
-            self._wait_for_task(endpoint, "cap-1")
-        self.assertEqual(len(calls), 1)
+    def _assert_queued_recovery_does_not_restore_deletion(self, *, remove_node):
+        project, _, conversation, _ = self._seed_conversation_canvas(connected=False)
+        project_id, node_id = project['id'], conversation['id']
+        request_id = 'queued-deletion'
+        self._save_pending(project, conversation, request_id, '不要恢复已删除的消息')
+        endpoint = f'/api/project-library/{project_id}/conversation/{node_id}/messages/{request_id}'
+        runner = main.PROJECT_CONVERSATION_RUNNER
+        key = (project_id, node_id, request_id)
 
-    def test_admission_counts_persisted_pending_after_restart_before_accepting_new_slot(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        for index in range(1, 5):
-            asyncio.run(main.persist_project_conversation_pending(project["id"], conversation["id"], {
-                "id": f"persisted-cap-user-{index}",
-                "role": "user",
-                "status": "pending",
-                "request_id": f"persisted-cap-{index}",
-                "text": f"持久化占位{index}",
-                "references": [],
-            }))
-        # A restart loses the in-memory task and ready registries, but must not
-        # make the four canvas-persisted pending turns invisible to admission.
-        main.PROJECT_CONVERSATION_TASKS.clear()
-        main.PROJECT_CONVERSATION_READY_RESULTS.clear()
-        calls = []
+        async def hold_node_gate():
+            gate = asyncio.Lock()
+            await gate.acquire()
+            runner.node_locks[key[:2]] = gate
+            return gate
 
-        async def must_not_call(request):
-            calls.append(request)
-            raise AssertionError("the fifth pending turn must be rejected before adapter dispatch")
+        async def drain_worker():
+            gate.release()
+            await runner.queue.join()
 
-        endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        with patch.object(main, "project_conversation_adapter", side_effect=must_not_call):
-            fifth = self.client.post(endpoint, json={"text": "超出持久化节点上限", "request_id": "persisted-cap-5"})
-        self.assertEqual(fifth.status_code, 429, fifth.text)
-        self.assertEqual(fifth.json()["detail"]["code"], "conversation_queue_node_full")
-        self.assertEqual(calls, [])
-        pending = [
-            item for item in main.conversation_node_by_id(self.store.canvas(project["id"]), conversation["id"])["messages"]
-            if item.get("role") == "user" and item.get("status") == "pending"
-        ]
-        self.assertEqual(len(pending), 4)
+        async def unexpected_provider(_request):
+            self.fail('deleted receipt must not be dispatched')
 
-    def test_global_admission_lock_serializes_cross_project_posts(self):
-        first_project, _m1, first_conversation, _p1 = self._seed_conversation_canvas(connected=False)
-        second_project, _m2, second_conversation, _p2 = self._seed_conversation_canvas(connected=False)
-        first_endpoint = f"/api/project-library/{first_project['id']}/conversation/{first_conversation['id']}/messages"
-        second_endpoint = f"/api/project-library/{second_project['id']}/conversation/{second_conversation['id']}/messages"
-        barrier = threading.Barrier(2)
-        initial_scans = 0
-        scan_lock = threading.Lock()
-        original_pending_keys = main.conversation_pending_task_keys
-
-        def synchronized_pending_keys(*args, **kwargs):
-            nonlocal initial_scans
-            if kwargs.get("include_all_projects"):
-                with scan_lock:
-                    initial_scans += 1
-                    scan_number = initial_scans
-                if scan_number <= 2:
-                    barrier.wait(3)
-            return original_pending_keys(*args, **kwargs)
-
-        started = threading.Event()
-        release = threading.Event()
-
-        async def blocking_adapter(_request):
-            started.set()
-            await asyncio.to_thread(release.wait, 3)
-            return {"text": "只接受一个全局槽位"}
-
-        responses = []
-
-        def post(endpoint, request_id):
-            responses.append((endpoint, request_id, self.client.post(endpoint, json={"text": "并发全局槽位", "request_id": request_id})))
-
-        with patch.object(main, "PROJECT_CONVERSATION_MAX_PENDING", 1), \
-             patch.object(main, "conversation_pending_task_keys", side_effect=synchronized_pending_keys), \
-             patch.object(main, "project_conversation_adapter", side_effect=blocking_adapter):
-            threads = [
-                threading.Thread(target=post, args=(first_endpoint, "global-race-1")),
-                threading.Thread(target=post, args=(second_endpoint, "global-race-2")),
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(5)
-            self.assertTrue(started.wait(2))
-            release.set()
-            accepted = next((item for item in responses if item[2].status_code == 200), None)
-            self.assertIsNotNone(accepted, responses)
-            self._wait_for_task(accepted[0], accepted[1], timeout=5)
-
-        self.assertEqual(sorted(response.status_code for _endpoint, _request_id, response in responses), [200, 429])
-        self.assertEqual(
-            sum(
-                1
-                for project, conversation in ((first_project, first_conversation), (second_project, second_conversation))
-                for item in main.conversation_node_by_id(self.store.canvas(project["id"]), conversation["id"])["messages"]
-                if item.get("role") == "user" and item.get("status") == "completed"
-            ),
-            1,
-        )
-
-    def test_project_and_global_queue_caps_return_specific_429_codes(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        other = {**conversation, "id": "conversation-cap-2", "messages": [], "x": 900}
-        revision = self.store.canvas(project["id"])["revision"]
-        self.store.apply_mutations(project["id"], [{"op": "upsert_node", "node": other}], base_revision=revision)
-        self.store.flush(project["id"])
-        release = threading.Event()
-        started = threading.Event()
-        async def blocking_adapter(_request):
-            started.set()
-            await asyncio.to_thread(release.wait, 3)
-            return {"text": "完成"}
-        first = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        second = f"/api/project-library/{project['id']}/conversation/{other['id']}/messages"
-        with patch.object(main, "PROJECT_CONVERSATION_MAX_PER_PROJECT", 1), patch.object(main, "project_conversation_adapter", side_effect=blocking_adapter):
-            self.client.post(first, json={"text": "项目占位", "request_id": "project-cap-1"})
-            self.assertTrue(started.wait(2))
-            rejected = self.client.post(second, json={"text": "项目拒绝", "request_id": "project-cap-2"})
-            self.assertEqual(rejected.status_code, 429)
-            self.assertEqual(rejected.json()["detail"]["code"], "conversation_queue_project_full")
-            release.set()
-            self._wait_for_task(first, "project-cap-1")
-
-        other_project, _m, other_conversation, _p = self._seed_conversation_canvas(connected=False)
-        release.clear(); started.clear()
-        other_endpoint = f"/api/project-library/{other_project['id']}/conversation/{other_conversation['id']}/messages"
-        with patch.object(main, "PROJECT_CONVERSATION_MAX_PENDING", 1), patch.object(main, "project_conversation_adapter", side_effect=blocking_adapter):
-            self.client.post(first, json={"text": "全局占位", "request_id": "global-cap-1"})
-            self.assertTrue(started.wait(2))
-            rejected = self.client.post(other_endpoint, json={"text": "全局拒绝", "request_id": "global-cap-2"})
-            self.assertEqual(rejected.status_code, 429)
-            self.assertEqual(rejected.json()["detail"]["code"], "conversation_queue_global_full")
-            release.set()
-            self._wait_for_task(first, "global-cap-1")
-
-    def test_node_deleted_before_queued_turn_starts_is_terminal_and_cleans_task_state(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        first_started = threading.Event()
-        release = threading.Event()
-        calls = []
-        async def fake_adapter(request):
-            calls.append(request["request_id"])
-            first_started.set()
-            await asyncio.to_thread(release.wait, 3)
-            return {"text": "第一轮结束"}
-        endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            self.client.post(endpoint, json={"text": "先运行", "request_id": "delete-first"})
-            self.assertTrue(first_started.wait(2))
-            self.client.post(endpoint, json={"text": "不应调用", "request_id": "delete-queued"})
-            current = self.store.canvas(project["id"])
-            self.store.apply_mutations(project["id"], [{"op": "remove_node", "node_id": conversation["id"]}], base_revision=current["revision"])
-            self.store.flush(project["id"])
-            release.set()
-            deadline = time.monotonic() + 3
-            key = (project["id"], conversation["id"], "delete-queued")
-            while time.monotonic() < deadline and key in main.PROJECT_CONVERSATION_TASKS:
-                time.sleep(0.02)
-        self.assertEqual(calls, ["delete-first"])
-        self.assertNotIn((project["id"], conversation["id"], "delete-queued"), main.PROJECT_CONVERSATION_TASKS)
-        self.assertIsNone(main.project_conversation_ready_result(project["id"], conversation["id"], "delete-queued"))
-        self.assertFalse(main.project_conversation_durable_path(project["id"], conversation["id"], "delete-queued").exists())
-
-    def test_message_deleted_before_queued_turn_starts_is_terminal_and_cleans_task_state(self):
-        project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
-        first_started = threading.Event(); release = threading.Event(); calls = []
-        async def fake_adapter(request):
-            calls.append(request["request_id"]); first_started.set()
-            await asyncio.to_thread(release.wait, 3)
-            return {"text": "第一轮结束"}
-        endpoint = f"/api/project-library/{project['id']}/conversation/{conversation['id']}/messages"
-        with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            self.client.post(endpoint, json={"text": "先运行", "request_id": "remove-message-first"})
-            self.assertTrue(first_started.wait(2))
-            second = self.client.post(endpoint, json={"text": "删除此消息", "request_id": "remove-message-queued"})
-            self.assertEqual(second.status_code, 200)
-            current = self.store.canvas(project["id"])
-            node = main.conversation_node_by_id(current, conversation["id"])
-            updated = {**node, "messages": [item for item in node["messages"] if item.get("request_id") != "remove-message-queued"]}
-            self.store.apply_mutations(project["id"], [{"op": "upsert_node", "node": updated}], base_revision=current["revision"])
-            self.store.flush(project["id"])
-            release.set()
-            key = (project["id"], conversation["id"], "remove-message-queued")
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline and key in main.PROJECT_CONVERSATION_TASKS:
-                time.sleep(0.02)
-        self.assertEqual(calls, ["remove-message-first"])
+        with patch.object(main, 'project_conversation_adapter', side_effect=unexpected_provider) as provider:
+            gate = asyncio.run_coroutine_threadsafe(hold_node_gate(), runner.loop).result(timeout=2)
+            try:
+                response = self.client.get(endpoint)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIn(key, main.PROJECT_CONVERSATION_TASKS)
+                if remove_node:
+                    current = self.store.canvas(project_id)
+                    self.store.apply_mutations(project_id, [{'op': 'remove_node', 'node_id': node_id}], base_revision=current['revision'])
+                    self.store.flush(project_id)
+                else:
+                    self._save_node(project, conversation, messages=[])
+            finally:
+                asyncio.run_coroutine_threadsafe(drain_worker(), runner.loop).result(timeout=3)
+            self.assertEqual(self.client.get(endpoint).status_code, 404)
+            provider.assert_not_awaited()
         self.assertNotIn(key, main.PROJECT_CONVERSATION_TASKS)
         self.assertIsNone(main.project_conversation_ready_result(*key))
         self.assertFalse(main.project_conversation_durable_path(*key).exists())
+
+    def test_node_deleted_before_queued_turn_starts_is_terminal_and_cleans_task_state(self):
+        self._assert_queued_recovery_does_not_restore_deletion(remove_node=True)
+
+    def test_message_deleted_before_queued_turn_starts_is_terminal_and_cleans_task_state(self):
+        self._assert_queued_recovery_does_not_restore_deletion(remove_node=False)
 
     def test_worker_exception_with_merge_none_persists_uncertain_recovery_marker(self):
         project, _media, conversation, _prompt = self._seed_conversation_canvas(connected=False)
@@ -1323,10 +1164,11 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
             raise RuntimeError("worker path exploded")
 
         runner = main.PROJECT_CONVERSATION_RUNNER
+        self._save_pending(project, conversation, 'worker-merge-none', '必须保留恢复记录')
         try:
             with patch.object(main, "run_project_conversation_task", side_effect=explode), \
                  patch.object(main, "merge_project_conversation_result", return_value=None):
-                started = self.client.post(endpoint, json={"text": "必须保留恢复记录", "request_id": "worker-merge-none"})
+                started = self.client.get(f'{endpoint}/worker-merge-none')
                 self.assertEqual(started.status_code, 200, started.text)
                 runner.accepting = False
                 sidecar = main.project_conversation_durable_path(project["id"], conversation["id"], "worker-merge-none")
@@ -1354,11 +1196,9 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
                 await asyncio.sleep(0.2)
                 adapter_cancelled.set()
 
+        self._save_pending(project, conversation, 'request-real-worker-shutdown', '关闭时等待 worker finally')
         with patch.object(main, "project_conversation_adapter", side_effect=blocking_adapter):
-            started = self.client.post(endpoint, json={
-                "text": "关闭时等待 worker finally",
-                "request_id": "request-real-worker-shutdown",
-            })
+            started = self.client.get(f'{endpoint}/request-real-worker-shutdown')
             self.assertEqual(started.status_code, 200, started.text)
             self.assertTrue(adapter_started.wait(2))
             runner = main.PROJECT_CONVERSATION_RUNNER
@@ -1391,11 +1231,9 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
                     cleanup_finished.set()
             return {"text": "取消后完成清理"}
 
+        self._save_pending(project, conversation, 'request-cancel-resistant-shutdown', '关闭时保留runner状态')
         with patch.object(main, "project_conversation_adapter", side_effect=cancel_resistant_adapter):
-            started = self.client.post(endpoint, json={
-                "text": "关闭时保留runner状态",
-                "request_id": "request-cancel-resistant-shutdown",
-            })
+            started = self.client.get(f'{endpoint}/request-cancel-resistant-shutdown')
             self.assertEqual(started.status_code, 200, started.text)
             self.assertTrue(adapter_started.wait(2))
             runner = main.PROJECT_CONVERSATION_RUNNER
@@ -1449,9 +1287,11 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         request_id = "request-project-isolation"
         failed_endpoint = f"/api/project-library/{failed_project['id']}/conversation/{failed_conversation['id']}/messages"
         completed_endpoint = f"/api/project-library/{completed_project['id']}/conversation/{completed_conversation['id']}/messages"
+        self._save_pending(failed_project, failed_conversation, request_id, '这轮应失败')
+        self._save_pending(completed_project, completed_conversation, request_id, '这轮应完成')
         with patch.object(main, "project_conversation_adapter", side_effect=fake_adapter):
-            failed = self.client.post(failed_endpoint, json={"text": "这轮应失败", "request_id": request_id})
-            completed = self.client.post(completed_endpoint, json={"text": "这轮应完成", "request_id": request_id})
+            failed = self.client.get(f'{failed_endpoint}/{request_id}')
+            completed = self.client.get(f'{completed_endpoint}/{request_id}')
             self.assertEqual(failed.status_code, 200, failed.text)
             self.assertEqual(completed.status_code, 200, completed.text)
             failed_result = self._wait_for_task(failed_endpoint, request_id)

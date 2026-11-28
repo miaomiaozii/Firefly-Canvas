@@ -1,4 +1,4 @@
-"""逐节点可用性浏览器测试：创建 7 种节点 → 连线 → 传参 → 持久化。"""
+"""逐节点浏览器测试：创建 6 种节点、加载旧对话节点、连线、传参与持久化。"""
 from __future__ import annotations
 import sys as _bootstrap_sys
 from pathlib import Path as _bootstrap_Path
@@ -31,6 +31,12 @@ def seed_store(store: ProjectStore) -> str:
         [
             {"op": "upsert_node", "node": {"id": "seed-image", "type": "smart-image", "x": 20, "y": 120, "w": 180, "h": 140, "title": 'Seed', "images": []}},
             {"op": "upsert_node", "node": {"id": "seed-prompt", "type": "smart-prompt", "x": 20, "y": 330, "w": 316, "h": 240, "text": 'seed prompt'}},
+            {"op": "upsert_node", "node": {
+                "id": "seed-legacy-conversation", "type": "smart-conversation", "x": 240, "y": 120,
+                "w": 300, "h": 300,
+                "messages": [{"id": "seed-legacy-turn", "role": "assistant", "status": "completed",
+                              "text": "合成的旧对话记录", "created_at": 1}],
+            }},
         ],
         base_revision=0,
     )
@@ -55,7 +61,7 @@ def launch(browser: Path, server, viewport: tuple[int, int], project_id: str):
     process = browser_popen([
         str(browser), '--headless=new', '--disable-gpu', '--disable-background-networking',
         '--disable-component-update', '--disable-extensions', '--no-first-run',
-        '--no-default-browser-check', '--hide-scrollbars', f'--window-size={width},{height}',
+        '--no-default-browser-check', '--hide-scrollbars', *harness.OFFLINE_BROWSER_ARGS, f'--window-size={width},{height}',
         f'--user-data-dir={profile}', url,
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
     try:

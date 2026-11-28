@@ -150,12 +150,6 @@ def upstream_message_from_record(item):
         return {'role': role, 'content': content}
     return {'role': role, 'content': item.get('content', '')}
 
-async def finalize_visible_project_conversation_terminal(project_id: str, node_id: str, request_id: str) -> None:
-    """Make terminal API visibility include all recovery-state cleanup."""
-    forget_project_conversation_task(project_id, node_id, request_id)
-    forget_project_conversation_ready_result(project_id, node_id, request_id)
-    await asyncio.to_thread(_svc._main('forget_project_conversation_durable'), project_id, node_id, request_id)
-
 def conversation_path(user_id, conversation_id):
     cleaned = re.sub('[^a-zA-Z0-9_-]', '', conversation_id or '')
     if not cleaned:
@@ -497,47 +491,6 @@ async def build_chat_text_reply(payload, conversation):
     raw_data = raw if isinstance(raw, dict) else {}
     content = chat_text_from_raw(raw, fmt).strip()
     return {'id': uuid.uuid4().hex, 'role': 'assistant', 'content': content or '接口返回了空回复。', 'created_at': _svc._main('now_ms')(), 'model': model, 'raw_usage': raw_data.get('usage') if isinstance(raw_data, dict) else None}
-
-async def persist_project_conversation_pending(project_id: str, node_id: str, user_message: Dict[str, Any], *, node_adapter: Optional[Dict[str, str]]=None, enforce_admission: bool=False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    request_id = str(user_message.get('request_id') or '')
-    for _attempt in range(8):
-        try:
-
-            def persist_once():
-                with PROJECT_CONVERSATION_ADMISSION_LOCK if enforce_admission else nullcontext():
-                    with project_lifecycle_lock(str(project_id)):
-                        opened = _svc._main('project_store_call')('open_project', project_id)
-                        current_canvas = opened['canvas']
-                        conversation = conversation_node_by_id(current_canvas, node_id)
-                        if not isinstance(conversation, dict) or conversation.get('type') != NODE_TYPE_CONVERSATION:
-                            raise HTTPException(status_code=400, detail='目标节点不是对话节点')
-                        existing = conversation_task_snapshot(current_canvas, node_id, request_id)
-                        if existing:
-                            return (current_canvas, existing)
-                        if enforce_admission:
-                            runner = _svc._main('PROJECT_CONVERSATION_RUNNER')
-                            if runner is not None:
-                                pending_keys = _svc._main('conversation_pending_task_keys')(project_id, canvas=current_canvas, include_all_projects=True)
-                                admission_error = runner.admission_error(project_id, node_id, request_id, canvas=current_canvas, pending_keys=pending_keys)
-                                if admission_error:
-                                    raise HTTPException(status_code=429, detail=admission_error)
-                        updated_node = copy.deepcopy(conversation)
-                        messages = [item for item in updated_node.get('messages') or [] if isinstance(item, dict)]
-                        updated_node['messages'] = (messages + [copy.deepcopy(user_message)])[-500:]
-                        if node_adapter:
-                            updated_node['conversation_adapter'] = copy.deepcopy(node_adapter)
-                        _svc._main('project_store_call')('apply_mutations', project_id, [{'op': 'upsert_node', 'node': updated_node}], base_revision=int(current_canvas.get('revision') or 0))
-                        _svc._main('project_store_call')('flush', project_id)
-                        saved = _svc._main('project_store_call')('open_project', project_id)
-                        snapshot = conversation_task_snapshot(saved['canvas'], node_id, request_id)
-                        if not snapshot:
-                            raise ProjectStoreError('对话任务登记后无法读取')
-                        return (saved['canvas'], snapshot)
-            return await asyncio.to_thread(persist_once)
-        except RevisionConflict:
-            continue
-    raise HTTPException(status_code=409, detail='项目持续被修改，对话任务尚未登记')
-
 
 # Generation imports this helper directly; chat keeps its existing reference adapter.
 __all__ = [name for name in globals() if not name.startswith('_') and name != 'gemini_generation_reference_part']

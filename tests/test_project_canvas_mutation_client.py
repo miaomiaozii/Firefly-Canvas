@@ -491,45 +491,6 @@ console.log(JSON.stringify({{ignored:result.ignored, revision:result.canvas.revi
         self.assertEqual(payload["revision"], 3)
         self.assertEqual([item["text"] for item in payload["messages"]], ["A", "B"])
 
-    def test_conversation_post_waits_for_canvas_flush_and_uses_latest_connections(self):
-        script = f"""
-const {{requestAfterProjectCanvasFlush}} = require({json.dumps(str(MUTATION_CLIENT))});
-let serverCanvas = {{nodes:[], connections:[]}};
-let localCanvas = {{nodes:[{{id:'conversation-new', type:'smart-conversation'}}], connections:[]}};
-const observed = [];
-const send = async () => requestAfterProjectCanvasFlush({{
-  flush:async () => {{ serverCanvas = JSON.parse(JSON.stringify(localCanvas)); return true; }},
-  request:async () => {{
-    const conversation = serverCanvas.nodes.find(node => node.id === 'conversation-new');
-    const sourceIds = serverCanvas.connections.filter(edge => edge.to === 'conversation-new').map(edge => edge.from);
-    observed.push({{conversation:Boolean(conversation), sourceIds}});
-    return {{ok:true}};
-  }}
-}});
-await send();
-localCanvas = {{...localCanvas,
-  nodes:[...localCanvas.nodes, {{id:'image-new', type:'smart-image', images:[{{asset_id:'asset-new'}}]}}],
-  connections:[{{id:'edge-new', from:'image-new', to:'conversation-new', kind:'input'}}]
-}};
-await send();
-let failedPostCalls = 0;
-let failed = false;
-try {{
-  await requestAfterProjectCanvasFlush({{
-    flush:async () => false,
-    request:async () => {{ failedPostCalls += 1; }}
-  }});
-}} catch(error) {{ failed = true; }}
-console.log(JSON.stringify({{observed, failed, failedPostCalls}}));
-"""
-        payload = self.run_node(f"(async()=>{{{script}}})().catch(error=>{{console.error(error);process.exit(1)}})")
-        self.assertEqual(payload["observed"], [
-            {"conversation": True, "sourceIds": []},
-            {"conversation": True, "sourceIds": ["image-new"]},
-        ])
-        self.assertTrue(payload["failed"])
-        self.assertEqual(payload["failedPostCalls"], 0)
-
     def test_accepted_mutations_use_explicit_flush_confirmation_before_reporting_saved(self):
         script = f"""
 const {{flushProjectCanvasMutations}} = require({json.dumps(str(MUTATION_CLIENT))});

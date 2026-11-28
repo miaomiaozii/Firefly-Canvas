@@ -126,6 +126,10 @@
 | 0013 | 生成历史使用避让缩略图的底部抽屉 | 可折叠调高的历史抽屉 |
 | 0014 | 生成输出项拥有独立身份 | 输出项/记录/任务/原件独立，删除单项不级联 |
 
+## 旧对话卡（#520、#523）
+
+`tests/conversation_browser.py` 的 `browser-tracer` 从合成的已保存历史验证旧卡只读、媒体、Dock 及提示词提取。禁止新发送不等于停掉已有任务：`tests/test_conversation_ownership_392.py` 与 `tests/test_conversation_nodes.py` 通过生产挂载的状态 GET 验证历史回执恢复，不经过旧的发送受理接口。
+
 ## 画布前端模块地图（#154 渐进拆分）
 
 画布前端是 classic `<script>`（非 ES module），按 `static/smart-canvas.html` 的 `<script src>` 顺序加载，

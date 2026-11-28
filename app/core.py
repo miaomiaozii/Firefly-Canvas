@@ -67,7 +67,7 @@ from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import HTTPConnection
-from pydantic import BaseModel, Field, StrictBool, model_validator
+from pydantic import BaseModel, Field
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
 from firefly_generation import ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_soon_gemini_native_image_model, normalize_image_model_capabilities, normalize_video_model_capabilities, route_image_generation, route_video_generation
 from local_edit import as_rgba, composite_preserve, composite_rect, encode_png, rasterize_preserve_mask, selection_json
@@ -88,7 +88,6 @@ PROJECT_VIDEO_GENERATION_ORPHANS: Dict[str, set[str]] = {}
 PROJECT_CONVERSATION_TASKS: Dict[Tuple[str, str, str], asyncio.Future] = {}
 PROJECT_CONVERSATION_READY_RESULTS: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 PROJECT_CONVERSATION_TASKS_LOCK = Lock()
-PROJECT_CONVERSATION_ADMISSION_LOCK = Lock()
 PROJECT_CONVERSATION_MAX_VIDEO_REFERENCES = 3
 PROJECT_CONVERSATION_MAX_AUDIO_REFERENCES = 3
 PROJECT_IMAGE_GENERATION_MAX_PENDING = 32
@@ -1385,27 +1384,6 @@ class ProjectLocalEditRequest(BaseModel):
     feather_radius: float = Field(default=0, ge=0, le=256)
     result_node_id: str = Field(min_length=1, max_length=200)
     base_revision: int = Field(ge=0)
-
-class ProjectConversationMessageRequest(BaseModel):
-    @model_validator(mode='before')
-    @classmethod
-    def reject_server_owned_fields(cls, value):
-        # Other legacy extras (e.g. references) remain ignored, not forbidden.
-        reserved = {'createdBy', 'agentNodeId', 'userTouchedAt', 'promptEditedByUser',
-                    'created_at', 'updated_at', 'createdAt', 'updatedAt',
-                    'created_by', 'agent_node_id', 'user_touched_at', 'prompt_edited_by_user'}
-        if isinstance(value, dict) and reserved.intersection(value):
-            from app.services.agent_errors import agent_error
-            raise agent_error(400, 'INVALID_ARGUMENT', '归属、人工时间和提示词标志由服务端维护', '移除这些字段，仅使用 user_edit 标记原始人工意图。')
-        return value
-
-    user_edit: StrictBool = False
-    text: str = Field(min_length=1, max_length=LLM_MESSAGE_MAX_LENGTH)
-    request_id: str = Field(default='', max_length=200)
-    provider: Optional[str] = Field(default=None, max_length=80)
-    model: Optional[str] = Field(default=None, max_length=200)
-    ms_model: Optional[str] = Field(default=None, max_length=200)
-    system_prompt: Optional[str] = Field(default=None, max_length=12000)
 
 class ProjectHistoryDeleteRequest(BaseModel):
     history_id: str

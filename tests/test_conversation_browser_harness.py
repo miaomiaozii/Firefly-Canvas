@@ -177,6 +177,19 @@ class ConversationBrowserHarnessTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload, {"from": "fixture-app"})
 
+    def test_conversation_traffic_is_observed_without_intercepting_asgi_response(self):
+        path = "/api/project-library/project-1/conversation/node-1/messages"
+        for method, suffix in (("POST", ""), ("GET", "/request-1")):
+            request = urllib.request.Request(self.server.base_url + path + suffix, method=method)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=3)
+            self.assertEqual(caught.exception.code, 404)
+            self.assertEqual(caught.exception.read(), b"not found")
+        self.assertEqual(self.server.conversation_requests, [
+            {"method": "POST", "path": path},
+            {"method": "GET", "path": path + "/request-1"},
+        ])
+
     def test_extraction_menu_keyboard_contract_is_present_in_product_script(self):
         source = (ROOT / "static" / "js" / "smart-canvas.js").read_text(encoding="utf-8")
         client = (ROOT / "tests" / "conversation_browser_client.js").read_text(encoding="utf-8")
@@ -217,6 +230,17 @@ class ConversationBrowserHarnessTests(unittest.TestCase):
         self.assertEqual(video[8:12], b"AVI ")
         with wave.open(io.BytesIO(Path(records["audio"]["path"]).read_bytes()), "rb") as stream:
             self.assertEqual((stream.getnchannels(), stream.getsampwidth(), stream.getframerate()), (1, 2, 8_000))
+
+    def test_tracer_seed_has_completed_history_and_no_pending_admission(self):
+        fixture = seed_store(self.store)
+        canvas = self.store.open_project(fixture["project_id"])["canvas"]
+        node = next(node for node in canvas["nodes"] if node["id"] == "conversation-1")
+        self.assertEqual(node["type"], "smart-conversation")
+        self.assertEqual([(message["role"], message["status"]) for message in node["messages"]], [
+            ("user", "completed"), ("assistant", "completed"),
+        ])
+        self.assertIn(fixture["selected_text"], node["messages"][1]["text"])
+        self.assertNotEqual(fixture["selected_text"], node["messages"][1]["text"])
 
     def test_duplicate_final_result_is_recorded_once(self):
         payload = {"kind": "final", "result_id": "result-1", "pass": False}
