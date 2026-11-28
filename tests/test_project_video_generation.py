@@ -805,6 +805,72 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         self.assertEqual(task["status"], "succeeded", task)
         fake_generate.assert_awaited_once()
 
+    def test_video_preflight_captures_compatibility_at_each_prefix_after_schema_await(self):
+        from app import services as svc
+        from app.routers import api_project_library as router
+        from app.services import generation
+
+        provider = {
+            "id": "runninghub", "protocol": "runninghub", "wallet_api_key": "fake-key",
+            "video_models": ["configured"], "video_model_capabilities": {"configured": {
+                "adapter_schema": {"endpoint": "fixture/configured"},
+            }},
+        }
+        remote_provider = {**provider, "video_models": ["remote"], "video_model_capabilities": {}}
+        request = router.project_video_request(main.ProjectVideoGenerationRequest(**self.payload(
+            size="", width=None, height=None, quality="auto", seed=None, camera_fixed=False,
+        )))
+        references = []
+        compatibility_name = "project_video_adapter_incompatible_parameters"
+
+        for entry, schema_owner in ((router, router), (generation, main)):
+            with self.subTest(entry=entry.__name__):
+                captured = []
+                invoked = []
+
+                def original(req, candidate, model, *, references):
+                    invoked.append(("original", model))
+                    return ["adapter_schema"]
+
+                def replacement(req, candidate, model, *, references):
+                    invoked.append(("replacement", model))
+                    return ["adapter_schema"]
+
+                def wrong_owner(*args, **kwargs):
+                    self.fail("captured compatibility from the wrong owner")
+
+                def route_prefix(req, providers, *, model, adapter_incompatible_parameters):
+                    candidate = providers[-1]
+                    candidate_model = candidate["video_models"][0]
+                    captured.append(adapter_incompatible_parameters)
+                    adapter_incompatible_parameters(req, candidate, candidate_model)
+                    raise main.ModelRoutingError("fixture blocks this prefix")
+
+                async def run_preflight():
+                    async def lookup_remote(candidate, model):
+                        await asyncio.sleep(0)
+                        self.assertEqual(model, "remote")
+                        self.assertEqual(invoked, [("original", "configured")])
+                        self.assertIs(captured[0].func, original)
+                        setattr(entry, compatibility_name, replacement)
+                        self.assertEqual(captured[0](request, provider, "configured"), ["adapter_schema"])
+                        return {"endpoint": "fixture/remote", "params": []}
+
+                    with patch.object(entry, compatibility_name, original), patch.object(
+                        main, compatibility_name, wrong_owner,
+                    ), patch.object(svc, compatibility_name, wrong_owner), patch.object(
+                        schema_owner, "runninghub_model_definition", lookup_remote,
+                    ), patch.object(main, "route_video_generation", route_prefix):
+                        return await entry.preflight_project_video_providers(request, references, [provider, remote_provider])
+
+                snapshots = asyncio.run(run_preflight())
+                self.assertEqual(invoked, [("original", "configured"), ("original", "configured"), ("replacement", "remote")])
+                self.assertEqual([callback.func for callback in captured], [original, replacement])
+                for callback in captured:
+                    self.assertIs(callback.keywords["references"], references)
+                self.assertEqual(snapshots[1]["_runninghub_video_model_definitions"]["remote"]["endpoint"], "fixture/remote")
+                self.assertNotIn("_runninghub_video_model_definitions", remote_provider)
+
     def test_video_preflights_and_execution_share_live_api_root(self):
         from app import services as svc
         from app.routers import api_project_library as router

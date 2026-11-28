@@ -34,6 +34,7 @@ from app.services.canvas_viewport import invalidate_project
 from app.services.misc import run_routed_image_candidate
 from app.services.project_image_tools import ImageToolError, MAX_BATCH_BYTES, MAX_IMAGE_BYTES, render_image
 from app.services.generation import (
+    _preflight_project_video_candidates,
     open_reference_preparation as _open_reference_preparation,
     project_video_candidate_execution_incompatible_parameters,
     project_video_candidate_inline_reference_kinds,
@@ -2513,49 +2514,12 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
 
 
 async def preflight_project_video_providers(request: VideoGenerationRequest, references: List[Dict[str, Any]], providers: List[Dict[str, Any]], *, provider_id: str='', model: str='') -> List[Dict[str, Any]]:
-    """Resolve candidate execution blockers before routing can register a task."""
-    snapshots = copy.deepcopy(list(providers or []))
-    pinned_provider = str(provider_id or '').strip().lower()
-    pinned_model = str(model or '').strip()
-    for provider_index, provider in enumerate(snapshots):
-        current_provider_id = str(provider.get('id') or '').strip().lower()
-        if not provider.get('enabled', True) or (pinned_provider and current_provider_id != pinned_provider):
-            continue
-        remote_schema_failed = False
-        for current_model in provider.get('video_models') or []:
-            current_model = str(current_model or '').strip()
-            if not current_model or (pinned_model and current_model != pinned_model):
-                continue
-            payload = project_canvas_video_payload(request, current_provider_id, current_model, references)
-            execution_incompatible = project_video_candidate_execution_incompatible_parameters(provider, current_model, references)
-            project_video_mark_candidate_incompatible(provider, current_model, execution_incompatible)
-            if video_adapter_incompatible_parameters(payload, provider) or execution_incompatible:
-                continue
-            if not is_runninghub_provider(provider):
-                continue
-            configured = runninghub_configured_video_model_definition(provider, current_model)
-            if configured is not None:
-                definition = configured
-            elif remote_schema_failed:
-                project_video_mark_candidate_incompatible(provider, current_model, ['adapter_schema'])
-                continue
-            else:
-                try:
-                    definition = await runninghub_model_definition(provider, current_model)
-                except (HTTPException, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
-                    remote_schema_failed = True
-                    project_video_mark_candidate_incompatible(provider, current_model, ['adapter_schema'])
-                    continue
-            provider.setdefault('_runninghub_video_model_definitions', {})[current_model] = copy.deepcopy(definition)
-        provider.pop('_runninghub_model_registry', None)
-        if not pinned_provider:
-            try:
-                _app_main.route_video_generation(request, snapshots[:provider_index + 1], model=pinned_model, adapter_incompatible_parameters=functools.partial(project_video_adapter_incompatible_parameters, references=references))
-            except ModelRoutingError:
-                pass
-            else:
-                return snapshots
-    return snapshots
+    def resolve(name):
+        if name == 'route_video_generation':
+            return _app_main.route_video_generation
+        return globals()[name]
+
+    return await _preflight_project_video_candidates(request, references, providers, provider_id=provider_id, model=model, resolve=resolve)
 
 def project_video_adapter_incompatible_parameters(request: VideoGenerationRequest, provider: Mapping[str, Any], model: str, *, references: List[Dict[str, Any]]) -> List[str]:
     """Evaluate the real adapter and resolved project references before registration."""

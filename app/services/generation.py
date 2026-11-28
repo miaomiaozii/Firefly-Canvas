@@ -1283,8 +1283,18 @@ async def execute_project_video_generation(project_id: str, request_snapshot: Vi
         PROJECT_MEDIA_ADAPTER_PROJECT.reset(scope_token)
 
 async def preflight_project_video_providers(request: VideoGenerationRequest, references: List[Dict[str, Any]], providers: List[Dict[str, Any]], *, provider_id: str='', model: str='') -> List[Dict[str, Any]]:
-    """Resolve candidate execution blockers before routing can register a task."""
-    snapshots = copy.deepcopy(list(providers or []))
+    def resolve(name):
+        if name in {'project_video_candidate_execution_incompatible_parameters', 'video_adapter_incompatible_parameters',
+                    'runninghub_model_definition', 'route_video_generation'}:
+            return _svc._main(name)
+        return globals()[name]
+
+    return await _preflight_project_video_candidates(request, references, providers, provider_id=provider_id, model=model, resolve=resolve)
+
+
+async def _preflight_project_video_candidates(request, references, providers, *, provider_id, model, resolve):
+    # Resolve each call at its original point: registry lookup can suspend before the next partial is captured (#518).
+    snapshots = resolve('copy').deepcopy(list(providers or []))
     pinned_provider = str(provider_id or '').strip().lower()
     pinned_model = str(model or '').strip()
     for provider_index, provider in enumerate(snapshots):
@@ -1296,32 +1306,37 @@ async def preflight_project_video_providers(request: VideoGenerationRequest, ref
             current_model = str(current_model or '').strip()
             if not current_model or (pinned_model and current_model != pinned_model):
                 continue
-            payload = project_canvas_video_payload(request, current_provider_id, current_model, references)
-            execution_incompatible = _svc._main('project_video_candidate_execution_incompatible_parameters')(provider, current_model, references)
-            project_video_mark_candidate_incompatible(provider, current_model, execution_incompatible)
-            if _svc._main('video_adapter_incompatible_parameters')(payload, provider) or execution_incompatible:
+            payload = resolve('project_canvas_video_payload')(request, current_provider_id, current_model, references)
+            execution_incompatible = resolve('project_video_candidate_execution_incompatible_parameters')(provider, current_model, references)
+            resolve('project_video_mark_candidate_incompatible')(provider, current_model, execution_incompatible)
+            if resolve('video_adapter_incompatible_parameters')(payload, provider) or execution_incompatible:
                 continue
-            if not is_runninghub_provider(provider):
+            if not resolve('is_runninghub_provider')(provider):
                 continue
-            configured = runninghub_configured_video_model_definition(provider, current_model)
+            configured = resolve('runninghub_configured_video_model_definition')(provider, current_model)
             if configured is not None:
                 definition = configured
             elif remote_schema_failed:
-                project_video_mark_candidate_incompatible(provider, current_model, ['adapter_schema'])
+                resolve('project_video_mark_candidate_incompatible')(provider, current_model, ['adapter_schema'])
                 continue
             else:
                 try:
-                    definition = await _svc._main('runninghub_model_definition')(provider, current_model)
-                except (HTTPException, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+                    definition = await resolve('runninghub_model_definition')(provider, current_model)
+                except (resolve('HTTPException'), resolve('httpx').HTTPError, OSError, ValueError, KeyError, TypeError):
                     remote_schema_failed = True
-                    project_video_mark_candidate_incompatible(provider, current_model, ['adapter_schema'])
+                    resolve('project_video_mark_candidate_incompatible')(provider, current_model, ['adapter_schema'])
                     continue
-            provider.setdefault('_runninghub_video_model_definitions', {})[current_model] = copy.deepcopy(definition)
+            provider.setdefault('_runninghub_video_model_definitions', {})[current_model] = resolve('copy').deepcopy(definition)
         provider.pop('_runninghub_model_registry', None)
         if not pinned_provider:
             try:
-                _svc._main('route_video_generation')(request, snapshots[:provider_index + 1], model=pinned_model, adapter_incompatible_parameters=functools.partial(project_video_adapter_incompatible_parameters, references=references))
-            except ModelRoutingError:
+                resolve('route_video_generation')(
+                    request, snapshots[:provider_index + 1], model=pinned_model,
+                    adapter_incompatible_parameters=resolve('functools').partial(
+                        resolve('project_video_adapter_incompatible_parameters'), references=references,
+                    ),
+                )
+            except resolve('ModelRoutingError'):
                 pass
             else:
                 return snapshots
