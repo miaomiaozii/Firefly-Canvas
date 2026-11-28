@@ -304,7 +304,9 @@ class ConversationBrowserServer:
         self.lifespan_error = None
         self.lifespan_future = None
         self.conversation_requests: list[dict[str, str]] = []
-        # Resolve the default at construction so shared suites can override the module-level client.
+        # 三种语义：显式 Path→用之；显式 None→禁用注入（test 覆盖）；未传→构造时读
+        # harness.CLIENT_SCRIPT 模块属性（agent/canvas/local-edit 等 10+ 旧套件的注入机制，
+        # 3377b2b 误把默认参数绑死导致它们静默跑错 client）。
         self.client_script = CLIENT_SCRIPT if client_script is _CLIENT_SCRIPT_UNSET else client_script
         owner = self
         if self.client_script is not None and not self.client_script.is_file():
