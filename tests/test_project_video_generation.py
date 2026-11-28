@@ -805,6 +805,87 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         self.assertEqual(task["status"], "succeeded", task)
         fake_generate.assert_awaited_once()
 
+    def test_unified_proxy_with_audio_is_rejected_before_registration_and_auto_skips_it(self):
+        project = self.store.create_project("统一协议音频参考")
+        self.add_result_node(project)
+        audio = self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00\x00", "reference.mp3", "audio/mpeg")
+        unified_model = "doubao-seedance-2-0-260128"
+        fallback_model = "generic-fallback-video"
+        capabilities = {"min_duration": 1, "max_duration": 60, "max_audio_references": 1}
+        providers = [
+            {"id": "volcengine", "protocol": "volcengine", "base_url": "https://proxy.example.invalid/v1",
+             "video_models": [unified_model], "video_model_capabilities": {unified_model: capabilities}},
+            {"id": "fallback", "protocol": "openai", "base_url": "https://fallback.example.invalid/v1",
+             "video_models": [fallback_model], "video_model_capabilities": {fallback_model: capabilities}},
+        ]
+        request = self.payload(size="", width=None, height=None, resolution="", aspect_ratio="", quality="auto",
+                               seed=None, camera_fixed=False, audio_reference_asset_ids=[audio["asset_id"]])
+        endpoint = f"/api/project-library/{project['id']}/video-generation-tasks"
+        before = self.store.open_project(project["id"])["canvas"]
+        generate = AsyncMock(return_value=(
+            [{"type": "b64", "value": base64.b64encode(small_structural_mp4()).decode("ascii"), "mime_type": "video/mp4"}],
+            {"id": "offline-task"},
+        ))
+        with patch.object(main, "load_api_providers", return_value=providers), patch.object(main, "generate_project_video", generate):
+            manual = self.client.post(endpoint, json={**request, "routing_mode": "manual", "provider_id": "volcengine", "model": unified_model})
+            self.assertEqual(manual.status_code, 400, manual.text)
+            self.assertEqual(manual.json()["detail"]["incompatible_parameters"], ["audio_reference"])
+            self.assertEqual(self.store.open_project(project["id"])["canvas"], before)
+            with main.CANVAS_TASK_LOCK:
+                self.assertFalse(any(task.get("project_id") == project["id"] for task in main.CANVAS_TASKS.values()))
+            generate.assert_not_awaited()
+
+            automatic = self.client.post(endpoint, json=request)
+            self.assertEqual(automatic.status_code, 202, automatic.text)
+            self.assertEqual(automatic.json()["route"]["provider_id"], "fallback")
+            self.assertEqual(self.wait_for_task(automatic.json()["task_id"])["status"], "succeeded")
+            generate.assert_awaited_once()
+
+    def test_unified_wire_rejects_audio_before_client_and_preserves_other_wire_formats(self):
+        audio = "data:audio/wav;base64,UklGRg=="
+        upstream = []
+
+        async def respond_video_525(request):
+            upstream.append(json.loads(request.content))
+            return httpx.Response(200, json={"videos": ["https://cdn.example.invalid/result.mp4"]})
+
+        client_type = httpx.AsyncClient
+
+        def offline_video_client_525(*args, **kwargs):
+            return client_type(transport=httpx.MockTransport(respond_video_525))
+
+        proxy = {"id": "volcengine", "protocol": "volcengine", "base_url": "https://proxy.example.invalid/v1"}
+        unified_model = "doubao-seedance-2-0-260128"
+        with patch.object(main.httpx, "AsyncClient", side_effect=offline_video_client_525) as factory, patch.object(
+            main, "save_remote_video_to_output", AsyncMock(return_value="/output/result.mp4")
+        ):
+            for model in (unified_model, "veo3.1-fast", "wan2.6", "grok-video", "minimax-hailuo-02", "sora-2", ""):
+                with self.subTest(model=model):
+                    payload = main.CanvasVideoRequest(prompt="测试", model=model, audios=[audio])
+                    self.assertIn("audio_reference", main.video_adapter_incompatible_parameters(payload, proxy))
+                    with self.assertRaises(main.HTTPException) as error:
+                        asyncio.run(main.execute_canvas_video(payload, proxy))
+                    self.assertEqual(error.exception.status_code, 400)
+                    self.assertIn("移除音频", error.exception.detail["message"])
+            factory.assert_not_called()
+            self.assertEqual(upstream, [])
+
+            result = asyncio.run(main.execute_canvas_video(main.CanvasVideoRequest(prompt="测试", model=unified_model), proxy))
+            self.assertEqual(result["videos"], ["/output/result.mp4"])
+            self.assertNotIn("audios", upstream[-1])
+
+            native = {**proxy, "base_url": "https://native.example.invalid"}
+            native_payload = main.CanvasVideoRequest(prompt="测试", model=unified_model, multimodal=True, audios=[audio])
+            with patch("app.services.probe_local_audio_duration_seconds", return_value=3.0):
+                asyncio.run(main.execute_canvas_video(native_payload, native))
+            self.assertIn({"type": "audio_url", "audio_url": {"url": audio}, "role": "reference_audio"}, upstream[-1]["content"])
+
+            generic = {"id": "generic", "protocol": "openai", "base_url": "https://generic.example.invalid/v1",
+                       "video_models": ["generic-video"]}
+            generic_payload = main.CanvasVideoRequest(prompt="测试", model="generic-video", audios=[audio])
+            asyncio.run(main.execute_canvas_video(generic_payload, generic))
+            self.assertEqual(upstream[-1]["audios"], [audio])
+
     def test_text_image_and_multimodal_video_are_project_owned_and_previewable(self):
         project = self.store.create_project("在线视频")
         self.add_result_node(project)

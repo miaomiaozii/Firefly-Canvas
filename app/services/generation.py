@@ -3714,7 +3714,7 @@ def project_video_candidate_execution_incompatible_parameters(provider: Mapping[
     return incompatible
 
 def video_adapter_incompatible_parameters(payload: CanvasVideoRequest, provider: Mapping[str, Any]) -> List[str]:
-    """Return parameters a specialized video adapter would drop, clamp, or truncate."""
+    """Return parameters the selected video adapter cannot preserve."""
     incompatible: List[str] = []
 
     def add(name: str) -> None:
@@ -3748,9 +3748,14 @@ def video_adapter_incompatible_parameters(payload: CanvasVideoRequest, provider:
     is_lingjing = is_lingjing_provider(provider)
     is_agnes = is_agnes_provider(provider, payload.model)
     specialized = is_runninghub or is_apimart or is_volcengine_direct or is_yuli or is_lingjing or is_agnes
-    if (not specialized) and 'protocol' in incompatible:
-        return incompatible
     if not specialized:
+        if audio_count and 'protocol' not in incompatible:
+            requested_model = (payload.model or 'veo3-fast').strip()
+            # The unified wire format has no verified audio-reference field (#525).
+            if (_svc._main('is_unified_format_video_model')(requested_model)
+                    and not _svc._main('is_kling_model')(requested_model)
+                    and not is_soon_openrouter_video_model(provider, requested_model)):
+                add('audio_reference')
         return incompatible
     if quality != 'auto':
         add('quality')
@@ -3951,7 +3956,10 @@ def video_adapter_incompatible_parameters(payload: CanvasVideoRequest, provider:
 async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[str, Any], on_provider_task=None):
     incompatible = video_adapter_incompatible_parameters(payload, provider)
     if incompatible:
-        raise HTTPException(status_code=400, detail={'code': 'unsupported_video_adapter_parameters', 'message': str(provider.get('name') or provider['id']) + ' 不支持请求的参数'})
+        message = str(provider.get('name') or provider['id']) + ' 不支持请求的参数'
+        if 'audio_reference' in incompatible:
+            message = '该模型或接口不支持音频参考，请移除音频后重试。'
+        raise HTTPException(status_code=400, detail={'code': 'unsupported_video_adapter_parameters', 'message': message})
     adapter_label, adapter_ready = _svc._main('video_adapter_label')(payload.model, provider)
     if not adapter_ready:
         raise HTTPException(status_code=400, detail=f"模型 {payload.model} 未适配（{adapter_label}）。可用适配器：官方-可灵/火山/RunningHub、中转站统一格式(veo3.1/wan 等)、OpenAI 兼容。请先在 API 设置中更换为已适配模型。")

@@ -74,6 +74,7 @@ ROUTED_PARAMETER_NAMES = (
     "image_reference_count",
     "video_reference_count",
     "audio_reference_count",
+    "audio_reference",
     "seed",
     "enhance_prompt",
     "enable_upsample",
