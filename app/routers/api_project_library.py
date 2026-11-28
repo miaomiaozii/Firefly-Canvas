@@ -58,7 +58,7 @@ from app.routers import api_image_task_query as _api_image_task_query
 _from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'copy_project_media_to_global_library', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
 import app.services as _svc
 from app.services.agents import _has_active_project_conversation
-from app.services.media import build_project_media_preview
+from app.services.media import build_project_media_preview, reserve_project_media_import as _reserve_media_import
 from app.services.providers import load_upstream_direct
 from app.services.upstream_http import create_upstream_async_client as _create_upstream_async_client
 for _nm in _from_main_names:
@@ -2584,26 +2584,12 @@ def project_media_source_path(source_url: str) -> Optional[str]:
     return None
 
 def reserve_project_media_import(project_id: str, source_key: str):
-    with project_lifecycle_lock(project_id):
-        _app_main.project_store_call('open_project', project_id)
-        executor = ensure_project_media_import_executor()
-        with PROJECT_MEDIA_IMPORT_TASKS_LOCK:
-            cutoff = _app_main.now_ms() - 60 * 60 * 1000
-            for stale_id in [key for key, value in PROJECT_MEDIA_IMPORT_TASKS.items() if value.get('status') in {'completed', 'failed'} and int(value.get('updated_at') or 0) < cutoff]:
-                PROJECT_MEDIA_IMPORT_TASKS.pop(stale_id, None)
-                PROJECT_MEDIA_IMPORT_FUTURES.pop(stale_id, None)
-            duplicate = next((value for value in PROJECT_MEDIA_IMPORT_TASKS.values() if value.get('project_id') == project_id and value.get('source_key') == source_key and (value.get('status') == 'pending')), None)
-            if duplicate is not None:
-                return (executor, duplicate, False)
-            pending = [value for value in PROJECT_MEDIA_IMPORT_TASKS.values() if value.get('status') == 'pending']
-            if len(pending) >= PROJECT_MEDIA_IMPORT_MAX_PENDING:
-                raise HTTPException(status_code=429, detail='媒体导入队列已满，请稍后重试')
-            if sum((1 for value in pending if value.get('project_id') == project_id)) >= _app_main.PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT:
-                raise HTTPException(status_code=429, detail='当前项目的媒体导入队列已满')
-            task_id = uuid.uuid4().hex
-            task = {'id': task_id, 'project_id': project_id, 'source_key': source_key, 'status': 'pending', 'created_at': _app_main.now_ms(), 'updated_at': _app_main.now_ms()}
-            PROJECT_MEDIA_IMPORT_TASKS[task_id] = task
-            return (executor, task, True)
+    return _reserve_media_import(
+        project_id, source_key,
+        get_dispatch=lambda: _app_main.project_store_call,
+        get_clock=lambda: _app_main.now_ms,
+        get_project_cap=lambda: _app_main.PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT,
+    )
 
 @router.post('/api/project-library/{project_id}/media/import')
 async def import_project_media(project_id: str, payload: ProjectMediaImportRequest, request: Request):

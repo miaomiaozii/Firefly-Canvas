@@ -823,12 +823,19 @@ def video_submit_url_candidates(provider, base_url, model=''):
         return [f'{root}/v2/videos/generations', f'{root}/v1/videos/generations']
     return [f'{root}/v1/videos/generations', f'{root}/v2/videos/generations']
 
-def reserve_project_media_import(project_id: str, source_key: str):
+def reserve_project_media_import(project_id: str, source_key: str, *, get_dispatch=None, get_clock=None, get_project_cap=None):
+    # Resolve the owner at each existing call site; reservation does not pin the worker's Store.
+    if get_dispatch is None:
+        get_dispatch = lambda: _svc._main('project_store_call')
+    if get_clock is None:
+        get_clock = lambda: _svc._main('now_ms')
+    if get_project_cap is None:
+        get_project_cap = lambda: _svc._main('PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT')
     with project_lifecycle_lock(project_id):
-        _svc._main('project_store_call')('open_project', project_id)
+        get_dispatch()('open_project', project_id)
         executor = ensure_project_media_import_executor()
         with PROJECT_MEDIA_IMPORT_TASKS_LOCK:
-            cutoff = _svc._main('now_ms')() - 60 * 60 * 1000
+            cutoff = get_clock()() - 60 * 60 * 1000
             for stale_id in [key for key, value in PROJECT_MEDIA_IMPORT_TASKS.items() if value.get('status') in {'completed', 'failed'} and int(value.get('updated_at') or 0) < cutoff]:
                 PROJECT_MEDIA_IMPORT_TASKS.pop(stale_id, None)
                 PROJECT_MEDIA_IMPORT_FUTURES.pop(stale_id, None)
@@ -838,10 +845,10 @@ def reserve_project_media_import(project_id: str, source_key: str):
             pending = [value for value in PROJECT_MEDIA_IMPORT_TASKS.values() if value.get('status') == 'pending']
             if len(pending) >= PROJECT_MEDIA_IMPORT_MAX_PENDING:
                 raise HTTPException(status_code=429, detail='媒体导入队列已满，请稍后重试')
-            if sum((1 for value in pending if value.get('project_id') == project_id)) >= _svc._main('PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT'):
+            if sum((1 for value in pending if value.get('project_id') == project_id)) >= get_project_cap():
                 raise HTTPException(status_code=429, detail='当前项目的媒体导入队列已满')
             task_id = uuid.uuid4().hex
-            task = {'id': task_id, 'project_id': project_id, 'source_key': source_key, 'status': 'pending', 'created_at': _svc._main('now_ms')(), 'updated_at': _svc._main('now_ms')()}
+            task = {'id': task_id, 'project_id': project_id, 'source_key': source_key, 'status': 'pending', 'created_at': get_clock()(), 'updated_at': get_clock()()}
             PROJECT_MEDIA_IMPORT_TASKS[task_id] = task
             return (executor, task, True)
 
