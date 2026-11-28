@@ -1,8 +1,8 @@
 # #459：shell 调用内部 API 与生成 MCP 的研究归档
 
-**状态：PARTIAL。不能据本文关闭 #459。** 本文按已裁定的方案 A，仅将既有研究整理为一份 Markdown；不是新产品、实现决策或新实验。真实会话缺口频次、真实 Agent helper A/B、受限宿主的单命令放行与 loopback 连通性仍为 **NOT_RUN / UNKNOWN**。
+**状态：PARTIAL。不能据本文关闭 #459。** §2–§6.2 和 §8 保留方案 A 的历史归档；§6.3 增加本机 Firefly 日志的只读样本统计。全量真实会话缺口率、真实 Agent helper A/B、受限宿主的单命令放行与 loopback 连通性仍未验证。
 
-本轮只归档既有研究，解析原材料、计算 SHA256 并核对源码；没有在新 main 重跑研究 probe、研究生成器、历史类型检查或真实 Agent，没有启动研究服务、浏览器或联网采集。归档质量检查另列交付记录，不计入下述研究实证。Git 已核对 main 基线为 `d4f903d3d667263321bf1246aca1aac9dd5858aa`（#472）；本文不修改产品、宿主配置、领域文档、ADR 或导航。
+历史归档在 `d4f903d3d667263321bf1246aca1aac9dd5858aa`（#472）核对材料和源码；§6.3 的当前 REST 对照核对自 `abe0381861b5bdf4e00bf6d441212a3946876b33`，不用于倒推旧日志的部署版本。两轮均未启动模型或采集服务、未修改产品或宿主配置。归档质量检查另列交付记录，不计入研究实证。
 
 ## 1. 问题、硬约束与建议
 
@@ -204,6 +204,30 @@ E12/E13 的旧 #356 摘录只有 **1858 bytes**，有 3 个 user、3 个 assista
 5. 宿主先测无副作用正反例：允许命令 QA GET、非白名单程序、绝对路径/别名、shell 组合/替换/重定向、PowerShell 管道、跨项目与伪造头、非 loopback 地址。复用现有权限机制，不放行通用 wrapper、不改个人配置、不自造执行层；严格单命令策略若表达不了，就报告限制。
 6. 留存获准脱敏的真实 user turn、tool call/args/result、轮次关联、helper 版本/展示时点、确认/撤销事件、stdout/退出码及独立 QA 结果；原记录 ID 可回溯且不含凭据。真实宿主或花钱实验仍需单独批准。
 
+### 6.3 本机 Firefly 日志样本（2026-11-28，只读）
+
+只扫描 Firefly runtime 默认 Codex rollout 和项目目录的 `agent-events/*.jsonl`、节点 Pi `sessions/*.jsonl`。项目目录须同时存在 `project.json` 和 `canvas.json`（不读取它们的内容）；跳过重解析点和硬链接。采集器最多读 512 文件、每文件 64 MiB、每行 4 MiB；采集前后检查目录清单、文件身份、大小与修改时间。只在内存配对原始 ID、比较参数和识别固定错误分类；输出仅为固定标签与总数，不保存原始 ID、请求参数、路径、正文或会话转储。未读用户全局 CLI 会话或个人配置，未运行模型、探测网络或发 REST 请求。
+
+| 独立观察面 | 文件 / JSONL 行 | 保留的轮开始 | 配对记录及覆盖限制 |
+|---|---:|---:|---|
+| Firefly 宿主事件 | 10 / 8,943 | 24 个 `user_prompt` | 54 对工具 start/end：Codex 39、Pi 15；4 个文件首个 seq > 1，10 对调用无可见轮起点，15 个保留轮含配对调用 |
+| Pi 原生会话 | 22 / 268 | 32 条 user message | 35 对工具调用，分属 5 个有工具调用的保留轮；与宿主至少共享 1 个同项目同节点 call ID |
+| Codex 原生 rollout | 9 / 613 | 30 个 `task_started` | 30 对 shell 命名调用/结果；0 对同时字面包含 HTTP 客户端名与 Firefly loopback API URL；不证明没有动态构造的请求，也不证明这些调用属于同一批宿主轮 |
+
+宿主用文件内宿主类型、generation、call ID 配对；Pi 用单会话 call ID 配对。三组**不可相加**；轮开始也不是人工完整会话数。`isError=true` 为宿主 4/54（Codex 1、Pi 3）、Pi 原生 0/35；另外有 2 个宿主 `generate.wait` 回包报告任务 `failed`，虽非工具错误，也不是生成成功。判断其他调用时，“无显式错误”不等于已验证状态或画布效果。
+
+| 样本现象 | 观测分母和归类 | 当前 REST 对应与判断 |
+|---|---|---|
+| Codex 资源发现 | 宿主 39 对中 1 次 `list_mcp_resources` 报错，保留结果不足以确定错误码。它与选用资源发现而非工具发现相符，不计作缺失画布能力。 | Firefly 只实现 `tools/list`，不实现 MCP `resources/list/read`；无同语义资源路由。画布列表/详情已有下行所列 GET。 |
+| 多个任意节点详情 | Codex 宿主在 2/11 个有配对调用的保留轮读取多个不同节点（单轮最多 3 个）；Pi 原生为 1/5 轮（9 个不同节点）。均非工具错误，不合并成跨来源频率。 | `GET /api/projects/{project_id}/canvas/nodes/{node_id}` 每次一个；`GET /api/projects/{project_id}/canvas/nodes` 有列表投影，但没有按任意 ID 列表批读完整节点的参数。是可量化的调用开销候选，不是任务失败。 |
+| 对齐、分布、坐标写入 | Codex 宿主各 1 次 align/distribute 回报无移动，各跳过 2 项，均 `OTHER_AGENT`；9 次携带坐标的 `canvas.update_node` 均无显式错误。Pi 样本没有观察到携带坐标的更新。 | `POST /api/projects/{project_id}/canvas/{align,distribute}` 有明确资格校验；`PATCH /api/projects/{project_id}/canvas/nodes/{node_id}` 共享 core 支持几何。目前 Pi 执行器漏传几何/`runSettings` 是源码发现，不是这批历史失败。 |
+| 本地媒体导入 | Pi 宿主 2/15 对为 `media.upload(file_path)`，两次 `ASSET_NOT_FOUND`，不是本样本中可证实的 actor 缺失。 | `POST /api/projects/{project_id}/media/upload` 本来就有，按当前项目及配置根限制服务端路径。当前 Pi 的 `file_path` 分支未发送所需 `agent_node_id` 是另一个静态发现；不能从这两条旧回包归因到它。 |
+| 生成、等待与重复提交 | Pi 宿主 4 次 `generate.trigger` 中 1 次显式错误（未能可靠归因）；2 次 wait 回报 `failed`；另有 2 条 trigger 的已批准确认事件，但未与调用强行关联。4 个 trigger 中，1 次在不同的可见轮对前次报错的同节点再触发，另 1 次重复时至少一侧无保留轮起点且前次无显式错误。 | `POST /api/projects/{project_id}/generate/trigger` 是申请；`GET /api/projects/{project_id}/generate/tasks/{task_id}/wait`/不带 `/wait` 分别等待/查询；`POST /api/projects/{project_id}/generate/retry` 是独立、有确认和预算约束的重试。不能把 task failed 当成选错工具，也不能把跨轮再触发当成自动重试、同一任务重试或重复扣费。 |
+
+严格口径下，三组结构化工具记录均未观察到显式 `generate.retry`，也没有看到同一保留轮中，前一调用完成后紧邻的同工具、同参失败重提、待决重提或同节点改参纠错。这里的零只覆盖可配对、可判定且符合上述条件的记录；不覆盖日志截断、非相邻/跨宿主尝试、服务端内部重试或未记录的操作。没有验证正常 shell HTTP 是否可达、真实任务最终正确率或 helper 对选错/重试的影响。
+
+**优先验证建议：**先做只读批量详情的需求验证（3 个分开可见的多读轮），同时在同源 helper 中区分工具/资源发现，以及布局资格、媒体路径和任务结算。当前 Pi 两处执行映射有独立源码证据，宜另立离线转发回归；不是从样本频率推得的优先级。没有证据支持整体替换 MCP 或启用 shell。可复核的聚合脚本、只含计数的 JSON、两个合成自检及当前路由审计保留在外部 `D:/ff-qa/459-research/`（`aggregate_v2.py`、`local-aggregate-v2.json`、`local-aggregate-tests.log`、`current-source-review.md`）。
+
 ## 7. 建议的后续门槛与未完成项
 
 **一期仅建议**：先生成同源 helper/请求绑定，验证本项目 nodes、media.list、ops.list 等只读 shell 连通性；再考虑小范围节点/布局与 ops.undo。paid、媒体导入/删除、plan.apply、跨项目和维护功能不默认扩面。先过参数转发、项目边界、人工后续编辑撤销冲突、待决不重提及真实 helper 对照门，再由维护者决定是否实施。
@@ -211,7 +235,7 @@ E12/E13 的旧 #356 摘录只有 **1858 bytes**，有 3 个 user、3 个 assista
 | #459 要求 | 目前状态 |
 |---|---|
 | schema、工具映射与有限 ASGI 发现/拒绝 | 有 5ccb765 历史证据；不是新 main 或真实使用验收 |
-| 真实 Codex/Pi 缺口频率及 REST 对应排名 | **NOT_RUN / UNKNOWN**，旧 #356 摘录不合格 |
+| 真实 Codex/Pi 缺口频率及 REST 对应排名 | **PARTIAL**：§6.3 有本机保留日志样本频数和当前 REST 对应；没有代表性覆盖或完整真实会话缺口率，旧 #356 摘录仍不合格 |
 | 真实 Agent 有无 helper 的重试/选错工具对照 | **NOT_RUN / UNKNOWN** |
 | 受限宿主严格单命令放行、shell loopback 连通性 | **NOT_RUN / UNKNOWN** |
 | CLI / 新生成 MCP / 新 helper 产品实现 | **未交付；不在本次归档范围** |
