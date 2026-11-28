@@ -845,8 +845,10 @@ def reserve_project_media_import(project_id: str, source_key: str):
             PROJECT_MEDIA_IMPORT_TASKS[task_id] = task
             return (executor, task, True)
 
-def build_project_media_preview(project_id: str, asset_id: str, width: int) -> str:
-    record = _svc._main('project_store_call')('media_record', project_id, asset_id)
+def build_project_media_preview(project_id: str, asset_id: str, width: int, *, store_call=None, video_frame=None) -> str:
+    if store_call is None:
+        store_call = _svc._main('project_store_call')
+    record = store_call('media_record', project_id, asset_id)
     if record.get('kind') not in {'image', 'video'}:
         raise ProjectStoreError('该媒体没有图像预览')
     source = Path(record['path'])
@@ -855,7 +857,12 @@ def build_project_media_preview(project_id: str, asset_id: str, width: int) -> s
     preview_path = preview_root / f'{asset_id}-{width}.webp'
     if preview_path.is_file():
         return str(preview_path)
-    image = _svc._main('generate_video_preview_image')(str(source), width) if record.get('kind') == 'video' else Image.open(source)
+    if record.get('kind') == 'video':
+        if video_frame is None:
+            video_frame = _svc._main('generate_video_preview_image')
+        image = video_frame(str(source), width)
+    else:
+        image = Image.open(source)
     try:
         image.thumbnail((width, width), Image.Resampling.LANCZOS)
         if image.mode not in {'RGB', 'RGBA'}:

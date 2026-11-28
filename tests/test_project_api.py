@@ -2,6 +2,7 @@ import ast
 import asyncio
 import copy
 import os
+import shutil
 import tempfile
 import sys
 import unittest
@@ -1434,6 +1435,59 @@ class ProjectApiContractTests(unittest.TestCase):
         self.assertTrue(all(response.status_code == 200 for response in responses))
         self.assertEqual({item["kind"] for item in global_items}, {"image", "video", "audio"})
         self.assertTrue(all(Path(global_root, item["file"]).is_file() for item in global_items))
+
+    def test_http_project_media_preview_uses_live_owner_and_cache_without_serializing_assets(self):
+        project_id = self.store.create_project('预览归属')['id']
+        assets = [
+            self.store.import_media(project_id, f'local-video-{i}'.encode(), f'{i}.mp4', 'video/mp4')['asset_id']
+            for i in range(2)
+        ]
+        source_paths = [Path(self.store.media_record(project_id, asset_id)['path']) for asset_id in assets]
+        barrier = threading.Barrier(len(assets))
+        calls = []
+
+        def parallel_video_frame(path, width):
+            calls.append((Path(path), width))
+            barrier.wait(3)
+            return Image.new('RGB', (320, 160), (240, 16, 16))
+
+        def preview_url(asset_id):
+            return f'/api/project-library/{project_id}/media/{asset_id}/preview?w=128'
+
+        alternate = ProjectStore(Path(self.temp_dir.name) / 'alternate-projects', snapshot_delay=0.05)
+        alternate.root.mkdir(exist_ok=True)
+        shutil.copytree(self.store.root / project_id, alternate.root / project_id)
+        try:
+            with patch.object(main, 'generate_video_preview_image', side_effect=parallel_video_frame):
+                responses = [None] * len(assets)
+                def request_preview(index):
+                    responses[index] = self.client.get(preview_url(assets[index]))
+                threads = [threading.Thread(target=request_preview, args=(i,)) for i in range(len(assets))]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(6)
+                self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertCountEqual(calls, [(path, 128) for path in source_paths])
+            self.assertTrue(all(r is not None and r.status_code == 200 for r in responses))
+            self.assertTrue(all(r.headers['content-type'] == 'image/webp' for r in responses))
+            with patch.object(main, 'generate_video_preview_image', side_effect=AssertionError('cached preview decoded video')), \
+                    patch.object(Image, 'open', side_effect=AssertionError('cached preview decoded image')):
+                self.assertEqual(self.client.get(preview_url(assets[0])).content, responses[0].content)
+
+            alternate_source = alternate.media_record(project_id, assets[0])['path']
+            self.assertNotEqual(Path(alternate_source), source_paths[0])
+            with patch.object(main, 'FIREFLY_PROJECT_STORE', alternate), \
+                    patch.object(main, 'generate_video_preview_image', return_value=Image.new('RGB', (128, 64), (16, 16, 240))) as render_frame:
+                switched = self.client.get(preview_url(assets[0]))
+                render_frame.assert_called_once_with(alternate_source, 128)
+            self.assertEqual(switched.status_code, 200)
+            with Image.open(io.BytesIO(responses[0].content)) as original, Image.open(io.BytesIO(switched.content)) as replacement:
+                self.assertGreater(original.getpixel((0, 0))[0], 200)
+                self.assertGreater(replacement.getpixel((0, 0))[2], 200)
+            self.assertEqual(self.client.get(preview_url(assets[0])).content, responses[0].content)
+        finally:
+            alternate.close()
 
     def test_project_media_previews_for_different_assets_build_in_parallel(self):
         projects = [self.store.create_project(name) for name in ("预览甲", "预览乙")]
