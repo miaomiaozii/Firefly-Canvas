@@ -1466,6 +1466,8 @@ app.include_router(_r_api_queue_status.router)
 from app.routers import api_runninghub as _r_api_runninghub
 app.include_router(_r_api_runninghub.router)
 from app.routers import api_shared_folders as _r_api_shared_folders
+# A cached router can serve another composed app; resolve this application's current file at request time.
+app.state.shared_folders_path = lambda: SHARED_FOLDERS_FILE
 app.include_router(_r_api_shared_folders.router)
 from app.routers import api_smart_canvas as _r_api_smart_canvas
 app.include_router(_r_api_smart_canvas.router)

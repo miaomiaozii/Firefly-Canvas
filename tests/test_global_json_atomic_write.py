@@ -228,7 +228,7 @@ class GlobalConfigLivePathTests(TempDirCaseMixin, unittest.TestCase):
         target = self.path_for("shared_folders.json")
         corrupt = '{"folders": [{"path": "D:/素材"'
         target.write_text(corrupt, encoding="utf-8")
-        with patch.object(_router_shared_folders, "SHARED_FOLDERS_FILE", str(target)):
+        with patch.object(main, "SHARED_FOLDERS_FILE", str(target)):
             with self.assertRaises(firefly_json_io.CorruptJSONFile):
                 _router_shared_folders.shared_folders_load()
             with self.assertRaises(firefly_json_io.CorruptJSONFile):
@@ -236,10 +236,59 @@ class GlobalConfigLivePathTests(TempDirCaseMixin, unittest.TestCase):
         quarantined = sorted(p for p in self.root.iterdir() if p.name.startswith("shared_folders.json.corrupt-"))
         self.assertEqual(len(quarantined), 1)
         self.assertEqual(quarantined[0].read_text(encoding="utf-8"), corrupt)
-        # 另一份同名实现（services 侧）也必须走同一条路，否则改一处漏一处。
-        with patch.object(_services_shared._svc, "_main", lambda name: str(target) if name == "SHARED_FOLDERS_FILE" else getattr(main, name)):
-            with self.assertRaises(firefly_json_io.CorruptJSONFile):
-                _services_shared.shared_folders_load()
+        self.assertIs(_router_shared_folders.shared_folders_load, _services_shared.shared_folders_load)
+        self.assertIs(main.shared_folders_save, _services_shared.shared_folders_save)
+
+
+class SharedFoldersOwnerTests(TempDirCaseMixin, unittest.TestCase):
+    def test_http_uses_live_path_and_keeps_it_through_a_locked_mutation(self):
+        initial = self.path_for('initial.json')
+        selected = self.path_for('selected.json')
+        next_path = self.path_for('next.json')
+        for filepath, name in ((initial, 'initial'), (selected, 'selected'), (next_path, 'next')):
+            filepath.write_text(json.dumps({'folders': [{'id': name, 'name': name, 'rel': name}]}), encoding='utf-8')
+        initial_bytes, next_bytes = initial.read_bytes(), next_path.read_bytes()
+        media = self.root / 'media'
+        media.mkdir()
+        client = TestClient(main.app, base_url='http://127.0.0.1:3201', headers={'Origin': 'http://127.0.0.1:3201'})
+        endpoint = '/api/shared-folders'
+        json_read = firefly_json_io.read_global_json
+        visits = []
+
+        def advance_path_after_read(path, *args, **kwargs):
+            result = json_read(path, *args, **kwargs)
+            visits.append(Path(path))
+            main.SHARED_FOLDERS_FILE = str(next_path)
+            return result
+
+        with patch.object(main, 'SHARED_FOLDERS_FILE', str(initial)), patch('app.core.BASE_DIR', str(self.root)):
+            self.assertEqual([x['id'] for x in client.get(endpoint).json()['folders']], ['initial'])
+            main.SHARED_FOLDERS_FILE = str(selected)
+            self.assertEqual([x['id'] for x in client.get(endpoint).json()['folders']], ['selected'])
+            with patch.object(firefly_json_io, 'read_global_json', side_effect=advance_path_after_read):
+                response = client.post(endpoint, json={'path': str(media), 'name': 'first'})
+            self.assertEqual(response.status_code, 200, response.text)
+            media_id = response.json()['folder']['id']
+            self.assertEqual(visits, [selected, selected], 'read and precheck belong to the same locked path selection')
+            self.assertEqual(main.SHARED_FOLDERS_FILE, str(next_path))
+            self.assertEqual([x['id'] for x in client.get(endpoint).json()['folders']], ['next'])
+            main.SHARED_FOLDERS_FILE = str(selected)
+            renamed = client.post(endpoint, json={'path': str(media), 'name': 'renamed'})
+            self.assertEqual(renamed.status_code, 200, renamed.text)
+            self.assertEqual((renamed.json()['folder']['id'], renamed.json()['folder']['name']), (media_id, 'renamed'))
+            tree = client.get(f'{endpoint}/{media_id}/tree')
+            self.assertEqual(tree.status_code, 200, tree.text)
+            self.assertEqual(tree.json()['folder']['name'], 'renamed')
+            before_failure = selected.read_bytes()
+            with patch.object(firefly_json_io.os, 'replace', side_effect=OSError('atomic replace failed')):
+                with self.assertRaisesRegex(OSError, 'atomic replace failed'):
+                    client.delete(f'{endpoint}/{media_id}')
+            self.assertEqual(selected.read_bytes(), before_failure)
+            self.assertEqual(client.delete(f'{endpoint}/{media_id}').status_code, 200)
+            self.assertEqual([x['id'] for x in client.get(endpoint).json()['folders']], ['selected'])
+        self.assertEqual(initial.read_bytes(), initial_bytes)
+        self.assertEqual(next_path.read_bytes(), next_bytes)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['initial.json', 'media', 'next.json', 'selected.json'])
 
 
 class GlobalJsonSaverBehaviorTests(TempDirCaseMixin, unittest.TestCase):
@@ -279,7 +328,7 @@ class GlobalJsonSaverBehaviorTests(TempDirCaseMixin, unittest.TestCase):
                 main.save_asset_library({"version": 1, "libraries": []})
             with patch.object(main, "PROMPT_LIBRARY_PATH", str(prompt_libraries)):
                 _router_prompt_libraries.save_prompt_libraries({"active_library_id": "system", "libraries": []})
-            with patch.object(_router_shared_folders, "SHARED_FOLDERS_FILE", str(shared_folders)):
+            with patch.object(main, "SHARED_FOLDERS_FILE", str(shared_folders)):
                 _router_shared_folders.shared_folders_save({"folders": []})
             with patch.object(_router_storage_settings, "STORAGE_SETTINGS_FILE", str(storage_settings)), \
                     patch.object(_router_storage_settings, "DEFAULT_STORAGE_DIRS", {}), \

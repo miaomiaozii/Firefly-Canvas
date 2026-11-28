@@ -3885,38 +3885,6 @@
         }
       ]
     },
-    "shared_folders_load": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "app/routers/api_shared_folders.py",
-          "ordinal": 1,
-          "ast_sha256": "33940f95f2aaa933c6261461253938e3e73be637a4cc4b80b87bbcfa3be97f87"
-        },
-        {
-          "module": "app/services/shared.py",
-          "ordinal": 1,
-          "ast_sha256": "3e01b13aaa406dd2d8a3f9f4295311b383f1a9ff30c091443b323f2659e49ec9"
-        }
-      ]
-    },
-    "shared_folders_save": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "app/routers/api_shared_folders.py",
-          "ordinal": 1,
-          "ast_sha256": "119284a792c2f23fb3a94263486467d245497032c228872a944dae441bfe1a5f"
-        },
-        {
-          "module": "app/services/shared.py",
-          "ordinal": 1,
-          "ast_sha256": "9c48304e5616c0c44d36444d951c4e7355c9faa1df84289ffdc20d7aebc04a3a"
-        }
-      ]
-    },
     "smart_group_export_folder": {
       "category": "逻辑已经分叉",
       "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",

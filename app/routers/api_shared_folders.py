@@ -6,12 +6,12 @@ _app_main = _sys.modules.get(_os.environ.get('FIREFLY_MAIN_MODULE', '')) or _sys
 import os
 import json
 import uuid
-import firefly_json_io
+from app.services.shared import shared_folders_load, shared_folders_save
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from app.core import (BASE_DIR, BaseModel, FileResponse, HTTPException, List, SHARED_FOLDERS_LOCK, SHARED_MEDIA_EXTS, SHARED_SCAN_MAX_ENTRIES, SharedFolderImport, SharedFolderRegister, _os, _sys, asset_library_media_kind, content_type_for_path, json, os, sanitize_asset_name, scan_shared_tree, shared_child_abs, shared_folder_abs, shared_resolve_register, urllib, uuid)
-_from_main_names = ['DATA_DIR', 'SHARED_FOLDERS_FILE', 'classify_asset_image_best_effort', 'find_asset_category_in_library', 'load_asset_library', 'make_asset_library_item', 'now_ms', 'output_file_from_url', 'save_asset_library', 'shared_folders_load', 'shared_folders_save']
+_from_main_names = ['DATA_DIR',  'classify_asset_image_best_effort', 'find_asset_category_in_library', 'load_asset_library', 'make_asset_library_item', 'now_ms', 'output_file_from_url', 'save_asset_library']
 import app.services as _svc
 for _nm in _from_main_names:
     _v = getattr(_app_main, _nm, None)
@@ -22,26 +22,15 @@ for _nm in _from_main_names:
 router = APIRouter()
 
 
-def shared_folders_load():
-    data = firefly_json_io.read_global_json(SHARED_FOLDERS_FILE, dict, default={})
-    folders = data.get('folders')
-    if not isinstance(folders, list):
-        folders = []
-    return {'folders': [f for f in folders if isinstance(f, dict)]}
-
-def shared_folders_save(data):
-    firefly_json_io.read_global_json(SHARED_FOLDERS_FILE, dict)
-    firefly_json_io.write_json_atomic(SHARED_FOLDERS_FILE, data)
-
-def shared_folder_by_id(folder_id):
-    for entry in shared_folders_load().get('folders', []):
+def shared_folder_by_id(folder_id, *, path=None):
+    for entry in shared_folders_load(path=path).get('folders', []):
         if entry.get('id') == folder_id:
             return entry
     return None
 
 @router.get('/api/shared-folders')
-async def list_shared_folders():
-    data = shared_folders_load()
+async def list_shared_folders(request: Request):
+    data = shared_folders_load(path=request.app.state.shared_folders_path())
     folders = []
     for entry in data.get('folders', []):
         abs_path = shared_folder_abs(entry)
@@ -49,35 +38,37 @@ async def list_shared_folders():
     return {'folders': folders}
 
 @router.post('/api/shared-folders')
-async def register_shared_folder(payload: SharedFolderRegister):
+async def register_shared_folder(payload: SharedFolderRegister, request: Request):
     abs_path, rel = shared_resolve_register(payload.path)
     name = sanitize_asset_name(payload.name or os.path.basename(abs_path), '共享文件夹')
     with SHARED_FOLDERS_LOCK:
-        data = shared_folders_load()
+        path = request.app.state.shared_folders_path()
+        data = shared_folders_load(path=path)
         for entry in data.get('folders', []):
             if os.path.normpath(shared_folder_abs(entry)) == os.path.normpath(abs_path):
                 entry['name'] = name
-                shared_folders_save(data)
+                shared_folders_save(data, path=path)
                 return {'folder': {**entry, 'path': abs_path, 'exists': True}}
         entry = {'id': f'shared_{uuid.uuid4().hex[:12]}', 'name': name, 'rel': rel, 'created_at': _app_main.now_ms()}
         data.setdefault('folders', []).append(entry)
-        shared_folders_save(data)
+        shared_folders_save(data, path=path)
     return {'folder': {**entry, 'path': abs_path, 'exists': True}}
 
 @router.delete('/api/shared-folders/{folder_id}')
-async def unregister_shared_folder(folder_id: str):
+async def unregister_shared_folder(folder_id: str, request: Request):
     with SHARED_FOLDERS_LOCK:
-        data = shared_folders_load()
+        path = request.app.state.shared_folders_path()
+        data = shared_folders_load(path=path)
         before = len(data.get('folders', []))
         data['folders'] = [f for f in data.get('folders', []) if f.get('id') != folder_id]
         if len(data['folders']) == before:
             raise HTTPException(status_code=404, detail='共享文件夹不存在')
-        shared_folders_save(data)
+        shared_folders_save(data, path=path)
     return {'ok': True}
 
 @router.get('/api/shared-folders/{folder_id}/tree')
-async def get_shared_folder_tree(folder_id: str):
-    entry = shared_folder_by_id(folder_id)
+async def get_shared_folder_tree(folder_id: str, request: Request):
+    entry = shared_folder_by_id(folder_id, path=request.app.state.shared_folders_path())
     if not entry:
         raise HTTPException(status_code=404, detail='共享文件夹不存在')
     abs_path = shared_folder_abs(entry)
@@ -87,8 +78,8 @@ async def get_shared_folder_tree(folder_id: str):
     return {'folder': {'id': folder_id, 'name': entry.get('name'), 'path': abs_path}, 'tree': tree}
 
 @router.get('/api/shared-folders/{folder_id}/file')
-async def get_shared_folder_file(folder_id: str, path: str=''):
-    entry = shared_folder_by_id(folder_id)
+async def get_shared_folder_file(folder_id: str, request: Request, path: str=''):
+    entry = shared_folder_by_id(folder_id, path=request.app.state.shared_folders_path())
     if not entry:
         raise HTTPException(status_code=404, detail='共享文件夹不存在')
     folder_abs = shared_folder_abs(entry)
@@ -101,8 +92,8 @@ async def get_shared_folder_file(folder_id: str, path: str=''):
     return FileResponse(abs_path, media_type=content_type_for_path(abs_path))
 
 @router.post('/api/shared-folders/import')
-async def import_shared_folder_files(payload: SharedFolderImport):
-    entry = shared_folder_by_id(payload.folder_id)
+async def import_shared_folder_files(payload: SharedFolderImport, request: Request):
+    entry = shared_folder_by_id(payload.folder_id, path=request.app.state.shared_folders_path())
     if not entry:
         raise HTTPException(status_code=404, detail='共享文件夹不存在')
     folder_abs = shared_folder_abs(entry)
