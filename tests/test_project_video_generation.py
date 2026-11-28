@@ -150,7 +150,8 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         asyncio.run(self._exercise_restarted_video_tasks(config, provider, source))
 
     async def _exercise_restarted_video_tasks(self, config, provider, source):
-        for outcome in ("succeeded", "failed", "missing-payload"):
+        unrebuildable = {"missing-payload", "rejected-payload"}
+        for outcome in ("succeeded", "failed", "missing-payload", "rejected-payload"):
             with self.subTest(outcome=outcome):
                 project_id = self.store.create_project(outcome)["id"]
                 self.add_result_node({"id": project_id})
@@ -159,7 +160,10 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
                 provider_url = f"{provider['base_url']}/v1/videos"
                 pending = {"taskId": task_id, "kind": "video", "count": 1,
                            "providerId": provider["id"], "model": "text-video"}
-                if outcome != "missing-payload":
+                if outcome == "rejected-payload":
+                    # Passes the model but is refused by project_video_request with HTTPException.
+                    pending["requestPayload"] = self.payload(model="text-video", routing_mode="bogus")
+                elif outcome != "missing-payload":
                     pending["requestPayload"] = self.payload(model="text-video")
                 self.store.begin_media_generation(project_id, "video-result", pending,
                                                   base_revision=1, media_kind="video")
@@ -190,7 +194,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
                                 break
                             await asyncio.sleep(0.02)
                         submit.assert_not_called()
-                        if outcome != "missing-payload":
+                        if outcome not in unrebuildable:
                             self.assertEqual(poll.await_count, 1, status)
                             _, config_used, polled_id, polled_url = poll.await_args.args
                             self.assertEqual((config_used["id"], config_used["base_url"], polled_id, polled_url),
@@ -218,7 +222,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
                             main.CANVAS_TASKS.pop(task_id)
                         persisted = (await client.get(url)).json()
                         self.assertEqual(persisted["status"], terminal)
-                        self.assertEqual(poll.await_count, 0 if outcome == "missing-payload" else 1)
+                        self.assertEqual(poll.await_count, 0 if outcome in unrebuildable else 1)
 
     def test_project_entry_uses_adapter_executability_before_registering_auto_or_manual_task(self):
         project = self.store.create_project("适配器同步路由")

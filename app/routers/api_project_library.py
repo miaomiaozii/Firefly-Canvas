@@ -2268,7 +2268,8 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
         # #524：旧条目没有时长等请求参数，不能用臆造参数写生成历史。
         payload = ProjectVideoGenerationRequest(**request_payload)
         request_snapshot = project_video_request(payload)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, HTTPException):
+        # project_video_request rejects with HTTPException; it must not escape the background task.
         error = f'重启恢复失败：无法重建原任务参数（task_id={provider_task_id}）'
         failed_at = _app_main.now_ms()
         try:
