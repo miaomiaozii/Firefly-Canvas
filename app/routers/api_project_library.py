@@ -2262,22 +2262,23 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
     request_payload = copy.deepcopy(durable.get('request_payload') or {})
     provider_id = str(provider_task.get('provider_id') or durable.get('provider_id') or '')
     result_node_id = str(durable.get('result_node_id') or '')
+    provider_task_id = str(provider_task.get('task_id') or '')
     try:
-        payload = ProjectVideoGenerationRequest(**request_payload) if request_payload else ProjectVideoGenerationRequest(prompt='（重启恢复的视频任务）', result_node_id=result_node_id, provider_id=provider_id, model=str(provider_task.get('model') or durable.get('model') or ''))
+        # #524：旧条目没有时长等请求参数，不能用臆造参数写生成历史。
+        payload = ProjectVideoGenerationRequest(**request_payload)
         request_snapshot = project_video_request(payload)
-    except Exception as exc:
-        payload = None
-        request_snapshot = None
-    if payload is None:
+    except (TypeError, ValueError):
+        error = f'重启恢复失败：无法重建原任务参数（task_id={provider_task_id}）'
+        failed_at = _app_main.now_ms()
         try:
-            await asyncio.to_thread(_app_main.project_store_call, 'fail_media_generation', project_id, result_node_id, task_id, {'id': f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'type': 'online-video', 'status': 'failed', 'prompt': str(request_payload.get('prompt') or ''), 'created_at': _app_main.now_ms(), 'completed_at': _app_main.now_ms(), 'outputs': [], 'result_node_id': result_node_id, 'error': f'重启恢复失败：无法重建原任务参数：{exc}'})
+            await asyncio.to_thread(_app_main.project_store_call, 'fail_media_generation', project_id, result_node_id, task_id, {'id': f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'type': 'online-video', 'status': 'failed', 'prompt': str(request_payload.get('prompt') or '') if isinstance(request_payload, Mapping) else '', 'created_at': failed_at, 'completed_at': failed_at, 'outputs': [], 'result_node_id': result_node_id, 'error': error})
             await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
         except Exception:
-            pass
+            logger.exception('Could not persist invalid video recovery for task %s', task_id)
         with CANVAS_TASK_LOCK:
             current = CANVAS_TASKS.get(task_id)
             if isinstance(current, dict):
-                current.update({'status': 'failed', 'error': '重启恢复失败：无法重建原任务参数', 'updated_at': time.time()})
+                current.update({'status': 'failed', 'error': error, 'updated_at': time.time()})
         return
     with CANVAS_TASK_LOCK:
         current = CANVAS_TASKS.get(task_id)
@@ -2285,11 +2286,10 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
             current.update({'status': 'running', 'resuming': True, 'updated_at': time.time()})
     started_at = int(float(durable.get('created_at') or time.time()) * 1000)
     try:
-        providers = await _app_main.load_api_providers()
+        providers = await asyncio.to_thread(_app_main.load_api_providers)
         provider = next((p for p in providers if str(p.get('id') or '') == provider_id), None)
         if provider is None:
             raise ProjectStoreError(f'重启恢复失败：服务商 {provider_id} 不在当前 API 设置中，请在 API 设置恢复该服务商后手动重试')
-        provider_task_id = str(provider_task.get('task_id') or '')
         if not provider_task_id:
             raise ProjectStoreError('重启恢复失败：没有记录到服务商任务 ID（专属适配器或提交前中断），无法重轮询，请手动重试')
         async with _create_upstream_async_client(str(provider_task.get('task_url') or ''), direct=load_upstream_direct(), timeout=_app_main.VIDEO_POLL_TIMEOUT) as client:
@@ -2323,7 +2323,7 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
             await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
             await manager.broadcast_canvas_updated(project_id, int(failed_canvas.get('updated_at') or failure_time))
         except Exception:
-            pass
+            logger.exception('Could not publish failed video recovery for task %s', task_id)
         with CANVAS_TASK_LOCK:
             current = CANVAS_TASKS.get(task_id)
             if isinstance(current, dict):

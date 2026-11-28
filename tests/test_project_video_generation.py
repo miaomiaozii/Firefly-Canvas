@@ -140,6 +140,86 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
             submitted = response.json()
             return submitted, self.wait_for_task(submitted["task_id"])
 
+    def test_restart_repolls_durable_video_with_real_provider_configuration(self):
+        root = Path(self.temp_dir.name)
+        config = root / "providers.json"
+        provider = {**self.providers[0], "base_url": "https://recover-video.example.invalid"}
+        config.write_text(json.dumps([provider], ensure_ascii=False), encoding="utf-8")
+        source = root / "previously-generated.mp4"
+        source.write_bytes(small_structural_mp4())
+        asyncio.run(self._exercise_restarted_video_tasks(config, provider, source))
+
+    async def _exercise_restarted_video_tasks(self, config, provider, source):
+        for outcome in ("succeeded", "failed", "missing-payload"):
+            with self.subTest(outcome=outcome):
+                project_id = self.store.create_project(outcome)["id"]
+                self.add_result_node({"id": project_id})
+                task_id = f"restart-video-{outcome}"
+                provider_task_id = f"upstream-{outcome}"
+                provider_url = f"{provider['base_url']}/v1/videos"
+                pending = {"taskId": task_id, "kind": "video", "count": 1,
+                           "providerId": provider["id"], "model": "text-video"}
+                if outcome != "missing-payload":
+                    pending["requestPayload"] = self.payload(model="text-video")
+                self.store.begin_media_generation(project_id, "video-result", pending,
+                                                  base_revision=1, media_kind="video")
+                self.store.attach_media_generation_provider_task(project_id, task_id, {
+                    "provider_id": provider["id"], "task_id": provider_task_id,
+                    "task_url": provider_url, "model": "text-video",
+                })
+                self.store.flush(project_id)
+                url = f"/api/project-library/{project_id}/video-generation-tasks/{task_id}"
+                poll = AsyncMock(return_value={"video_url": f"/output/{source.name}"})
+                if outcome == "failed":
+                    poll.side_effect = main.HTTPException(502, detail=f"服务商侧视频任务不存在（task_id={provider_task_id}）")
+                # Only the provider boundary is synthetic; the real loader, archive and Store all execute.
+                with patch.object(main, "API_PROVIDERS_FILE", str(config)), patch.object(
+                    main, "OUTPUT_OUTPUT_DIR", str(source.parent)
+                ), patch.object(main, "wait_for_video_task", poll), patch.object(
+                    main, "generate_project_video", AsyncMock(side_effect=AssertionError("must not resubmit"))
+                ) as submit:
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1",
+                                                 headers={"origin": "http://127.0.0.1"}) as client:
+                        response = await client.get(url)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertTrue(response.json()["resuming"])
+                        deadline = time.monotonic() + 15
+                        while time.monotonic() < deadline:
+                            status = (await client.get(url)).json()
+                            if status["status"] in {"succeeded", "failed"}:
+                                break
+                            await asyncio.sleep(0.02)
+                        submit.assert_not_called()
+                        if outcome != "missing-payload":
+                            self.assertEqual(poll.await_count, 1, status)
+                            _, config_used, polled_id, polled_url = poll.await_args.args
+                            self.assertEqual((config_used["id"], config_used["base_url"], polled_id, polled_url),
+                                             (provider["id"], provider["base_url"], provider_task_id, provider_url))
+                        else:
+                            poll.assert_not_called()
+                        canvas = self.store.open_project(project_id)["canvas"]
+                        history, = [entry for entry in canvas["history"] if entry["task_id"] == task_id]
+                        node, = [node for node in canvas["nodes"] if node["id"] == "video-result"]
+                        self.assertEqual(node.get("pendingTasks") or [], [])
+                        terminal = "succeeded" if outcome == "succeeded" else "failed"
+                        self.assertEqual((status["status"], history["status"]), (terminal, terminal), status)
+                        if outcome == "succeeded":
+                            output, = history["outputs"]
+                            self.assertEqual(node["images"][0]["asset_id"], output["asset_id"])
+                            saved = await client.get(f"/api/project-library/{project_id}/media/{output['asset_id']}")
+                            self.assertEqual(saved.content, source.read_bytes())
+                            self.assertEqual(history["route_reason"], "restart-resume")
+                        else:
+                            self.assertEqual(history["outputs"], [])
+                            self.assertEqual(self.store.list_media(project_id), [])
+                            self.assertIn(provider_task_id, history["error"])
+                            self.assertIn(provider_task_id, status["error"])
+                        with main.CANVAS_TASK_LOCK:
+                            main.CANVAS_TASKS.pop(task_id)
+                        persisted = (await client.get(url)).json()
+                        self.assertEqual(persisted["status"], terminal)
+                        self.assertEqual(poll.await_count, 0 if outcome == "missing-payload" else 1)
+
     def test_project_entry_uses_adapter_executability_before_registering_auto_or_manual_task(self):
         project = self.store.create_project("适配器同步路由")
         self.add_result_node(project)
