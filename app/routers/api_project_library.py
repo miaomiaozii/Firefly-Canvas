@@ -33,7 +33,12 @@ from app.services.canvas_image_selection import require_canvas_image_provider, r
 from app.services.canvas_viewport import invalidate_project
 from app.services.misc import run_routed_image_candidate
 from app.services.project_image_tools import ImageToolError, MAX_BATCH_BYTES, MAX_IMAGE_BYTES, render_image
-from app.services.generation import open_reference_preparation as _open_reference_preparation, snapshot_reference_preparation as _snapshot_reference_preparation
+from app.services.generation import (
+    open_reference_preparation as _open_reference_preparation,
+    project_video_candidate_execution_incompatible_parameters,
+    project_video_candidate_inline_reference_kinds,
+    snapshot_reference_preparation as _snapshot_reference_preparation,
+)
 from app.services.image_request_budget import report_note as _report_note
 from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, describe_failure, provider_failure, redact_failure_detail
 from app.core import SAME_ORIGIN_DETAIL, is_registered_conversation_user_message
@@ -50,7 +55,7 @@ from app.project_sessions import project_has_open_session
 from firefly_projects import CleanupDrift, ProjectImageReferenceError
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS, historical_image_retry_hint
 from app.routers import api_image_task_query as _api_image_task_query
-_from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_CONVERSATION_MAX_IMAGE_REFERENCES', 'PROJECT_CONVERSATION_RUNNER', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'conversation_pending_task_keys', 'copy_project_media_to_global_library', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'merge_project_conversation_result', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_conversation_connected_references', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_candidate_execution_incompatible_parameters', 'project_video_candidate_inline_reference_kinds', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters', 'video_api_root']
+_from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_CONVERSATION_MAX_IMAGE_REFERENCES', 'PROJECT_CONVERSATION_RUNNER', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'conversation_pending_task_keys', 'copy_project_media_to_global_library', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'merge_project_conversation_result', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_conversation_connected_references', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
 import app.services as _svc
 from app.services.media import build_project_media_preview
 from app.services.providers import load_upstream_direct
@@ -2506,46 +2511,6 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
         'result': result_snapshot,
     }
 
-
-def project_video_candidate_inline_reference_kinds(provider: Mapping[str, Any], model: str) -> set[str]:
-    if is_runninghub_provider(provider) or is_apimart_provider(provider) or is_yuli_provider(provider) or is_agnes_provider(provider, model):
-        return set()
-    if is_volcengine_provider(provider):
-        base_url = video_api_root(provider)
-        is_proxy = bool(urllib.parse.urlparse(base_url).path.rstrip('/'))
-        return {'video', 'audio'} if is_proxy else {'audio'}
-    return {'video', 'audio'}
-
-def project_video_candidate_execution_incompatible_parameters(provider: Mapping[str, Any], model: str, references: List[Dict[str, Any]]) -> List[str]:
-    """Return synchronous execution blockers for one concrete route candidate."""
-    incompatible: List[str] = []
-
-    def add(name: str) -> None:
-        if name not in incompatible:
-            incompatible.append(name)
-    if is_runninghub_provider(provider):
-        wallet_key = str(provider.get('wallet_api_key') or '').strip() or _app_main.runninghub_wallet_key_value()
-        if not wallet_key:
-            add('api_key')
-    else:
-        if not video_api_root(provider):
-            add('base_url')
-        if not _app_main.provider_env_key_value(str(provider.get('id') or '')):
-            add('api_key')
-    inline_kinds = project_video_candidate_inline_reference_kinds(provider, model)
-    if inline_kinds:
-        for reference in references:
-            if str(reference.get('kind') or '').strip().lower() not in inline_kinds:
-                continue
-            path = Path(str(reference.get('path') or ''))
-            try:
-                if path.stat().st_size > _app_main.PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES:
-                    add('reference_size')
-                    break
-            except OSError:
-                add('reference_size')
-                break
-    return incompatible
 
 async def preflight_project_video_providers(request: VideoGenerationRequest, references: List[Dict[str, Any]], providers: List[Dict[str, Any]], *, provider_id: str='', model: str='') -> List[Dict[str, Any]]:
     """Resolve candidate execution blockers before routing can register a task."""

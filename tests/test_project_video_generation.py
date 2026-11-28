@@ -805,6 +805,73 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         self.assertEqual(task["status"], "succeeded", task)
         fake_generate.assert_awaited_once()
 
+    def test_video_preflights_and_execution_share_live_api_root(self):
+        from app import services as svc
+        from app.routers import api_project_library as router
+        from app.services import generation
+
+        project = self.store.create_project("视频路由根地址")
+        video_bytes = small_structural_mp4()
+        video = self.store.import_media(project["id"], video_bytes, "reference.mp4", "video/mp4")
+        audio = self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00\x00", "reference.mp3", "audio/mpeg")
+        request = main.ProjectVideoGenerationRequest(**self.payload(
+            size="", width=None, height=None, resolution="", aspect_ratio="", quality="auto", seed=None,
+            camera_fixed=False, video_reference_asset_ids=[video["asset_id"]], audio_reference_asset_ids=[audio["asset_id"]],
+        ))
+        snapshot = router.project_video_request(request)
+        references = router.project_video_all_references(project["id"], request)
+        video_ref, audio_ref = references
+        model = "generic-video"
+        provider = {"id": "volcengine", "protocol": "volcengine", "base_url": "", "video_models": [model]}
+        route = SimpleNamespace(provider_id=provider["id"], model=model)
+        submits = []
+
+        async def respond_video_root(request):
+            submits.append((str(request.url), json.loads(request.content)))
+            return httpx.Response(200, json={"videos": ["https://cdn.example.invalid/result.mp4"]})
+
+        def offline_video_root_client(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(respond_video_root))
+
+        def execute(refs):
+            return asyncio.run(main.execute_project_video_generation(project["id"], snapshot, route, refs, provider=provider))
+
+        def classifications(expected_kinds, expected_blockers):
+            for surface in (router, main, svc, generation):
+                self.assertEqual(surface.project_video_candidate_inline_reference_kinds(provider, model), expected_kinds)
+                self.assertEqual(surface.project_video_candidate_execution_incompatible_parameters(
+                    provider, model, [video_ref, video_ref, audio_ref],
+                ), expected_blockers)
+
+        with patch.object(main, "AI_BASE_URL", "https://native.example.invalid/api/v3/"), patch.object(
+            main, "PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES", len(video_bytes) - 1,
+        ), patch.object(generation, "_create_upstream_async_client", side_effect=offline_video_root_client), patch.object(
+            main, "save_remote_video_to_output", AsyncMock(return_value="/output/result.mp4"),
+        ), patch.object(svc, "probe_local_audio_duration_seconds", return_value=3.0):
+            classifications({"audio"}, [])
+            execute([audio_ref])
+            self.assertEqual(submits[-1][0], "https://native.example.invalid/api/v3/contents/generations/tasks")
+            self.assertTrue(any(item["type"] == "audio_url" for item in submits[-1][1]["content"]))
+
+            with patch.object(svc, "video_api_root", return_value="https://proxy.example.invalid/relay"):
+                classifications({"video", "audio"}, ["reference_size"])
+                with self.assertRaises(main.HTTPException) as oversized:
+                    execute(references)
+                self.assertIn("内联适配上限", str(oversized.exception.detail))
+                self.assertEqual(len(submits), 1)
+                with patch.object(main, "PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES", len(video_bytes)):
+                    classifications({"video", "audio"}, [])
+                    execute(references)
+                self.assertEqual(len(submits), 2)
+                self.assertEqual(submits[-1][0], "https://proxy.example.invalid/relay")
+                self.assertEqual(base64.b64decode(submits[-1][1]["videos"][0].split(",", 1)[1]), video_bytes)
+
+        for name in ("project_video_candidate_inline_reference_kinds", "project_video_candidate_execution_incompatible_parameters"):
+            canonical = getattr(generation, name)
+            for surface in (router, main, svc):
+                self.assertIs(getattr(surface, name), canonical)
+            self.assertIs(svc._main(name), canonical)
+
     def test_unified_proxy_with_audio_is_rejected_before_registration_and_auto_skips_it(self):
         project = self.store.create_project("统一协议音频参考")
         self.add_result_node(project)
