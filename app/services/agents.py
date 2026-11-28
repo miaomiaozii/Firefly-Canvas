@@ -755,13 +755,21 @@ def project_media_source_path(source_url: str) -> Optional[str]:
     return None
 
 def project_has_active_conversation(project_id: str, *, trashed: bool=False) -> bool:
+    return _has_active_project_conversation(
+        project_id, trashed=trashed,
+        get_store=lambda: _svc._main('FIREFLY_PROJECT_STORE'),
+        check_sidecars=project_has_recoverable_conversation_sidecars,
+    )
+
+
+def _has_active_project_conversation(project_id: str, *, trashed: bool, get_store, check_sidecars) -> bool:
     """Conservatively block lifecycle moves while a paid turn can still be recovered."""
     if not trashed:
         with PROJECT_CONVERSATION_TASKS_LOCK:
             if any((key[0] == str(project_id) and (not handle.done()) for key, handle in PROJECT_CONVERSATION_TASKS.items())):
                 return True
     with PROJECT_LIBRARY_SWITCH_LOCK:
-        store = _svc._main('FIREFLY_PROJECT_STORE')
+        store = get_store()
     if store is None:
         return False
     project_dir = (Path(store.project_trash_root) if trashed else Path(store.root)) / str(project_id)
@@ -772,7 +780,7 @@ def project_has_active_conversation(project_id: str, *, trashed: bool=False) -> 
             canvas = json.loads(store._safe_project_path(project_dir, 'canvas.json').read_text(encoding='utf-8'))
         else:
             canvas = store.open_project(project_id)['canvas']
-        return project_has_recoverable_conversation_sidecars(store, project_dir, project_id, canvas) or canvas_has_pending_conversation(canvas)
+        return check_sidecars(store, project_dir, project_id, canvas) or canvas_has_pending_conversation(canvas)
     except (ProjectStoreError, OSError, ValueError, json.JSONDecodeError):
         return True
 

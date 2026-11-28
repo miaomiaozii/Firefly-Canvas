@@ -57,6 +57,7 @@ from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS, historical_image_retry_hi
 from app.routers import api_image_task_query as _api_image_task_query
 _from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'copy_project_media_to_global_library', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
 import app.services as _svc
+from app.services.agents import _has_active_project_conversation
 from app.services.media import build_project_media_preview
 from app.services.providers import load_upstream_direct
 from app.services.upstream_http import create_upstream_async_client as _create_upstream_async_client
@@ -2746,26 +2747,11 @@ def project_has_pending_generation_handoff(project_id: str) -> bool:
         )
 
 def project_has_active_conversation(project_id: str, *, trashed: bool=False) -> bool:
-    """Conservatively block lifecycle moves while a paid turn can still be recovered."""
-    if not trashed:
-        with PROJECT_CONVERSATION_TASKS_LOCK:
-            if any((key[0] == str(project_id) and (not handle.done()) for key, handle in PROJECT_CONVERSATION_TASKS.items())):
-                return True
-    with PROJECT_LIBRARY_SWITCH_LOCK:
-        store = _app_main.FIREFLY_PROJECT_STORE
-    if store is None:
-        return False
-    project_dir = (Path(store.project_trash_root) if trashed else Path(store.root)) / str(project_id)
-    if not project_dir.is_dir():
-        return False
-    try:
-        if trashed:
-            canvas = json.loads(store._safe_project_path(project_dir, 'canvas.json').read_text(encoding='utf-8'))
-        else:
-            canvas = store.open_project(project_id)['canvas']
-        return project_has_recoverable_conversation_sidecars(store, project_dir, project_id, canvas) or canvas_has_pending_conversation(canvas)
-    except (ProjectStoreError, OSError, ValueError, json.JSONDecodeError):
-        return True
+    return _has_active_project_conversation(
+        project_id, trashed=trashed,
+        get_store=lambda: _app_main.FIREFLY_PROJECT_STORE,
+        check_sidecars=project_has_recoverable_conversation_sidecars,
+    )
 
 def project_has_cleanup_blocking_conversation(project_id: str) -> bool:
     """Inspect conversation owners without pruning or reconciling durable state."""
