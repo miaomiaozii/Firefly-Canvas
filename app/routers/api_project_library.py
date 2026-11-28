@@ -2514,6 +2514,7 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
 
 
 async def preflight_project_video_providers(request: VideoGenerationRequest, references: List[Dict[str, Any]], providers: List[Dict[str, Any]], *, provider_id: str='', model: str='') -> List[Dict[str, Any]]:
+    """Resolve candidate execution blockers before routing can register a task."""
     def resolve(name):
         if name == 'route_video_generation':
             return _app_main.route_video_generation

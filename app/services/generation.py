@@ -1283,6 +1283,7 @@ async def execute_project_video_generation(project_id: str, request_snapshot: Vi
         PROJECT_MEDIA_ADAPTER_PROJECT.reset(scope_token)
 
 async def preflight_project_video_providers(request: VideoGenerationRequest, references: List[Dict[str, Any]], providers: List[Dict[str, Any]], *, provider_id: str='', model: str='') -> List[Dict[str, Any]]:
+    """Resolve candidate execution blockers before routing can register a task."""
     def resolve(name):
         if name in {'project_video_candidate_execution_incompatible_parameters', 'video_adapter_incompatible_parameters',
                     'runninghub_model_definition', 'route_video_generation'}:
