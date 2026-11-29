@@ -559,7 +559,7 @@
         {
           "module": "tests/test_agent_model_capabilities_421_424.py",
           "ordinal": 1,
-          "ast_sha256": "eb5ff09fc30dda37e059b17b7448ec6bd370c1b54b7faee19bb7a586c0b6e396"
+          "ast_sha256": "4bce8420908dfb9906bff8d9c84f95192c89f3310741452e13f98d3790135b39"
         }
       ]
     },

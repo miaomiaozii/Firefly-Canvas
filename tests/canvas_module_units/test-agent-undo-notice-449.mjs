@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
 import {createCanvasContext, loadModules, evaluate, fromContext} from './harness.mjs';
 
 const before = {host:'pi',model:'',effort:null};
@@ -31,7 +32,10 @@ function setup(stored){
     evaluate(ctx,"canvas={id:'cv',project_id:'project',nodes:initialNodes,connections:[]}; canvasState.nodes=canvas.nodes;");
     const calls=[], toasts=[];
     ctx.fetch=(url,options)=>new Promise((resolve,reject)=>calls.push({url,options,resolve,reject}));
-    ctx.toast=value=>toasts.push(String(value)); ctx.tr=x=>x; ctx.cancelPendingMediaArchives=()=>{};
+    const catalog={};
+    ctx.window.StudioI18n={register:entries=>Object.assign(catalog,entries)};
+    evaluate(ctx,readFileSync(new URL('../../static/js/i18n/smart-canvas.js',import.meta.url),'utf8'));
+    ctx.toast=value=>toasts.push(String(value)); ctx.tr=key=>catalog[key]?.zh ?? key; ctx.cancelPendingMediaArchives=()=>{};
     ctx.renderAgentNode=()=>{};
     ctx.receiveAgentSettingsCanvas=data=>{ctx.canvasState.nodes=data.nodes; return true;};
     ctx.applyAgentHostSettingsAuthority=()=>{};

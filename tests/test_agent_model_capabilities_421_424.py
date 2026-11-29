@@ -13,6 +13,7 @@ import subprocess
 import sys
 from threading import Event, Lock
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -250,7 +251,9 @@ def assert_shape(result, host, *, available=True):
     assert result["status"] == ("available" if available else "unavailable")
     assert result["defaults"].keys() == {"model", "effort"}
     assert result["selection"].keys() == {"model", "efforts", "source"}
-    assert all(row.keys() == {"id", "name"} for row in result["models"])
+    assert all(row.keys() == {"id", "name", "provider_name", "availability", "availability_reason"} for row in result["models"])
+    assert all(row["provider_name"] for row in result["models"])
+    assert all(row["availability"] == "unverified" and row["availability_reason"] == "not_verified" for row in result["models"])
     assert "account-callability-unverified" in result["selection"]["source"]["scope"]
     assert SECRET not in json.dumps(result)
     assert "MUST_NOT_LEAK" not in json.dumps(result)
@@ -269,7 +272,8 @@ def test_pi_native_shape_defaults_and_no_fabricated_auth(native):
     result = cap.get_capabilities("pi")
     assert_shape(result, "pi")
     assert result["defaults"] == {"model": "native/reasoning", "effort": "high"}
-    assert result["models"] == [{"id": "native/reasoning", "name": "Native reasoning"}, {"id": "native/simple", "name": "Native simple"}]
+    assert [(row["id"], row["name"], row["provider_name"]) for row in result["models"]] == [
+        ("native/reasoning", "Native reasoning", "native"), ("native/simple", "Native simple", "native")]
     assert result["selection"]["model"] == "native/reasoning"
     assert result["selection"]["efforts"] == ["off", "low", "high", "xhigh"]
     assert result["selection"]["source"]["efforts"] == "pi.rpc.get_available_thinking_levels"
@@ -282,7 +286,8 @@ def test_pi_non_chat_models_never_enter_directory_or_selection(native, kind):
     native.pi_models[1]["type"] = kind
     result = cap.get_capabilities("pi")
     assert_shape(result, "pi")
-    assert result["models"] == [{"id": "native/reasoning", "name": "Native reasoning"}]
+    assert [(row["id"], row["name"], row["provider_name"]) for row in result["models"]] == [
+        ("native/reasoning", "Native reasoning", "native")]
     selected = cap.get_capabilities("pi", "native/simple")
     assert_shape(selected, "pi", available=False)
     assert selected["error"]["code"] == "unsupported_model"
@@ -295,6 +300,69 @@ def test_pi_offline_empty_directory_but_selected_state_known(native):
     assert result["models"] == []
     assert result["selection"]["model"] == "native/reasoning"
     assert result["selection"]["efforts"] == ["off", "low", "high", "xhigh"]
+
+
+@pytest.mark.parametrize(('status', 'body', 'states'), [
+    (200, {'object':'list', 'data':[{'id':'reasoning'}]}, ['available', 'unavailable']),
+    (200, {'object':'list', 'data':[{'id':'reasoning'}], 'has_more':True}, ['unverified', 'unverified']),
+    (401, {'error':SECRET}, ['unverified', 'unverified']),
+    (302, {}, ['unverified', 'unverified']),
+])
+def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native, monkeypatch, status, body, states):
+    base = 'http://127.0.0.1:8271/v1'
+    for row in native.pi_models:
+        row.update(api='openai-completions', baseUrl=base)
+    providers = {
+        'native': {'name':'Lab <One>', 'api':'openai-completions', 'baseUrl':base,
+                   'models':[{'id':'reasoning'}, {'id':'simple'}]},
+        'unrelated': {'api':'openai-completions', 'baseUrl':'http://127.0.0.1:8272/v1'},
+    }
+    path = Path(os.environ['PI_CODING_AGENT_DIR']) / 'models.json'
+    client, seen = httpx.Client, []
+    def serve(request):
+        seen.append((request.method, str(request.url)))
+        assert 'authorization' not in request.headers and 'cookie' not in request.headers
+        return httpx.Response(status, json=body, headers={'location':'http://127.0.0.1:8273/v1/models'})
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs))
+    with preserve_source(path):
+        path.write_text(json.dumps({'providers':providers}), encoding='utf-8')
+        result = cap.get_capabilities('pi')
+        assert seen == [('GET', base + '/models')]
+        assert [row['provider_name'] for row in result['models']] == ['Lab <One>', 'Lab <One>']
+        assert [row['availability'] for row in result['models']] == states
+        assert [row['availability_reason'] for row in result['models']] == [
+            {'available': 'catalog_listed', 'unavailable': 'catalog_missing', 'unverified': 'not_verified'}[state] for state in states]
+        assert SECRET not in json.dumps(result)
+        assert cap.get_capabilities('pi') == result and len(seen) == 1
+
+
+@pytest.mark.parametrize('case', ['credential', 'metadata-host', 'public-host', 'native-mismatch', 'model-override'])
+def test_pi_catalog_skips_nonmatching_or_nonanonymous_routes(native, monkeypatch, case):
+    base = 'http://127.0.0.1:8271/v1'
+    if case == 'metadata-host':
+        base = 'http://169.254.169.254:80/v1'
+    if case == 'public-host':
+        base = 'https://api.example.invalid:443/v1'
+    provider = {'name': 'Private Lab', 'api': 'openai-completions', 'baseUrl': base,
+                'models': [{'id': row['id']} for row in native.pi_models]}
+    if case == 'credential':
+        provider['apiKey'] = SECRET
+    if case == 'model-override':
+        for row in provider['models']:
+            row['headers'] = {'X-Test': SECRET}
+    for row in native.pi_models:
+        row.update(api='openai-completions', baseUrl=base if case != 'native-mismatch' else 'http://127.0.0.1:8272/v1')
+    path = Path(os.environ['PI_CODING_AGENT_DIR']) / 'models.json'
+
+    def forbid_catalog_client(**_kwargs):
+        pytest.fail('untrusted catalog must not cause outbound I/O')
+
+    monkeypatch.setattr(httpx, 'Client', forbid_catalog_client)
+    with preserve_source(path):
+        path.write_text(json.dumps({'providers': {'native': provider}}), encoding='utf-8')
+        result = cap.get_capabilities('pi')
+        assert_shape(result, 'pi')
+        assert [row['provider_name'] for row in result['models']] == ['Private Lab', 'Private Lab']
 
 
 def test_pi_selected_native_query_preserves_host_default(native):
@@ -376,7 +444,8 @@ def test_codex_native_directory_not_config_echo_and_pagination(native):
                     {"data": [codex_row("simple", levels=("none",), default="none", is_default=False), codex_row("hidden", hidden=True)], "nextCursor": None}]
     result = cap.get_capabilities("codex", "simple")
     assert_shape(result, "codex")
-    assert result["models"] == [{"id": "reasoning", "name": "Native reasoning"}, {"id": "simple", "name": "Native simple"}]
+    assert [(row["id"], row["name"], row["provider_name"]) for row in result["models"]] == [
+        ("reasoning", "Native reasoning", "OpenAI"), ("simple", "Native simple", "OpenAI")]
     assert result["defaults"] == {"model": "reasoning", "effort": "low"}
     assert result["selection"]["model"] == "simple"
     assert result["selection"]["efforts"] == ["none"]
@@ -387,6 +456,21 @@ def test_codex_native_directory_not_config_echo_and_pagination(native):
     assert frames[-1]["params"]["cursor"] == "1"
     assert "--model" not in native.processes[0].argv
     assert "model_reasoning_effort=" not in " ".join(native.processes[0].argv)
+
+
+def test_codex_configured_provider_is_label_only(native, monkeypatch):
+    native.config.update(model_provider="local-lab", model_providers={
+        "local-lab": {"name": "Local Lab", "base_url": "http://127.0.0.1:8271/v1"},
+    })
+
+    def forbid_catalog_client(**_kwargs):
+        pytest.fail("Codex metadata must not cause catalog I/O")
+
+    monkeypatch.setattr(httpx, "Client", forbid_catalog_client)
+    result = cap.get_capabilities("codex")
+    assert_shape(result, "codex")
+    assert {row["provider_name"] for row in result["models"]} == {"Local Lab"}
+    assert [frame["method"] for frame in native.processes[0].frames] == ["initialize", "initialized", "config/read", "model/list"]
 
 
 @pytest.mark.parametrize("configured_model,configured_effort,expected_effort", [(None, None, "low"), ("reasoning", "high", "high"), ("reasoning", "ULtRa", None)])

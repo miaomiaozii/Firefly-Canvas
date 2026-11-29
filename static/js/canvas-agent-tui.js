@@ -2102,6 +2102,7 @@ function closeAgentModelPicker(state) {
     state.modelPicker = null;
     document.removeEventListener('pointerdown', picker.outside, true);
     document.removeEventListener('keydown', picker.keydown, true);
+    window.removeEventListener('resize', picker.reposition);
     picker.menu.remove();
 }
 function agentCapabilitiesValid(data, host) {
@@ -2138,26 +2139,55 @@ async function loadAgentPickerCapabilities(nodeId, projectId, picker) {
         }
     }
 }
+function positionAgentModelPicker(picker) {
+    const rect = picker.anchor?.getBoundingClientRect();
+    const inset = 8, gap = 4;
+    const width = Math.max(0, Math.min(220, window.innerWidth - inset * 2));
+    const height = window.innerHeight;
+    const above = Math.max(0, Math.min(height, rect?.top ?? height) - gap - inset);
+    const below = Math.max(0, height - Math.max(0, rect?.bottom ?? 0) - gap - inset);
+    const openAbove = above >= Math.min(320, height * .7) || above >= below;
+    const style = picker.menu.style;
+    style.left = `${Math.max(inset, Math.min(rect?.left ?? inset, window.innerWidth - width - inset))}px`;
+    style.top = openAbove ? 'auto' : `${Math.max(inset, Math.min(height - inset, (rect?.bottom ?? 0) + gap))}px`;
+    style.bottom = openAbove ? `${Math.max(inset, Math.min(height - inset, height - (rect?.top ?? height) + gap))}px` : 'auto';
+    style.maxHeight = `min(320px, 70vh, ${openAbove ? above : below}px)`;
+}
+function agentModelCatalogStatus(cap, id) {
+    return cap?.models.find(row => row.id === (id || cap.defaults.model));
+}
+function agentModelStatusText(option) {
+    if (option.availability === 'available') return tr('smart.agentModelCatalogAvailable');
+    if (option.availability === 'unavailable') return tr('smart.agentModelCatalogUnavailable');
+    return tr('smart.agentModelCatalogUnverified');
+}
 function renderAgentModelPicker(nodeId, projectId, picker) {
     const cap = picker.capabilities;
-    const models = [{ id: '', name: '跟随宿主' }, ...(cap?.models || [])];
+    const inherited = agentModelCatalogStatus(cap, '');
+    const models = [{ id: '', name: '跟随宿主', availability: inherited?.availability === 'unavailable' ? 'unavailable' : undefined }, ...(cap?.models || [])];
     if (picker.model && !models.some(m => m.id === picker.model)) models.push({ id: picker.model, name: picker.model });
     const options = picker.kind === 'model' ? models : [{ id: '', name: '跟随宿主' },
         ...(cap?.selection.efforts || []).filter(e => e && e.toLowerCase() !== 'ultra').map(e => ({ id: e, name: e }))];
     const selected = picker.kind === 'model' ? picker.model : (picker.effort || '');
-    const content = picker.loading ? '<div role="status">正在读取宿主能力…</div>'
+    const content = picker.loading ? `<div role="status">${escapeHtml(tr('smart.agentModelCatalogLoading'))}</div>`
         : picker.error ? `<div role="alert">${escapeHtml(picker.error)} <button type="button" data-agent-picker-retry>重试</button></div>`
-        : options.map((option, i) => `<button type="button" role="menuitemradio" aria-checked="${option.id === selected}" data-agent-picker-option="${i}">${escapeHtml(option.name)}</button>`).join('');
+        : options.map((option, i) => {
+            const provider = typeof option.provider_name === 'string' ? ` · ${escapeHtml(option.provider_name)}` : '';
+            const description = option.availability ? `<small>${escapeHtml(agentModelStatusText(option))}</small>` : '';
+            return `<button type="button" role="menuitemradio" aria-checked="${option.id === selected}"${option.availability === 'unavailable' ? ' disabled' : ''} data-agent-picker-option="${i}">${escapeHtml(option.name)}${provider}${description}</button>`;
+        }).join('');
     const version = cap?.outdated_cli_version;
     const note = !picker.loading && picker.host === 'codex' && picker.kind === 'model'
         && typeof version === 'string' && /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/.test(version)
         ? `<div role="note" class="agent-tui-model-picker-note">${escapeHtml(tr('smart.agentCodexCliOutdated').replace('{version}', version))}</div>` : '';
+    picker.menu.setAttribute('aria-busy', String(Boolean(picker.loading)));
     picker.menu.innerHTML = content + note;
+    positionAgentModelPicker(picker);
     picker.menu.querySelector('[data-agent-picker-retry]')?.addEventListener('click', () => loadAgentPickerCapabilities(nodeId, projectId, picker));
     picker.menu.querySelectorAll('[data-agent-picker-option]').forEach(button => button.addEventListener('click', () => {
         applyAgentModelPicker(nodeId, projectId, picker, options[Number(button.getAttribute('data-agent-picker-option'))].id);
     }));
-    if (document.activeElement === picker.menu) picker.menu.querySelector('[aria-checked="true"]')?.focus({preventScroll:true});
+    if (document.activeElement === picker.menu) picker.menu.querySelector('[aria-checked="true"]:not(:disabled)')?.focus({preventScroll:true});
 }
 function agentFloorEffort(current, supported) {
     const order = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
@@ -2175,6 +2205,7 @@ function agentFloorEffort(current, supported) {
 async function applyAgentModelPicker(nodeId, projectId, picker, value) {
     const state = getAgentTuiState(nodeId);
     if (state.modelPicker !== picker || picker.loading || picker.error || agentIsReadonly(state) || agentParametersLocked(state)) return;
+    if (picker.kind === 'model' && agentModelCatalogStatus(picker.capabilities, value)?.availability === 'unavailable') return;
     const selectionSeq = ++state.modelPickerSeq;
     closeAgentModelPicker(state);
     let model = picker.kind === 'model' ? value : picker.model;
@@ -2186,6 +2217,7 @@ async function applyAgentModelPicker(nodeId, projectId, picker, value) {
             const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent-nodes/capabilities?host=${encodeURIComponent(picker.host)}&model=${encodeURIComponent(model)}`, { cache: 'no-store' });
             const cap = await response.json();
             if (!response.ok || !agentCapabilitiesValid(cap, picker.host) || cap.status !== 'available' || (model && cap.selection.model !== model)) throw new Error('宿主能力不可用');
+            if (agentModelCatalogStatus(cap, model)?.availability === 'unavailable') throw new Error(tr('smart.agentModelCatalogUnavailable'));
             const live = canvasState.nodes.find(n => n.id === nodeId);
             if (agentTuiState.get(nodeId) !== state || state.closing || state.viewEpoch !== epoch || state.settingsRequestSeq !== seq
                 || state.modelPickerSeq !== selectionSeq || !live || agentNodeHost(live) !== picker.host
@@ -2203,6 +2235,7 @@ async function applyAgentModelPicker(nodeId, projectId, picker, value) {
                 document.body.appendChild(picker.menu);
                 document.addEventListener('pointerdown', picker.outside, true);
                 document.addEventListener('keydown', picker.keydown, true);
+                window.addEventListener('resize', picker.reposition);
                 renderAgentModelPicker(nodeId, projectId, picker);
                 picker.menu.focus({preventScroll:true});
             }
@@ -2229,10 +2262,9 @@ function openAgentModelPicker(nodeId, projectId, kind = 'model', anchor = null) 
     menu.setAttribute('role', 'menu');
     menu.tabIndex = -1;
     anchor = anchor || Array.from(document.querySelectorAll('[data-agent-model-picker]')).find(el => el.getAttribute('data-agent-model-picker') === nodeId);
-    const rect = anchor?.getBoundingClientRect();
-    if (rect) { menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 228))}px`; menu.style.bottom = `${window.innerHeight - rect.top + 4}px`; }
-    const picker = { projectId, host: state.viewHost, model: setting.model, effort: setting.effort, kind, menu, seq: 0, capabilities: null };
-    picker.outside = event => { if (!menu.contains(event.target) && event.target !== anchor) closeAgentModelPicker(state); };
+    const picker = { projectId, host: state.viewHost, model: setting.model, effort: setting.effort, kind, menu, anchor, seq: 0, capabilities: null };
+    picker.reposition = () => positionAgentModelPicker(picker);
+    picker.outside = event => { if (!menu.contains(event.target) && !anchor?.contains(event.target)) closeAgentModelPicker(state); };
     picker.keydown = event => {
         if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeAgentModelPicker(state); anchor?.focus({preventScroll:true}); return; }
         if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229
@@ -2240,7 +2272,7 @@ function openAgentModelPicker(nodeId, projectId, kind = 'model', anchor = null) 
             event.preventDefault(); event.stopPropagation(); document.activeElement.click(); return;
         }
         if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-        const items = Array.from(menu.querySelectorAll('button'));
+        const items = Array.from(menu.querySelectorAll('button')).filter(button => !button.hasAttribute('disabled'));
         if (!items.length) return;
         event.preventDefault(); event.stopPropagation();
         const index = items.indexOf(document.activeElement);
@@ -2252,6 +2284,7 @@ function openAgentModelPicker(nodeId, projectId, kind = 'model', anchor = null) 
     document.body.appendChild(menu);
     document.addEventListener('pointerdown', picker.outside, true);
     document.addEventListener('keydown', picker.keydown, true);
+    window.addEventListener('resize', picker.reposition);
     menu.focus({preventScroll:true});
     return loadAgentPickerCapabilities(nodeId, projectId, picker);
 }

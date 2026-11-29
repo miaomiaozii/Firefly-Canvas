@@ -1,4 +1,4 @@
-"""Native model metadata, not account-callability or runtime-setting ACKs (#421/#424).
+"""Native model metadata and bounded local catalog evidence, not runtime ACKs (#421/#424/#537).
 
 get_capabilities(host, model='') returns host/status/models/defaults/selection/error,
 plus outdated_cli_version only when a Codex cache was made by a newer CLI.
@@ -22,7 +22,9 @@ and Node injection hooks. This file-only, sanitized-environment probe cannot
 claim production-default equivalence: env-only authentication, proxies and
 custom CAs are deliberately not inherited. Pi is offline/sessionless with discovery/tools off;
 Codex issues only initialize, initialized, config/read and paginated model/list.
-No prompts, threads, turns, production exec/resume, or persistent cache here.
+Pi may also check a matching anonymous local OpenAI-compatible /models catalog.
+A catalog match does not verify live inference or account entitlement. No prompts,
+threads, turns, production exec/resume, or persistent cache here.
 
 Raw nonblocking pipes (Windows requires Python 3.12+) avoid reader/watchdog
 threads and enforce one finite deadline across startup, writes and all reads.
@@ -36,6 +38,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import ctypes
 from dataclasses import dataclass
+from ipaddress import ip_address, ip_network
 import json
 import os
 from pathlib import Path
@@ -46,6 +49,9 @@ import subprocess
 import tempfile
 from threading import Lock
 import time
+from urllib.parse import urlsplit
+
+import httpx
 
 from app.constants import RUNTIME_ROOT
 from app.services import agent_host
@@ -405,6 +411,82 @@ def _pi_state(data: dict) -> tuple[str, str]:
     return _pi_model(data.get("model")), level
 
 
+def _model_listing(ident: str, name: str, provider_name: str) -> dict:
+    return {"id": ident, "name": name, "provider_name": provider_name,
+            "availability": "unverified", "availability_reason": "not_verified"}
+
+
+def _pi_provider_configs(snapshot: Path) -> dict:
+    try:
+        payload = json.loads((snapshot / "models.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return {}  # The native RPC remains authoritative for whether a model exists.
+    providers = payload.get("providers") if isinstance(payload, dict) else None
+    return providers if isinstance(providers, dict) else {}
+
+
+_LOCAL_CATALOG_NETWORKS = tuple(ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def _pi_public_catalog_url(provider: dict, row: dict) -> str | None:
+    # #537: only an exact native route confirmed by server-owned config can trigger an
+    # anonymous local read; never follow redirects, resolve credential macros or probe a UI URL.
+    api, base = provider.get("api"), provider.get("baseUrl")
+    if api not in ("openai-completions", "openai-responses") or row.get("api") != api or not isinstance(base, str):
+        return None
+    if len(base) > 2048 or any(ord(c) < 33 or ord(c) > 126 for c in base) or "\\" in base:
+        return None
+    if row.get("baseUrl") != base or any(provider.get(k) for k in ("apiKey", "authHeader", "headers", "oauth")):
+        return None
+    entries = provider.get("models")
+    if not isinstance(entries, list):
+        return None
+    matches = [m for m in entries if isinstance(m, dict) and m.get("id") == row["id"]]
+    if len(matches) != 1 or any(matches[0].get(k) for k in ("baseUrl", "api", "headers", "apiKey")):
+        return None
+    try:
+        url = urlsplit(base)
+        address = ip_address(url.hostname or "")
+        port = url.port
+        if not port or url.username is not None or url.password is not None or "%" in url.netloc:
+            return None
+    except ValueError:
+        return None
+    if not (address.is_loopback or any(address in net for net in _LOCAL_CATALOG_NETWORKS)):
+        return None
+    if url.scheme not in ("http", "https") or not re.fullmatch(r"(?:/[\w-]+)*/v1/?", url.path, re.ASCII) or "?" in base or "#" in base:
+        return None
+    host = f"[{address}]" if address.version == 6 else str(address)
+    return f"{url.scheme}://{host}:{port}{url.path.rstrip('/')}/models"
+
+
+def _read_local_model_catalog(url: str, deadline: float) -> set[str] | None:
+    budget = min(0.8, deadline - time.monotonic())
+    if budget <= 0:
+        return None
+    try:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=budget) as client:
+            with client.stream("GET", url, headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
+                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                    return None
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 256 * 1024 or time.monotonic() >= deadline:
+                        return None
+        data = json.loads(body)
+    except (httpx.HTTPError, ValueError, RecursionError):
+        return None  # Transport or protocol ambiguity is not a model rejection.
+    if not isinstance(data, dict) or data.get("object") != "list" or any(data.get(k) for k in ("has_more", "next", "nextCursor", "next_cursor")):
+        return None
+    rows = data.get("data")
+    if not isinstance(rows, list) or len(rows) > _MAX_MODELS:
+        return None
+    if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in rows):
+        return None
+    return {row["id"] for row in rows}
+
+
 def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline: float, requested: str):
     env = _environment("pi", root / "default", snapshot)
     with _native_rpc([*cli, *_PI_FLAGS], env, root / "default" / "work", deadline, "pi") as rpc:
@@ -413,7 +495,7 @@ def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline
         rows = rpc.call("get_available_models").get("models")
     if not isinstance(rows, list) or len(rows) > _MAX_MODELS:
         raise _malformed()
-    models = {}
+    models, configs = {}, _pi_provider_configs(snapshot)
     for row in rows:
         if not isinstance(row, dict):
             raise _malformed()
@@ -422,8 +504,13 @@ def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline
         ident = _pi_model(row)
         if ident in models:
             raise _malformed()
-        models[ident] = {"id": ident, "name": _text(row.get("name"))}
-    result["models"] = list(models.values())  # [] offline is honest; state is not an auth directory.
+        provider_id = row["provider"]
+        provider = configs.get(provider_id)
+        provider = provider if isinstance(provider, dict) else {}
+        display = provider.get("name")
+        display = display if isinstance(display, str) and 0 < len(display) <= 256 and display.isprintable() else provider_id
+        models[ident] = (_model_listing(ident, _text(row.get("name")), display), _pi_public_catalog_url(provider, row))
+    result["models"] = [listing for listing, _ in models.values()]
     result["defaults"]["model"] = default_model
     result["defaults"]["effort"] = _default_effort(default_effort, levels)
     selected = requested or default_model
@@ -444,6 +531,16 @@ def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline
                 raise _Unavailable("unsupported_model", "Pi did not resolve that exact provider/model ID; select a native directory entry and retry.")
             levels = _efforts(rpc.call("get_available_thinking_levels").get("levels"))
     result["selection"]["efforts"] = levels
+    catalogs: dict[str, set[str] | None] = {}
+    catalog_deadline = min(deadline, time.monotonic() + 1.6)
+    for listing, url in models.values():
+        if url and url not in catalogs and len(catalogs) < 4:
+            catalogs[url] = _read_local_model_catalog(url, catalog_deadline)
+        catalog = catalogs.get(url) if url else None
+        if catalog is not None:
+            listed = listing["id"].split("/", 1)[1] in catalog
+            listing.update(availability="available" if listed else "unavailable",
+                           availability_reason="catalog_listed" if listed else "catalog_missing")
 
 
 _CODEX_PROBE_CLIENT = "firefly-capabilities"
@@ -524,7 +621,14 @@ def _codex_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadl
             raise _malformed()
         directory[ident] = {"name": _text(row.get("displayName")), "efforts": levels,
                             "default": _default_effort(row["defaultReasoningEffort"], levels), "is_default": row["isDefault"]}
-    result["models"] = [{"id": ident, "name": row["name"]} for ident, row in directory.items()]
+    provider_id = config.get("model_provider") or "openai"
+    provider_id = provider_id if isinstance(provider_id, str) and 0 < len(provider_id) <= 256 and provider_id.isprintable() else "Codex"
+    overrides = config.get("model_providers")
+    configured = overrides.get(provider_id) if isinstance(overrides, dict) else None
+    name = configured.get("name") if isinstance(configured, dict) else None
+    if not isinstance(name, str) or not 0 < len(name) <= 256 or not name.isprintable():
+        name = "OpenAI" if provider_id == "openai" else provider_id
+    result["models"] = [_model_listing(ident, row["name"], name) for ident, row in directory.items()]
     if not directory:
         raise _Unavailable("models_unavailable", "Codex returned no visible models; check its model provider configuration and retry.")
     if "model" not in config or "model_reasoning_effort" not in config:

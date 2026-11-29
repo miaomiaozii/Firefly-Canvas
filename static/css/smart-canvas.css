@@ -4042,8 +4042,10 @@ button.prompt-flow-context-image { cursor:pointer; }
     box-shadow:var(--shadow-overlay);
     font:12px/1.5 var(--font-sans);
 }
-.agent-tui-model-picker [role="menuitemradio"] { display:block; width:100%; padding:6px 8px; border:0; border-radius:4px; background:var(--transparent); color:inherit; text-align:left; }
-.agent-tui-model-picker [role="menuitemradio"]:is(:hover, :focus-visible) { background:var(--raised); }
+.agent-tui-model-picker [role="menuitemradio"] { display:block; width:100%; padding:6px 8px; border:0; border-radius:4px; background:var(--transparent); color:inherit; text-align:left; overflow-wrap:anywhere; }
+.agent-tui-model-picker [role="menuitemradio"]:not(:disabled):is(:hover, :focus-visible) { background:var(--raised); }
+.agent-tui-model-picker [role="menuitemradio"]:disabled { color:var(--muted); cursor:not-allowed; }
+.agent-tui-model-picker small { display:block; color:var(--muted); }
 .agent-tui-model-picker [aria-checked="true"]::after { content:'✓'; float:right; }
 .agent-tui-model-picker [role="alert"] { color:var(--danger); }
 .agent-tui-model-picker-note { padding:6px 8px; font-size:12px; }

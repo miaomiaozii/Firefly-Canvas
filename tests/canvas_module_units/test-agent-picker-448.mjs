@@ -11,6 +11,9 @@ const cap = (model = 'native/a', efforts = ['low', 'high']) => ({ host: 'pi', st
 function setup() {
     const { ctx, harness } = createCanvasContext();
     evaluate(ctx, readFileSync(new URL('../../static/js/canvas-agent-navigation.js', import.meta.url), 'utf8'));
+    const translations = {};
+    ctx.window.StudioI18n = { register: entries => Object.assign(translations, entries), t: key => translations[key]?.zh ?? key };
+    evaluate(ctx, readFileSync(new URL('../../static/js/i18n/smart-canvas.js', import.meta.url), 'utf8'));
     loadModules(ctx, ['canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'canvas-agent-tui.js']);
     ctx.canvasId = 'project';
     const node = { id: 'a', type: 'smart-agent', agentCli: 'pi', model: 'native/a',
@@ -41,8 +44,48 @@ function setup() {
         return el;
     };
     const anchor = harness.makeElement('button');
+    anchor.contains = target => target === anchor;
     return { ctx, harness, node, calls, anchor, fn: name => globalFunction(ctx, name), state: globalFunction(ctx, 'getAgentTuiState')('a') };
 }
+
+test('same-name models expose truthful catalog states and never apply a disabled or loading option', async () => {
+    const h = setup();
+    const opening = h.fn('openAgentModelPicker')('a', 'project', 'model', h.anchor);
+    const picker = h.state.modelPicker;
+    assert.match(picker.menu.innerHTML, /暂不可选择/);
+    await h.fn('applyAgentModelPicker')('a', 'project', picker, 'native/b');
+    assert.equal(h.calls.length, 1);
+    const data = cap();
+    data.models = [
+        { id:'native/a', name:'Twin', provider_name:'Local <A>', availability:'available', availability_reason:'catalog_listed' },
+        { id:'native/b', name:'Twin', provider_name:'Local B', availability:'unavailable', availability_reason:'catalog_missing' },
+        { id:'native/c', name:'Twin', provider_name:'Other', availability:'unverified', availability_reason:'not_verified' },
+    ];
+    h.calls[0].resolve(reply(data)); await opening;
+    assert.match(picker.menu.innerHTML, /Local &lt;A&gt;/);
+    assert.match(picker.menu.innerHTML, /Local B/);
+    assert.match(picker.menu.innerHTML, /未验证/);
+    assert.match(picker.menu.innerHTML, /只读目录未列出此模型/);
+    const blocked = picker.menu.querySelectorAll('[data-agent-picker-option]')[2];
+    assert.ok(blocked.hasAttribute('disabled'));
+    blocked.click();
+    await h.fn('applyAgentModelPicker')('a', 'project', picker, 'native/b');
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.state.modelPicker, picker);
+});
+
+test('effort menu fits the right edge and opens below when there is no room above', async () => {
+    const h = setup();
+    h.ctx.window.innerWidth = 300; h.ctx.window.innerHeight = 420;
+    h.anchor.getBoundingClientRect = () => ({left:282, top:14, right:296, bottom:40});
+    const opening = h.fn('openAgentModelPicker')('a', 'project', 'effort', h.anchor);
+    h.calls[0].resolve(reply(cap())); await opening;
+    const style = h.state.modelPicker.menu.style;
+    assert.equal(style.left, '72px');
+    assert.equal(style.top, '44px');
+    assert.equal(style.bottom, 'auto');
+    assert.equal(style.maxHeight, 'min(320px, 70vh, 368px)');
+});
 
 test('picker reads on open, applies model with a supported fallback effort and closes', async () => {
     const h = setup();
