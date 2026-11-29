@@ -503,6 +503,7 @@ class AgentSession:
     input_epoch: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False)
     _response_finishing: bool = False
     _pi_settling: bool = False
+    _pi_settlement_deadline: Optional[float] = None
     _retrying: bool = False
     _current_turn_id: Optional[str] = None
     _last_user_turn_id: Optional[str] = None
@@ -966,6 +967,7 @@ class AgentHostManager:
                 return
             self._cancel_pi_abort_watchdog(session)
             session._turn_open = session._pi_settling = False
+            session._pi_settlement_deadline = None
             session._native_state = {}
             session._retrying = False
             session._current_turn_id = None
@@ -1033,6 +1035,7 @@ class AgentHostManager:
         if event_type == "agent_start":
             session._turn_open = True
             session._pi_settling = False
+            session._pi_settlement_deadline = None
             session.status = "busy"
             session._turn_started_at = time.time()
             session._stall_notified = False
@@ -1040,11 +1043,13 @@ class AgentHostManager:
             session._turn_open = False
             session.status = "running"
             session._retrying = event.get("willRetry") is True
-            # Pi 1.6.1 can accept but never consume an input after its final queue
-            # check. Keep the Firefly FIFO local until agent_settled (#531).
+            # Pi can ACK without consuming input after its last queue check.
+            # Keep the Firefly FIFO local until agent_settled (#531).
             session._pi_settling = host == "pi"
+            session._pi_settlement_deadline = time.time() + IDLE_TIMEOUT_SECONDS if session._pi_settling else None
             session._native_state = {}
         elif pi_settled:
+            session._pi_settlement_deadline = None
             session._retrying = False
             session._native_state = {}
             self._cancel_pi_abort_watchdog(session)
@@ -2392,6 +2397,7 @@ class AgentHostManager:
         session.process = None
         session._reader_task = None
         session._turn_open = session._response_finishing = session._pi_settling = session._retrying = False
+        session._pi_settlement_deadline = None
         session._current_turn_id = None
         session._codex_cleanup = False
         async with session._input_lock:
@@ -2984,14 +2990,43 @@ class AgentHostManager:
             await asyncio.sleep(interval)
             await self._idle_watchdog_pass(time.time())
 
-    async def _idle_watchdog_pass(self, now: float) -> None:
-        """#286：单轮扫描。先短阈值发 stall 提醒（可操作），后长阈值 reap。
+    async def _expire_pi_settlement(self, session: AgentSession, deadline: float) -> None:
+        process, generation = session.process, session.generation
+        async with self.node_lock(session.project_id, session.node_id):
+            if (not self._runtime_matches(session, 'pi', generation) or session.process is not process
+                    or session._pi_settlement_deadline != deadline or session._stopping or not session.is_running):
+                return
+            # A stalled hook may still emit unrelated frames. Expiry retires the
+            # runtime and classifies its local FIFO; it never substitutes for settlement.
+            try:
+                await self.stop_session(session)
+                stopped = True
+            except Exception:
+                logger.exception("Failed to stop unsettled Pi runtime for %s", session.node_id)
+                session._stopping = False
+                session._pi_settlement_deadline = time.time() + IDLE_TIMEOUT_SECONDS
+                async with session._input_lock:
+                    await self._classify_follow_ups(session)
+                stopped = False
+            message = ("Pi 回合收尾超时：已停止此节点的宿主，请发送新指令恢复。" if stopped else
+                       "Pi 回合收尾超时：未能确认宿主退出，请重试停止。")
+            generation = session.generation
+            event = {'type': 'error', 'code': 'PI_SETTLEMENT_TIMEOUT', 'message': message, 'runtime_stopped': stopped}
+            self._persist_event(session, event, host='pi', generation=generation)
+        await self._broadcast_event(session, event, host='pi', generation=generation)
 
-        #353：新增健康 `running`（就绪）会话的空闲回收：超过 RUNNING_IDLE_REAP_SECONDS
-        无任何 turn → stop_session 温和回收（不 respawn）；extSessionId/会话目录保留，
-        下次提问续上原会话。codex per-turn 会话空闲时本就无进程，天然跳过。
+    async def _idle_watchdog_pass(self, now: float) -> None:
+        """Keep #286 stall detection separate from healthy idle reclamation.
+
+        #353 reclaims a ready Pi without respawn, keeping extSessionId and its files
+        for the next prompt. Idle per-turn Codex already has no process to reclaim.
         """
         for session in list(self.sessions.values()):
+            deadline = session._pi_settlement_deadline
+            if session._pi_settling:
+                if deadline is not None and now >= deadline:
+                    await self._expire_pi_settlement(session, deadline)
+                continue
             if session.status == "running" and session.is_running:
                 if now - session._last_activity > RUNNING_IDLE_REAP_SECONDS:
                     logger.info(f"Agent {session.node_id} idle while running — reclaiming (resume via extSessionId)")

@@ -16,6 +16,7 @@ Usage:
         {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": " Agent"}},
         {"type": "turn_end", "message": {"content": [{"type": "text", "text": "你好，我是 Agent"}]}},
         {"type": "agent_end"},
+        {"type": "agent_settled", "aborted": False},
     ])
 
     # Use it in tests instead of real subprocess
@@ -258,6 +259,7 @@ def make_streaming_response_script(text: str, chunk_size: int = 2) -> List[Dict[
         "message": {"content": [{"type": "text", "text": text}]},
     })
     events.append({"type": "agent_end"})
+    events.append({"type": "agent_settled", "aborted": False})
     return events
 
 
@@ -269,6 +271,7 @@ def make_tool_call_script(tool_name: str, tool_args: dict, result: Any) -> List[
         {"type": "tool_execution_start", "toolName": tool_name, "toolCallId": tool_call_id, "args": tool_args},
         {"type": "tool_execution_end", "toolCallId": tool_call_id, "result": result, "isError": False},
         {"type": "agent_end"},
+        {"type": "agent_settled", "aborted": False},
     ]
 
 

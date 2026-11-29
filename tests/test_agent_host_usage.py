@@ -65,6 +65,7 @@ class AgentHostUsageTests(unittest.TestCase):
         async def scenario():
             await self.manager._dispatch_event(self.session, {"type": "agent_start"})
             await self.manager._dispatch_event(self.session, {"type": "agent_end", "messages": messages})
+            await self.manager._dispatch_event(self.session, {"type": "agent_settled", "aborted": False})
         self._run(scenario())
 
     def test_agent_end_records_usage_turn(self):
@@ -105,8 +106,8 @@ class AgentHostUsageTests(unittest.TestCase):
 
         self.manager.on_event(self.session, handler)
         self._dispatch_turn([{"role": "assistant", "usage": {"input": 1, "output": 1}}])
-        # 遥测失败（_record_turn_usage 吞掉）不影响事件流
-        self.assertEqual(called, ["agent_start", "agent_end"])
+        # _record_turn_usage isolates telemetry failures so event handlers still see the full sequence.
+        self.assertEqual(called, ["agent_start", "agent_end", "agent_settled"])
 
     def test_model_without_slash_provider_is_pi(self):
         self.session.model = "qwen3.8-27b"

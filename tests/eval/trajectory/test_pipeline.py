@@ -121,6 +121,7 @@ def application(tmp_path, monkeypatch, *, autonomy='autonomous', images_factory=
                         client.portal.call(agent_batch.shutdown, client.portal.call(asyncio.get_running_loop))
                         session = client.portal.call(manager.get_or_create_session, pid, 'actor')
                         client.portal.call(manager._dispatch_event, session, {'type': 'agent_end'})
+                        client.portal.call(manager._dispatch_event, session, {'type': 'agent_settled', 'aborted': False})
                         client.portal.call(manager.stop_session, session)
             finally:
                 api_agent_tools.reset_generation_counts(pid)

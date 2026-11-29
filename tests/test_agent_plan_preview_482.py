@@ -87,6 +87,7 @@ def test_original_agent_uses_human_selection_only_after_real_input_confirmation_
     # A persistent Pi process must not be mistaken for a stopped, unbound runtime.
     live_pipe(session)
     client.portal.call(host._dispatch_event, session, {'type': 'agent_end'})
+    client.portal.call(host._dispatch_event, session, {'type': 'agent_settled', 'aborted': False})
     requested = client.post(f'/api/projects/{project}/agent-nodes/actor/prompt', json={
         'message': f"Apply current selection for {draft['plan_id']} generation 2",
         'request_id': 'human-apply-plan',

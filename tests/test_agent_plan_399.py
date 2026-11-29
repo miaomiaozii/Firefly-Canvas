@@ -264,6 +264,7 @@ def test_only_submitted_attachment_and_scoped_preview(env, mcp):
                  {'attachment_id': source['id']}, {'attachment_id': abroad['id']}, {'attachment_id': other['id']}]:
         assert tool(client, project, 'plan.import_excel', args, mcp=mcp)['code'] == 'FILE_NOT_ALLOWED'
     client.portal.call(host._dispatch_event, session, {'type': 'agent_end'})
+    client.portal.call(host._dispatch_event, session, {'type': 'agent_settled', 'aborted': False})
     submit(client, project, source)
     assert tool(client, project, 'plan.import_excel', {'attachment_id': source['id'], 'sheet': 'bad'},
                 mcp=mcp)['details']['sheets'] == [SHEET]

@@ -5,7 +5,7 @@ subprocess behavior without requiring the real pi CLI in CI.
 
 Test coverage:
 - Session lifecycle: create, spawn, status, stop
-- Event forwarding: agent_start, message_update (streaming), turn_end, agent_end
+- Event forwarding: agent_start, message_update (streaming), turn_end, agent_end, agent_settled
 - Tool execution events: tool_execution_start, tool_execution_end
 - Command sending: prompt, steer, follow_up, abort
 - WebSocket event stream
@@ -303,6 +303,9 @@ class TestAgentCommandSending(unittest.TestCase):
         self.assertIsNone(self.session._current_turn_id)
         self.assertEqual(self.session.status, "running")
         self.assertEqual(len(self.process.commands), 1)
+        self.loop.run_until_complete(
+            self.manager._dispatch_event(self.session, {"type": "agent_settled", "aborted": False})
+        )
 
     def test_send_abort(self):
         """Test that send_abort sends the correct command."""
@@ -437,7 +440,7 @@ class TestAgentCrashRecovery(unittest.TestCase):
         process flow through to registered event handlers (not just that a new
         process is spawned).
         """
-        # Phase 1: Initial session with events, then crash
+        # Simulate a crash before Pi can report settlement.
         initial_events = [
             {"type": "session", "sessionId": "s1"},
             {"type": "agent_start"},
@@ -445,7 +448,6 @@ class TestAgentCrashRecovery(unittest.TestCase):
         ]
         self.process.reset_script(initial_events)
 
-        # Collect all events
         received_events = []
 
         async def event_handler(sess, event):
@@ -453,61 +455,46 @@ class TestAgentCrashRecovery(unittest.TestCase):
 
         self.manager.on_event(self.session, event_handler)
 
-        # Read initial events, then simulate crash
         self.process._returncode = 1
         self.process._closed = True
 
-        # Mock spawn_session to simulate respawn with a new fake process
         respawned_events = [
             {"type": "session", "sessionId": "s2"},
             {"type": "agent_start"},
             {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "respawned"}},
             {"type": "agent_end"},
+            {"type": "agent_settled", "aborted": False},
         ]
         new_process = FakeAgentProcess(script=respawned_events)
-
-        # Track whether spawn was called
         spawn_called = []
 
         async def fake_spawn(sess, continue_session=False):
-            # Simulate what spawn_session does: set up new process
             sess.process = new_process
             sess.status = "running"
             spawn_called.append(True)
             return True
 
         with patch.object(self.manager, 'spawn_session', side_effect=fake_spawn):
-            # Trigger crash detection and auto-respawn
             loop = asyncio.get_event_loop()
             loop.run_until_complete(
                 self.manager._read_events(self.session)
             )
-
-            # Verify spawn was called
             self.assertGreater(len(spawn_called), 0, "spawn_session should have been called")
 
-            # Now manually read events from the respawned process
-            # (simulating what the real spawn_session's reader task would do)
+            # The mocked spawn does not launch a reader for the new process.
             new_process._closed = True
             new_process._returncode = 0
             loop.run_until_complete(
                 self.manager._read_events(self.session)
             )
 
-        # Verify crash was detected (from first _read_events)
         event_types = [e.get("type") for e in received_events]
         self.assertIn("process_exited", event_types, "Should receive process_exited event")
-
-        # Verify respawned process events flowed through (event stream reconnected)
-        # The respawned process should have emitted agent_start, message_update, agent_end
         self.assertIn("agent_start", event_types, "Should receive agent_start from respawned process")
         self.assertIn("agent_end", event_types, "Should receive agent_end from respawned process")
 
-        # Verify the message content from the respawned process
         message_updates = [e for e in received_events if e.get("type") == "message_update"]
         self.assertGreater(len(message_updates), 0, "Should receive message_update from respawned process")
-
-        # Verify the session is now using the new process
         self.assertIs(self.session.process, new_process, "Session should use the respawned process")
 
 
@@ -631,23 +618,17 @@ class TestFakeAgentProcess(unittest.TestCase):
         """make_streaming_response_script should create proper event sequence."""
         script = make_streaming_response_script("你好，我是 Agent")
 
-        # Should start with agent_start
         self.assertEqual(script[0]["type"], "agent_start")
-
-        # Should have message_update events with text_delta
         delta_events = [e for e in script if e["type"] == "message_update"]
         self.assertGreater(len(delta_events), 0)
-
-        # All deltas should concatenate to the full text
         full_text = "".join(
             e["assistantMessageEvent"]["delta"]
             for e in delta_events
         )
         self.assertEqual(full_text, "你好，我是 Agent")
-
-        # Should end with turn_end and agent_end
-        self.assertEqual(script[-2]["type"], "turn_end")
-        self.assertEqual(script[-1]["type"], "agent_end")
+        self.assertEqual(script[-3]["type"], "turn_end")
+        self.assertEqual(script[-2]["type"], "agent_end")
+        self.assertEqual(script[-1], {"type": "agent_settled", "aborted": False})
 
     def test_make_tool_call_script(self):
         """make_tool_call_script should create proper tool call sequence."""
@@ -659,6 +640,7 @@ class TestFakeAgentProcess(unittest.TestCase):
         self.assertEqual(script[2]["type"], "tool_execution_end")
         self.assertEqual(script[2]["isError"], False)
         self.assertEqual(script[3]["type"], "agent_end")
+        self.assertEqual(script[4], {"type": "agent_settled", "aborted": False})
 
 
 class TestMultiNodeIsolation(unittest.TestCase):

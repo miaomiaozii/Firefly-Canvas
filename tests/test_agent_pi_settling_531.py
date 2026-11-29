@@ -1,10 +1,13 @@
 """Exercise Pi's native end/settled gap through the public Agent routes."""
 import json
+import time
+from unittest.mock import Mock
 
 import pytest
 
 import main  # noqa: F401 - initialize the production app before its routers
 from app.routers import api_agent_tools
+from app.services import agent_host
 from app.services.agent_node_state import ownership_fields
 from tests.test_agent_plan_present_binding_482 import Pipe, binding_http  # noqa: F401
 from tests.test_agent_pi_recovery_531 import node_request, pi_public_status
@@ -102,3 +105,65 @@ def test_pi_settling_preserves_exactly_one_native_delivery(binding_http, settlin
     else:
         assert final['turn_id'] and final['turn_id'] != end['turn_id']
         assert sum(event['type'] == 'user_prompt' and event.get('request_id') == 'next' for event in events) == 1
+
+
+@pytest.mark.parametrize('native_next', ['silence', 'process_exit', 'agent_start', 'agent_settled'])
+def test_pi_missing_settlement_never_guesses_delivery(binding_http, settling_pipe, monkeypatch, native_next):
+    http = binding_http
+    state, commands, rejected = settling_pipe
+    session = http.prime()
+    process = session.process
+    initial = http.wait_event('actor', 'agent_start')['event']
+    state['settling'] = True
+    process.native_state['isStreaming'] = True
+    process.emit({'type': 'agent_end'})
+    end = http.wait_event('actor', 'agent_end', after_seq=initial['seq'])['event']
+    node_request(http, 'follow_up', {'message': 'Keep this input local until settlement', 'request_id': 'guarded'})
+    before_deadline = time.time()
+    http.client.portal.call(http.manager._idle_watchdog_pass, before_deadline)
+    assert pi_public_status(http)['is_busy'] and len(commands) == 1 and not rejected
+
+    if native_next == 'process_exit':
+        process.terminate()
+        http.wait_event('actor', 'process_exited', after_seq=end['seq'])
+    elif native_next in ('agent_start', 'agent_settled'):
+        if native_next == 'agent_settled':
+            state['settling'] = process.native_state['isStreaming'] = False
+        process.emit({'type': native_next})
+        http.wait_event('actor', native_next, after_seq=end['seq'])
+
+    deadline = before_deadline + agent_host.IDLE_TIMEOUT_SECONDS + 1
+    if native_next != 'process_exit':
+        # Recent pipe activity must not extend the old settlement deadline.
+        clock = Mock(wraps=time)
+        clock.time.return_value = deadline - 1
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_host, 'time', clock)
+            process.emit({'type': 'test_pipe_barrier'})
+            http.wait_event('actor', 'test_pipe_barrier', after_seq=end['seq'])
+    http.client.portal.call(http.manager._idle_watchdog_pass, deadline)
+    if native_next in ('agent_start', 'agent_settled'):
+        if native_next == 'agent_settled':
+            http.wait_event('actor', 'agent_start', after_seq=end['seq'])
+            assert len(commands) == 2 and commands[-1]['streamingBehavior'] == 'followUp'
+        else:
+            assert len(commands) == 1
+        assert session.process is process and pi_public_status(http)['is_running']
+        assert not [r for r in http.records(http.project, 'actor') if r['event']['type'] == 'error']
+        return
+
+    status = pi_public_status(http)
+    assert status['status'] == 'stopped' and not status['is_running'] and not status['is_busy']
+    events = [r['event'] for r in http.records(http.project, 'actor')]
+    assert [(e['request_id'], e['delivery']) for e in events if e['type'] == 'input_delivery_terminal'] == [
+        ('guarded', 'unsent')]
+    assert not [e for e in events if e['type'] == 'input_delivery_attempt' or e.get('request_id') == 'guarded'
+                and e['type'] == 'user_prompt']
+    assert [e.get('code') for e in events if e['type'] == 'error'] == (
+        ['PI_SETTLEMENT_TIMEOUT'] if native_next == 'silence' else [])
+    assert len(commands) == 1 and not rejected
+    state['settling'] = False
+    node_request(http, 'prompt', {'message': 'A new input after recovery', 'request_id': 'recovered'})
+    http.wait_event('actor', 'agent_start', after_seq=end['seq'])
+    assert session.process is not process and len(commands) == 2
+    assert commands[-1]['message'] == 'A new input after recovery'
