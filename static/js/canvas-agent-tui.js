@@ -732,6 +732,8 @@ function agentToolNodeIds(args) {
     return [...new Set(ids.filter(id => typeof id === 'string' && id && canvasState.nodes.some(node => node.id === id)))];
 }
 
+// Labels exist only for the real registered executors in app/agent_extensions/canvas-tools.ts.
+// Unknown tools retain their original name; targets are only labels we can verify now.
 function agentToolSummary(activity) {
     const name = String(activity.name || '');
     // The Codex adapter prefixes Firefly's registered tool names with its server name.
@@ -3512,6 +3514,7 @@ function agentDiffPresentationHtml(message) {
     if (data.undone === true) summary += ` · ${tr('smart.agentPresentDiffUndone')}`;
     const note = data.detail === 'summary' ? `<div>${escapeHtml(tr('smart.agentPresentDiffSummary'))}</div>` : '';
     const title = [p.title, summary].filter(Boolean).join(' · ');
+    // Even server-resolved diffs can contain user-authored values; never turn them into HTML or actions.
     // The disclosure shows only what the server sent and cannot execute or undo it.
     return `<div class="agent-tui-msg agent-tui-presentation agent-tui-diff" data-agent-presentation="${escapeAttr(p.id)}"><details data-agent-diff-details="${escapeAttr(p.id)}"${message.diffExpanded ? ' open' : ''}><summary title="${escapeAttr(title)}">${escapeHtml(summary)}</summary><pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>${note}</details></div>`;
 }
@@ -5639,6 +5642,7 @@ function renderMarkdown(text){
             }
             blocks.push(`<div class="agent-md-table"><table><thead><tr>${heads}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`);
         } else if (item) {
+            // An explicitly hard-broken bold lead plus indented text renders as a heading and description.
             flush();
             const ordered = orderedMarker.test(item[2]), tag = ordered ? 'ol' : 'ul';
             const first = ordered ? Number.parseInt(item[2], 10) : 1, items = [];
