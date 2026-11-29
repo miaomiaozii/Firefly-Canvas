@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from firefly_usage import collect_pi_turn_usage, usage_has_data
 
+from .agent_codex_usage import CodexUsageBaseline, CodexUsageObservation
+
 logger = logging.getLogger(__name__)
 
 # --- #239：子进程超时必杀 + 退出树杀（防 pi sidecar 僵尸/进程树泄漏，抄 ComfyArt 7eab251 P0） ---
@@ -546,6 +548,7 @@ class AgentSession:
     _codex_cleanup: bool = False
     _codex_abort_requested: bool = False
     _codex_completed_model: Optional[tuple[str, str]] = None
+    _codex_usage_baseline: Optional[CodexUsageBaseline] = field(default=None, repr=False)
     _pi_abort_watchdog: Optional[asyncio.Task] = field(default=None, repr=False)
     _input_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _follow_ups: deque = field(default_factory=deque, repr=False)
@@ -759,6 +762,10 @@ class AgentHostManager:
             session._reader_task is not None and not session._reader_task.done()
         ):
             raise RuntimeError("Agent runtime has not finished stopping")
+        # Idle Codex rehydrates before each exec. Only a different host or binding
+        # breaks continuity here; explicit stop already cleared the baseline.
+        if host != 'codex' or session.agent_cli != host or session.ext_session_id != ext_session_id:
+            session._codex_usage_baseline = None
         session._generation += 1
         session.agent_cli = host
         session.model = model
@@ -1654,9 +1661,11 @@ class AgentHostManager:
             raise RuntimeError(f"Agent {session.node_id} busy：codex 拒收并发 prompt（ADR 0024 不变量）")
         settings_snapshot = settings_snapshot or (session.model, session.reasoning_effort)
         turn_model, turn_effort = settings_snapshot
-        turn_binding = session.ext_session_id if allow_resume else None
-        # #343 per-turn 双保险：validate 只在 spawn/validate 路径跑，每轮参数（model、
-        # ext_session_id 会进 resume argv）再验一次；不合白名单直接拒（上层按轮失败）。
+        previous_binding = session.ext_session_id
+        turn_binding = previous_binding if allow_resume else None
+        # Consume continuity at admission, even if spawn or stdin fails (#542).
+        usage_baseline, session._codex_usage_baseline = session._codex_usage_baseline, None
+        # Resume identifiers go into argv and must still be validated per turn (#343).
         for _name, _val in (("node_id", session.node_id),
                             ("model", turn_model),
                             ("session_id", turn_binding)):
@@ -1805,7 +1814,8 @@ class AgentHostManager:
             self._read_codex_turn(session, process, resumed, message, degrade_budget,
                                   settings_snapshot=settings_snapshot, ref_paths=tuple(ref_paths or ()),
                                   host=host, generation=generation, stderr_result=stderr_result,
-                                  resume_binding=turn_binding, replay_through=replay_through)
+                                  resume_binding=turn_binding, replay_through=replay_through,
+                                  previous_binding=previous_binding, usage_baseline=usage_baseline)
         )
 
     async def _read_codex_turn(
@@ -1818,7 +1828,8 @@ class AgentHostManager:
         *, settings_snapshot: Optional[tuple[str, Optional[str]]] = None,
         ref_paths: tuple = (), host: Optional[str] = None, generation: Optional[int] = None,
         stderr_result: Optional[Future] = None, resume_binding: Optional[str] = None,
-        replay_through: Optional[int] = None,
+        replay_through: Optional[int] = None, previous_binding: Optional[str] = None,
+        usage_baseline: Optional[CodexUsageBaseline] = None,
     ) -> None:
         """codex 单轮 reader：JSONL → 内部词汇（ADR 0024 §1），轮末清进程槽。"""
         from .agent_adapters.codex_adapter import map_codex_event
@@ -1827,6 +1838,7 @@ class AgentHostManager:
         generation = session.generation if generation is None else generation
         settings_snapshot = settings_snapshot or (session.model, session.reasoning_effort)
         saw_turn_completed = saw_turn_aborted = False
+        usage_observation = CodexUsageObservation()
         native_failure = False
         native_detail = ''
         prior_model = session._codex_completed_model
@@ -1848,10 +1860,13 @@ class AgentHostManager:
                 try:
                     raw = json.loads(line)
                 except json.JSONDecodeError:
+                    usage_observation.invalid = True
                     logger.warning(f"codex {session.node_id}: non-JSONL line: {line[:120]!r}")
                     continue
                 if not isinstance(raw, dict):
+                    usage_observation.invalid = True
                     continue
+                usage_observation.observe(raw)
                 session._last_activity = time.time()
                 raw_type = raw.get('type')
                 if raw_type in ('turn.failed', 'error'):
@@ -1896,12 +1911,11 @@ class AgentHostManager:
                         # 监理裁定：未知 item 取证仅入库，不广播 live（回放消费方忽略）。
                         self._persist_event(session, event, host=host, generation=generation)
                         continue
-                    if etype == "usage" and not event.get("cumulative"):
-                        await self._record_codex_usage(session, event.get("usage") or {})
                     await self._dispatch_event(session, event, host=host, generation=generation)
         except asyncio.CancelledError:
             cancelled = True
         except Exception as e:
+            usage_observation.invalid = True
             logger.error(f"codex reader died for {session.node_id}: {e}")
         finally:
             if process.poll() is None and (cancelled or session._stopping
@@ -1991,6 +2005,17 @@ class AgentHostManager:
                                                host=host, generation=generation)
             elif session.ext_session_id:
                 session._codex_completed_model = (session.ext_session_id, settings_snapshot[0])
+                if (clean_wait and type(exit_code) is int and exit_code == 0
+                        and host == 'codex' and not session._codex_abort_requested
+                        and usage_observation.thread_id == session.ext_session_id
+                        and resumed == bool(resume_binding)):
+                    # Commit the observation before best-effort storage; otherwise a failed
+                    # insert would charge this turn to the next one.
+                    session._codex_usage_baseline, usage_delta = usage_observation.settle(
+                        resume_binding=resume_binding or None, previous_binding=previous_binding,
+                        baseline=usage_baseline,
+                    )
+                    await self._record_codex_usage(session, usage_delta, model=settings_snapshot[0])
             async with session._input_lock:
                 session._codex_cleanup = False
                 if not self._runtime_matches(session, host, generation) or session._stopping:
@@ -2042,14 +2067,11 @@ class AgentHostManager:
         except Exception as e:
             logger.warning(f"Failed to persist extSessionId for {session.node_id}: {e}")
 
-    async def _record_codex_usage(self, session: AgentSession, usage: dict) -> None:
-        """codex turn.completed usage → ops.db（与 #258 pi 采集点同表同语义；
-        键归一交给 firefly_usage 别名表）。遥测 best-effort。"""
+    async def _record_codex_usage(self, session: AgentSession, usage: dict, *, model: str) -> None:
         try:
             if not usage_has_data(usage):
                 return
             duration = time.time() - session._turn_started_at if session._turn_started_at else None
-            model = str(session.model or "")
             store_call = getattr(_app_main, "project_store_call", None)
             if store_call is None:
                 return
@@ -2072,6 +2094,7 @@ class AgentHostManager:
         from .agent_batch import invalidate
         invalidate(session.project_id, session.node_id)
         if session.agent_cli == "codex":
+            session._codex_usage_baseline = None
             # ADR 0024：abort=SIGINT 单轮（实测 rollout 实时落盘、可 resume）。
             # Windows 无 SIGINT：terminate() 终止当前轮进程（不毁 sessionId）。
             session._codex_abort_requested = True
@@ -2469,6 +2492,7 @@ class AgentHostManager:
         （Windows taskkill /T /F，await killer + 等待退出），最后清场，无僵尸/树泄漏。
         """
         session._stopping = True
+        session._codex_usage_baseline = None
         self._cancel_pi_abort_watchdog(session)
         process, reader_task = session.process, session._reader_task
 

@@ -94,6 +94,10 @@
 - `app/routers/api_mcp.py` 的 `_HOSTED_STORE_READ_TOOLS` 仅放行显式项目的无标签页存储读取；新工具不能仅凭不在 `WRITE_TOOLS` 就进白名单。协议/路由回归见 `tests/test_mcp_endpoint.py`；视口就绪合同见 ADR 0022。
 - `app/services/agent_host.py` 的共享提示区分资源库与画布节点，用列表加节点详情核对 `images[].asset_id`；不在写入口去重。媒体导入边界见 `tests/test_agent_media_tools.py`；layout 的 OTHER_AGENT 仍由 `app/services/agent_layout.py` 跳过。
 
+### 托管 Codex 用量（#542）
+
+- `app/services/agent_host.py` 在原生轮次干净退出后才交给 `app/services/agent_codex_usage.py` 判断差值；基线只在当前 session 内。见 ADR 0024 和 `tests/test_agent_codex_usage_542.py` 的原生 JSONL → 项目用量 API 回归。
+
 ### 结构化诊断日志（T17 #37）
 
 - 稳定符号：`firefly_diagnostics.py`（`STABLE_LEVELS` 11 个事件名、`emit`、`clear`、`read_events`）。

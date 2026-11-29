@@ -25,8 +25,8 @@ Agent 节点支持第二宿主 codex（本机 CLI 已装）。codex 无 pi 式�
 | item/web_search | tool_execution_* | tool_execution_* | |
 | item/error（completed） | 非致命 ErrorItem | error，level=warning | 原始诊断折叠；工具失败只在工具结果中显示 |
 | turn.failed / error（顶层） | 确定的原生失败 | error，level=error | 优先保留 turn.failed 诊断；进程退出兜底只用本次 stderr |
-| token_count | usage | usage（status 载荷） | codex total 为全程累计非增量——ops.db 记账差分（实测钉） |
-| turn_completed | agent_end | turn_end + agent_end(running) | 之后进程退出 |
+| token_count | usage | usage（status 载荷） | 旧事件，仅观察，不用于入账 |
+| turn.completed | agent_end | turn_end + usage + agent_end(running) | 保留原生累计事件；确认进程正常退出后才计算入账差值 |
 | turn_aborted | abort→agent_end | agent_end(stopReason=aborted) | abort 用 SIGINT |
 | （退出码≠0/异常） | process_exited | process_exited | 与 pi 同义 |
 
@@ -48,6 +48,8 @@ resume 在开始轮前明确拒绝当前 thread（无 stdout、正常等到非�
 换模型仍用原 thread + 新模型参数发送。仅当内存中已有该宿主/绑定成功提交的上次模型，且本次原生非致命诊断与精确新旧模型一致，显示续接 notice；它不是确认成功。没有这份证据（例如宿主重启）时保留普通原生告警，不推断续接结果。
 
 首次输出前的无活动观察窗为 240 秒，给本地模型预填充多一倍余量；已收到正文、思考增量或工具开始后沿用 120 秒。提醒只观察，不终止、不重发、不改 900 秒回收门槛。
+
+#542：托管 Codex 的 `turn.completed.usage` 是 thread 累计快照，不是本轮计费。一次干净的 `thread.started` → `turn.started` → `turn.completed` 加上正常进程退出才接受快照。首轮确认是新 thread 时从零计；resume 只有在显式 binding、原生 thread ID 和当前服务内的上一轮基线三者相同且计数可比较时才记差值。失败、中止、切换宿主或绑定及服务重启会断开连续性。没有基线或计数下降时，仍可用本轮干净有效的快照建立下一轮基线；无效、全零、重复完成或身份不符不能建立基线。先推进基线再尝试写入 `ops.db`，归属本轮已提交模型。跳过的轮次会少记，而不是用累计值多记；同一线程在 Firefly 之外的变化未必可观察。这不修改历史行、Pi、一次性对话或原生用量事件。
 
 不变量：
 1. sessionId 落盘先于 spawn（幂等）；同节点 busy 时拒收并发 prompt；abort=SIGINT 单轮，不毁 sessionId。
