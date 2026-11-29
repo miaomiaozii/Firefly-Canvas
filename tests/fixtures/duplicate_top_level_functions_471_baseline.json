@@ -3892,7 +3892,7 @@
         {
           "module": "tests/ws_stats_reconnect_browser.py",
           "ordinal": 1,
-          "ast_sha256": "c4d1fe43e3cf2a0e8ec57b6f96f09114ced6513ae6cf7c1aa069dc2542af023a"
+          "ast_sha256": "6325bea143ddc7b4748c5f784650f63d3229316c5edc7fb26513a3267261bce4"
         }
       ]
     },
