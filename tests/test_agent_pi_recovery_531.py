@@ -21,7 +21,7 @@ def eventually_status(http, expected, timeout=3):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = pi_public_status(http)
-        if state['status'] == expected:
+        if state['status'] == expected and (expected != 'running' or not state['is_busy']):
             return state
         time.sleep(.01)
     pytest.fail(f'Agent did not reach {expected!r}: {state}')
@@ -43,11 +43,16 @@ def pi_rpc(monkeypatch):
         if command['type'] == 'prompt':
             pipe.process.emit({'type': 'agent_start'})
         if command['type'] == 'abort' and control['abort_terminal']:
-            pipe.process.emit({'type': 'agent_end'})
+            finish_pi_response(pipe.process)
         return count
 
     monkeypatch.setattr(Pipe, 'write', write)
     return commands, control
+
+
+def finish_pi_response(process):
+    process.emit({'type': 'agent_end'})
+    process.emit({'type': 'agent_settled', 'aborted': False})
 
 
 def node_request(http, route, body):
@@ -74,7 +79,7 @@ def test_late_layout_decision_starts_native_response_on_original_turn(binding_ht
                                'include_user_nodes': True}, transport='hosted')
     assert pending and receipt['code'] == 'CONFIRM_PENDING', receipt
     canvas = http.store.canvas(http.project)
-    session.process.emit({'type': 'agent_end'})
+    finish_pi_response(session.process)
     ended = http.wait_event('actor', 'agent_end')['event']
     eventually_status(http, 'running')
     node_request(http, 'confirm', {'confirm_id': receipt['confirm_id'], 'approved': approved})
@@ -84,7 +89,7 @@ def test_late_layout_decision_starts_native_response_on_original_turn(binding_ht
     assert [command['type'] for command in commands] == ['prompt', 'prompt']
     assert code in commands[1]['message']
     started = http.wait_event('actor', 'agent_start', after_seq=ended['seq'])['event']
-    session.process.emit({'type': 'agent_end'})
+    finish_pi_response(session.process)
     resumed = http.wait_event('actor', 'agent_end', after_seq=started['seq'])['event']
     assert resumed['turn_id'] == ended['turn_id']
     eventually_status(http, 'running')
@@ -93,7 +98,7 @@ def test_late_layout_decision_starts_native_response_on_original_turn(binding_ht
     assert sum(event['type'] == 'user_prompt' for event in events) == 1
     node_request(http, 'follow_up', {'message': 'A genuine later user message', 'request_id': 'later'})
     assert commands[-1]['type'] == 'prompt'
-    session.process.emit({'type': 'agent_end'})
+    finish_pi_response(session.process)
     latest = http.wait_event('actor', 'agent_end', after_seq=resumed['seq'])['event']
     assert latest['turn_id'] != ended['turn_id']
 
@@ -102,13 +107,13 @@ def test_idle_steer_starts_a_logical_turn(binding_http, pi_rpc):
     http = binding_http
     commands, _ = pi_rpc
     session = http.prime()
-    session.process.emit({'type': 'agent_end'})
+    finish_pi_response(session.process)
     old = http.wait_event('actor', 'agent_end')['event']
     eventually_status(http, 'running')
     node_request(http, 'steer', {'message': 'A new idle input', 'request_id': 'idle-steer'})
     assert commands[-1]['type'] == 'prompt'
     start = http.wait_event('actor', 'agent_start', after_seq=old['seq'])['event']
-    session.process.emit({'type': 'agent_end'})
+    finish_pi_response(session.process)
     latest = http.wait_event('actor', 'agent_end', after_seq=start['seq'])['event']
     assert latest['turn_id'] and latest['turn_id'] != old['turn_id']
 
@@ -135,7 +140,7 @@ def test_abort_without_native_terminal_stops_only_this_runtime_and_next_input_re
     node_request(http, 'prompt', {'message': 'Recover without restarting Firefly'})
     assert session.process is not old_process
     started = http.wait_event('actor', 'agent_start', after_seq=initial['seq'])['event']
-    session.process.emit({'type': 'agent_end'})
+    finish_pi_response(session.process)
     assert http.wait_event('actor', 'agent_end', after_seq=started['seq'])['event']['turn_id']
     assert not eventually_status(http, 'running')['stop_error']
 
@@ -157,5 +162,5 @@ def test_native_abort_terminal_disarms_watchdog_before_later_user_turn(binding_h
     assert current['is_running'] and current['is_busy'] and not current['stop_error']
     assert session.process is old_process
     assert [cmd['type'] for cmd in commands] == ['prompt', 'abort', 'prompt']
-    session.process.emit({'type': 'agent_end'})
+    finish_pi_response(session.process)
     assert http.wait_event('actor', 'agent_end', after_seq=started['seq'])['event']['turn_id'] != ended['turn_id']

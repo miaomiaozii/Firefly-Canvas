@@ -167,6 +167,9 @@ def test_actual_worker_receives_snapshot_and_correlated_acceptance(backend, tran
     b = backend
     if input_type != "prompt":
         b.start()
+        if input_type == "steer":
+            b.session._turn_open = True
+            b.session.status = "busy"
     refs = [{"node_id": "group", "title": "FORGED", "type": "FORGED", "text": "FORGED"},
             {"node_id": "group"}, {"node_id": "p"}]
     resolved = resolve_node_refs(b.store.canvas(b.pid), refs)
@@ -201,6 +204,9 @@ def test_actual_worker_receives_snapshot_and_correlated_acceptance(backend, tran
 def test_missing_and_empty_refs_never_inherit(backend, transport, input_type):
     b = backend
     worker = b.start()
+    if input_type == "steer":
+        b.session._turn_open = True
+        b.session.status = "busy"
     for extras in ({"refs": [{"node_id": "p"}]}, {}, {"refs": []}):
         status, reply = b.send(transport, input_type, {"message": "next", **extras})
         assert status == 200, reply
@@ -215,6 +221,7 @@ def test_missing_and_empty_refs_never_inherit(backend, transport, input_type):
             assert "request_id" not in b.events()[-1]
         if input_type != "steer":
             asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_end"}))
+            asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_settled"}))
 
 
 @pytest.mark.parametrize("transport", ["rest", "ws"])
@@ -262,6 +269,7 @@ def test_delayed_prompt_preserves_per_message_refs_images_and_retries_failed_del
         assert b.session._follow_ups and not any(e.get("request_id") == "queued-id" and e["type"] == "user_prompt" for e in b.events())
         asyncio.run(b.manager._dispatch_event(b.session, {"type": "auto_retry_end", "success": True}))
         asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_end"}))
+        asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_settled"}))
     finally:
         worker.process.stdin = original_stdin
     assert not b.session._follow_ups
@@ -273,7 +281,7 @@ def test_delayed_prompt_preserves_per_message_refs_images_and_retries_failed_del
     command = attempted[0]
     assert command == {"type": "prompt", "message": "queued\n\n" + snapshot["context"] +
                        "\n\n【参考框素材清单】Material（图片已随本消息注入；视频/超限项见跳过原因）",
-                       "images": ["old-image", {"type": "image", "data": base64.b64encode(content).decode("ascii"), "mimeType": "image/png"}]}
+                       "streamingBehavior": "followUp", "images": ["old-image", {"type": "image", "data": base64.b64encode(content).decode("ascii"), "mimeType": "image/png"}]}
     assert queued["text"] == "queued" and queued["node_refs"] == snapshot["node_refs"]
     assert queued["node_ref_context"] == snapshot["context"]
     assert not any(e.get("type") == "user_prompt" and e.get("request_id") == "queued-id" for e in live)
@@ -470,19 +478,27 @@ def _save_and_check_snapshot_chronology(b, monkeypatch, transport):
     assert status == 200, reply
     assert worker.received.empty()
     asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_end"}))
+    if selected_host == "pi":
+        asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_settled"}))
     follow = worker.command()
     assert follow["type"] == "prompt" and follow["message"].startswith("FOLLOW\n\n")
     status, reply = b.send(transport, "prompt", {"message": "ROUND TWO", "refs": [], "request_id": "p2"})
     assert status == 200, reply
     assert worker.received.empty()
     asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_end"}))
-    assert worker.command() == {"type": "prompt", "message": "ROUND TWO"}
+    expected = {"type": "prompt", "message": "ROUND TWO"}
+    if selected_host == "pi":
+        asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_settled"}))
+        expected["streamingBehavior"] = "followUp"
+    assert worker.command() == expected
     accepted = [e for e in b.events() if e["type"] in ("user_prompt", "queued_input")]
     assert [e["type"] for e in accepted] == ["user_prompt", "queued_input", "queued_input", "user_prompt", "queued_input", "user_prompt"]
     assert accepted[2]["request_id"] == accepted[3]["request_id"] == "f1"
     assert accepted[2]["node_ref_context"] == accepted[3]["node_ref_context"]
     assert accepted[4]["request_id"] == accepted[5]["request_id"] == "p2"
     asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_end"}))
+    if selected_host == "pi":
+        asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_settled"}))
     assert "Stored title" in accepted[0]["node_ref_context"]
     assert "Changed between inputs" in accepted[1]["node_ref_context"]
     records = b.manager.load_events(b.pid, "agent")["events"]
@@ -637,7 +653,8 @@ def test_legacy_rest_json_string_body_still_supported(backend, input_type):
     worker = b.start()
     status, reply = b.send("rest", input_type, "legacy string")
     assert status == 200, reply
-    assert worker.command() == {"type": "prompt" if input_type == "follow_up" else input_type, "message": "legacy string"}
+    assert worker.command() == {"type": "prompt", "message": "legacy string",
+                                **({"streamingBehavior": "steer"} if input_type == "steer" else {})}
 
 
 @pytest.mark.parametrize("images", [None, "not-an-array", [12]])
@@ -680,7 +697,8 @@ def test_request_id_without_refs_is_saved_without_context(backend, transport, in
     worker = b.start()
     status, reply = b.send(transport, input_type, {"message": "plain", "request_id": "plain-id"})
     assert status == 200 and reply["request_id"] == "plain-id" and reply["node_refs"] == []
-    assert worker.command() == {"type": "prompt" if input_type == "follow_up" else input_type, "message": "plain"}
+    assert worker.command() == {"type": "prompt", "message": "plain",
+                                **({"streamingBehavior": "steer"} if input_type == "steer" else {})}
     event = b.events()[-1]
     assert event["request_id"] == "plain-id" and "node_refs" not in event and "node_ref_context" not in event
 
@@ -750,7 +768,8 @@ def test_connected_ws_reloads_refs_and_recovers_from_actual_send_failure(backend
             assert ws.receive_json()["type"] == "input_accepted"
     finally:
         worker.process.stdin = original_stdin
-    assert worker.command() == {"type": "prompt" if input_type == "follow_up" else input_type, "message": "repaired"}
+    assert worker.command() == {"type": "prompt", "message": "repaired",
+                                **({"streamingBehavior": "steer"} if input_type == "steer" else {})}
     assert len(b.events()) == 1 and b.events()[0]["request_id"] == "repaired"
 
 
@@ -796,7 +815,8 @@ def test_attachments_reach_agent_and_survive_replay(backend, transport, input_ty
     })
     assert status == 200, response
     sent = b.workers[0].command()
-    assert sent["type"] == input_type
+    assert sent["type"] == "prompt"
+    assert sent.get("streamingBehavior") == ("steer" if input_type == "steer" else None)
     assert json.loads(sent["message"].splitlines()[-2]) == records
     assert b.events()[0]["attachments"] == records
 
@@ -827,6 +847,7 @@ def test_busy_input_keeps_attachment_snapshot_through_delivery_and_restart(backe
     ]
 
     asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_end"}))
+    asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_settled"}))
     command = worker.command()
     assert command["type"] == "prompt" and command["message"].splitlines()[0] == "first"
     assert json.loads(command["message"].splitlines()[-2]) == [first]

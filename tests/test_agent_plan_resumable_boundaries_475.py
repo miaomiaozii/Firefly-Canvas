@@ -293,7 +293,9 @@ def test_R07_pending_competitor_and_repeated_decisions_preserve_one_real_late_ap
                 assert http.processes[-1].stdin.getvalue() == sent['text']
             else:
                 commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-                assert [c['message'] for c in commands if c['type'] == 'follow_up'] == [sent['text']]
+                assert [c for c in commands if c.get('streamingBehavior') == 'followUp'] == [
+                    {'type': 'prompt', 'message': sent['text'], 'streamingBehavior': 'followUp'},
+                ]
         assert read(http, draft, actor) == saved and operations(http) == saved_ops
     finally:
         confirm(http, actor, event, False)
@@ -447,7 +449,9 @@ def test_R12_actual_testclient_lifespan_loop_shutdown_does_not_revive_old_gate(
                 assert http.processes[-1].stdin.getvalue() == sent['text']
             else:
                 commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-                assert [c['message'] for c in commands if c['type'] == 'follow_up'] == [sent['text']]
+                assert [c for c in commands if c.get('streamingBehavior') == 'followUp'] == [
+                    {'type': 'prompt', 'message': sent['text'], 'streamingBehavior': 'followUp'},
+                ]
     before_close_native = native_inputs(http, actor)
     # This exits the real TestClient application lifespan and its execution loop, not an internal task.
     close()

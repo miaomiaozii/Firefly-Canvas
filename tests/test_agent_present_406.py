@@ -146,6 +146,7 @@ def test_pending_question_answer_queues_once_and_becomes_a_real_new_user_turn(en
             assert [r['event'] for r in records if r['event']['type'] == 'question'] == live
             assert [r['event'] for r in await agent_present_events(env, 'events/page') if r['event']['type'] == 'question'] == live
             await manager._dispatch_event(env.session, {'type': 'agent_end'})
+            await manager._dispatch_event(env.session, {'type': 'agent_settled'})
             prompts = [r['event'] for r in await agent_present_events(env) if r['event']['type'] == 'user_prompt']
             assert len(prompts) == 2 and prompts[1]['turn_id'] not in (None, original)
             assert prompts[1]['request_id'] == 'human-answer' and 'Bright' in prompts[1]['text']
@@ -274,6 +275,7 @@ def test_idle_codex_answer_keeps_original_card_envelope_and_starts_a_new_real_tu
         await env.start()
         try:
             await manager._dispatch_event(env.session, {'type': 'agent_end'})
+            await manager._dispatch_event(env.session, {'type': 'agent_settled'})
             env.session.process = None
             node = next(n for n in env.store.canvas(env.project)['nodes'] if n['id'] == 'actor')
             env.store.apply_agent_host_mutations(env.project, [{'op': 'upsert_node', 'node': {**node, 'agentCli': 'codex'}}],
@@ -447,6 +449,7 @@ def test_no_old_turn_guess_and_new_user_turn_expires_original_question(env):
             p = (await present(env, QUESTION)).json()['presentation']
             original = env.session._current_turn_id
             await manager._dispatch_event(env.session, {'type': 'agent_end'})
+            await manager._dispatch_event(env.session, {'type': 'agent_settled'})
             assert env.session._current_turn_id is None
             assert (await present(env, QUESTION)).status_code == 409
             sent = await env.client.post(f'/api/projects/{env.project}/agent-nodes/actor/prompt',
@@ -467,6 +470,7 @@ def test_external_mcp_with_no_runtime_does_not_spawn_and_get_never_creates_a_ses
         await env.start()
         try:
             await manager._dispatch_event(env.session, {'type': 'agent_end'})
+            await manager._dispatch_event(env.session, {'type': 'agent_settled'})
             manager.sessions.pop(f'{env.project}:actor')
             before = env.store.canvas(env.project)
             assert (await agent_present_mcp(env, {'action': 'get', 'presentation_id': 'missing'}))['isError']
@@ -497,6 +501,7 @@ def test_answer_pipe_failure_is_honest_and_never_retried_by_duplicate_post(env):
         try:
             p = (await present(env, QUESTION)).json()['presentation']
             await manager._dispatch_event(env.session, {'type': 'agent_end'})
+            await manager._dispatch_event(env.session, {'type': 'agent_settled'})
             pipe = BrokenPipe()
             env.session.process.stdin = pipe
             path = f'/api/projects/{env.project}/agent-nodes/actor/questions/{p["id"]}'
@@ -543,6 +548,7 @@ def test_presentation_turn_is_captured_before_live_subscribers_advance_fifo(env)
             async def finish_on_card(session, event):
                 if event['type'] == 'plan':
                     await manager._dispatch_event(session, {'type': 'agent_end'})
+                    await manager._dispatch_event(session, {'type': 'agent_settled'})
 
             env.session.event_handlers.append(finish_on_card)
             result = await present(env, {'action': 'show', 'kind': 'plan', 'title': 'Plan',

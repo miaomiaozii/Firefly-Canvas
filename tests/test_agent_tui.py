@@ -189,15 +189,17 @@ class TestAgentHostManager(unittest.TestCase):
             self.assertEqual(events[0]["input_type"], "follow_up")
 
             await self.manager._dispatch_event(session, {"type": "agent_end"})
+            await self.manager._dispatch_event(session, {"type": "agent_settled"})
             self.assertEqual([(c["type"], c["message"]) for c in fake.commands],
                              [("prompt", "先做这个"), ("prompt", "然后再做这个")])
             self.assertIsNotNone(session._current_turn_id)
             self.assertNotEqual(session._current_turn_id, first_turn)
             self.assertEqual([(e["type"], e.get("request_id")) for e in events],
-                             [("queued_input", "follow-1"), ("agent_end", None),
+                             [("queued_input", "follow-1"), ("agent_end", None), ("agent_settled", None),
                               ("input_delivery_attempt", "follow-1"), ("user_prompt", "follow-1")])
             self.assertFalse(session._follow_ups)
             await self.manager._dispatch_event(session, {"type": "agent_end"})
+            await self.manager._dispatch_event(session, {"type": "agent_settled"})
             self.assertIsNone(session._current_turn_id)
             self.assertEqual(len(fake.commands), 2)
 

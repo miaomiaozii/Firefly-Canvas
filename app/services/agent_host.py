@@ -502,6 +502,7 @@ class AgentSession:
     _generation: int = 0
     input_epoch: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False)
     _response_finishing: bool = False
+    _pi_settling: bool = False
     _retrying: bool = False
     _current_turn_id: Optional[str] = None
     _last_user_turn_id: Optional[str] = None
@@ -574,7 +575,7 @@ class AgentSession:
         native = self._native_state if self.agent_cli == "pi" and self.is_running else {}
         return bool(
             self.status in ("starting", "busy", "waiting_confirm")
-            or self._turn_open or self._stopping or self._response_finishing or self._retrying
+            or self._turn_open or self._stopping or self._response_finishing or self._pi_settling or self._retrying
             or self._current_turn_id is not None or bool(self._follow_ups)
             or (self.agent_cli == "codex" and (self.is_running or (
                 self._reader_task is not None and not self._reader_task.done())))
@@ -964,7 +965,7 @@ class AgentHostManager:
             if not self._runtime_matches(session, host, generation):
                 return
             self._cancel_pi_abort_watchdog(session)
-            session._turn_open = False
+            session._turn_open = session._pi_settling = False
             session._native_state = {}
             session._retrying = False
             session._current_turn_id = None
@@ -1028,8 +1029,10 @@ class AgentHostManager:
         self._persist_event(session, event, host=host, generation=generation)
         event_type = event.get("type", "")
 
+        pi_settled = host == "pi" and event_type == "agent_settled" and session._pi_settling
         if event_type == "agent_start":
             session._turn_open = True
+            session._pi_settling = False
             session.status = "busy"
             session._turn_started_at = time.time()
             session._stall_notified = False
@@ -1037,11 +1040,14 @@ class AgentHostManager:
             session._turn_open = False
             session.status = "running"
             session._retrying = event.get("willRetry") is True
-            if not session._retrying:
-                self._cancel_pi_abort_watchdog(session)
-            # Queue/streaming bits from an earlier get_state are now stale.
-            # Settings refresh them from the native host before accepting idle.
+            # Pi 1.6.1 can accept but never consume an input after its final queue
+            # check. Keep the Firefly FIFO local until agent_settled (#531).
+            session._pi_settling = host == "pi"
             session._native_state = {}
+        elif pi_settled:
+            session._retrying = False
+            session._native_state = {}
+            self._cancel_pi_abort_watchdog(session)
         elif event_type == "tool_execution_start":
             session.status = "busy"
         elif event_type == "auto_retry_start":
@@ -1060,14 +1066,18 @@ class AgentHostManager:
                 await self._record_turn_usage(session, event)
             await self._broadcast_event(session, event, host=host, generation=generation)
         finally:
-            if finishing and self._runtime_matches(session, host, generation):
+            if (finishing or pi_settled) and self._runtime_matches(session, host, generation):
                 async with session._input_lock:
-                    session._response_finishing = False
-                    if (not session._retrying and not session._stopping
-                            and not (host == "codex" and session._reader_task is asyncio.current_task())):
-                        session._current_turn_id = None
-                        session._current_request_id = None
-                        await self._deliver_follow_up(session)
+                    if self._runtime_matches(session, host, generation):
+                        session._response_finishing = False
+                        if pi_settled:
+                            session._pi_settling = False
+                        if (not session._retrying and not session._stopping
+                                and not (host == "codex" and session._reader_task is asyncio.current_task())):
+                            session._current_turn_id = None
+                            session._current_request_id = None
+                            if not session._pi_settling:
+                                await self._deliver_follow_up(session)
 
     async def _broadcast_event(self, session: AgentSession, event: dict, *, host: str, generation: int) -> None:
         for handler in list(session.event_handlers):
@@ -1199,7 +1209,8 @@ class AgentHostManager:
         return text
 
     async def send_prompt(self, session: AgentSession, message: str, images: list = None, *,
-                          node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None) -> None:
+                          node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None,
+                          streaming_behavior=None) -> None:
         """Admit an input atomically with end-of-turn queue delivery."""
         async with session._input_lock:
             if request_id is not None and request_id in session._recovered_input_ids:
@@ -1211,12 +1222,12 @@ class AgentHostManager:
             if session.is_busy:
                 await self._enqueue_follow_up(session, message, images=images, node_refs=node_refs,
                                               node_ref_context=node_ref_context, request_id=request_id,
-                                              attachment_refs=attachment_refs)
+                                              attachment_refs=attachment_refs, streaming_behavior=streaming_behavior or 'followUp')
             else:
                 try:
                     await self._start_logical_turn(session, message, images=images, node_refs=node_refs,
                                                    node_ref_context=node_ref_context, request_id=request_id,
-                                                   attachment_refs=attachment_refs)
+                                                   attachment_refs=attachment_refs, streaming_behavior=streaming_behavior)
                     if request_id is not None:
                         session._follow_up_ids.add(request_id)
                 except BaseException:
@@ -1250,7 +1261,8 @@ class AgentHostManager:
             raise
 
     async def _send_prompt_now(self, session: AgentSession, message: str, images: list = None, *,
-                               node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None) -> dict:
+                               node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None,
+                               streaming_behavior=None) -> dict:
         """Send original text plus the already-resolved per-input snapshot."""
         # Keep image bytes out of the replay log; store only reference metadata.
         ref_images, ref_skipped = self._collect_reference_images(session)
@@ -1272,6 +1284,8 @@ class AgentHostManager:
             self._persist_event(session, user_payload, accepted_input=True)
             return user_payload
         command = {"type": "prompt", "message": inject_text}
+        if streaming_behavior is not None:
+            command['streamingBehavior'] = streaming_behavior
         rpc_images = list(images or [])
         for r in ref_images:
             payload = self._pi_image_payload(r)
@@ -1372,14 +1386,16 @@ class AgentHostManager:
         """Redirect an active turn; idle Pi steering is a new user input."""
         metadata = dict(node_refs=node_refs, node_ref_context=node_ref_context,
                         request_id=request_id, attachment_refs=attachment_refs)
-        if session.agent_cli == 'pi' and (session._response_finishing or not (session._current_turn_id
-                or session._turn_open or session.status in ('busy', 'waiting_confirm') or session._retrying)):
-            await self.send_prompt(session, message, **metadata)
+        if session.agent_cli == 'pi' and (session._response_finishing or session._pi_settling or not (
+                session._current_turn_id or session._turn_open or session.status in ('busy', 'waiting_confirm')
+                or session._retrying)):
+            await self.send_prompt(session, message, **metadata, streaming_behavior='steer')
         else:
             await self._send_queued_input(session, "steer", message, **metadata)
 
     async def _enqueue_follow_up(self, session: AgentSession, message: str, *, images=None,
-                                 node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None) -> None:
+                                 node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None,
+                                 streaming_behavior='followUp') -> None:
         if request_id is not None and request_id in session._recovered_input_ids:
             raise ValueError("Request ID exists in recovered history; use a new ID to confirm")
         if request_id is not None and request_id in session._follow_up_ids:
@@ -1387,7 +1403,7 @@ class AgentHostManager:
         request_id = request_id or f"queue-{uuid.uuid4().hex}"
         item = dict(message=message, images=deepcopy(images), node_refs=deepcopy(node_refs),
                     node_ref_context=node_ref_context, request_id=request_id,
-                    attachment_refs=deepcopy(attachment_refs))
+                    attachment_refs=deepcopy(attachment_refs), streaming_behavior=streaming_behavior)
         event = self._input_event("follow_up", message, node_refs=node_refs,
                                   node_ref_context=node_ref_context, request_id=request_id,
                                   attachment_refs=attachment_refs)
@@ -1481,9 +1497,9 @@ class AgentHostManager:
                             and queued['generation'] == previous_generation):
                         queued['generation'] = session.generation
             else:
-                # Pi's follow_up only enqueues, even when idle. The native prompt opens a
-                # response; the Firefly turn above remains the original approved turn.
-                await self.send_command(session, {'type': 'prompt', 'message': item['message']})
+                # Pi's follow_up cannot start a run. Keep the original Firefly turn above.
+                await self.send_command(session, {'type': 'prompt', 'message': item['message'],
+                                                  'streamingBehavior': 'followUp'})
                 session.status = 'busy'
         except BaseException:
             session._current_turn_id = None
@@ -2065,7 +2081,7 @@ class AgentHostManager:
         become 'idle'. The cheap session.is_busy property covers local windows.
         """
         if (session.status in ("starting", "busy", "waiting_confirm") or session._turn_open
-                or session._stopping or session._response_finishing or session._retrying):
+                or session._stopping or session._response_finishing or session._pi_settling or session._retrying):
             return True
         if refresh and session.agent_cli == "pi" and session.is_running:
             state = await self._runtime_state(session)
@@ -2375,7 +2391,7 @@ class AgentHostManager:
 
         session.process = None
         session._reader_task = None
-        session._turn_open = session._response_finishing = session._retrying = False
+        session._turn_open = session._response_finishing = session._pi_settling = session._retrying = False
         session._current_turn_id = None
         session._codex_cleanup = False
         async with session._input_lock:

@@ -36,8 +36,11 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
 
         self.manager.send_command = send
 
-    async def end(self, **fields):
-        await self.manager._dispatch_event(self.session, {'type': 'agent_end', **fields})
+    async def end(self, session=None, **fields):
+        session = session or self.session
+        await self.manager._dispatch_event(session, {'type': 'agent_end', **fields})
+        if session.agent_cli == 'pi' and not fields.get('willRetry'):
+            await self.manager._dispatch_event(session, {'type': 'agent_settled'})
 
     async def test_turn_lookup_and_steering(self):
         self.assertIsNone(self.manager.get_current_turn_id('project', None))
@@ -71,11 +74,12 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live[0]['node_refs'][0]['name'], 'original')
         await self.end()
         second = self.session._current_turn_id
-        self.assertEqual([e['type'] for e in live], ['queued_input', 'queued_input', 'agent_end', 'input_delivery_attempt', 'user_prompt'])
+        self.assertEqual([e['type'] for e in live], ['queued_input', 'queued_input', 'agent_end', 'agent_settled',
+                                                    'input_delivery_attempt', 'user_prompt'])
         self.assertEqual(live[-1]['request_id'], 'req')
         self.assertNotEqual(first, second)
         self.assertEqual(self.sent[1], {'type': 'prompt', 'message': 'second\n\nsnapshot',
-                                        'images': [{'data': 'original'}]})
+                                        'images': [{'data': 'original'}], 'streamingBehavior': 'followUp'})
         prompt = [e for e in self.events if e['type'] == 'user_prompt'][-1]
         self.assertEqual(prompt['request_id'], 'req')
         self.assertEqual(prompt['node_refs'][0]['name'], 'original')
@@ -226,7 +230,7 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
                                                   node_refs=refs, node_ref_context='context', request_id='old')
                 send = self.manager.send_command
                 self.manager.send_command = AsyncMock(side_effect=RuntimeError('broken'))
-                await self.manager._dispatch_event(session, {'type': 'agent_end'})
+                await self.end(session)
                 self.manager.send_command = send
                 queued = [e for e in self.events if e['type'] == 'queued_input' and e.get('request_id') == 'old'][-1]
                 self.assertEqual(queued['node_refs'], refs)
@@ -240,7 +244,7 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.sent[-1]['images'], [{'data': 'image'}])
                 delivered = [e for e in self.events if e['type'] == 'user_prompt' and e.get('request_id') == 'new']
                 self.assertEqual(delivered[-1]['node_refs'], refs)
-                await self.manager._dispatch_event(session, {'type': 'agent_end'})
+                await self.end(session)
                 self.assertIsNone(session._current_turn_id)
 
     async def test_repeated_fresh_failure_does_not_retry_classified_fifo(self):
@@ -480,7 +484,8 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(ended['turn_id'], self.session._current_turn_id)
             self.assertEqual(ended, next(event for event in live if event['type'] == 'agent_end'))
             self.assertEqual([e['type'] for e in live],
-                             ['queued_input', 'queued_input', 'agent_end', 'input_delivery_attempt', 'user_prompt'])
+                             ['queued_input', 'queued_input', 'agent_end', 'agent_settled',
+                              'input_delivery_attempt', 'user_prompt'])
             delivered = [e for e in events if e['type'] == 'user_prompt' and e.get('request_id') == 'second']
             self.assertEqual(delivered, [live[-1]])
             self.assertEqual([e['seq'] for e in events], list(range(1, len(events) + 1)))

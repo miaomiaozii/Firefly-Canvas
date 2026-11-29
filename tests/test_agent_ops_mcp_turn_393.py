@@ -134,6 +134,7 @@ class McpCallerTests(unittest.IsolatedAsyncioTestCase):
             await self.host._dispatch_event(session, {'type': 'auto_retry_end', 'success': True})
             await write()
             await self.host._dispatch_event(session, {'type': 'agent_end'})
+            await self.host._dispatch_event(session, {'type': 'agent_settled'})
             await self.host.send_prompt(session, 'next')
             await write()
         self.assertEqual(seen[:2], [first, first])

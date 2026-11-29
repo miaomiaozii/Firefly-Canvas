@@ -33,8 +33,10 @@ def test_retry_exhaustion_terminal_end_drains_once(tmp_path):
         await manager._dispatch_event(session, {'type': 'agent_end', 'willRetry': True})
         await manager._dispatch_event(session, {'type': 'auto_retry_start'})
         await manager._dispatch_event(session, {'type': 'agent_end', 'willRetry': False})
-        assert session._current_turn_id != old
+        assert manager.send_command.await_count == 1
         await manager._dispatch_event(session, {'type': 'auto_retry_end', 'success': False})
+        await manager._dispatch_event(session, {'type': 'agent_settled'})
+        assert session._current_turn_id != old
         assert [c.args[1]['message'] for c in manager.send_command.await_args_list] == ['first', 'second']
         assert not session._follow_ups
     asyncio.run(run())

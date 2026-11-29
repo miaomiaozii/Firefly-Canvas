@@ -131,7 +131,9 @@ def test_R35_published_plan_apply_contract_matches_real_pending_and_late_receipt
             assert http.processes[-1].stdin.getvalue() == sent['text']
         else:
             commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-            assert any(cmd['type'] == 'follow_up' and cmd['message'] == sent['text'] for cmd in commands)
+            assert [cmd for cmd in commands if cmd.get('streamingBehavior') == 'followUp'] == [
+                {'type': 'prompt', 'message': sent['text'], 'streamingBehavior': 'followUp'},
+            ]
     finally:
         confirm(http, actor, event, False)
         wait_record(http, actor, lambda e: e['type'] == 'system_continuation' and e['delivery'] in ('queued', 'sent'))

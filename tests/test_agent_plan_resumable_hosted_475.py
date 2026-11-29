@@ -189,6 +189,7 @@ def test_R03_R04_R06_R31_R36_real_late_decision_and_host_delivery(
                 http.finish(session)
             else:
                 session.process.emit({'type': 'agent_end'})
+                session.process.emit({'type': 'agent_settled', 'aborted': False})
             sent = wait_record(http, actor, lambda e: e['type'] == 'system_continuation' and e['delivery'] == 'sent')
             assert sent['request_id'] == queued['request_id'] and sent['turn_id'] == original
             if actor == 'codex-actor':
@@ -211,7 +212,8 @@ def end_response(http, session, actor):
     else:
         last = max(r['event']['seq'] for r in http.records(http.project, actor))
         session.process.emit({'type': 'agent_end'})
-        wait_record(http, actor, lambda e: e['type'] == 'agent_end' and e['seq'] > last)
+        session.process.emit({'type': 'agent_settled', 'aborted': False})
+        wait_record(http, actor, lambda e: e['type'] == 'agent_settled' and e['seq'] > last)
 
 
 @pytest.mark.parametrize('actor', ['actor', 'codex-actor'], ids=['Pi', 'Codex'])

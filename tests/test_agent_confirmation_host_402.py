@@ -45,6 +45,7 @@ def host(request, monkeypatch):
         turn_id = session._current_turn_id
         if session.agent_cli == 'pi':
             await manager._dispatch_event(session, {'type': 'agent_end'})
+            await manager._dispatch_event(session, {'type': 'agent_settled'})
         else:
             # Exercise Codex reader cleanup too: its agent_end cannot drain before process exit.
             process = SimpleNamespace(stdout=StringIO('{"type":"turn.completed"}\n'),

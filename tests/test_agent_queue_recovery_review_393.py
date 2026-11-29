@@ -36,6 +36,7 @@ def test_router_does_not_retry_a_partially_written_queued_input(tmp_path):
         await manager.send_prompt(session, 'first', request_id='first')
         await manager.send_follow_up(session, 'old', request_id='old')
         await manager._dispatch_event(session, {'type': 'agent_end'})
+        await manager._dispatch_event(session, {'type': 'agent_settled'})
         with patch.object(api_agent_nodes, 'agent_host_manager', manager), \
              patch.object(api_agent_nodes, '_prepare_input', return_value={'node_refs': [], 'context': ''}), \
              patch.object(api_agent_nodes, '_apply_node_host'):

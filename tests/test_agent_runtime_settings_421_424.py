@@ -360,7 +360,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.session.status = status
             self.assertTrue(await self.manager.is_session_busy(self.session))
         self.session.status = "running"
-        for field in ("_turn_open", "_stopping", "_response_finishing", "_retrying"):
+        for field in ("_turn_open", "_stopping", "_response_finishing", "_pi_settling", "_retrying"):
             setattr(self.session, field, True)
             self.assertTrue(self.session.is_busy)
             setattr(self.session, field, False)
@@ -374,12 +374,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.session.is_busy)
         release.set()
         await task
+        self.assertTrue(self.session.is_busy)
+        await self.manager._dispatch_event(self.session, {"type": "agent_settled"})
         self.assertFalse(self.session.is_busy)
 
     async def test_retry_intent_blocks_the_gap_before_native_retry_start(self):
         await self.manager._dispatch_event(self.session, {"type": "agent_end", "willRetry": True})
         self.assertTrue(self.session.is_busy)
         await self.manager._dispatch_event(self.session, {"type": "auto_retry_end"})
+        self.assertTrue(self.session.is_busy)
+        await self.manager._dispatch_event(self.session, {"type": "agent_settled"})
         self.assertFalse(self.session.is_busy)
 
     async def test_native_busy_shape_errors_cannot_be_treated_as_idle(self):

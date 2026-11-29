@@ -52,6 +52,7 @@ class Pipe(StringIO):
                                    'success': True, 'data': self.process.native_state})
             elif command['type'] == 'abort':
                 self.process.emit({'type': 'agent_end'})
+                self.process.emit({'type': 'agent_settled', 'aborted': True})
         return count
 
 

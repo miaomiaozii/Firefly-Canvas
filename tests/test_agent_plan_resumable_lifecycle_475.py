@@ -450,7 +450,7 @@ def test_R36_continuation_write_failure_cannot_rewrite_applied_receipt_or_invent
                 native_write = session.process.stdin.write
 
                 def broken_write(value):
-                    if json.loads(value).get('type') == 'follow_up':
+                    if json.loads(value).get('streamingBehavior') == 'followUp':
                         attempted.append(json.loads(value)['message'])
                         raise BrokenPipeError('Offline continuation pipe closed')
                     return native_write(value)
@@ -484,7 +484,8 @@ def test_R36_continuation_write_failure_cannot_rewrite_applied_receipt_or_invent
                 assert http.processes[-1].stdin.getvalue() == queued['text']
             else:
                 commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-                assert [command['message'] for command in commands if command['type'] == 'follow_up'] == [queued['text']]
+                assert [command['message'] for command in commands
+                        if command.get('streamingBehavior') == 'followUp'] == [queued['text']]
         assert read(http, draft, actor) == saved and operations(http) == saved_ops
         assert [row for row in inputs(http, actor) if row['event']['type'] != 'system_continuation'] == before_inputs
     finally:
