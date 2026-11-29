@@ -170,6 +170,22 @@ test('failed input rollback cannot undo an accepted prompt or a real newer Agent
     }
 });
 
+test('a dock click preserves selected nodes and uses the selected image name in its draft reference', async()=>{
+    const f=fixture();
+    const image=f.canvasState.nodes.find(node=>node.id==='i');
+    image.images=[{name:'first.png'},{name:'chosen.png'}];
+    f.canvasState.selectedIds=['i','p'];
+    f.canvasState.selectedImage={nodeId:'i',index:1};
+    f.context.hideRunTimerForNode=()=>{};
+    f.context.el=Object.assign(new EventTarget(),{dataset:{id:'a'},querySelector:()=>null,querySelectorAll:()=>[]});
+    f.run("getAgentTuiState('a').historyLoaded=true;getAgentTuiState('a').reconnectStopped=true;bindAgentDockNodeControls(el,canvasState.nodes[0]);el.onclick({stopPropagation(){}})");
+    assert.deepEqual(f.canvasState.selectedIds,['i','p']);
+    assert.deepEqual(f.canvasState.selectedImage,{nodeId:'i',index:1});
+    assert.equal(f.run("agentNodeRefsLabel('i', agentNodeRefsInit(getAgentTuiState('a'))).title"),'chosen.png');
+    await f.run("sendAgentPrompt('a','project','inspect both')");
+    assert.deepEqual(f.requests[0].body.refs,[{node_id:'i'},{node_id:'p'}]);
+});
+
 test('selection events synchronously update the owning Agent without a direct host call',()=>{
     const f=fixture();
     const locate=()=>{};

@@ -6,7 +6,7 @@
 body { margin:0; height:100vh; overflow:hidden; color:var(--text); font-family:var(--font-sans, 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); background:var(--page); }
 button,input,select,textarea { font:inherit; }
 button { border:0; cursor:pointer; }
-.shell { position:relative; width:100vw; height:100vh; overflow:hidden; background-color:var(--page); background-image:radial-gradient(var(--grid) 1px, transparent 1px); background-size:24px 24px; cursor:grab; }
+.shell { position:relative; width:100vw; height:100vh; overflow:hidden; overflow:clip; background-color:var(--page); background-image:radial-gradient(var(--grid) 1px, transparent 1px); background-size:24px 24px; cursor:grab; }
 html[data-studio-scale="off"].studio-scale-managed .smart-top-left,
 html[data-studio-scale="off"].studio-scale-managed .smart-title,
 /* 注意：.composer 不能加进这份 zoom 列表——它在 .world 内用世界坐标定位，
@@ -750,8 +750,8 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .compare-toggle:hover { border-color:var(--text); }
 .compare-toggle.active { background:var(--strong); color:var(--strong-text); border-color:var(--strong); }
 .compare-toggle i,.compare-toggle svg { width:14px !important; height:14px !important; stroke-width:2; }
-.composer { --ctrl-font:var(--font-control, 12px); --ctrl-icon:12px; --ctrl-height:var(--height-composer, 32px); --ctrl-gap:4px; --ctrl-xpad:6px; --ctrl-pop-font:var(--font-control, 12px); --ctrl-pop-icon:12px; --ctrl-pop-height:30px; --ctrl-pop-radius:8px; position:absolute; z-index:30; width:fit-content; min-width:620px; max-width:min(680px, calc(100vw - 36px)); transform:translateY(10px); opacity:0; pointer-events:none; transition:opacity .18s cubic-bezier(.4,.0,.2,1), transform .18s cubic-bezier(.4,.0,.2,1); }
-.composer.open { opacity:1; transform:translateY(0); pointer-events:auto; }
+.composer { --ctrl-font:var(--font-control, 12px); --ctrl-icon:12px; --ctrl-height:var(--height-composer, 32px); --ctrl-gap:4px; --ctrl-xpad:6px; --ctrl-pop-font:var(--font-control, 12px); --ctrl-pop-icon:12px; --ctrl-pop-height:30px; --ctrl-pop-radius:8px; position:absolute; z-index:30; width:fit-content; min-width:620px; max-width:min(680px, calc(100vw - 36px)); transform:translateY(10px); opacity:0; visibility:hidden; pointer-events:none; transition:opacity .18s cubic-bezier(.4,.0,.2,1), transform .18s cubic-bezier(.4,.0,.2,1); }
+.composer.open { opacity:1; visibility:visible; transform:translateY(0); pointer-events:auto; }
 .composer-card { position:relative; width:100%; min-width:0; background:var(--panel); border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow-overlay); backdrop-filter:blur(20px); padding:10px; display:grid; grid-template-columns:minmax(0, 1fr) auto; grid-template-areas:"head head" "thumbs thumbs" "prompt-preview prompt-preview" "prompt prompt" "params run"; gap:8px; align-items:start; }
 .input-thumbs-row { grid-area:thumbs; display:none; align-items:center; justify-content:space-between; gap:8px; padding:2px 2px 4px; min-width:0; }
 .input-thumbs-row.has-items { display:flex; }
@@ -4871,8 +4871,9 @@ button.agent-tui-more:hover,
 .smart-group-member-node .canvas-agent-activity,
 .agent-dock-node .canvas-agent-activity { inset:3px; }
 .smart-group-member-node .canvas-agent-activity-label,
-.smart-group-member-node .canvas-agent-diff-mark,
-.agent-dock-node .canvas-agent-diff-mark { top:.35rem; }
+.smart-group-member-node .canvas-agent-diff-mark { top:.35rem; }
+/* #535: A docked node uses its completion history, not a world marker over its title. */
+.agent-dock-node .canvas-agent-diff-mark { display:none; }
 .agent-dock-node .canvas-agent-activity-label { top:2.75rem; }
 .canvas-agent-overview .canvas-agent-activity.is-generating .canvas-agent-activity-status,
 .canvas-agent-overview .canvas-agent-activity.is-failed .canvas-agent-activity-status { stroke-width:6px; }

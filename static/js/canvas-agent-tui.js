@@ -196,7 +196,10 @@ function agentNodeRefsIds(state) {
 function agentNodeRefsLabel(nodeId, refs) {
     const node = canvasState.nodes.find(n => n.id === nodeId);
     if (node) {
-        const label = { node_id: nodeId, type: node.type || '', title: String(node.title || node.task_id || node.id) };
+        const selectedImage = canvasState.selectedImage;
+        const imageName = node.type === 'smart-image' && (selectedImage?.nodeId === nodeId
+            ? node.images?.[selectedImage.index]?.name : node.images?.length === 1 && node.images[0]?.name);
+        const label = { node_id: nodeId, type: node.type || '', title: String(imageName || node.title || node.task_id || node.id) };
         refs.labels.set(nodeId, label);
         return label;
     }
@@ -510,7 +513,7 @@ function agentNodeRefsChoose(nodeId, id) {
     state.draft = input.value;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     agentNodeRefsRefreshPanel(nodeId);
-    input.focus();
+    input.focus({preventScroll:true});
 }
 function agentNodeRefsBindPanel(root, nodeId) {
     root.querySelectorAll('button').forEach(button => button.addEventListener('mousedown', event => { event.preventDefault(); event.stopPropagation(); }));
@@ -2121,7 +2124,7 @@ function renderAgentModelPicker(nodeId, projectId, picker) {
     picker.menu.querySelectorAll('[data-agent-picker-option]').forEach(button => button.addEventListener('click', () => {
         applyAgentModelPicker(nodeId, projectId, picker, options[Number(button.getAttribute('data-agent-picker-option'))].id);
     }));
-    if (document.activeElement === picker.menu) picker.menu.querySelector('[aria-checked="true"]')?.focus();
+    if (document.activeElement === picker.menu) picker.menu.querySelector('[aria-checked="true"]')?.focus({preventScroll:true});
 }
 function agentFloorEffort(current, supported) {
     const order = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
@@ -2168,7 +2171,7 @@ async function applyAgentModelPicker(nodeId, projectId, picker, value) {
                 document.addEventListener('pointerdown', picker.outside, true);
                 document.addEventListener('keydown', picker.keydown, true);
                 renderAgentModelPicker(nodeId, projectId, picker);
-                picker.menu.focus();
+                picker.menu.focus({preventScroll:true});
             }
             return;
         }
@@ -2198,7 +2201,7 @@ function openAgentModelPicker(nodeId, projectId, kind = 'model', anchor = null) 
     const picker = { projectId, host: state.viewHost, model: setting.model, effort: setting.effort, kind, menu, seq: 0, capabilities: null };
     picker.outside = event => { if (!menu.contains(event.target) && event.target !== anchor) closeAgentModelPicker(state); };
     picker.keydown = event => {
-        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeAgentModelPicker(state); anchor?.focus(); return; }
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeAgentModelPicker(state); anchor?.focus({preventScroll:true}); return; }
         if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229
             && menu.contains(document.activeElement) && document.activeElement !== menu) {
             event.preventDefault(); event.stopPropagation(); document.activeElement.click(); return;
@@ -2210,13 +2213,13 @@ function openAgentModelPicker(nodeId, projectId, kind = 'model', anchor = null) 
         const index = items.indexOf(document.activeElement);
         const next = index < 0 ? (event.key === 'ArrowDown' ? 0 : items.length - 1)
             : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
-        items[next].focus();
+        items[next].focus({preventScroll:true});
     };
     state.modelPicker = picker;
     document.body.appendChild(menu);
     document.addEventListener('pointerdown', picker.outside, true);
     document.addEventListener('keydown', picker.keydown, true);
-    menu.focus();
+    menu.focus({preventScroll:true});
     return loadAgentPickerCapabilities(nodeId, projectId, picker);
 }
 
@@ -2860,7 +2863,10 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
     state.shownConfirms.add(confirmation.confirm_id);
     const owner = { id: confirmation.confirm_id, backdrop: null };
     agentConfirmDialogOwner = state.confirmModalOwner = owner;
+    const inputWasFocused = document.activeElement?.getAttribute?.('data-agent-tui-input') === nodeId;
     const decision = window.ffDialog.askDecision({
+        // Live approval rendering can replace the focused composer while the dialog is open.
+        restoreFocus: inputWasFocused ? () => owned() ? agentNodeRefsInput(nodeId) : null : undefined,
         title: tr('smart.agentApprovalTitle'),
         message: [agentConfirmLabel(confirmation), confirmation.message, tr('smart.agentApprovalNoDeadline')].filter(Boolean).join('\n'),
         scrollMessage: ['plan.apply', 'generate.request_batch', 'generate.retry'].includes(confirmation.tool),
@@ -4869,7 +4875,7 @@ function agentDockRestoreFocus(nodeId, info){
     const input = el && el.querySelector('[data-agent-tui-input]');
     if(!input) return;
     try {
-        input.focus();
+        input.focus({preventScroll:true});
         input.setSelectionRange(info.selStart, info.selEnd);
     } catch (e) { /* #348: 防御性——焦点/选区恢复失败不影响停靠切换功能（元素已到位） */ }
 }
@@ -4956,15 +4962,10 @@ function bindAgentDockNodeControls(el, node){
     bindAgentHeadControls(el, node);
     el.onclick = e => {
         e.stopPropagation();
-        const id = el.dataset.id;
-        const nodeNow = canvasState.nodes.find(n => n.id === id);
+        const nodeNow = canvasState.nodes.find(n => n.id === node.id);
         if(nodeNow) hideRunTimerForNode(nodeNow);
-        const alreadySelected = canvasState.selectedId === id && canvasState.selectedIds.length === 0 && canvasState.selectedImage.nodeId === '';
-        canvasState.selectedId = id;
-        canvasState.selectedIds = [];
-        canvasState.selectedImage = {nodeId:'', index:-1};
-        if(alreadySelected){ syncSelectionUi(); updateComposer(); return; }
-        render();
+        // A dock is a control surface, not a canvas selection target.
+        syncAgentInputNodeRefs(node.id);
     };
     el.querySelectorAll('[data-agent-dock-expand]').forEach(btn => {
         btn.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); agentDockCollapseToggle(node.id); });

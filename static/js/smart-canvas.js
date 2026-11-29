@@ -6,7 +6,30 @@ const canvasId = params.get('id') || '';
 const sourceProjectId = params.get('project') || '';
 window.canvasId = canvasId;
 const shell = document.getElementById('shell');
+// Canvas navigation moves the world transform; a native focus scroll must never move the shell.
+shell.addEventListener('scroll', () => {
+    if(shell.scrollLeft || shell.scrollTop) shell.scrollTo(0, 0);
+});
 const world = document.getElementById('world');
+// World elements keep their DOM when panned out of view, but must leave the native Tab order.
+const canvasFocusObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+    for(const entry of entries) entry.target.inert = !entry.isIntersecting;
+}, {root:shell}) : null;
+const canvasObservedNodes = new Set();
+canvasFocusObserver?.observe(composer);
+function syncCanvasFocusableNodes(){
+    if(!canvasFocusObserver) return;
+    for(const el of canvasObservedNodes){
+        if(world.contains(el)) continue;
+        canvasFocusObserver.unobserve(el);
+        canvasObservedNodes.delete(el);
+    }
+    for(const el of world.querySelectorAll('.image-node')){
+        if(canvasObservedNodes.has(el)) continue;
+        canvasObservedNodes.add(el);
+        canvasFocusObserver.observe(el);
+    }
+}
 const createMenu = document.getElementById('createMenu');
 const canvasEmptyState = document.getElementById('canvasEmptyState');
 const canvasEmptyCreate = document.getElementById('canvasEmptyCreate');
@@ -80,7 +103,7 @@ function openSmartTitleEdit(){
     input.addEventListener('pointerdown', event => event.stopPropagation());
     input.addEventListener('mousedown', event => event.stopPropagation());
     input.addEventListener('keydown', event => event.stopPropagation());
-    requestAnimationFrame(() => { input.focus(); input.select(); });
+    requestAnimationFrame(() => { input.focus({preventScroll:true}); input.select(); });
 }
 function setupSmartTitleEdit(){
     smartTitleEdit?.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); openSmartTitleEdit(); });
@@ -4651,7 +4674,7 @@ async function openPromptTemplatePanel(nodeId='', templateId='', options={}){
     }
     render();
     syncComposerTemplateButton();
-    promptTemplateSearch?.focus();
+    promptTemplateSearch?.focus({preventScroll:true});
 }
 function closePromptTemplatePanel(){
     promptTemplatePanel?.classList.remove('open');
@@ -5754,7 +5777,7 @@ function openAssetNameDialog({title='', value='', placeholder='', cancelValue=''
         assetDialogInput.rows = multiline ? 5 : 1;
         assetDialogBackdrop.hidden = false;
         assetDialogBackdrop.classList.add('open');
-        assetDialogInput.focus();
+        assetDialogInput.focus({preventScroll:true});
         assetDialogInput.select();
         const cleanup = result => {
             assetDialogBackdrop.classList.remove('open');
@@ -5851,7 +5874,7 @@ function beginAssetInlineRename(assetId){
     input.setAttribute('aria-label', tr('smart.assetRename'));
     card.draggable = false;
     nameEl.replaceWith(input);
-    input.focus();
+    input.focus({preventScroll:true});
     input.select();
     let done = false;
     const restore = () => {
@@ -8855,7 +8878,7 @@ function openSmartSettings(panel = ''){
     smartSettingsModal.setAttribute('aria-hidden', 'false');
     smartSettingsLink?.setAttribute('aria-expanded', 'true');
     closeCreateMenu();
-    requestAnimationFrame(() => smartSettingsClose?.focus());
+    requestAnimationFrame(() => smartSettingsClose?.focus({preventScroll:true}));
 }
 function closeSmartSettings(){
     if(!smartSettingsModal) return;
@@ -8864,7 +8887,7 @@ function closeSmartSettings(){
     smartSettingsModal.classList.remove('open');
     smartSettingsModal.setAttribute('aria-hidden', 'true');
     smartSettingsLink?.setAttribute('aria-expanded', 'false');
-    if(smartSettingsLastFocus && typeof smartSettingsLastFocus.focus === 'function') smartSettingsLastFocus.focus();
+    if(smartSettingsLastFocus && typeof smartSettingsLastFocus.focus === 'function') smartSettingsLastFocus.focus({preventScroll:true});
 }
 function setupSmartSettingsOverlay(){
     smartSettingsLink?.addEventListener('click', event => {
@@ -9096,7 +9119,7 @@ function smartLoopEditorText(editor){
 }
 function insertSmartLoopToken(editor, token){
     if(!editor) return;
-    editor.focus();
+    editor.focus({preventScroll:true});
     const chipWrap = document.createElement('span');
     chipWrap.innerHTML = smartLoopTokenChipHtml(token);
     const chip = chipWrap.firstElementChild;
@@ -10205,6 +10228,7 @@ function render(){
             if(reusable !== fresh) reusable.remove();
         }
     });
+    syncCanvasFocusableNodes();
     restoreMediaPlaybackStates(mediaStates);
     bindNodeEvents();
     bindConnectionEvents();
@@ -11042,7 +11066,7 @@ function openConversationExtractionMenu(event, selection, returnFocus=null){
     menu.style.top = `${top}px`;
     menu.classList.add('open');
     menu.setAttribute('aria-hidden', 'false');
-    menu.querySelector('[data-extract-prompt-action]')?.focus();
+    menu.querySelector('[data-extract-prompt-action]')?.focus({preventScroll:true});
     refreshIcons();
     return true;
 }
@@ -14689,7 +14713,7 @@ function insertInputReferenceMarker(referenceNumber){
     if(!promptInput || !Number.isFinite(number) || number < 1 || promptInput.dataset.promptLocked === '1') return false;
     const marker = `@${number}`;
     const savedPromptRange = promptRangeIsUsable(mentionRange) ? mentionRange.cloneRange() : null;
-    promptInput.focus();
+    promptInput.focus({preventScroll:true});
     const sel = window.getSelection();
     // Clicking a thumbnail may move the live browser selection away from the
     // contenteditable before the click handler runs. Prefer the last caret or
@@ -14711,7 +14735,7 @@ function insertInputReferenceMarker(referenceNumber){
     sel.addRange(range);
     mentionRange = range.cloneRange();
     promptInput.dispatchEvent(new Event('input', {bubbles:true}));
-    promptInput.focus();
+    promptInput.focus({preventScroll:true});
     return true;
 }
 function toggleAssetMentionPickerFromThumbs(){
@@ -14823,7 +14847,7 @@ function maybeOpenMentionPicker(){
 }
 function insertMentionToken(img, {human=false}={}){
     if(!img?.url || promptInput?.dataset?.promptLocked === '1') return;
-    promptInput.focus();
+    promptInput.focus({preventScroll:true});
     const sel = window.getSelection();
     if(mentionRange){
         sel.removeAllRanges();
@@ -14869,7 +14893,7 @@ function insertMentionToken(img, {human=false}={}){
     sel.removeAllRanges();
     sel.addRange(range);
     closeMentionPicker();
-    promptInput.focus();
+    promptInput.focus({preventScroll:true});
     if(human) promptInput.dispatchEvent(new Event('input', {bubbles:true}));
     renderInputThumbsRow(selectedNode());
 }
@@ -16985,7 +17009,7 @@ if(promptPresetNew) promptPresetNew.onclick = () => {
     if(!preset) return;
     renderPromptPresetPanel(preset.id, tr('smart.promptPresetSavedNew'));
     setPromptPresetStatus(tr('smart.promptPresetSavedNew'), 'ok');
-    promptPresetName?.focus();
+    promptPresetName?.focus({preventScroll:true});
     promptPresetName?.select();
 };
 if(promptPresetDelete) promptPresetDelete.onclick = () => {

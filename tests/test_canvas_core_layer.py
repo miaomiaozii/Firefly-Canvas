@@ -217,7 +217,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # 钉 3 是防未来出现真·smart-canvas.js 顶层名引用而漏计。
     "canvas-annotations.js": 3,
     "canvas-undo.js": 8,  # 6 -> 7 -> 8 (#418 measured drift)
-    "canvas-agent-tui.js": 40,  # #418 measured dock/navigation drift; #200 实测持平：-2 被搬名字 + 2 搬回代码块新增引用（providerChatModels、chatApiProviders）
+    "canvas-agent-tui.js": 37,  # #535 dock clicks no longer invoke canvas selection rendering.
     "canvas-agent-navigation.js": 0,  # #421 新模块，核心总引用实测为 0。
     "canvas-agent-activity.js": 0,  # #410 callback-only activity painter.
     "canvas-agent-completion.js": 0,  # #413 explicit lazy DI only.
@@ -272,7 +272,7 @@ FREE_GLOBAL_REFERENCE_CEILINGS = {
     # 真实自由全局为 0；钉 3 防真·自由全局引用增长。
     "canvas-annotations.js": 3,
     "canvas-undo.js": 7,  # 正则修正 6->7（+1）
-    "canvas-agent-tui.js": 36,
+    "canvas-agent-tui.js": 33,
     "canvas-agent-navigation.js": 0,  # #421 新模块，自由全局引用实测为 0。
     "canvas-agent-activity.js": 0,  # #410 no free canvas globals.
     "canvas-agent-completion.js": 0,  # #413 no free canvas globals.

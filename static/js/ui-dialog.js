@@ -145,7 +145,8 @@
       document.removeEventListener("keydown", onKey, true);
       if (current && current.backdrop === backdrop) current = null;
       backdrop.remove();
-      if (previousFocus && previousFocus.focus && previousFocus.isConnected) previousFocus.focus();
+      var target = previousFocus?.isConnected ? previousFocus : opts.restoreFocus?.();
+      target?.focus?.({preventScroll:true});
       resolve(result);
     }
     function onKey(e) {
@@ -173,7 +174,7 @@
     document.body.appendChild(backdrop);
 
     current = { backdrop: backdrop, onKey: onKey, resolve: finish, dismissed: dismissed };
-    (kind === "input" && input ? input : okBtn).focus();
+    (kind === "input" && input ? input : okBtn).focus({preventScroll:true});
     if (input && input.select) input.select();
   }
 

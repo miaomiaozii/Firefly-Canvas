@@ -214,6 +214,7 @@ test('real world render re-applies activity after dock sync without rebuilding a
     // Real render with no world nodes isolates the dock-skipping branch; geometry/bodies are not emulated.
     vm.runInContext(declarations('smart-canvas.js'),m.ctx);
     const realRender=m.ctx.render;
+    m.ctx.canvasFocusObserver=null;
     const calls=[];
     m.ctx.canvasState.nodes=[];
     m.ctx.world.childNodes=[];
