@@ -372,9 +372,11 @@ class AgentHostTransaction:
                 validate_spawn_arg("model", model, model=True)
             except ValueError as exc:
                 raise self.error(400, "invalid_agent_settings", _INVALID_MODEL_MESSAGE) from exc
-            # The second idle check covers steer/follow-up during the metadata await.
+            # Reject busy before an unavailable/slow metadata probe. The
+            # second check below covers steer/follow-up during that await.
             await self.idle(session)
-            # ADR 0024: sanitized metadata is not production-default readback.
+            # ADR 0024: sanitized metadata is not production-default readback;
+            # do NOT claim equivalence.
             if (saved["model"] and not model) or (saved["effort"] is not None and effort is None):
                 raise self.error(409, "agent_default_unverified",
                                  "无法验证宿主实际运行时的默认值，原覆盖值仍保留；请显式选择模型或思考档位。")

@@ -1863,7 +1863,7 @@ class AgentHostManager:
                     if native_failure or saw_turn_aborted:
                         continue
                     saw_turn_completed = True
-                    session._turn_open = False
+                    session._turn_open = False  # 轮已逻辑结束：新 prompt 可排队下一轮
                 if raw_type == 'turn_aborted':
                     saw_turn_aborted = True
                     session._turn_open = False
