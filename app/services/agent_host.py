@@ -2068,6 +2068,8 @@ class AgentHostManager:
             logger.warning(f"Failed to persist extSessionId for {session.node_id}: {e}")
 
     async def _record_codex_usage(self, session: AgentSession, usage: dict, *, model: str) -> None:
+        """Verified per-turn Codex delta → ops.db（与 #258 pi 采集点同表同语义；
+        键归一交给 firefly_usage 别名表）。遥测 best-effort。"""
         try:
             if not usage_has_data(usage):
                 return
