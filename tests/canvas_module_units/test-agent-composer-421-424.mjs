@@ -268,7 +268,25 @@ test('native running means idle process, but turn boundaries and willRetry never
     m.state.status = 'stopping'; m.state.stopPending = true;
     const poll = fn(m.ctx, 'pollAgentStopStatus')('a', 'project', m.state, m.state.viewEpoch);
     m.calls[0].resolve(reply({ host: 'pi', status: 'running' })); await poll;
-    assert.equal(m.state.stopPending, false); assert.equal(m.state.status, 'idle');
+    assert.equal(m.state.stopPending, false); assert.equal(m.state.status, 'stopped');
+    assert.equal(m.state.hostRunning, true);
+    assert.equal(fn(m.ctx, 'agentParametersLocked')(m.state), false);
+    assert.doesNotMatch(fn(m.ctx, 'agentReconnectBannerHtml')(m.state), /data-agent-runtime-action="restart"/);
+});
+
+test('#533 optional busy and stop error fields never produce a false stopped status', async () => {
+    const m = setup();
+    fn(m.ctx, 'handleAgentEvent')('a', { type: 'session', host: 'pi', status: 'busy' });
+    Object.assign(m.state, { status: 'stopping', stopPending: true });
+    let poll = fn(m.ctx, 'pollAgentStopStatus')('a', 'project', m.state, m.state.viewEpoch);
+    m.calls[0].resolve(reply({ host: 'pi', status: 'running', is_running: true, is_busy: true })); await poll;
+    assert.equal(m.state.stopPending, true);
+    assert.equal(m.state.status, 'stopping');
+    poll = fn(m.ctx, 'pollAgentStopStatus')('a', 'project', m.state, m.state.viewEpoch);
+    m.calls[1].resolve(reply({ host: 'pi', status: 'busy', is_running: true, is_busy: true, stop_error: 'Error: not delivered' })); await poll;
+    assert.equal(m.state.stopPending, false);
+    assert.equal(m.state.status, 'busy');
+    assert.equal(m.state.stopStatusError, 'not delivered');
 });
 
 test('malformed/unavailable capability responses surface errors rather than inventing effort choices', async () => {

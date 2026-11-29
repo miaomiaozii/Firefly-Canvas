@@ -588,21 +588,19 @@ test('#280 连续失败 8 次触顶：停止自动重连，force 重试清上限
     assert.equal(state().reconnectStopped, false);
 });
 
-test('#280 后端 error 事件（spawn 失败）→「启动失败」态+原因，重发不堆叠，close 后保持失败态', () => {
+test('#280/#533 repeated failures are rendered anew and remain visible during reconnect backoff', () => {
     const { ctx, harness } = loadAgentTuiModule({ open: false });
     const state = () => fromContext(evaluate(ctx, 'getAgentTuiState("n1")'));
     const socket = fn(ctx, 'connectAgentWebSocket')('n1', 'p1');
-    // 真实后端行为（app/routers/api_agent_nodes.py agent_event_stream）：
-    // 握手成功后 spawn 失败，发 {"type":"error","message":...} 然后立刻断开。
     socket.onmessage({ data: JSON.stringify({ type: 'error', message: 'Failed to start agent session' }) });
     let st = state();
     assert.equal(st.status, 'failed', '失败必须可见（此前 default 分支静默吞掉，节点一直显示空闲）');
     assert.equal(st.lastError, 'Failed to start agent session');
-    assert.deepEqual(st.messages, [{ role: 'system', text: '⚠️ Failed to start agent session' }]);
-    // 每次重连失败后端都会重发同一原因——历史区不得重复堆叠。
+    assert.deepEqual(st.messages, [{ role: 'system', text: 'smart.agentRuntimeError · Failed to start agent session' }]);
+    evaluate(ctx, 'getAgentTuiState("n1").runtimeIssue.dismissed = true');
     socket.onmessage({ data: JSON.stringify({ type: 'error', message: 'Failed to start agent session' }) });
-    assert.equal(state().messages.length, 1, '同一失败原因不重复堆叠');
-    // 服务端断开：徽标保持「启动失败」（不被「重连中」盖掉），后台 1s 退避重试。
+    assert.equal(state().messages.length, 2);
+    assert.equal(state().runtimeIssue.dismissed, undefined);
     socket.onclose();
     st = state();
     assert.equal(st.status, 'failed');
@@ -612,7 +610,68 @@ test('#280 后端 error 事件（spawn 失败）→「启动失败」态+原因�
     assert.equal(pending[0].ms, 1000);
 });
 
-test('#280 失败横幅：failed/reconnect_stopped 渲染原因+可操作提示+「重试连接」，正常态无横幅', () => {
+test('#533 warning/notice preserves controls; active model failure can Stop without a fake restart', () => {
+    const node = { id: 'n1', type: 'agent' };
+    const { ctx, harness } = loadAgentTuiModule({ nodes: [node] });
+    const handle = event => fn(ctx, 'handleAgentEvent')(node.id, event);
+    const state = () => evaluate(ctx, 'getAgentTuiState("n1")');
+    const html = () => fn(ctx, 'agentNodeBodyHtml')(node);
+    const socket = fn(ctx, 'connectAgentWebSocket')(node.id, 'proj-9');
+    handle({ type: 'agent_start' });
+    for (const level of ['warning', 'notice']) {
+        handle({ type: 'error', level, message: `slow ${level}` });
+        assert.equal(state().status, 'busy');
+        assert.match(html(), /data-agent-abort/);
+        assert.match(html(), /data-agent-send="n1"[^>]+(?<!disabled)>/);
+        assert.match(html(), new RegExp(`slow ${level}`));
+    }
+    const dismiss = harness.makeElement('button');
+    const container = harness.makeElement('div');
+    dismiss.setAttribute('data-agent-runtime-action', 'dismiss-notice');
+    container.querySelectorAll = selector => selector === '[data-agent-runtime-action]' ? [dismiss] : [];
+    fn(ctx, 'bindAgentNodeControls')(container, node);
+    dismiss.dispatchEvent(ev('click'));
+    assert.doesNotMatch(html(), /slow notice/);
+    handle({ type: 'error', message: 'Error: ECONNREFUSED 127.0.0.1:1 <raw>' });
+    assert.match(html(), /data-agent-abort/);
+    assert.doesNotMatch(html(), /data-agent-runtime-action="(?:restart|reconnect)"|百炼|FIREFLY_PI_CLI|Error: ECONNREFUSED/);
+    assert.match(html(), /ECONNREFUSED 127.0.0.1:1 &lt;raw&gt;/);
+    assert.match(html(), /smart\.agentRuntimeStopFirst/);
+    assert.equal(state().socket, socket);
+});
+
+test('#533 stop echo is not a model failure; a crash retains its reason and offers restart', () => {
+    const node = { id: 'n1', type: 'agent' };
+    const { ctx } = loadAgentTuiModule({ nodes: [node] });
+    const handle = event => fn(ctx, 'handleAgentEvent')(node.id, event);
+    const html = () => fn(ctx, 'agentNodeBodyHtml')(node);
+    handle({ type: 'agent_start' });
+    handle({ type: 'turn_end', message: { stopReason: 'aborted', errorMessage: 'stream ended early' } });
+    assert.doesNotMatch(html(), /stream ended early|模型错误/);
+    handle({ type: 'process_exited', exit_code: 1, result: { status: 'aborted' } });
+    assert.doesNotMatch(html(), /smart\.agentRuntimeCrash/);
+    handle({ type: 'agent_start' });
+    handle({ type: 'process_exited', exit_code: 17, message: 'unexpected EOF' });
+    assert.match(html(), /unexpected EOF/);
+    assert.match(html(), /smart\.agentRuntimeExitCode/);
+    assert.equal(evaluate(ctx, 'getAgentTuiState("n1").runtimeIssue.exitCode'), 17);
+    assert.match(html(), /data-agent-runtime-action="restart"/);
+});
+
+test('#533 connecting does not say ready and automatic retry exposes the current cause', () => {
+    const node = { id: 'n1', type: 'agent' };
+    const { ctx } = loadAgentTuiModule({ nodes: [node], open: false });
+    const handle = event => fn(ctx, 'handleAgentEvent')(node.id, event);
+    const html = () => fn(ctx, 'agentNodeBodyHtml')(node);
+    fn(ctx, 'connectAgentWebSocket')(node.id, 'proj-9');
+    assert.doesNotMatch(html(), /Agent TUI 已就绪/);
+    handle({ type: 'auto_retry_end', success: false, errorMessage: 'socket hung up twice' });
+    assert.match(html(), /socket hung up twice/);
+    handle({ type: 'agent_start' });
+    assert.doesNotMatch(fn(ctx, 'agentReconnectBannerHtml')(evaluate(ctx, 'getAgentTuiState("n1")')), /socket hung up twice/);
+});
+
+test('#280/#533 separate host guidance and transport backoff banners; no banner in ready state', () => {
     const { ctx } = loadAgentTuiModule({ nodes: [{ id: 'n1', type: 'agent' }] });
     const body = fn(ctx, 'agentNodeBodyHtml');
     assert.ok(!fromContext(body({ id: 'n1', type: 'agent' })).includes('agent-tui-error-banner'),
@@ -621,25 +680,28 @@ test('#280 失败横幅：failed/reconnect_stopped 渲染原因+可操作提示+
     evaluate(ctx, `(() => {
         const s = getAgentTuiState("n1");
         s.status = "failed";
-        s.lastError = "Failed to start agent session";
+        s.hostRunning = false;
+        agentRecordRuntimeIssue(s, "Start", "Failed to start agent session");
         s.retryCount = 3;
     })()`);
     let html = fromContext(body({ id: 'n1', type: 'agent' }));
     assert.ok(html.includes('agent-tui-error-banner'), html);
-    assert.ok(html.includes('启动失败'), '徽标文案「启动失败」');
-    assert.ok(html.includes('Failed to start agent session'), '展示后端原因');
-    assert.ok(html.includes('FIREFLY_PI_CLI'), '可操作提示');
-    assert.ok(html.includes('重试连接'), '手动重试入口');
-    assert.ok(html.includes('已连续失败 3 次'), '退避进度可见');
+    assert.match(html, /smart\.agentRuntimeStart/);
+    assert.match(html, /Failed to start agent session/);
+    assert.match(html, /smart\.agentRuntimeHostHelp/);
+    assert.match(html, /data-agent-runtime-action="reconnect"/);
+    assert.match(html, /data-agent-runtime-action="restart"/);
+    assert.match(html, /smart\.agentRuntimeBackoff/);
 
     evaluate(ctx, `(() => {
         const s = getAgentTuiState("n1");
         s.status = "reconnect_stopped";
+        s.reconnectStopped = true;
         s.retryCount = 8;
     })()`);
     html = fromContext(body({ id: 'n1', type: 'agent' }));
-    assert.ok(html.includes('自动重连已停止'), html);
-    assert.ok(html.includes('重试连接'), html);
+    assert.match(html, /smart\.agentRuntimeReconnectStopped/);
+    assert.match(html, /data-agent-runtime-action="reconnect"/);
 });
 
 test('#280 卡片状态映射：failed→启动失败 / reconnecting→重连中 / reconnect_stopped→重连停止', () => {
@@ -657,14 +719,16 @@ test('#280 卡片状态映射：failed→启动失败 / reconnecting→重连中
     }
 });
 
-test('#280 点「重试连接」→ force 重连（清上限）并重渲染；触顶后重绑定不建连', () => {
-    const { ctx, harness } = loadAgentTuiModule({ open: false, nodes: [{ id: 'n1', type: 'agent' }] });
+test('#280/#533 Reconnect clears the backoff cap and reads live status', async () => {
+    const { ctx, harness, fetchCalls } = loadAgentTuiModule({ open: false, nodes: [{ id: 'n1', type: 'agent' }],
+        fetchResponse: {ok: true, json: async () => ({status: 'running', is_running: true, host: 'pi'})},
+    });
     const el = harness.makeElement('div');
     const retryBtn = harness.makeElement('button');
     const renders = [];
     ctx.renderAgentNode = nodeId => renders.push(nodeId);
-    el.querySelector = (sel) => (sel === '[data-agent-retry]' ? retryBtn : null);
-    // 触顶态：普通路径不会建连，只有点按钮才会。
+    retryBtn.setAttribute('data-agent-runtime-action', 'reconnect');
+    el.querySelectorAll = selector => selector === '[data-agent-runtime-action]' ? [retryBtn] : [];
     evaluate(ctx, `(() => {
         const s = getAgentTuiState("n1");
         s.reconnectStopped = true;
@@ -680,6 +744,34 @@ test('#280 点「重试连接」→ force 重连（清上限）并重渲染；�
     assert.equal(sockets.length, 1, '点「重试连接」必须立即建连');
     assert.equal(fromContext(evaluate(ctx, 'getAgentTuiState("n1").retryCount')), 0, '手动重试清退避上限');
     assert.deepEqual(renders, ['n1'], '重连后要重渲染');
+    assert.deepEqual(fetchCalls.filter(call => !call.url.includes('/events/page')).map(call => [call.url, call.opts.method || 'GET']),
+        [['/api/projects/canvas-id-1/agent-nodes/n1/status', 'GET']]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(evaluate(ctx, 'getAgentTuiState("n1").hostRunning'), true);
+});
+
+test('#533 verified restart posts once only while the selected host is exited', async () => {
+    const status = ({status, is_running}) => ({ok: true, json: async () => ({status, is_running, host: 'pi'})});
+    const stopped = status({status: 'crashed', is_running: false});
+    const running = status({status: 'running', is_running: true});
+    const success = {ok: true, json: async () => ({success: true, node_id: 'n1', agentCli: 'pi'})};
+    for (const [responses, expected] of [[[stopped, success, running], ['GET', 'POST', 'GET']], [[running], ['GET']]]) {
+        const { ctx, fetchCalls } = loadAgentTuiModule({nodes: [{id: 'n1', type: 'agent'}], fetchResponse: responses});
+        fn(ctx, 'connectAgentWebSocket')('n1', 'p1');
+        fn(ctx, 'handleAgentEvent')('n1', {type: 'process_exited', exit_code: 23, message: 'Error: stdout closed'});
+        const state = evaluate(ctx, 'getAgentTuiState("n1")');
+        const restart = fn(ctx, 'restartAgentRuntime');
+        await Promise.all([restart('n1', 'p1', state), restart('n1', 'p1', state)]);
+        assert.deepEqual(fetchCalls.map(({opts}) => opts.method || 'GET'), expected);
+        if (expected.length === 3) {
+            assert.match(fetchCalls[1].url, /\/agent-nodes$/);
+            assert.deepEqual(JSON.parse(fetchCalls[1].opts.body), {node_id: 'n1', agentCli: 'pi'});
+            assert.equal(state.runtimeIssue, null);
+        }
+        assert.equal(state.hostRunning, true);
+        assert.equal(state.restartPending, false);
+        assert.doesNotMatch(fn(ctx, 'agentReconnectBannerHtml')(state), /data-agent-runtime-action="restart"/);
+    }
 });
 
 test('sendAgentPrompt: WS 打开走 socket.send（载荷含 images），关闭走 HTTP POST，两条路径都推 user 消息并置 busy', () => {

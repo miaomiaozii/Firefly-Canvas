@@ -3890,7 +3890,7 @@ button.prompt-flow-context-image { cursor:pointer; }
 .agent-tui-status-error { background:color-mix(in srgb, var(--danger) 8%, transparent); color:var(--danger); }
 .agent-tui-status-disconnected { background:transparent; color:var(--ink-3, var(--faint)); }
 
-/* #280：Agent 连接失败/重连横幅（此前 spawn 失败在画布上完全静默） */
+/* Keep transport and advisory notices distinct from terminal host errors. */
 .agent-tui-error-banner {
     display:flex;
     flex:none;
@@ -3912,7 +3912,17 @@ button.prompt-flow-context-image { cursor:pointer; }
 }
 .agent-tui-error-banner .agent-tui-error-banner-text { flex:1 1 160px; min-width:0; }
 .agent-tui-error-banner .agent-tui-btn-retry { flex:none; width:auto; height:auto; padding:2px 10px; border-color:currentColor; background:transparent; color:inherit; font-size:12px; }
-.agent-tui-error-banner .agent-tui-btn-retry:hover:not(:disabled) { background:var(--danger); border-color:var(--danger); color:var(--surface, var(--card)); }
+.agent-tui-error-banner .agent-tui-btn-retry:hover:not(:disabled) { background:var(--surface-sunken, var(--soft)); }
+.agent-tui-runtime-connection, .agent-tui-runtime-notice {
+    border-color:var(--line);
+    background:var(--surface-sunken, var(--soft));
+    color:var(--ink-2, var(--muted));
+}
+.agent-tui-runtime-warning {
+    border-color:var(--accent);
+    background:var(--surface-sunken, var(--soft));
+    color:var(--ink, var(--text));
+}
 
 /* 节点参数仅属于输入工具条；窄节点可以换行而不是撑开面板。 */
 .agent-tui-setting-toolbar {

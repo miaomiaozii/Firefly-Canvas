@@ -34,6 +34,7 @@ function createAgentHostView() {
         confirm: null, pendingConfirms: new Map(), resolvedConfirms: new Set(), shownConfirms: new Set(),
         confirmModalOwner: null, stopPending: false, queuedInputs: new Set(),
         effortState: null, eventsError: '', stopStatusError: '', lastError: '', sessionModel: undefined,
+        runtimeIssue: null, runtimeNotice: null, hostRunning: null, hostBusy: undefined, runtimeRevision: 0, restartPending: false,
         planPreviews: new Map(), batchDrafts: new Map(), batchRecovery: new Map(), retryResolutions: new Set(), batchEditor: null,
     };
 }
@@ -112,6 +113,7 @@ function agentChangeHostView(nodeId, state, host) {
     state.hostViews.set(state.viewHost, Object.fromEntries(Object.keys(createAgentHostView()).map(key => [key, state[key]])));
     state.hostViews.get(state.viewHost)._replayInFlight = false;
     state.hostViews.get(state.viewHost).historyLoadingOlder = false;
+    state.hostViews.get(state.viewHost).restartPending = false;
     const view = state.hostViews.get(host) || createAgentHostView();
     Object.assign(state, view);
     agentNodeRefsInit(state);
@@ -796,10 +798,7 @@ function scheduleAgentReconnect(state, nodeId, projectId) {
     }, agentReconnectDelayMs(state.retryCount));
 }
 
-// #280：一次连接失败（后端断开 / 构造函数抛错）的统一记账：
-// 累加连续失败次数；触顶停止等手动重试；否则按退避排下一次——
-// 后端已明确报告失败（lastError 非空，如 spawn 失败）时徽标保持「启动失败」，
-// 纯网络断开则显示「重连中」。然后重渲染。
+// #280: rendering must not bypass the backoff or restart a live host.
 function recordAgentConnectFailure(state, nodeId, projectId) {
     state.retryCount += 1;
     if (state.retryCount >= AGENT_RECONNECT_MAX_ATTEMPTS) {
@@ -817,15 +816,10 @@ function connectAgentWebSocket(nodeId, projectId, options = {}) {
     // #318 票 C：存 projectId——session 事件触发的 events 回放需要拼 GET URL。
     state.projectId = projectId;
     if (agentIsReadonly(state)) return null; // History browsing never starts a host.
-    // CONNECTING(0)/OPEN(1) 都算「连接在途」：不再新建（重复建连正是重连风暴的根源之一）。
-    if (state.socket && Number(state.socket.readyState) <= 1) {
+    if (agentSocketInFlight(state)) {
         return state.socket;
     }
 
-    // #280：重连策略。此前每次渲染重绑定都立即 new WebSocket，后端失败
-    // （握手成功但 spawn 炸掉→服务端立刻断开）会形成 关闭→重渲染→重连 的高频风暴。
-    // 现在：失败后按 agentReconnectDelayMs 退避排程；达到 AGENT_RECONNECT_MAX_ATTEMPTS
-    // 停止自动重连；force（手动「重试连接」）清退避状态并立即连接。
     const force = Boolean(options && options.force);
     if (force) {
         if (state.reconnectTimer) {
@@ -846,6 +840,122 @@ function connectAgentWebSocket(nodeId, projectId, options = {}) {
     }
 
     return openAgentWebSocket(nodeId, projectId);
+}
+
+function agentSocketInFlight(state) {
+    return Boolean(state.socket && Number(state.socket.readyState) <= 1);
+}
+
+function agentRuntimeDetail(value) {
+    return typeof value === 'string' ? value.trim().replace(/^Error:\s*/i, '').slice(0, 1200) : '';
+}
+
+function agentRuntimeEventDetail(event) {
+    return agentRuntimeDetail(event.detail) || agentRuntimeDetail(event.errorMessage)
+        || agentRuntimeDetail(event.message) || agentRuntimeDetail(event.error);
+}
+
+function agentRecordRuntimeIssue(state, kind, detail, extra = {}) {
+    if (state._applyingReplay) return;
+    state.runtimeRevision++;
+    state.lastError = detail;
+    state.runtimeIssue = { kind, detail, ...extra };
+}
+
+function agentClearRuntimeIssue(state) {
+    if (state._applyingReplay) return;
+    state.runtimeRevision++;
+    state.lastError = '';
+    state.runtimeIssue = null;
+}
+
+function agentObserveRuntimeStatus(state, data) {
+    state.runtimeRevision++;
+    const status = data.status;
+    const exited = status === 'crashed' || status === 'stopped';
+    if (typeof data.is_running === 'boolean' || exited || ['running', 'busy', 'waiting_confirm'].includes(status)) {
+        state.hostRunning = data.is_running ?? !exited;
+    }
+    if (typeof data.is_busy === 'boolean') state.hostBusy = data.is_busy;
+    if (typeof data.stop_error === 'string') state.stopStatusError = agentRuntimeDetail(data.stop_error);
+    if (data.effort_state) state.effortState = data.effort_state;
+    if (status === 'crashed') {
+        state.status = 'crashed';
+        const detail = agentRuntimeDetail(data.last_error);
+        if (detail || !state.runtimeIssue) agentRecordRuntimeIssue(state, 'Crash', detail);
+    } else if (status === 'stopped' || status === 'aborted') {
+        state.status = 'stopped';
+        agentClearRuntimeIssue(state);
+    } else if (!state.stopPending) {
+        state.status = data.is_busy === true ? 'busy' : (status === 'running' ? 'idle' : status || 'idle');
+    }
+}
+
+async function agentFetchRuntimeStatus(projectId, nodeId, host) {
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent-nodes/${encodeURIComponent(nodeId)}/status`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(agentNodeRefsError(data, `HTTP ${response.status}`));
+    if (typeof data.status !== 'string' || data.host !== host) throw new Error(tr('smart.agentRuntimeInvalidStatus'));
+    return data;
+}
+
+function agentRuntimeRequestOwner(nodeId, state) {
+    const epoch = state.viewEpoch;
+    return () => agentTuiState.get(nodeId) === state && state.viewEpoch === epoch
+        && !state.closing && !agentIsReadonly(state);
+}
+
+async function reconnectAgentRuntime(nodeId, projectId, state) {
+    if (agentSocketInFlight(state) || agentIsReadonly(state)) return;
+    const owns = agentRuntimeRequestOwner(nodeId, state);
+    const revision = state.runtimeRevision;
+    connectAgentWebSocket(nodeId, projectId, { force: true });
+    renderAgentNode(nodeId);
+    try {
+        const data = await agentFetchRuntimeStatus(projectId, nodeId, state.activeHost);
+        if (owns() && state.runtimeRevision === revision) {
+            agentObserveRuntimeStatus(state, data);
+            if (data.is_running === true && state.runtimeIssue?.kind === 'Status') agentClearRuntimeIssue(state);
+        }
+    } catch (error) {
+        if (owns() && state.runtimeRevision === revision) agentRecordRuntimeIssue(state, 'Status', agentRuntimeDetail(error.message));
+    }
+    if (owns()) renderAgentNode(nodeId);
+}
+
+async function restartAgentRuntime(nodeId, projectId, state) {
+    if (agentIsReadonly(state) || state.hostRunning !== false || state.restartPending || state.stopPending || state.confirm) return;
+    const owns = agentRuntimeRequestOwner(nodeId, state);
+    const host = state.activeHost;
+    state.restartPending = true;
+    renderAgentNode(nodeId);
+    let revision = state.runtimeRevision;
+    try {
+        const current = await agentFetchRuntimeStatus(projectId, nodeId, host);
+        if (!owns() || state.runtimeRevision !== revision || state.stopPending || state.confirm) return;
+        agentObserveRuntimeStatus(state, current);
+        if (state.hostRunning !== false || current.is_busy === true) return;
+        revision = state.runtimeRevision;
+        const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent-nodes`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Project': projectId },
+            body: JSON.stringify({ node_id: nodeId, agentCli: host }),
+        });
+        const data = await response.json();
+        if (!response.ok || data.success !== true || data.node_id !== nodeId || data.agentCli !== host) {
+            throw new Error(agentNodeRefsError(data, `HTTP ${response.status}`));
+        }
+        if (!owns()) return;
+        revision = state.runtimeRevision;
+        const verified = await agentFetchRuntimeStatus(projectId, nodeId, host);
+        if (!owns() || state.runtimeRevision !== revision) return;
+        if (verified.is_running === true || (verified.is_running === undefined && ['running', 'busy'].includes(verified.status))) agentClearRuntimeIssue(state);
+        agentObserveRuntimeStatus(state, verified);
+        if (!agentSocketInFlight(state)) connectAgentWebSocket(nodeId, projectId, { force: true });
+    } catch (error) {
+        if (owns() && state.runtimeRevision === revision) agentRecordRuntimeIssue(state, 'Start', agentRuntimeDetail(error.message));
+    } finally {
+        if (owns()) { state.restartPending = false; renderAgentNode(nodeId); }
+    }
 }
 
 function openAgentWebSocket(nodeId, projectId) {
@@ -993,6 +1103,8 @@ function replayAgentEvents(nodeId, state) {
             state.historyHasMore = d.has_more;
             state.historyLoaded = true;
         }
+        const liveRuntime = {status: state.status, stopPending: state.stopPending, stopStatusError: state.stopStatusError,
+            hostRunning: state.hostRunning, hostBusy: state.hostBusy, _aborted: state._aborted, _turnFailed: state._turnFailed};
         state._applyingReplay = true;
         state._batchHistory = true;
         try {
@@ -1019,7 +1131,12 @@ function replayAgentEvents(nodeId, state) {
                     if (entry) { entry.message = message; state.timelineMessages.set(message, entry); }
                 }
             }
-        } finally { state._applyingReplay = false; state._batchHistory = false; }
+        } finally {
+            // The live subscription owns transport and host status, not the last historical turn.
+            Object.assign(state, liveRuntime);
+            state._applyingReplay = false;
+            state._batchHistory = false;
+        }
         succeeded = true;
         state.historyBlocked = false;
         state.historyRetry = '';
@@ -1246,8 +1363,8 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
                 ...(recordedAt !== undefined ? { timestamp: recordedAt } : {}) });
             break;
         case 'session':
-            state.status = event.status === 'running' || event.status === 'stopped' || event.status === 'aborted' ? 'idle' : (event.status || 'idle');
-            if (event.effort_state) state.effortState = event.effort_state;
+            if (!['stopped', 'crashed'].includes(event.status)) agentClearRuntimeIssue(state);
+            agentObserveRuntimeStatus(state, event);
             if (['idle', 'running', 'stopped', 'crashed', 'aborted'].includes(event.status)) {
                 state.stopPending = false;
                 state.stopStatusError = '';
@@ -1255,7 +1372,6 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             }
             state.retryCount = 0;
             state.reconnectStopped = false;
-            state.lastError = '';
             if (state.reconnectTimer) {
                 clearTimeout(state.reconnectTimer);
                 state.reconnectTimer = null;
@@ -1269,6 +1385,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             state._turnTextMessage = null;
             state._turnFailed = false;
             state._aborted = false;
+            if (!state._applyingReplay) { state.hostRunning = true; state.hostBusy = undefined; agentClearRuntimeIssue(state); }
             state.status = 'busy';
             state._turnSeq = (state._turnSeq || 0) + 1;
             break;
@@ -1283,7 +1400,13 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             }
             finalizeAgentStreamingTurn(state);
             if (event.willRetry !== true && !state._applyingReplay && !state._turnFailed && !state._aborted && !['crashed', 'failed', 'error'].includes(state.status)) agentMarkBackgroundCompletion();
-            state.status = event.willRetry === true ? 'retrying' : 'idle';
+            if (!state._applyingReplay) state.hostBusy = false;
+            if (state._aborted && event.willRetry !== true) {
+                state.status = 'stopped';
+                agentClearRuntimeIssue(state);
+            } else if (!['crashed', 'failed', 'error'].includes(state.status) || event.willRetry === true) {
+                state.status = event.willRetry === true ? 'retrying' : 'idle';
+            }
             agentCompletionBridge()?.complete(nodeId, state, event);
             break;
         case 'turn_start':
@@ -1316,14 +1439,15 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
                 agentAppendMessage(state, { role: 'assistant', text,
                     ...(timestamp !== undefined ? { timestamp } : {}) });
             }
-            // Pi 错误可只有 errorMessage 而没有 content，仍须显示原因（#288）。
-            if (msg.stopReason === 'error' || msg.errorMessage) {
+            // #288: Native failures may carry errorMessage without assistant content.
+            if (!state._aborted && (msg.stopReason === 'error' || msg.errorMessage)) {
                 state._turnFailed = true;
-                const em = String(msg.errorMessage || '未知错误').slice(0, 300);
-                agentAppendMessage(state, { role: 'assistant', text:
-                    '⚠️ **模型错误（本轮无回复）**：' + em +
-                    '\n\n处置：模型下拉换一个再试；百炼报 quota → 控制台充值或关掉“仅用免费额度”；'
-                    + '报 model_not_found → 当前账号无此模型，改选其它项。', diagnostic: true });
+                const detail = agentRuntimeDetail(msg.errorMessage);
+                agentRecordRuntimeIssue(state, 'Model', detail);
+                agentAppendMessage(state, { role: 'system', text: [tr('smart.agentRuntimeModel'), detail].filter(Boolean).join(' · '), diagnostic: true });
+            } else if (state._aborted && !state.stopPending && !state._applyingReplay) {
+                state.status = 'stopped';
+                agentClearRuntimeIssue(state);
             }
             break;
         }
@@ -1403,22 +1527,40 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         case 'auto_retry_start':
             state.status = 'retrying';
             break;
-        case 'auto_retry_end':
+        case 'auto_retry_end': {
             if (event.success) {
                 state.status = 'busy';
-            } else {
+                agentClearRuntimeIssue(state);
+            } else if (!state._aborted && !state.stopPending) {
                 state.status = 'error';
                 state._turnFailed = true;
-                agentAppendMessage(state, { role: 'system', text: 'Agent 自动重试失败' });
+                const detail = agentRuntimeEventDetail(event) || state.runtimeIssue?.detail || '';
+                agentRecordRuntimeIssue(state, 'RetryFailed', detail);
+                agentAppendMessage(state, { role: 'system', text: [tr('smart.agentRuntimeRetryFailed'), detail].filter(Boolean).join(' · ') });
             }
             break;
-        case 'process_exited':
-            state.stopPending = false;
-            state.queuedInputs.clear();
-            state._turnFailed = true;
-            state.status = 'crashed';
+        }
+        case 'process_exited': {
+            const stopped = state.stopPending || state._aborted || event.exit_code === 0
+                || event.result?.status === 'aborted' || event.result?.error_kind === 'stopped';
+            if (!state._applyingReplay) {
+                state.hostRunning = false;
+                state.hostBusy = false;
+                state.stopPending = false;
+                state.stopStatusError = '';
+                state.queuedInputs.clear();
+                state.status = stopped ? 'stopped' : 'crashed';
+            }
+            state._turnFailed = !stopped;
+            if (stopped) agentClearRuntimeIssue(state);
+            else {
+                const detail = agentRuntimeEventDetail(event) || state.runtimeIssue?.detail || '';
+                agentRecordRuntimeIssue(state, 'Crash', detail, { exitCode: Number.isInteger(event.exit_code) ? event.exit_code : null });
+                if (state._applyingReplay) agentAppendMessage(state, { role: 'system', text: [tr('smart.agentRuntimeCrash'), detail].filter(Boolean).join(' · ') });
+            }
             finalizeAgentStreamingTurn(state);
             break;
+        }
         case 'confirm': {
             if (typeof event.confirm_id !== 'string' || !event.confirm_id || state.resolvedConfirms.has(event.confirm_id)) break;
             const previous = state.pendingConfirms.get(event.confirm_id);
@@ -1453,15 +1595,19 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         case 'response':
             break;
         case 'error': {
-            // Spawn failures arrive without assistant content and must remain visible and retryable (#280).
-            state.status = 'failed';
-            state._turnFailed = true;
-            const errMsg = String(event.message || 'Agent 会话启动失败');
-            if (state.lastError !== errMsg) {
-                // 后端每次重连失败都会重发同一原因，历史区不重复堆叠相同警告。
-                state.lastError = errMsg;
-                agentAppendMessage(state, { role: 'system', text: `⚠️ ${errMsg}` });
+            const detail = agentRuntimeEventDetail(event);
+            const level = event.level;
+            if (level === 'warning' || level === 'notice') {
+                if (!state._applyingReplay) state.runtimeNotice = { level, detail };
+                break;
             }
+            if (state.stopPending || state._aborted) break;
+            const kind = state.hostRunning === false ? 'Start' : 'Error';
+            if (!state._applyingReplay) state.status = state.hostRunning === true ? 'error' : 'failed';
+            state._turnFailed = true;
+            finalizeAgentStreamingTurn(state);
+            agentRecordRuntimeIssue(state, kind, detail);
+            agentAppendMessage(state, { role: 'system', text: [tr(`smart.agentRuntime${kind}`), detail].filter(Boolean).join(' · ') });
             break;
         }
         default:
@@ -1623,22 +1769,24 @@ function sendAgentFollowUp(nodeId, projectId, message, attachments = [], options
 async function pollAgentStopStatus(nodeId, projectId, state, epoch) {
     if (agentTuiState.get(nodeId) !== state || state.viewEpoch !== epoch || !state.stopPending || state.closing) return;
     try {
-        const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent-nodes/${encodeURIComponent(nodeId)}/status`);
-        const data = await response.json();
-        if (!response.ok) throw new Error(agentNodeRefsError(data, `HTTP ${response.status}`));
-        if (typeof data.status !== 'string' || data.host !== state.activeHost) throw new Error('宿主停止状态响应无效');
-        if (agentTuiState.get(nodeId) !== state || state.viewEpoch !== epoch || state.closing) return;
-        if (data.effort_state) state.effortState = data.effort_state;
+        const data = await agentFetchRuntimeStatus(projectId, nodeId, state.activeHost);
+        if (agentTuiState.get(nodeId) !== state || state.viewEpoch !== epoch || state.closing || !state.stopPending) return;
         state.stopStatusError = '';
-        const idle = ['idle', 'running'].includes(data.status) && !state.queuedInputs.size && !state.confirm && state.status !== 'retrying';
-        if (idle || ['stopped', 'crashed', 'aborted'].includes(data.status)) {
+        agentObserveRuntimeStatus(state, data);
+        const idle = data.is_busy === false || (data.is_busy !== true && ['idle', 'running'].includes(data.status)
+            && !state.queuedInputs.size && !state.confirm);
+        if (state.stopStatusError) {
+            state.stopPending = false;
+            agentObserveRuntimeStatus(state, data);
+        } else if (idle || ['stopped', 'crashed', 'aborted'].includes(data.status)) {
             state.stopPending = false;
             state.queuedInputs.clear();
-            state.status = ['running', 'stopped', 'aborted'].includes(data.status) ? 'idle' : data.status;
+            state.status = 'stopped';
+            agentClearRuntimeIssue(state);
         } else state.stopStatusTimer = setTimeout(() => pollAgentStopStatus(nodeId, projectId, state, epoch), 750);
     } catch (error) {
-        if (agentTuiState.get(nodeId) !== state || state.viewEpoch !== epoch || state.closing) return;
-        state.stopStatusError = `停止尚未确认：${error.message || error}`;
+        if (agentTuiState.get(nodeId) !== state || state.viewEpoch !== epoch || state.closing || !state.stopPending) return;
+        state.stopStatusError = `${tr('smart.agentRuntimeStopUnverified')} · ${agentRuntimeDetail(error.message)}`;
     }
     renderAgentNode(nodeId);
 }
@@ -2878,6 +3026,7 @@ const AGENT_STATUS_PRESENTATION = {
     error: { statusClass: 'agent-tui-status-error', statusText: '错误' },
     crashed: { statusClass: 'agent-tui-status-error', statusText: '已崩溃' },
     disconnected: { statusClass: 'agent-tui-status-disconnected', statusText: '已断开' },
+    stopped: { statusClass: 'agent-tui-status-idle', statusText: '已停止' },
     // #280：连接失败三态（启动失败可见 + 退避中 + 触顶停止）
     failed: { statusClass: 'agent-tui-status-error', statusText: '启动失败' },
     reconnecting: { statusClass: 'agent-tui-status-disconnected', statusText: '重连中' },
@@ -3044,25 +3193,29 @@ function agentCardStatusHtml(nodeId) {
     return `<span class="agent-card-status ${statusClass}" role="status">${statusText}</span>${previewHtml}`;
 }
 
-// #280：失败/重连横幅——此前 spawn 失败在画布上完全静默（节点一直「空闲」）。
-// 失败三态（启动失败 / 重连中 / 重连停止）展示明确原因与可操作提示 + 手动「重试连接」。
 function agentReconnectBannerHtml(state) {
-    const status = state && state.status;
-    if (status !== 'failed' && status !== 'reconnecting' && status !== 'reconnect_stopped') return '';
-    const reason = state.lastError ? `（${escapeHtml(state.lastError)}）` : '';
-    let text;
-    if (status === 'failed') {
-        const retrying = state.retryCount > 0 && state.retryCount < AGENT_RECONNECT_MAX_ATTEMPTS
-            ? ` 正在自动重试：已连续失败 ${state.retryCount} 次，${Math.max(1, Math.round(agentReconnectDelayMs(state.retryCount) / 1000))} 秒后再次尝试。`
-            : '';
-        text = `Agent 启动失败${reason}。请检查智能体运行时是否安装，或设置 FIREFLY_PI_CLI 指向可用的 pi 可执行文件。${retrying}`;
-    } else if (status === 'reconnecting') {
-        const seconds = Math.max(1, Math.round(agentReconnectDelayMs(state.retryCount) / 1000));
-        text = `连接中断，${seconds} 秒后自动重连（已连续失败 ${state.retryCount} 次）${reason}…`;
-    } else {
-        text = `自动重连已停止（连续失败 ${AGENT_RECONNECT_MAX_ATTEMPTS} 次）${reason}。请检查智能体运行时安装或设置 FIREFLY_PI_CLI 后手动重试。`;
-    }
-    return `<div class="agent-tui-error-banner" role="alert"><span class="agent-tui-error-banner-text">${text}</span><button type="button" class="agent-tui-btn agent-tui-btn-retry" data-agent-retry="1">重试连接</button></div>`;
+    const disconnected = !agentSocketInFlight(state) && (state.retryCount > 0 || state.status === 'disconnected');
+    const issue = state.runtimeIssue;
+    const canRestart = !agentIsReadonly(state) && state.hostRunning === false && state.hostBusy !== true && !state.stopPending && !state.confirm;
+    const reconnect = disconnected && !agentIsReadonly(state);
+    const action = (name, key, disabled = false) => `<button type="button" class="agent-tui-btn agent-tui-btn-retry" data-agent-runtime-action="${name}"${disabled ? ' disabled' : ''}>${escapeHtml(tr(`smart.agentRuntime${key}`))}</button>`;
+    const banner = (kind, title, detail, hint, buttons) => `<div class="agent-tui-error-banner agent-tui-runtime-${kind}" role="${kind === 'error' ? 'alert' : 'status'}"><span class="agent-tui-error-banner-text">${escapeHtml(title)}${detail ? `<br>${escapeHtml(detail)}` : ''}${hint ? `<br>${escapeHtml(hint)}` : ''}</span>${buttons}</div>`;
+    const retry = reconnect ? action('reconnect', 'Reconnect') : '';
+    const restart = canRestart ? action('restart', state.restartPending ? 'Restarting' : 'Restart', state.restartPending) : '';
+    const tries = String(state.retryCount);
+    const transport = disconnected ? banner('connection', tr(state.reconnectStopped ? 'smart.agentRuntimeReconnectStopped' : 'smart.agentRuntimeBackoff')
+        .replace('{count}', tries).replace('{seconds}', String(Math.max(1, Math.round(agentReconnectDelayMs(state.retryCount) / 1000)))), '', '', retry) : '';
+    const host = state.activeHost === 'codex' ? 'Codex' : 'Pi';
+    const hint = issue && (issue.kind === 'Model' ? tr('smart.agentRuntimeModelHelp') : (issue.kind === 'Start' || issue.kind === 'Crash')
+        ? tr('smart.agentRuntimeHostHelp').replace('{host}', host) : '');
+    const failure = issue && !issue.dismissed ? banner('error', tr(`smart.agentRuntime${issue.kind}`), issue.detail,
+        [issue.exitCode != null && tr('smart.agentRuntimeExitCode').replace('{code}', String(issue.exitCode)), hint,
+            state.hostRunning === true && !state.stopPending && tr('smart.agentRuntimeStopFirst')].filter(Boolean).join(' · '),
+        restart + action('dismiss-issue', 'Dismiss')) : (restart ? banner('connection', tr('smart.agentRuntimeStopped'), '', '', restart) : '');
+    const note = state.runtimeNotice;
+    const notice = note ? banner(note.level, tr(note.level === 'warning' ? 'smart.agentRuntimeWarning' : 'smart.agentRuntimeNotice'),
+        note.detail, '', action('dismiss-notice', 'Dismiss')) : '';
+    return transport + failure + notice;
 }
 
 function agentMessageForkAnchors(messages) {
@@ -3463,7 +3616,8 @@ function agentNodeBodyHtml(node) {
     const autonomyHtml = `<div class="agent-tui-autonomy" role="group" aria-label="自治确认档位">${[['cautious', '每张'], ['standard', '每批'], ['autonomous', '无需']].map(([value, label]) =>
         `<button type="button" data-agent-autonomy-choice="${value}" aria-pressed="${value === currentAutonomy}"${disabled}>${label}</button>`).join('')}</div>`;
     const canSteer = !readonly && !state.stopPending && ['busy', 'retrying'].includes(state.status);
-    const canStop = canSteer || (!readonly && !state.stopPending && state.status === 'waiting_confirm');
+    const canStop = canSteer || (!readonly && !state.stopPending && (state.status === 'waiting_confirm'
+        || state.hostBusy === true || (state.hostRunning === true && state.runtimeIssue && state.status === 'error')));
     const forkDisabledReason = agentSessionForkDisabled(state);
     const readonlyBanner = readonly ? `<div class="agent-tui-readonly-banner" role="status">只读查看 ${escapeHtml(state.viewHost)} · 当前活跃宿主 ${escapeHtml(state.activeHost)}
         <button type="button" data-agent-view-current>返回当前会话</button><button type="button" data-agent-resume-host${agentParametersLocked(state) ? ' disabled' : ''}>切回此宿主继续</button></div>` : '';
@@ -3502,7 +3656,8 @@ function agentNodeBodyHtml(node) {
             <div class="agent-tui-messages" data-agent-tui-messages="${escapeAttr(nodeId)}" aria-live="polite" aria-atomic="false">
                 ${state.historyHasMore ? `<button type="button" data-agent-events-older${state.historyLoadingOlder ? ' disabled' : ''}>${state.historyLoadingOlder ? '加载中…' : '加载更早的消息'}</button>` : ''}
                 ${timelineHtml}${recoveryHtml}
-                ${hasTuiContent ? '' : '<div class="agent-tui-empty">Agent TUI 已就绪：在下方输入创作指令，Enter 发送 / Shift+Enter 换行</div>'}
+                ${hasTuiContent ? '' : `<div class="agent-tui-empty">${escapeHtml(tr(['starting', 'connecting', 'reconnecting'].includes(state.status)
+                    ? 'smart.agentRuntimeConnecting' : state.status === 'idle' ? 'smart.agentRuntimeEmpty' : 'smart.agentRuntimeNoMessages'))}</div>`}
             </div>
         </div>
         <button type="button" class="agent-tui-back-latest" data-agent-back-latest="${escapeAttr(nodeId)}"${state.scrollState && state.scrollState.unread && !state.scrollState.atBottom ? '' : ' hidden'}>${agentIco('chevron-down')} 回到最新</button>
@@ -4174,17 +4329,23 @@ function bindAgentNodeControls(el, node){
         pollAgentStopStatus(nodeId, projectId, state, state.viewEpoch);
     });
 
-    const retryBtn = el.querySelector('[data-agent-retry]');
-    if (retryBtn) {
-        retryBtn.addEventListener('mousedown', event => event.stopPropagation());
-        retryBtn.addEventListener('click', event => {
+    el.querySelectorAll('[data-agent-runtime-action]').forEach(button => {
+        button.addEventListener('mousedown', event => event.stopPropagation());
+        button.addEventListener('click', event => {
             event.stopPropagation();
-            const rState = getAgentTuiState(nodeId);
-            if (rState) rState.lastError = '';
-            connectAgentWebSocket(nodeId, projectId, { force: true });
-            renderAgentNode(nodeId);
+            const state = getAgentTuiState(nodeId);
+            const action = button.getAttribute('data-agent-runtime-action');
+            if (action === 'reconnect') reconnectAgentRuntime(nodeId, projectId, state);
+            else if (action === 'restart') restartAgentRuntime(nodeId, projectId, state);
+            else if (action === 'dismiss-issue' && state.runtimeIssue) {
+                state.runtimeIssue.dismissed = true;
+                renderAgentNode(nodeId);
+            } else if (action === 'dismiss-notice') {
+                state.runtimeNotice = null;
+                renderAgentNode(nodeId);
+            }
         });
-    }
+    });
 
     bindAgentMessageActions(el, nodeId, projectId);
     const presentationState = getAgentTuiState(nodeId), presentationEpoch = presentationState.viewEpoch;
