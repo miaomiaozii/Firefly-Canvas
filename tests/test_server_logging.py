@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import firefly_server_log
 
@@ -24,27 +25,13 @@ def _write_line(handler: logging.Handler, message: str, level: int = logging.INF
 class LogDirTests(unittest.TestCase):
     def test_log_dir_follows_firefly_runtime_root(self):
         # 隔离实例（e2e / 质量门）必须把日志写进自己的 runtime root，不能落进真实库。
-        with tempfile.TemporaryDirectory() as tmp:
-            previous = os.environ.get("FIREFLY_RUNTIME_ROOT")
-            os.environ["FIREFLY_RUNTIME_ROOT"] = tmp
-            try:
-                directory = firefly_server_log.log_dir()
-            finally:
-                if previous is None:
-                    os.environ.pop("FIREFLY_RUNTIME_ROOT", None)
-                else:
-                    os.environ["FIREFLY_RUNTIME_ROOT"] = previous
-            self.assertEqual(directory, Path(tmp) / "logs")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, FIREFLY_RUNTIME_ROOT=tmp):
+            self.assertEqual(firefly_server_log.log_dir(), Path(tmp) / "logs")
 
     def test_log_dir_defaults_to_repo_logs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            os.environ["FIREFLY_RUNTIME_ROOT"] = tmp
-            try:
-                directory = firefly_server_log.log_dir()
-            finally:
-                os.environ.pop("FIREFLY_RUNTIME_ROOT", None)
-            self.assertTrue(str(directory).endswith(os.path.join("logs")))
-            self.assertNotIn("data", Path(directory).parts)
+        with patch.dict(os.environ):
+            os.environ.pop("FIREFLY_RUNTIME_ROOT", None)
+            self.assertEqual(firefly_server_log.log_dir(), Path(firefly_server_log.__file__).resolve().parent / "logs")
 
 
 class ServerLogHandlerTests(unittest.TestCase):
@@ -167,12 +154,9 @@ class ServerLogHandlerTests(unittest.TestCase):
 class ConfigureServerLoggingTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="firefly-configure-")
+        self.addCleanup(self._tmp.cleanup)
         self.directory = Path(self._tmp.name)
-        os.environ["FIREFLY_RUNTIME_ROOT"] = str(self.directory)
-
-    def tearDown(self):
-        os.environ.pop("FIREFLY_RUNTIME_ROOT", None)
-        self._tmp.cleanup()
+        self.enterContext(patch.dict(os.environ, FIREFLY_RUNTIME_ROOT=str(self.directory)))
 
     def test_configure_installs_one_file_handler_and_demotes_httpx(self):
         logger = logging.Logger("isolated-root")

@@ -41,12 +41,9 @@ class DiagnosticContractTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        self.addCleanup(self.temp.cleanup)
         self.runtime = self.root / "runtime"
-        os.environ["FIREFLY_RUNTIME_ROOT"] = str(self.runtime)
-
-    def tearDown(self):
-        os.environ.pop("FIREFLY_RUNTIME_ROOT", None)
-        self.temp.cleanup()
+        self.enterContext(patch.dict(os.environ, FIREFLY_RUNTIME_ROOT=str(self.runtime)))
 
     def test_stable_event_names_and_levels(self):
         self.assertEqual(
@@ -225,12 +222,10 @@ class DiagnosticLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        os.environ["FIREFLY_RUNTIME_ROOT"] = str(self.root / "runtime")
+        self.addCleanup(self.temp.cleanup)
+        self.enterContext(patch.dict(os.environ, FIREFLY_RUNTIME_ROOT=str(self.root / "runtime")))
         self.store = ProjectStore(self.root / "projects", snapshot_delay=0)
-
-    def tearDown(self):
-        os.environ.pop("FIREFLY_RUNTIME_ROOT", None)
-        self.temp.cleanup()
+        self.addCleanup(self.store.close)
 
     def apply_mutations(self, project_id, mutations, base_revision):
         return self.store.apply_mutations(project_id, mutations, base_revision=base_revision)
@@ -320,11 +315,8 @@ class ProviderSpanTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        os.environ["FIREFLY_RUNTIME_ROOT"] = str(self.root / "runtime")
-
-    def tearDown(self):
-        os.environ.pop("FIREFLY_RUNTIME_ROOT", None)
-        self.temp.cleanup()
+        self.addCleanup(self.temp.cleanup)
+        self.enterContext(patch.dict(os.environ, FIREFLY_RUNTIME_ROOT=str(self.root / "runtime")))
 
     async def test_provider_span_emits_request_and_response(self):
         import app.services.generation as generation

@@ -6,6 +6,9 @@ import logging
 import os as _os_boot
 import sys
 
+if _os_boot.environ.get("FIREFLY_TEST_MODE") and not _os_boot.environ.get("FIREFLY_RUNTIME_ROOT", "").strip():
+    raise RuntimeError("FIREFLY_TEST_MODE 下必须设置隔离的 FIREFLY_RUNTIME_ROOT（#539）")
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",

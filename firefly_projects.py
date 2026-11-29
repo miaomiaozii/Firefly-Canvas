@@ -31,6 +31,7 @@ from firefly_project_cover import COVER_ERRORS, cover_live_image_path, first_liv
 import firefly_json_io
 
 
+DEFAULT_PROJECTS_ROOT = Path(r"D:\Firefly-Canvas-Projects")
 MEDIA_TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 ORIGINAL_MEDIA_TRANSACTION_FORMAT = "firefly-original-media-transaction-v1"
 ORIGINAL_MEDIA_TRANSACTION_NAME = "original-media-transaction.json"
@@ -103,12 +104,19 @@ def _validated_projects_root(value: Path | str) -> Path:
     repository = Path(__file__).resolve().parent
     if path_is_within(repository, resolved):
         raise ProjectStoreError("项目库不能位于 Git 代码仓库内")
+    if os.environ.get("FIREFLY_TEST_MODE") and DEFAULT_PROJECTS_ROOT.is_absolute():
+        if path_is_within(DEFAULT_PROJECTS_ROOT.resolve(), resolved):
+            raise ProjectStoreError(
+                "FIREFLY_TEST_MODE 拒绝使用真实项目库或其子目录；请将 FIREFLY_PROJECTS_ROOT 指向隔离目录"
+            )
     return resolved
 
 
 def default_projects_root() -> Path:
     configured = os.environ.get("FIREFLY_PROJECTS_ROOT", "").strip()
-    return _validated_projects_root(configured or r"D:\Firefly-Canvas-Projects")
+    if not configured and os.environ.get("FIREFLY_TEST_MODE"):
+        raise ProjectStoreError("FIREFLY_TEST_MODE 下必须设置隔离的 FIREFLY_PROJECTS_ROOT")
+    return _validated_projects_root(configured or DEFAULT_PROJECTS_ROOT)
 
 
 def _now_ms() -> int:

@@ -26,11 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import main
-from starlette.websockets import WebSocketDisconnect
-from firefly_projects import ProjectStore
-from app.constants import NODE_TYPE_AGENT
-from app.services.agent_host import AgentHostManager, AgentSession, agent_host_manager
 from tests.fake_agent_host import (
     FakeAgentProcess,
     install_fake_spawn,
@@ -39,6 +34,12 @@ from tests.fake_agent_host import (
     make_tool_call_script,
     restore_stub_pi_cli,
 )
+
+import main
+from starlette.websockets import WebSocketDisconnect
+from firefly_projects import ProjectStore
+from app.constants import NODE_TYPE_AGENT
+from app.services.agent_host import AgentHostManager, AgentSession, agent_host_manager
 
 
 def run_async(coro):
@@ -254,6 +255,15 @@ class TestAgentHostManager(unittest.TestCase):
         self.assertEqual(len(self.manager.sessions), 0, "Sessions should be cleared")
 
 
+def create_private_tui_project(test):
+    directory = tempfile.TemporaryDirectory(prefix="firefly-agent-tui-project-")
+    test.addCleanup(directory.cleanup)
+    store = ProjectStore(Path(directory.name) / "projects", snapshot_delay=0)
+    test.addCleanup(store.close)
+    test.enterContext(patch.object(main, "FIREFLY_PROJECT_STORE", store))
+    return store.create_project("Agent TUI test")["id"]
+
+
 class TestAgentCommandSending(unittest.TestCase):
     """Test sending steer, follow_up, and abort commands."""
 
@@ -262,7 +272,7 @@ class TestAgentCommandSending(unittest.TestCase):
         # get_event_loop() 拿到已关闭 loop。改为每用例新建并负责关闭。
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
-        self.project_id = "test-project"
+        self.project_id = create_private_tui_project(self)
         self.node_id = "agent-1"
         self.manager = AgentHostManager()
         self.session = self.loop.run_until_complete(
@@ -325,7 +335,7 @@ class TestAgentCrashRecovery(unittest.TestCase):
     def setUp(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
-        self.project_id = "test-project"
+        self.project_id = create_private_tui_project(self)
         self.node_id = "agent-crash"
         self.manager = AgentHostManager()
         # The reader task auto-respawns crashed sessions, which would otherwise
