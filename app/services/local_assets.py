@@ -73,7 +73,7 @@ def _local_upload_item(filename, *, upload_root=None):
                 item['natural_w'], item['natural_h'] = img.size
                 item['width'], item['height'] = img.size
         except Exception:
-            # 无法解析尺寸的原件仍应出现在素材列表中（#348）。
+            # 无法解析尺寸的原件仍应出现在素材列表中。
             pass
         caption, caption_file = _read_local_upload_caption(filename, upload_root=upload_root)
         item['caption'] = caption
