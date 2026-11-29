@@ -31,7 +31,8 @@ function createAgentHostView() {
         historyLoaded: false, historyCursor: null, historyHasMore: false, historyLoadingOlder: false,
         historyBlocked: false, historyRetry: '', olderPageSerial: 0, _batchHistory: false,
         _historyPrefetch: null, _replayAgain: false, _historyGapSince: null,
-        confirm: null, pendingConfirms: new Map(), confirmModalShown: null, confirmModalOwner: null, stopPending: false, queuedInputs: new Set(),
+        confirm: null, pendingConfirms: new Map(), resolvedConfirms: new Set(), shownConfirms: new Set(),
+        confirmModalOwner: null, stopPending: false, queuedInputs: new Set(),
         effortState: null, eventsError: '', stopStatusError: '', lastError: '', sessionModel: undefined,
         planPreviews: new Map(), batchDrafts: new Map(), batchRecovery: new Map(), retryResolutions: new Set(), batchEditor: null,
     };
@@ -100,7 +101,7 @@ function agentChangeHostView(nodeId, state, host) {
     agentCaptureComposer(state, nodeId);
     state.batchEditor?.dialog.close();
     agentStopBatchRecovery(state);
-    agentStopRetryDecisions(state);
+    agentStopConfirmDecisions(state);
     agentDismissConfirmModal(state);
     if (state.nodeRefsDraft) state.nodeRefsDraft.lastDepartureEpoch = state.viewEpoch;
     for (const view of state.planPreviews.values()) if (view.busy) {
@@ -127,6 +128,7 @@ function agentChangeHostView(nodeId, state, host) {
     state._replayInFlight = false;
     state._replayBuffer = [];
     closeAgentModelPicker(state);
+    agentSyncConfirmTitle();
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
     state.retryCount = 0;
@@ -1076,7 +1078,7 @@ function replayAgentEvents(nodeId, state) {
         }
         if (succeeded) {
             agentSyncBatchRecovery(nodeId, state);
-            if (state.confirm?.tool === 'generate.retry') agentOpenConfirmModal(nodeId, state, state.confirm);
+            agentOfferPendingConfirmModal(nodeId, state);
         }
         renderAgentNode(nodeId);
     });
@@ -1418,15 +1420,15 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             finalizeAgentStreamingTurn(state);
             break;
         case 'confirm': {
+            if (typeof event.confirm_id !== 'string' || !event.confirm_id || state.resolvedConfirms.has(event.confirm_id)) break;
             const previous = state.pendingConfirms.get(event.confirm_id);
-            state.pendingConfirms.set(event.confirm_id, previous || event);
-            if (!previous || state.confirm?.confirm_id === event.confirm_id) state.confirm = previous || event;
+            if (!previous) {
+                state.pendingConfirms.set(event.confirm_id, event);
+                state.confirm = event;
+            }
             state.status = 'waiting_confirm';
-            if (state.batchEditor && state.batchEditor.confirmation !== state.confirm) state.batchEditor.dialog.close();
-            // Structured approvals must never fall through to a generic whole-batch modal (#412).
-            if (agentHasPreparedBatch(state.confirm)) agentDismissConfirmModal(state);
             if (event.tool === 'generate.retry') agentObserveBatchRetry(nodeId, state, event);
-            agentOpenConfirmModal(nodeId, state, event);
+            if (!previous) agentOpenConfirmModal(nodeId, state, event);
             break;
         }
         case 'confirm_resolved': {
@@ -1437,15 +1439,10 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             }
             if ((event.tool || confirmation?.tool) === 'generate.retry') agentObserveBatchRetry(nodeId, state, event, confirmation);
             if (batch && event.reason !== 'replaced') state.batchDrafts.delete(batch.id);
-            if (agentResolveConfirmation(state, event.confirm_id)) {
-                if (state.confirm?.tool === 'generate.retry') agentOpenConfirmModal(nodeId, state, state.confirm);
-                if (event.reason === 'replaced') break;
-                const outcome = event.reason === 'empty_batch' ? '已停止（批次为空）'
-                    : event.approved ? (batch?.stage === 'select' ? '已确认所选项，等待逐项批准' : '已批准')
-                    : (event.reason === 'timeout' ? '已超时' : '已拒绝');
-                agentAppendMessage(state, { role: 'system',
-                    text: `Agent 操作确认${outcome}：${event.tool || ''}` });
+            if (agentResolveConfirmation(state, event.confirm_id) && event.reason !== 'replaced') {
+                agentAppendConfirmOutcome(state, confirmation, event, batch);
             }
+            agentOfferPendingConfirmModal(nodeId, state);
             break;
         }
         case 'batch_item_skipped':
@@ -2318,7 +2315,7 @@ function agentBatchCard(nodeId, state, confirmation, batch) {
 async function agentMutateBatch(nodeId, projectId, state, confirmation, action, itemId, patch) {
     const batch = agentBatchSnapshot(confirmation);
     const owned = agentBatchViewOwner(nodeId, projectId, state);
-    if (!owned() || state.confirm !== confirmation || !batch || batch.stage === 'pay_item' || confirmation.sending
+    if (!owned() || state.pendingConfirms.get(confirmation.confirm_id) !== confirmation || !batch || batch.stage === 'pay_item' || confirmation.sending
         || !batch.preview.items.some(row => row.item_id === itemId)) return false;
     const draft = agentBatchDraft(state, batch);
     if (draft.mutating || draft.stale) return false;
@@ -2335,7 +2332,7 @@ async function agentMutateBatch(nodeId, projectId, state, confirmation, action, 
         if (receipt.status === 'stopped' && !receipt.actionable && receipt.confirm_id === null && receipt.preflight?.items?.length === 0) {
             state.batchDrafts.delete(batch.id);
             agentResolveConfirmation(state, confirmation.confirm_id);
-            agentAppendMessage(state, { role: 'system', text: '已停止（批次为空）' });
+            agentAppendConfirmOutcome(state, confirmation, { approved: false, reason: 'empty_batch' }, batch);
         } else {
             const next = { ...confirmation, confirm_id: receipt.confirm_id, params: { ...batch.params, preflight: receipt.preflight } };
             if (receipt.status !== 'awaiting_confirmation' || receipt.actionable !== true || !agentBatchSnapshot(next)
@@ -2344,9 +2341,12 @@ async function agentMutateBatch(nodeId, projectId, state, confirmation, action, 
                     : receipt.preflight.preview_revision !== preview_revision + 1)) throw new Error('预检响应无效');
             // Only replace the gate that this mutation still owns; its WS resolution may have arrived first.
             if (receipt.confirm_id !== confirmation.confirm_id) {
-                state.pendingConfirms.delete(confirmation.confirm_id);
-                state.pendingConfirms.set(next.confirm_id, state.pendingConfirms.get(next.confirm_id) || next);
-                if (state.confirm === confirmation) state.confirm = state.pendingConfirms.get(next.confirm_id);
+                agentResolveConfirmation(state, confirmation.confirm_id);
+                if (!state.resolvedConfirms.has(next.confirm_id)) {
+                    state.pendingConfirms.set(next.confirm_id, state.pendingConfirms.get(next.confirm_id) || next);
+                    state.confirm = state.pendingConfirms.get(next.confirm_id);
+                    state.status = 'waiting_confirm';
+                }
             }
         }
         return true;
@@ -2409,7 +2409,7 @@ function bindAgentBatchControls(el, nodeId, projectId, state, confirmation) {
     if (!batch) return;
     const draft = agentBatchDraft(state, batch);
     const owned = agentBatchViewOwner(nodeId, projectId, state);
-    const current = () => owned() && state.confirm === confirmation;
+    const current = () => owned() && state.pendingConfirms.get(confirmation.confirm_id) === confirmation;
     el.querySelectorAll('[data-agent-batch-select]').forEach(box => box.addEventListener('change', () => {
         if (!current() || confirmation.sending || draft.mutating || draft.stale) return;
         const item = box.getAttribute('data-agent-batch-select');
@@ -2685,42 +2685,49 @@ function agentDismissConfirmModal(state) {
     const owner = state.confirmModalOwner;
     if (!owner) return;
     state.confirmModalOwner = null;
-    if (state.pendingConfirms.get(owner.id)?.tool === 'generate.retry') state.confirmModalShown = null;
     if (agentConfirmDialogOwner !== owner) return;
     agentConfirmDialogOwner = null;
-    // The shared dialog may already have been replaced by a non-Agent dialog (#389).
+    // Another feature may already have taken over the shared dialog (#389).
     if (owner.backdrop?.isConnected !== false) window.ffDialog?.close?.();
 }
 
 function agentOpenConfirmModal(nodeId, state, confirmation) {
-    if (agentHasPreparedBatch(confirmation) || agentIsReadonly(state) || state._applyingReplay || !window.ffDialog
-        || state.confirm !== confirmation || confirmation.sending || state.confirmModalShown === confirmation.confirm_id) return;
+    if (agentHasPreparedBatch(confirmation) || agentIsReadonly(state) || state._applyingReplay || !window.ffDialog?.askDecision
+        || state.pendingConfirms.get(confirmation.confirm_id) !== confirmation || confirmation.sending
+        || state.shownConfirms.has(confirmation.confirm_id)) return;
     const projectId = state.projectId;
     const owned = agentBatchViewOwner(nodeId, projectId, state);
-    state.confirmModalShown = confirmation.confirm_id;
-    // Restoring a pending ID must not revive a preempted dialog's callback (#487).
+    state.shownConfirms.add(confirmation.confirm_id);
     const owner = { id: confirmation.confirm_id, backdrop: null };
     agentConfirmDialogOwner = state.confirmModalOwner = owner;
-    const decision = window.ffDialog.ask({
-        title: '确认 Agent 操作', message: confirmation.message || '请确认操作',
+    const decision = window.ffDialog.askDecision({
+        title: tr('smart.agentApprovalTitle'),
+        message: [agentConfirmLabel(confirmation), confirmation.message, tr('smart.agentApprovalNoDeadline')].filter(Boolean).join('\n'),
         scrollMessage: ['plan.apply', 'generate.request_batch', 'generate.retry'].includes(confirmation.tool),
-        confirmText: '批准', cancelText: '取消', danger: true,
+        confirmText: tr('smart.agentApprovalApprove'), cancelText: tr('smart.agentApprovalReject'), danger: true,
     });
     const backdrop = document.body?.children[document.body.children.length - 1];
     if (backdrop?.className === 'ff-dialog-backdrop') owner.backdrop = backdrop;
-    decision.then(ok => {
-        if (state.confirmModalOwner !== owner || agentConfirmDialogOwner !== owner) return;
-        state.confirmModalOwner = agentConfirmDialogOwner = null;
-        if (!ok && owner.backdrop && document.querySelector('.ff-dialog-backdrop')) return;
-        if (owned() && state.confirm === confirmation) sendAgentConfirm(nodeId, projectId, !!ok, confirmation);
+    decision.then(value => {
+        if (state.confirmModalOwner !== owner) return;
+        state.confirmModalOwner = null;
+        if (agentConfirmDialogOwner !== owner) return;
+        agentConfirmDialogOwner = null;
+        if (value !== null && owned() && state.pendingConfirms.get(owner.id) === confirmation) {
+            sendAgentConfirm(nodeId, projectId, value, confirmation);
+        }
     });
 }
 
-function agentStopRetryDecisions(state) {
-    for (const confirmation of state.pendingConfirms.values()) confirmation.retryDecision?.cancel();
+function agentOfferPendingConfirmModal(nodeId, state) {
+    if (!agentConfirmDialogOwner && state.confirm?.tool === 'generate.retry') agentOpenConfirmModal(nodeId, state, state.confirm);
 }
 
-function sendAgentRetryDecision(nodeId, projectId, state, confirmation, approved) {
+function agentStopConfirmDecisions(state) {
+    for (const confirmation of state.pendingConfirms.values()) confirmation.decisionRequest?.cancel();
+}
+
+function sendAgentVerifiedDecision(nodeId, projectId, state, confirmation, approved) {
     if (confirmation.sending) return;
     const confirmId = confirmation.confirm_id;
     const owned = agentBatchViewOwner(nodeId, projectId, state);
@@ -2730,7 +2737,7 @@ function sendAgentRetryDecision(nodeId, projectId, state, confirmation, approved
     let resolved = false;
     const release = () => {
         delete confirmation.sending;
-        delete confirmation.retryDecision;
+        delete confirmation.decisionRequest;
     };
     const cancel = () => {
         clearTimeout(timer);
@@ -2738,7 +2745,7 @@ function sendAgentRetryDecision(nodeId, projectId, state, confirmation, approved
         release();
     };
     const settle = () => {
-        // A live resolution can arrive before the HTTP response. Retire the gate without cancelling its receipt.
+        // A verified resolution can retire the card before the HTTP receipt arrives.
         resolved = true;
         if (!httpInFlight) clearTimeout(timer);
         release();
@@ -2746,29 +2753,32 @@ function sendAgentRetryDecision(nodeId, projectId, state, confirmation, approved
     const unverified = error => {
         cancel();
         if (!pending()) return;
-        confirmation.decisionIssue = [401, 403].includes(error?.status) ? '当前项目或 Agent 会话无权提交此确认。'
-            : [404, 409, 410].includes(error?.status) ? '确认已过期或条件已变化，请等待会话同步。'
-                : '尚未核验确认结果，请等待会话同步。';
+        confirmation.decisionIssue = [401, 403].includes(error?.status) ? 'smart.agentApprovalNoAccess'
+            : 'smart.agentApprovalUnverified';
         replayAgentEvents(nodeId, state);
         renderAgentNode(nodeId);
     };
     const timer = setTimeout(unverified, 12000);
     confirmation.sending = true;
     confirmation.decisionIssue = '';
-    confirmation.retryDecision = { cancel, settle };
+    confirmation.decisionRequest = { cancel, settle };
     renderAgentNode(nodeId);
     const decision = { confirm_id: confirmId, approved };
-    // Batch retries require scoped HTTP even when the socket is connected. Its ack is not the audited outcome.
+    // Batch retries require scoped HTTP even with a connected socket. No transport ack settles these gates.
     if (!confirmId.startsWith('confirm-batch-retry-') && state.socket && state.socket.readyState === WebSocket.OPEN) {
         try { state.socket.send(JSON.stringify({ type: 'confirm', ...decision })); }
-        catch (_) { unverified(); }
+        catch (_) { /* #348: a failed socket write is unverified, not a rejection. */ unverified(); }
         return;
     }
     httpInFlight = true;
     return agentBatchRequest(projectId, `${agentBatchNodePath(nodeId)}/confirm`, decision, controller.signal).then(data => {
         if (!pending()) return;
         if (data?.ok !== true || data.confirm_id !== confirmId || data.approved !== approved) unverified();
-        else replayAgentEvents(nodeId, state);
+        else {
+            confirmation.decisionIssue = 'smart.agentApprovalSubmitted';
+            replayAgentEvents(nodeId, state);
+            renderAgentNode(nodeId);
+        }
     }).catch(error => {
         if (pending() && !controller.signal.aborted) unverified(error);
     }).finally(() => {
@@ -2777,26 +2787,42 @@ function sendAgentRetryDecision(nodeId, projectId, state, confirmation, approved
     });
 }
 
-// Independent batch gates coexist; accepting one must not discard another pending card (#487).
 function agentResolveConfirmation(state, confirmId) {
+    if (typeof confirmId !== 'string' || !confirmId) return false;
+    state.resolvedConfirms.add(confirmId);
+    const confirmation = state.pendingConfirms.get(confirmId);
+    if (!confirmation) return false;
     if (state.confirmModalOwner?.id === confirmId) agentDismissConfirmModal(state);
-    state.pendingConfirms.get(confirmId)?.retryDecision?.settle();
-    state.pendingConfirms.delete(confirmId);
-    if (state.confirm?.confirm_id !== confirmId) return false;
     if (state.batchEditor?.confirmation.confirm_id === confirmId) state.batchEditor.dialog.close();
-    state.confirm = Array.from(state.pendingConfirms.values()).at(-1) || null;
-    if (state.confirm) state.status = 'waiting_confirm';
-    else if (state.status === 'waiting_confirm') state.status = 'busy';
+    confirmation.decisionRequest?.settle();
+    state.pendingConfirms.delete(confirmId);
+    if (state.confirm === confirmation) state.confirm = Array.from(state.pendingConfirms.values()).at(-1) || null;
+    if (!state.confirm && state.status === 'waiting_confirm') state.status = 'busy';
     return true;
+}
+
+const AGENT_APPROVAL_END = Object.freeze({
+    rejected: 'smart.agentApprovalRejected', stopped: 'smart.agentApprovalStopped',
+    session_ended: 'smart.agentApprovalSessionEnded', empty_batch: 'smart.agentApprovalEmpty',
+});
+
+function agentAppendConfirmOutcome(state, confirmation, event, batch) {
+    const approvedKey = batch?.stage === 'select' ? 'smart.agentApprovalSelected' : 'smart.agentApprovalApproved';
+    const reason = typeof event.reason === 'string' ? event.reason : '';
+    const known = Object.hasOwn(AGENT_APPROVAL_END, reason);
+    const key = event.approved === true ? approvedKey : known ? AGENT_APPROVAL_END[reason]
+        : !reason && event.approved === false ? 'smart.agentApprovalRejected' : 'smart.agentApprovalEnded';
+    agentAppendMessage(state, { role: 'system', text: [tr(key), agentConfirmLabel(confirmation)].filter(Boolean).join(' · '),
+        confirmReason: event.approved !== true && !known ? reason : '' });
 }
 
 function sendAgentConfirm(nodeId, projectId, approved, expected) {
     const state = getAgentTuiState(nodeId);
-    if (agentIsReadonly(state) || !state.confirm || (expected && expected !== state.confirm)) return;
-    const confirmation = state.confirm;
+    const confirmation = expected || state.confirm;
+    if (agentIsReadonly(state) || !confirmation || state.pendingConfirms.get(confirmation.confirm_id) !== confirmation) return;
     const confirmId = confirmation.confirm_id;
     // Browser WebSockets cannot carry the project header required by batch decisions (#487).
-    if (confirmation.tool !== 'generate.retry' && typeof confirmId === 'string' && confirmId.startsWith('batch-confirm-')) {
+    if (confirmation.tool !== 'generate.retry' && confirmId.startsWith('batch-confirm-')) {
         if (confirmation.sending) return;
         const batch = agentBatchSnapshot(confirmation);
         const decision = { confirm_id: confirmId, approved };
@@ -2808,25 +2834,20 @@ function sendAgentConfirm(nodeId, projectId, approved, expected) {
                 decision.approved_item_ids = agentBatchSelected(batch, draft).map(row => row.item_id);
                 if (!decision.approved_item_ids.length) return;
             }
-        } else if (confirmation.tool === 'generate.request_batch' && confirmation.params?.preflight) return;
+        } else if (agentHasPreparedBatch(confirmation)) return;
         confirmation.sending = true;
         const owned = agentBatchViewOwner(nodeId, projectId, state);
-        const current = () => owned() && state.confirm === confirmation;
-        if (batch) renderAgentNode(nodeId);
+        const current = () => owned() && state.pendingConfirms.get(confirmId) === confirmation;
+        renderAgentNode(nodeId);
         return agentBatchRequest(projectId, `${agentBatchNodePath(nodeId)}/confirm`, decision).then(data => {
             if (data?.ok !== true || data.confirm_id !== confirmId || data.approved !== approved) throw new Error('确认响应无效');
             if (!owned()) return;
             if (approved && batch) agentTrackBatchRecovery(nodeId, state, confirmation, batch);
-            // A resolution or the following cautious gate can arrive before this receipt.
-            if (!current()) {
-                state.pendingConfirms.delete(confirmId);
-                return;
-            }
+            if (!current()) return;
             if (batch) state.batchDrafts.delete(batch.id);
             agentResolveConfirmation(state, confirmId);
-            agentAppendMessage(state, { role: 'system', text: approved
-                ? (batch?.stage === 'select' ? '已确认所选项，等待逐项批准' : '✅ 已批准') : '❌ 已取消' });
-            if (state.confirm?.tool === 'generate.retry') agentOpenConfirmModal(nodeId, state, state.confirm);
+            agentAppendConfirmOutcome(state, confirmation, { approved }, batch);
+            agentOfferPendingConfirmModal(nodeId, state);
             renderAgentNode(nodeId);
         }).catch(e => {
             if (!current()) return;
@@ -2837,31 +2858,7 @@ function sendAgentConfirm(nodeId, projectId, approved, expected) {
             if (current()) renderAgentNode(nodeId);
         });
     }
-    if (confirmation.tool === 'generate.retry') return sendAgentRetryDecision(nodeId, projectId, state, confirmation, approved);
-    agentResolveConfirmation(state, confirmId);
-    if (!state.confirm) state.status = 'busy';
-
-    if (state.socket && state.socket.readyState === WebSocket.OPEN) {
-        state.socket.send(JSON.stringify({
-            type: 'confirm',
-            confirm_id: confirmId,
-            approved: approved,
-        }));
-    } else {
-        fetch(`/api/projects/${encodeURIComponent(projectId)}/agent-nodes/${encodeURIComponent(nodeId)}/confirm`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ confirm_id: confirmId, approved: approved }),
-        }).then(res => {
-            if (!res.ok) {
-                console.warn(`[agent-tui] confirm HTTP fallback 未送达 (HTTP ${res.status} ${res.statusText}, confirm_id=${confirmId})，WS 可能未连接`);
-            }
-        }).catch(e => console.error('Failed to send agent confirm:', e));
-    }
-
-    const text = approved ? '✅ 已批准' : '❌ 已取消';
-    agentAppendMessage(state, { role: 'system', text });
-    renderAgentNode(nodeId);
+    return sendAgentVerifiedDecision(nodeId, projectId, state, confirmation, approved);
 }
 
 // Get status light + last line preview HTML for agent node card
@@ -2950,6 +2947,68 @@ function renderAgentAssistantHtml(text){
         .join('');
 }
 
+const AGENT_APPROVAL_ACTIONS = new Map([
+    ['canvas.delete_node', 'Delete'], ['canvas.update_node', 'Update'], ['canvas.batch_edit', 'BatchEdit'],
+    ['canvas.disconnect', 'Disconnect'], ['canvas.delete_edge', 'Disconnect'], ['canvas.edit_crop', 'Crop'],
+    ['canvas.edit_rotate', 'Rotate'], ['canvas.edit_flip', 'Flip'], ['canvas.edit_outpaint', 'Outpaint'], ['canvas.edit_erase', 'Erase'],
+    ['generate.trigger', 'Generate'], ['generate.request_batch', 'GenerateBatch'], ['generate.retry', 'Retry'],
+    ['media.delete', 'DeleteMedia'], ['media.upload', 'UploadMedia'], ['plan.apply', 'Plan'], ['ops.undo', 'Undo'],
+]);
+function agentConfirmLabel(confirmation) {
+    const name = String(confirmation.tool || '');
+    const known = AGENT_APPROVAL_ACTIONS.get(name);
+    const action = known ? tr('smart.agentApprovalAction' + known) : name || tr('smart.agentApprovalTitle');
+    const ids = Array.isArray(confirmation.target_node_ids) ? confirmation.target_node_ids : [];
+    const targets = [...new Set(ids.filter(id => typeof id === 'string' && id))].map(id =>
+        canvasState.nodes.find(node => node.id === id)?.title || id);
+    return [action, ...targets].join(' · ');
+}
+
+const agentConfirmTitle = { prefix: '' };
+function agentSyncConfirmTitle() {
+    if (typeof document === 'undefined' || typeof document.title !== 'string') return;
+    const pending = Array.from(agentTuiState.values()).reduce((count, state) =>
+        count + (agentIsReadonly(state) ? (state.hostViews.get(state.activeHost)?.pendingConfirms.size || 0) : state.pendingConfirms.size), 0);
+    const prefix = pending ? `[${trf('smart.agentApprovalCount', { count: pending })}] ` : '';
+    const mark = document.title.startsWith('(✓) ') ? '(✓) ' : '';
+    const current = document.title.slice(mark.length);
+    const base = agentConfirmTitle.prefix && current.startsWith(agentConfirmTitle.prefix)
+        ? current.slice(agentConfirmTitle.prefix.length) : current;
+    agentConfirmTitle.prefix = prefix;
+    if (document.title !== mark + prefix + base) document.title = mark + prefix + base;
+}
+
+function agentApprovalBadge(nodeId) {
+    const state = agentTuiState.get(nodeId);
+    const active = state && (agentIsReadonly(state) ? state.hostViews.get(state.activeHost) : state);
+    const count = active?.pendingConfirms.size || 0;
+    if (!count) return '';
+    return `<span class="agent-approval-badge" aria-label="${escapeAttr(trf('smart.agentApprovalCount', { count }))}">${count}</span>`;
+}
+
+function agentPendingConfirmationHtml(nodeId, state, c, readonly) {
+    const batch = agentBatchSnapshot(c);
+    const label = `<div class="agent-approval-label"><strong>${escapeHtml(agentConfirmLabel(c))}</strong>
+        <span>${escapeHtml(tr('smart.agentApprovalNoDeadline'))}</span></div>`;
+    const body = batch ? agentBatchCard(nodeId, state, c, batch)
+        : agentHasPreparedBatch(c) ? '<div class="agent-tui-confirm" role="status">缺少有效的批量预检快照，请重新预检。</div>'
+            : agentOrdinaryConfirmationHtml(nodeId, c, readonly);
+    return `<div class="agent-approval-gate" data-agent-approval-id="${escapeAttr(c.confirm_id)}">${label}${body}</div>`;
+}
+
+function agentOrdinaryConfirmationHtml(nodeId, confirmation, readonly) {
+    const locked = readonly || confirmation.sending ? ' disabled' : '';
+    const message = confirmation.message || tr('smart.agentApprovalPrompt');
+    return `<div class="agent-tui-confirm" data-agent-confirm="${escapeAttr(nodeId)}">
+        <div class="agent-tui-confirm-message${confirmation.tool === 'plan.apply' ? ' agent-tui-confirm-plan' : ''}">${agentIco('triangle-alert')} ${escapeHtml(message)}</div>
+        ${confirmation.decisionIssue ? `<p class="agent-batch-notice" role="status">${escapeHtml(tr(confirmation.decisionIssue))}</p>` : ''}
+        <div class="agent-tui-confirm-buttons">
+            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${escapeAttr(confirmation.confirm_id)}"${locked}>${escapeHtml(tr('smart.agentApprovalApprove'))}</button>
+            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-reject" data-agent-confirm-reject="${escapeAttr(confirmation.confirm_id)}"${locked}>${escapeHtml(tr('smart.agentApprovalReject'))}</button>
+        </div>
+    </div>`;
+}
+
 function agentCardStatusHtml(nodeId) {
     const state = agentTuiState.get(nodeId);
     if (!state) {
@@ -2962,7 +3021,7 @@ function agentCardStatusHtml(nodeId) {
     // Waiting for confirmation overrides other statuses
     if (state.confirm) {
         statusClass = 'agent-tui-status-busy';
-        statusText = '等待确认';
+        statusText = escapeHtml(trf('smart.agentApprovalCount', { count: state.pendingConfirms.size }));
     }
     
     // Get last message/activity for preview
@@ -3295,7 +3354,8 @@ function agentNodeBodyHtml(node) {
         } else if (msg.role === 'presentation') {
             messagesHtml += agentPresentationHtml(msg, readonly, state, nodeId);
         } else if (msg.role === 'system') {
-            messagesHtml += `<div class="agent-tui-msg agent-tui-msg-system"><span class="agent-tui-msg-text">${escapeHtml(msg.text)}</span></div>`;
+            const reason = msg.confirmReason ? `<details><summary>${escapeHtml(tr('smart.agentApprovalDetails'))}</summary>${escapeHtml(msg.confirmReason)}</details>` : '';
+            messagesHtml += `<div class="agent-tui-msg agent-tui-msg-system"><span class="agent-tui-msg-text">${escapeHtml(msg.text)}</span>${reason}</div>`;
         } else if (msg.role === 'completion') {
             messagesHtml += agentCompletionBridge()?.html(msg.completion, state) || '';
         }
@@ -3376,24 +3436,7 @@ function agentNodeBodyHtml(node) {
     if (state._timelineContent != null && state._timelineContent !== timelineContent && state.scrollState && !state.scrollState.atBottom) state.scrollState.unread = true;
     state._timelineContent = timelineContent;
 
-    let confirmHtml = '';
-    if (state.confirm) {
-        const c = state.confirm;
-        const batch = agentBatchSnapshot(c);
-        if (batch) confirmHtml = agentBatchCard(nodeId, state, c, batch);
-        else if (agentHasPreparedBatch(c)) confirmHtml = '<div class="agent-tui-confirm" role="status">缺少有效的批量预检快照，请重新预检。</div>';
-        else {
-            const locked = c.tool === 'generate.retry' && (readonly || c.sending) ? ' disabled' : '';
-            confirmHtml = `<div class="agent-tui-confirm" data-agent-confirm="${escapeAttr(nodeId)}">
-                <div class="agent-tui-confirm-message${c.tool === 'plan.apply' ? ' agent-tui-confirm-plan' : ''}">${agentIco('triangle-alert')} ${escapeHtml(c.message || '请确认操作')}</div>
-                ${c.decisionIssue ? `<p class="agent-batch-notice" role="status">${escapeHtml(c.decisionIssue)}</p>` : ''}
-                <div class="agent-tui-confirm-buttons">
-                    <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${escapeAttr(nodeId)}"${locked}>批准</button>
-                    <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-reject" data-agent-confirm-reject="${escapeAttr(nodeId)}"${locked}>取消</button>
-                </div>
-            </div>`;
-        }
-    }
+    const confirmHtml = state.pendingConfirms.size ? `<section class="agent-approval-queue" aria-label="${escapeAttr(tr('smart.agentApprovalTitle'))}">${Array.from(state.pendingConfirms.values(), c => agentPendingConfirmationHtml(nodeId, state, c, readonly)).join('')}</section>` : '';
 
     const setting = agentHostSetting(node, state.viewHost);
     const currentModel = state.sessionModel !== undefined ? state.sessionModel : setting.model;
@@ -3457,11 +3500,11 @@ function agentNodeBodyHtml(node) {
                 ${state.historyHasMore ? `<button type="button" data-agent-events-older${state.historyLoadingOlder ? ' disabled' : ''}>${state.historyLoadingOlder ? '加载中…' : '加载更早的消息'}</button>` : ''}
                 ${timelineHtml}${recoveryHtml}
                 ${hasTuiContent ? '' : '<div class="agent-tui-empty">Agent TUI 已就绪：在下方输入创作指令，Enter 发送 / Shift+Enter 换行</div>'}
-                ${confirmHtml}
             </div>
         </div>
         <button type="button" class="agent-tui-back-latest" data-agent-back-latest="${escapeAttr(nodeId)}"${state.scrollState && state.scrollState.unread && !state.scrollState.atBottom ? '' : ' hidden'}>${agentIco('chevron-down')} 回到最新</button>
         </div>
+        ${confirmHtml}
         <div class="agent-tui-composer">
         ${pendingHtml}
         <div class="agent-tui-input-row">
@@ -4293,26 +4336,21 @@ function bindAgentNodeControls(el, node){
         });
     });
 
-    const confirmation = initialState.confirm;
-    bindAgentBatchControls(el, nodeId, projectId, initialState, confirmation);
     bindAgentBatchRecovery(el, nodeId, initialState);
-    const approveBtn = el.querySelector('[data-agent-confirm-approve]');
-    if (approveBtn) {
-        approveBtn.addEventListener('mousedown', event => event.stopPropagation());
-        approveBtn.addEventListener('click', event => {
-            event.stopPropagation();
-            sendAgentConfirm(nodeId, projectId, true, confirmation);
+    el.querySelectorAll('[data-agent-approval-id]').forEach(card => {
+        const confirmation = initialState.pendingConfirms.get(card.getAttribute('data-agent-approval-id'));
+        if (!confirmation) return;
+        bindAgentBatchControls(card, nodeId, projectId, initialState, confirmation);
+        card.querySelectorAll('[data-agent-confirm-approve],[data-agent-confirm-reject]').forEach(button => {
+            button.addEventListener('mousedown', event => event.stopPropagation());
+            button.addEventListener('click', event => {
+                event.stopPropagation();
+                if (button.isConnected && !button.disabled) {
+                    sendAgentConfirm(nodeId, projectId, button.hasAttribute('data-agent-confirm-approve'), confirmation);
+                }
+            });
         });
-    }
-
-    const rejectBtn = el.querySelector('[data-agent-confirm-reject]');
-    if (rejectBtn) {
-        rejectBtn.addEventListener('mousedown', event => event.stopPropagation());
-        rejectBtn.addEventListener('click', event => {
-            event.stopPropagation();
-            sendAgentConfirm(nodeId, projectId, false, confirmation);
-        });
-    }
+    });
 
     el.querySelectorAll('[data-agent-model-picker],[data-agent-effort-picker]').forEach(button => {
         button.addEventListener('mousedown', event => event.stopPropagation());
@@ -4440,6 +4478,7 @@ function bindAgentNodeControls(el, node){
 function renderAgentNode(nodeId) {
     const st314 = agentTuiState.get(nodeId);
     if (st314 && st314._batchHistory) return;
+    agentSyncConfirmTitle();
     // Native IME and in-progress plan edits must not be remounted by unrelated live events.
     if (st314 && st314.composing) { st314.pendingRerender = true; return; }
 
@@ -4459,6 +4498,7 @@ function renderAgentNode(nodeId) {
     if (st314) st314.planDraftRerender = false;
 
     const prevBody = el.querySelector('[data-agent-tui-body]');
+    const queueTop = el.querySelector('.agent-approval-queue')?.scrollTop;
     const prevInput = el.querySelector('[data-agent-tui-input]');
     const mountingHost = st314 && st314.viewNeedsMount;
     const hadFocus = !mountingHost && prevInput && document.activeElement === prevInput;
@@ -4487,6 +4527,8 @@ function renderAgentNode(nodeId) {
         if (st314) disposeAgentScroll(st314);
         bodyContainer.innerHTML = body;
         bindAgentNodeControls(bodyContainer, node);
+        const queue = bodyContainer.querySelector('.agent-approval-queue');
+        if (queue && !changedHost && queueTop) queue.scrollTop = queueTop;
         if (st314) st314.viewNeedsMount = false;
         const focus = restoreFocus || (!changedHost && st314 ? st314.inputFocus : null);
         const newInput = bodyContainer.querySelector('[data-agent-tui-input]');
@@ -4515,6 +4557,13 @@ function renderAgentNode(nodeId) {
     const headMeta = el.querySelector('.node-head-meta');
     if (headMeta) {
         headMeta.innerHTML = agentCardStatusHtml(nodeId);
+    }
+    const strip = el.querySelector('[data-agent-dock-expand]');
+    const badge = strip?.querySelector('.agent-dock-pending');
+    if (badge) {
+        badge.innerHTML = agentApprovalBadge(nodeId);
+        const label = badge.firstElementChild?.getAttribute('aria-label');
+        strip.setAttribute('aria-label', label ? `展开停靠面板 · ${label}` : '展开停靠面板');
     }
 }
 
@@ -4662,7 +4711,7 @@ function agentDockNodeHtml(node){
         <div class="node-head"><div class="node-title"><span class="agent-title-kind">Agent</span>${escapeHtml(title)}</div><div class="node-head-meta">${agentCardStatusHtml(nodeId)}</div><div class="node-actions">${agentHeadActionButtonsHtml(node)}</div></div>
         <div class="node-body" id="${bodyId}">${nodeBodyHtml(node, layout)}</div>
         <div class="agent-dock-resize" data-agent-dock-resize role="separator" tabindex="0" aria-orientation="vertical" aria-controls="${bodyId}" aria-label="${escapeAttr(tr('smart.agentDockResize'))}" title="${escapeAttr(tr('smart.agentDockResizeHint'))}"></div>
-        <button type="button" class="dock-collapse-strip" data-agent-dock-expand="${escapeAttr(nodeId)}" title="展开停靠面板" aria-label="展开停靠面板"><svg class="ico" aria-hidden="true"><use href="#i-generate"/></svg><span class="dock-strip-title">${escapeHtml(title)}</span></button>
+        <button type="button" class="dock-collapse-strip" data-agent-dock-expand="${escapeAttr(nodeId)}" title="展开停靠面板" aria-label="展开停靠面板"><svg class="ico" aria-hidden="true"><use href="#i-generate"/></svg><span class="dock-strip-title">${escapeHtml(title)}</span><span class="agent-dock-pending">${agentApprovalBadge(nodeId)}</span></button>
     </div>`;
 }
 
@@ -4986,7 +5035,7 @@ function cleanupAgentTuiState(nodeId) {
         state.closing = true;
         state.batchEditor?.dialog.close();
         agentStopBatchRecovery(state);
-        agentStopRetryDecisions(state);
+        agentStopConfirmDecisions(state);
         agentDismissConfirmModal(state);
         if (state.reconnectTimer) {
             clearTimeout(state.reconnectTimer);
@@ -4998,6 +5047,7 @@ function cleanupAgentTuiState(nodeId) {
         agentTuiState.delete(nodeId);
         agentCompletionBridge()?.invalidate();
         if (!agentTuiState.size) agentClearCompletionTitle();
+        agentSyncConfirmTitle();
     }
     agentDockUnmount(nodeId);
 }

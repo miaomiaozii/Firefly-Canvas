@@ -68,21 +68,22 @@
     if (!current) return;
     var prev = current;
     current = null;
-    prev.resolve(prev.kind === "ask" ? false : null);
+    prev.resolve(prev.dismissed);
     document.removeEventListener("keydown", prev.onKey, true);
     prev.backdrop.remove();
   }
 
   function open(opts, kind, resolve) {
     settleAsCancel();
-    if (!document.body) { resolve(kind === "ask" ? false : null); return; }
+    var dismissed = kind === "ask" && !opts.distinguishDismissal ? false : null;
+    if (!document.body) { resolve(dismissed); return; }
     ensureStyles();
     var previousFocus = document.activeElement;
 
     var backdrop = document.createElement("div");
     backdrop.className = "ff-dialog-backdrop";
     backdrop.addEventListener("mousedown", function (e) {
-      if (e.target === backdrop) finish(kind === "ask" ? false : null);
+      if (e.target === backdrop) finish(dismissed);
     });
 
     var card = document.createElement("div");
@@ -151,7 +152,7 @@
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        finish(kind === "ask" ? false : null);
+        finish(dismissed);
       } else if (kind === "input" && e.key === "Enter" && !e.shiftKey && !e.repeat) {
         e.preventDefault();
         finish(input.value.trim() ? input.value : null);
@@ -171,7 +172,7 @@
     backdrop.appendChild(card);
     document.body.appendChild(backdrop);
 
-    current = { backdrop: backdrop, onKey: onKey, resolve: finish, kind: kind };
+    current = { backdrop: backdrop, onKey: onKey, resolve: finish, dismissed: dismissed };
     (kind === "input" && input ? input : okBtn).focus();
     if (input && input.select) input.select();
   }
@@ -180,6 +181,10 @@
     // {title, message, confirmText, cancelText, danger} → Promise<boolean>
     ask: function (opts) {
       return new Promise(function (resolve) { open(opts || {}, "ask", resolve); });
+    },
+    // Agent decisions distinguish hiding the dialog from pressing Reject.
+    askDecision: function (opts) {
+      return new Promise(function (resolve) { open({...opts, distinguishDismissal: true}, "ask", resolve); });
     },
     // {title, message, label, value, placeholder, multiline, okText, cancelText} → Promise<string|null>
     input: function (opts) {

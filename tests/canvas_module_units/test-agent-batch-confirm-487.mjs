@@ -5,7 +5,9 @@ import { createCanvasContext, loadModules, evaluate } from './harness.mjs';
 
 function setup() {
     const { ctx } = createCanvasContext();
-    loadModules(ctx, ['i18n-core.js', 'canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'canvas-agent-navigation.js', 'canvas-agent-tui.js']);
+    loadModules(ctx, ['i18n-core.js']);
+    evaluate(ctx, readFileSync(new URL('../../static/js/i18n/smart-canvas.js', import.meta.url), 'utf8'));
+    loadModules(ctx, ['canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'canvas-agent-navigation.js', 'canvas-agent-tui.js']);
     const node = { id: 'actor/487', type: 'smart-agent', agentCli: 'pi' };
     ctx.canvasState.nodes.push(node);
     evaluate(ctx, "canvasId='project/487'; canvas={project_id:'project/487'}");
@@ -28,6 +30,7 @@ test('resolving one independent batch leaves the other pending gate visible and 
     const h = setup();
     h.event(gate('A'));
     h.event(gate('B'));
+    assert.match(h.html(), /Approval A/);
     assert.match(h.html(), /Approval B/);
     h.event({ type: 'confirm_resolved', confirm_id: 'batch-confirm-B', approved: false });
     assert.match(h.html(), /Approval A/);
@@ -39,6 +42,51 @@ test('resolving one independent batch leaves the other pending gate visible and 
     h.calls[0].resolve({ ok: true, status: 200, json: async () => ({ ok: true, confirm_id: 'batch-confirm-A', approved: false }) });
     await decision;
     assert.doesNotMatch(h.html(), /data-agent-confirm="/);
+});
+
+test('ordinary HTTP acknowledgement leaves both approvals visible until the matching resolution', async () => {
+    const h = setup();
+    h.ctx.WebSocket = { OPEN: 1 };
+    h.ctx.canvasState.nodes.push({ id: 'crop-target', title: '参考 <图>' });
+    const first = { type: 'confirm', confirm_id: 'confirm-first', tool: 'canvas.edit_crop', message: 'First approval', target_node_ids: ['crop-target'] };
+    h.event(first);
+    h.event({ ...first, confirm_id: 'confirm-second', message: 'Second approval' });
+    assert.match(h.html(), /裁切素材 · 参考 &lt;图&gt;/);
+    assert.match(h.html(), /First approval/);
+    assert.match(h.html(), /Second approval/);
+    const sent = h.ctx.sendAgentConfirm(h.node.id, 'project/487', true, h.state.pendingConfirms.get(first.confirm_id));
+    reply(h.calls[0], { ok: true, confirm_id: first.confirm_id, approved: true });
+    await sent;
+    assert.match(h.html(), /First approval/);
+    assert.doesNotMatch(h.html(), /已批准/);
+    h.event({ type: 'confirm_resolved', confirm_id: 'unrelated', approved: true });
+    assert.doesNotMatch(h.html(), /已批准/);
+    h.event({ ...first, type: 'confirm_resolved', approved: false, reason: 'session_ended' });
+    assert.match(h.html(), /会话已结束/);
+    assert.match(h.html(), /Second approval/);
+    assert.doesNotMatch(h.html(), /First approval|已拒绝/);
+});
+
+test('failed ordinary decision can be retried, but only a receipt makes rejection final', async () => {
+    const h = setup();
+    h.ctx.WebSocket = { OPEN: 1 };
+    const gate = { type: 'confirm', confirm_id: 'confirm-reject', tool: 'media.delete', message: 'Confirm deletion' };
+    h.event(gate);
+    const first = h.ctx.sendAgentConfirm(h.node.id, 'project/487', false);
+    reply(h.calls[0], { detail: 'unavailable' }, 503);
+    await first;
+    assert.match(h.html(), /删除媒体/);
+    assert.match(h.html(), /data-agent-confirm-reject="confirm-reject">/);
+    assert.doesNotMatch(h.html(), /已拒绝/);
+    const retry = h.ctx.sendAgentConfirm(h.node.id, 'project/487', false);
+    assert.deepEqual(JSON.parse(h.calls.at(-1).options.body), { confirm_id: gate.confirm_id, approved: false });
+    reply(h.calls.at(-1), { ok: true, confirm_id: gate.confirm_id, approved: false });
+    await retry;
+    assert.match(h.html(), /Confirm deletion/);
+    assert.doesNotMatch(h.html(), /已拒绝/);
+    h.event({ ...gate, type: 'confirm_resolved', approved: false, reason: 'rejected' });
+    assert.doesNotMatch(h.html(), /Confirm deletion/);
+    assert.match(h.html(), /已拒绝 · 删除媒体/);
 });
 
 test('an accepted late HTTP decision is not restored after another batch resolves', async () => {
@@ -209,7 +257,7 @@ test('batch retry replay drives scoped HTTP decision even with a connected socke
     h.ctx.WebSocket = { OPEN: 1 };
     h.state.socket = { readyState: 1, send: data => socketWrites.push(data) };
     const dialogs = [];
-    h.ctx.ffDialog = { ask: options => new Promise(resolve => dialogs.push({ options, resolve })), close() {} };
+    h.ctx.ffDialog = { askDecision: options => new Promise(resolve => dialogs.push({ options, resolve })), close() {} };
     const batch = 'needs-retry';
     const confirmId = 'confirm-batch-retry-501';
     h.event(approvedBatch(batch, 'mcp'));
@@ -229,7 +277,7 @@ test('batch retry replay drives scoped HTTP decision even with a connected socke
     reply(h.calls[2], { events: [{ seq: 1, host: 'pi', event }], last_seq: 1 });
     await h.state._replayPromise;
     assert.equal(dialogs.length, 1);
-    assert.equal(dialogs[0].options.message, '另行确认本次付费重试');
+    assert.match(dialogs[0].options.message, /另行确认本次付费重试/);
     assert.match(h.html(), /data-agent-confirm="actor\/487"/);
     checkScoped(h.calls[4], batch, 'status');
     dialogs[0].resolve(false);

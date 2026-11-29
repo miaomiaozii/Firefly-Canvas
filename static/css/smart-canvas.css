@@ -4207,6 +4207,21 @@ button.prompt-flow-context-image { cursor:pointer; }
 .agent-tui-tool-icon { flex:none; font-size:12px; }
 .agent-tui-tool-args { margin-bottom:4px; color:var(--ink-2, var(--muted)); font-size:12px; }
 
+/* Approval controls stay in view when the conversation scrolls. Large queues scroll independently. */
+.agent-approval-queue {
+    display:grid; gap:var(--space-6); flex-shrink:0; max-block-size:min(38%, 36vh);
+    padding:var(--space-6) var(--space-10); overflow:auto; overscroll-behavior:contain;
+    border-top:1px solid var(--line);
+}
+.agent-approval-gate { padding:var(--space-8); border:1px solid var(--line); border-radius:var(--radius-utility); }
+.agent-approval-label { display:flex; flex-wrap:wrap; align-items:baseline; gap:var(--space-4) var(--space-8); overflow-wrap:anywhere; }
+.agent-approval-label span { color:var(--muted); font-size:var(--font-control); }
+.agent-approval-gate .agent-tui-confirm { margin-block:var(--space-4) 0; padding:var(--space-8); }
+.agent-approval-badge {
+    display:inline-grid; place-items:center; min-inline-size:var(--space-16); padding-inline:var(--space-4);
+    border-radius:var(--radius-pill); background:var(--accent); color:var(--accent-text); font-weight:700;
+}
+.agent-dock-pending:empty { display:none; }
 .agent-tui-confirm { margin:8px 0; padding:12px; border:1px solid var(--line); border-radius:8px; background:var(--surface-sunken, var(--soft)); overflow-wrap:anywhere; }
 .agent-tui-confirm-message { margin-bottom:8px; color:var(--ink, var(--text)); font-size:14px; }
 .agent-tui-confirm-plan { white-space:pre-line; overflow-wrap:anywhere; max-height:35vh; overflow-y:auto; }

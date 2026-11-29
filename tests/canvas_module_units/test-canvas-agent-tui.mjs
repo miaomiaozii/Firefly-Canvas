@@ -864,39 +864,45 @@ test('sendAgentSteer / sendAgentFollowUp: WS 未连接回退 HTTP（URL 与 body
         '#221：HTTP 路径也要回写系统提示，不然历史区少一条记录');
 });
 
-test('sendAgentConfirm: 无 confirm 时完全不动作；有 confirm 时清标记、置 busy、带 confirm_id', () => {
+test('sendAgentConfirm: pending WS decision is not settled until the matching server event', () => {
     const { ctx, ws, fetchCalls } = loadAgentTuiModule({ open: true });
-    const confirm = fn(ctx, 'sendAgentConfirm');
-    confirm('n1', 'p1', true);
+    ctx.AbortController = AbortController;
+    const send = fn(ctx, 'sendAgentConfirm');
+    const event = fn(ctx, 'handleAgentEvent');
+    send('n1', 'p1', true);
     assert.equal(ws.sent.length, 0);
     assert.equal(fetchCalls.length, 0);
-    assert.equal(fromContext(evaluate(ctx, 'getAgentTuiState("n1").status')), 'idle');
+    assert.equal(fn(ctx, 'getAgentTuiState')('n1').status, 'idle');
 
     fn(ctx, 'connectAgentWebSocket')('n2', 'p1');
-    evaluate(ctx, 'getAgentTuiState("n2").confirm = { confirm_id: "k9", message: "删?" }');
-    confirm('n2', 'p1', true);
-    assert.deepEqual(JSON.parse(fromContext(ws.sent[0])), { type: 'confirm', confirm_id: 'k9', approved: true });
-    assert.equal(fromContext(evaluate(ctx, 'getAgentTuiState("n2").confirm')), null);
-    assert.equal(fromContext(evaluate(ctx, 'getAgentTuiState("n2").status')), 'busy');
-    assert.deepEqual(fromContext(evaluate(ctx, 'getAgentTuiState("n2").messages')), [
-        { role: 'system', text: '✅ 已批准' },
-    ]);
-
-    evaluate(ctx, 'getAgentTuiState("n3").confirm = { confirm_id: "k8" }');
-    confirm('n3', 'p1', false);
-    assert.equal(fetchCalls.length, 1, '未连接的 n3 必须回退到 HTTP');
-    assert.deepEqual(fromContext(evaluate(ctx, 'getAgentTuiState("n3").messages')), [
-        { role: 'system', text: '❌ 已取消' },
-    ]);
+    const state = fn(ctx, 'getAgentTuiState')('n2');
+    event('n2', {type:'confirm', confirm_id:'k9', message:'删?'});
+    send('n2', 'p1', true);
+    assert.deepEqual(JSON.parse(ws.sent[0]), {type:'confirm', confirm_id:'k9', approved:true});
+    assert.equal(state.confirm.confirm_id, 'k9');
+    assert.equal(state.status, 'waiting_confirm');
+    assert.equal(state.messages.length, 0);
+    event('n2', {type:'confirm_resolved', confirm_id:'k9', approved:true});
+    assert.equal(state.confirm, null);
+    assert.equal(state.status, 'busy');
+    assert.match(state.messages.at(-1).text, /agentApprovalApproved/);
 });
 
-test('sendAgentConfirm: WS 断开时走 HTTP，载荷仍带 confirm_id/approved', () => {
-    const { ctx, fetchCalls } = loadAgentTuiModule({ open: false });
-    evaluate(ctx, 'getAgentTuiState("n1").confirm = { confirm_id: "k1" }');
-    fn(ctx, 'sendAgentConfirm')('n1', 'proj/2', false);
-    assert.equal(fetchCalls.length, 1);
-    assert.equal(fromContext(fetchCalls[0].url), '/api/projects/proj%2F2/agent-nodes/n1/confirm');
-    assert.deepEqual(JSON.parse(fromContext(fetchCalls[0].opts.body)), { confirm_id: 'k1', approved: false });
+test('sendAgentConfirm: a disconnected session falls back to HTTP with the exact id and decision', async () => {
+    const { ctx, fetchCalls } = loadAgentTuiModule({ open: false,
+        fetchResponse: () => ({ status:500, ok:false, json:async () => ({}) }) });
+    ctx.AbortController = AbortController;
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    state.projectId = 'proj/2';
+    state.reconnectStopped = true;
+    fn(ctx, 'handleAgentEvent')('n1', {type:'confirm', confirm_id:'k1'});
+    await fn(ctx, 'sendAgentConfirm')('n1', 'proj/2', false);
+    assert.ok(fetchCalls.length >= 1);
+    assert.equal(fetchCalls[0].url, '/api/projects/proj%2F2/agent-nodes/n1/confirm');
+    assert.deepEqual(JSON.parse(fetchCalls[0].opts.body), { confirm_id: 'k1', approved: false });
+    assert.equal(state.confirm.confirm_id, 'k1');
+    assert.equal(state.messages.length, 0);
+    fn(ctx, 'cleanupAgentTuiState')('n1');
 });
 
 // ── #392：请求与权威接收（不再把未确认设置发布到持久节点）──────────────
@@ -998,9 +1004,9 @@ test('agentCardStatusHtml: 没有消息时回退到最后一条工具活动 name
 
 test('agentCardStatusHtml: confirm 挂起时覆盖成「等待确认」', () => {
     const { ctx } = loadAgentTuiModule();
-    evaluate(ctx, 'getAgentTuiState("n1").status = "idle"; getAgentTuiState("n1").confirm = {confirm_id:"k"}');
+    fn(ctx, 'handleAgentEvent')('n1', {type:'confirm', confirm_id:'k'});
     const html = fromContext(fn(ctx, 'agentCardStatusHtml')('n1'));
-    assert.ok(html.includes('>等待确认<'), html);
+    assert.ok(html.includes('>smart.agentApprovalCount<'), html);
     assert.ok(html.includes('agent-tui-status-busy'), html);
 });
 
@@ -1605,11 +1611,15 @@ test('bindAgentNodeControls: thinking 切换 / steer / follow-up / abort 按钮'
     assert.equal(msgs.at(-1).text, '⏹ 停止请求已发送，等待宿主结束');
 });
 
-test('bindAgentNodeControls: confirm 批准/取消、model/autonomy/branch change、fork、工具行展开', async () => {
+test('bindAgentNodeControls: confirmed settlement、model/autonomy/branch change、fork、工具行展开', async () => {
     const { ctx, harness, fetchCalls } = loadAgentTuiModule({
         open: false,
         nodes: [{ id: 'n1', type: 'agent', model: 'm0', autonomy: 'cautious', current_branch: 'b1' }],
-        fetchResponse: (url) => {
+        fetchResponse: (url, options) => {
+            if (url.endsWith('/confirm')) {
+                const decision = JSON.parse(options.body);
+                return { ok: true, json: async () => ({ ok: true, ...decision }) };
+            }
             if (url.endsWith('/fork-messages')) return { ok: true, json: async () => ({ messages: [{ text: '第一轮', entryId: 'e1' }] }) };
             if (url.includes('/capabilities?')) return { ok: true, json: async () => ({ host:'pi', status:'available',
                 models:[{id:'m0', name:'m0'}, {id:'m2', name:'m2'}], defaults:{model:null, effort:null},
@@ -1641,7 +1651,9 @@ test('bindAgentNodeControls: confirm 批准/取消、model/autonomy/branch chang
     };
     const tree = buildAgentControlTree(harness);
     // This controls-only fixture starts with history already loaded.
-    fn(ctx, 'getAgentTuiState')('n1').historyLoaded = true;
+    const approvalState = fn(ctx, 'getAgentTuiState')('n1');
+    approvalState.historyLoaded = true;
+    approvalState.reconnectStopped = true;
     fn(ctx, 'bindAgentNodeControls')(tree.el, { id: 'n1', type: 'agent' });
     // open:false → 命令全走 HTTP，便于断言 URL/body。
 
@@ -1649,19 +1661,30 @@ test('bindAgentNodeControls: confirm 批准/取消、model/autonomy/branch chang
     tree.approve.dispatchEvent(ev('click'));
     assert.equal(fetchCalls.length, 0);
 
-    fn(ctx, 'handleAgentEvent')('n1', { type: 'confirm', confirm_id: 'k1', message: '删吗' });
-    tree.approve.dispatchEvent(ev('click'));
-    assert.equal(fromContext(fetchCalls.at(-1).url), '/api/projects/canvas-id-1/agent-nodes/n1/confirm');
-    assert.deepEqual(JSON.parse(fromContext(fetchCalls.at(-1).opts.body)), { confirm_id: 'k1', approved: true });
-    assert.equal(fromContext(evaluate(ctx, 'getAgentTuiState("n1").status')), 'busy');
-    const msgs1 = fromContext(evaluate(ctx, 'getAgentTuiState("n1").messages'));
-    assert.equal(msgs1.at(-1).text, '✅ 已批准');
-
-    fn(ctx, 'handleAgentEvent')('n1', { type: 'confirm', confirm_id: 'k2', message: '删吗' });
-    tree.reject.dispatchEvent(ev('click'));
-    assert.deepEqual(JSON.parse(fromContext(fetchCalls.at(-1).opts.body)), { confirm_id: 'k2', approved: false });
-    const msgs2 = fromContext(evaluate(ctx, 'getAgentTuiState("n1").messages'));
-    assert.equal(msgs2.at(-1).text, '❌ 已取消');
+    ctx.AbortController = AbortController;
+    for (const [id, approved, label] of [['k1', true, 'Approved'], ['k2', false, 'Rejected']]) {
+        const card = harness.makeElement('div');
+        const button = harness.makeElement('button');
+        button.setAttribute(approved ? 'data-agent-confirm-approve' : 'data-agent-confirm-reject', id);
+        card.setAttribute('data-agent-approval-id', id);
+        card.appendChild(button);
+        button.isConnected = true;
+        card.querySelectorAll = () => [button];
+        fn(ctx, 'handleAgentEvent')('n1', { type: 'confirm', confirm_id: id, message: '删吗' });
+        const controls = harness.makeElement('div');
+        controls.appendChild(card);
+        ctx.document.body.appendChild(controls);
+        controls.querySelectorAll = selector => selector === '[data-agent-approval-id]' ? [card] : [];
+        fn(ctx, 'bindAgentNodeControls')(controls, { id: 'n1', type: 'agent' });
+        button.dispatchEvent(ev('click'));
+        assert.equal(fetchCalls.at(-1).url, '/api/projects/canvas-id-1/agent-nodes/n1/confirm');
+        assert.deepEqual(JSON.parse(fetchCalls.at(-1).opts.body), { confirm_id: id, approved });
+        assert.equal(fromContext(evaluate(ctx, 'getAgentTuiState("n1").status')), 'waiting_confirm');
+        fn(ctx, 'handleAgentEvent')('n1', { type: 'confirm_resolved', confirm_id: id, approved });
+        assert.equal(fromContext(evaluate(ctx, 'getAgentTuiState("n1").status')), 'busy');
+        assert.match(fn(ctx, 'getAgentTuiState')('n1').messages.at(-1).text, new RegExp('agentApproval' + label));
+        await d2Drain();
+    }
 
     // Settings are unlocked only after the confirmed operation actually ends.
     fn(ctx, 'handleAgentEvent')('n1', { type: 'agent_end' });
