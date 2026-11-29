@@ -96,7 +96,9 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createCanvasContext, loadModules, globalFunction, evaluate, fromContext } from './harness.mjs';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import { createCanvasContext, loadModules, globalFunction, evaluate, fromContext, JS_DIR } from './harness.mjs';
 import { editor as humanEditor } from './smart-human-handlers-harness-392.mjs';
 
 // #409：旧的无引用用例仍严格验证原载荷；关联字段另验，不把新增 request_id 当成回归。
@@ -1423,6 +1425,24 @@ test('renderMarkdown: 非白名单协议链接降级为 #，白名单协议保�
     }
 });
 
+test('#536 Markdown formats block structure without interpreting data as markup', () => {
+    const { ctx } = loadAgentTuiModule();
+    const md = fn(ctx, 'renderMarkdown');
+    const html = md('## <img src=x onerror=alert(1)>\n\n| 字段 | 值 |\n| --- | --- |\n| `a|b` | **结果** |\n\n> 第一行\n> *引用*\n\n* 清单\n+ 第二项\n\n这是 * 未闭合\n下一行有 * 星号\n\n```js\nconst x = "<svg>";\n```');
+    assert.match(html, /<h2>&lt;img src=x onerror=alert\(1\)&gt;<\/h2>/);
+    assert.match(html, /<table>.*<th scope="col">字段<\/th>.*<td><code[^>]*>a\|b<\/code><\/td>.*<td><strong>结果<\/strong><\/td>.*<\/table>/s);
+    assert.match(html, /<blockquote>.*第一行.*<em>引用<\/em>.*<\/blockquote>/s);
+    assert.match(html, /<ul class="agent-md-list"><li>清单<\/li><li>第二项<\/li><\/ul>/);
+    assert.match(html, /这是 \* 未闭合<br>下一行有 \* 星号/);
+    assert.match(html, /<button[^>]+data-agent-copy-code/);
+    assert.match(html, /<code>const x = &quot;&lt;svg&gt;&quot;;<\/code>/);
+    assert.doesNotMatch(html, /<(img|svg)[ >]/i);
+    for (const url of ['javascript:alert(1)', 'java\tscript:alert(1)', 'data:text/html,abc', '//outside.test/', '/\\outside.test/']) {
+        assert.match(md(`[link](${url})`), /href="#"/i);
+    }
+    assert.doesNotMatch(md('`x`\u0000MDI0\u0000'), /<code[^>]*>x<\/code>.*<code/s);
+});
+
 test('renderMarkdown: 先转义再套 Markdown 结构，代码块优先于行内码', () => {
     const { ctx } = loadAgentTuiModule();
     const md = fn(ctx, 'renderMarkdown');
@@ -1965,13 +1985,16 @@ test('#421 assistant fences preserve multiline content, omit empty fences and do
     const fence = '```';
     const html = render(['before', '', fence + 'text', 'QA row: preserve canvas coordinates', 'MEDIA:/media/literal.png', fence,
         '', fence, '   ', fence, '', 'MEDIA:/media/actual.png', 'after'].join('\n'));
-    assert.match(html, /<p>before<\/p><pre class="agent-md-code-block" data-lang="text"><code>QA row: preserve canvas coordinates\nMEDIA:\/media\/literal.png<\/code><\/pre>/);
+    assert.match(html, /<p>before<\/p><div class="agent-md-fence"><button[^>]*data-agent-copy-code[^>]*>[^<]*<\/button><pre class="agent-md-code-block" data-lang="text"><code>QA row: preserve canvas coordinates\nMEDIA:\/media\/literal.png<\/code><\/pre>/);
     assert.equal((html.match(/<pre /g) || []).length, 1);
     assert.match(html, /<img src="\/assets\/output\/actual\.png"/);
     assert.doesNotMatch(html, /src="[^"]*literal\.png"/);
     assert.match(html, /<p>after<\/p>$/);
     assert.doesNotMatch(render(fence + 'text\n'), /<pre /, 'empty live fence never draws a gray block');
     assert.match(render(fence + 'text\n&<tag>'), /<code>&amp;&lt;tag&gt;<\/code>/, 'nonempty live fence remains readable and escaped');
+    const longer = render([fence + '`text', fence, 'MEDIA:/media/literal.png', fence + '`', 'MEDIA:/media/actual.png'].join('\n'));
+    assert.match(longer, /<code>```\nMEDIA:\/media\/literal\.png<\/code>/);
+    assert.equal((longer.match(/<img /g) || []).length, 1);
 });
 
 // ── #285 会话模型池 ─────────────────────────────────────────────────────────
@@ -3473,6 +3496,8 @@ test('#408 D2 混合工具组只把结束项计入执行数量，进行项单独
 
 test('#408 D2 已核实工具名做有限语义映射，未知工具不造动作对象', () => {
     const { ctx } = loadAgentTuiModule();
+    loadModules(ctx, ['i18n-core.js']);
+    evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n', 'smart-canvas.js'), 'utf8'));
     evaluate(ctx, `canvasState.nodes = [{id:'target', title:'主图3 <产品>'}]`);
     const label = fn(ctx, 'agentToolSummary');
     assert.equal(fromContext(label({name:'canvas.get_node',args:{node_id:'target'}})), '读取节点 · 主图3 <产品>');
@@ -3484,6 +3509,25 @@ test('#408 D2 已核实工具名做有限语义映射，未知工具不造动作
     const html = fromContext(fn(ctx, 'agentNodeBodyHtml')({id:'n1',type:'smart-agent'}));
     assert.ok(html.includes('读取节点 · 主图3 &lt;产品&gt;'), html);
     assert.ok(html.includes('title="canvas.get_node"'), html);
+});
+
+test('#536 known MCP tool names and structured results stay readable and escaped', () => {
+    const { ctx } = loadAgentTuiModule();
+    loadModules(ctx, ['i18n-core.js']);
+    evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n', 'smart-canvas.js'), 'utf8'));
+    evaluate(ctx, `(() => {
+        const state = getAgentTuiState('n1');
+        applyAgentEventBody('n1', {type:'tool_execution_start', toolName:'firefly.canvas.place_media', toolCallId:'placed'});
+        applyAgentEventBody('n1', {type:'tool_execution_end', toolCallId:'placed', result:{nodes:[{title:'<img src=x>'}], status:'done'}});
+        applyAgentEventBody('n1', {type:'tool_execution_start', toolName:'canvas.list_nodes', toolCallId:'failed'});
+        applyAgentEventBody('n1', {type:'tool_execution_end', toolCallId:'failed', result:{error:{code:'NOT_READY',message:'Not ready <now>'}}, isError:true});
+    })()`);
+    const html = fromContext(fn(ctx, 'agentNodeBodyHtml')({id:'n1', type:'smart-agent'}));
+    assert.match(html, /放置素材/);
+    assert.match(html, /1 个节点/);
+    assert.match(html, /Not ready &lt;now&gt;/);
+    assert.match(html, /&quot;nodes&quot;|"nodes"/);
+    assert.doesNotMatch(html, /\[object Object\]|<img src=x/);
 });
 
 test('#408 D2 后台仅新 agent_end 完成加自有前缀，前台清除；失败/中止/历史/缺 API 不误报', () => {

@@ -114,10 +114,24 @@ test('resolved diff data is read-only escaped text alongside existing rich tool 
     assert.equal(h.calls.length, 0);
 });
 
+test('#536 a recorded creation shows one closed disclosure, with JSON available only as details', () => {
+    const h = setup();
+    const identity = {entity: 'node', id: 'node-1', path: []};
+    h.event({ type: 'diff', seq: 1, presentation: {schema: 1, id: 'creation', kind: 'diff', title: 'Create', state: 'presented', data: {
+        source: 'operation', op_id: 'create-op', before: [{...identity, before: {present: false}}],
+        after: [{...identity, after: {present: true, value: {title: '<img src=x onerror=alert(1)>'}}}],
+    }}});
+    const html = h.html();
+    assert.match(html, /<details[^>]*data-agent-diff-details="creation"[^>]*><summary[^>]*>新增 1 个节点<\/summary><pre>/);
+    assert.doesNotMatch(html, /<details[^>]*data-agent-diff-details="creation"[^>]* open|<img src=x|data-completion-undo/);
+    assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.equal(h.calls.length, 0);
+});
+
 test('large diff receipts distinguish complete changes from read-only count summaries', () => {
     const h = setup();
     h.event({ type: 'diff', seq: 1, presentation: { schema: 1, id: 'full', kind: 'diff', title: '15 rows', state: 'presented', data: {
-        source: 'operation', op_id: 'full-op', detail: 'merged', changes: [{ id: '<svg onload=alert(1)>', before: { present: false }, after: { present: true, value: '商品 15' } }],
+        source: 'operation', op_id: 'full-op', detail: 'merged', changes: [{ entity: 'node', path: [], id: '<svg onload=alert(1)>', before: { present: false }, after: { present: true, value: '商品 15' } }],
     } } });
     h.event({ type: 'diff', seq: 2, presentation: { schema: 1, id: 'summary', kind: 'diff', title: 'Larger diff', state: 'presented', data: {
         source: 'operation', op_id: 'summary-op', detail: 'summary', counts: { changes: 47, nodes: 32, connections: 15, media: 0 }, undone: true,
@@ -126,7 +140,7 @@ test('large diff receipts distinguish complete changes from read-only count summ
         source: 'preview', diff_id: 'preview-diff', detail: 'summary', counts: { edits: 2 }, applied: false,
     } } });
     const html = h.html();
-    assert.match(html, /全部变更/);
+    assert.match(html, /新增 1 个节点/);
     assert.match(html, /商品 15/);
     assert.match(html, /&lt;svg onload=alert\(1\)&gt;/);
     assert.match(html, /仅显示摘要/);

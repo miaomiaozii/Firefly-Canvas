@@ -732,30 +732,37 @@ function agentToolNodeIds(args) {
     return [...new Set(ids.filter(id => typeof id === 'string' && id && canvasState.nodes.some(node => node.id === id)))];
 }
 
-// Names are the real registered executors in app/agent_extensions/canvas-tools.ts.
-// Unknown tools retain their original name; targets are only labels we can verify now.
 function agentToolSummary(activity) {
     const name = String(activity.name || '');
-    const labels = {
-        'canvas.list_nodes': '查看节点', 'canvas.get_node': '读取节点',
-        'canvas.create_node': '新建节点', 'canvas.update_node': '更新节点',
-        'canvas.delete_node': '删除节点', 'canvas.connect': '连接节点',
-        'canvas.disconnect': '断开连接', 'canvas.search_projects': '搜索项目',
-        'canvas.view': '查看画布', 'canvas.view_media': '查看素材',
-        'canvas.edit_crop': '裁切素材', 'canvas.batch_edit': '批量修改素材',
-        'canvas.edit_rotate': '旋转素材', 'canvas.edit_flip': '翻转素材',
-        'canvas.edit_outpaint': '扩展画面', 'canvas.edit_erase': '擦除素材',
-        'generate.trigger': '发起生成', 'generate.status': '查看生成状态',
-        'generate.wait': '等待生成结果',
-    };
-    if (!Object.prototype.hasOwnProperty.call(labels, name)) return name;
-    const args = activity.args;
+    // The Codex adapter prefixes Firefly's registered tool names with its server name.
+    const canonical = name.replace(/^firefly\./, '');
+    const key = `smart.agentToolLabel.${canonical}`;
+    const label = tr(key);
+    if (label === key) return name;
+    const args = activity.args?.arguments ?? activity.args;
     const targets = agentToolNodeIds(args).map(id => {
         const node = canvasState.nodes.find(item => item.id === id);
         return node.title || id;
     });
-    if (name === 'canvas.create_node' && args && typeof args.title === 'string' && args.title.trim()) targets.push(args.title);
-    return labels[name] + (targets.length ? ` · ${[...new Set(targets)].join('、')}` : '');
+    if (canonical === 'canvas.create_node' && args && typeof args.title === 'string' && args.title.trim()) targets.push(args.title);
+    return label + (targets.length ? ` · ${[...new Set(targets)].join('、')}` : '');
+}
+
+function agentToolResultSummary(result) {
+    if (!result || typeof result !== 'object') return '';
+    if (Array.isArray(result)) return trf('smart.agentToolResultItems', {count: result.length});
+    const text = [result.error?.message, result.error?.detail, result.message, result.detail, result.error]
+        .find(value => typeof value === 'string' && value.trim());
+    const parts = text ? [text.trim().slice(0, 160)] : [];
+    for (const [field, kind] of [['nodes', 'Nodes'], ['connections', 'Connections'], ['media', 'Media']]) {
+        if (Array.isArray(result[field])) {
+            parts.push(trf('smart.agentToolResultLength', {count: result[field].length, entity: tr(`smart.agentPresentDiff${kind}`)}));
+        }
+    }
+    const records = [result.items, result.results, result.operations].find(Array.isArray);
+    if (records) parts.push(trf('smart.agentToolResultRecords', {count: records.length}));
+    if (typeof result.status === 'string' && result.status.trim()) parts.push(result.status.trim().slice(0, 48));
+    return parts.join(' · ') || trf('smart.agentToolResultFields', {count: Object.keys(result).length});
 }
 
 const agentTitleCompletion = { owned: false, listener: null };
@@ -3101,23 +3108,26 @@ function normalizeAgentMediaUrl(raw){
     return '/assets/output/' + file;
 }
 
+const AGENT_MARKDOWN_FENCE = /^(`{3,})[ \t]*([A-Za-z0-9+#._-]*)[ \t]*$/;
 function splitAgentMediaLines(text){
-    // Keep Markdown paragraphs and fences intact; MEDIA: inside a fence is literal code.
+    // MEDIA: is a separate event only outside a matching Markdown fence.
     const segments = [];
     let lines = [];
-    let fenced = false;
+    let fenceLength = 0;
     const flush = () => {
         if (lines.some(line => line.trim())) segments.push({ text: lines.join('\n'), media: [] });
         lines = [];
     };
-    for (const line of String(text || '').split('\n')) {
-        const match = !fenced && /^\s*MEDIA:\s*(\S.*)$/.exec(line);
+    for (const line of String(text || '').split(/\r?\n/)) {
+        const match = !fenceLength && /^\s*MEDIA:\s*(\S.*)$/.exec(line);
         if (match) {
             flush();
             segments.push({ text: '', media: match[1].split(/\s+/).map(t => t.replace(/^MEDIA:/i, '')).filter(Boolean) });
         } else {
             lines.push(line);
-            if (/^```/.test(line)) fenced = !fenced;
+            const fence = AGENT_MARKDOWN_FENCE.exec(line);
+            if (fence && !fenceLength) fenceLength = fence[1].length;
+            else if (fence && !fence[2] && fence[1].length >= fenceLength) fenceLength = 0;
         }
     }
     flush();
@@ -3134,7 +3144,6 @@ function agentMediaThumbsHtml(urls){
 }
 
 function renderAgentAssistantHtml(text){
-    // 文本段走 renderMarkdown；MEDIA 段渲染缩略图（点开大图）。
     return splitAgentMediaLines(text)
         .map((seg) => renderMarkdown(seg.text) + agentMediaThumbsHtml(seg.media))
         .join('');
@@ -3454,6 +3463,59 @@ function agentPlanHtml(message, readonly, state, nodeId) {
     return html + `</div><div class="agent-plan-meta">${text(canApply ? 'ApplyBoundary' : 'ApplyUnavailable')}</div>`;
 }
 
+function agentDiffOperationSummary(data) {
+    const kinds = {node: 'Nodes', connection: 'Connections', media: 'Media'};
+    const key = row => row && Object.hasOwn(kinds, row.entity) && typeof row.id === 'string' && row.id
+        && Array.isArray(row.path) && row.path.every(segment => typeof segment === 'string')
+        ? JSON.stringify([row.entity, row.id, row.path]) : '';
+    let changes = data.changes;
+    if (!Array.isArray(changes) && Array.isArray(data.before) && Array.isArray(data.after) && data.before.length === data.after.length) {
+        const byKey = new Map(data.after.map(row => [key(row), row]));
+        if (byKey.size !== data.after.length) return '';
+        changes = data.before.map(row => ({...row, after: byKey.get(key(row))?.after}));
+    }
+    if (!Array.isArray(changes) || !changes.length) return '';
+    const entities = new Map();
+    for (const row of changes) {
+        if (!key(row) || typeof row.before?.present !== 'boolean' || typeof row.after?.present !== 'boolean') return '';
+        const entityKey = JSON.stringify([row.entity, row.id]);
+        const action = row.path.length || row.before.present === row.after.present ? 'Updated'
+            : row.after.present ? 'Added' : 'Removed';
+        const existing = entities.get(entityKey);
+        if (!existing || (existing.action === 'Updated' && !row.path.length)) entities.set(entityKey, {kind: kinds[row.entity], action});
+    }
+    const counts = new Map();
+    for (const {kind, action} of entities.values()) {
+        const group = `${action}:${kind}`;
+        counts.set(group, (counts.get(group) || 0) + 1);
+    }
+    return Array.from(counts, ([group, count]) => {
+        const [action, kind] = group.split(':');
+        return trf('smart.agentPresentDiffPair', {action: tr(`smart.agentPresentDiff${action}`), count, entity: tr(`smart.agentPresentDiff${kind}`)});
+    }).join(' · ');
+}
+
+function agentDiffPresentationHtml(message) {
+    const p = message.presentation, data = p.data;
+    const hasCount = value => Number.isSafeInteger(value) && value >= 0;
+    let summary = '';
+    if (data.source === 'preview') {
+        const edits = Array.isArray(data.items) ? data.items.length : data.counts?.edits;
+        summary = hasCount(edits) ? trf('smart.agentPresentDiffPreviewCounts', {edits}) : tr('smart.agentPresentDiffPreview');
+    } else if (data.detail === 'summary') {
+        const counts = data.counts;
+        if (counts && ['changes', 'nodes', 'connections', 'media'].every(field => hasCount(counts[field]))) {
+            summary = trf('smart.agentPresentDiffCounts', counts);
+        }
+    } else summary = agentDiffOperationSummary(data);
+    summary ||= tr('smart.agentPresentDiffFallback');
+    if (data.undone === true) summary += ` · ${tr('smart.agentPresentDiffUndone')}`;
+    const note = data.detail === 'summary' ? `<div>${escapeHtml(tr('smart.agentPresentDiffSummary'))}</div>` : '';
+    const title = [p.title, summary].filter(Boolean).join(' · ');
+    // The disclosure shows only what the server sent and cannot execute or undo it.
+    return `<div class="agent-tui-msg agent-tui-presentation agent-tui-diff" data-agent-presentation="${escapeAttr(p.id)}"><details data-agent-diff-details="${escapeAttr(p.id)}"${message.diffExpanded ? ' open' : ''}><summary title="${escapeAttr(title)}">${escapeHtml(summary)}</summary><pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>${note}</details></div>`;
+}
+
 function agentPresentationHtml(message, readonly, state, nodeId) {
     const p = message.presentation;
     const empty = `<div>${escapeHtml(tr('smart.agentPresentEmpty'))}</div>`;
@@ -3465,21 +3527,7 @@ function agentPresentationHtml(message, readonly, state, nodeId) {
             : `<div>${escapeHtml(tr('smart.agentPresentProposal'))}</div>`
                 + (steps.length ? `<ol>${steps.map(step => `<li>${escapeHtml(step?.text || '')}</li>`).join('')}</ol>` : empty);
     } else if (p.kind === 'diff') {
-        // Even server-resolved diffs can contain user-authored values; never turn them into HTML or actions.
-        if (p.data.detail === 'summary') {
-            const counts = p.data.counts;
-            const preview = p.data.source === 'preview';
-            content = `<div role="status">${escapeHtml(tr('smart.agentPresentDiffSummary'))}</div>`;
-            if (counts) {
-                const key = preview ? 'smart.agentPresentDiffPreviewCounts' : 'smart.agentPresentDiffCounts';
-                content += `<div>${escapeHtml(trf(key, counts))}</div>`;
-            }
-            content += `<code>${escapeHtml(preview ? p.data.diff_id : p.data.op_id)}</code>`;
-            if (p.data.undone) content += `<div>${escapeHtml(tr('smart.agentPresentDiffUndone'))}</div>`;
-        } else {
-            if (p.data.detail === 'merged') content = `<div>${escapeHtml(tr('smart.agentPresentDiffComplete'))}</div>`;
-            content += Object.keys(p.data).length ? `<pre>${escapeHtml(JSON.stringify(p.data, null, 2))}</pre>` : empty;
-        }
+        return agentDiffPresentationHtml(message);
     } else if (p.kind === 'question') {
         const questions = Array.isArray(p.data.questions) ? p.data.questions.filter(question => question && typeof question === 'object') : [];
         const editable = p.state === 'pending' && !readonly && !message.presentationReadonly
@@ -3593,7 +3641,8 @@ function agentNodeBodyHtml(node) {
             else if (activity.status === 'error') icon = agentIco('x');
             else if (activity.status === 'running') icon = agentIco('loader-2');
             const argsFull = activity.args ? JSON.stringify(activity.args, null, 2) : '';
-            const resultFull = activity.result != null ? String(activity.result) : '';
+            const resultSummary = agentToolResultSummary(activity.result);
+            const resultFull = resultSummary ? JSON.stringify(activity.result, null, 2) : String(activity.result ?? '');
             const expandedClass = activity.expanded ? ' agent-tui-tool-expanded' : '';
             const durationHtml = agentDurationKnown(activity.duration_ms)
                 ? `<span class="agent-tui-tool-duration">${(activity.duration_ms / 1000).toFixed(1)}s</span>` : '';
@@ -3613,6 +3662,7 @@ function agentNodeBodyHtml(node) {
                 </div>
                 <div class="agent-tui-tool-details">
                     ${todoHtml || (argsFull ? `<div class="agent-tui-tool-args"><pre>${escapeHtml(argsFull)}</pre></div>` : '')}
+                    ${resultSummary ? `<div class="agent-tui-tool-result-summary">${escapeHtml(resultSummary)}</div>` : ''}
                     ${resultFull ? `<div class="agent-tui-tool-result${resultClass}"><pre>${escapeHtml(resultFull)}</pre></div>${expandBtn}` : ''}
                 </div>
             </div>`;
@@ -4012,6 +4062,21 @@ function bindAgentScroll(el, state) {
 function bindAgentMessageActions(el, nodeId, projectId) {
     const state = getAgentTuiState(nodeId);
     const epoch = state.viewEpoch;
+    el.querySelectorAll('[data-agent-copy-code]').forEach(button => {
+        button.addEventListener('mousedown', event => { if (event.button === 0) event.stopPropagation(); });
+        button.addEventListener('click', async event => {
+            event.stopPropagation();
+            const code = button.closest('.agent-md-fence')?.querySelector('code');
+            if (!code || button.isConnected === false || agentTuiState.get(nodeId) !== state || state.closing || state.viewEpoch !== epoch) return;
+            try {
+                await navigator.clipboard.writeText(code.textContent);
+            } catch {
+                window.ffToast.error(tr('smart.agentMarkdownCopyFailed'));
+                return;
+            }
+            window.ffToast.success(tr('smart.agentMarkdownCopied'));
+        });
+    });
     const buttons = el.querySelectorAll('[data-agent-msg-copy], [data-agent-msg-fork]');
     if (!buttons.length) return;
     const replies = new Map(state.timeline.filter(entry => entry.kind === 'message' && entry.message.role === 'assistant').map(entry => [entry.key, entry.message]));
@@ -4438,6 +4503,15 @@ function bindAgentNodeControls(el, node){
     });
 
     const thoughtState = getAgentTuiState(nodeId), thoughtEpoch = thoughtState.viewEpoch;
+    el.querySelectorAll('[data-agent-diff-details]').forEach(details => {
+        const id = details.getAttribute('data-agent-diff-details');
+        const owner = thoughtState.messages.find(message => message.presentation?.id === id);
+        details.addEventListener('toggle', () => {
+            if (!owner || !details.isConnected || agentTuiState.get(nodeId) !== thoughtState || thoughtEpoch !== thoughtState.viewEpoch) return;
+            owner.diffExpanded = details.open;
+            scheduleAgentScrollLayout(thoughtState);
+        });
+    });
     el.querySelectorAll('[data-agent-thought]').forEach(thought => {
         let previousOpen = Boolean(thought.open);
         const overrides = thoughtState.thoughtExpanded;
@@ -5480,76 +5554,113 @@ function bindAgentHeadControls(el, node){
 }
 
 // 这些名字本来属于本模块，#200 从 smart-canvas.js 搬回（核心不引用它们，纯搬家）。
-function renderMarkdown(text){
-    if(text == null) return '';
-    let html = escapeHtml(String(text));
-    // #252 修复围栏渲染：先用占位符保护代码块/内联码，避免后续全局 \n→<br>
-    // 污染 <pre> 内部（行距翻倍）；流式输出未闭合围栏（``` 到文末）也按代码块
-    // 处理，不再把 ``` 当转义文本显示；围栏首行语言名不再混进代码正文。
-    const mdBlocks = [];
-    html = html.replace(/```[^\S\n]*([A-Za-z0-9+#._-]*)\n?([\s\S]*?)(?:```|$)/g, (match, lang, body) => {
-        const trimmed = body.replace(/\n+$/, '');
-        if (!trimmed.trim()) return '';
-        const langAttr = /^[A-Za-z0-9+#._-]+$/.test(lang || '') ? ` data-lang="${lang}"` : '';
-        mdBlocks.push(`<pre class="agent-md-code-block"${langAttr}><code>${trimmed}</code></pre>`);
-        return `\u0000MDB${mdBlocks.length - 1}\u0000`;
-    });
-    const mdInlines = [];
-    html = html.replace(/`([^`\n]+)`/g, (match, body) => {
-        mdInlines.push(`<code class="agent-md-inline-code">${body}</code>`);
-        return `\u0000MDI${mdInlines.length - 1}\u0000`;
-    });
-    // Bold (**text**)
-    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    // Italic (*text*) - must be after bold
-    html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    // Links [text](url) - only allow safe protocols (block javascript: etc.)
-    html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, text, url) => {
-        const safeUrl = /^(https?:|mailto:|\/|#|\.\/|\.\.\/)/i.test(url) ? url : '#';
-        return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${text}</a>`;
-    });
-    // Flat lists; keep them outside paragraphs like fenced code. An explicitly
-    // hard-broken bold lead plus indented text renders as a heading and description.
-    const lines = html.split(/\r?\n/);
-    const listMarker = /^( {0,3}(\d{1,9}\.|-)[ \t]+)(\S.*)$/;
-    const parsed = [];
-    for (let i = 0; i < lines.length;) {
-        let item = listMarker.exec(lines[i]);
-        if (!item) { parsed.push(lines[i++]); continue; }
-        const ordered = item[2] !== '-';
-        const tag = ordered ? 'ol' : 'ul';
-        const first = ordered ? Number.parseInt(item[2], 10) : 1;
-        const start = first !== 1 ? ` start="${first}"` : '';
-        const items = [];
-        do {
-            const indent = ' '.repeat(item[1].length);
-            const lead = item[3];
-            const rest = [];
-            for (i++; i < lines.length && lines[i].startsWith(indent) && lines[i].trim() && !listMarker.test(lines[i]); i++) {
-                rest.push(lines[i].slice(indent).trim());
-            }
-            const hardBreak = / {2,}$/.test(lead);
-            const continuation = rest.join(' ');
-            const body = !continuation ? lead.trimEnd()
-                : ordered && hardBreak && /^<strong>.+<\/strong>$/.test(lead.trimEnd())
-                    ? `${lead.trimEnd()}<span>${continuation}</span>`
-                    : `${lead.trimEnd()}${hardBreak ? '<br>' : ' '}${continuation}`;
-            items.push(`<li>${body}</li>`);
-            item = i < lines.length ? listMarker.exec(lines[i]) : null;
-        } while (item && (item[2] !== '-') === ordered);
-        mdBlocks.push(`<${tag} class="agent-md-list"${start}>${items.join('')}</${tag}>`);
-        parsed.push(`\u0000MDB${mdBlocks.length - 1}\u0000`);
+function agentMarkdownInline(line) {
+    // Render each source token once: user text never becomes markup or a replacement sentinel.
+    const tokens = /\\([\\`*|])|`([^`\n]+)`|\[([^\[\]\n]+)\]\(([^\[)\n]+)\)|\*\*([^*\n]+)\*\*|\*(?![\s*])([^*\n]*?\S)\*(?!\*)/g;
+    let html = '', from = 0;
+    for (const t of line.matchAll(tokens)) {
+        html += escapeHtml(line.slice(from, t.index));
+        from = t.index + t[0].length;
+        const [, literal, code, label, url, bold, italic] = t;
+        if (literal) html += escapeHtml(literal);
+        else if (code) html += `<code class="agent-md-inline-code">${escapeHtml(code)}</code>`;
+        else if (label) {
+            const safe = !/[\s\\\x00-\x1f\x7f]/.test(url) && /^(https?:|mailto:|\/(?!\/)|#|\.\.?\/)/i.test(url) ? url : '#';
+            html += `<a href="${escapeAttr(safe)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`;
+        } else if (bold) html += `<strong>${escapeHtml(bold)}</strong>`;
+        else html += `<em>${escapeHtml(italic)}</em>`;
     }
-    html = parsed.join('\n');
-    // Paragraphs (double newline)
-    html = html.replace(/\n\n/g, '</p><p>');
-    html = html.replace(/\n/g, '<br>');
-    html = '<p>' + html + '</p>';
-    // Restore protected block snippets outside paragraphs, not as their children.
-    html = html.replace(/(?:<br>)*\u0000MDB(\d+)\u0000(?:<br>)*/g, (match, index) => `</p>${mdBlocks[Number(index)] || ''}<p>`);
-    html = html.replace(/<p><\/p>/g, '');
-    html = html.replace(/\u0000MDI(\d+)\u0000/g, (match, index) => mdInlines[Number(index)] || '');
-    return html;
+    return html + escapeHtml(line.slice(from));
+}
+
+function agentMarkdownCells(line) {
+    if (!line.includes('|')) return [];
+    const cells = [''];
+    for (const [token] of line.trim().matchAll(/\\\||`[^`]*`|[^`|\\]+|./g)) {
+        if (token === '|') cells.push('');
+        else cells[cells.length - 1] += token;
+    }
+    if (cells.length === 1) return [];
+    if (!cells[0]) cells.shift();
+    if (!cells.at(-1)) cells.pop();
+    return cells.map(cell => cell.trim());
+}
+
+function renderMarkdown(text){
+    if (text == null) return '';
+    const lines = String(text).split(/\r?\n/);
+    const listMarker = /^( {0,3}(\d{1,9}[.)]|[-+*])[ \t]+)(\S.*)$/;
+    const orderedMarker = /^\d/;
+    const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/;
+    const quote = /^ {0,3}>[ \t]?/;
+    const fence = AGENT_MARKDOWN_FENCE;
+    const blocks = [], paragraph = [];
+    const flush = () => {
+        if (paragraph.length) blocks.push(`<p>${paragraph.splice(0).map(agentMarkdownInline).join('<br>')}</p>`);
+    };
+    for (let i = 0; i < lines.length;) {
+        const line = lines[i];
+        if (!line.trim()) { flush(); i++; continue; }
+        const opening = fence.exec(line), title = heading.exec(line);
+        let item = listMarker.exec(line);
+        const columns = i + 1 < lines.length ? agentMarkdownCells(line) : [];
+        const rule = columns.length ? agentMarkdownCells(lines[i + 1]) : [];
+        if (opening) {
+            flush();
+            const code = [];
+            // #252: incomplete streaming fences are still code, with no paragraph line breaks.
+            for (i++; i < lines.length; i++) {
+                const close = fence.exec(lines[i]);
+                if (close && !close[2] && close[1].length >= opening[1].length) { i++; break; }
+                code.push(lines[i]);
+            }
+            const body = code.join('\n').replace(/\n+$/, '');
+            if (body.trim()) {
+                const lang = opening[2] ? ` data-lang="${escapeAttr(opening[2])}"` : '';
+                blocks.push(`<div class="agent-md-fence"><button type="button" data-agent-copy-code>${escapeHtml(tr('smart.agentMarkdownCopyCode'))}</button><pre class="agent-md-code-block"${lang}><code>${escapeHtml(body)}</code></pre></div>`);
+            }
+        } else if (title) {
+            flush();
+            const tag = `h${title[1].length}`;
+            blocks.push(`<${tag}>${agentMarkdownInline(title[2])}</${tag}>`);
+            i++;
+        } else if (quote.test(line)) {
+            flush();
+            const content = [];
+            for (; i < lines.length && quote.test(lines[i]); i++) content.push(agentMarkdownInline(lines[i].replace(quote, '')));
+            blocks.push(`<blockquote>${content.join('<br>')}</blockquote>`);
+        } else if (columns.length && columns.length === rule.length && rule.every(cell => /^:?-{3,}:?$/.test(cell))) {
+            flush();
+            const heads = columns.map(cell => `<th scope="col">${agentMarkdownInline(cell)}</th>`).join(''), rows = [];
+            for (i += 2; i < lines.length; i++) {
+                const cells = agentMarkdownCells(lines[i]);
+                if (cells.length !== columns.length || fence.test(lines[i]) || heading.test(lines[i]) || quote.test(lines[i])) break;
+                rows.push(`<tr>${cells.map(cell => `<td>${agentMarkdownInline(cell)}</td>`).join('')}</tr>`);
+            }
+            blocks.push(`<div class="agent-md-table"><table><thead><tr>${heads}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`);
+        } else if (item) {
+            flush();
+            const ordered = orderedMarker.test(item[2]), tag = ordered ? 'ol' : 'ul';
+            const first = ordered ? Number.parseInt(item[2], 10) : 1, items = [];
+            do {
+                const indent = ' '.repeat(item[1].length), lead = agentMarkdownInline(item[3].trimEnd()), rest = [];
+                for (i++; i < lines.length && lines[i].startsWith(indent) && lines[i].trim() && !listMarker.test(lines[i]); i++) {
+                    rest.push(agentMarkdownInline(lines[i].slice(indent).trim()));
+                }
+                const hardBreak = / {2,}$/.test(item[3]), continuation = rest.join(' ');
+                const body = !continuation ? lead : ordered && hardBreak && /^<strong>.+<\/strong>$/.test(lead)
+                    ? `${lead}<span>${continuation}</span>` : `${lead}${hardBreak ? '<br>' : ' '}${continuation}`;
+                items.push(`<li>${body}</li>`);
+                item = listMarker.exec(lines[i] || '');
+            } while (item && orderedMarker.test(item[2]) === ordered);
+            blocks.push(`<${tag} class="agent-md-list"${first !== 1 ? ` start="${first}"` : ''}>${items.join('')}</${tag}>`);
+        } else {
+            paragraph.push(line);
+            i++;
+        }
+    }
+    flush();
+    return blocks.join('');
 }
 function getChatModels(){
     // #285：优先用 pi 会话模型池（/agent-nodes/chat-models 异步加载）。

@@ -4152,6 +4152,11 @@ button.prompt-flow-context-image { cursor:pointer; }
     overflow-wrap:anywhere;
 }
 .agent-tui-presentation > strong { font-size:max(.875rem, var(--font-card-title)); font-weight:600; }
+.agent-tui-presentation.agent-tui-diff { padding:var(--space-4) var(--space-8); }
+.agent-tui-diff details { min-inline-size:0; }
+.agent-tui-diff summary { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
+.agent-tui-diff pre { margin-block:var(--space-8) var(--space-4); }
+.agent-tui-tool-result-summary { margin-block:var(--space-4); font-weight:600; overflow-wrap:anywhere; }
 .agent-plan-meta { color:var(--muted); font-size:max(.75rem, var(--font-control)); }
 .agent-plan-meta code { font-family:"JetBrains Mono", var(--font-mono); font-size:inherit; }
 .agent-plan-summary { display:flex; flex-wrap:wrap; gap:.5rem 1rem; justify-content:space-between; font-weight:500; }
@@ -4399,6 +4404,17 @@ button.prompt-flow-context-image { cursor:pointer; }
 /* Markdown rendering in TUI messages */
 .agent-tui-msg-text { line-height:inherit; user-select:text; }
 .agent-tui-msg-text p { margin:9px 0; }
+.agent-tui-msg-assistant .agent-tui-msg-text :is(h1,h2,h3,h4,h5,h6) { margin:1em 0 .4em; font-weight:650; line-height:1.4; }
+.agent-tui-msg-assistant .agent-tui-msg-text :is(h1,h2) { font-size:var(--font-card-title); }
+.agent-tui-msg-assistant .agent-tui-msg-text :is(h3,h4,h5,h6) { font-size:inherit; }
+.agent-tui-msg-assistant blockquote { margin:.7em 0; padding:.25em .75em; border-inline-start:2px solid var(--border); color:var(--muted); }
+.agent-md-table { max-inline-size:100%; overflow-x:auto; margin:.75em 0; }
+.agent-md-table table { width:100%; border-collapse:collapse; }
+.agent-md-table :is(th,td) { padding:.4em .65em; text-align:start; border:1px solid var(--border); }
+.agent-md-table th { background:var(--surface-sunken, var(--soft)); }
+.agent-md-fence { margin:.75em 0; }
+.agent-md-fence > button { display:block; margin-inline-start:auto; padding:.2em .55em; border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--ink, var(--text)); background:var(--surface-sunken, var(--soft)); cursor:pointer; font:inherit; }
+.agent-md-fence > button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .agent-md-code-block { min-width:0; max-width:100%; margin:8px 0; padding:10px; border-radius:6px; background:var(--surface-sunken, var(--soft)); overflow:auto; white-space:pre; font:12px/1.6 var(--font-mono); user-select:text; cursor:text; }
 .agent-md-code-block code { font-family:inherit; color:var(--ink, var(--text)); user-select:text; }
 .agent-md-inline-code { padding:1px 4px; border-radius:3px; background:var(--surface-sunken, var(--soft)); color:var(--ink, var(--text)); font:12px/1.6 var(--font-mono); user-select:text; }
