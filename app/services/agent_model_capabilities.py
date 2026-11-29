@@ -429,14 +429,14 @@ _LOCAL_CATALOG_NETWORKS = tuple(ip_network(net) for net in ("10.0.0.0/8", "172.1
 
 
 def _pi_public_catalog_url(provider: dict, row: dict) -> str | None:
-    # #537: only an exact native route confirmed by server-owned config can trigger an
-    # anonymous local read; never follow redirects, resolve credential macros or probe a UI URL.
+    # #537: only server-owned routes matching the native listing may be probed.
+    # A configured provider key is irrelevant to the anonymous read; never resolve or forward it.
     api, base = provider.get("api"), provider.get("baseUrl")
     if api not in ("openai-completions", "openai-responses") or row.get("api") != api or not isinstance(base, str):
         return None
     if len(base) > 2048 or any(ord(c) < 33 or ord(c) > 126 for c in base) or "\\" in base:
         return None
-    if row.get("baseUrl") != base or any(provider.get(k) for k in ("apiKey", "authHeader", "headers", "oauth")):
+    if row.get("baseUrl") != base or any(provider.get(k) for k in ("authHeader", "headers", "oauth")):
         return None
     entries = provider.get("models")
     if not isinstance(entries, list):
@@ -539,7 +539,7 @@ def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline
         catalog = catalogs.get(url) if url else None
         if catalog is not None:
             listed = listing["id"].split("/", 1)[1] in catalog
-            listing.update(availability="available" if listed else "unavailable",
+            listing.update(availability="available" if listed else "unlisted",
                            availability_reason="catalog_listed" if listed else "catalog_missing")
 
 

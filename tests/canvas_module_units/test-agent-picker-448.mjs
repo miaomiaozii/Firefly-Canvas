@@ -48,7 +48,7 @@ function setup() {
     return { ctx, harness, node, calls, anchor, fn: name => globalFunction(ctx, name), state: globalFunction(ctx, 'getAgentTuiState')('a') };
 }
 
-test('same-name models expose truthful catalog states and never apply a disabled or loading option', async () => {
+test('same-name models show catalog evidence and an omitted model can be selected after loading', async () => {
     const h = setup();
     const opening = h.fn('openAgentModelPicker')('a', 'project', 'model', h.anchor);
     const picker = h.state.modelPicker;
@@ -58,20 +58,47 @@ test('same-name models expose truthful catalog states and never apply a disabled
     const data = cap();
     data.models = [
         { id:'native/a', name:'Twin', provider_name:'Local <A>', availability:'available', availability_reason:'catalog_listed' },
-        { id:'native/b', name:'Twin', provider_name:'Local B', availability:'unavailable', availability_reason:'catalog_missing' },
+        { id:'native/b', name:'Twin', provider_name:'Local B', availability:'unlisted', availability_reason:'catalog_missing' },
         { id:'native/c', name:'Twin', provider_name:'Other', availability:'unverified', availability_reason:'not_verified' },
     ];
     h.calls[0].resolve(reply(data)); await opening;
     assert.match(picker.menu.innerHTML, /Local &lt;A&gt;/);
     assert.match(picker.menu.innerHTML, /Local B/);
     assert.match(picker.menu.innerHTML, /未验证/);
-    assert.match(picker.menu.innerHTML, /只读目录未列出此模型/);
-    const blocked = picker.menu.querySelectorAll('[data-agent-picker-option]')[2];
-    assert.ok(blocked.hasAttribute('disabled'));
-    blocked.click();
-    await h.fn('applyAgentModelPicker')('a', 'project', picker, 'native/b');
-    assert.equal(h.calls.length, 1);
-    assert.equal(h.state.modelPicker, picker);
+    assert.match(picker.menu.innerHTML, /服务端目录未列出.*可能由已加载的其它模型代答/);
+    const omitted = picker.menu.querySelectorAll('[data-agent-picker-option]')[2];
+    assert.ok(!omitted.hasAttribute('disabled'));
+    omitted.click();
+    h.calls[1].resolve(reply({ ...data, selection: { ...data.selection, model: 'native/b' } }));
+    await flush();
+    assert.deepEqual(JSON.parse(h.calls[2].opts.body), { host: 'pi', model: 'native/b', effort: 'high', user_edit: true });
+    const updated = { ...h.node, agentHostSettings: { pi: { model: 'native/b', effort: 'high' } } };
+    h.calls[2].resolve(reply({ canvas: { nodes: [updated] } }));
+    await flush();
+    assert.equal(h.ctx.canvasState.nodes[0].agentHostSettings.pi.model, 'native/b');
+});
+
+test('follow host shows the default model catalog evidence without blocking the choice', async () => {
+    for (const [availability, copy] of [['available', '可用'], ['unlisted', '服务端目录未列出'], ['unverified', '未验证']]) {
+        const h = setup();
+        const data = cap();
+        data.defaults.model = 'native/b';
+        data.models[1].availability = availability;
+        const opening = h.fn('openAgentModelPicker')('a', 'project', 'model', h.anchor);
+        h.calls[0].resolve(reply(data)); await opening;
+        const picker = h.state.modelPicker;
+        assert.match(picker.menu.innerHTML, new RegExp('跟随宿主<small>' + copy));
+        const inherited = picker.menu.querySelectorAll('[data-agent-picker-option]')[0];
+        assert.ok(!inherited.hasAttribute('disabled'));
+        inherited.click();
+        h.calls[1].resolve(reply({ ...data, selection: { ...data.selection, model: 'native/b' } }));
+        await flush();
+        assert.deepEqual(JSON.parse(h.calls[2].opts.body), { host: 'pi', model: '', effort: 'high', user_edit: true });
+        const updated = { ...h.node, agentHostSettings: { pi: { model: '', effort: 'high' } } };
+        h.calls[2].resolve(reply({ canvas: { nodes: [updated] } }));
+        await flush();
+        assert.equal(h.ctx.canvasState.nodes[0].agentHostSettings.pi.model, '');
+    }
 });
 
 test('effort menu fits the right edge and opens below when there is no room above', async () => {

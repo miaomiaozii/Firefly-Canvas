@@ -302,13 +302,15 @@ def test_pi_offline_empty_directory_but_selected_state_known(native):
     assert result["selection"]["efforts"] == ["off", "low", "high", "xhigh"]
 
 
+@pytest.mark.parametrize('credential', [None, SECRET, '!never-execute-catalog-credential'])
 @pytest.mark.parametrize(('status', 'body', 'states'), [
-    (200, {'object':'list', 'data':[{'id':'reasoning'}]}, ['available', 'unavailable']),
+    (200, {'object':'list', 'data':[{'id':'reasoning'}]}, ['available', 'unlisted']),
     (200, {'object':'list', 'data':[{'id':'reasoning'}], 'has_more':True}, ['unverified', 'unverified']),
     (401, {'error':SECRET}, ['unverified', 'unverified']),
+    (403, {'error':SECRET}, ['unverified', 'unverified']),
     (302, {}, ['unverified', 'unverified']),
 ])
-def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native, monkeypatch, status, body, states):
+def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native, monkeypatch, credential, status, body, states):
     base = 'http://127.0.0.1:8271/v1'
     for row in native.pi_models:
         row.update(api='openai-completions', baseUrl=base)
@@ -317,11 +319,18 @@ def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native
                    'models':[{'id':'reasoning'}, {'id':'simple'}]},
         'unrelated': {'api':'openai-completions', 'baseUrl':'http://127.0.0.1:8272/v1'},
     }
+    if credential is not None:
+        providers['native']['apiKey'] = credential
     path = Path(os.environ['PI_CODING_AGENT_DIR']) / 'models.json'
     client, seen = httpx.Client, []
     def serve(request):
         seen.append((request.method, str(request.url)))
         assert 'authorization' not in request.headers and 'cookie' not in request.headers
+        assert request.content == b''
+        wire_metadata = str(request.url) + repr(request.headers.raw)
+        assert SECRET not in wire_metadata
+        if credential is not None:
+            assert credential not in wire_metadata
         return httpx.Response(status, json=body, headers={'location':'http://127.0.0.1:8273/v1/models'})
     monkeypatch.setattr(httpx, 'Client', lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs))
     with preserve_source(path):
@@ -331,13 +340,13 @@ def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native
         assert [row['provider_name'] for row in result['models']] == ['Lab <One>', 'Lab <One>']
         assert [row['availability'] for row in result['models']] == states
         assert [row['availability_reason'] for row in result['models']] == [
-            {'available': 'catalog_listed', 'unavailable': 'catalog_missing', 'unverified': 'not_verified'}[state] for state in states]
+            {'available': 'catalog_listed', 'unlisted': 'catalog_missing', 'unverified': 'not_verified'}[state] for state in states]
         assert SECRET not in json.dumps(result)
         assert cap.get_capabilities('pi') == result and len(seen) == 1
 
 
-@pytest.mark.parametrize('case', ['credential', 'metadata-host', 'public-host', 'native-mismatch', 'model-override'])
-def test_pi_catalog_skips_nonmatching_or_nonanonymous_routes(native, monkeypatch, case):
+@pytest.mark.parametrize('case', ['provider-headers', 'metadata-host', 'public-host', 'native-mismatch', 'model-override'])
+def test_pi_catalog_skips_nonmatching_or_unsafe_routes(native, monkeypatch, case):
     base = 'http://127.0.0.1:8271/v1'
     if case == 'metadata-host':
         base = 'http://169.254.169.254:80/v1'
@@ -345,8 +354,8 @@ def test_pi_catalog_skips_nonmatching_or_nonanonymous_routes(native, monkeypatch
         base = 'https://api.example.invalid:443/v1'
     provider = {'name': 'Private Lab', 'api': 'openai-completions', 'baseUrl': base,
                 'models': [{'id': row['id']} for row in native.pi_models]}
-    if case == 'credential':
-        provider['apiKey'] = SECRET
+    if case == 'provider-headers':
+        provider['headers'] = {'X-Test': SECRET}
     if case == 'model-override':
         for row in provider['models']:
             row['headers'] = {'X-Test': SECRET}

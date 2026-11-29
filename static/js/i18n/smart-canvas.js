@@ -1215,7 +1215,7 @@
         "smart.agentRefFailed": { zh: "接收未确认：{error}", en: "Input not confirmed: {error}" },
         "smart.agentModelCatalogLoading": { zh: "正在读取宿主能力，暂不可选择…", en: "Reading host capabilities. Selection is not ready yet…" },
         "smart.agentModelCatalogAvailable": { zh: "可用 · 只读目录已列出", en: "Available · listed in the read-only catalog" },
-        "smart.agentModelCatalogUnavailable": { zh: "不可用 · 只读目录未列出此模型", en: "Unavailable · this model is not in the read-only catalog" },
+        "smart.agentModelCatalogUnlisted": { zh: "服务端目录未列出 · 可能由已加载的其它模型代答", en: "Not listed in the server catalog · another loaded model may answer" },
         "smart.agentModelCatalogUnverified": { zh: "未验证 · 尚无只读目录证据", en: "Unverified · no read-only catalog evidence" },
         "smart.agentCodexCliOutdated": { zh: "Codex CLI {version} 较旧，可能缺少新模型", en: "Codex CLI {version} is outdated and may be missing new models." },
         "smart.agentRefUnconfirmed": { zh: "未收到接收确认，可能已送达；请检查历史后再试。", en: "No receipt; this input may have arrived. Check history before retrying." },

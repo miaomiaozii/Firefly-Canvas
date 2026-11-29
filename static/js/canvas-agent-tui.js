@@ -2158,13 +2158,13 @@ function agentModelCatalogStatus(cap, id) {
 }
 function agentModelStatusText(option) {
     if (option.availability === 'available') return tr('smart.agentModelCatalogAvailable');
-    if (option.availability === 'unavailable') return tr('smart.agentModelCatalogUnavailable');
+    if (option.availability === 'unlisted') return tr('smart.agentModelCatalogUnlisted');
     return tr('smart.agentModelCatalogUnverified');
 }
 function renderAgentModelPicker(nodeId, projectId, picker) {
     const cap = picker.capabilities;
     const inherited = agentModelCatalogStatus(cap, '');
-    const models = [{ id: '', name: '跟随宿主', availability: inherited?.availability === 'unavailable' ? 'unavailable' : undefined }, ...(cap?.models || [])];
+    const models = [{ id: '', name: '跟随宿主', availability: inherited?.availability }, ...(cap?.models || [])];
     if (picker.model && !models.some(m => m.id === picker.model)) models.push({ id: picker.model, name: picker.model });
     const options = picker.kind === 'model' ? models : [{ id: '', name: '跟随宿主' },
         ...(cap?.selection.efforts || []).filter(e => e && e.toLowerCase() !== 'ultra').map(e => ({ id: e, name: e }))];
@@ -2174,7 +2174,7 @@ function renderAgentModelPicker(nodeId, projectId, picker) {
         : options.map((option, i) => {
             const provider = typeof option.provider_name === 'string' ? ` · ${escapeHtml(option.provider_name)}` : '';
             const description = option.availability ? `<small>${escapeHtml(agentModelStatusText(option))}</small>` : '';
-            return `<button type="button" role="menuitemradio" aria-checked="${option.id === selected}"${option.availability === 'unavailable' ? ' disabled' : ''} data-agent-picker-option="${i}">${escapeHtml(option.name)}${provider}${description}</button>`;
+            return `<button type="button" role="menuitemradio" aria-checked="${option.id === selected}" data-agent-picker-option="${i}">${escapeHtml(option.name)}${provider}${description}</button>`;
         }).join('');
     const version = cap?.outdated_cli_version;
     const note = !picker.loading && picker.host === 'codex' && picker.kind === 'model'
@@ -2205,7 +2205,6 @@ function agentFloorEffort(current, supported) {
 async function applyAgentModelPicker(nodeId, projectId, picker, value) {
     const state = getAgentTuiState(nodeId);
     if (state.modelPicker !== picker || picker.loading || picker.error || agentIsReadonly(state) || agentParametersLocked(state)) return;
-    if (picker.kind === 'model' && agentModelCatalogStatus(picker.capabilities, value)?.availability === 'unavailable') return;
     const selectionSeq = ++state.modelPickerSeq;
     closeAgentModelPicker(state);
     let model = picker.kind === 'model' ? value : picker.model;
@@ -2217,7 +2216,6 @@ async function applyAgentModelPicker(nodeId, projectId, picker, value) {
             const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent-nodes/capabilities?host=${encodeURIComponent(picker.host)}&model=${encodeURIComponent(model)}`, { cache: 'no-store' });
             const cap = await response.json();
             if (!response.ok || !agentCapabilitiesValid(cap, picker.host) || cap.status !== 'available' || (model && cap.selection.model !== model)) throw new Error('宿主能力不可用');
-            if (agentModelCatalogStatus(cap, model)?.availability === 'unavailable') throw new Error(tr('smart.agentModelCatalogUnavailable'));
             const live = canvasState.nodes.find(n => n.id === nodeId);
             if (agentTuiState.get(nodeId) !== state || state.closing || state.viewEpoch !== epoch || state.settingsRequestSeq !== seq
                 || state.modelPickerSeq !== selectionSeq || !live || agentNodeHost(live) !== picker.host
