@@ -9,7 +9,8 @@ from app.core import ensure_agent_same_origin, ensure_same_origin_request, origi
 from app.constants import NODE_TYPE_AGENT
 from app.services.agent_host import (
     agent_host_manager, InvalidEventsCursor, StaleEventsCursor, CorruptEventsLog,
-    PI_VERSION_ERROR_PREFIX, validate_events_identifiers,
+    PI_ABORT_STOP_FAILED_MESSAGE, PI_ABORT_TIMEOUT_MESSAGE, PI_VERSION_ERROR_PREFIX,
+    validate_events_identifiers,
 )
 from app.services.agent_errors import agent_error, translate_detail
 from app.services.agent_message_refs import resolve_node_refs
@@ -321,7 +322,10 @@ async def get_agent_status(
         "model": session.model,
         "autonomy": session.autonomy,
         "is_running": session.is_running,
+        "is_busy": session.is_busy,
         "last_error": _pi_start_error(session),
+        "stop_error": (session.last_error if session.last_error in
+                       (PI_ABORT_TIMEOUT_MESSAGE, PI_ABORT_STOP_FAILED_MESSAGE) else ""),
         "started_at": session._started_at,
         "last_activity": session._last_activity,
         "host": session.agent_cli,

@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 
 # stop_session：terminate 宽限（POSIX SIGTERM）多久后升级整树杀。
 STOP_GRACE_SECONDS = 3.0
+PI_ABORT_GRACE_SECONDS = 5.0
+PI_ABORT_TIMEOUT_MESSAGE = "Pi 停止超时：宿主未报告回合结束。已停止此节点的宿主；发送新指令即可恢复。"
+PI_ABORT_STOP_FAILED_MESSAGE = "Pi 停止超时：宿主未报告回合结束，且未能确认进程退出。"
 # 杀进程后等待其（以及 killer 进程）真正退出的最长时间。
 KILL_WAIT_SECONDS = 5.0
 # spawn 就绪等待（get_state）超时：Node 冷启动慢，给足余量；超时后 run_command 必杀整树。
@@ -506,6 +509,7 @@ class AgentSession:
     _turn_layout_refs: set[str] = field(default_factory=set, repr=False)
     _codex_cleanup: bool = False
     _codex_abort_requested: bool = False
+    _pi_abort_watchdog: Optional[asyncio.Task] = field(default=None, repr=False)
     _input_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _follow_ups: deque = field(default_factory=deque, repr=False)
     _follow_up_ids: set = field(default_factory=set, repr=False)
@@ -959,6 +963,7 @@ class AgentHostManager:
                 return
             if not self._runtime_matches(session, host, generation):
                 return
+            self._cancel_pi_abort_watchdog(session)
             session._turn_open = False
             session._native_state = {}
             session._retrying = False
@@ -1032,6 +1037,8 @@ class AgentHostManager:
             session._turn_open = False
             session.status = "running"
             session._retrying = event.get("willRetry") is True
+            if not session._retrying:
+                self._cancel_pi_abort_watchdog(session)
             # Queue/streaming bits from an earlier get_state are now stale.
             # Settings refresh them from the native host before accepting idle.
             session._native_state = {}
@@ -1362,10 +1369,14 @@ class AgentHostManager:
 
     async def send_steer(self, session: AgentSession, message: str, *,
                          node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None) -> None:
-        """Redirect the current turn without opening a new replay round."""
-        await self._send_queued_input(session, "steer", message, node_refs=node_refs,
-                                      node_ref_context=node_ref_context, request_id=request_id,
-                                      attachment_refs=attachment_refs)
+        """Redirect an active turn; idle Pi steering is a new user input."""
+        metadata = dict(node_refs=node_refs, node_ref_context=node_ref_context,
+                        request_id=request_id, attachment_refs=attachment_refs)
+        if session.agent_cli == 'pi' and (session._response_finishing or not (session._current_turn_id
+                or session._turn_open or session.status in ('busy', 'waiting_confirm') or session._retrying)):
+            await self.send_prompt(session, message, **metadata)
+        else:
+            await self._send_queued_input(session, "steer", message, **metadata)
 
     async def _enqueue_follow_up(self, session: AgentSession, message: str, *, images=None,
                                  node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None) -> None:
@@ -1470,7 +1481,9 @@ class AgentHostManager:
                             and queued['generation'] == previous_generation):
                         queued['generation'] = session.generation
             else:
-                await self.send_command(session, {'type': 'follow_up', 'message': item['message']})
+                # Pi's follow_up only enqueues, even when idle. The native prompt opens a
+                # response; the Firefly turn above remains the original approved turn.
+                await self.send_command(session, {'type': 'prompt', 'message': item['message']})
                 session.status = 'busy'
         except BaseException:
             session._current_turn_id = None
@@ -1946,7 +1959,46 @@ class AgentHostManager:
                 except Exception:
                     pass
             return
+        if session._pi_abort_watchdog is not None:
+            return
+        if session.is_busy and not session._stopping:
+            # A native abort ACK isn't a terminal event. Watch the specific runtime,
+            # without delaying HTTP/WS admission or killing a later replacement.
+            session._pi_abort_watchdog = asyncio.create_task(
+                self._finish_pi_abort(session, session.process, session.generation))
         await self.send_command(session, {"type": "abort"})
+
+    @staticmethod
+    def _cancel_pi_abort_watchdog(session: AgentSession) -> None:
+        task = session._pi_abort_watchdog
+        if task is not None and task is not asyncio.current_task():
+            session._pi_abort_watchdog = None
+            task.cancel()
+
+    async def _finish_pi_abort(self, session: AgentSession, process, generation: int) -> None:
+        try:
+            await asyncio.sleep(PI_ABORT_GRACE_SECONDS)
+            async with self.node_lock(session.project_id, session.node_id):
+                if (not self._runtime_matches(session, 'pi', generation) or session.process is not process
+                        or session._stopping or not session.is_running):
+                    return
+                try:
+                    await self.stop_session(session)
+                    message = PI_ABORT_TIMEOUT_MESSAGE
+                except Exception:
+                    logger.exception("Failed to stop timed-out Pi runtime for %s", session.node_id)
+                    session._stopping = False
+                    session.status = 'crashed'
+                    message = PI_ABORT_STOP_FAILED_MESSAGE
+                session.last_error = message
+                event = {'type': 'error', 'code': 'PI_ABORT_TIMEOUT', 'message': message,
+                         'runtime_stopped': message == PI_ABORT_TIMEOUT_MESSAGE}
+                generation = session.generation
+                self._persist_event(session, event, host='pi', generation=generation)
+            await self._broadcast_event(session, event, host='pi', generation=generation)
+        finally:
+            if session._pi_abort_watchdog is asyncio.current_task():
+                session._pi_abort_watchdog = None
 
     async def _runtime_rpc(self, session: AgentSession, command: dict, *,
                            timeout: float = RPC_TIMEOUT_SECONDS) -> dict:
@@ -2291,6 +2343,7 @@ class AgentHostManager:
         （Windows taskkill /T /F，await killer + 等待退出），最后清场，无僵尸/树泄漏。
         """
         session._stopping = True
+        self._cancel_pi_abort_watchdog(session)
         process, reader_task = session.process, session._reader_task
 
         if reader_task is asyncio.current_task():

@@ -94,4 +94,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ['--version']:
+        print('1.6.1')
+    else:
+        main()

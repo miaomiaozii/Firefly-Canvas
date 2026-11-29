@@ -196,7 +196,7 @@ def test_R03_R04_R06_R31_R36_real_late_decision_and_host_delivery(
                 assert http.processes[-1].stdin.getvalue() == queued['text']
             else:
                 commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-                assert [c['message'] for c in commands if c['type'] == 'follow_up'] == [queued['text']]
+                assert [c['type'] for c in commands if c.get('message') == queued['text']] == ['prompt']
             current = inputs(http, actor)
             assert [r for r in current if r['event']['type'] != 'system_continuation'] == old_inputs
             assert len([r for r in current if r['event']['type'] == 'system_continuation']) == 2
@@ -243,7 +243,7 @@ def test_R08_natural_response_end_preserves_pending_original_turn(live_http, mon
             assert http.processes[-1].stdin.getvalue() == sent['text']
         else:
             commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-            assert any(c['type'] == 'follow_up' and c['message'] == sent['text'] for c in commands)
+            assert [c['type'] for c in commands if c.get('message') == sent['text']] == ['prompt']
     finally:
         hosted_confirm_475(http, actor, event, False)
         drain(http.client, tasks)
@@ -293,7 +293,7 @@ def test_R09_real_fifo_preserves_order_and_never_delivers_system_result_to_new_u
             else:
                 commands = [json.loads(line) for line in session.process.stdin.getvalue()[len(old_pipe):].splitlines()]
                 assert [(command['type'], command.get('message')) for command in commands
-                        if command['type'] in ('prompt', 'follow_up')] == [('follow_up', queued['text'])]
+                        if command['type'] in ('prompt', 'follow_up')] == [('prompt', queued['text'])]
             assert not any(r['event']['type'] == 'user_prompt' and r['event'].get('request_id') == request_id
                            for r in http.records(http.project, actor))
             end_response(http, session, actor)
@@ -313,7 +313,7 @@ def test_R09_real_fifo_preserves_order_and_never_delivers_system_result_to_new_u
             commands = [json.loads(line) for line in session.process.stdin.getvalue()[len(old_pipe):].splitlines()]
             native = [(command['type'], command.get('message')) for command in commands
                       if command['type'] in ('prompt', 'follow_up')]
-            assert native == ([('follow_up', queued['text']), ('prompt', 'A distinct next user turn')]
+            assert native == ([('prompt', queued['text']), ('prompt', 'A distinct next user turn')]
                               if order == 'system-first' else [('prompt', 'A distinct next user turn')])
         assert operations(http)[0]['op_id'] == receipt['op_id']
         assert operations(http)[0]['turn_id'] == original

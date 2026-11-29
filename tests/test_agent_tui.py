@@ -157,7 +157,7 @@ class TestAgentHostManager(unittest.TestCase):
 
         fake = FakeAgentProcess(script=[])
         session.process = fake
-        session.status = "running"
+        session.status = "busy"
 
         run_async(self.manager.send_steer(session, "换个方向"))
 
@@ -276,6 +276,7 @@ class TestAgentCommandSending(unittest.TestCase):
     def test_send_steer(self):
         """Test that send_steer sends the correct command."""
         self.process.reset_script([{"type": "session", "sessionId": "s1"}])
+        self.session.status = "busy"
         asyncio.get_event_loop().run_until_complete(
             self.manager.send_steer(self.session, "go left")
         )

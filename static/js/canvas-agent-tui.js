@@ -1393,7 +1393,12 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             state._turnFailed = false;
             state._aborted = false;
             state.lastHistoryError = null;
-            if (!state._applyingReplay) { state.hostRunning = true; state.hostBusy = undefined; agentClearRuntimeIssue(state); }
+            if (!state._applyingReplay) {
+                state.stopStatusError = '';
+                state.hostRunning = true;
+                state.hostBusy = undefined;
+                agentClearRuntimeIssue(state);
+            }
             state.status = 'busy';
             state._turnSeq = (state._turnSeq || 0) + 1;
             break;
@@ -1603,6 +1608,25 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         case 'response':
             break;
         case 'error': {
+            if (event.code === 'PI_ABORT_TIMEOUT') {
+                if (!state._applyingReplay) {
+                    state.stopPending = false;
+                    state.queuedInputs.clear();
+                    state.stopStatusError = agentRuntimeEventDetail(event) || tr('smart.agentRuntimeStopUnverified');
+                    if (event.runtime_stopped === true) {
+                        state.hostRunning = false;
+                        state.hostBusy = false;
+                        state.status = 'idle';
+                        agentClearRuntimeIssue(state);
+                    } else {
+                        state.status = 'crashed';
+                        state.runtimeRevision++;
+                    }
+                }
+                state._turnFailed = true;
+                finalizeAgentStreamingTurn(state);
+                break;
+            }
             // Spawn failures arrive without assistant content and must remain visible and retryable (#280).
             const detail = agentRuntimeEventDetail(event);
             const level = event.level;
@@ -1784,19 +1808,19 @@ async function pollAgentStopStatus(nodeId, projectId, state, epoch) {
     try {
         const data = await agentFetchRuntimeStatus(projectId, nodeId, state.activeHost);
         if (agentTuiState.get(nodeId) !== state || state.viewEpoch !== epoch || state.closing || !state.stopPending) return;
+        const idle = ['idle', 'running'].includes(data.status) && (data.is_busy === false
+            || (data.is_busy === undefined && !state.queuedInputs.size && !state.confirm && state.status !== 'retrying'));
+        const exited = ['stopped', 'crashed', 'aborted'].includes(data.status)
+            && data.is_running !== true && data.is_busy !== true;
+        const stopFailed = Boolean(agentRuntimeDetail(data.stop_error));
+        state.stopPending = !idle && !exited && !stopFailed;
         state.stopStatusError = '';
         agentObserveRuntimeStatus(state, data);
-        const idle = data.is_busy === false || (data.is_busy !== true && ['idle', 'running'].includes(data.status)
-            && !state.queuedInputs.size && !state.confirm);
-        if (state.stopStatusError) {
-            state.stopPending = false;
-            agentObserveRuntimeStatus(state, data);
-        } else if (idle || ['stopped', 'crashed', 'aborted'].includes(data.status)) {
-            state.stopPending = false;
+        if (!stopFailed && (idle || exited)) {
             state.queuedInputs.clear();
             state.status = 'stopped';
             agentClearRuntimeIssue(state);
-        } else state.stopStatusTimer = setTimeout(() => pollAgentStopStatus(nodeId, projectId, state, epoch), 750);
+        } else if (state.stopPending) state.stopStatusTimer = setTimeout(() => pollAgentStopStatus(nodeId, projectId, state, epoch), 750);
     } catch (error) {
         if (agentTuiState.get(nodeId) !== state || state.viewEpoch !== epoch || state.closing || !state.stopPending) return;
         state.stopStatusError = `${tr('smart.agentRuntimeStopUnverified')} · ${agentRuntimeDetail(error.message)}`;

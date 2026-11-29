@@ -1193,6 +1193,59 @@ test('agentNodeBodyHtml: runtime controls are available only during the correspo
     assert.doesNotMatch(body(), /data-agent-(steer|followup|abort)=/);
 });
 
+test('#531: stop timeout is visible and an older poll cannot overwrite it', async () => {
+    let reply;
+    const { ctx } = loadAgentTuiModule({ fetchResponse: () => new Promise(resolve => { reply = resolve; }) });
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    state.status = 'stopping';
+    state.stopPending = true;
+    const pending = fn(ctx, 'pollAgentStopStatus')('n1', 'p1', state, state.viewEpoch);
+    const event = fn(ctx, 'handleAgentEvent');
+    event('n1', { type: 'error', level: 'warning', code: 'PI_ABORT_TIMEOUT', runtime_stopped: true, message: 'Pi <stop> timeout' });
+    reply({ ok: true, json: async () => ({ host: 'pi', status: 'running', is_busy: false }) });
+    await pending;
+    const body = () => fn(ctx, 'agentNodeBodyHtml')({ id: 'n1', type: 'agent' });
+    assert.equal(state.stopPending, false);
+    assert.equal(state.status, 'idle');
+    assert.equal(state.hostRunning, false);
+    assert.equal(state.runtimeNotice, null);
+    assert.match(body(), /role="alert">Pi &lt;stop&gt; timeout/);
+    event('n1', { type: 'agent_start' });
+    assert.doesNotMatch(body(), /Pi &lt;stop&gt; timeout/);
+});
+
+test('#531: status recovers the warning without an event and does not claim an unconfirmed exit', async () => {
+    const { ctx } = loadAgentTuiModule({ fetchResponse: () => Promise.resolve({ ok: true, json: async () => ({
+        host: 'pi', status: 'crashed', is_running: true, is_busy: true, stop_error: '未能确认进程退出',
+    }) }) });
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    state.status = 'stopping';
+    state.stopPending = true;
+    await fn(ctx, 'pollAgentStopStatus')('n1', 'p1', state, state.viewEpoch);
+    assert.equal(state.stopPending, false);
+    assert.equal(state.status, 'crashed');
+    assert.match(fn(ctx, 'agentNodeBodyHtml')({ id: 'n1', type: 'agent' }), /role="alert">未能确认进程退出/);
+});
+
+test('#531: stop polling respects the host busy flag and keeps the confirmed stop state', async () => {
+    let status = { host: 'pi', status: 'running', is_running: true, is_busy: true };
+    const { ctx } = loadAgentTuiModule({ fetchResponse: () => Promise.resolve({ ok: true, json: async () => status }) });
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    state.status = 'stopping';
+    state.stopPending = true;
+    const poll = () => fn(ctx, 'pollAgentStopStatus')('n1', 'p1', state, state.viewEpoch);
+    await poll();
+    assert.equal(state.stopPending, true);
+    assert.equal(state.status, 'stopping');
+    status = { ...status, is_busy: false };
+    state.queuedInputs.add('old-local-queue-entry');
+    await poll();
+    assert.equal(state.stopPending, false);
+    assert.equal(state.hostRunning, true);
+    assert.equal(state.status, 'stopped');
+    assert.equal(state.queuedInputs.size, 0);
+});
+
 test('agentNodeBodyHtml: 模型触发器、自治分段、更多菜单分支按节点真值显示', () => {
     const { ctx } = loadAgentTuiModule({
         chatProviders: [{ id: 'openai' }, { id: 'deepseek' }],
