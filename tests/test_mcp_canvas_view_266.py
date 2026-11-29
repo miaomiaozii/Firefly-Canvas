@@ -9,13 +9,13 @@ ComfyArt §59 语义（docs/reference-comfyart-canvas.md §59.4）：
 票面规范：工具参数 additionalProperties:false + 公共参数片段 + 错误文案带下一步建议。
 #352：canvas.view / canvas.view_media 成功结果以 MCP image 内容块返回（content[0]），
 text 块仅含元数据，禁止包含 image_data_url 或图片 base64。
-Mock 边界：无网络（媒体走 store.import_media 本地字节，视频抽帧用 monkeypatch 替身，
-不依赖本机 ffmpeg/联网）。慢超时契约用缩小的超时值验证 wait_for 接线。
+媒体使用本地字节，无需联网。实际抽帧回归使用单帧 AVI；其他测试用替身隔离抽帧与超时。
 """
 import base64
 import io
 import json
 import random
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 import main  # noqa: F401
 from app.routers import api_mcp
+from tests.conversation_browser import video_bytes
 from tests.test_mcp_endpoint import McpTestBase
 
 
@@ -360,6 +361,17 @@ class CanvasViewMediaTests(McpTestBase):
             self.assertLessEqual(max(img.size), 1024)
         finally:
             canvas_view.video_contact_sheet = original_sheet
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is required for real video extraction')
+    def test_view_media_extracts_a_real_one_frame_avi(self):
+        self.add_media_node('short-avi', png=video_bytes(), kind='video', name='short.avi')
+        result, data = self.call('canvas.view_media', {'node_id': 'short-avi', 'frames': 1})
+        _assert_bounded_preview(self, result, data)
+        self.assertEqual(data['kind'], 'video')
+        self.assertEqual(data['frames'], 1)
+        with Image.open(io.BytesIO(base64.b64decode(_image_blocks(result)[0]['data']))) as sheet:
+            colors = [color for _, color in sheet.getcolors(maxcolors=sheet.width * sheet.height)]
+            self.assertTrue(any(b - r > 40 and g > 50 for r, g, b in colors), colors)
 
     def test_view_media_video_all_frames_fail_is_error_with_next_step(self):
         from app.services import canvas_view

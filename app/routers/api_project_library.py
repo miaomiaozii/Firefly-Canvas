@@ -59,7 +59,7 @@ _from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPL
 import app.services as _svc
 from app.services.agents import _has_active_project_conversation
 from app.services.generation import copy_project_media_to_global_library
-from app.services.media import build_project_media_preview, reserve_project_media_import as _reserve_media_import
+from app.services.media import VideoPreviewExtractionError, build_project_media_preview, reserve_project_media_import as _reserve_media_import
 from app.services.providers import load_upstream_direct
 from app.services.upstream_http import create_upstream_async_client as _create_upstream_async_client
 for _nm in _from_main_names:
@@ -2685,6 +2685,8 @@ async def get_project_media_preview(project_id: str, asset_id: str, request: Req
         )
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except VideoPreviewExtractionError as exc:
+        raise HTTPException(status_code=415, detail=f'无法生成预览图：{exc}') from exc
     except (ProjectStoreError, OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return FileResponse(path, media_type='image/webp')

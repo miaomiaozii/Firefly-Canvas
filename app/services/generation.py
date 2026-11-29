@@ -182,27 +182,29 @@ def smart_owned_result_items(images: List[Any], paths: List[str]) -> List[Any]:
     return [item for item in images if isinstance(item, dict) and item.get('loopInputPreview') is not True and (item.get('generatedResult') is True or any((_svc._main('json_references_media_path')(item, path) for path in paths)))]
 
 def generate_video_preview_image(path: str, width: int, time_seconds: float = 0.5) -> Image.Image:
-    """Extract one frame at time_seconds (default 0.5s keeps the legacy behavior)."""
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
         raise RuntimeError('未找到 ffmpeg，无法生成视频预览图')
     seek = max(0.0, float(time_seconds))
-    fd, frame_path = tempfile.mkstemp(prefix='media_preview_frame_', suffix='.jpg')
-    os.close(fd)
-    try:
-        cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-ss', str(seek), '-i', path, '-frames:v', '1', '-vf', f"scale='min({width},iw)':-2", frame_path]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if proc.returncode != 0 or not os.path.exists(frame_path) or os.path.getsize(frame_path) <= 0:
-            raise RuntimeError((proc.stderr or 'ffmpeg 未能抽取视频首帧').strip()[:300])
-        with Image.open(frame_path) as frame:
-            img = ImageOps.exif_transpose(frame).copy()
-            img.thumbnail((width, width), Image.LANCZOS)
-            return img.convert('RGB')
-    finally:
-        try:
-            os.remove(frame_path)
-        except OSError:
-            pass
+    deadline = time.monotonic() + 60
+    for position in (seek, 0.0) if seek else (0.0,):
+        # PNG avoids ffmpeg 9's JPEG range restriction for RGB video (#526).
+        cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-ss', str(position), '-i', path,
+               '-frames:v', '1', '-vf', f"scale='min({width},iw)':-2", '-c:v', 'png', '-f', 'image2pipe', 'pipe:1']
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        proc = subprocess.run(cmd, capture_output=True, timeout=remaining)
+        if proc.returncode:
+            reason = proc.stderr.decode('utf-8', errors='replace').strip()
+            raise RuntimeError(f'ffmpeg 抽帧失败：{reason[:300]}' if reason else 'ffmpeg 抽帧失败')
+        if proc.stdout:
+            with Image.open(BytesIO(proc.stdout)) as frame:
+                img = ImageOps.exif_transpose(frame)
+                img.thumbnail((width, width), Image.LANCZOS)
+                return img.convert('RGB')
+        # A successful seek past EOF can produce no frame. Only that case retries.
+    raise RuntimeError('ffmpeg 未能抽取视频首帧')
 
 async def classify_image_with_provider(abs_path, provider_id='', model='', ms_model='', prompt=''):
     text, resolved_model = await _svc._main('caption_image_with_provider')(abs_path, _svc.asset_classification_prompt(prompt), provider_id or _svc._main('get_primary_provider_id')(), model, ms_model)

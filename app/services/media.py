@@ -852,6 +852,10 @@ def reserve_project_media_import(project_id: str, source_key: str, *, get_dispat
             PROJECT_MEDIA_IMPORT_TASKS[task_id] = task
             return (executor, task, True)
 
+class VideoPreviewExtractionError(RuntimeError):
+    pass
+
+
 def build_project_media_preview(project_id: str, asset_id: str, width: int, *, store_call=None, video_frame=None) -> str:
     if store_call is None:
         store_call = _svc._main('project_store_call')
@@ -867,7 +871,12 @@ def build_project_media_preview(project_id: str, asset_id: str, width: int, *, s
     if record.get('kind') == 'video':
         if video_frame is None:
             video_frame = _svc._main('generate_video_preview_image')
-        image = video_frame(str(source), width)
+        try:
+            image = video_frame(str(source), width)
+        except subprocess.TimeoutExpired as exc:
+            raise VideoPreviewExtractionError('视频抽帧超时') from exc
+        except (RuntimeError, OSError) as exc:
+            raise VideoPreviewExtractionError(str(exc)) from exc
     else:
         image = Image.open(source)
     try:
@@ -888,4 +897,4 @@ def build_project_media_preview(project_id: str, asset_id: str, width: int, *, s
 
 
 # Generation imports these helpers directly; the legacy service/main wildcard API must not expand.
-__all__ = [name for name in globals() if not name.startswith('_') and name not in {'generation_reference_bytes', 'generation_reference_to_data_url'}]
+__all__ = [name for name in globals() if not name.startswith('_') and name not in {'VideoPreviewExtractionError', 'generation_reference_bytes', 'generation_reference_to_data_url'}]

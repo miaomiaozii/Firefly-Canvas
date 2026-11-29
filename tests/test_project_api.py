@@ -3,6 +3,7 @@ import asyncio
 import copy
 import os
 import shutil
+import subprocess
 import tempfile
 import sys
 import unittest
@@ -26,6 +27,7 @@ from PIL import Image
 import main
 from app.project_sessions import register_project_session, unregister_project_session
 from firefly_projects import ProjectStore
+from tests.conversation_browser import video_bytes
 from tests.test_project_store import agent_binding_node
 
 
@@ -1527,6 +1529,84 @@ class ProjectApiContractTests(unittest.TestCase):
             self.assertEqual(self.client.get(preview_url(assets[0])).content, responses[0].content)
         finally:
             alternate.close()
+
+    def test_project_video_preview_reports_extraction_failure_without_caching(self):
+        project_id = self.store.create_project('抽帧出错')['id']
+        original = video_bytes()
+        asset_id = self.store.import_media(project_id, original, 'clip.avi', 'video/x-msvideo')['asset_id']
+        url = f'/api/project-library/{project_id}/media/{asset_id}'
+        scratch = Path(self.temp_dir.name) / 'preview-scratch'
+        scratch.mkdir()
+        source = Path(self.store.media_record(project_id, asset_id)['path'])
+        with TestClient(main.app, base_url='http://127.0.0.1', raise_server_exceptions=False) as client, patch.object(
+            tempfile, 'tempdir', str(scratch),
+        ):
+            with self.subTest(reason='missing ffmpeg'), patch.object(shutil, 'which', return_value=None):
+                response = client.get(f'{url}/preview?w=256')
+                self.assertEqual(response.status_code, 415, response.text)
+                self.assertEqual(response.json()['detail'], '无法生成预览图：未找到 ffmpeg，无法生成视频预览图')
+            with self.subTest(reason='timeout'), patch.object(shutil, 'which', return_value='ffmpeg'), patch.object(
+                subprocess, 'run', side_effect=subprocess.TimeoutExpired(['ffmpeg'], 60),
+            ) as extract:
+                response = client.get(f'{url}/preview?w=256')
+                extract.assert_called_once()
+                self.assertEqual(list(scratch.iterdir()), [])
+                self.assertEqual(response.status_code, 415, response.text)
+                self.assertIn('超时', response.json()['detail'])
+        self.assertEqual(self.client.get(url).content, original)
+        self.assertEqual(list(source.parents[1].glob('previews/*')), [])
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is required for real video extraction')
+    def test_project_and_global_preview_can_extract_a_one_frame_avi(self):
+        project_id = self.store.create_project('单帧视频')['id']
+        original = video_bytes()
+        asset_id = self.store.import_media(project_id, original, 'clip.avi', 'video/x-msvideo')['asset_id']
+        source = self.store.media_record(project_id, asset_id)['path']
+        global_cache = Path(self.temp_dir.name) / 'global-preview-cache'
+        with TestClient(main.app, base_url='http://127.0.0.1', raise_server_exceptions=False) as client, patch.object(
+            main, 'output_file_from_url', return_value=source,
+        ), patch.object(main, 'MEDIA_PREVIEW_DIR', str(global_cache)):
+            for path, params in (
+                (f'/api/project-library/{project_id}/media/{asset_id}/preview', {'w': 256}),
+                ('/api/media-preview', {'url': '/assets/clip.avi', 'w': 256}),
+            ):
+                with self.subTest(path=path):
+                    response = client.get(path, params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.headers['content-type'], 'image/webp')
+                    with Image.open(io.BytesIO(response.content)) as frame:
+                        self.assertEqual(frame.size, (2, 2))
+                        self.assertGreater(min(frame.getpixel((1, 0))), 200)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is required for real video extraction')
+    def test_project_video_preview_keeps_the_point_five_second_frame_for_longer_clips(self):
+        ffmpeg = shutil.which('ffmpeg')
+        project_id = self.store.create_project('正常时长的视频')['id']
+        # At 4 fps the third frame is the first blue one: 0.5 s, not frame zero.
+        width, height = 128, 72
+        red = bytes([240, 15, 12]) * (width * height)
+        blue = bytes([12, 15, 240]) * (width * height)
+        for codec, pixel_format, name in (
+            ('rawvideo', 'bgr24', 'rgb.avi'), ('libx264', 'yuv420p', 'ordinary.mp4'),
+        ):
+            with self.subTest(codec=codec):
+                path = Path(self.temp_dir.name) / name
+                subprocess.run([
+                    ffmpeg, '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+                    '-s', f'{width}x{height}', '-r', '4', '-i', 'pipe:0',
+                    '-c:v', codec, '-pix_fmt', pixel_format, str(path),
+                ], input=red * 2 + blue * 3, check=True, capture_output=True, timeout=30)
+                mime = 'video/mp4' if name.endswith('.mp4') else 'video/x-msvideo'
+                asset_id = self.store.import_media(project_id, path.read_bytes(), name, mime)['asset_id']
+                with TestClient(main.app, base_url='http://127.0.0.1', raise_server_exceptions=False) as client:
+                    response = client.get(f'/api/project-library/{project_id}/media/{asset_id}/preview?w=64')
+                self.assertEqual(response.status_code, 200, response.text)
+                with Image.open(io.BytesIO(response.content)) as frame:
+                    self.assertEqual(frame.size, (64, 36))
+                    r, g, b = frame.getpixel((32, 18))
+                    self.assertGreater(b, 210)
+                    self.assertLess(max(r, g), 45)
 
     def test_project_media_previews_for_different_assets_build_in_parallel(self):
         projects = [self.store.create_project(name) for name in ("预览甲", "预览乙")]
