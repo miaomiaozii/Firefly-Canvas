@@ -472,17 +472,50 @@ class TestAutoRespawnCap(AgentHostKillBase):
         self._patch("MAX_CONSECUTIVE_RESPAWNS", 2)
         self._set_fake_env("FAKE_PI_EXIT", "1")
         session = self._session()
+        exits = []
+        session.event_handlers.append(lambda _session, event: exits.append(event["exit_code"])
+                                      if event["type"] == "process_exited" else None)
         self.assertTrue(self._spawn(session))
         self.assertTrue(
             wait_until(
-                lambda: session.status == "crashed" and session._respawn_count == 2
+                lambda: len(exits) >= 3 and session.status == "crashed" and session._respawn_count == 2
                 and session.process is not None and session.process.poll() is not None,
                 timeout=30.0,
             ),
-            f"respawn 上限未收敛: count={session._respawn_count} status={session.status}",
+            f"respawn 上限未收敛: exits={exits} count={session._respawn_count} status={session.status}",
         )
+        self.assertEqual(exits, [1, 1, 1])
         self.assertEqual(session.result, {"status": "error", "error_kind": "crash"})
         self.assertFalse(session.is_running)
+
+    def test_stop_waits_for_inflight_respawn_version_process(self):
+        self._patch("MAX_CONSECUTIVE_RESPAWNS", 2)
+        self._set_fake_env("FAKE_PI_EXIT", "1")
+        session = self._session()
+        self.assertTrue(self._spawn(session))
+        release = Path(self.temp_dir.name) / "release-version"
+        self._set_fake_env("FAKE_PI_VERSION_RELEASE", str(release))
+        self._set_fake_env("FAKE_PI_VERSION_PIDFILE", str(Path(self.temp_dir.name) / "version.pid"))
+
+        async def stop_during_probe(probe_pid):
+            stop = asyncio.create_task(self.manager.stop_session(session))
+            try:
+                # The stop waiter must stay pending while this real process still owns sessions as cwd.
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                self.assertTrue(pid_alive(probe_pid))
+                self.assertFalse(stop.done(), "stop completed while the respawn probe was alive")
+            finally:
+                release.touch()
+                await stop
+            self.assertFalse(pid_alive(probe_pid))
+            self.assertEqual(session.status, "stopped")
+            self.assertIsNone(session.process)
+
+        try:
+            self._run(stop_during_probe(self._read_pid("version.pid")))
+        finally:
+            release.touch()
 
 
 if __name__ == "__main__":

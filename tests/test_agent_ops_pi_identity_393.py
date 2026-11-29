@@ -110,7 +110,7 @@ class PiIdentityTests(unittest.TestCase):
             "canvas.edit_outpaint": ("POST", "/canvas/edit_outpaint" + q, {"node_id": "n1", "outpaint_size": 50, "offset": [1, 2]}),
             "canvas.edit_erase": ("POST", "/canvas/edit_erase" + q, {"node_id": "n1", "rect": [1, 2, 3, 4], "prompt": "erase"}),
             "generate.trigger": ("POST", "/generate/trigger" + q, {"node_id": "n1"}),
-            "media.upload": ("POST", "/media/upload", {"file_path": "a.png"}),
+            "media.upload": ("POST", "/media/upload" + q, {"file_path": "a.png"}),
             "media.delete": ("DELETE", "/media/asset-1" + q, None),
             "ops.undo": ("POST", "/ops/undo", {"op_id": "op-1"}),
             "viewport.focus": ("POST", "/viewport/focus", {"node_id": "n1"}),

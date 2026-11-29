@@ -22,6 +22,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def _write(path: str, value: str) -> None:
@@ -95,6 +96,11 @@ def main() -> None:
 
 if __name__ == "__main__":
     if sys.argv[1:] == ['--version']:
+        release = os.environ.get('FAKE_PI_VERSION_RELEASE')
+        if release:
+            _write(os.environ['FAKE_PI_VERSION_PIDFILE'], str(os.getpid()))
+            while not Path(release).exists():
+                time.sleep(0.02)
         print('1.6.1')
     else:
         main()

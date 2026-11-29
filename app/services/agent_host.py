@@ -391,12 +391,23 @@ async def verify_pi_launch_version(command: List[str], *, cwd: str, env: Dict[st
     # Use the resolved launch prefix, including the exact Node entry for an npm shim.
     prefix = command[:command.index("--mode")]
     guidance = f"需要 fork Pi {PI_REQUIRED_VERSION}。请检查 FIREFLY_PI_CLI 或 PATH。"
+    probe_task = asyncio.create_task(asyncio.to_thread(
+        subprocess.run, [*prefix, "--version"], cwd=cwd, env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        encoding="utf-8", errors="replace", timeout=PI_VERSION_PROBE_TIMEOUT, check=False,
+    ))
     try:
-        probe = await asyncio.to_thread(
-            subprocess.run, [*prefix, "--version"], cwd=cwd, env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            encoding="utf-8", errors="replace", timeout=PI_VERSION_PROBE_TIMEOUT, check=False,
-        )
+        probe = await asyncio.shield(probe_task)
+    except asyncio.CancelledError:
+        # Cancelling the reader does not stop its worker thread. Join the bounded probe
+        # before releasing the workspace: Windows holds its cwd until the child exits (#540).
+        settled = asyncio.gather(probe_task, return_exceptions=True)
+        while not settled.done():
+            try:
+                await asyncio.shield(settled)
+            except asyncio.CancelledError:
+                continue
+        raise
     except (OSError, subprocess.TimeoutExpired):
         raise RuntimeError(f"{PI_VERSION_ERROR_PREFIX}无法验证 CLI 版本。{guidance}") from None
     version = probe.stdout.strip()

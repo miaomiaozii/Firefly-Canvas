@@ -48,7 +48,7 @@ def test_five_codex_mcp_creates_land_without_overlap_and_undo_default_frame(proj
 
     async def create_five():
         return [await call_tool(project_id, "canvas.create_node", {"type": kind}, node="actor")
-                for kind in ("smart-prompt", "smart-image", "smart-image", "smart-conversation", "smart-prompt")]
+                for kind in ("smart-prompt", "smart-image", "smart-image", "smart-video", "smart-prompt")]
 
     results = asyncio.run(create_five())
     nodes = {n["id"]: n for n in store.canvas(project_id)["nodes"]}
