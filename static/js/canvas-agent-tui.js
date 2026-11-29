@@ -831,8 +831,10 @@ function connectAgentWebSocket(nodeId, projectId, options = {}) {
         state.retryCount = 0;
         state.reconnectStopped = false;
     } else if (state.reconnectStopped || state.reconnectTimer) {
+        // 已触顶停止，或已有退避在途：不重复建连/排程（渲染重绑定也会走到这里）。
         return null;
     } else if (state.retryCount > 0) {
+        // 有失败记录且无在途定时器（防御路径，正常情况 onclose 已排好）。
         state.status = state.lastError ? 'failed' : 'reconnecting';
         scheduleAgentReconnect(state, nodeId, projectId);
         renderAgentNode(nodeId);
