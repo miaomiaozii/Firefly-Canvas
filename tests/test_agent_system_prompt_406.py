@@ -217,6 +217,15 @@ def test_reads_scoped_canvas_state_and_each_referenced_node_every_turn(submissio
         assert "进度以节点状态和工具回执为准，不靠对话记忆" in prompt
 
 
+def test_reuses_existing_canvas_media_before_placing_an_asset(submissions):
+    for submitted in submissions:
+        prompt = submitted["prompt"]
+        assert "media.list 只列项目资源库，不代表媒体已放到画布" in prompt
+        assert "canvas.list_nodes 找候选节点，再用 canvas.get_node 核对 images[].asset_id" in prompt
+        assert "目标位置已有同一资源时复用该节点" in prompt
+        assert "只有需要新增一份时才调用 canvas.place_media" in prompt
+
+
 def test_preserves_human_work_and_server_owned_authority(submissions):
     for submitted in submissions:
         prompt = submitted["prompt"]

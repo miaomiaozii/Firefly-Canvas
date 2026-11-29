@@ -20,11 +20,13 @@ import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -216,8 +218,27 @@ class McpProtocolTests(McpTestBase):
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertIsInstance(tool["inputSchema"]["required"], list)
 
+    def test_empty_resource_and_prompt_lists(self):
+        init = self.mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        self.assertEqual(init.json()["result"]["capabilities"], {"tools": {"listChanged": False}})
+        sid = init.headers["Mcp-Session-Id"]
+        for method, key in (("resources/list", "resources"),
+                            ("resources/templates/list", "resourceTemplates"),
+                            ("prompts/list", "prompts")):
+            with self.subTest(method=method):
+                payload = {"jsonrpc": "2.0", "method": method, "id": 8, "params": {}}
+                resp = self.client.post("/api/mcp", json=payload, headers={"Mcp-Session-Id": sid})
+                self.assertEqual(resp.status_code, 200, resp.text)
+                self.assertEqual(resp.json(), {"jsonrpc": "2.0", "id": 8, "result": {key: []}})
+                self.assertEqual(resp.headers["Mcp-Session-Id"], sid)
+                del payload["id"]
+                notification = self.client.post("/api/mcp", json=payload, headers={"Mcp-Session-Id": sid})
+                self.assertEqual(notification.status_code, 202, notification.text)
+                self.assertEqual(notification.content, b"")
+                self.assertEqual(notification.headers["Mcp-Session-Id"], sid)
+
     def test_unknown_method(self):
-        resp = self.mcp({"jsonrpc": "2.0", "id": 8, "method": "resources/list"})
+        resp = self.mcp({"jsonrpc": "2.0", "id": 8, "method": "resources/read"})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["error"]["code"], -32601)
 
@@ -313,6 +334,146 @@ class McpProjectArbitrationTests(McpTestBase):
             self.tool_call("canvas.list_nodes", {}, request_id=15, project=other["id"]))
         self.assertTrue(result["isError"])
         self.assertIn("没有打开的画布标签页", result["content"][0]["text"])
+
+
+class McpHostedStoreReadTests(McpTestBase):
+    def call(self, name, args, **overrides):
+        headers = overrides.pop("headers", {})
+        params = {"project": self.project_id, "node": "hosted-agent", "caller": "hosted", **overrides}
+        return self.client.post(
+            "/api/mcp", params=params, headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": name, "arguments": args}},
+        )
+
+    def test_store_reads_with_hosted_binding_and_no_tabs(self):
+        png = BytesIO()
+        Image.new("RGB", (8, 8), "red").save(png, format="PNG")
+        asset = self.store.import_media(self.project_id, png.getvalue(), "sample.png", "image/png")["asset_id"]
+        self.store.apply_mutations(self.project_id, [
+            {"op": "upsert_node", "node": {"id": "hosted-agent", "type": "smart-agent"}},
+            {"op": "upsert_node", "node": {"id": "stored-image", "type": "smart-image",
+                                           "images": [{"asset_id": asset, "kind": "image"}]}},
+        ], base_revision=0)
+        before = self.store.canvas(self.project_id)
+        sessions = dict(agent_host_manager.sessions)
+        cases = (
+            ("canvas.list_nodes", {}, "nodes", ["hosted-agent", "stored-image"]),
+            ("canvas.get_node", {"node_id": "stored-image"}, "id", "stored-image"),
+            ("canvas.search_projects", {"query": "MCP Test"}, "total", 1),
+            ("canvas.view", {}, "node_count", 1),
+            ("canvas.view_media", {"node_id": "stored-image"}, "kind", "image"),
+            ("media.list", {}, "items", [asset]),
+            ("chat.history", {}, "messages", []),
+            ("chat.search", {"query": "absent"}, "hits", []),
+            ("ops.list", {}, "operations", []),
+        )
+        for name, args, key, expected in cases:
+            with self.subTest(tool=name):
+                result = self.tool_result(self.call(name, args))
+                self.assertFalse(result["isError"], result)
+                blocks = {block["type"]: block for block in result["content"]}
+                value = json.loads(blocks["text"]["text"])[key]
+                if name == "canvas.list_nodes":
+                    value = sorted(node["id"] for node in value)
+                if name == "media.list":
+                    value = [item["asset_id"] for item in value]
+                if name in {"canvas.view", "canvas.view_media"}:
+                    self.assertEqual(blocks["image"]["mimeType"], "image/png")
+                    self.assertTrue(blocks["image"]["data"])
+                self.assertEqual(value, expected)
+        self.assertEqual(self.store.canvas(self.project_id), before)
+        self.assertEqual(agent_host_manager.sessions, sessions)
+        self.assertFalse((self.store.root / "ops.db").exists())
+
+    def test_only_hosted_explicit_reads_bypass_legacy_arbitration(self):
+        for overrides in ({"caller": "external"}, {"project": ""}):
+            with self.subTest(overrides=overrides):
+                result = self.tool_result(self.call("canvas.list_nodes", {}, **overrides))
+                self.assertTrue(result["isError"])
+                self.assertIn("没有打开的画布标签页", result["structuredContent"]["message"])
+        other = self.store.create_project("Other Tab")
+        self.open_tab(other["id"])
+        self.store.apply_mutations(self.project_id, [
+            {"op": "upsert_node", "node": {"id": "hosted-agent", "type": "smart-agent"}},
+        ], base_revision=0)
+        hosted = self.tool_result(self.call("canvas.list_nodes", {}))
+        implicit = self.tool_result(self.call("canvas.list_nodes", {}, project=""))
+        self.assertFalse(hosted["isError"], hosted)
+        self.assertIn("hosted-agent", hosted["content"][0]["text"])
+        self.assertFalse(implicit["isError"], implicit)
+        self.assertNotIn("hosted-agent", implicit["content"][0]["text"])
+
+    def test_project_binding_and_tool_validation_are_enforced_without_tabs(self):
+        for tool, args, overrides, code, fragment in (
+            ("canvas.list_nodes", {}, {"node": ""}, "INVALID_ARGUMENT", "node is required"),
+            ("canvas.list_nodes", {}, {"turn_id": "forged"}, "INVALID_ARGUMENT", "turn_id cannot be supplied"),
+            ("canvas.list_nodes", {"fields": None}, {}, "INVALID_ARGUMENT", "fields"),
+            ("chat.history", {}, {"headers": {"X-Agent-Project": "other"}}, "PROJECT_MISMATCH", "X-Agent-Project"),
+        ):
+            with self.subTest(tool=tool, overrides=overrides):
+                result = self.tool_result(self.call(tool, args, **overrides))
+                self.assertTrue(result["isError"])
+                self.assertEqual(result["structuredContent"]["code"], code)
+                self.assertIn(fragment, result["structuredContent"]["message"])
+        for tool, args in (("canvas.list_nodes", {}), ("canvas.view_media", {"node_id": "image"}),
+                           ("canvas.search_projects", {"query": "MCP Test"}), ("chat.search", {"query": "absent"})):
+            with self.subTest(tool=tool):
+                result = self.tool_result(self.call(tool, args, project="missing-project"))
+                self.assertTrue(result["isError"])
+                error = result["structuredContent"]
+                self.assertEqual(error["code"], "PROJECT_NOT_FOUND")
+                self.assertIn("?project=", error["hint"])
+                self.assertNotIn("截图", error["hint"])
+                self.assertNotIn("打开", error["hint"])
+
+    def test_hosted_attribution_does_not_bypass_same_origin_checks(self):
+        for headers in ({"origin": "http://evil.example"}, {"host": "10.0.0.5:8124"}):
+            with self.subTest(headers=headers):
+                result = self.call("canvas.list_nodes", {}, headers=headers)
+                self.assertEqual(result.status_code, 403, result.text)
+
+    def test_viewport_still_requires_ready_tab(self):
+        for tool, args in (("viewport.state", {}), ("viewport.zoom", {"level": 1.5})):
+            with self.subTest(tool=tool):
+                result = self.tool_result(self.call(tool, args))
+                self.assertTrue(result["isError"])
+                error = result["structuredContent"]
+                self.assertEqual(error["code"], "SERVER_NOT_READY")
+                self.assertEqual(error["details"]["reason"], "VIEWPORT_NOT_READY")
+                self.assertIn("打开", error["hint"])
+                self.assertNotIn("截图", error["hint"])
+
+    def test_mutators_and_runtime_previews_still_require_tab(self):
+        for tool, args in (
+            ("canvas.create_node", {"type": "smart-prompt"}),
+            ("canvas.batch_prompt_edit", {"apply": False, "edits": [{"node_id": "prompt", "append": "new"}]}),
+            ("canvas.batch_prompt_edit", {"apply": True, "diff_id": "diff-1"}),
+            ("generate.status", {"task_id": "agent_img_missing"}),
+            ("generate.wait", {"task_id": "agent_img_missing"}),
+            ("generate.request_batch", {"plan_id": "plan-1"}),
+            ("generate.stop_batch", {"batch_id": "batch-1"}),
+            ("ops.undo", {"op_id": "op-1"}),
+            ("plan.import_excel", {"attachment_id": "a" * 32}),
+            ("plan.edit_preview", {"plan_id": "plan-1", "ops": [{"task_id": "task-1", "select": True}]}),
+            ("plan.read_preview", {"plan_id": "plan-1", "generation": 1}),
+            ("agent.present", {"action": "show", "kind": "plan", "title": "Plan",
+                               "steps": [{"id": "step-1", "text": "Review"}]}),
+        ):
+            with self.subTest(tool=tool, args=args):
+                result = self.tool_result(self.call(tool, args))
+                self.assertTrue(result["isError"])
+                error = result["structuredContent"]
+                self.assertEqual(error["code"], "INVALID_ARGUMENT")
+                self.assertIn("没有打开的画布标签页", error["message"])
+                self.assertIn("在浏览器中打开该项目", error["hint"])
+                self.assertNotIn("canvas.get_node", error["hint"])
+                self.assertNotIn("截图", error["hint"])
+        self.open_tab()
+        result = self.tool_result(self.call("canvas.create_node", {"type": "smart-prompt"}))
+        self.assertTrue(result["isError"])
+        self.assertIn("hosted write requires an active turn", result["structuredContent"]["message"])
+        self.assertEqual(self.store.canvas(self.project_id)["nodes"], [])
 
 
 class McpToolBehaviorTests(McpTestBase):

@@ -1,5 +1,6 @@
 """A7 layout planning. No canvas writes or confirmation authority live here."""
 from dataclasses import dataclass, field
+import json
 from math import ceil, sqrt
 import re
 
@@ -391,8 +392,18 @@ class LayoutPlanner:
         if len(args["node_ids"]) < minimum:
             raise agent_error(400, "TOO_FEW_NODES", f"At least {minimum} distinct nodes are required",
                               "增加目标节点，或为 distribute 指定 gap。")
+        other_agent_ids = [item["id"] for item in self.plan.result["skipped"] if item["reason"] == "OTHER_AGENT"]
+        if other_agent_ids:
+            ids = json.dumps(other_agent_ids, ensure_ascii=False)
+            self.plan.result["hint"] = (
+                f"以下节点属于其他 Agent，本次批量布局已跳过（OTHER_AGENT）：{ids}。"
+                "请用户在画布上手动对齐；或者仅在用户明确点名具体节点并给出目标坐标时，"
+                "才对这些节点调用 canvas.update_node，每个节点须单独获得用户审批。"
+                "不要自行逐个改坐标来绕过。"
+            )
         if len(cards) < minimum:
             return
+
         def visible_size(node):
             return _size(node, bool(self.memberships.get(node["id"])))
 

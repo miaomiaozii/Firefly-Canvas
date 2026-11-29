@@ -89,6 +89,11 @@
 - 测试：`tests/test_agent_plan_resumable*_475.py`；权威合同见 ADR 0022「#475」，人工应用仍遵循「#482 / #484」。
 - #405 有界预览：`app/routers/api_mcp.py` `_tools_call` 的模型视图与原文本分流；`app/services/agent_plan.py` `compact_preview` / `bounded_preview_read`；真实 MCP/REST 回归 `tests/test_agent_plan_compact_405.py`，契约见 ADR 0022「#405」。
 
+### 托管 Agent 读取与媒体复用（#538）
+
+- `app/routers/api_mcp.py` 的 `_HOSTED_STORE_READ_TOOLS` 仅放行显式项目的无标签页存储读取；新工具不能仅凭不在 `WRITE_TOOLS` 就进白名单。协议/路由回归见 `tests/test_mcp_endpoint.py`；视口就绪合同见 ADR 0022。
+- `app/services/agent_host.py` 的共享提示区分资源库与画布节点，用列表加节点详情核对 `images[].asset_id`；不在写入口去重。媒体导入边界见 `tests/test_agent_media_tools.py`；layout 的 OTHER_AGENT 仍由 `app/services/agent_layout.py` 跳过。
+
 ### 结构化诊断日志（T17 #37）
 
 - 稳定符号：`firefly_diagnostics.py`（`STABLE_LEVELS` 11 个事件名、`emit`、`clear`、`read_events`）。

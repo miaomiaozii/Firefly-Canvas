@@ -94,6 +94,13 @@ SESSION_HEADER = "Mcp-Session-Id"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
+# #538: Codex probes these lists even though the server advertises only tools.
+_EMPTY_LIST_RESULT_KEYS = {
+    "resources/list": "resources",
+    "resources/templates/list": "resourceTemplates",
+    "prompts/list": "prompts",
+}
+
 # A12: this is the synchronous receipt window, not an approval lifetime (ADR 0022).
 CONFIRM_TIMEOUT_SECONDS = 90.0
 
@@ -163,29 +170,21 @@ def _live_open_project_ids() -> list:
 
 
 def resolve_project(explicit_project: str = "") -> str:
-    """Three-level arbitration (ComfyArt api/mcp_commands.py `_target` parity).
-
-    1. `?project=` explicit → the project must have an open canvas tab,
-       otherwise error with "open the project first".
-    2. not explicit + multiple projects open → error asking for `?project=`.
-    3. not explicit + exactly one project open → use it.
-    """
+    """Legacy open-tab arbitration (ADR 0022)."""
     explicit = str(explicit_project or "").strip()
     open_ids = _live_open_project_ids()
     if explicit:
         if explicit not in open_ids:
-            raise ValueError(
-                f"项目 {explicit} 没有打开的画布标签页；请先在浏览器中打开该项目，"
-                f"或改用 ?project= 指定一个已打开的项目。"
-            )
+            raise agent_error(400, "INVALID_ARGUMENT", f"项目 {explicit} 没有打开的画布标签页。",
+                              "在浏览器中打开该项目后重试。")
         return explicit
     if len(open_ids) > 1:
-        raise ValueError(
-            "多个项目同时打开，无法确定目标项目；请在 MCP 端点 URL 中显式指定 ?project=<project_id>。"
-        )
+        raise agent_error(400, "INVALID_ARGUMENT", "多个项目同时打开，无法确定目标项目。",
+                          "在 MCP 端点 URL 中显式指定已打开项目的 ?project=<project_id>。")
     if len(open_ids) == 1:
         return open_ids[0]
-    raise ValueError("没有打开的画布标签页；请先在浏览器中打开一个项目。")
+    raise agent_error(400, "INVALID_ARGUMENT", "没有打开的画布标签页。",
+                      "在浏览器中打开要操作的项目后重试。")
 
 
 async def ensure_external_agent_node(project_id: str, mcp_session_id: str) -> str:
@@ -336,6 +335,13 @@ from app.services import agent_layout  # noqa: E402
 from app.services.agent_tools_manifest import LAYOUT_TOOLS, PLAN_TOOLS, TOOLS, WRITE_TOOLS  # noqa: E402
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
+
+# #538: WRITE_TOOLS only classifies carrier/turn handling, not all side effects.
+# Mixed-mode previews issue capabilities; even generate.status/wait can settle durable tasks.
+_HOSTED_STORE_READ_TOOLS = frozenset({
+    "canvas.list_nodes", "canvas.get_node", "canvas.search_projects", "canvas.view", "canvas.view_media",
+    "media.list", "chat.history", "chat.search", "ops.list",
+})
 
 
 async def _impl_list_nodes(project_id, agent_node_id, args):
@@ -732,6 +738,10 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
     started = time.time()
     slow_timeout = SLOW_TOOL_TIMEOUTS.get(name)
     turn_lease = None
+    explicit_project = str(request.query_params.get("project") or "").strip()
+    caller = request.query_params.get("caller")
+    # caller is attribution, not authentication; the app guards and bindings still apply.
+    hosted_store_read = caller == "hosted" and bool(explicit_project) and name in _HOSTED_STORE_READ_TOOLS
     try:
         if name in ('chat.history', 'chat.search', 'viewport.focus', 'viewport.zoom', 'viewport.state') and not isinstance(args, dict):
             raise agent_error(400, 'INVALID_ARGUMENT', 'Tool arguments must be a JSON object')
@@ -757,9 +767,10 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
             if name == "plan.import_excel":
                 raise file_not_allowed()
             raise ValueError("Expected a JSON object")
-        explicit_project = str(request.query_params.get('project') or '').strip()
-        if name in ('viewport.focus', 'viewport.zoom', 'viewport.state') and explicit_project:
-            # Viewport readiness and project errors belong to the shared core, not legacy open-tab arbitration.
+        if hosted_store_read:
+            project_id = explicit_project
+        elif explicit_project and name in ('viewport.focus', 'viewport.zoom', 'viewport.state'):
+            # Viewport readiness belongs to the shared core, not legacy open-tab arbitration.
             project_id = explicit_project
         else:
             project_id = resolve_project(explicit_project)
@@ -767,8 +778,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
             declared = request.headers.get('X-Agent-Project')
             if declared is not None and declared != project_id:
                 raise agent_error(403, 'PROJECT_MISMATCH', 'X-Agent-Project does not match the requested project',
-                                  '使用当前项目的 X-Agent-Project，不能跨项目读取对话。')
-        caller = request.query_params.get("caller")
+                                  '使用与目标项目一致的 X-Agent-Project。')
         if caller not in (None, "external", "hosted"):
             raise ValueError("caller must be hosted or external when supplied")
         # MCP session and JSON-RPC identifiers are not logical user turns.
@@ -778,15 +788,20 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         node_param = str(request.query_params.get("node") or "")
         if caller == "hosted":
             if not node_param.strip():
-                raise ValueError("node is required for hosted caller")
+                raise agent_error(400, "INVALID_ARGUMENT", "node is required for hosted caller",
+                                  "检查托管 MCP 端点是否包含发起本次调用的 Agent 节点 ?node= 参数。")
             if turn_id is not None:
-                raise ValueError("turn_id cannot be supplied for hosted caller")
+                raise agent_error(400, "INVALID_ARGUMENT", "turn_id cannot be supplied for hosted caller",
+                                  "从托管 MCP 端点移除 turn_id 参数；宿主会绑定当前轮次。")
             if writes:
                 from app.services.agent_host import agent_host_manager
-                # #393: caller is a spoofable attribution label, not authentication.
                 turn_id = agent_host_manager.get_current_turn_id(project_id, node_param)
                 if not turn_id:
-                    raise ValueError("hosted write requires an active turn")
+                    raise agent_error(400, "INVALID_ARGUMENT", "hosted write requires an active turn",
+                                      "请在绑定的 Agent 正在处理用户请求时重新执行写操作。")
+        if hosted_store_read and name in ("canvas.search_projects", "canvas.view_media"):
+            # Search ignores the binding; view_media folds project failures into NODE_NOT_FOUND.
+            _validate_project(project_id)
         if name == 'agent.present':
             owner = ('hosted',) if caller == 'hosted' else ('mcp', request.headers.get(SESSION_HEADER))
             if turn_id is not None and len(turn_id) > 128:
@@ -870,9 +885,11 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
                 retryable=True).detail),
         )
     except HTTPException as exc:
+        detail = agent_error_response_payload(exc)
+        if hosted_store_read and detail["code"] == "PROJECT_NOT_FOUND":
+            detail["hint"] = "确认 MCP 端点的 ?project= 指向有效项目；若 ID 正确，请检查项目文件是否可读。"
         mcp_event_recorder.record({"session": sid, "tool": name, "ok": False, "error": str(exc.detail)})
-        return _rpc_response(200, msg_id, sid,
-                             result=_mcp_error_result(name, agent_error_response_payload(exc)))
+        return _rpc_response(200, msg_id, sid, result=_mcp_error_result(name, detail))
     except (McpToolError, ValueError) as exc:
         mcp_event_recorder.record({"session": sid, "tool": name, "ok": False, "error": str(exc)})
         return _rpc_response(200, msg_id, sid,
@@ -938,6 +955,10 @@ async def mcp_endpoint(request: Request) -> Response:
             if is_notification:
                 return Response(status_code=202, headers={SESSION_HEADER: sid})
             return await _tools_call(payload, msg_id, sid, request)
+        if method in _EMPTY_LIST_RESULT_KEYS:
+            if is_notification:
+                return Response(status_code=202, headers={SESSION_HEADER: sid})
+            return _rpc_response(200, msg_id, sid, result={_EMPTY_LIST_RESULT_KEYS[method]: []})
         if method.startswith("notifications/"):
             return Response(status_code=202, headers={SESSION_HEADER: sid})
         if is_notification:

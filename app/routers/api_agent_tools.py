@@ -2360,17 +2360,21 @@ async def upload_media_args(project_id, args):
     return await upload_media_core(project_id, args.get("file_path"))
 
 
+_MEDIA_UPLOAD_PATH_HINT = (
+    "请让用户将图片放在当前项目目录，或「设置 → 存储」配置的上传（输入）目录、生成（输出）目录或本地上传目录，"
+    "再用 `file_path` 指向图片文件。也可以请用户将图片作为当前聊天的附件发送，再用 `media.upload {attachment_id}` 导入。"
+)
+
+
 async def upload_media_core(project_id: str, file_path: str) -> dict:
     """Import a local media file into the project library (Request-free core).
 
-    #355：只允许读**当前项目目录**（store.root/<project_id>）
-    与用户选定目录（存储设置三目录）下的图片；其他项目的目录也在禁区——
-    跨项目偷读会被拒。越界与不存在返回同一句错误（不泄漏存在性）。
+    #355：不将整个项目库设为允许根，避免跨项目读取。
+    越界与不存在返回同样的错误，不泄漏文件存在性，也不回显路径。
     """
     _validate_project(project_id)
     if not file_path:
-        raise agent_error(400, "INVALID_ARGUMENT", "file_path is required",
-                          "media.upload 需要本地文件路径 file_path。")
+        raise agent_error(400, "INVALID_ARGUMENT", "file_path is required", _MEDIA_UPLOAD_PATH_HINT)
 
     store = _app_main.FIREFLY_PROJECT_STORE
     allowed_roots = []
@@ -2388,19 +2392,15 @@ async def upload_media_core(project_id: str, file_path: str) -> dict:
         except OSError:
             continue
 
-    not_available = f"media file not available: {os.path.basename(str(file_path))}"
+    not_available = "media file not available"
     try:
         source = Path(str(file_path)).resolve()
     except (OSError, ValueError):
-        raise agent_error(404, "ASSET_NOT_FOUND", not_available,
-                          "文件不存在或路径不可读；确认路径在允许目录内后重试。")
+        raise agent_error(404, "ASSET_NOT_FOUND", not_available, _MEDIA_UPLOAD_PATH_HINT)
     if not any(source == root or source.is_relative_to(root) for root in allowed_roots):
-        # 越界：与「不存在」同一句，不区分。
-        raise agent_error(404, "ASSET_NOT_FOUND", not_available,
-                          "路径不在允许目录内；只能导入当前项目目录或用户选定目录里的文件。")
+        raise agent_error(404, "ASSET_NOT_FOUND", not_available, _MEDIA_UPLOAD_PATH_HINT)
     if not source.is_file():
-        raise agent_error(404, "ASSET_NOT_FOUND", not_available,
-                          "文件不存在；检查路径后重试。")
+        raise agent_error(404, "ASSET_NOT_FOUND", not_available, _MEDIA_UPLOAD_PATH_HINT)
     mime = mimetypes.guess_type(source.name)[0] or ""
     if not mime.startswith("image/"):
         raise agent_error(400, "INVALID_ARGUMENT",
@@ -2430,8 +2430,7 @@ async def upload_media_core(project_id: str, file_path: str) -> dict:
                     same_file = os.path.samefile(handle.fileno(), source)
                     resolved = source.resolve()
                     if resolved != source:
-                        raise agent_error(404, "ASSET_NOT_FOUND", not_available,
-                                          "文件不存在或路径不可读；确认路径在允许目录内后重试。")
+                        raise agent_error(404, "ASSET_NOT_FOUND", not_available, _MEDIA_UPLOAD_PATH_HINT)
                     current = source.stat()
                     final = os.fstat(handle.fileno())
                     index = store._load_media_index(project_id)
@@ -2449,8 +2448,7 @@ async def upload_media_core(project_id: str, file_path: str) -> dict:
             def import_checked():
                 with store._lock:
                     if source.resolve() != source:
-                        raise agent_error(404, "ASSET_NOT_FOUND", not_available,
-                                          "文件不存在或路径不可读；确认路径在允许目录内后重试。")
+                        raise agent_error(404, "ASSET_NOT_FOUND", not_available, _MEDIA_UPLOAD_PATH_HINT)
                     # Recheck under the import lock: another importer can win while start is awaited.
                     current_digest = hashlib.sha256()
                     with source.open('rb') as current_handle:
@@ -2464,8 +2462,7 @@ async def upload_media_core(project_id: str, file_path: str) -> dict:
                                   and os.path.samefile(current_handle.fileno(), source)
                                   and source.resolve() == source)
                     if source.resolve() != source:
-                        raise agent_error(404, "ASSET_NOT_FOUND", not_available,
-                                          "文件不存在或路径不可读；确认路径在允许目录内后重试。")
+                        raise agent_error(404, "ASSET_NOT_FOUND", not_available, _MEDIA_UPLOAD_PATH_HINT)
                     existing = store._load_media_index(project_id)['items'].get(current_digest.hexdigest())
                     if (stable_initial and stable and _indexed_media_exists(store, project_id, existing)
                             and not store._merge_media_source(copy.deepcopy(existing), source_info)):

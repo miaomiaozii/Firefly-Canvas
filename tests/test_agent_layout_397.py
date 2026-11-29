@@ -75,6 +75,18 @@ class LayoutTests(unittest.TestCase):
         return self.client.post(f"/api/projects/{self.pid}/ops/undo", json={"op_id": op_id},
                                 headers={"X-Agent-Project": self.pid}).json()
 
+    def operations(self):
+        reply = self.client.get(f"/api/projects/{self.pid}/ops")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return reply.json()["operations"]
+
+    def assert_other_agent_hint(self, result, ids):
+        hint = result.get("hint", "")
+        self.assertIn(json.dumps(ids, ensure_ascii=False), hint)
+        for phrase in ("属于其他 Agent", "在画布上手动对齐", "用户明确点名", "目标坐标",
+                       "canvas.update_node", "单独获得用户审批", "不要自行逐个改坐标来绕过"):
+            self.assertIn(phrase, hint)
+
     def test_main_and_a_plus_row_grid_visible_fit_and_atomic_undo(self):
         edge = {"id": "ab", "from": "a", "to": "b", "kind": "input"}
         # h=140 is the saved placeholder, but the browser enforces a 178px min-height.
@@ -197,6 +209,7 @@ class LayoutTests(unittest.TestCase):
         aligned = self.ok("align", {"node_ids": ids, "edge": "top"}, mcp=True)
         self.assertEqual(aligned["moved"], ["b", "c"])
         self.assertEqual([x["id"] for x in aligned["skipped"]], ["user", "legacy"])
+        self.assertNotIn("hint", aligned)
         self.assertNotIn("op_id", self.ok("align", {"node_ids": ids, "edge": "top"}))
         args = {"node_ids": ids, "axis": "x"}
         self.ok("distribute", args)
@@ -208,6 +221,46 @@ class LayoutTests(unittest.TestCase):
         n = self.nodes()
         self.assertEqual((n["b"]["x"], n["c"]["x"]), (336, 686))
         self.assertEqual(self.request("distribute", {"axis": "x", "node_ids": ["a", "b"]})["code"], "TOO_FEW_NODES")
+
+    def test_distribute_mixed_selection_skips_other_agents_and_preserves_undo(self):
+        self.write(self.card("left", 10, 11), self.card("middle", 400, 22), self.card("right", 1010, 33),
+                   self.card("foreign-z", -100, 44, owner="other"), self.card("foreign-a", 1300, 55, owner="other"),
+                   self.card("manual", 50, 77, owner=None))
+        before = self.nodes()
+        events = self.confirmation()
+        args = {"node_ids": ["foreign-z", "left", "manual", "middle", "right", "foreign-a"], "axis": "x"}
+        result = self.ok("distribute", args, mcp=True)
+        self.assertEqual(result["skipped"], [{"id": "foreign-z", "reason": "OTHER_AGENT"},
+                                             {"id": "manual", "reason": "USER_NODE"},
+                                             {"id": "foreign-a", "reason": "OTHER_AGENT"}])
+        self.assertEqual(result["moved"], ["middle"])
+        self.assertEqual(result["touched_node_ids"], ["middle"])
+        self.assertEqual(self.nodes(), {**before, "middle": {**before["middle"], "x": 510}})
+        self.assertEqual(events, [])
+        op, = self.operations()
+        self.assertEqual((op["op_id"], op["tool"], op["agent_node_id"], op["touched_node_ids"], op["undone"]),
+                         (result["op_id"], "canvas.distribute", "agent", ["middle"], False))
+        self.assertEqual(self.undo(result["op_id"])["reverted"], [result["op_id"]])
+        self.assertEqual(self.nodes(), before)
+        self.assert_other_agent_hint(result, ["foreign-z", "foreign-a"])
+
+    def test_all_other_agent_layout_is_a_noop_without_confirmation_or_undo_step(self):
+        ids = ["foreign-c", "foreign-a", "foreign-b"]
+        self.write(*(self.card(identity, index * 420, index * 30, owner="other")
+                     for index, identity in enumerate(ids)))
+        before = self.canvas()
+        events = self.confirmation()
+        for tool, params, mcp in (("align", {"edge": "top"}, False), ("distribute", {"axis": "x"}, True)):
+            with self.subTest(tool=tool):
+                result = self.ok(tool, {"node_ids": ids, **params}, mcp=mcp)
+                self.assertEqual(result["moved"], [])
+                self.assertEqual(result["skipped"], [{"id": identity, "reason": "OTHER_AGENT"} for identity in ids])
+                self.assertNotIn("op_id", result)
+                self.assertNotIn("touched_node_ids", result)
+                self.assertEqual(self.canvas(), before)
+                self.assertEqual(self.operations(), [])
+                self.assertEqual(events, [])
+                self.assert_other_agent_hint(result, ids)
 
     def confirmation(self, *, approved=True, before_response=None, autonomy="cautious", named=()):
         events = []
@@ -230,22 +283,32 @@ class LayoutTests(unittest.TestCase):
     def test_named_user_confirmation_is_shared_and_other_agent_never_included(self):
         self.write(self.card("a", 0, 50), self.card("manual", 200, 13, owner=""),
                    self.card("other-card", 400, 30, owner="other"))
-        events = self.confirmation()
+        before = self.nodes()
+        events = self.confirmation(named=["other-card"])
         args = {"node_ids": ["a", "manual", "other-card"], "edge": "top", "include_user_nodes": True}
-        aligned = self.ok("align", args, mcp=True)
+        aligned = self.ok("align", args)
         self.assertEqual(aligned["moved"], ["manual"])
-        self.assertEqual([n["id"] for n in events[0]["params"]["nodes"]], ["manual"])
+        self.assertEqual(aligned["skipped"], [{"id": "other-card", "reason": "OTHER_AGENT"}])
+        self.assertEqual(aligned["touched_node_ids"], ["manual"])
+        self.assertEqual(events[0]["params"]["nodes"], [{"id": "manual", "title": "manual",
+                                                       "before": {"x": 200, "y": 13}, "after": {"x": 200, "y": 50}}])
         self.assertEqual(events[0]['target_node_ids'], ['manual'])
         self.assertIn("manual", events[0]["message"])
-        self.assertEqual(self.nodes()["other-card"]["y"], 30)
-        self.assertNotIn("op_id", self.ok("align", args))
+        self.assertEqual(self.nodes(), {**before, "manual": {**before["manual"], "y": 50}})
+        replay = self.ok("align", args, mcp=True)
+        self.assertNotIn("op_id", replay)
         self.assertEqual(len(events), 1)
+        op, = self.operations()
+        self.assertEqual((op["op_id"], op["tool"], op["agent_node_id"], op["turn_id"], op["args"], op["touched_node_ids"]),
+                         (aligned["op_id"], "canvas.align", "agent", "hosted-turn", args, ["manual"]))
         self.assertEqual(self.undo(aligned["op_id"])["status"], "reverted")
-        self.assertEqual(self.nodes()["manual"]["y"], 13)
+        self.assertEqual(self.nodes(), before)
         grouped = self.create("named", ["a", "manual"], include_user_nodes=True)
         self.assertEqual([n["id"] for n in events[1]["params"]["nodes"]], ["manual"])
         self.assertEqual(events[1]['target_node_ids'], ['a', 'manual'])
         self.assertEqual(self.nodes()[grouped["group_id"]]["items"], ["a", "manual"])
+        self.assert_other_agent_hint(aligned, ["other-card"])
+        self.assertEqual(replay.get("hint"), aligned["hint"])
 
     def test_rejection_and_autonomous_named_only(self):
         self.write(self.card("a", 1, 30), self.card("user", 7, 20, owner=None),

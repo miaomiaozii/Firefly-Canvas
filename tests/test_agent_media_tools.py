@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -22,6 +23,15 @@ class AgentMediaToolsTests(unittest.TestCase):
         self.store = ProjectStore(Path(self.temp_dir.name) / "projects", snapshot_delay=0)
         self.previous_store = main.FIREFLY_PROJECT_STORE
         main.FIREFLY_PROJECT_STORE = self.store
+        self.storage_dirs = {
+            key: Path(self.temp_dir.name) / f"configured-{key}" for key in ("upload", "generated", "local")
+        }
+        self.enterContext(patch.multiple(
+            main,
+            OUTPUT_INPUT_DIR=str(self.storage_dirs["upload"]),
+            OUTPUT_OUTPUT_DIR=str(self.storage_dirs["generated"]),
+            LOCAL_UPLOAD_DIR=str(self.storage_dirs["local"]),
+        ))
         self.client = TestClient(main.app, base_url="http://127.0.0.1", headers={"origin": "http://127.0.0.1"})
 
         self.project_id = self.store.create_project("Media Tools Test")["id"]
@@ -69,6 +79,13 @@ class AgentMediaToolsTests(unittest.TestCase):
             json=payload,
         )
 
+    def _assert_upload_path_hint(self, hint):
+        for part in (
+            "file_path", "当前项目目录", "设置 → 存储", "上传（输入）目录", "生成（输出）目录", "本地上传目录",
+            "当前聊天", "附件", "media.upload {attachment_id}",
+        ):
+            self.assertIn(part, hint)
+
     def test_list_media_empty(self):
         """media.list returns empty list for new project."""
         response = self.client.get(
@@ -90,6 +107,16 @@ class AgentMediaToolsTests(unittest.TestCase):
         self.assertIn("media", data)
         self.assertIn("asset_id", data["media"])
 
+    def test_upload_media_from_configured_storage_dirs(self):
+        for key, root in self.storage_dirs.items():
+            with self.subTest(storage=key):
+                root.mkdir()
+                image = root / f"{key}.png"
+                image.write_bytes(self.test_image.read_bytes())
+                response = self._upload({"file_path": str(image)})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertTrue(response.json()["success"])
+
     def test_upload_media_rejects_missing_actor_before_import(self):
         response = self.client.post(
             f"/api/projects/{self.project_id}/media/upload",
@@ -103,26 +130,48 @@ class AgentMediaToolsTests(unittest.TestCase):
         self.assertIn("Agent node identity", detail["message"])
         self.assertEqual(self.store.list_media(self.project_id), [])
 
-    def test_upload_media_file_not_found(self):
-        """media.upload returns 404 for missing file.
+    def test_upload_media_unavailable_paths_give_same_safe_guidance(self):
+        other_name = "Private Other Project"
+        other_id = self.store.create_project(other_name)["id"]
+        outside_dir = Path(self.temp_dir.name) / "private-outside"
+        outside_dir.mkdir()
+        secret_name = "private-image.png"
+        outside = outside_dir / secret_name
+        other_image = self.store.root / other_id / secret_name
+        for image in (outside, other_image):
+            image.write_bytes(self.test_image.read_bytes())
 
-        #355：错误句改为不泄漏存在性的统一措辞（越界/不存在同一句）。
-        """
-        missing_image = Path(self.temp_dir.name) / "missing.png"
-        response = self._upload({"file_path": str(missing_image)})
+        response = self._upload({"file_path": str(outside)})
         self.assertEqual(response.status_code, 404, response.text)
-        # #391：统一形状；#355 不泄漏存在性的语义保留在文案里
         detail = response.json()["detail"]
-        self.assertIn(detail["code"], ("NOT_FOUND", "ASSET_NOT_FOUND"))
+        self.assertEqual(detail["code"], "ASSET_NOT_FOUND")
         self.assertIn("not available", detail["message"])
+        self.assertFalse(detail["retryable"])
+        self._assert_upload_path_hint(detail["hint"])
+        for private in (self.temp_dir.name, outside_dir.name, secret_name, other_name, other_id,
+                        *(root.name for root in self.storage_dirs.values())):
+            self.assertNotIn(private, response.text)
+
+        for case, path in (
+            ("out of bounds and missing", outside_dir / "missing" / secret_name),
+            ("in bounds and missing", self.test_image.with_name(secret_name)),
+            ("other project", other_image),
+            ("not a file", self.test_image.parent),
+            ("invalid path", self.test_image.with_name("\0" + secret_name)),
+        ):
+            with self.subTest(case=case):
+                rejected = self._upload({"file_path": str(path)})
+                self.assertEqual(rejected.status_code, 404, rejected.text)
+                self.assertEqual(rejected.json()["detail"], detail)
+        self.assertEqual(self.store.list_media(self.project_id), [])
 
     def test_upload_media_missing_file_path(self):
-        """media.upload returns 400 when file_path is missing."""
         response = self._upload({})
         self.assertEqual(response.status_code, 400, response.text)
         detail = response.json()["detail"]
         self.assertEqual(detail["code"], "INVALID_ARGUMENT")
-        self.assertIn("file_path", detail["message"] + detail["hint"])
+        self.assertIn("file_path", detail["message"])
+        self._assert_upload_path_hint(detail["hint"])
 
     def test_list_media_after_upload(self):
         """media.list shows uploaded media."""
