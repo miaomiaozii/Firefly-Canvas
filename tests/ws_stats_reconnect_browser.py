@@ -91,7 +91,10 @@ def static_guards() -> list[dict]:
             body += lines[i] + "\n"
             if depth == 0 and i > start:
                 break
-    has_gone_gate = "if(canvasProjectGone)" in body
+    has_gone_gate = all(
+        f'const {name} = () => {{\n        if(stopped || canvasProjectGone) return;' in body
+        for name in ('scheduleReconnect', 'connect')
+    )
     has_1013_stop = "1013" in body and "markCanvasProjectGone()" in body
     has_meta_probe = "/meta" in body and "404" in body
     return [

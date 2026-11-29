@@ -5539,7 +5539,7 @@ function startCanvasMetaPoll(){
     }, 8000);
 }
 function connectAssetLibrarySyncSocket(){
-    if(window.parent && window.parent !== window) return;
+    // A dock canvas is also a project session (#528); viewport readiness remains top-level only (#485).
     const host = window.location.host;
     if(!host) return;
     const protocol = location.protocol === 'https:' ? 'wss' : 'ws';

@@ -340,6 +340,7 @@ ready 表示当前代次尚未提交且无待决应用；awaiting_confirmation �
 
 显式取代上文 #243 遗留的 `VIEWPORT_STATE` 命令缓存及「投递即成功」：`viewport.focus/zoom/state` 沿原 REST/MCP 参数面，经现有项目 stats WebSocket 下发到唯一就绪的顶层画布窗口，不创建新的 Agent、会话或控制 WebSocket。普通 stats、旧页面、项目尚未加载/恢复和内嵌画布不算就绪；同项目多个就绪窗口 fail-closed，错误说明实际窗口数并提示关闭多余窗口。
 
+- #528：对话面板内的画布复用 `/ws/stats` 做项目登记和内容同步，关闭或离开画布时释放登记。该连接不改变上述顶层视口就绪规则。
 - 连接以实际 socket + store + 项目 + 服务端随机代次绑定；client_id 只是既有 stats 身份，不授权路由。校验中的握手先登记但不算就绪，ready_ack 后才收命令；断连、项目关闭/成功回收或页面卸载同时退役该登记，失败回收不撤销现有能力。同一 Store 的目录回收后恢复也必须重新握手，旧异步校验完成不能恢复旧登记。项目库替换即使保留旧目录，也关闭旧传输并要求新连接重新握手，不复用旧库的就绪身份。pending 有界，不队列重放，不转投另一窗口；ACK 必须绑定命令 ID/动作/项目/socket/代次，未知、迟到及重复回执不能完成另一请求。
 - focus 保留 scale，以当前可渲染 DOM 几何对齐 shell 中心；不避让浮层，不改节点坐标、选择、焦点、草稿或停靠状态。停靠 Agent 明确拒绝；未存在目标为 NODE_NOT_FOUND。node_id 不作 CSS 拼接，最大 512 Unicode 码点。zoom 严格接受 JSON number 0.1..8 绝对级别，以 shell 中心世界点为锚，不接受 bool/string/null/非有限值或越界值。
 - focus/zoom 的成功仅来自绘制后的 applied 回执；state 每次新发只读观测并返回真实 x/y/scale，人工拖动、滚轮、minimap、快捷键和视口恢复后读口一致。不把实际 scale 误限制到工具 level 的范围，也不伪造 0/0/1 默认值。

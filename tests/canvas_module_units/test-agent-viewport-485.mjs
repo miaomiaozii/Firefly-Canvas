@@ -286,7 +286,7 @@ async function production({embedded=false, metaStatus=200}={}){
     if(embedded) ctx.parent = {};
     const sockets = [];
     ctx.WebSocket = class {
-        constructor(){ this.readyState = 1; this.sent = []; sockets.push(this); }
+        constructor(url){ this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
         send(text){ this.sent.push(JSON.parse(text)); }
         close(){}
     };
@@ -495,10 +495,19 @@ for(const closure of ['meta404', '1013', 'unload']){
         if(closure !== 'unload') assert.equal(evaluate(p.ctx, 'canvasProjectGone'), true);
     });
 }
-test('embedded production canvas remains outside remote viewport candidacy', async () => {
+test('embedded production canvas syncs the project without becoming a remote viewport candidate', async () => {
     const p = await production({embedded:true});
+    assert.equal(p.sockets.length, 1);
+    const [socket] = p.sockets;
+    const url = new URL(socket.url);
+    assert.equal(url.pathname, '/ws/stats');
+    assert.equal(url.searchParams.get('project_id'), 'project-A');
+    socket.onopen();
     await p.finish();
-    assert.deepEqual(p.sockets, []);
+    socket.onmessage({data:JSON.stringify({type:'canvas_viewport_ready_ack', project_id:'project-A', generation:'unexpected'})});
+    socket.onmessage({data:JSON.stringify({type:'canvas_viewport_command', project_id:'project-A', generation:'unexpected', command_id:'embedded-zoom', command:'zoom', level:8})});
+    p.harness.flushRafs();
+    assert.deepEqual(socket.sent, []);
     assert.equal(evaluate(p.ctx, 'viewport.scale'), 1.25);
 });
 
