@@ -24,6 +24,7 @@ from app.services.agent_ops_context import agent_ops_scope, current_agent_ops_co
 from app.services.agent_confirmation import Origin, _api
 from app.services.canvas_image_refs import ReferenceGraph
 from firefly_projects import ProjectNotFound, ProjectStoreError
+from firefly_withdrawn_refs import withdrawn_assets
 
 TOOLS = frozenset(f'generate.{name}' for name in ('preflight', 'request_batch', 'batch_status', 'stop_batch'))
 TERMINAL = frozenset({'done', 'stopped', 'rejected'})
@@ -149,6 +150,40 @@ class Item:
     id: str = field(default_factory=lambda: 'item-' + uuid4().hex)
 
 
+def _source_inputs(node):
+    return {k: v for k, v in node.items() if k not in {'lastFailure', 'agentStatus'}}
+
+
+def _batch_source_proof(preview, canvas, catalog, presets):
+    # Match the canonical graph and settings inputs without rerunning provider or file validation under the install locks.
+    preview = preview.original or preview
+    try:
+        key = preview.caller.key(canvas)
+        selected, _ = _selection(preview.selector, canvas)
+    except HTTPException:
+        return None
+    graph = ReferenceGraph(canvas, preview.caller.project, catalog)
+    withdrawn = withdrawn_assets(canvas)
+    rows = []
+    for item in preview.items:
+        node = graph.nodes.get(item.node)
+        if node is None:
+            return None
+        incoming = graph._inputs(node)
+        selection = graph.resolve(item.node, track_saved_mentions=True)
+        selection['saved_mention_positions'] = sorted(selection['saved_mention_positions'])
+        assets = {asset for _, asset, _ in graph.image_positions(selection) if asset}
+        legacy = {image.asset_id for image in item.plan.legacy_images}
+        rows.append((_source_inputs(node), [value['id'] for value in incoming], selection,
+                     {asset: catalog[asset] for asset in assets if asset in catalog},
+                     sorted(legacy & withdrawn), _product_task(node, incoming, canvas, presets)))
+    return _digest((key, selected, canvas.get('settings'), rows))
+
+
+def _batch_source_unchanged(preview, proof, presets):
+    return proof is not None and _batch_source_proof(preview, *_snapshot(preview.caller.project), presets) == proof
+
+
 def _resolve(project, node, canvas, catalog, providers, graph, presets, override=None):
     source = graph.nodes.get(node)
     if source is None:
@@ -161,8 +196,7 @@ def _resolve(project, node, canvas, catalog, providers, graph, presets, override
         role == 'product' and asset for _, asset, role in graph.image_positions(selection))
     plan = _api().resolve_generation(project, node, canvas, catalog, saved=canvas, providers=providers,
                                     preflight=True, graph=graph, selection=selection)
-    source_inputs = {k: v for k, v in source.items() if k not in {'lastFailure', 'agentStatus'}}
-    stamp = _digest((source_inputs, [upstream['id'] for upstream in incoming], selection,
+    stamp = _digest((_source_inputs(source), [upstream['id'] for upstream in incoming], selection,
                      plan.payload.model_dump(exclude={'base_revision'}), plan.final_prompt,
                      plan.route.to_dict(), plan.reference_files, product_missing))
     return Item(node, plan, stamp), product_missing
@@ -356,17 +390,22 @@ def _stop_locked(batch, audit=False):
 
 def _read_preview(caller, args, loop, *, original=None, overrides=None, survivors=None, revision=1):
     project = caller.project
-    canvas, catalog = _snapshot(project)
-    source_proof = _digest((canvas, catalog))
-    key = caller.key(canvas)
-    ids, nodes = _selection(args, canvas)
+    saved_canvas, catalog = _snapshot(project)
+    key = caller.key(saved_canvas)
+    ids, nodes = _selection(args, saved_canvas)
     overrides = deepcopy(overrides or {})
     if survivors is not None:
         ids = tuple(item.node for item in survivors)
-    for node in canvas.get('nodes', []):
-        patch = overrides.get(node['id'], {}).get('runSettings')
-        if patch is not None:
-            node['runSettings'], _ = agent_image_settings.merge_patch(node.get('runSettings') or {}, patch)
+    canvas = saved_canvas
+    if overrides:
+        sources = []
+        for node in saved_canvas.get('nodes', []):
+            patch = overrides.get(node['id'], {}).get('runSettings')
+            if patch is not None:
+                settings, _ = agent_image_settings.merge_patch(node.get('runSettings') or {}, patch)
+                node = {**node, 'runSettings': settings}
+            sources.append(node)
+        canvas = {**saved_canvas, 'nodes': sources}
     graph, presets = ReferenceGraph(canvas, project, catalog), _product_presets(canvas)
     items, blockers, warnings, output = [], [], [], []
     used = []
@@ -409,8 +448,8 @@ def _read_preview(caller, args, loop, *, original=None, overrides=None, survivor
     # A blocked request needs no retained execution snapshot.
     preview = Preview(caller, key, loop, args, () if blockers else tuple(items), _digest(providers),
                       tuple(blockers), time.monotonic() + _TTL, prepared,
-                      store=_api()._app_main.FIREFLY_PROJECT_STORE, original=original, overrides=overrides,
-                      source_proof=source_proof)
+                      store=_api()._app_main.FIREFLY_PROJECT_STORE, original=original, overrides=overrides)
+    preview.source_proof = _batch_source_proof(preview, saved_canvas, catalog, presets)
     prepared['snapshot_sha256'] = _snapshot_digest(preview)
     return preview, prepared
 
@@ -444,7 +483,7 @@ def _fresh(preview, item=None, *, capture=False):
             current, missing = _resolve(project, old.node, canvas, catalog, providers, graph, presets)
             if missing or current.stamp != old.stamp:
                 raise ValueError
-        return (providers, _digest((canvas, catalog))) if capture else providers
+        return (providers, _batch_source_proof(preview, canvas, catalog, presets), presets) if capture else providers
     except (HTTPException, OSError, ValueError) as exc:
         raise agent_error(409, 'PREFLIGHT_STALE', 'Generation inputs or provider configuration changed; run preflight again') from exc
 
@@ -863,7 +902,7 @@ async def human_mutate(project, actor, batch_id, body, action):
     if candidate.blockers:
         raise agent_error(409, 'PREFLIGHT_BLOCKED', 'Edited preview has blockers',
                           details={'blockers': list(candidate.blockers)})
-    _, source_proof = await asyncio.to_thread(_fresh, old, capture=True)
+    _, source_proof, presets = await asyncio.to_thread(_fresh, old, capture=True)
     if candidate.source_proof != source_proof or candidate.providers != old.providers:
         raise agent_error(409, 'PREFLIGHT_STALE', 'Candidate was prepared from different inputs or providers')
     if _digest(await asyncio.to_thread(_providers)) != old.providers:
@@ -875,8 +914,7 @@ async def human_mutate(project, actor, batch_id, body, action):
                     or batch.status != 'awaiting_confirmation' or batch.selection_decided
                     or batch.cancelled.is_set() or not batch.origin.valid()):
                 raise agent_error(409, 'CONFIRM_STALE', 'Preview changed during preflight')
-            # Re-preflight does IO without either install lock; this final Store snapshot closes the source CAS window.
-            if _digest(_snapshot(project)) != source_proof:
+            if not _batch_source_unchanged(old, source_proof, presets):
                 raise agent_error(409, 'PREFLIGHT_STALE', 'Source changed after preflight')
             handler = next((h for h in batch.origin.session.confirm_handlers
                             if getattr(h, 'batch_confirm_id', None) == current['confirm_id'] and h.batch_pending()), None)
@@ -903,7 +941,7 @@ async def human_mutate(project, actor, batch_id, body, action):
             saved_old, saved_new = handler.batch_prepare_replace(
                 new_id, params, _gate_message(batch, candidate.prepared['total_images']), revision)
             if (not batch.origin.valid() or batch.cancelled.is_set() or not handler.batch_pending()
-                    or batch.preview is not old or _digest(_snapshot(project)) != source_proof):
+                    or batch.preview is not old or not _batch_source_unchanged(old, source_proof, presets)):
                 raise agent_error(409, 'CONFIRM_STALE', 'Preview origin or inputs ended during audit')
             candidate.batch = batch
             batch.preview = candidate
@@ -975,9 +1013,9 @@ async def _decision(batch, value, items, confirm_id, audit):
     value = _validate_decision(value)
     preview = batch.preview
     _check_actor_binding(preview)
-    source_proof = None
+    source_proof, presets = None, frozenset()
     if value['approved']:
-        _, source_proof = await asyncio.to_thread(_fresh, preview, capture=True)
+        _, source_proof, presets = await asyncio.to_thread(_fresh, preview, capture=True)
         if _digest(await asyncio.to_thread(_providers)) != preview.providers:
             raise agent_error(409, 'PREFLIGHT_STALE', 'Providers changed during decision validation')
     store = _api()._app_main.FIREFLY_PROJECT_STORE
@@ -1001,7 +1039,7 @@ async def _decision(batch, value, items, confirm_id, audit):
                 batch.selection_decided = True
                 batch.claimed_confirm_id = confirm_id
                 return result
-            if _digest(_snapshot(preview.caller.project)) != source_proof:
+            if not _batch_source_unchanged(preview, source_proof, presets):
                 raise agent_error(409, 'PREFLIGHT_STALE', 'Source changed during decision validation')
             selected = value.get('approved_item_ids', [item.id for item in items])
             if not isinstance(selected, list) or any(not isinstance(ident, str) for ident in selected):
@@ -1016,7 +1054,7 @@ async def _decision(batch, value, items, confirm_id, audit):
                       'snapshot_sha256': snapshot, 'approval_sha256': approval}
             audit(result)
             if (not batch.origin.valid() or batch.cancelled.is_set() or batch.preview is not preview
-                    or _digest(_snapshot(preview.caller.project)) != source_proof):
+                    or not _batch_source_unchanged(preview, source_proof, presets)):
                 raise agent_error(409, 'CONFIRM_STALE', 'Batch inputs or origin ended during audit')
             batch.selection_decided = True
             batch.claimed_confirm_id = confirm_id

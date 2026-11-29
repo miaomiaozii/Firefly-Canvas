@@ -3,6 +3,7 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 
 import main
@@ -211,6 +212,80 @@ def provider_io_barrier(fx, monkeypatch, call_number=2, parties=1):
 
     monkeypatch.setattr(main, 'load_api_providers', load)
     return entered, release
+
+
+@pytest.mark.parametrize('action', ['approve', 'edit'])
+def test_unrelated_task_can_finish_during_batch_validation(fx, monkeypatch, action):
+    fx.session.autonomy = 'autonomous'
+    fx.release.clear()
+    status, task = rest(fx, 'trigger', {'node_id': 'b'})
+    assert status == 200 and task.get('task_id'), task
+    first = fx.calls.get(timeout=2)
+    assert first[0] == 'Minimalist art'
+    _, receipt, _ = _transports_start_batch_487(fx, ['a'])
+    old = read_gate(fx, receipt)
+    entered, release = provider_io_barrier(fx, monkeypatch, call_number=2 if action == 'approve' else 3)
+    apply = (lambda: dispatch(fx, 'http', {'confirm_id': old['confirm_id'], 'approved': True})) if action == 'approve' else (
+        lambda: _preview_edit_mutate_487(fx, receipt, old))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(apply)
+        try:
+            assert entered.wait(3), 'must pause outside the install lock after the source snapshot'
+            revision = fx.store.canvas(fx.pid)['revision']
+            fx.release.set()
+            deadline = time.monotonic() + 3
+            while not main.CANVAS_TASKS[task['task_id']].get('agent_settled') and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert main.CANVAS_TASKS[task['task_id']]['agent_settled']
+            assert fx.store.canvas(fx.pid)['revision'] > revision
+            assert fx.store.find_canvas_node(fx.pid, 'b')['agentStatus'] == 'succeeded'
+        finally:
+            release.set()
+            fx.release.set()
+        result = work.result(5)
+    if action == 'edit':
+        assert result.status_code == 200, result.text
+        assert result.json()['preflight']['items'][0]['user_prompt'] == 'Revised body'
+        final = approve_current(fx, receipt)
+    else:
+        assert result[0] == 200, result[1]
+        final = status_until(fx, receipt['batch_id'], lambda row: row['status'] == 'done')
+    assert final['spent'] == fx.calls.qsize() == 1
+    item, = final['items']
+    assert item['node_id'] == 'a' and item['status'] == 'succeeded'
+
+
+@pytest.mark.parametrize('change', ['prompt', 'reference', 'upstream-prompt', 'settings'])
+def test_batch_decision_rejects_source_changes_after_fresh_resolution(fx, monkeypatch, change):
+    if change == 'upstream-prompt':
+        fx.store.apply_mutations(fx.pid, [
+            {'op': 'upsert_node', 'node': {'id': 'upstream', 'type': 'smart-prompt', 'text': 'First'}},
+            {'op': 'upsert_edge', 'edge': {'id': 'prompt-edge', 'from': 'upstream', 'to': 'a', 'kind': 'flow'}},
+        ], base_revision=fx.store.canvas(fx.pid)['revision'])
+    _, receipt, _ = _transports_start_batch_487(fx, ['a'])
+    old = read_gate(fx, receipt)
+    entered, release = provider_io_barrier(fx, monkeypatch, call_number=2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(dispatch, fx, 'http', {'confirm_id': old['confirm_id'], 'approved': True})
+        try:
+            assert entered.wait(3)
+            if change == 'prompt':
+                patch_node(fx, 'a', prompt='Changed')
+            elif change == 'reference':
+                edge = next(edge for edge in fx.store.canvas(fx.pid)['connections'] if edge['id'] == 'e0')
+                fx.store.apply_mutations(fx.pid, [{'op': 'upsert_edge', 'edge': {**edge, 'enabled': False}}],
+                                         base_revision=fx.store.canvas(fx.pid)['revision'])
+            elif change == 'upstream-prompt':
+                patch_node(fx, 'upstream', text='Changed')
+            else:
+                settings = fx.store.find_canvas_node(fx.pid, 'a')['runSettings']
+                patch_node(fx, 'a', runSettings={**settings, 'count': 2})
+        finally:
+            release.set()
+        status, result = work.result(5)
+    assert status == 409 and result['code'] == 'PREFLIGHT_STALE', result
+    assert read_gate(fx, receipt)['confirm_id'] == old['confirm_id']
+    assert fx.calls.empty()
 
 
 def test_two_edits_compete_on_one_preview_cas(fx, monkeypatch):

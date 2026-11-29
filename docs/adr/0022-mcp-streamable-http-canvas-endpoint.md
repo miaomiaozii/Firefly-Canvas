@@ -324,6 +324,7 @@ ready 表示当前代次尚未提交且无待决应用；awaiting_confirmation �
 - 人工接口定位实际 Store/project/原 actor 下的 RAM 对象、现存 Agent 和原 Origin，不要求浏览器冒充 MCP SID，也不创建/恢复/重绑宿主。原 Agent/MCP 工具仍检查完整 caller key 和原 SID，不提供工具参数 human 模式。
 - 只可在初始 `awaiting_confirmation`、尚未决定选择且真实门可操作时 edit/remove。旧 revision/hash、未知/移除项、选择已决定、运行态及对象/来源失效为 `409 CONFIRM_STALE`；请求格式/字段非法为 `400 INVALID_ARGUMENT`；真实重预检 blocker 为 `409 PREFLIGHT_BLOCKED`，原输入/服务商变化为 `409 PREFLIGHT_STALE`。失败不安装部分候选，不把所有错误冒称画布 CAS 冲突。
 - 编辑深拷贝 batch-only overrides，经**同一 canonical resolver 的正文组合边界**重算提示词、参考编号/角色、模型路由、比例/count 和汇总，保留共享参考前缀，不让上游 prompt 吞掉正文覆盖。耗时 IO 不持安装锁，最终按 Store/批次锁序复核原对象身份、输入证明与快照 CAS。
+- 源证明的锁内复核按批次依赖，而不是全项目 revision（#541）：原 Agent 绑定、组选择与顺序、目标输入（不含 `agentStatus` / `lastFailure`）、上游提示词/参考解析、所选媒体目录与旧引用撤回、产品参考约束、画布生成设置仍参与比较。无关节点的任务完成、结果与媒体入库不作废审批；如果新结果改变了本批参考解析，仍属来源变化。锁外原有 provider、参考文件和预检验证不变。
 - **不回写画布节点、连线、revision、runSettings 或人工编辑标记，也不预留回写层**；remove 只移出审批快照，不删除画布节点。有效 no-op 保留 revision/hash/confirm_id 和原期限，不造日志或延寿；真实 edit/remove 递增一次 revision、更新摘要、作废旧门并发布新真实门。原 waiter 以 replaced 结束后继续等新门，不把替换当整批拒绝、不重放旧执行或重复续接。最后一项移除产生空快照、`status:"stopped", reason:"empty_batch"`，confirm_id/token 为 null，不创建可批准的空门。运行后的任务取消仍用既有入口，不能编辑运行队列。
 
 ### 三通道、门级 token 与最薄浏览器迁移
