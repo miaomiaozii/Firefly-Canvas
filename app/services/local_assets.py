@@ -5,13 +5,14 @@ import app.services as _svc  # noqa: E402
 from . import storage as _storage
 from app.core import _local_upload_display_name, _local_upload_folder_node, _local_upload_kind_ext, _local_upload_rel_path  # noqa: E402,F401
 
-def _local_upload_classification_path(filename):
-    return os.path.splitext(os.path.join(_svc._main('LOCAL_UPLOAD_DIR'), filename))[0] + '.classification.json'
+def _local_upload_classification_path(filename, *, upload_root=None):
+    if upload_root is None:
+        upload_root = _svc._main('LOCAL_UPLOAD_DIR')
+    return os.path.splitext(os.path.join(upload_root, filename))[0] + '.classification.json'
 
-def _read_local_upload_classification(filename):
-    path = _local_upload_classification_path(filename)
-    # #374：以前这里 `except Exception: return None` 会把半份文件静默吞掉——分类丢了也没人知道。
-    # read_json 先把坏文件改名 .corrupt-<UTC> 保住字节并记一条诊断，再按缺失处理。
+def _read_local_upload_classification(filename, *, upload_root=None):
+    path = _local_upload_classification_path(filename, upload_root=upload_root)
+    # #374：按缺失处理前，保留损坏的分类数据（.corrupt-<UTC>）和诊断。
     data = firefly_json_io.read_json(path, default=None)
     if data is None:
         return None
@@ -35,11 +36,13 @@ def _local_upload_abs(rel):
         raise HTTPException(status_code=400, detail='非法路径')
     return (rel_path, path)
 
-def _local_upload_caption_path(filename):
-    return os.path.splitext(os.path.join(_svc._main('LOCAL_UPLOAD_DIR'), filename))[0] + '.txt'
+def _local_upload_caption_path(filename, *, upload_root=None):
+    if upload_root is None:
+        upload_root = _svc._main('LOCAL_UPLOAD_DIR')
+    return os.path.splitext(os.path.join(upload_root, filename))[0] + '.txt'
 
-def _read_local_upload_caption(filename):
-    caption_path = _local_upload_caption_path(filename)
+def _read_local_upload_caption(filename, *, upload_root=None):
+    caption_path = _local_upload_caption_path(filename, upload_root=upload_root)
     if not os.path.isfile(caption_path):
         return ('', '')
     try:
@@ -52,8 +55,8 @@ def _read_local_upload_caption(filename):
         return ('', '')
     return (text, os.path.basename(caption_path))
 
-def _local_upload_item(filename):
-    path = os.path.join(_svc._main('LOCAL_UPLOAD_DIR'), filename)
+def _local_upload_item(filename, *, upload_root=None):
+    path = os.path.join(_svc._main('LOCAL_UPLOAD_DIR') if upload_root is None else upload_root, filename)
     rel = _local_upload_rel_path(filename)
     try:
         stat = os.stat(path)
@@ -70,11 +73,12 @@ def _local_upload_item(filename):
                 item['natural_w'], item['natural_h'] = img.size
                 item['width'], item['height'] = img.size
         except Exception:
+            # 无法解析尺寸的原件仍应出现在素材列表中（#348）。
             pass
-        caption, caption_file = _read_local_upload_caption(filename)
+        caption, caption_file = _read_local_upload_caption(filename, upload_root=upload_root)
         item['caption'] = caption
         item['caption_file'] = caption_file
-        classification = _read_local_upload_classification(filename)
+        classification = _read_local_upload_classification(filename, upload_root=upload_root)
         if classification:
             item['classification'] = classification
     return item

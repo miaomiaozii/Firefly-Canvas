@@ -4400,17 +4400,21 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
         log_net_error(f"视频 网络/TLS错误 provider={provider.get('id')} model={payload.model}", exc)
         raise HTTPException(status_code=502, detail=f'请求上游视频接口失败：{exc}') from exc
 
-def copy_project_media_to_global_library(project_id: str, asset_id: str) -> Dict[str, Any]:
-    record = _svc._main('project_store_call')('media_record', project_id, asset_id)
+def copy_project_media_to_global_library(project_id: str, asset_id: str, *, store_call=None, upload_root=None) -> Dict[str, Any]:
+    # A library switch must not change the destination or metadata of an in-flight copy (#518).
+    root = Path(_svc._main('LOCAL_UPLOAD_DIR') if upload_root is None else upload_root)
+    if store_call is None:
+        store_call = _svc._main('project_store_call')
+    record = store_call('media_record', project_id, asset_id)
     kind, extension = _local_upload_kind_ext(str(record.get('name') or record.get('filename') or ''), str(record.get('mime_type') or ''))
     if kind not in {'image', 'video', 'audio'}:
         raise ProjectStoreError('该媒体类型不能保存到全局资源库')
     base = os.path.splitext(os.path.basename(str(record.get('name') or 'project-media')))[0]
     base = re.sub('[^0-9A-Za-z一-鿿._-]+', '_', base).strip('_') or 'project-media'
     filename = f'up_{uuid.uuid4().hex[:12]}_{base[:60]}{extension}'
-    os.makedirs(_svc._main('LOCAL_UPLOAD_DIR'), exist_ok=True)
-    destination = Path(_svc._main('LOCAL_UPLOAD_DIR')) / filename
-    temporary = Path(_svc._main('LOCAL_UPLOAD_DIR')) / f'.{filename}.{uuid.uuid4().hex}.tmp'
+    root.mkdir(parents=True, exist_ok=True)
+    destination = root / filename
+    temporary = root / f'.{filename}.{uuid.uuid4().hex}.tmp'
     try:
         with open(record['path'], 'rb') as source_handle, temporary.open('wb') as destination_handle:
             shutil.copyfileobj(source_handle, destination_handle, length=1024 * 1024)
@@ -4419,7 +4423,7 @@ def copy_project_media_to_global_library(project_id: str, asset_id: str) -> Dict
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
-    return _svc._local_upload_item(filename)
+    return _svc._local_upload_item(filename, upload_root=root)
 
 def smart_group_export_folder(folder: str, group_name: str) -> str:
     text = str(folder or '').strip()

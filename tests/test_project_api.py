@@ -1436,6 +1436,45 @@ class ProjectApiContractTests(unittest.TestCase):
         self.assertEqual({item["kind"] for item in global_items}, {"image", "video", "audio"})
         self.assertTrue(all(Path(global_root, item["file"]).is_file() for item in global_items))
 
+    def test_project_media_copy_describes_original_upload_root_after_switch_during_stream(self):
+        project_id = self.store.create_project('切换资源库期间复制')['id']
+        buffer = io.BytesIO()
+        Image.new('RGB', (19, 11), (21, 94, 117)).save(buffer, format='PNG')
+        content = buffer.getvalue()
+        asset_id = self.store.import_media(project_id, content, 'copy.png', 'image/png')['asset_id']
+        first = Path(self.temp_dir.name) / 'local-a'
+        second = Path(self.temp_dir.name) / 'local-b'
+        second.mkdir()
+        stream = shutil.copyfileobj
+
+        def switch_during_copy(source, destination, length):
+            stream(source, destination, length)
+            main.apply_storage_settings({'local': str(second)})
+
+        with patch.object(main, 'LOCAL_UPLOAD_DIR', str(first)):
+            with patch.object(shutil, 'copyfileobj', side_effect=switch_during_copy) as write:
+                response = self.client.post(f'/api/project-library/{project_id}/media/{asset_id}/copy-to-global')
+            write.assert_called_once()
+            self.assertEqual(write.call_args.kwargs['length'], 1024 * 1024)
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            item = body['item']
+            self.assertEqual(body, {'item': item, 'files': [item], 'count': 1})
+            final_path = first / item['file']
+            self.assertEqual(final_path.read_bytes(), content)
+            self.assertEqual(item['size'], len(content))
+            self.assertEqual(item['created_at'], final_path.stat().st_mtime)
+            self.assertEqual((item['natural_w'], item['natural_h']), (19, 11))
+            self.assertEqual((item['width'], item['height']), (19, 11))
+            self.assertEqual(list(first.iterdir()), [final_path])
+            self.assertEqual(list(second.iterdir()), [])
+            self.assertEqual(self.client.get('/api/local-assets').json()['items'], [])
+
+            main.apply_storage_settings({'local': str(first)})
+            self.assertEqual(self.client.get('/api/local-assets').json()['items'], [item])
+            asset = self.client.get(item['url'])
+            self.assertEqual((asset.status_code, asset.content), (200, content))
+
     def test_http_project_media_preview_uses_live_owner_and_cache_without_serializing_assets(self):
         project_id = self.store.create_project('预览归属')['id']
         assets = [

@@ -55,9 +55,10 @@ from app.project_sessions import project_has_open_session
 from firefly_projects import CleanupDrift, ProjectImageReferenceError
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS, historical_image_retry_hint
 from app.routers import api_image_task_query as _api_image_task_query
-_from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'copy_project_media_to_global_library', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
+_from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
 import app.services as _svc
 from app.services.agents import _has_active_project_conversation
+from app.services.generation import copy_project_media_to_global_library
 from app.services.media import build_project_media_preview, reserve_project_media_import as _reserve_media_import
 from app.services.providers import load_upstream_direct
 from app.services.upstream_http import create_upstream_async_client as _create_upstream_async_client
@@ -2688,31 +2689,14 @@ async def get_project_media_preview(project_id: str, asset_id: str, request: Req
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return FileResponse(path, media_type='image/webp')
 
-def copy_project_media_to_global_library(project_id: str, asset_id: str) -> Dict[str, Any]:
-    record = _app_main.project_store_call('media_record', project_id, asset_id)
-    kind, extension = _local_upload_kind_ext(str(record.get('name') or record.get('filename') or ''), str(record.get('mime_type') or ''))
-    if kind not in {'image', 'video', 'audio'}:
-        raise ProjectStoreError('该媒体类型不能保存到全局资源库')
-    base = os.path.splitext(os.path.basename(str(record.get('name') or 'project-media')))[0]
-    base = re.sub('[^0-9A-Za-z一-鿿._-]+', '_', base).strip('_') or 'project-media'
-    filename = f'up_{uuid.uuid4().hex[:12]}_{base[:60]}{extension}'
-    os.makedirs(_app_main.LOCAL_UPLOAD_DIR, exist_ok=True)
-    destination = Path(_app_main.LOCAL_UPLOAD_DIR) / filename
-    temporary = Path(_app_main.LOCAL_UPLOAD_DIR) / f'.{filename}.{uuid.uuid4().hex}.tmp'
-    try:
-        with open(record['path'], 'rb') as source_handle, temporary.open('wb') as destination_handle:
-            shutil.copyfileobj(source_handle, destination_handle, length=1024 * 1024)
-            destination_handle.flush()
-            os.fsync(destination_handle.fileno())
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return _local_upload_item(filename)
-
 @router.post('/api/project-library/{project_id}/media/{asset_id}/copy-to-global')
-async def copy_project_media_to_global(project_id: str, asset_id: str):
+async def copy_project_media_to_global(project_id: str, asset_id: str, request: Request):
     try:
-        item = await asyncio.to_thread(copy_project_media_to_global_library, project_id, asset_id)
+        store_call, upload_root = request.app.state.project_media_copy_dependencies()
+        item = await asyncio.to_thread(
+            copy_project_media_to_global_library, project_id, asset_id,
+            store_call=store_call, upload_root=upload_root,
+        )
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ProjectStoreError, OSError) as exc:

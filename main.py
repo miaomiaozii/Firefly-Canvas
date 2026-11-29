@@ -1448,6 +1448,7 @@ app.include_router(_r_api_ocr.router)
 from app.routers import api_project_library as _r_api_project_library
 # Resolve live callbacks from the app serving this request, even if another app imported the router first.
 app.state.project_media_preview_dependencies = lambda: (project_store_call, generate_video_preview_image)
+app.state.project_media_copy_dependencies = lambda: (project_store_call, LOCAL_UPLOAD_DIR)
 app.include_router(_r_api_project_library.router)
 from app.routers import api_project_undo as _r_api_project_undo
 app.include_router(_r_api_project_undo.router)
