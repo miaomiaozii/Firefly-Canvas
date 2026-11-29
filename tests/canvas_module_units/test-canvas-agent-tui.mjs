@@ -588,7 +588,7 @@ test('#280 连续失败 8 次触顶：停止自动重连，force 重试清上限
     assert.equal(state().reconnectStopped, false);
 });
 
-test('#280/#533 repeated failures are rendered anew and remain visible during reconnect backoff', () => {
+test('#280/#533 repeated failures remain visible during reconnect backoff without stacking history', () => {
     const { ctx, harness } = loadAgentTuiModule({ open: false });
     const state = () => fromContext(evaluate(ctx, 'getAgentTuiState("n1")'));
     const socket = fn(ctx, 'connectAgentWebSocket')('n1', 'p1');
@@ -599,7 +599,7 @@ test('#280/#533 repeated failures are rendered anew and remain visible during re
     assert.deepEqual(st.messages, [{ role: 'system', text: 'smart.agentRuntimeError · Failed to start agent session' }]);
     evaluate(ctx, 'getAgentTuiState("n1").runtimeIssue.dismissed = true');
     socket.onmessage({ data: JSON.stringify({ type: 'error', message: 'Failed to start agent session' }) });
-    assert.equal(state().messages.length, 2);
+    assert.equal(state().messages.length, 1);
     assert.equal(state().runtimeIssue.dismissed, undefined);
     socket.onclose();
     st = state();
@@ -608,6 +608,31 @@ test('#280/#533 repeated failures are rendered anew and remain visible during re
     const pending = harness.timers.filter(t => !t.fired && !t.cancelled);
     assert.equal(pending.length, 1);
     assert.equal(pending[0].ms, 1000);
+});
+
+test('#280/#533 a different failure reason starts a new history row', () => {
+    const { ctx } = loadAgentTuiModule({ open: false });
+    const socket = fn(ctx, 'connectAgentWebSocket')('n1', 'p1');
+    for (const message of ['Spawn refused', 'Path not found']) {
+        socket.onmessage({ data: JSON.stringify({ type: 'error', message }) });
+    }
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    assert.deepEqual(fromContext(state.messages.map(row => row.text)), [
+        'smart.agentRuntimeError · Spawn refused', 'smart.agentRuntimeError · Path not found',
+    ]);
+});
+
+test('#280/#533 a different kind with the same detail starts a new history row', () => {
+    const { ctx } = loadAgentTuiModule({ open: false });
+    const handle = event => fn(ctx, 'handleAgentEvent')('n1', event);
+    const error = { type: 'error', message: 'Process unavailable' };
+    handle(error);
+    handle({ type: 'session', status: 'stopped', is_running: false });
+    handle(error);
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    assert.deepEqual(fromContext(state.messages.map(row => row.text)), [
+        'smart.agentRuntimeError · Process unavailable', 'smart.agentRuntimeStart · Process unavailable',
+    ]);
 });
 
 test('#533 warning/notice preserves controls; active model failure can Stop without a fake restart', () => {
@@ -3462,6 +3487,25 @@ test('#425 a failed prefetch falls back to normal load and exposes retry if it a
     assert.equal(fetchCalls.length, 2);
     assert.equal(state.historyRetry, 'replay');
     assert.match(state.eventsError, /offline/);
+});
+
+test('#280/#533 history replay and resumed live events deduplicate errors without replacing the live issue', async () => {
+    const error = (seq, message) => ({ seq, event: { type: 'error', message } });
+    const { ctx } = loadAgentTuiModule({ fetchResponse: () => ({ ok: true, json: async () => ({
+        events: [error(1, 'Old failure'), error(2, 'Old failure'), error(3, 'Current failure')],
+        last_seq: 3, has_more: false, cursor: null,
+    }) }) });
+    const handle = event => fn(ctx, 'handleAgentEvent')('n1', event);
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    handle({ type: 'error', message: 'Live issue' });
+    state.projectId = 'p';
+    await fn(ctx, 'replayAgentEvents')('n1', state);
+    assert.equal(state.runtimeIssue.detail, 'Live issue');
+    handle({ ...error(4, 'Current failure').event, seq: 4 });
+    assert.deepEqual(fromContext(state.messages.map(row => row.text)), [
+        'smart.agentRuntimeError · Old failure', 'smart.agentRuntimeError · Current failure',
+    ]);
+    assert.equal(state.runtimeIssue.detail, 'Current failure');
 });
 
 test('#425 initial history requests latest page and buffers live without duplication', async () => {

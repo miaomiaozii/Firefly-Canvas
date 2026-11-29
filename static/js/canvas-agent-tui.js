@@ -34,7 +34,8 @@ function createAgentHostView() {
         confirm: null, pendingConfirms: new Map(), resolvedConfirms: new Set(), shownConfirms: new Set(),
         confirmModalOwner: null, stopPending: false, queuedInputs: new Set(),
         effortState: null, eventsError: '', stopStatusError: '', lastError: '', sessionModel: undefined,
-        runtimeIssue: null, runtimeNotice: null, hostRunning: null, hostBusy: undefined, runtimeRevision: 0, restartPending: false,
+        runtimeIssue: null, runtimeNotice: null, lastHistoryError: null,
+        hostRunning: null, hostBusy: undefined, runtimeRevision: 0, restartPending: false,
         planPreviews: new Map(), batchDrafts: new Map(), batchRecovery: new Map(), retryResolutions: new Set(), batchEditor: null,
     };
 }
@@ -813,13 +814,14 @@ function recordAgentConnectFailure(state, nodeId, projectId) {
 
 function connectAgentWebSocket(nodeId, projectId, options = {}) {
     const state = getAgentTuiState(nodeId);
-    // #318 票 C：存 projectId——session 事件触发的 events 回放需要拼 GET URL。
+    // The session event can trigger history replay as soon as the socket opens (#318).
     state.projectId = projectId;
     if (agentIsReadonly(state)) return null; // History browsing never starts a host.
     if (agentSocketInFlight(state)) {
         return state.socket;
     }
 
+    // #280：失败后按 agentReconnectDelayMs 退避，达到 AGENT_RECONNECT_MAX_ATTEMPTS 后停止自动重连；手动 force 清退避并立即连接。
     const force = Boolean(options && options.force);
     if (force) {
         if (state.reconnectTimer) {
@@ -829,10 +831,8 @@ function connectAgentWebSocket(nodeId, projectId, options = {}) {
         state.retryCount = 0;
         state.reconnectStopped = false;
     } else if (state.reconnectStopped || state.reconnectTimer) {
-        // 已触顶停止，或已有退避在途：不重复建连/排程（渲染重绑定也会走到这里）。
         return null;
     } else if (state.retryCount > 0) {
-        // 有失败记录且无在途定时器（防御路径，正常情况 onclose 已排好）。
         state.status = state.lastError ? 'failed' : 'reconnecting';
         scheduleAgentReconnect(state, nodeId, projectId);
         renderAgentNode(nodeId);
@@ -842,6 +842,7 @@ function connectAgentWebSocket(nodeId, projectId, options = {}) {
     return openAgentWebSocket(nodeId, projectId);
 }
 
+// #280：CONNECTING 和 OPEN 都算连接在途；重复建连会引发重连风暴。
 function agentSocketInFlight(state) {
     return Boolean(state.socket && Number(state.socket.readyState) <= 1);
 }
@@ -1096,6 +1097,7 @@ function replayAgentEvents(nodeId, state) {
             optimistic = state.messages.filter(message => !beforeInitial.has(message)
                 || (message.request_id && message.delivery && message.delivery !== 'accepted'));
             state.messages = [];
+            state.lastHistoryError = null;
             state.toolActivities.clear();
             resetAgentTimeline(state);
             generation = state._timelineGeneration;
@@ -1385,6 +1387,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             state._turnTextMessage = null;
             state._turnFailed = false;
             state._aborted = false;
+            state.lastHistoryError = null;
             if (!state._applyingReplay) { state.hostRunning = true; state.hostBusy = undefined; agentClearRuntimeIssue(state); }
             state.status = 'busy';
             state._turnSeq = (state._turnSeq || 0) + 1;
@@ -1595,6 +1598,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         case 'response':
             break;
         case 'error': {
+            // Spawn failures arrive without assistant content and must remain visible and retryable (#280).
             const detail = agentRuntimeEventDetail(event);
             const level = event.level;
             if (level === 'warning' || level === 'notice') {
@@ -1607,7 +1611,11 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             state._turnFailed = true;
             finalizeAgentStreamingTurn(state);
             agentRecordRuntimeIssue(state, kind, detail);
-            agentAppendMessage(state, { role: 'system', text: [tr(`smart.agentRuntime${kind}`), detail].filter(Boolean).join(' · ') });
+            // #280: reconnect can resend the same failure. Deduplicate history independently of the live banner, including during replay.
+            if (state.lastHistoryError?.kind !== kind || state.lastHistoryError?.detail !== detail) {
+                state.lastHistoryError = { kind, detail };
+                agentAppendMessage(state, { role: 'system', text: [tr(`smart.agentRuntime${kind}`), detail].filter(Boolean).join(' · ') });
+            }
             break;
         }
         default:
@@ -1830,6 +1838,7 @@ function resetAgentSettingsHistory(request) {
     // 回包前有新消息、工具、D2 思考/轮次或缓冲事件时保留新活动。
     if (request.viewEpoch !== state.viewEpoch || request.history !== agentSettingsHistoryFingerprint(state)) return;
     state.messages = [];
+    state.lastHistoryError = null;
     state.toolActivities.clear();
     agentStopBatchRecovery(state);
     state.batchRecovery.clear();
