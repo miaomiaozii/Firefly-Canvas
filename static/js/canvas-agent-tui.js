@@ -2692,6 +2692,7 @@ function agentDismissConfirmModal(state) {
 }
 
 function agentOpenConfirmModal(nodeId, state, confirmation) {
+    // Structured approvals must never fall through to a generic whole-batch modal (#412).
     if (agentHasPreparedBatch(confirmation) || agentIsReadonly(state) || state._applyingReplay || !window.ffDialog?.askDecision
         || state.pendingConfirms.get(confirmation.confirm_id) !== confirmation || confirmation.sending
         || state.shownConfirms.has(confirmation.confirm_id)) return;
@@ -2787,6 +2788,7 @@ function sendAgentVerifiedDecision(nodeId, projectId, state, confirmation, appro
     });
 }
 
+// Independent batch gates coexist; accepting one must not discard another pending card (#487).
 function agentResolveConfirmation(state, confirmId) {
     if (typeof confirmId !== 'string' || !confirmId) return false;
     state.resolvedConfirms.add(confirmId);
@@ -2843,6 +2845,7 @@ function sendAgentConfirm(nodeId, projectId, approved, expected) {
             if (data?.ok !== true || data.confirm_id !== confirmId || data.approved !== approved) throw new Error('确认响应无效');
             if (!owned()) return;
             if (approved && batch) agentTrackBatchRecovery(nodeId, state, confirmation, batch);
+            // A resolution or the following cautious gate can arrive before this receipt.
             if (!current()) return;
             if (batch) state.batchDrafts.delete(batch.id);
             agentResolveConfirmation(state, confirmId);
