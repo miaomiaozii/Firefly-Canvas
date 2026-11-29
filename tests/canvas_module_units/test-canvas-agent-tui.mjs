@@ -1824,7 +1824,7 @@ test('bindAgentNodeControls: confirmed settlement、model/autonomy/branch change
         if (tag === 'div') {
             element.querySelectorAll = selector => {
                 if (selector !== '[data-agent-picker-option]') return [];
-                return Array.from(element.innerHTML.matchAll(/data-agent-picker-option="(\d+)">([^<]+)</g), ([,index,label]) => {
+                return Array.from(element.innerHTML.matchAll(/data-agent-picker-option="(\d+)"><span class="agent-tui-picker-label"><span>([^<]+)</g), ([,index,label]) => {
                     const button = harness.makeElement('button');
                     button.setAttribute('data-agent-picker-option', index);
                     if (label === 'm2') modelOption = button;

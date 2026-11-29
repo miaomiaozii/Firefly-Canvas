@@ -32,8 +32,9 @@ Every exit kills the owned process tree and closes its anonymous Windows job.
 """
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 import ctypes
@@ -426,6 +427,9 @@ def _pi_provider_configs(snapshot: Path) -> dict:
 
 
 _LOCAL_CATALOG_NETWORKS = tuple(ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_catalog_tls_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-catalog-tls")
+_catalog_tls_lock = Lock()
+_catalog_tls_context: Future | None = None
 
 
 def _pi_public_catalog_url(provider: dict, row: dict) -> str | None:
@@ -460,23 +464,44 @@ def _pi_public_catalog_url(provider: dict, row: dict) -> str | None:
     return f"{url.scheme}://{host}:{port}{url.path.rstrip('/')}/models"
 
 
-def _read_local_model_catalog(url: str, deadline: float) -> set[str] | None:
-    budget = min(0.8, deadline - time.monotonic())
+async def _local_catalog_tls_context():
+    # Loading CA roots is synchronous and slow on some Windows hosts. One private
+    # worker keeps it off the probe loop and out of asyncio.run's executor shutdown.
+    global _catalog_tls_context
+    with _catalog_tls_lock:
+        if _catalog_tls_context is None:
+            _catalog_tls_context = _catalog_tls_worker.submit(httpx.create_ssl_context, trust_env=False)
+        future = _catalog_tls_context
+    return await asyncio.shield(asyncio.wrap_future(future))
+
+
+async def _read_local_model_catalog(url: str, expires_at: float) -> set[str] | None:
+    clock = asyncio.get_running_loop().time
+    budget = expires_at - clock()
     if budget <= 0:
         return None
     try:
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=budget) as client:
-            with client.stream("GET", url, headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
-                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
-                    return None
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    body.extend(chunk)
-                    if len(body) > 256 * 1024 or time.monotonic() >= deadline:
+        # HTTPX timeouts cover separate I/O phases, not one wall-clock deadline.
+        async with asyncio.timeout_at(expires_at):
+            # Plain HTTP cannot switch to TLS here: the validated URL is fixed and redirects are off.
+            verify = await _local_catalog_tls_context() if url.startswith("https://") else False
+            if clock() >= expires_at:
+                return None
+            # Keep cookies and connections isolated between catalogs, even on different ports of one host.
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=budget, verify=verify) as client:
+                async with client.stream("GET", url, headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
+                    if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
                         return None
-        data = json.loads(body)
-    except (httpx.HTTPError, ValueError, RecursionError):
-        return None  # Transport or protocol ambiguity is not a model rejection.
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > 256 * 1024 or clock() >= expires_at:
+                            return None
+            data = json.loads(body)
+    except (OSError, httpx.HTTPError, ValueError, RecursionError):
+        return None  # A deadline or protocol failure does not prove a model is missing.
+    if clock() >= expires_at:
+        return None
     if not isinstance(data, dict) or data.get("object") != "list" or any(data.get(k) for k in ("has_more", "next", "nextCursor", "next_cursor")):
         return None
     rows = data.get("data")
@@ -485,6 +510,18 @@ def _read_local_model_catalog(url: str, deadline: float) -> set[str] | None:
     if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in rows):
         return None
     return {row["id"] for row in rows}
+
+
+async def _read_local_model_catalogs(urls: list[str], deadline: float) -> dict[str, set[str] | None]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {}
+    start = asyncio.get_running_loop().time()
+    total_expires = start + remaining
+    # All requests start together and inherit the earlier of the two deadlines.
+    expires_at = min(total_expires, start + 0.8)
+    results = await asyncio.gather(*(_read_local_model_catalog(url, expires_at) for url in urls))
+    return dict(zip(urls, results))
 
 
 def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline: float, requested: str):
@@ -531,11 +568,10 @@ def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline
                 raise _Unavailable("unsupported_model", "Pi did not resolve that exact provider/model ID; select a native directory entry and retry.")
             levels = _efforts(rpc.call("get_available_thinking_levels").get("levels"))
     result["selection"]["efforts"] = levels
-    catalogs: dict[str, set[str] | None] = {}
+    urls = list(dict.fromkeys(url for _, url in models.values() if url))[:4]
     catalog_deadline = min(deadline, time.monotonic() + 1.6)
+    catalogs = asyncio.run(_read_local_model_catalogs(urls, catalog_deadline)) if urls else {}
     for listing, url in models.values():
-        if url and url not in catalogs and len(catalogs) < 4:
-            catalogs[url] = _read_local_model_catalog(url, catalog_deadline)
         catalog = catalogs.get(url) if url else None
         if catalog is not None:
             listed = listing["id"].split("/", 1)[1] in catalog

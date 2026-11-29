@@ -217,8 +217,9 @@ def native(monkeypatch, tmp_path):
     monkeypatch.setattr(cap.os, "set_blocking", lambda fd, blocking: program.nonblocking.append((fd, blocking)))
     if os.name != "nt":
         monkeypatch.setattr(cap.os, "killpg", lambda pid, sig: None)
-    monkeypatch.setattr(cap.time, "monotonic", lambda: program.clock)
-    monkeypatch.setattr(cap.time, "sleep", program.sleep)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(cap, "time", SimpleNamespace(monotonic=lambda: program.clock, sleep=program.sleep))
     monkeypatch.setattr(cap, "_PROBE_TIMEOUT", 0.2)
 
     class FakeJob:
@@ -322,7 +323,7 @@ def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native
     if credential is not None:
         providers['native']['apiKey'] = credential
     path = Path(os.environ['PI_CODING_AGENT_DIR']) / 'models.json'
-    client, seen = httpx.Client, []
+    client, seen = httpx.AsyncClient, []
     def serve(request):
         seen.append((request.method, str(request.url)))
         assert 'authorization' not in request.headers and 'cookie' not in request.headers
@@ -332,7 +333,7 @@ def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native
         if credential is not None:
             assert credential not in wire_metadata
         return httpx.Response(status, json=body, headers={'location':'http://127.0.0.1:8273/v1/models'})
-    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs))
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs))
     with preserve_source(path):
         path.write_text(json.dumps({'providers':providers}), encoding='utf-8')
         result = cap.get_capabilities('pi')
@@ -343,6 +344,83 @@ def test_pi_model_availability_uses_only_matching_public_readonly_catalog(native
             {'available': 'catalog_listed', 'unlisted': 'catalog_missing', 'unverified': 'not_verified'}[state] for state in states]
         assert SECRET not in json.dumps(result)
         assert cap.get_capabilities('pi') == result and len(seen) == 1
+
+
+@pytest.mark.parametrize('stall', ['read', 'tls-context'])
+def test_pi_slow_first_catalog_does_not_starve_healthy_catalog(native, monkeypatch, stall):
+    import asyncio
+    import threading
+    import time
+
+    monkeypatch.setattr(cap, 'time', time)
+    monkeypatch.setattr(cap, '_PROBE_TIMEOUT', 8)
+    stalled_port, healthy_port = 8271, 8272
+    providers = {}
+    slow = {'id': 'slow', 'name': 'Slow'}
+    for group, port, rows in (('stalled', stalled_port, [slow]), ('native', healthy_port, native.pi_models)):
+        scheme = 'https' if stall == 'tls-context' and port == stalled_port else 'http'
+        base = f'{scheme}://127.0.0.1:{port}/v1'
+        providers[group] = {'api': 'openai-completions', 'baseUrl': base, 'models': [{'id': row['id']} for row in rows]}
+        for row in rows:
+            row.update(provider=group, api='openai-completions', baseUrl=base)
+    native.pi_models.insert(0, slow)
+    calls, cancelled = [], []
+    tls_started = threading.Event()
+    tls_release = threading.Event()
+    if stall == 'tls-context':
+        def load_roots(**kwargs):
+            assert kwargs == {'trust_env': False}
+            tls_started.set()
+            tls_release.wait(2.1)
+            return None
+
+        monkeypatch.setattr(cap, '_catalog_tls_context', None)
+        monkeypatch.setattr(httpx, 'create_ssl_context', load_roots)
+
+    def catalog_reply(request):
+        assert request.method == 'GET' and request.url.path == '/v1/models'
+        assert 'authorization' not in request.headers and 'cookie' not in request.headers
+        listed = 'slow' if request.url.port == stalled_port else 'reasoning'
+        return httpx.Response(200, json={'object': 'list', 'data': [{'id': listed}]})
+
+    def blocking_catalog(request):
+        calls.append((request.url.port, time.monotonic()))
+        time.sleep(2.1 if request.url.port == stalled_port else 0.3)
+        return catalog_reply(request)
+
+    async def delayed_catalog(request):
+        calls.append((request.url.port, time.monotonic()))
+        try:
+            await asyncio.sleep(2.1 if request.url.port == stalled_port else 0.3)
+        except asyncio.CancelledError:
+            cancelled.append((request.url.port, time.monotonic()))
+            raise
+        return catalog_reply(request)
+
+    sync, async_client = httpx.Client, httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: sync(transport=httpx.MockTransport(blocking_catalog), **kw))
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: async_client(transport=httpx.MockTransport(delayed_catalog), **kw))
+    path = Path(os.environ['PI_CODING_AGENT_DIR']) / 'models.json'
+    with preserve_source(path):
+        path.write_text(json.dumps({'providers': providers}), encoding='utf-8')
+        try:
+            result = cap.get_capabilities('pi')
+            finished = time.monotonic()
+            assert [(row['id'], row['availability']) for row in result['models']] == [
+                ('stalled/slow', 'unverified'), ('native/reasoning', 'available'), ('native/simple', 'unlisted'),
+            ]
+            if stall == 'read':
+                assert [port for port, _ in calls] == [stalled_port, healthy_port]
+                assert len(cancelled) == 1 and cancelled[0][0] == stalled_port
+                # Allow scheduler jitter; the transport itself stalls past both limits.
+                assert cancelled[0][1] - calls[0][1] < 1.10
+            else:
+                assert tls_started.is_set() and not cap._catalog_tls_context.done()
+                assert [port for port, _ in calls] == [healthy_port]
+                assert not cancelled
+            assert finished - calls[0][1] < 1.60
+        finally:
+            tls_release.set()
 
 
 @pytest.mark.parametrize('case', ['provider-headers', 'metadata-host', 'public-host', 'native-mismatch', 'model-override'])
@@ -366,7 +444,7 @@ def test_pi_catalog_skips_nonmatching_or_unsafe_routes(native, monkeypatch, case
     def forbid_catalog_client(**_kwargs):
         pytest.fail('untrusted catalog must not cause outbound I/O')
 
-    monkeypatch.setattr(httpx, 'Client', forbid_catalog_client)
+    monkeypatch.setattr(httpx, 'AsyncClient', forbid_catalog_client)
     with preserve_source(path):
         path.write_text(json.dumps({'providers': {'native': provider}}), encoding='utf-8')
         result = cap.get_capabilities('pi')
@@ -475,7 +553,7 @@ def test_codex_configured_provider_is_label_only(native, monkeypatch):
     def forbid_catalog_client(**_kwargs):
         pytest.fail("Codex metadata must not cause catalog I/O")
 
-    monkeypatch.setattr(httpx, "Client", forbid_catalog_client)
+    monkeypatch.setattr(httpx, "AsyncClient", forbid_catalog_client)
     result = cap.get_capabilities("codex")
     assert_shape(result, "codex")
     assert {row["provider_name"] for row in result["models"]} == {"Local Lab"}

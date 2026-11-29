@@ -87,7 +87,7 @@ test('follow host shows the default model catalog evidence without blocking the 
         const opening = h.fn('openAgentModelPicker')('a', 'project', 'model', h.anchor);
         h.calls[0].resolve(reply(data)); await opening;
         const picker = h.state.modelPicker;
-        assert.match(picker.menu.innerHTML, new RegExp('跟随宿主<small>' + copy));
+        assert.match(picker.menu.innerHTML, new RegExp('跟随宿主</span></span><small>' + copy));
         const inherited = picker.menu.querySelectorAll('[data-agent-picker-option]')[0];
         assert.ok(!inherited.hasAttribute('disabled'));
         inherited.click();
@@ -120,7 +120,7 @@ test('picker reads on open, applies model with a supported fallback effort and c
     assert.match(h.state.modelPicker.menu.innerHTML, /正在读取/);
     h.calls[0].resolve(reply(cap())); await opening;
     const picker = h.state.modelPicker;
-    assert.match(picker.menu.innerHTML, /A/);
+    assert.match(picker.menu.innerHTML, /aria-checked="true"[^>]*><span class="agent-tui-picker-label"><span>A<\/span><span aria-hidden="true">✓<\/span><\/span>/);
     const applying = h.fn('applyAgentModelPicker')('a', 'project', picker, 'native/b');
     assert.equal(h.state.modelPicker, null);
     h.calls[1].resolve(reply(cap('native/b', ['low']))); await flush();

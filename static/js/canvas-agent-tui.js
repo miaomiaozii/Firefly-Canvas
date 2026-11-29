@@ -2174,7 +2174,8 @@ function renderAgentModelPicker(nodeId, projectId, picker) {
         : options.map((option, i) => {
             const provider = typeof option.provider_name === 'string' ? ` · ${escapeHtml(option.provider_name)}` : '';
             const description = option.availability ? `<small>${escapeHtml(agentModelStatusText(option))}</small>` : '';
-            return `<button type="button" role="menuitemradio" aria-checked="${option.id === selected}" data-agent-picker-option="${i}">${escapeHtml(option.name)}${provider}${description}</button>`;
+            const mark = option.id === selected ? '<span aria-hidden="true">✓</span>' : '';
+            return `<button type="button" role="menuitemradio" aria-checked="${option.id === selected}" data-agent-picker-option="${i}"><span class="agent-tui-picker-label"><span>${escapeHtml(option.name)}${provider}</span>${mark}</span>${description}</button>`;
         }).join('');
     const version = cap?.outdated_cli_version;
     const note = !picker.loading && picker.host === 'codex' && picker.kind === 'model'
