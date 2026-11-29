@@ -1085,7 +1085,8 @@ async def layout_tool_core(project_id: str, owner: str, tool: str, args: dict, *
         def build(canvas):
             nonlocal preview
             if preview.confirm:
-                # Approval covers the exact targets and positions in this snapshot.
+                # Approval covers the exact targets and positions in this snapshot, not a
+                # replan that could introduce newly protected cards or different positions.
                 if approval is not None and approval.publish_result is not None:
                     approval.require_valid(canvas)
                 elif (canvas.get("revision") != snapshot.get("revision") or

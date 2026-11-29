@@ -687,7 +687,10 @@ async def post_agent_node_confirm(
     request: Request,
     x_agent_project: str = Header(default=""),
 ):
-    """Confirmations with scoped IDs cannot recover or start a host."""
+    """Confirmations with scoped IDs cannot recover or start a host.
+
+    Batch decisions retain their full payload (#487); layout decisions settle by ID (#531).
+    """
     try:
         body = await request.json()
     except Exception:
