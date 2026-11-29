@@ -90,6 +90,19 @@ class AgentMediaToolsTests(unittest.TestCase):
         self.assertIn("media", data)
         self.assertIn("asset_id", data["media"])
 
+    def test_upload_media_rejects_missing_actor_before_import(self):
+        response = self.client.post(
+            f"/api/projects/{self.project_id}/media/upload",
+            headers={"X-Agent-Project": self.project_id},
+            json={"file_path": str(self.test_image)},
+        )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        detail = response.json()["detail"]
+        self.assertEqual(detail["code"], "INVALID_ARGUMENT")
+        self.assertIn("Agent node identity", detail["message"])
+        self.assertEqual(self.store.list_media(self.project_id), [])
+
     def test_upload_media_file_not_found(self):
         """media.upload returns 404 for missing file.
 

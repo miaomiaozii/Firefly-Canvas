@@ -180,6 +180,25 @@ test('#401 Pi retry forwards the selector, options and actor to the server gate 
     assert.deepEqual(JSON.parse(call.options.body), args);
 });
 
+for (const [source, args, payload] of [
+    ['file_path', { file_path: 'D:/fixture/test image.png' }, { success: true, asset_id: 'local-media' }],
+    ['attachment_id', { attachment_id: 'conversation-image' }, { success: true, asset_id: 'archived-media' }],
+]) {
+    test(`#527 Pi media.upload (${source}) sends the bound actor exactly once`, async () => {
+        const runner = loadExecutors({ payload });
+        const result = await runner.execute('media.upload', args);
+        assert.equal(runner.calls.length, 1);
+        const [call] = runner.calls;
+        assert.equal(call.url.origin, BASE);
+        assert.equal(call.url.pathname, `/api/projects/${PROJECT}/media/upload`);
+        assert.deepEqual([...call.url.searchParams], [['agent_node_id', AGENT]]);
+        assert.equal(call.options.method, 'POST');
+        assert.equal(call.options.headers['X-Agent-Project'], PROJECT);
+        assert.deepEqual(JSON.parse(call.options.body), args);
+        assert.deepEqual(JSON.parse(result.content[0].text), payload);
+    });
+}
+
 test('#392 list surfaces the shared structured server error without [object Object]', async () => {
     const runner = loadExecutors({ ok: false, payload: { detail: {
         code: 'INVALID_ARGUMENT', message: 'invalid fields', hint: 'use summary', retryable: false,

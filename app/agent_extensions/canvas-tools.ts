@@ -344,7 +344,7 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
         textResult(await callApi(`/api/projects/${PROJECT_ID}/plan/apply${gateQuery()}`, "POST", params)),
 
     "media.upload": async (_toolCallId, params) =>
-        textResult(await callApi(`/api/projects/${PROJECT_ID}/media/upload${params.attachment_id ? gateQuery() : ""}`, "POST", params), true),
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/media/upload${gateQuery()}`, "POST", params), true),
 
     "media.list": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/media/list`, "GET"), true),
