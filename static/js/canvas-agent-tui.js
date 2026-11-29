@@ -1952,9 +1952,14 @@ function renderAgentModelPicker(nodeId, projectId, picker) {
     const options = picker.kind === 'model' ? models : [{ id: '', name: '跟随宿主' },
         ...(cap?.selection.efforts || []).filter(e => e && e.toLowerCase() !== 'ultra').map(e => ({ id: e, name: e }))];
     const selected = picker.kind === 'model' ? picker.model : (picker.effort || '');
-    picker.menu.innerHTML = picker.loading ? '<div role="status">正在读取宿主能力…</div>'
+    const content = picker.loading ? '<div role="status">正在读取宿主能力…</div>'
         : picker.error ? `<div role="alert">${escapeHtml(picker.error)} <button type="button" data-agent-picker-retry>重试</button></div>`
         : options.map((option, i) => `<button type="button" role="menuitemradio" aria-checked="${option.id === selected}" data-agent-picker-option="${i}">${escapeHtml(option.name)}</button>`).join('');
+    const version = cap?.outdated_cli_version;
+    const note = !picker.loading && picker.host === 'codex' && picker.kind === 'model'
+        && typeof version === 'string' && /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/.test(version)
+        ? `<div role="note" class="agent-tui-model-picker-note">${escapeHtml(tr('smart.agentCodexCliOutdated').replace('{version}', version))}</div>` : '';
+    picker.menu.innerHTML = content + note;
     picker.menu.querySelector('[data-agent-picker-retry]')?.addEventListener('click', () => loadAgentPickerCapabilities(nodeId, projectId, picker));
     picker.menu.querySelectorAll('[data-agent-picker-option]').forEach(button => button.addEventListener('click', () => {
         applyAgentModelPicker(nodeId, projectId, picker, options[Number(button.getAttribute('data-agent-picker-option'))].id);

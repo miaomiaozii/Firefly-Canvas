@@ -77,6 +77,34 @@ for (const [name, current, supported, expected] of [
     });
 }
 
+test('#530 Codex outdated CLI notice is a non-selectable model picker footer', async () => {
+    const h = setup();
+    const translations = {};
+    h.ctx.window.StudioI18n = {
+        register: entries => Object.assign(translations, entries),
+        t: key => translations[key]?.zh ?? key,
+    };
+    evaluate(h.ctx, readFileSync(new URL('../../static/js/i18n/smart-canvas.js', import.meta.url), 'utf8'));
+    h.node.agentCli = 'codex';
+    h.state.activeHost = h.state.viewHost = 'codex';
+    h.node.agentHostSettings = { codex: { model: 'native/a', effort: 'high' } };
+    const response = { ...cap(), host: 'codex', outdated_cli_version: '0.162.0' };
+    let opening = h.fn('openAgentModelPicker')('a', 'project', 'model', h.anchor);
+    h.calls.at(-1).resolve(reply(response)); await opening;
+    const menu = h.state.modelPicker.menu;
+    assert.match(menu.innerHTML, /<\/button><[^>]+>Codex CLI 0\.162\.0 较旧，可能缺少新模型<\/[^>]+>$/);
+    assert.equal(menu.querySelectorAll('button').length, 3);
+
+    opening = h.fn('openAgentModelPicker')('a', 'project', 'effort', h.anchor);
+    h.calls.at(-1).resolve(reply(response)); await opening;
+    assert.doesNotMatch(h.state.modelPicker.menu.innerHTML, /可能缺少新模型/);
+    assert.equal(h.state.modelPicker.menu.querySelectorAll('button').length, 3);
+
+    opening = h.fn('openAgentModelPicker')('a', 'project', 'model', h.anchor);
+    h.calls.at(-1).resolve(reply({ ...response, outdated_cli_version: '<script>' })); await opening;
+    assert.doesNotMatch(h.state.modelPicker.menu.innerHTML, /可能缺少新模型|<script>/);
+});
+
 test('model switch preserves null effort without looking up or inventing a level', async () => {
     const h = setup(); h.node.agentHostSettings.pi.effort = null;
     const opening = h.fn('openAgentModelPicker')('a', 'project', 'model', h.anchor);

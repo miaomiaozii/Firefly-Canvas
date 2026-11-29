@@ -1030,6 +1030,7 @@
         "smart.agentRefPending": { zh: "等待接收确认…", en: "Waiting for input receipt…" },
         "smart.agentRefConfirmed": { zh: "此前未确认的输入现已获接收确认。", en: "The previously unconfirmed input has now been accepted." },
         "smart.agentRefFailed": { zh: "接收未确认：{error}", en: "Input not confirmed: {error}" },
+        "smart.agentCodexCliOutdated": { zh: "Codex CLI {version} 较旧，可能缺少新模型", en: "Codex CLI {version} is outdated and may be missing new models." },
         "smart.agentRefUnconfirmed": { zh: "未收到接收确认，可能已送达；请检查历史后再试。", en: "No receipt; this input may have arrived. Check history before retrying." },
         "smart.agentRefInvalidReceipt": { zh: "接收回执不匹配，请检查历史后再试。", en: "Input receipt did not match; check history before retrying." },
         "smart.agentRefImage": { zh: "图片节点", en: "Image node" },

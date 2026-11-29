@@ -1,7 +1,8 @@
 """Native model metadata, not account-callability or runtime-setting ACKs (#421/#424).
 
-get_capabilities(host, model='') returns exactly host/status/models/defaults/
-selection/error. Model IDs are native execution IDs (Pi: provider/id). An empty
+get_capabilities(host, model='') returns host/status/models/defaults/selection/error,
+plus outdated_cli_version only when a Codex cache was made by a newer CLI.
+Model IDs are native execution IDs (Pi: provider/id). An empty
 model follows the native host default; defaults always describe that host, not
 the queried model. Effort options come only from the selected model's native
 metadata; ultra is hidden, including defaults. Null defaults are never replaced
@@ -445,6 +446,32 @@ def _pi_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline
     result["selection"]["efforts"] = levels
 
 
+_CODEX_PROBE_CLIENT = "firefly-capabilities"
+_STABLE_VERSION = r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}"
+
+
+def _codex_cache_version_notice(snapshot: Path, user_agent: object) -> str | None:
+    # Use the probed process identity and the pre-launch snapshot: the child can
+    # refresh its own cache, and a second CLI lookup need not resolve the same binary.
+    if not isinstance(user_agent, str):
+        return None
+    reported = re.match(rf"{_CODEX_PROBE_CLIENT}/({_STABLE_VERSION})(?= |$)", user_agent)
+    if not reported:
+        return None
+    try:
+        cache = json.loads((snapshot / "models_cache.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        # Staleness is advisory; a malformed cache cannot block discovery.
+        return None
+    version = cache.get("client_version") if isinstance(cache, dict) else None
+    if not isinstance(version, str) or not re.fullmatch(_STABLE_VERSION, version):
+        return None
+    current = reported[1]
+    if tuple(map(int, version.split("."))) > tuple(map(int, current.split("."))):
+        return current
+    return None
+
+
 def _codex_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadline: float, requested: str):
     folder = root / "default"
     env = _environment("codex", folder, snapshot)
@@ -455,7 +482,9 @@ def _codex_probe(result: dict, cli: list[str], root: Path, snapshot: Path, deadl
     argv = [*cli, *[arg for value in overrides for arg in ("-c", value)], "app-server", "--stdio"]
     rows = []
     with _native_rpc(argv, env, folder / "work", deadline, "codex") as rpc:
-        rpc.call("initialize", {"clientInfo": {"name": "firefly-capabilities", "version": "1"}})
+        initialized = rpc.call("initialize", {"clientInfo": {"name": _CODEX_PROBE_CLIENT, "version": "1"}})
+        if warning := _codex_cache_version_notice(snapshot, initialized.get("userAgent")):
+            result["outdated_cli_version"] = warning
         rpc.send({"method": "initialized", "params": {}})
         config = rpc.call("config/read", {"includeLayers": False}).get("config")
         if not isinstance(config, dict):

@@ -4036,6 +4036,7 @@ button.prompt-flow-context-image { cursor:pointer; }
 .agent-tui-model-picker [role="menuitemradio"]:is(:hover, :focus-visible) { background:var(--raised); }
 .agent-tui-model-picker [aria-checked="true"]::after { content:'✓'; float:right; }
 .agent-tui-model-picker [role="alert"] { color:var(--danger); }
+.agent-tui-model-picker-note { padding:6px 8px; font-size:12px; }
 .agent-tui-model-picker [data-agent-picker-retry] { border:0; background:var(--transparent); color:inherit; text-decoration:underline; }
 .agent-tui-parameter-hint,
 .agent-tui-readonly-banner {

@@ -336,6 +336,41 @@ def test_pi_only_actual_supported_values_not_global_enum(native):
     assert "xhigh" not in result["selection"]["efforts"]
 
 
+@pytest.mark.parametrize(("user_agent", "cache_json", "warning"), [
+    ("firefly-capabilities/0.162.0 (Windows)", '{"client_version":"0.171.0"}', "0.162.0"),
+    ("firefly-capabilities/0.9.9 (Windows)", '{"client_version":"0.10.0"}', "0.9.9"),
+    ("firefly-capabilities/0.172.0 (Windows)", '{"client_version":"0.171.0"}', None),
+    ("firefly-capabilities/0.171.0 (Windows)", '{"client_version":"0.171.0"}', None),
+    ("other/0.162.0 (Windows)", '{"client_version":"0.171.0"}', None),
+    ("firefly-capabilities/0.162.0 (Windows)", '{"client_version":"0.171.0-beta.1"}', None),
+    ("firefly-capabilities/0.162.0 (Windows)", '{"client_version":[0,171,0]}', None),
+    ("firefly-capabilities/0.162.0 (Windows)", '{invalid json', None),
+    ("firefly-capabilities/0.162.0 (Windows)", None, None),
+])
+def test_codex_outdated_cli_notice_does_not_change_capabilities(native, user_agent, cache_json, warning):
+    program = native
+    cache = Path(os.environ["CODEX_HOME"]) / "models_cache.json"
+
+    def initialize(process, frame):
+        if frame.get("method") != "initialize":
+            return False
+        process.emit({"id": frame["id"], "result": {"userAgent": user_agent}})
+        return True
+
+    program.hook = initialize
+    with preserve_source(cache):
+        if cache_json is None:
+            cache.unlink()
+        else:
+            cache.write_text(cache_json, encoding="utf-8")
+        result = cap.get_capabilities("codex")
+    assert result["status"] == "available"
+    assert result["error"] is None
+    assert [model["id"] for model in result["models"]] == ["reasoning", "simple"]
+    assert result["selection"]["efforts"] == ["low", "high"]
+    assert result.get("outdated_cli_version") == warning
+
+
 def test_codex_native_directory_not_config_echo_and_pagination(native):
     native.pages = [{"data": [codex_row()], "nextCursor": "1"},
                     {"data": [codex_row("simple", levels=("none",), default="none", is_default=False), codex_row("hidden", hidden=True)], "nextCursor": None}]
