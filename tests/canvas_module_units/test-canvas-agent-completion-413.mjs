@@ -20,7 +20,9 @@ function setup() {
     ctx.imageLayout = () => ({});
     ctx.centerViewportOnWorldPoint = () => { throw new Error('must not pan'); };
     ctx.render = () => {};
-    loadModules(ctx, ['canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'canvas-agent-activity.js', 'canvas-agent-completion.js', 'canvas-agent-tui.js']);
+    loadModules(ctx, ['i18n-core.js', 'canvas-node-types.js', 'canvas-core.js', 'canvas-state.js',
+        'canvas-agent-activity.js', 'canvas-agent-completion.js', 'canvas-agent-tui.js']);
+    for (const bundle of ['common', 'smart-canvas']) evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n', `${bundle}.js`), 'utf8'));
     evaluate(ctx, `canvasId='project1'; canvas={project_id:'project1'}; canvasState.nodes = [{id:'agent1',type:'smart-agent',agentCli:'pi'}, {id:'user1',type:'smart-prompt',text:'user unrelated'}];`);
     const state = ctx.getAgentTuiState('agent1');
     state.projectId = 'project1';
@@ -52,14 +54,18 @@ function sectionFixture(f, card = f.card()) {
     refresh.setAttribute('data-completion-refresh', '');
     const group = harness.makeElement('details'); group.setAttribute('data-completion-group', 'prompts');
     const row = harness.makeElement(); row.setAttribute('data-completion-op', card.operations[0]?.op_id || 'op1');
+    const details = harness.makeElement(), disclosure = harness.makeElement('button');
+    details.hidden = true;
     row.getBoundingClientRect = () => ({top:150});
     body.scrollTop = 10; body.getBoundingClientRect = () => ({top:100});
+    section.querySelector = selector => selector === '[data-completion-disclosure]' ? disclosure
+        : selector === '[data-completion-body]' ? details : null;
     section.querySelectorAll = selector => selector === '[data-completion-group]' ? [group]
         : selector === '[data-completion-op]' ? [row] : [op, turn, refresh];
     root.querySelectorAll = () => [section];
     root.querySelector = selector => selector === '[data-agent-tui-body]' ? body : null;
     const click = el => el.dispatchEvent({type:'click', stopPropagation(){}, preventDefault(){}});
-    return {root, section, body, op, turn, refresh, group, row, click};
+    return {root, section, body, op, turn, refresh, group, row, details, disclosure, click};
 }
 
 test('presentation and completion share one operation identity without a second undo executor', async () => {
@@ -192,20 +198,71 @@ test('legacy/null completion never infers a turn from user_prompt, native turn, 
     f.state.queuedInputs.add('queue'); f.end(null, {seq:99,native_turn_id:'native'}); await flush();
     assert.equal(f.card().turnId, null); assert.equal(f.calls.length, 0);
     const html = f.api.html(f.card(), f.state);
-    assert.match(html, /旧历史缺少真实逻辑轮/); assert.doesNotMatch(html, /data-completion-turn|data-completion-undo/);
+    assert.match(html, /旧历史缺少真实逻辑轮/);
+    assert.doesNotMatch(html, /<p|data-completion-(?:turn|undo|refresh|body)/);
 });
 
 test('empty, capped and foreign logs never assert no changes or full-turn undoability', async () => {
     const f = setup(); f.ops([]); f.end(); await flush();
-    assert.match(f.api.html(f.card(), f.state), /不能证明没有改动/);
+    assert.match(f.api.html(f.card(), f.state), /本轮没有记录到画布改动/);
     await f.api.undo('agent1', f.state, f.card(), null); assert.equal(f.dialogs.length, 0);
     f.ops(Array.from({length:1000}, (_, i) => operation(`op${i}`, []))); f.end(); await flush();
     assert.equal(f.card().capped, true); assert.match(f.api.html(f.card(), f.state), /1000 条读取上限/);
+    assert.doesNotMatch(f.api.html(f.card(), f.state), /data-completion-turn/);
     await f.api.undo('agent1', f.state, f.card(), null); assert.equal(f.dialogs.length, 0);
+    f.ops([operation('foreign', [], {agent_node_id:'another'})]); f.end(); await flush();
+    const partial = f.api.html(f.card(), f.state);
+    assert.match(partial, /已读取 0 项改动（部分日志）/);
+    assert.match(partial, /日志含其他 Agent 或轮次/);
+    assert.doesNotMatch(partial, /本轮没有记录到画布改动|data-completion-turn/);
     f.ops([operation(), operation('foreign', [], {agent_node_id:'another'}), operation('wrongturn', [], {turn_id:null})]);
     f.end(); await flush(); assert.equal(f.card().operations.length, 1); assert.equal(f.card().foreign, true);
     await f.api.undo('agent1', f.state, f.card(), 'foreign');
     await f.api.undo('agent1', f.state, f.card(), null); assert.equal(f.dialogs.length, 0);
+});
+
+test('no-op completion has only the muted receipt line and an accessible refresh icon', async () => {
+    const f = setup(); f.ops([]); f.end(); await flush();
+    const html = f.api.html(f.card(), f.state);
+    assert.match(html, /本轮没有记录到画布改动/);
+    assert.match(html, /data-completion-refresh[^>]+aria-label="刷新记录"[^>]*><svg/);
+    assert.doesNotMatch(html, /<p|<header|<details|data-completion-body|data-completion-turn|data-completion-disclosure/);
+});
+
+test('three operations start collapsed and refresh preserves the card and group disclosures', async () => {
+    const f = setup(); f.ops([operation(), operation('op2'), operation('op3')]); f.end(); await flush();
+    const card = f.card(), html = () => f.api.html(card, f.state);
+    assert.match(html(), /改动 3 项/);
+    assert.match(html(), /data-completion-disclosure[^>]*aria-expanded="false"/);
+    assert.match(html(), /data-completion-body hidden/);
+    const ui = sectionFixture(f);
+    f.api.bind(ui.root, 'agent1', f.state);
+    ui.click(ui.disclosure);
+    assert.match(html(), /data-completion-disclosure[^>]*aria-expanded="true"/);
+    assert.equal(ui.details.hidden, false);
+    ui.group.open = true; ui.group.dispatchEvent({type:'toggle'});
+    ui.click(ui.refresh); await flush();
+    assert.equal(f.card(), card);
+    assert.match(html(), /data-completion-group="prompts" open/);
+    assert.match(html(), /data-completion-disclosure[^>]*aria-expanded="true"/);
+    ui.click(ui.disclosure);
+    assert.match(html(), /data-completion-body hidden/);
+    assert.equal(ui.details.hidden, true);
+    assert.ok(f.calls.every(call => !call.options));
+});
+
+test('completion rows and disclosures use the shipped translation catalog', async () => {
+    const f = setup(), english = f.ctx.StudioI18n.entries().en;
+    f.ctx.StudioI18n.t = key => english[key] || key;
+    f.ops([]); f.end(); await flush();
+    const html = () => f.api.html(f.card(), f.state);
+    assert.match(html(), /No canvas changes recorded this turn/);
+    assert.match(html(), /aria-label="Refresh log"/);
+    f.ops([operation()]); await f.api.load('agent1', f.state, f.card());
+    assert.match(html(), /Changes: 1/);
+    assert.match(html(), /Undo turn/);
+    assert.match(html(), /Undo operation and all descendants/);
+    assert.doesNotMatch(html(), /smart\.agentCompletion/);
 });
 
 test('unmatched/duplicate delta identities and failing GET are unavailable, not empty success', async () => {
@@ -413,7 +470,9 @@ test('marker reveal verifies project/op/turn/actual target, expands record and s
     f.api.reveal({...detail,project_id:'other'}); f.api.bind(ui.root,'agent1',f.state); assert.equal(ui.body.scrollTop,10);
     f.api.reveal({...detail,node_id:'user1'}); assert.equal(f.card().expanded.size,0);
     for (const listener of f.harness.windowListeners.get('studio-canvas-agent-diff-reveal')) listener({detail});
-    assert.ok(f.card().expanded.has('prompts')); f.api.bind(ui.root,'agent1',f.state); assert.equal(ui.body.scrollTop,60);
+    assert.ok(f.card().expanded.has('prompts'));
+    assert.match(f.api.html(f.card(), f.state), /data-completion-disclosure[^>]*aria-expanded="true"/);
+    f.api.bind(ui.root,'agent1',f.state); assert.equal(ui.body.scrollTop,60);
     assert.equal(f.calls.length,1); assert.equal(f.reloads.length,0);
     ui.group.open = true; ui.group.dispatchEvent({type:'toggle'});
     const before = JSON.stringify(f.api.fingerprint(f.card()));

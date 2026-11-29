@@ -16,8 +16,15 @@ var canvasAgentCompletion = (function () {
     const loads = new WeakMap();
     /** @type {{nodeId: string, opId: string, turnId: string | null, current: () => boolean} | null} */
     let revealTarget = null;
-    const labels = {added: '新增节点', frames: '新增组框', prompts: '改提示词', moves: '移动', generation: '生成状态节点', other: '其他改动'};
-    const generatedMediaNotice = '撤销生成节点时，媒体保留在资源库和历史里，不进入 7 天回收区。';
+    const labels = {added: 'Added', frames: 'Frames', prompts: 'Prompts', moves: 'Moves', generation: 'Generation', other: 'Other'};
+
+    /** @param {string} name @param {Record<string, string | number>} [values] */
+    function t(name, values) {
+        const key = `smart.agentCompletion${name}`;
+        const localWindow = /** @type {Window & {StudioI18n?: {t: (key: string) => string}}} */ (window);
+        const text = localWindow.StudioI18n?.t(key) ?? key;
+        return values ? text.replace(/\{(\w+)\}/g, (match, slot) => String(values[slot] ?? match)) : text;
+    }
 
     /** @param {unknown} value */
     function safe(value) {
@@ -26,9 +33,9 @@ var canvasAgentCompletion = (function () {
     /** @param {unknown} value @returns {string | null} */
     function identity(value) { return typeof value === 'string' && value.trim() ? value : null; }
     /** @param {any} value */
-    function display(value) { return typeof value === 'string' ? value : JSON.stringify(value) ?? '（无值）'; }
+    function display(value) { return typeof value === 'string' ? value : JSON.stringify(value) ?? t('NoValue'); }
     /** @param {AgentDiffState} state */
-    function stateText(state) { return state.present ? display(state.value) : '（不存在）'; }
+    function stateText(state) { return state.present ? display(state.value) : t('Absent'); }
 
     /** @param {string} before @param {string} after */
     function inlineDiff(before, after) {
@@ -48,17 +55,17 @@ var canvasAgentCompletion = (function () {
         const valid = (/** @type {any} */ entry, /** @type {string} */ side) => entry && typeof entry.entity === 'string'
             && identity(entry.id) && Array.isArray(entry.path) && entry.path.every((/** @type {any} */ p) => typeof p === 'string')
             && entry[side] && typeof entry[side].present === 'boolean';
-        if (!Array.isArray(operation.before) || !Array.isArray(operation.after)) throw new Error('日志差异不可读取');
+        if (!Array.isArray(operation.before) || !Array.isArray(operation.after)) throw new Error(t('InvalidDiff'));
         const after = new Map(operation.after.map(entry => {
-            if (!valid(entry, 'after')) throw new Error('日志差异不可读取');
+            if (!valid(entry, 'after')) throw new Error(t('InvalidDiff'));
             return [key(entry), entry];
         }));
-        if (after.size !== operation.after.length || operation.before.length !== after.size) throw new Error('日志差异不完整');
+        if (after.size !== operation.after.length || operation.before.length !== after.size) throw new Error(t('IncompleteDiff'));
         const seen = new Set();
         return operation.before.map(entry => {
-            if (!valid(entry, 'before')) throw new Error('日志差异不可读取');
+            if (!valid(entry, 'before')) throw new Error(t('InvalidDiff'));
             const id = key(entry), next = after.get(id);
-            if (!next || seen.has(id)) throw new Error('日志差异不完整');
+            if (!next || seen.has(id)) throw new Error(t('IncompleteDiff'));
             seen.add(id);
             return {entity: entry.entity, id: entry.id, path: entry.path, before: entry.before, after: next.after};
         });
@@ -126,13 +133,13 @@ var canvasAgentCompletion = (function () {
             const response = await fetch(`/api/projects/${encodeURIComponent(context.project)}/ops?turn_id=${encodeURIComponent(card.turnId)}&limit=1000`);
             const data = await response.json();
             if (!context.current() || request !== card.request) return;
-            if (!response.ok || !Array.isArray(data.operations)) throw new Error('无法读取保留的操作日志');
+            if (!response.ok || !Array.isArray(data.operations)) throw new Error(t('ReadFailed'));
             card.capped = data.operations.length >= 1000;
             card.foreign = data.operations.some((/** @type {AgentDiffOperation} */ op) => op.agent_node_id !== nodeId || op.turn_id !== card.turnId);
             card.operations = data.operations.filter((/** @type {AgentDiffOperation} */ op) => op.agent_node_id === nodeId && op.turn_id === card.turnId);
-            if (new Set(card.operations.map(op => op.op_id)).size !== card.operations.length) throw new Error('操作身份重复');
+            if (new Set(card.operations.map(op => op.op_id)).size !== card.operations.length) throw new Error(t('DuplicateOperation'));
             for (const op of card.operations) {
-                if (!identity(op.op_id) || !Array.isArray(op.irreversible_effects) || typeof op.undone !== 'boolean') throw new Error('日志格式不可读取');
+                if (!identity(op.op_id) || !Array.isArray(op.irreversible_effects) || typeof op.undone !== 'boolean') throw new Error(t('InvalidLog'));
                 deltas(op);
             }
             card.phase = 'ready';
@@ -140,7 +147,7 @@ var canvasAgentCompletion = (function () {
             if (!context.current() || request !== card.request) return;
             card.phase = 'error';
             card.operations = [];
-            card.notice = `读取失败：${error instanceof Error ? error.message : String(error)}。不能据此判断本轮无改动。`;
+            card.notice = t('ReadError', {reason: error instanceof Error ? error.message : String(error)});
         }
         if (!context.current() || request !== card.request) return;
         publishMarks();
@@ -176,12 +183,8 @@ var canvasAgentCompletion = (function () {
         if (!context.current() || !canWrite(state, card)) return;
         const op = opId ? card.operations.find(item => item.op_id === opId && !item.undone) : null;
         if (opId ? !op : !card.turnId || card.capped || card.foreign || !card.operations.some(item => !item.undone)) return;
-        const text = (op ? '撤销此操作及其全部后代（包括子操作），不是只撤销显示的一个节点或字段。' : '撤销这个真实逻辑轮的全部保留操作。')
-            + '\n将逆转相应日志改动，包括删除这些操作新建的节点 / 组框；后代范围以服务器检查为准。'
-            + '\n后续人工改动或引用冲突时服务器将拒绝，不会强制覆盖。生成可能尚未结束。'
-            + '\n付费调用、外部效果不可撤回或退费。' + generatedMediaNotice
-            + '\n若操作包含 media.delete，恢复仍依赖未过期、未清空的原回收条目。'
-            + '\n日志不是备份，可能缺失或过期；这与本地 Ctrl+Z 独立。确认继续？';
+        const text = [t(op ? 'ConfirmOperation' : 'ConfirmTurn'), t('ConfirmEffects'), t('ConfirmConflicts'),
+            `${t('ConfirmExternal')} ${t('MediaRetention')}`, t('ConfirmTrash'), t('ConfirmLog')].join('\n');
         writing.add(context.project);
         card.busy = true;
         try {
@@ -195,26 +198,27 @@ var canvasAgentCompletion = (function () {
             if (!response.ok) {
                 const detail = result.detail || result;
                 const conflicts = detail.details?.conflicts;
-                card.notice = `${response.status === 409 ? '撤销未执行（冲突或生成进行中）' : response.status === 404 ? '操作日志已不可用，不能撤销' : '撤销结果未确认，请核对画布后再决定是否重试'}：${display(detail.message || detail.code || `HTTP ${response.status}`)}`
-                    + (Array.isArray(conflicts) && conflicts.length ? `\n冲突：${display(conflicts)}` : '');
+                card.notice = t(response.status === 409 ? 'UndoConflict' : response.status === 404 ? 'UndoUnavailable' : 'UndoUnconfirmed',
+                    {reason: display(detail.message || detail.code || `HTTP ${response.status}`)})
+                    + (Array.isArray(conflicts) && conflicts.length ? `\n${t('Conflicts', {details: display(conflicts)})}` : '');
                 return;
             }
             if (!['reverted', 'already_reverted'].includes(result.status) || result.error !== null
                 || !Array.isArray(result.reverted) || !Array.isArray(result.already_reverted) || !Array.isArray(result.irreversible_effects)
                 || !Array.isArray(result.conflicts) || result.conflicts.length) {
-                card.notice = '撤销结果未确认；未报告成功，请核对画布和操作日志。';
+                card.notice = t('UndoInvalidReceipt');
                 return;
             }
-            card.notice = result.status === 'already_reverted' ? '服务器确认操作此前已撤销。' : '服务器已接受撤销。';
-            if (Array.isArray(result.irreversible_effects) && result.irreversible_effects.length) card.notice += `\n未撤回的外部效果（不退费）：${display(result.irreversible_effects)}`;
+            card.notice = t(result.status === 'already_reverted' ? 'UndoAlready' : 'UndoAccepted');
+            if (result.irreversible_effects.length) card.notice += `\n${t('ExternalRemains', {effects: display(result.irreversible_effects)})}`;
             const merged = await deps.reload?.(context.project);
             if (!context.current()) return;
-            card.notice += merged ? '\n已接收权威画布，保留无关的本地编辑。' : '\n权威画布刷新未确认；请刷新核对，不要据此宣称已恢复。';
+            card.notice += `\n${t(merged ? 'ReloadAccepted' : 'ReloadUnconfirmed')}`;
             // An op may own descendants in another displayed card. Re-query every loaded logical turn.
             const cards = state.messages.map((/** @type {any} */ message) => message.completion).filter(Boolean);
             await Promise.all(cards.map((/** @type {AgentCompletionCard} */ item) => load(nodeId, state, item)));
         } catch (error) {
-            if (context.current()) card.notice = `撤销结果未确认：${error instanceof Error ? error.message : String(error)}。请核对后再决定是否重试。`;
+            if (context.current()) card.notice = t('UndoError', {reason: error instanceof Error ? error.message : String(error)});
         } finally {
             writing.delete(context.project);
             card.busy = false;
@@ -222,39 +226,47 @@ var canvasAgentCompletion = (function () {
         }
     }
 
+    /** @param {AgentCompletionCard} card @param {string} disabled */
+    function renderChanges(card, disabled) {
+        let body = '';
+        const groups = aggregate(card.operations);
+        const undone = ` · ${safe(t('Undone'))}`;
+        for (const name of /** @type {(keyof typeof labels)[]} */ (Object.keys(labels))) {
+            const rows = groups[name];
+            if (!rows.length) continue;
+            const count = new Set(rows.map(row => `${row.change.entity}:${row.change.id}`)).size;
+            body += `<details data-completion-group="${name}"${card.expanded.has(name) ? ' open' : ''}><summary>${safe(t('Group', {label: t(labels[name]), count}))}</summary>`;
+            for (const {op, change} of rows) {
+                const diff = name === 'prompts' ? inlineDiff(stateText(change.before), stateText(change.after))
+                    : `${safe(stateText(change.before))} → ${safe(stateText(change.after))}`;
+                body += `<div class="agent-completion-delta" data-completion-op="${safe(op.op_id)}"><b>${safe(change.id)}</b> <span>${safe(change.path.join('.') || t('Entity'))} · ${safe(op.op_id)}${op.undone ? undone : ''}</span><div>${diff}</div></div>`;
+            }
+            body += '</details>';
+        }
+        for (const op of card.operations) body += `<div class="agent-completion-operation"><span>${safe(op.tool)} · ${safe(op.op_id)}${op.undone ? undone : ''}</span>`
+            + `<button type="button" data-completion-undo="${safe(op.op_id)}"${op.undone ? ' disabled' : disabled}>${safe(t('UndoOperation'))}</button>`
+            + (op.irreversible_effects.length ? `<p>${safe(t('Irreversible', {effects: display(op.irreversible_effects)}))}</p>` : '') + '</div>';
+        const limits = [card.capped ? t('Capped') : '', card.foreign ? t('Foreign') : '', t('Limits'), t('MediaRetention')].filter(Boolean);
+        return body + `<p class="agent-completion-limits">${safe(limits.join(' '))}</p>`;
+    }
+
     /** @param {AgentCompletionCard} card @param {any} state */
     function html(card, state) {
+        const ready = card.phase === 'ready';
+        const partial = card.capped || card.foreign;
+        const hasDetails = ready && (card.operations.length > 0 || partial);
+        const expanded = card.expanded.has('card');
         const disabled = canWrite(state, card) ? '' : ' disabled';
-        let body = '';
-        if (card.phase === 'legacy') body = '<p>旧历史缺少真实逻辑轮 ID，无法关联差异或撤销；不会推测轮次。</p>';
-        else if (card.phase === 'idle' || card.phase === 'loading') body = '<p>正在读取保留的操作日志…</p>';
-        else if (card.phase === 'ready') {
-            if (!card.operations.length) body = '<p>未查到本 Agent 本轮的保留日志；不能证明没有改动，也不能据此安全撤销。</p>';
-            const groups = aggregate(card.operations);
-            for (const name of /** @type {(keyof typeof labels)[]} */ (Object.keys(labels))) {
-                const rows = groups[name];
-                if (!rows.length) continue;
-                const count = new Set(rows.map(row => `${row.change.entity}:${row.change.id}`)).size;
-                body += `<details data-completion-group="${name}"${card.expanded.has(name) ? ' open' : ''}><summary>${labels[name]} ${count}${card.capped ? '（已加载）' : ''}</summary>`;
-                for (const {op, change} of rows) {
-                    const diff = name === 'prompts' ? inlineDiff(stateText(change.before), stateText(change.after))
-                        : `${safe(stateText(change.before))} → ${safe(stateText(change.after))}`;
-                    body += `<div class="agent-completion-delta" data-completion-op="${safe(op.op_id)}"><b>${safe(change.id)}</b> <span>${safe(change.path.join('.') || '整个实体')} · ${safe(op.op_id)}${op.undone ? ' · 已撤销' : ''}</span><div>${diff}</div></div>`;
-                }
-                body += '</details>';
-            }
-            body += '<p>上方仅展示日志中的状态证据；准入、响应结束均不代表生成完成。生成可能仍在进行，请刷新记录查看后续改动。</p>';
-            if (card.capped) body += '<p>已达 1000 条读取上限，无分页；分类数可能不全，不提供完整本轮撤销入口。</p>';
-            if (card.foreign) body += '<p>日志含其他 Agent 或轮次，仅展示本 Agent 的匹配操作；本轮撤销不可用。</p>';
-            for (const op of card.operations) body += `<div class="agent-completion-operation"><span>${safe(op.tool)} · ${safe(op.op_id)}${op.undone ? ' · 已撤销' : ''}</span>`
-                + `<button type="button" data-completion-undo="${safe(op.op_id)}"${op.undone ? ' disabled' : disabled}>撤销操作及全部后代</button>`
-                + (op.irreversible_effects.length ? `<p>不可撤回的效果：${safe(display(op.irreversible_effects))}</p>` : '') + '</div>';
-            if (card.operations.some(op => !op.undone) && !card.capped && !card.foreign) body += `<button type="button" data-completion-turn${disabled}>撤销本轮</button>`;
-        }
-        body += '<p class="agent-completion-limits">按保留日志分类，非净变化或完整备份；历史可能缺失 / 过期。撤销将删除所选操作新建的节点 / 组框；'
-            + generatedMediaNotice + '撤销粒度是操作及其全部后代，不是单节点 / 字段；外部调用不退费。</p>';
-        return `<section class="agent-completion" data-agent-completion="${safe(card.turnId || '')}" aria-label="响应结束的改动记录"><header>响应结束 · 改动记录</header>${body}`
-            + `<p role="status">${safe(card.notice)}</p>${card.turnId ? '<button type="button" data-completion-refresh>刷新记录</button>' : ''}</section>`;
+        const summary = ready ? hasDetails ? t(partial ? 'PartialCount' : 'Count', {count: card.operations.length}) : t('Empty')
+            : card.phase === 'legacy' ? t('Legacy') : card.phase === 'error' ? card.notice : t('Loading');
+        const undoTurn = ready && !partial && card.operations.some(op => !op.undone)
+            ? `<button type="button" data-completion-turn${disabled}>${safe(t('UndoTurn'))}</button>` : '';
+        const disclosure = hasDetails ? `<button type="button" data-completion-disclosure aria-expanded="${expanded}">${safe(t(expanded ? 'Collapse' : 'Expand'))}</button>` : '';
+        const refresh = card.turnId ? `<button type="button" data-completion-refresh title="${safe(t('Refresh'))}" aria-label="${safe(t('Refresh'))}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg></button>` : '';
+        const status = card.notice && card.phase !== 'error' ? `<p role="status">${safe(card.notice)}</p>` : '';
+        return `<section class="agent-completion" data-agent-completion="${safe(card.turnId || '')}" aria-label="${safe(t('Label'))}">`
+            + `<div class="agent-completion-row"><span class="agent-completion-summary" title="${safe(summary)}">${safe(summary)}</span>${undoTurn}${disclosure}${refresh}</div>`
+            + (hasDetails ? `<div data-completion-body${expanded ? '' : ' hidden'}>${renderChanges(card, disabled)}</div>` : '') + status + '</section>';
     }
 
     /** @param {HTMLElement} root @param {string} nodeId @param {any} state */
@@ -266,6 +278,17 @@ var canvasAgentCompletion = (function () {
             if (!card) return;
             for (const type of ['mousedown', 'pointerdown', 'dblclick']) section.addEventListener(type, event => event.stopPropagation());
             section.addEventListener('click', event => event.stopPropagation());
+            const disclosure = section.querySelector('[data-completion-disclosure]');
+            const details = /** @type {HTMLElement | null} */ (section.querySelector('[data-completion-body]'));
+            disclosure?.addEventListener('click', () => {
+                if (!details || state.composing) return;
+                const expanded = !card.expanded.has('card');
+                if (expanded) card.expanded.add('card'); else card.expanded.delete('card');
+                // Expansion changes no timeline content and keeps focus on the same button.
+                details.hidden = !expanded;
+                disclosure.setAttribute('aria-expanded', String(expanded));
+                disclosure.textContent = t(expanded ? 'Collapse' : 'Expand');
+            });
             section.querySelectorAll('[data-completion-group]').forEach(detail => detail.addEventListener('toggle', () => {
                 const name = detail.getAttribute('data-completion-group');
                 if (/** @type {HTMLDetailsElement} */ (detail).open) card.expanded.add(name); else card.expanded.delete(name);
@@ -299,9 +322,10 @@ var canvasAgentCompletion = (function () {
                     && deltas(op).some(change => change.entity === 'node' && change.id === detail.node_id)))?.completion;
             if (!card) continue;
             const op = card.operations.find((/** @type {AgentDiffOperation} */ item) => item.op_id === detail.op_id);
-            for (const change of deltas(op)) card.expanded.add(category(change));
             const context = capture(nodeId, state, card);
             if (!context.current()) return;
+            card.expanded.add('card');
+            for (const change of deltas(op)) card.expanded.add(category(change));
             revealTarget = {nodeId, opId: detail.op_id, turnId: card.turnId, current: context.current};
             deps.refreshView?.(nodeId);
             return;

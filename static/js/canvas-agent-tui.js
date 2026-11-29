@@ -64,7 +64,8 @@ function agentCompletionBridge() {
         append: agentAppendMessage,
         locked: state => agentParametersLocked(state) || !canvasState.nodes.some(node =>
             agentTuiState.get(node.id) === state && agentNodeHost(node) === state.viewHost),
-        ask: async message => Boolean(await window.ffDialog?.ask({title: '确认撤销 Agent 操作', message, confirmText: '确认撤销', cancelText: '取消'})),
+        ask: async message => Boolean(await window.ffDialog?.ask({title: window.StudioI18n?.t('smart.agentCompletionConfirmTitle'), message,
+            confirmText: window.StudioI18n?.t('smart.agentCompletionConfirmButton'), cancelText: window.StudioI18n?.t('common.cancel')})),
         reload: project => window.waitForCanvasRefresh?.(project),
         revealRow: (state, body, row) => {
             const rect = body.getBoundingClientRect();

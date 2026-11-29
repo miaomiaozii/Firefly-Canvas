@@ -4861,8 +4861,9 @@ button.agent-tui-more:hover,
     .canvas-agent-activity.is-ending .canvas-agent-activity-modifying,
     .canvas-agent-activity.is-ending .canvas-agent-activity-label { animation:none; opacity:1; }
 }
-.agent-completion { margin:.65rem 0; padding:.75rem; border:1px solid var(--line); border-radius:.65rem; background:var(--surface, var(--panel)); font-size:max(12px, .857rem); overflow-wrap:anywhere; }
-.agent-completion header { font-weight:600; margin-bottom:.5rem; }
+.agent-completion { margin:.4rem 0; padding:.2rem .5rem; border:1px solid var(--line); border-radius:.5rem; background:var(--surface, var(--panel)); font-size:max(12px, .857rem); overflow-wrap:anywhere; }
+.agent-completion-row { display:flex; align-items:center; gap:.25rem; min-width:0; }
+.agent-completion-summary { flex:1; min-width:0; line-height:24px; color:var(--ink-3, var(--muted)); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .agent-completion p { margin:.5rem 0; white-space:pre-wrap; }
 .agent-completion summary { cursor:pointer; padding:.4rem 0; }
 .agent-completion button { font:inherit; color:inherit; background:var(--transparent); border:1px solid var(--line); border-radius:.4rem; padding:.35rem .5rem; margin:.25rem .25rem .25rem 0; cursor:pointer; }
@@ -4876,5 +4877,9 @@ button.agent-tui-more:hover,
 .agent-completion-operation { display:flex; flex-wrap:wrap; gap:.25rem; align-items:center; }
 .agent-completion-operation > span { flex:1 1 10rem; }
 .agent-completion-operation p { flex-basis:100%; }
-.agent-completion-operation button, .agent-completion [data-completion-refresh] { border-color:var(--transparent); }
-.agent-completion [data-completion-refresh] { color:var(--ink-3, var(--muted)); }
+.agent-completion-operation button { border-color:var(--transparent); }
+.agent-completion .agent-completion-row button { flex:none; margin:0; height:24px; padding:0 .25rem; border-color:var(--transparent); white-space:nowrap; }
+.agent-completion .agent-completion-row button:hover:not(:disabled) { background:var(--hover); }
+.agent-completion .agent-completion-row [data-completion-refresh] { display:grid; place-items:center; width:24px; padding:0; color:var(--ink-3, var(--muted)); }
+.agent-completion [data-completion-refresh] .ico { width:14px; height:14px; }
+.agent-completion [data-completion-body]:not([hidden]) { padding-top:.2rem; border-top:1px solid var(--line); }

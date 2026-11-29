@@ -24,7 +24,8 @@ function declarations(file){
 const seed = () => ({id:'e2e-tabbit-a2',project_id:'e2e-tabbit-a2',format:'firefly-canvas-v1',revision:4,updated_at:400,title:'Pending test',icon:'sparkles',nodes:[{id:'prompt',type:'smart-prompt',text:'before',createdBy:'agent',agentNodeId:'agent',userTouchedAt:null,promptEditedByUser:false}],connections:[],history:[]});
 function editor(initial=seed()){
     const {ctx,harness} = createCanvasContext();
-    loadModules(ctx, ['canvas-node-types.js','canvas-core.js','project-canvas-mutations.js','canvas-connections.js','canvas-media-history.js','canvas-undo.js']);
+    loadModules(ctx, ['i18n-core.js','canvas-node-types.js','canvas-core.js','project-canvas-mutations.js','canvas-connections.js','canvas-media-history.js','canvas-undo.js']);
+    evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n', 'smart-canvas.js'), 'utf8'));
     vm.runInContext(readFileSync(path.join(JS_DIR,'smart-canvas.js'),'utf8').match(/^const SMART_ONLINE_ENGINES = .+;$/m)[0],ctx);
     vm.runInContext(declarations('canvas-generation-cascade.js')+'\n'+declarations('canvas-generation-tasks.js')+'\n'+declarations('canvas-agent-tui.js')+'\n'+declarations('smart-canvas.js'), ctx);
     const timers = harness.timers;
