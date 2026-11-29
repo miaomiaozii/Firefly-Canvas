@@ -23,7 +23,8 @@ Agent 节点支持第二宿主 codex（本机 CLI 已装）。codex 无 pi 式�
 | item/command_execution | tool_execution_* | tool_execution_start→update→end | 聚合输出进 update，exit 进 end |
 | item/mcp_tool_call | tool_execution_*(MCP) | tool_execution_* | 画布操作走 MCP 端点；confirm 事件由 api_mcp 发（确认闸），非适配器 |
 | item/web_search | tool_execution_* | tool_execution_* | |
-| item/error | error | error | codex exec 出错也可能 exit=0，以 item/error 为准（实测钉） |
+| item/error（completed） | 非致命 ErrorItem | error，level=warning | 原始诊断折叠；工具失败只在工具结果中显示 |
+| turn.failed / error（顶层） | 确定的原生失败 | error，level=error | 优先保留 turn.failed 诊断；进程退出兜底只用本次 stderr |
 | token_count | usage | usage（status 载荷） | codex total 为全程累计非增量——ops.db 记账差分（实测钉） |
 | turn_completed | agent_end | turn_end + agent_end(running) | 之后进程退出 |
 | turn_aborted | abort→agent_end | agent_end(stopReason=aborted) | abort 用 SIGINT |
@@ -41,6 +42,12 @@ resume 在开始轮前明确拒绝当前 thread（无 stdout、正常等到非�
   同一逻辑轮、已提交参数与参考图快照；发出可见的重建事件，不再记一次用户输入。
 其他失败 ──▶ #393：投递状态不确定，不自动重发。
 ```
+
+#532：运行时诊断保持 `type=error`，新增 `level`（缺省按 error）；warning/notice 不改变轮次结果。原生已报告失败也不能证明画布副作用没有发生，仍按 #393 不自动重投。用户中止记录为停止，不作为模型失败。确认始终由原闸决策，终止原因不冒称超时。
+
+换模型仍用原 thread + 新模型参数发送。仅当内存中已有该宿主/绑定成功提交的上次模型，且本次原生非致命诊断与精确新旧模型一致，显示续接 notice；它不是确认成功。没有这份证据（例如宿主重启）时保留普通原生告警，不推断续接结果。
+
+首次输出前的无活动观察窗为 240 秒，给本地模型预填充多一倍余量；已收到正文、思考增量或工具开始后沿用 120 秒。提醒只观察，不终止、不重发、不改 900 秒回收门槛。
 
 不变量：
 1. sessionId 落盘先于 spawn（幂等）；同节点 busy 时拒收并发 prompt；abort=SIGINT 单轮，不毁 sessionId。

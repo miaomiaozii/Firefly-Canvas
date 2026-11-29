@@ -508,9 +508,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.session.agent_cli = "codex"
         self.session.model, self.session.reasoning_effort = "model-old", "high"
         spawned = []
+        events = []
+        self.manager.on_event(self.session, lambda _, event: events.append(dict(event)))
+        raw = ('This session was recorded with model `model-old` but is resuming with `model-new`. '
+               'Consider switching back to `model-old`.')
         def spawn(argv, **kwargs):
             spawned.append(list(argv))
-            return CodexProcess(argv)
+            process = CodexProcess(argv)
+            if len(spawned) > 1:
+                process.lines.insert(2, {"type": "item.completed", "item": {
+                    "type": "error", "id": "native-warning", "message": raw}})
+            return process
         with patch.object(ah.shutil, "which", return_value="fake-codex.exe"), \
                 patch("app.services.agent_adapters.codex_adapter.codex_spawn_env", return_value={"CODEX_HOME": str(self.root / "home")}), \
                 patch("app.services.agent_adapters.codex_adapter.write_home_mcp_config"), \
@@ -521,6 +529,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.apply_runtime_settings(self.session, "model-new", "high")
             await self.manager._codex_turn(self.session, "second")
             await asyncio.wait_for(asyncio.shield(self.session._reader_task), 3)
+            await self.manager.apply_runtime_settings(self.session, "model-new", "low")
+            await self.manager._codex_turn(self.session, "effort only")
+            await asyncio.wait_for(asyncio.shield(self.session._reader_task), 3)
+        notice, = [event for event in events if event.get('code') == 'CODEX_RESUME_MODEL_CHANGED']
+        self.assertEqual((notice['level'], notice['message'], notice['raw_detail']),
+                         ('notice', '已换模型，这次发送沿用当前对话', raw))
+        self.assertLess(events.index(notice), [i for i, e in enumerate(events) if e['type'] == 'agent_end'][1])
+        self.assertEqual([event['level'] for event in events if event.get('code') == 'CODEX_ITEM_WARNING'], ['warning'])
         self.assertEqual(spawned[0][spawned[0].index("-m") + 1], "model-old")
         self.assertEqual(spawned[1][spawned[1].index("-m") + 1], "model-new")
         self.assertEqual(spawned[1][spawned[1].index("resume") + 1], "codex-native")
@@ -596,6 +612,73 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                   if e["type"] in ("input_delivery_terminal", "error")],
                                  [("input_delivery_terminal", "uncertain"), ("error", "uncertain")])
                 self.assertEqual(self.session.ext_session_id, "missing-thread")
+
+    async def test_codex_failure_preserves_only_current_native_diagnostic(self):
+        for stdout, stderr, expected, summary in (
+            (({'type': 'turn.failed', 'error': {'message': '401 Unauthorized: sign in required'}},),
+             'irrelevant stderr', '401 Unauthorized: sign in required', '登录'),
+            (({'type': 'error', 'message': 'model `fixture` is not supported'},),
+             '', 'model `fixture` is not supported', '模型'),
+            ((), 'connection reset by peer\n', 'connection reset by peer', '中断'),
+            ((), '', None, '结果不确定'),
+        ):
+            with self.subTest(stdout=stdout, stderr=stderr):
+                self.session._stderr_chunks.append('stale credential diagnostic')
+                _, spawned, _, _, events = await self.run_codex(binding='old-thread', resume_stderr=stderr,
+                                                                 resume_events=stdout)
+                self.assertEqual(len(spawned), 1)
+                failure, = [event for event in events if event['type'] == 'error']
+                self.assertEqual(failure.get('level'), 'error')
+                self.assertIn(summary, failure['message'])
+                self.assertEqual(failure.get('raw_detail'), expected)
+                self.assertIn(failure, [r['event'] for r in self.manager.load_events('project', 'node')['events']])
+
+    async def test_codex_user_abort_is_stopped_not_model_failure(self):
+        self.session.agent_cli = 'codex'
+        process = NativePi()
+        process.frames.put(json.dumps({'type': 'turn.started'}))
+        self.session.process = process
+        self.session._reader_task = asyncio.create_task(self.manager._read_codex_turn(
+            self.session, process, False, 'current prompt', False))
+        reader = self.session._reader_task
+        await self.manager.send_abort(self.session)
+        await asyncio.wait_for(reader, 3)
+        events = [r['event'] for r in self.manager.load_events('project', 'node')['events']]
+        self.assertNotIn('error', [event['type'] for event in events])
+        end, = [event for event in events if event['type'] == 'turn_end']
+        self.assertEqual(end['message']['stopReason'], 'aborted')
+        self.assertEqual(self.session.result, {'status': 'aborted', 'error_kind': 'stopped'})
+
+    async def test_pi_abort_adapts_native_stream_end_without_changing_other_failures(self):
+        process = await self.attach_pi()
+        self.session.status = 'busy'
+        with patch.object(process, 'write') as write:
+            await self.manager.send_abort(self.session)
+        self.assertEqual(json.loads(write.call_args.args[0])['type'], 'abort')
+        received = asyncio.Event()
+        live = []
+        def observe(_, event):
+            live.append(event)
+            if event['type'] == 'agent_settled':
+                received.set()
+        self.manager.on_event(self.session, observe)
+        native_error = {'stopReason': 'error',
+                        'errorMessage': 'OpenAI Responses stream ended before a terminal response event'}
+        for frame in ({'type': 'turn_end', 'message': native_error},
+                      {'type': 'agent_end'}, {'type': 'agent_settled'}):
+            process.frames.put(json.dumps(frame) + '\n')
+        await asyncio.wait_for(received.wait(), 3)
+        events = [r['event'] for r in self.manager.load_events('project', 'node')['events']]
+        end, = [event for event in events if event['type'] == 'turn_end']
+        self.assertEqual(end['message'], {'stopReason': 'aborted'})
+        self.assertIn(end, live)
+        self.assertEqual(self.session.result, {'status': 'aborted', 'error_kind': 'stopped'})
+        received.clear()
+        for frame in ({'type': 'agent_start'}, {'type': 'turn_end', 'message': native_error},
+                      {'type': 'agent_end'}, {'type': 'agent_settled'}):
+            process.frames.put(json.dumps(frame) + '\n')
+        await asyncio.wait_for(received.wait(), 3)
+        self.assertEqual([event for event in live if event['type'] == 'turn_end'][-1]['message'], native_error)
 
     async def test_host_history_filter_legacy_pi_node_cursor_and_restart(self):
         path = self.root / "agent-events" / "node.jsonl"

@@ -6,7 +6,7 @@ Covers:
   batch rejection, GET 405
 - three-level project arbitration (ADR 0022)
 - materialized external Agent node (决议 Q12-a)
-- confirmation gate on destructive tools (approve / reject / timeout)
+- confirmation gate on destructive tools (approve / reject / pending)
 - canvas_updated broadcast after mutations + viewport targeted dispatch
 - event recorder (dirty flag + persist interval aggregation)
 - generate.wait timeout honoring (server core)
@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from pathlib import Path
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -527,7 +528,7 @@ class McpConfirmationGateTests(McpTestBase):
     gate but only reaches the client-side reader at connection close). Production
     runs one loop with a real socket, so no such serialization exists. What is
     verified here is the dispatch mechanism the WS relies on (confirm event ->
-    session.event_handlers) plus the gate's approve/reject/timeout decision
+    session.event_handlers) plus the gate's approve/reject/pending decision
     logic end to end through the real ``_impl_delete_node`` -> ``_confirm_gate``
     -> ``request_confirmation_core`` path.
     """
@@ -556,8 +557,8 @@ class McpConfirmationGateTests(McpTestBase):
         event loop, delivering the human's decision via the gate's own confirm
         handler.
 
-        ``approve`` is True/False to decide, or None to let the gate time out.
-        Returns (tool_result_dict | raised_McpToolError, [confirm_events]).
+        ``approve`` is True/False to decide, or None to let the receipt window end.
+        Returns (tool_result_dict | raised_exception, [confirm_events]).
         """
         from app.routers.api_mcp import _impl_delete_node
         session, agent_node_id = self._setup_delete_scenario()
@@ -574,7 +575,7 @@ class McpConfirmationGateTests(McpTestBase):
             try:
                 outcome["result"] = await _impl_delete_node(
                     self.project_id, agent_node_id, {"node_id": self.doomed_id})
-            except Exception as exc:  # noqa: BLE001 — gate raises McpToolError
+            except Exception as exc:
                 outcome["error"] = exc
             finally:
                 session.event_handlers.remove(decide_handler)
@@ -604,21 +605,17 @@ class McpConfirmationGateTests(McpTestBase):
         self.assertTrue(any(n.get("id") == self.doomed_id for n in canvas["nodes"]),
                         "rejected deletion must not touch the canvas")
 
-    def test_delete_node_timeout(self):
-        previous = api_mcp.CONFIRM_TIMEOUT_SECONDS
-        api_mcp.CONFIRM_TIMEOUT_SECONDS = 1.0
-        try:
-            t0 = time.time()
-            outcome, _ = self._run_gated_delete(approve=None)
-            elapsed = time.time() - t0
-        finally:
-            api_mcp.CONFIRM_TIMEOUT_SECONDS = previous
-        self.assertIsInstance(outcome, api_mcp.McpToolError)
-        self.assertIn("确认超时", str(outcome))
-        self.assertLess(elapsed, 15)
+    def test_unwrapped_delete_node_stops_at_pending_confirmation(self):
+        with patch.object(api_mcp, "CONFIRM_TIMEOUT_SECONDS", .01):
+            outcome, confirms = self._run_gated_delete(approve=None)
+        self.assertIsInstance(outcome, HTTPException)
+        self.assertEqual(outcome.detail["code"], "CONFIRM_PENDING")
+        self.assertEqual(outcome.detail["details"]["confirm_id"], confirms[0]["confirm_id"])
+        self.assertEqual(outcome.detail["details"]["status"], "awaiting_confirmation")
+        self.assertFalse(outcome.detail["retryable"])
         canvas = self.store.canvas(self.project_id)
         self.assertTrue(any(n.get("id") == self.doomed_id for n in canvas["nodes"]),
-                        "timed-out confirmation must not delete")
+                        "pending confirmation must not delete")
 
 
 class McpSameOriginTests(McpTestBase):

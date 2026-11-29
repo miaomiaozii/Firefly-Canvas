@@ -238,7 +238,6 @@ async def ensure_external_agent_node(project_id: str, mcp_session_id: str) -> st
 
 
 async def _confirm_gate(project_id: str, agent_node_id: str, tool: str, args: dict, message: str) -> None:
-    """A12: returning a pending receipt leaves the original operation waiting for a live decision."""
     decision = await request_confirmation_core(
         project_id, agent_node_id, tool, args, message, CONFIRM_TIMEOUT_SECONDS
     )
@@ -247,10 +246,18 @@ async def _confirm_gate(project_id: str, agent_node_id: str, tool: str, args: di
     reason = decision.get("reason")
     if reason == "rejected":
         raise McpToolError(f"用户在画布上拒绝了操作：{tool}")
-    raise McpToolError(
-        f"确认超时（{int(CONFIRM_TIMEOUT_SECONDS)} 秒）：{tool} 未获确认。"
-        "画布标签页可能已关闭，或确认仍在等待——先调用 canvas.list_nodes 查看画布状态，再决定是否重试。"
-    )
+    if reason == "pending":
+        # The route's resumable wrapper returns the receipt without leaving this gate.
+        raise agent_error(409, "CONFIRM_PENDING", f"操作仍在等待确认：{tool}",
+                          retryable=False, details=decision)
+    cause = {
+        "stopped": "确认已停止",
+        "session_ended": "会话已结束",
+        "replaced": "原确认已被替换",
+    }.get(reason, "确认已失效")
+    raise agent_error(409, "CONFIRM_STALE", f"{cause}，未执行操作：{tool}",
+                      "暂停此操作，等待用户下一步指示。", retryable=False,
+                      details={"reason": reason})
 
 
 # ---------------------------------------------------------------------------

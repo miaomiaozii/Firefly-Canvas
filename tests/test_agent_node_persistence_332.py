@@ -456,8 +456,12 @@ class TestAgentSettingsCAS(unittest.TestCase):
             self.model_commands.side_effect = set_model
             response = self.post_setting("model", {"model": "new-model", "user_edit": True}, conflicts=1)
             self.assertEqual(response.status_code, 502, response.text)
-            self.assertEqual(response.json()["detail"]["code"], "agent_rollback_failed")
-            self.assertIn("native rollback unavailable", response.json()["detail"]["message"])
+            detail = response.json()["detail"]
+            self.assertEqual(detail["code"], "agent_rollback_failed")
+            self.assertIn("无法确认宿主已恢复原设置", detail["message"])
+            self.assertIn("重新连接", detail["message"])
+            self.assertNotIn("native rollback unavailable", detail["message"])
+            self.assertIn("native rollback unavailable", self.host.session.last_error)
             self.assertEqual([args[1] for args, _ in self.model_commands.await_args_list],
                              ["new-model", self.node["model"]])
             canvas = self.store.canvas(self.project_id)

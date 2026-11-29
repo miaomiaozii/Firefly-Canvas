@@ -3911,6 +3911,8 @@ button.prompt-flow-context-image { cursor:pointer; }
     user-select:text;
 }
 .agent-tui-error-banner .agent-tui-error-banner-text { flex:1 1 160px; min-width:0; }
+.agent-tui-native-diagnostic { overflow-wrap:anywhere; user-select:text; }
+.agent-tui-native-diagnostic > span { white-space:pre-wrap; }
 .agent-tui-error-banner .agent-tui-btn-retry { flex:none; width:auto; height:auto; padding:2px 10px; border-color:currentColor; background:transparent; color:inherit; font-size:12px; }
 .agent-tui-error-banner .agent-tui-btn-retry:hover:not(:disabled) { background:var(--surface-sunken, var(--soft)); }
 .agent-tui-runtime-connection, .agent-tui-runtime-notice {

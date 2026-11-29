@@ -1370,6 +1370,23 @@ test('agentNodeBodyHtml: runtime controls are available only during the correspo
     assert.doesNotMatch(body(), /data-agent-(steer|followup|abort)=/);
 });
 
+test('#532: runtime summaries stay visible and native details stay escaped and collapsed', () => {
+    const { ctx } = loadAgentTuiModule();
+    const event = fn(ctx, 'handleAgentEvent');
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    const banner = () => fn(ctx, 'agentReconnectBannerHtml')(state);
+    event('n1', { type: 'agent_start' });
+    event('n1', { type: 'error', level: 'warning', message: '仍在等待', raw_detail: '<img src=x>' });
+    assert.equal(state.status, 'busy');
+    assert.equal(state.runtimeIssue, null);
+    assert.match(banner(), /仍在等待.*<details[^>]*>.*&lt;img src=x&gt;/s);
+    assert.doesNotMatch(banner(), /<details[^>]*\bopen\b|<img src=x>/);
+    event('n1', { type: 'error', level: 'error', message: '执行失败', raw_detail: '<native>' });
+    assert.equal(state.status, 'error');
+    assert.match(banner(), /执行失败.*<details[^>]*>.*&lt;native&gt;/s);
+    assert.ok(!state.messages.some(message => message.text.includes('<native>')));
+});
+
 test('#531: stop timeout is visible and an older poll cannot overwrite it', async () => {
     let reply;
     const { ctx } = loadAgentTuiModule({ fetchResponse: () => new Promise(resolve => { reply = resolve; }) });

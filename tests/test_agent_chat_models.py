@@ -218,7 +218,13 @@ class AgentChatModelsTests(unittest.TestCase):
             response = self.client.get(f"/api/projects/{self.project_id}/agent-nodes/capabilities",
                                        headers={"Origin": "http://127.0.0.1:8123"})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json(), payload)
+        body = response.json()
+        self.assertEqual(body, {**payload, "error": {
+            "code": "cli_missing", "message": body["error"]["message"],
+        }})
+        self.assertIn("安装 Pi CLI", body["error"]["message"])
+        self.assertIn("PATH", body["error"]["message"])
+        self.assertEqual(payload["error"]["message"], "Install the native CLI and retry.")
         probe.assert_called_once_with("pi", "")
 
     def test_capabilities_invalid_client_input_is_actionable(self):
@@ -228,8 +234,10 @@ class AgentChatModelsTests(unittest.TestCase):
                 f"/api/projects/{self.project_id}/agent-nodes/capabilities", params={"host": "other"},
                 headers={"Origin": "http://127.0.0.1:8123"})
         self.assertEqual(response.status_code, 400, response.text)
-        self.assertEqual(response.json()["detail"]["code"], "INVALID_ARGUMENT")
-        self.assertTrue(response.json()["detail"]["hint"])
+        detail = response.json()["detail"]
+        self.assertEqual(detail["code"], "INVALID_ARGUMENT")
+        self.assertIn("参数无效", detail["message"])
+        self.assertIn("pi/codex", detail["hint"])
 
     def test_capabilities_missing_project_never_starts_probe(self):
         with patch("app.services.agent_model_capabilities.get_capabilities") as probe:

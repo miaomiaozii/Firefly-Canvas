@@ -1202,6 +1202,7 @@
         "smart.agentRuntimeBackoff": { zh: "连接中断（连续失败 {count} 次），{seconds} 秒后自动重连。", en: "Connection lost ({count} failed attempts). Retrying in {seconds}s." },
         "smart.agentRuntimeReconnectStopped": { zh: "自动重连已停止（连续失败 {count} 次）。", en: "Automatic reconnect stopped after {count} failed attempts." },
         "smart.agentRuntimeDismiss": { zh: "关闭", en: "Dismiss" },
+        "smart.agentRuntimeNativeDetail": { zh: "查看原始诊断", en: "View native diagnostic" },
         "smart.agentRuntimeInvalidStatus": { zh: "宿主状态响应无效", en: "Invalid host status response" },
         "smart.agentRuntimeStopUnverified": { zh: "尚未确认停止", en: "Stop has not been verified" },
         "smart.agentAttachRemove": { zh: "移除附件", en: "Remove attachment" },

@@ -1660,8 +1660,9 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             // Spawn failures arrive without assistant content and must remain visible and retryable (#280).
             const detail = agentRuntimeEventDetail(event);
             const level = event.level;
+            const rawDetail = typeof event.raw_detail === 'string' ? event.raw_detail.trim().slice(0, 1200) : '';
             if (level === 'warning' || level === 'notice') {
-                if (!state._applyingReplay) state.runtimeNotice = { level, detail };
+                if (!state._applyingReplay) state.runtimeNotice = { level, detail, rawDetail };
                 break;
             }
             if (state.stopPending || state._aborted) break;
@@ -1669,11 +1670,14 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             if (!state._applyingReplay) state.status = state.hostRunning === true ? 'error' : 'failed';
             state._turnFailed = true;
             finalizeAgentStreamingTurn(state);
-            agentRecordRuntimeIssue(state, kind, detail);
+            agentRecordRuntimeIssue(state, kind, detail, rawDetail ? { rawDetail } : {});
             // #280: reconnect can resend the same failure. Deduplicate history independently of the live banner, including during replay.
             if (state.lastHistoryError?.kind !== kind || state.lastHistoryError?.detail !== detail) {
                 state.lastHistoryError = { kind, detail };
-                agentAppendMessage(state, { role: 'system', text: [tr(`smart.agentRuntime${kind}`), detail].filter(Boolean).join(' · ') });
+                agentAppendMessage(state, {
+                    role: 'system', text: [tr(`smart.agentRuntime${kind}`), detail].filter(Boolean).join(' · '),
+                    ...(rawDetail ? { rawDetail } : {}),
+                });
             }
             break;
         }
@@ -3325,13 +3329,17 @@ function agentCardStatusHtml(nodeId) {
     return `<span class="agent-card-status ${statusClass}" role="status">${statusText}</span>${previewHtml}`;
 }
 
+function agentNativeDiagnosticHtml(rawDetail) {
+    return rawDetail ? `<details class="agent-tui-native-diagnostic"><summary>${escapeHtml(tr('smart.agentRuntimeNativeDetail'))}</summary><span>${escapeHtml(rawDetail)}</span></details>` : '';
+}
+
 function agentReconnectBannerHtml(state) {
     const disconnected = !agentSocketInFlight(state) && (state.retryCount > 0 || state.status === 'disconnected');
     const issue = state.runtimeIssue;
     const canRestart = !agentIsReadonly(state) && state.hostRunning === false && state.hostBusy !== true && !state.stopPending && !state.confirm;
     const reconnect = disconnected && !agentIsReadonly(state);
     const action = (name, key, disabled = false) => `<button type="button" class="agent-tui-btn agent-tui-btn-retry" data-agent-runtime-action="${name}"${disabled ? ' disabled' : ''}>${escapeHtml(tr(`smart.agentRuntime${key}`))}</button>`;
-    const banner = (kind, title, detail, hint, buttons) => `<div class="agent-tui-error-banner agent-tui-runtime-${kind}" role="${kind === 'error' ? 'alert' : 'status'}"><span class="agent-tui-error-banner-text">${escapeHtml(title)}${detail ? `<br>${escapeHtml(detail)}` : ''}${hint ? `<br>${escapeHtml(hint)}` : ''}</span>${buttons}</div>`;
+    const banner = (kind, title, detail, hint, buttons, rawDetail = '') => `<div class="agent-tui-error-banner agent-tui-runtime-${kind}" role="${kind === 'error' ? 'alert' : 'status'}"><div class="agent-tui-error-banner-text">${escapeHtml(title)}${detail ? `<br>${escapeHtml(detail)}` : ''}${hint ? `<br>${escapeHtml(hint)}` : ''}${agentNativeDiagnosticHtml(rawDetail)}</div>${buttons}</div>`;
     const retry = reconnect ? action('reconnect', 'Reconnect') : '';
     const restart = canRestart ? action('restart', state.restartPending ? 'Restarting' : 'Restart', state.restartPending) : '';
     const tries = String(state.retryCount);
@@ -3343,10 +3351,10 @@ function agentReconnectBannerHtml(state) {
     const failure = issue && !issue.dismissed ? banner('error', tr(`smart.agentRuntime${issue.kind}`), issue.detail,
         [issue.exitCode != null && tr('smart.agentRuntimeExitCode').replace('{code}', String(issue.exitCode)), hint,
             state.hostRunning === true && !state.stopPending && tr('smart.agentRuntimeStopFirst')].filter(Boolean).join(' · '),
-        restart + action('dismiss-issue', 'Dismiss')) : (restart ? banner('connection', tr('smart.agentRuntimeStopped'), '', '', restart) : '');
+        restart + action('dismiss-issue', 'Dismiss'), issue.rawDetail) : (restart ? banner('connection', tr('smart.agentRuntimeStopped'), '', '', restart) : '');
     const note = state.runtimeNotice;
     const notice = note ? banner(note.level, tr(note.level === 'warning' ? 'smart.agentRuntimeWarning' : 'smart.agentRuntimeNotice'),
-        note.detail, '', action('dismiss-notice', 'Dismiss')) : '';
+        note.detail, '', action('dismiss-notice', 'Dismiss'), note.rawDetail) : '';
     return transport + failure + notice;
 }
 
@@ -3683,7 +3691,7 @@ function agentNodeBodyHtml(node) {
             messagesHtml += agentPresentationHtml(msg, readonly, state, nodeId);
         } else if (msg.role === 'system') {
             const reason = msg.confirmReason ? `<details><summary>${escapeHtml(tr('smart.agentApprovalDetails'))}</summary>${escapeHtml(msg.confirmReason)}</details>` : '';
-            messagesHtml += `<div class="agent-tui-msg agent-tui-msg-system"><span class="agent-tui-msg-text">${escapeHtml(msg.text)}</span>${reason}</div>`;
+            messagesHtml += `<div class="agent-tui-msg agent-tui-msg-system"><span class="agent-tui-msg-text">${escapeHtml(msg.text)}</span>${reason}${agentNativeDiagnosticHtml(msg.rawDetail)}</div>`;
         } else if (msg.role === 'completion') {
             messagesHtml += agentCompletionBridge()?.html(msg.completion, state) || '';
         }

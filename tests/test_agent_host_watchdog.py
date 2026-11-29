@@ -1,12 +1,5 @@
-"""#286: turn 停顿看门狗单测——busy 会话 120s 无事件先注入可操作的 stall error 事件。
-
-语义钉：
-- busy + idle>TURN_STALL_NOTIFY_SECONDS → 事件流收到 {"type":"error","stall":true}，只发一次；
-- agent_start 新 turn 重置 _stall_notified（可再次提醒）；
-- idle 未过阈值不发；status 非 busy 不发。
-"""
+"""A stall warning is observational: only real output advances its phase (#532)."""
 import asyncio
-import json
 import tempfile
 import time
 import unittest
@@ -35,7 +28,6 @@ class TurnStallWatchdogTests(unittest.TestCase):
         self.addCleanup(store.close)
         project_id = store.create_project("Watchdog test")["id"]
         self.enterContext(patch.object(agent_host_module, "_app_main", SimpleNamespace(FIREFLY_PROJECT_STORE=store)))
-        self.event_log = store.root / project_id / "agent-events" / "n1.jsonl"
         self.manager = AgentHostManager()
         self.session = AgentSession(project_id=project_id, node_id="n1", model="bailian/qwen-plus")
         self.session.status = "busy"
@@ -47,17 +39,47 @@ class TurnStallWatchdogTests(unittest.TestCase):
     def tearDown(self):
         run_async(self.manager.cleanup_all())
 
-    def test_stall_notified_once_after_threshold(self):
-        self.session._last_activity = time.time() - (TURN_STALL_NOTIFY_SECONDS + 10)
-        run_async(self.manager._idle_watchdog_pass(time.time()))
-        stalls = [e for e in self.captured if e.get("stall")]
-        self.assertEqual(len(stalls), 1, "过阈值应恰发一条 stall error")
-        self.assertEqual(stalls[0]["type"], "error")
-        self.assertIn("模型", stalls[0]["message"])
-        run_async(self.manager._idle_watchdog_pass(time.time()))
-        self.assertEqual(len([e for e in self.captured if e.get("stall")]), 1)
-        records = [json.loads(line)["event"] for line in self.event_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([e for e in records if e.get("stall")], stalls)
+    def test_stall_before_first_output_allows_prefill_and_never_marks_failure(self):
+        self.session.model = 'strata/local-fixture'
+        activity = self.session._last_activity
+        previous_result = self.session.result
+        run_async(self.manager._idle_watchdog_pass(activity + TURN_STALL_NOTIFY_SECONDS + 10))
+        self.assertFalse(self.captured, '首段输出前允许更长预填充时间')
+        run_async(self.manager._idle_watchdog_pass(activity + 250))
+        run_async(self.manager._idle_watchdog_pass(activity + 260))
+        stall, = [e for e in self.captured if e.get('stall')]
+        self.assertEqual((stall['type'], stall.get('level'), stall.get('phase')), ('error', 'warning', 'first_output'))
+        self.assertIn('首段', stall['message'])
+        self.assertNotIn('重发', stall['message'])
+        self.assertEqual(self.session.status, 'busy')
+        self.assertEqual(self.session.result, previous_result)
+        self.assertEqual(self.session._last_activity, activity)
+        events = self.manager.load_events(self.session.project_id, self.session.node_id)['events']
+        self.assertEqual([row['event'] for row in events if row['event'].get('stall')], [stall])
+
+    def test_stream_stall_preserves_the_earlier_warning_window(self):
+        run_async(self.manager._dispatch_event(self.session, {'type': 'message_update',
+            'assistantMessageEvent': {'type': 'text_delta', 'delta': '部分回复'}}))
+        activity = self.session._last_activity
+        run_async(self.manager._idle_watchdog_pass(activity + TURN_STALL_NOTIFY_SECONDS - 1))
+        self.assertFalse(any(e.get('stall') for e in self.captured))
+        run_async(self.manager._idle_watchdog_pass(activity + TURN_STALL_NOTIFY_SECONDS + 1))
+        stall, = [e for e in self.captured if e.get('stall')]
+        self.assertEqual((stall.get('level'), stall.get('phase')), ('warning', 'stream'))
+        self.assertIn('输出暂停', stall['message'])
+        self.assertEqual(self.session.status, 'busy')
+
+    def test_warning_does_not_postpone_hard_reclamation(self):
+        from app.services.agent_host import IDLE_TIMEOUT_SECONDS
+
+        self.session.model = 'local/model'
+        activity = self.session._last_activity
+        with patch.object(self.manager, '_kill_process_tree') as kill:
+            run_async(self.manager._idle_watchdog_pass(activity + 250))
+            kill.assert_not_called()
+            run_async(self.manager._idle_watchdog_pass(activity + IDLE_TIMEOUT_SECONDS + 1))
+            kill.assert_awaited_once_with(self.session, reason='idle timeout')
+        self.assertEqual(self.session.result, {'status': 'error', 'error_kind': 'timeout_idle'})
 
     def test_no_notice_under_threshold_or_idle_status(self):
         run_async(self.manager._idle_watchdog_pass(time.time()))

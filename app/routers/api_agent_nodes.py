@@ -15,7 +15,7 @@ from app.services.agent_host import (
 from app.services.agent_errors import agent_error, translate_detail
 from app.services.agent_message_refs import resolve_node_refs
 from app.services.agent_attachments import attachment_root, resolve_attachments, save_attachment
-from app.services.agent_node_host_settings import AgentHostTransaction
+from app.services.agent_node_host_settings import AgentHostTransaction, localize_host_capabilities
 from app.routers.api_agent_tools import (
     _find_node, _snapshot_node, _apply_mutations, _broadcast_canvas_updated,
     _open_canvas, reset_generation_counts,
@@ -80,12 +80,12 @@ def _settings_user_edit(body: dict) -> bool:
     reserved = {"createdBy", "agentNodeId", "userTouchedAt", "promptEditedByUser",
                 "created_at", "updated_at", "createdAt", "updatedAt"}
     if reserved.intersection(body):
-        raise agent_error(400, "INVALID_ARGUMENT", "Ownership and timestamps are server-owned",
-                          "Remove ownership and timestamp fields; use user_edit=true for a manual change.")
+        raise agent_error(400, "INVALID_ARGUMENT", "节点归属和时间戳由服务端管理。",
+                          "请移除归属和时间戳字段；人工编辑请发送 user_edit=true。")
     user_edit = body.get("user_edit", False)
     if type(user_edit) is not bool:
-        raise agent_error(400, "INVALID_ARGUMENT", "user_edit must be a boolean",
-                          "Omit user_edit or send the JSON boolean true or false.")
+        raise agent_error(400, "INVALID_ARGUMENT", "user_edit 必须是布尔值。",
+                          "请省略 user_edit，或发送 JSON 布尔值 true 或 false。")
     return user_edit
 
 
@@ -116,13 +116,13 @@ async def _update_node_settings(project_id: str, node_id: str, build_fields, *, 
             return True
         except RevisionConflict:
             if attempt == 7:
-                raise agent_error(409, "CANVAS_CONFLICT", "Canvas mutation failed after retries",
-                                  "画布并发冲突（已自动重试 8 次）；先调用 canvas.list_nodes 查看最新状态再重新提交。")
+                raise agent_error(409, "CANVAS_CONFLICT", "画布并发写入冲突（已自动重试 8 次）。",
+                                  "请刷新画布或调用 canvas.list_nodes，核对当前节点后再提交。")
         except HTTPException:
             raise
         except Exception as exc:
-            raise agent_error(409, "CANVAS_CONFLICT", str(exc),
-                              "画布写入冲突；先调用 canvas.list_nodes 查看最新状态再重试。") from exc
+            raise agent_error(409, "CANVAS_CONFLICT", "未能写入画布。",
+                              "请刷新画布或调用 canvas.list_nodes 核对节点；若仍失败，请联系管理员。") from exc
 
 
 async def _update_node_field(project_id: str, node_id: str, field: str, value: Any, *, user_edit: bool = False):
@@ -346,10 +346,11 @@ async def get_agent_capabilities(
     _open_canvas(project_id)  # Keep the existing project-not-found contract.
     from app.services.agent_model_capabilities import get_capabilities
     try:
-        return await asyncio.to_thread(get_capabilities, host, model)
+        result = await asyncio.to_thread(get_capabilities, host, model)
     except ValueError as exc:
-        raise agent_error(400, "INVALID_ARGUMENT", str(exc),
-                          "选择 pi/codex 和宿主目录中的模型；留空表示跟随宿主。") from exc
+        raise agent_error(400, "INVALID_ARGUMENT", "宿主或模型参数无效。",
+                          "请选择 pi/codex 和对应列表中的模型；model 留空表示跟随宿主。") from exc
+    return localize_host_capabilities(result)
 
 
 @router.get("/chat-models")
@@ -403,7 +404,8 @@ async def set_agent_settings(project_id: str, node_id: str, body: dict = Body(..
     user_edit = _settings_user_edit(body)
     unknown = body.keys() - {"host", "model", "effort", "user_edit", "expected"}
     if unknown:
-        raise agent_error(400, "INVALID_ARGUMENT", "Unknown settings fields: " + ", ".join(sorted(unknown)))
+        raise agent_error(400, "INVALID_ARGUMENT", "无法识别设置字段：" + ", ".join(sorted(unknown)),
+                          "请只发送 host、model、effort、user_edit 或 expected。")
     result = await _host_transaction(project_id, node_id).settings(body, user_edit=user_edit)
     return {**result, "canvas": _settings_canvas(project_id)}
 

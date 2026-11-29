@@ -28,6 +28,46 @@ import uuid
 _HOSTS = ("pi", "codex")
 _SETTINGS_KEYS = {"model", "effort"}
 _SESSION_KEYS = {"extSessionId", "branches", "current_branch"}
+_SETTINGS_CONFLICT_MESSAGE = "Agent 设置已被其他操作修改；请刷新节点，核对当前设置后再重试。"
+_INVALID_MODEL_MESSAGE = "模型标识（model）无效；请从所选宿主的模型列表中选择，不要手动添加空格或参数。"
+
+# Use probe codes rather than guessing from English text or exposing native diagnostics.
+_CAPABILITY_MESSAGES = {
+    "cli_wrapper_unsupported": "无法安全启动宿主 CLI；请重新安装官方 CLI，使用标准 npm 启动脚本或可执行文件。",
+    "malformed_metadata": "宿主返回了格式异常的模型信息；请更新宿主 CLI 后重试。",
+    "efforts_unavailable": "该模型未提供可选的思考档位；请选择另一个对话模型。",
+    "unsupported_default_effort": "宿主配置的默认思考档位不受默认模型支持；请在宿主 CLI 中更正默认配置后重试。",
+    "native_files_unavailable": "宿主配置文件无效或过大；请检查宿主 CLI 的配置文件后重试。",
+    "probe_timeout": "读取模型能力超时；请确认服务端能启动宿主 CLI，再重试能力探测。",
+    "probe_eof": "宿主 CLI 在返回模型信息前退出；请检查其安装与模型配置后重试。",
+    "rpc_id_mismatch": "宿主 CLI 返回了无法匹配的探测响应；请更新宿主 CLI 后重试。",
+    "native_rpc_error": "宿主 CLI 拒绝了模型能力探测；请检查其模型配置后重试。",
+    "cleanup_failed": "未能确认探测进程已退出；请让管理员检查服务端进程状态及权限后再重试。",
+    "cleanup_unavailable": "服务端无法安全管理探测进程；请让管理员检查进程权限后重试。",
+    "unsupported_model": "宿主未识别该对话模型；请从所选宿主的模型列表中选择后重试。",
+    "pagination_limit": "宿主的模型列表超过探测上限；请更新宿主 CLI 后重试。",
+    "models_unavailable": "宿主未返回可选模型；请检查宿主 CLI 的模型提供方配置后重试。",
+    "default_model_unknown": "宿主没有明确的默认模型；请在宿主 CLI 中指定默认模型后重试。",
+    "unsupported_default_model": "宿主配置的默认模型不在可选列表中；请在宿主 CLI 中更正默认模型后重试。",
+    "native_io_error": "无法读取宿主配置或完成 CLI 探测；请检查服务端的 CLI 安装与文件权限后重试。",
+}
+_CAPABILITY_FALLBACK = "无法读取宿主的模型能力；请检查宿主 CLI 安装和模型配置，再重试能力探测。"
+
+
+def _capability_message(host: str, error: object) -> str:
+    code = error.get("code") if isinstance(error, dict) else None
+    if code == "cli_missing":
+        cli = {"pi": "Pi", "codex": "Codex"}.get(host, "宿主")
+        return f"服务端找不到 {cli} CLI；请安装 {cli} CLI 或修正服务进程的 PATH，再重试能力探测。"
+    return _CAPABILITY_MESSAGES.get(code, _CAPABILITY_FALLBACK) if isinstance(code, str) else _CAPABILITY_FALLBACK
+
+
+def localize_host_capabilities(result: dict) -> dict:
+    """Replace only the user-facing diagnostic, leaving probe metadata unchanged."""
+    error = result.get("error")
+    if not isinstance(error, dict):
+        return result
+    return {**result, "error": {**error, "message": _capability_message(result["host"], error)}}
 
 
 def _host(value, field: str) -> str:
@@ -165,11 +205,12 @@ class AgentHostTransaction:
     def fields(cls, node):
         from app.constants import NODE_TYPE_AGENT
         if node.get("type") not in (NODE_TYPE_AGENT, "agent"):
-            raise cls.error(400, "invalid_agent_settings", "The settings target must be an Agent node.")
+            raise cls.error(400, "invalid_agent_settings", "此节点不是 Agent 节点；请选择 Agent 节点后重试。")
         try:
             return read_host_fields(node)
         except ValueError as exc:
-            raise cls.error(400, "invalid_agent_settings", str(exc)) from exc
+            raise cls.error(400, "invalid_agent_settings",
+                            "节点已保存的宿主设置或会话绑定格式无效；请刷新画布，若仍失败请联系管理员。") from exc
 
     def hydrate(self, session, node):
         """Restore only a stopped runtime; never replace session/listener containers.
@@ -205,13 +246,14 @@ class AgentHostTransaction:
     async def idle(self, session):
         if (session.confirm_handlers or (not session.is_running and session._reader_task is not None
                                         and not session._reader_task.done())):
-            raise self.error(409, "agent_busy", "Agent is busy; wait for the turn, queue, confirmation or stop to finish.")
+            raise self.error(409, "agent_busy", "Agent 正等待确认或尚未停止；请处理确认或等待停止完成后重试。")
         try:
             busy = await self.manager.is_session_busy(session)
         except (RuntimeError, TimeoutError, OSError) as exc:
-            raise self.error(502, "agent_state_unavailable", str(exc)) from exc
+            raise self.error(502, "agent_state_unavailable",
+                             "无法确认 Agent 是否空闲，未应用设置；请检查宿主连接后重试。") from exc
         if busy or session.confirm_handlers:
-            raise self.error(409, "agent_busy", "Agent has a native stream, compaction or pending input.")
+            raise self.error(409, "agent_busy", "Agent 尚未空闲；请等待当前任务及队列结束，或处理待确认操作后重试。")
 
     def current(self):
         return self.find_node(self.project_id, self.node_id)
@@ -222,22 +264,25 @@ class AgentHostTransaction:
             now["agentHostSettings"].get(host) != before["agentHostSettings"].get(host)
             for host in (before["agentCli"], target_host)
         ):
-            raise self.error(409, "agent_settings_conflict", "Agent settings changed concurrently; read the current node and retry.")
+            raise self.error(409, "agent_settings_conflict", _SETTINGS_CONFLICT_MESSAGE)
 
     async def capabilities(self, host, model, effort):
         from app.services import agent_model_capabilities
         try:
             result = await asyncio.to_thread(agent_model_capabilities.get_capabilities, host, model)
         except ValueError as exc:
-            raise self.error(400, "invalid_agent_settings", str(exc)) from exc
+            raise self.error(400, "invalid_agent_settings", _INVALID_MODEL_MESSAGE) from exc
         if model or effort is not None:
             if result["status"] != "available":
-                raise self.error(503, "agent_capabilities_unavailable", "Native model capabilities are unavailable; no settings were saved.")
+                diagnostic = _capability_message(host, result.get("error"))
+                raise self.error(503, "agent_capabilities_unavailable", f"设置未保存。{diagnostic}")
             if model and result["selection"]["model"] != model:
-                raise self.error(400, "invalid_agent_settings", "The native host did not resolve that exact model.")
+                raise self.error(400, "invalid_agent_settings",
+                                 "宿主未能精确匹配请求的模型；请重新从该宿主的模型列表中选择。")
             if effort is not None and effort not in result["selection"]["efforts"]:
-                raise self.error(400, "invalid_agent_settings", "The selected model does not support that reasoning effort.")
-        return result
+                raise self.error(400, "invalid_agent_settings",
+                                 "所选模型不支持该思考档位；请选择该模型支持的档位后重试。")
+        return localize_host_capabilities(result)
 
     @staticmethod
     def runtime_snapshot(session):
@@ -276,14 +321,16 @@ class AgentHostTransaction:
             if value["effort"] is not None:
                 _string(value["effort"], "expected.effort")
         except ValueError as exc:
-            raise cls.error(400, "invalid_agent_settings", str(exc)) from exc
+            raise cls.error(400, "invalid_agent_settings",
+                            "expected 必须且只能包含当前的 host、model、effort；"
+                            "host 须为 pi 或 codex，model 须为字符串，effort 须为字符串或 null。") from exc
         return dict(value)
 
     def check_expected(self, before, expected):
         host = before["agentCli"]
         current = {"host": host, **before["agentHostSettings"][host]}
         if current != expected:
-            raise self.error(409, "agent_settings_conflict", "Agent settings changed concurrently; read the current node and retry.")
+            raise self.error(409, "agent_settings_conflict", _SETTINGS_CONFLICT_MESSAGE)
 
     async def settings(self, body, *, user_edit=False, session_only=False):
         from fastapi import HTTPException
@@ -309,7 +356,7 @@ class AgentHostTransaction:
                 self.check_expected(before, expected)
             host = body.get("host", before["agentCli"])
             if host not in _HOSTS:
-                raise self.error(400, "invalid_agent_settings", "host must be pi or codex")
+                raise self.error(400, "invalid_agent_settings", "宿主参数 host 无效；请选择 pi 或 codex。")
             saved = before["agentHostSettings"].get(host, {"model": "", "effort": None})
             model = body.get("model", saved["model"])
             effort = body.get("effort", saved["effort"])
@@ -318,16 +365,19 @@ class AgentHostTransaction:
             try:
                 _string(model, "model")
                 _effort(effort, "effort")
+            except ValueError as exc:
+                raise self.error(400, "invalid_agent_settings",
+                                 "模型或思考档位的参数无效；请选择宿主列表中的模型和该模型支持的档位。") from exc
+            try:
                 validate_spawn_arg("model", model, model=True)
             except ValueError as exc:
-                raise self.error(400, "invalid_agent_settings", str(exc)) from exc
-            # Reject busy before an unavailable/slow metadata probe. The
-            # second check below covers steer/follow-up during that await.
+                raise self.error(400, "invalid_agent_settings", _INVALID_MODEL_MESSAGE) from exc
+            # The second idle check covers steer/follow-up during the metadata await.
             await self.idle(session)
-            # Capability defaults come from a sanitized metadata-only probe,
-            # not the production session environment. Do NOT claim equivalence.
+            # ADR 0024: sanitized metadata is not production-default readback.
             if (saved["model"] and not model) or (saved["effort"] is not None and effort is None):
-                raise self.error(409, "agent_default_unverified", "The production host default is unverified; the previous override was not cleared.")
+                raise self.error(409, "agent_default_unverified",
+                                 "无法验证宿主实际运行时的默认值，原覆盖值仍保留；请显式选择模型或思考档位。")
             capabilities = await self.capabilities(host, model, effort)
             await self.idle(session)
             if node is not None:
@@ -339,14 +389,17 @@ class AgentHostTransaction:
                 try:
                     await self.manager.stop_session(session)  # Includes old reader/callback completion.
                 except (RuntimeError, TimeoutError, OSError) as exc:
-                    raise self.error(502, "agent_stop_failed", str(exc)) from exc
+                    raise self.error(502, "agent_stop_failed",
+                                     "无法确认当前宿主已停止，未切换宿主；请确认会话已停止后重试。") from exc
             else:
                 try:
                     await self.manager.apply_runtime_settings(session, model, effort)
                 except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
                     if session.is_busy or session.confirm_handlers:
-                        raise self.error(409, "agent_busy", "Agent became busy before the settings could be applied.") from exc
-                    raise self.error(502, "agent_settings_failed", str(exc)) from exc
+                        raise self.error(409, "agent_busy",
+                                         "应用设置前 Agent 已开始处理任务；请等待任务结束或处理确认后重试。") from exc
+                    raise self.error(502, "agent_settings_failed",
+                                     "宿主未能应用新设置，画布未保存；请检查会话状态，必要时重新连接后重试。") from exc
 
             def build(current):
                 now = self.fields(current)
@@ -359,7 +412,8 @@ class AgentHostTransaction:
                     return {}
                 self.check_unchanged_selection(now, before, host)
                 if switching and now["agentHostSessions"] != before["agentHostSessions"]:
-                    raise self.error(409, "agent_settings_conflict", "Agent bindings changed concurrently.")
+                    raise self.error(409, "agent_settings_conflict",
+                                     "Agent 会话绑定已被其他操作修改；请刷新节点，核对当前会话后再重试。")
                 fields = build_host_settings_fields(current, host, model, effort)
                 if switching and old_ext and session.agent_cli == before["agentCli"]:
                     fields["agentHostSessions"][before["agentCli"]]["extSessionId"] = old_ext
@@ -379,7 +433,8 @@ class AgentHostTransaction:
                             session.effort_submitted = session.effort_effective = None
                             session._effort_source = "pi:rollback-unconfirmed"
                             session.last_error = f"Settings were not saved; runtime rollback failed: {rollback}"
-                            raise self.error(502, "agent_rollback_failed", session.last_error) from failure
+                            raise self.error(502, "agent_rollback_failed",
+                                             "设置未保存，且无法确认宿主已恢复原设置；请重新连接会话后核对设置。") from failure
                     raise
             if node is not None:
                 session.allow_session_discovery = False

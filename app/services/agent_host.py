@@ -105,9 +105,8 @@ def maybe_warm_codex(node_id: str = "") -> bool:
 IDLE_TIMEOUT_SECONDS = 15 * 60
 # 空闲 watchdog 扫描间隔。
 IDLE_WATCHDOG_INTERVAL_SECONDS = 60.0
-# #286：turn 停顿提醒阈值。busy 会话超过该秒数无任何事件（如上游模型服务器
-# 未启动/不可达时 pi 静默挂起）先向事件流注入 stall error（前端可见、可换
-# 模型/重连），不杀进程；真正 reap 仍按 IDLE_TIMEOUT_SECONDS。
+# #532: local model prefill gets twice the stream gap; neither warning moves the hard deadline.
+TURN_FIRST_OUTPUT_NOTIFY_SECONDS = 240.0
 TURN_STALL_NOTIFY_SECONDS = 120.0
 # 连续自动 respawn 上限：超过说明 sidecar 处于崩溃循环，停止自愈并终态化。
 MAX_CONSECUTIVE_RESPAWNS = 5
@@ -123,6 +122,10 @@ STDERR_CHUNK_CHARS = 512
 # 错误五元组：agent CLI 结果归一为
 # {status ∈ done|aborted|error, error_kind ∈ timeout_idle|timeout_hard|crash|stopped|llm_error}
 # （对照 ComfyArt bot/providers.py TurnResult）。
+_CODEX_RESUME_MODEL_WARNING = re.compile(
+    r'^This session was recorded with model `([^`]+)` but is resuming with `([^`]+)`\.'
+    r'(?: Consider switching back\b.*)?$', re.DOTALL,
+)
 RESULT_DONE = "done"
 RESULT_ABORTED = "aborted"
 RESULT_ERROR = "error"
@@ -139,6 +142,24 @@ LIVE_SESSION_STATUSES = frozenset({"starting", "running", "busy", "waiting_confi
 def normalize_result(status: str, error_kind: str = "") -> dict:
     """构造归一化结果（错误五元组），取值集合见上方常量。"""
     return {"status": status, "error_kind": error_kind}
+
+
+def _codex_failure_summary(raw_detail: str, *, native_failure: bool, exit_code: Optional[int]) -> str:
+    diagnostic = raw_detail.lower()
+    if any(term in diagnostic for term in ('unauthorized', 'sign in', 'not logged in', 'invalid api key')):
+        reason = 'Codex 身份验证失败，请检查登录或凭据。'
+    elif any(term in diagnostic for term in ('quota', 'rate limit', 'too many requests')):
+        reason = 'Codex 请求受额度或频率限制，请检查账户状态。'
+    elif 'model' in diagnostic and any(term in diagnostic for term in ('not supported', 'not found', 'does not exist', 'not available')):
+        reason = 'Codex 无法使用所选模型，请检查模型和账户权限。'
+    elif any(term in diagnostic for term in ('connection reset', 'connection refused', 'stream ended', 'timed out')):
+        reason = 'Codex 与服务的连接中断或超时，请检查连接。'
+    elif raw_detail:
+        reason = 'Codex 报告本轮失败。' if native_failure else 'Codex 未完成本轮，请查看原始诊断。'
+    else:
+        reason = ('Codex 报告本轮失败。' if native_failure
+                  else f'Codex 执行结果不确定（exit={exit_code}）。')
+    return f'{reason} 不会自动重发。'
 
 
 # #476: keep in sync with the guarded extension's exact SDK contract.
@@ -512,6 +533,7 @@ class AgentSession:
     _layout_response_epoch: int = 0
     _codex_cleanup: bool = False
     _codex_abort_requested: bool = False
+    _codex_completed_model: Optional[tuple[str, str]] = None
     _pi_abort_watchdog: Optional[asyncio.Task] = field(default=None, repr=False)
     _input_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _follow_ups: deque = field(default_factory=deque, repr=False)
@@ -527,7 +549,8 @@ class AgentSession:
     _started_at: float = 0.0
     _last_activity: float = 0.0
     _turn_started_at: float = 0.0  # #258：当前 turn 起点（agent_start → agent_end 时长）
-    _stall_notified: bool = False  # #286：本 turn 是否已发过停顿提醒
+    _stall_notified: bool = False
+    _turn_has_output: bool = False
     # --- #239：超时必杀 / 退出树杀 / 错误五元组 ---
     _stopping: bool = False  # 手动 stop 进行中：reader finally 不得自动 respawn
     # #318 票 B：codex 单轮态旗。busy 判定用它而非 process——agent_end 已发但进程
@@ -736,6 +759,7 @@ class AgentHostManager:
         session._native_state = {}
         session._tool_ts = {}
         session._retrying = False
+        session._codex_completed_model = None
         session.status = "stopped"
         session.last_error = ""
 
@@ -947,7 +971,7 @@ class AgentHostManager:
                     continue
 
                 session._last_activity = time.time()
-                await self._dispatch_event(session, event, host=host, generation=generation)
+                await self._dispatch_event(session, event, host=host, generation=generation, native_pi=True)
 
         except asyncio.CancelledError:
             pass
@@ -1010,13 +1034,25 @@ class AgentHostManager:
                     await self.spawn_session(session, continue_session=True)
 
     async def _dispatch_event(self, session: AgentSession, event: dict, *,
-                              host: Optional[str] = None, generation: Optional[int] = None):
+                              host: Optional[str] = None, generation: Optional[int] = None,
+                              native_pi: bool = False):
         """Dispatch current-generation frames only; stale readers cannot mutate state."""
         host = session.agent_cli if host is None else host
         generation = session.generation if generation is None else generation
         if not self._runtime_matches(session, host, generation):
             return
         _etype = event.get("type", "")
+        if native_pi and session._pi_abort_watchdog is not None:
+            if _etype in ('error', 'llm_error') or (_etype == 'auto_retry_end' and event.get('success') is False):
+                # The abort can end the transport before a terminal model frame is written.
+                # The existing watchdog still owns the outcome if Pi never settles.
+                return
+            if _etype == 'turn_end':
+                message = event.get('message') or {}
+                if message.get('stopReason') in ('error', 'aborted') or message.get('errorMessage'):
+                    event['message'] = {k: v for k, v in message.items() if k != 'errorMessage'}
+                    event['message']['stopReason'] = 'aborted'
+                    session.result = normalize_result(RESULT_ABORTED, ERROR_KIND_STOPPED)
         # Capture before persistence or subscribers can drain FIFO into a later user turn.
         if _etype == 'agent_end':
             event['turn_id'] = session._current_turn_id
@@ -1042,6 +1078,7 @@ class AgentHostManager:
             session.status = "busy"
             session._turn_started_at = time.time()
             session._stall_notified = False
+            session._turn_has_output = False
         elif event_type == "agent_end":
             session._turn_open = False
             session.status = "running"
@@ -1063,7 +1100,13 @@ class AgentHostManager:
         elif event_type == "auto_retry_end":
             session._retrying = False
 
-        if event_type in ("error", "llm_error"):
+        output = event.get('assistantMessageEvent') if event_type == 'message_update' else None
+        if not session._turn_has_output and (event_type == 'tool_execution_start' or (
+                isinstance(output, dict) and output.get('type') in ('text_delta', 'thinking_delta')
+                and output.get('delta'))):
+            session._turn_has_output = True
+            session._stall_notified = False
+        if event_type in ('error', 'llm_error') and event.get('level') not in ('warning', 'notice'):
             session.result = normalize_result(RESULT_ERROR, ERROR_KIND_LLM_ERROR)
         finishing = event_type == "agent_end"
         if finishing:
@@ -1649,10 +1692,9 @@ class AgentHostManager:
         # #343: reject unresolved npm wrappers instead of invoking an implicit shell.
         cmd = finalize_spawn_argv(cmd)
 
-        resume_rejected = None
+        stderr_result = Future()
         replay_through = None
         if resumed and degrade_budget:
-            resume_rejected = Future()
             # The admitted user_prompt and any follow-ups logged during this attempt
             # must not be included in its history replay.
             try:
@@ -1660,7 +1702,6 @@ class AgentHostManager:
                 replay_through = session._event_seq
             except ValueError:
                 logger.warning("Cannot establish replay history boundary for %s", session.node_id)
-                resume_rejected = None
 
         session.last_error = ""
         session._codex_abort_requested = False
@@ -1721,13 +1762,12 @@ class AgentHostManager:
         session._started_at = time.time()
         session._last_activity = time.time()
         def _read_stderr() -> None:
-            # Match the local ADR 0024 diagnostic for the exact attempted binding.
-            # A shared stderr tail could contain a previous process's failure.
+            # Both diagnostics and a replay decision must belong to this attempt.
             expected = (f"Error: no rollout found for thread id {turn_binding}"
-                        if resume_rejected is not None else None)
-            rejected = self._drain_stderr(session, process=process, expected=expected)
-            if resume_rejected is not None:
-                resume_rejected.set_result(rejected)
+                        if replay_through is not None else None)
+            chunks = deque(maxlen=STDERR_MAX_CHUNKS)
+            rejected = self._drain_stderr(session, process=process, expected=expected, chunks=chunks)
+            stderr_result.set_result((rejected, ''.join(chunks)[-STDERR_TAIL_CHARS:].strip()))
 
         session._stderr_thread = threading.Thread(
             target=_read_stderr,
@@ -1752,8 +1792,8 @@ class AgentHostManager:
         session._reader_task = asyncio.create_task(
             self._read_codex_turn(session, process, resumed, message, degrade_budget,
                                   settings_snapshot=settings_snapshot, ref_paths=tuple(ref_paths or ()),
-                                  host=host, generation=generation, resume_rejected=resume_rejected,
-                                  replay_through=replay_through)
+                                  host=host, generation=generation, stderr_result=stderr_result,
+                                  resume_binding=turn_binding, replay_through=replay_through)
         )
 
     async def _read_codex_turn(
@@ -1765,7 +1805,8 @@ class AgentHostManager:
         degrade_budget: bool,
         *, settings_snapshot: Optional[tuple[str, Optional[str]]] = None,
         ref_paths: tuple = (), host: Optional[str] = None, generation: Optional[int] = None,
-        resume_rejected: Optional[Future] = None, replay_through: Optional[int] = None,
+        stderr_result: Optional[Future] = None, resume_binding: Optional[str] = None,
+        replay_through: Optional[int] = None,
     ) -> None:
         """codex 单轮 reader：JSONL → 内部词汇（ADR 0024 §1），轮末清进程槽。"""
         from .agent_adapters.codex_adapter import map_codex_event
@@ -1773,7 +1814,11 @@ class AgentHostManager:
         host = session.agent_cli if host is None else host
         generation = session.generation if generation is None else generation
         settings_snapshot = settings_snapshot or (session.model, session.reasoning_effort)
-        saw_turn_completed = False
+        saw_turn_completed = saw_turn_aborted = False
+        native_failure = False
+        native_detail = ''
+        prior_model = session._codex_completed_model
+        model_notice_sent = False
         saw_output = empty_stdout = False
         cancelled = False
         try:
@@ -1793,7 +1838,19 @@ class AgentHostManager:
                 except json.JSONDecodeError:
                     logger.warning(f"codex {session.node_id}: non-JSONL line: {line[:120]!r}")
                     continue
-                if raw.get("type") == "thread.started":
+                if not isinstance(raw, dict):
+                    continue
+                session._last_activity = time.time()
+                raw_type = raw.get('type')
+                if raw_type in ('turn.failed', 'error'):
+                    error = raw.get('error') if raw_type == 'turn.failed' else raw
+                    detail = error.get('message') if isinstance(error, dict) else None
+                    # Prefer the terminal turn reason to the preceding stream error.
+                    if isinstance(detail, str) and detail.strip() and (raw_type == 'turn.failed' or not native_detail):
+                        native_detail = detail.strip()[:1200]
+                    native_failure = True
+                    continue
+                if raw_type == "thread.started":
                     thread_id = str(raw.get("thread_id") or "")
                     if thread_id and thread_id != session.ext_session_id:
                         session.ext_session_id = thread_id
@@ -1802,13 +1859,27 @@ class AgentHostManager:
                         if session._current_turn_id:
                             self._persist_event(session, {"type": "input_branch_bound"}, host=host,
                                                 generation=generation, input_binding=True)
-                if raw.get("type") == "turn.completed":
+                if raw_type == 'turn.completed':
+                    if native_failure or saw_turn_aborted:
+                        continue
                     saw_turn_completed = True
-                    session._turn_open = False  # 轮已逻辑结束：新 prompt 可排队下一轮
-                if raw.get("type") == "turn_aborted":
                     session._turn_open = False
+                if raw_type == 'turn_aborted':
+                    saw_turn_aborted = True
+                    session._turn_open = False
+                    continue
                 for event in map_codex_event(raw):
                     etype = event.get("type")
+                    if event.get('code') == 'CODEX_ITEM_WARNING' and resume_binding and prior_model:
+                        match = _CODEX_RESUME_MODEL_WARNING.fullmatch(event['raw_detail'])
+                        if (match and resume_binding == session.ext_session_id == prior_model[0]
+                                and prior_model[1] != settings_snapshot[0]
+                                and match.groups() == (prior_model[1], settings_snapshot[0])):
+                            if model_notice_sent:
+                                continue
+                            model_notice_sent = True
+                            event.update(code='CODEX_RESUME_MODEL_CHANGED', level='notice',
+                                         message='已换模型，这次发送沿用当前对话')
                     if etype == "raw_item":
                         # 监理裁定：未知 item 取证仅入库，不广播 live（回放消费方忽略）。
                         self._persist_event(session, event, host=host, generation=generation)
@@ -1842,56 +1913,72 @@ class AgentHostManager:
             # Keep the same logical turn and request reserved through recovery or
             # terminal classification. A nonzero exit and silence alone prove nothing.
             session._codex_cleanup = True
-            if (resumed and degrade_budget and resume_rejected is not None and replay_through is not None
+            rejected, stderr_tail = False, ''
+            if stderr_result is not None and (not saw_turn_completed or exit_code != 0 or native_failure):
+                try:
+                    rejected, stderr_tail = await asyncio.wait_for(
+                        asyncio.shield(asyncio.wrap_future(stderr_result)), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                if not self._runtime_matches(session, host, generation) or session._stopping:
+                    return
+            if (resumed and degrade_budget and replay_through is not None and rejected
                     and clean_wait and type(exit_code) is int and exit_code > 0 and empty_stdout
                     and not cancelled and not session._codex_abort_requested):
                 try:
-                    rejected = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(resume_rejected)),
-                                                      timeout=1.0)
-                except asyncio.TimeoutError:
-                    rejected = False
+                    context, turns = self._build_replay_context(session, completed_through=replay_through)
+                except (OSError, ValueError):
+                    logger.warning("Could not read Codex replay history for %s", session.node_id)
+                    context, turns = "", 0
+                await self._dispatch_event(session, {
+                    "type": "error", "level": "warning",
+                    "message": f"会话续接失败，正在重建（重放 {turns} 轮上下文）"},
+                    host=host, generation=generation)
                 if not self._runtime_matches(session, host, generation) or session._stopping:
                     return
-                if rejected and not session._codex_abort_requested:
+                if not session._codex_abort_requested:
+                    retry_message = (f"{context}\n\n（以上是画布历史重放，请接着继续）\n{message}"
+                                     if context else message)
                     try:
-                        context, turns = self._build_replay_context(session, completed_through=replay_through)
-                    except (OSError, ValueError):
-                        logger.warning("Could not read Codex replay history for %s", session.node_id)
-                        context, turns = "", 0
-                    await self._dispatch_event(session, {
-                        "type": "error", "message": f"会话续接失败，正在重建（重放 {turns} 轮上下文）"},
-                        host=host, generation=generation)
-                    if not self._runtime_matches(session, host, generation) or session._stopping:
-                        return
-                    if not session._codex_abort_requested:
-                        retry_message = (f"{context}\n\n（以上是画布历史重放，请接着继续）\n{message}"
-                                         if context else message)
-                        try:
-                            await self._codex_turn(session, retry_message, allow_resume=False, degrade_budget=False,
-                                                   settings_snapshot=settings_snapshot, ref_paths=list(ref_paths))
-                        except (RuntimeError, OSError, ValueError) as e:
-                            logger.warning("Codex replay retry failed for %s: %s", session.node_id, e)
-                            # A failed spawn may have advanced the generation before raising.
-                            if (session._stopping or session._reader_task is not asyncio.current_task()
-                                    or session.agent_cli != host or session.generation not in (generation, generation + 1)):
-                                return
-                            generation = session.generation
-                        else:
-                            session._codex_cleanup = False
+                        await self._codex_turn(session, retry_message, allow_resume=False, degrade_budget=False,
+                                               settings_snapshot=settings_snapshot, ref_paths=list(ref_paths))
+                    except (RuntimeError, OSError, ValueError) as e:
+                        logger.warning("Codex replay retry failed for %s: %s", session.node_id, e)
+                        # A failed spawn may have advanced the generation before raising.
+                        if (session._stopping or session._reader_task is not asyncio.current_task()
+                                or session.agent_cli != host or session.generation not in (generation, generation + 1)):
                             return
+                        generation = session.generation
+                    else:
+                        session._codex_cleanup = False
+                        return
             maybe_warm_codex(session.node_id)
-            uncertain = cancelled or not saw_turn_completed or exit_code not in (0,)
-            if uncertain:
+            aborted = saw_turn_aborted or (session._codex_abort_requested and not saw_turn_completed)
+            incomplete = (aborted or native_failure or cancelled or not saw_turn_completed
+                          or (exit_code != 0 and not session._codex_abort_requested))
+            if incomplete:
                 async with session._input_lock:
                     await self._classify_follow_ups(session)
                 if session._current_request_id is not None:
                     await self._dispatch_event(session, {
                         "type": "input_delivery_terminal", "request_id": session._current_request_id,
                         "delivery": "uncertain"}, host=host, generation=generation)
-                session.last_error = f"codex 执行结果不确定（exit={exit_code}），不会自动重发"
-                await self._dispatch_event(session, {
-                    "type": "error", "message": session.last_error, "delivery": "uncertain"},
-                    host=host, generation=generation)
+                if aborted:
+                    session.result = normalize_result(RESULT_ABORTED, ERROR_KIND_STOPPED)
+                    await self._dispatch_event(session, {'type': 'turn_end', 'message': {'stopReason': 'aborted'}},
+                                               host=host, generation=generation)
+                else:
+                    raw_detail = native_detail or stderr_tail
+                    session.last_error = _codex_failure_summary(raw_detail, native_failure=native_failure, exit_code=exit_code)
+                    failure = {'type': 'error', 'level': 'error', 'message': session.last_error, 'delivery': 'uncertain'}
+                    if raw_detail:
+                        failure['raw_detail'] = raw_detail
+                    await self._dispatch_event(session, failure, host=host, generation=generation)
+                if (aborted or native_failure) and not saw_turn_completed:
+                    await self._dispatch_event(session, {'type': 'agent_end', 'status': 'running'},
+                                               host=host, generation=generation)
+            elif session.ext_session_id:
+                session._codex_completed_model = (session.ext_session_id, settings_snapshot[0])
             async with session._input_lock:
                 session._codex_cleanup = False
                 if not self._runtime_matches(session, host, generation) or session._stopping:
@@ -2287,16 +2374,19 @@ class AgentHostManager:
             return state
         return None
 
-    def _drain_stderr(self, session: AgentSession, *, process=None, expected: Optional[str] = None) -> bool:
+    def _drain_stderr(self, session: AgentSession, *, process=None, expected: Optional[str] = None,
+                      chunks: Optional[deque] = None) -> bool:
         """#239: Keep pipes draining; confirm an expected diagnostic only after EOF."""
         process = session.process if process is None else process
+        if chunks is None:
+            chunks = session._stderr_chunks
         if process is None or process.stderr is None:
             return False
         matched = False
         try:
             for line in process.stderr:
                 chunk = line if len(line) <= STDERR_CHUNK_CHARS else line[-STDERR_CHUNK_CHARS:]
-                session._stderr_chunks.append(chunk)
+                chunks.append(chunk)
                 if expected is not None and line.strip():
                     if not matched and line.rstrip("\r\n") == expected:
                         matched = True
@@ -3038,18 +3128,16 @@ class AgentHostManager:
             if session.status not in ("busy", "waiting_confirm"):
                 continue
             idle = now - session._last_activity
-            if idle > TURN_STALL_NOTIFY_SECONDS and not session._stall_notified:
+            streaming = session._turn_has_output
+            threshold = TURN_STALL_NOTIFY_SECONDS if streaming else TURN_FIRST_OUTPUT_NOTIFY_SECONDS
+            if (session.status == 'busy' and threshold < idle <= IDLE_TIMEOUT_SECONDS
+                    and not session._stall_notified):
                 session._stall_notified = True
-                logger.warning(f"Agent {session.node_id} turn stalled: no events for {idle:.0f}s while busy (#286)")
-                _tail = session.stderr_tail.strip()[-300:]
+                prefix = '模型输出暂停' if streaming else '仍在等待模型首段输出'
                 await self._dispatch_event(session, {
-                    "type": "error",
-                    "stall": True,
-                    "message": (
-                        f"模型已 {idle:.0f} 秒无响应（可能上游不可达或模型服务器未启动）。"
-                        "请在模型下拉换一个模型重发；仍无响应可点重试连接。"
-                        + (f"\npi 诊断（stderr 尾部）：{_tail}" if _tail else "")
-                    ),
+                    'type': 'error', 'level': 'warning', 'stall': True,
+                    'phase': 'stream' if streaming else 'first_output',
+                    'message': f'{prefix}（{idle:.0f} 秒未收到新事件）。本轮仍在运行。',
                 })
             if idle <= IDLE_TIMEOUT_SECONDS:
                 continue

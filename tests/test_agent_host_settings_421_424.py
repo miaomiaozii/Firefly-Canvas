@@ -564,7 +564,9 @@ def test_busy_matrix_never_saves_or_stops(env, flag, value):
     before = env.store.canvas(env.project_id)
     response = env.client.post(env.url + "/settings", json={"host": "codex"})
     assert response.status_code == 409, response.text
-    assert response.json()["detail"]["code"] == "agent_busy"
+    detail = response.json()["detail"]
+    assert detail["code"] == "agent_busy" and detail["retryable"] is True
+    assert "等待" in detail["message"] and "重试" in detail["message"]
     assert env.store.canvas(env.project_id) == before
     assert env.manager.stops == env.manager.spawns == 0
     assert not any(c["type"].startswith("set_") for c in env.manager.commands)
@@ -617,33 +619,58 @@ def test_invalid_pair_has_no_partial_effects(env, body):
     assert env.manager.stops == 0
 
 
-def test_unavailable_metadata_never_guesses_effort(env, monkeypatch):
+@pytest.mark.parametrize("code,action", [("cli_missing", "安装 Pi CLI"), ("offline", "重试能力探测")])
+def test_unavailable_metadata_never_guesses_effort(env, monkeypatch, code, action):
+    diagnostic = {"code": code, "message": "private native diagnostic"}
+
     def unknown(host, model=""):
         result = capabilities(host, model)
-        result.update(status="unavailable", error={"code": "offline"})
+        result.update(status="unavailable", error=diagnostic)
         result["selection"]["efforts"] = []
         return result
+
     monkeypatch.setattr(caps, "get_capabilities", unknown)
     before = env.store.canvas(env.project_id)
     response = env.client.post(env.url + "/settings", json={"model": "provider/new", "effort": "high"})
     assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert set(detail) == {"code", "message", "retryable"}
+    assert detail["code"] == "agent_capabilities_unavailable" and detail["retryable"] is True
+    assert "未保存" in detail["message"] and action in detail["message"]
+    assert diagnostic["message"] not in detail["message"]
     assert env.store.canvas(env.project_id) == before
     response = env.client.post(env.url + "/settings", json={"model": None, "effort": ""})
     assert response.status_code == 200, response.text
-    assert response.json()["capabilities"]["status"] == "unavailable"
-    assert response.json()["effort_state"]["effective"] is None
+    data = response.json()
+    assert data["capabilities"]["status"] == "unavailable"
+    error = data["capabilities"]["error"]
+    assert error["code"] == code and action in error["message"]
+    assert diagnostic["message"] == "private native diagnostic"
+    assert data["effort_state"]["effective"] is None
 
 
+@pytest.mark.parametrize("host", ["pi", "codex"])
 @pytest.mark.parametrize("field,value", [("model", ""), ("model", None), ("effort", ""), ("effort", None)])
-def test_reset_requires_verified_production_default_or_explicit_failure(env, field, value):
-    node = {**saved(env), **build_host_settings_fields(saved(env), "pi", "provider/old", "high")}
+def test_reset_requires_verified_production_default_or_explicit_failure(env, monkeypatch, host, field, value):
+    choice = {"host": host, "model": "provider/old", "effort": "high"}
+    node = {**saved(env), **build_host_settings_fields(saved(env), **choice)}
     seed(env, node)
+
+    def no_probe(*args):
+        pytest.fail("an isolated metadata probe cannot verify production defaults")
+
+    monkeypatch.setattr(caps, "get_capabilities", no_probe)
     before = env.store.canvas(env.project_id)
-    response = env.client.post(env.url + "/settings", json={field: value})
+    response = env.client.post(env.url + "/settings", json={field: value, "expected": choice, "user_edit": True})
     assert response.status_code == 409, response.text
-    assert response.json()["detail"]["code"] == "agent_default_unverified"
+    detail = response.json()["detail"]
+    assert set(detail) == {"code", "message", "retryable"}
+    assert detail["code"] == "agent_default_unverified" and detail["retryable"] is True
+    assert "无法验证" in detail["message"] and "原覆盖值" in detail["message"]
+    assert "显式选择" in detail["message"]
     assert env.store.canvas(env.project_id) == before
     assert not env.manager.commands
+    assert env.manager.stops == env.manager.spawns == 0
 
 
 def test_host_roundtrip_restores_own_binding_branches_and_listener_identity(env):
@@ -875,7 +902,11 @@ def test_cas_rollback_failure_is_explicit_and_clears_false_effective_state(env, 
     monkeypatch.setattr(env.manager, "apply_runtime_settings", cannot_restore)
     monkeypatch.setattr(api, "_update_node_settings", conflict)
     response = env.client.post(env.url + "/settings", json={"model": "provider/new", "effort": "high"})
-    assert response.status_code == 502 and response.json()["detail"]["code"] == "agent_rollback_failed"
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert detail["code"] == "agent_rollback_failed" and detail["retryable"] is True
+    assert "未保存" in detail["message"] and "重新连接" in detail["message"]
+    assert "rollback native unavailable" not in detail["message"]
     assert env.store.canvas(env.project_id) == before
     assert session.effort_state["effective"] is None
     assert session.effort_state["source"] == "pi:rollback-unconfirmed"

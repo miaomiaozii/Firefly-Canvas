@@ -219,6 +219,8 @@ def map_codex_event(raw: dict) -> List[dict]:
                     else:
                         result = raw_res if raw_res is not None else {}
                 err = item.get("error")
+                if err and not result:
+                    result = str((err.get("message") or err) if isinstance(err, dict) else err)
                 events.append({"type": "tool_execution_end", "toolCallId": item_id,
                                "toolName": name,
                                # #322 监理钉①：args≠整个 item（双份 result/语义错位）；
@@ -227,13 +229,15 @@ def map_codex_event(raw: dict) -> List[dict]:
                                "result": result,
                                "isError": bool(item.get("is_error")) or item.get("status") == "failed"
                                          or bool(err)})
-                if err:
-                    events.append({"type": "error",
-                                   "message": str(err.get("message") if isinstance(err, dict) else err)})
             return events
 
         if it == "error":
-            return [{"type": "error", "message": str(item.get("message") or item.get("text") or "codex error")}]
+            if not done:
+                return []
+            # ThreadItemDetails::Error is non-fatal; ThreadEvent::Error is not.
+            return [{"type": "error", "level": "warning", "code": "CODEX_ITEM_WARNING",
+                     "message": "Codex 返回了非致命提示，本轮仍在运行。",
+                     "raw_detail": str(item.get("message") or item.get("text") or "")[:1200]}]
 
         # 未知 item 类型：completed 时透传 raw（不崩）
         if done:

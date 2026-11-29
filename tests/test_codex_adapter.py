@@ -145,13 +145,16 @@ class EventMappingTests(unittest.TestCase):
         f = map_codex_event({"type": "item.completed",
                              "item": {"id": "m2", "type": "mcp_tool_call",
                                       "error": {"message": "requires approval"}, "status": "failed"}})
-        assert f[0]["isError"] is True
-        assert any(x["type"] == "error" and "approval" in x["message"] for x in f)
+        assert len(f) == 1 and f[0]["isError"] is True
+        assert f[0]["result"] == "requires approval"
 
-    def test_item_error_is_error_event(self):
-        evs = map_codex_event({"type": "item.completed",
-                               "item": {"id": "x", "type": "error", "message": "boom"}})
-        assert evs[0] == {"type": "error", "message": "boom"}
+    def test_nonfatal_item_is_one_warning_with_raw_detail(self):
+        item = {"id": "x", "type": "error", "message": "resources/list failed: Method not found"}
+        assert map_codex_event({"type": "item.started", "item": item}) == []
+        assert map_codex_event({"type": "item.updated", "item": item}) == []
+        warning, = map_codex_event({"type": "item.completed", "item": item})
+        assert (warning['type'], warning['level'], warning['raw_detail']) == ('error', 'warning', item['message'])
+        assert 'Codex' in warning['message'] and warning['message'] != item['message']
 
     def test_turn_completed_triple(self):
         evs = map_codex_event({"type": "turn.completed",
