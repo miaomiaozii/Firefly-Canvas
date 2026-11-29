@@ -170,7 +170,13 @@ def _live_open_project_ids() -> list:
 
 
 def resolve_project(explicit_project: str = "") -> str:
-    """Legacy open-tab arbitration (ADR 0022)."""
+    """Legacy open-tab arbitration (ADR 0022; ComfyArt api/mcp_commands.py `_target` parity).
+
+    1. `?project=` explicit → the project must have an open canvas tab.
+    2. not explicit + multiple projects open → error asking for `?project=`.
+    3. not explicit + exactly one project open → use it.
+    Hosted store reads with an explicit project bypass this (#538).
+    """
     explicit = str(explicit_project or "").strip()
     open_ids = _live_open_project_ids()
     if explicit:
@@ -770,7 +776,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         if hosted_store_read:
             project_id = explicit_project
         elif explicit_project and name in ('viewport.focus', 'viewport.zoom', 'viewport.state'):
-            # Viewport readiness belongs to the shared core, not legacy open-tab arbitration.
+            # Viewport readiness and project errors belong to the shared core, not legacy open-tab arbitration.
             project_id = explicit_project
         else:
             project_id = resolve_project(explicit_project)
