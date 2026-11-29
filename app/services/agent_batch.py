@@ -914,6 +914,7 @@ async def human_mutate(project, actor, batch_id, body, action):
                     or batch.status != 'awaiting_confirmation' or batch.selection_decided
                     or batch.cancelled.is_set() or not batch.origin.valid()):
                 raise agent_error(409, 'CONFIRM_STALE', 'Preview changed during preflight')
+            # Re-preflight does IO without either install lock; this final scoped source proof closes the source CAS window.
             if not _batch_source_unchanged(old, source_proof, presets):
                 raise agent_error(409, 'PREFLIGHT_STALE', 'Source changed after preflight')
             handler = next((h for h in batch.origin.session.confirm_handlers
