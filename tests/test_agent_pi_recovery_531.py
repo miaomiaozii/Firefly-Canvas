@@ -62,8 +62,9 @@ def node_request(http, route, body):
     return reply.json()
 
 
-@pytest.mark.parametrize('approved,code', [(True, 'CANVAS_CONFLICT'), (False, 'CONFIRM_REJECTED')])
-def test_late_layout_decision_starts_native_response_on_original_turn(binding_http, pi_rpc, monkeypatch, approved, code):
+@pytest.mark.parametrize('approved', [True, False])
+@pytest.mark.parametrize('transport', ['rest', 'hosted'])
+def test_ended_layout_gate_rejects_late_decisions_without_native_input(binding_http, pi_rpc, monkeypatch, approved, transport):
     http = binding_http
     commands, _ = pi_rpc
     monkeypatch.setattr(api_agent_tools, 'AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS', .01)
@@ -76,30 +77,31 @@ def test_late_layout_decision_starts_native_response_on_original_turn(binding_ht
     session = http.prime()
     http.wait_event('actor', 'agent_start')
     pending, receipt = http.call('canvas.align', {'node_ids': ['owned', 'protected'], 'edge': 'left',
-                               'include_user_nodes': True}, transport='hosted')
+                               'include_user_nodes': True}, transport=transport)
     assert pending and receipt['code'] == 'CONFIRM_PENDING', receipt
     canvas = http.store.canvas(http.project)
     finish_pi_response(session.process)
     ended = http.wait_event('actor', 'agent_end')['event']
     eventually_status(http, 'running')
-    node_request(http, 'confirm', {'confirm_id': receipt['confirm_id'], 'approved': approved})
-    deadline = time.monotonic() + 3
-    while len(commands) < 2 and time.monotonic() < deadline:
-        time.sleep(.01)
-    assert [command['type'] for command in commands] == ['prompt', 'prompt']
-    assert code in commands[1]['message']
-    started = http.wait_event('actor', 'agent_start', after_seq=ended['seq'])['event']
-    finish_pi_response(session.process)
-    resumed = http.wait_event('actor', 'agent_end', after_seq=started['seq'])['event']
-    assert resumed['turn_id'] == ended['turn_id']
-    eventually_status(http, 'running')
+    decision = {'confirm_id': receipt['confirm_id'], 'approved': approved}
+    for _ in range(2):
+        response = http.client.post(f'/api/projects/{http.project}/agent-nodes/actor/confirm', json=decision,
+            headers={'X-Agent-Project': http.project, 'Origin': ORIGIN})
+        assert response.status_code == 409, response.text
+        assert response.json()['detail']['code'] == 'CONFIRM_STALE'
+    http.wait_event('actor', 'confirm_resolved', after_seq=ended['seq'])
     assert http.store.canvas(http.project) == canvas
     events = [row['event'] for row in http.records(http.project, 'actor')]
-    assert sum(event['type'] == 'user_prompt' for event in events) == 1
+    resolutions = [event for event in events if event['type'] == 'confirm_resolved'
+                   and event['confirm_id'] == receipt['confirm_id']]
+    assert [(event['approved'], event['reason']) for event in resolutions] == [(False, 'turn_ended')]
+    assert not [event for event in events if event['type'] == 'system_continuation']
+    assert [command['type'] for command in commands] == ['prompt']
     node_request(http, 'follow_up', {'message': 'A genuine later user message', 'request_id': 'later'})
-    assert commands[-1]['type'] == 'prompt'
+    started = http.wait_event('actor', 'agent_start', after_seq=ended['seq'])['event']
+    assert [command['type'] for command in commands] == ['prompt', 'prompt']
     finish_pi_response(session.process)
-    latest = http.wait_event('actor', 'agent_end', after_seq=resumed['seq'])['event']
+    latest = http.wait_event('actor', 'agent_end', after_seq=started['seq'])['event']
     assert latest['turn_id'] != ended['turn_id']
 
 

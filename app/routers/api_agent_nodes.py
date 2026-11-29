@@ -687,7 +687,7 @@ async def post_agent_node_confirm(
     request: Request,
     x_agent_project: str = Header(default=""),
 ):
-    """Batch decisions retain their full payload and cannot recover a host."""
+    """Confirmations with scoped IDs cannot recover or start a host."""
     try:
         body = await request.json()
     except Exception:
@@ -702,8 +702,11 @@ async def post_agent_node_confirm(
         _require_human_batch_request(request, project_id)
         return await human_confirm(project_id, node_id, body)
 
-    session = (agent_host_manager.conversation_session(project_id, node_id) or
-               await agent_host_manager.get_or_create_session(project_id, node_id))
+    from app.services.agent_confirmation import LAYOUT_CONFIRM_PREFIX, decide_layout_approval
+    session = agent_host_manager.conversation_session(project_id, node_id)
+    if confirm_id.startswith(LAYOUT_CONFIRM_PREFIX):
+        return await decide_layout_approval(session, confirm_id, body.get('approved'))
+    session = session or await agent_host_manager.get_or_create_session(project_id, node_id)
     for handler in session.confirm_handlers:
         try:
             await handler(confirm_id, approved)
@@ -920,6 +923,15 @@ async def agent_event_stream(
                         await websocket.send_json({'type': 'confirm_result', **result})
                     continue
                 approved = command.get("approved", False)
+                from app.services.agent_confirmation import LAYOUT_CONFIRM_PREFIX, decide_layout_approval
+                if isinstance(confirm_id, str) and confirm_id.startswith(LAYOUT_CONFIRM_PREFIX):
+                    try:
+                        receipt = await decide_layout_approval(session, confirm_id, command.get('approved'))
+                    except HTTPException as exc:
+                        receipt = {'ok': False, 'confirm_id': confirm_id, 'status': exc.status_code,
+                                   **translate_detail(exc.status_code, exc.detail)}
+                    await websocket.send_json({'type': 'confirm_result', **receipt})
+                    continue
                 for handler in list(session.confirm_handlers):
                     try:
                         await handler(confirm_id, approved)

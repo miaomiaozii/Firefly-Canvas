@@ -1000,6 +1000,8 @@ function openAgentWebSocket(nodeId, projectId) {
         let data;
         try { data = JSON.parse(event.data); }
         catch (e) { console.error('Failed to parse agent event:', e); return; }
+        // Scoped decision receipts are socket-local and do not carry a host.
+        if (data?.type === 'confirm_result' && !data.host && agentIsLayoutConfirmId(data.confirm_id)) data.host = socketHost;
         handleAgentEvent(nodeId, data);
     };
 
@@ -1592,10 +1594,27 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             }
             state.status = 'waiting_confirm';
             if (event.tool === 'generate.retry') agentObserveBatchRetry(nodeId, state, event);
-            if (!previous) agentOpenConfirmModal(nodeId, state, event);
+            if (!previous) {
+                if (agentIsLayoutConfirmId(event.confirm_id)) agentOfferPendingLayoutConfirmModal(nodeId, state);
+                else agentOpenConfirmModal(nodeId, state, event);
+            }
+            break;
+        }
+        case 'confirm_result': {
+            if (!agentIsLayoutConfirmId(event.confirm_id)) break;
+            const confirmation = state.pendingConfirms.get(event.confirm_id);
+            // A command receipt is not proof of a canvas write or a terminal reason (#531).
+            if (confirmation?.sending && (event.ok === true || event.code === 'CONFIRM_STALE')) {
+                if (event.ok === true) confirmation.decisionIssue = 'smart.agentApprovalSubmitted';
+                replayAgentEvents(nodeId, state);
+            }
             break;
         }
         case 'confirm_resolved': {
+            const scopedLayout = agentIsLayoutConfirmId(event.confirm_id);
+            // A fresh history page rebuilds rows but keeps tombstones against stale pending events.
+            if (scopedLayout && state.resolvedConfirms.has(event.confirm_id)
+                && (!state._applyingReplay || state.messages.some(row => row.layoutConfirmId === event.confirm_id))) break;
             const confirmation = state.pendingConfirms.get(event.confirm_id);
             const batch = agentBatchSnapshot(confirmation);
             if (event.approved === true && (event.tool || confirmation?.tool) === 'generate.request_batch') {
@@ -1603,8 +1622,10 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             }
             if ((event.tool || confirmation?.tool) === 'generate.retry') agentObserveBatchRetry(nodeId, state, event, confirmation);
             if (batch && event.reason !== 'replaced') state.batchDrafts.delete(batch.id);
-            if (agentResolveConfirmation(state, event.confirm_id) && event.reason !== 'replaced') {
-                agentAppendConfirmOutcome(state, confirmation, event, batch);
+            const wasPending = agentResolveConfirmation(state, event.confirm_id);
+            // The terminal layout record carries its own label when the pending record is on an older page.
+            if ((wasPending || scopedLayout) && event.reason !== 'replaced') {
+                agentAppendConfirmOutcome(state, confirmation || event, event, batch);
             }
             agentOfferPendingConfirmModal(nodeId, state);
             break;
@@ -2908,6 +2929,14 @@ function bindAgentBatchRecovery(el, nodeId, state) {
     }
 }
 
+function agentIsLayoutConfirmId(id) {
+    return typeof id === 'string' && id.startsWith('layout-confirm-');
+}
+
+function agentConfirmPendingCopy(confirmation) {
+    return tr(agentIsLayoutConfirmId(confirmation.confirm_id) ? 'smart.agentApprovalLayoutPending' : 'smart.agentApprovalNoDeadline');
+}
+
 function agentDismissConfirmModal(state) {
     const owner = state.confirmModalOwner;
     if (!owner) return;
@@ -2933,7 +2962,7 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
         // Live approval rendering can replace the focused composer while the dialog is open.
         restoreFocus: inputWasFocused ? () => owned() ? agentNodeRefsInput(nodeId) : null : undefined,
         title: tr('smart.agentApprovalTitle'),
-        message: [agentConfirmLabel(confirmation), confirmation.message, tr('smart.agentApprovalNoDeadline')].filter(Boolean).join('\n'),
+        message: [agentConfirmLabel(confirmation), confirmation.message, agentConfirmPendingCopy(confirmation)].filter(Boolean).join('\n'),
         scrollMessage: ['plan.apply', 'generate.request_batch', 'generate.retry'].includes(confirmation.tool),
         confirmText: tr('smart.agentApprovalApprove'), cancelText: tr('smart.agentApprovalReject'), danger: true,
     });
@@ -2944,14 +2973,25 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
         state.confirmModalOwner = null;
         if (agentConfirmDialogOwner !== owner) return;
         agentConfirmDialogOwner = null;
-        if (value !== null && owned() && state.pendingConfirms.get(owner.id) === confirmation) {
+        if (!owned()) return;
+        if (value !== null && state.pendingConfirms.get(owner.id) === confirmation) {
             sendAgentConfirm(nodeId, projectId, value, confirmation);
         }
+        agentOfferPendingLayoutConfirmModal(nodeId, state);
     });
+}
+
+function agentOfferPendingLayoutConfirmModal(nodeId, state) {
+    // Don't replace another approval or flash a gate that ends in the same catch-up batch (#531).
+    if (agentConfirmDialogOwner || state._batchHistory || state._replayInFlight || state.historyBlocked || state.closing || agentIsReadonly(state)) return;
+    const next = Array.from(state.pendingConfirms.values()).find(c => agentIsLayoutConfirmId(c.confirm_id)
+        && !c.sending && !state.shownConfirms.has(c.confirm_id));
+    if (next) agentOpenConfirmModal(nodeId, state, next);
 }
 
 function agentOfferPendingConfirmModal(nodeId, state) {
     if (!agentConfirmDialogOwner && state.confirm?.tool === 'generate.retry') agentOpenConfirmModal(nodeId, state, state.confirm);
+    agentOfferPendingLayoutConfirmModal(nodeId, state);
 }
 
 function agentStopConfirmDecisions(state) {
@@ -3018,7 +3058,7 @@ function sendAgentVerifiedDecision(nodeId, projectId, state, confirmation, appro
     });
 }
 
-// Independent batch gates coexist; accepting one must not discard another pending card (#487).
+// Resolving one gate must not discard another pending card (#487, #531).
 function agentResolveConfirmation(state, confirmId) {
     if (typeof confirmId !== 'string' || !confirmId) return false;
     state.resolvedConfirms.add(confirmId);
@@ -3038,14 +3078,22 @@ const AGENT_APPROVAL_END = Object.freeze({
     session_ended: 'smart.agentApprovalSessionEnded', empty_batch: 'smart.agentApprovalEmpty',
 });
 
+const AGENT_LAYOUT_APPROVAL_END = Object.freeze({
+    turn_ended: 'smart.agentApprovalTurnEnded', canvas_changed: 'smart.agentApprovalCanvasChanged',
+});
+
 function agentAppendConfirmOutcome(state, confirmation, event, batch) {
     const approvedKey = batch?.stage === 'select' ? 'smart.agentApprovalSelected' : 'smart.agentApprovalApproved';
     const reason = typeof event.reason === 'string' ? event.reason : '';
-    const known = Object.hasOwn(AGENT_APPROVAL_END, reason);
-    const key = event.approved === true ? approvedKey : known ? AGENT_APPROVAL_END[reason]
+    const scopedLayout = agentIsLayoutConfirmId(confirmation.confirm_id);
+    const reasons = scopedLayout && Object.hasOwn(AGENT_LAYOUT_APPROVAL_END, reason)
+        ? AGENT_LAYOUT_APPROVAL_END : AGENT_APPROVAL_END;
+    const known = Object.hasOwn(reasons, reason);
+    const key = event.approved === true ? approvedKey : known ? reasons[reason]
         : !reason && event.approved === false ? 'smart.agentApprovalRejected' : 'smart.agentApprovalEnded';
     agentAppendMessage(state, { role: 'system', text: [tr(key), agentConfirmLabel(confirmation)].filter(Boolean).join(' · '),
-        confirmReason: event.approved !== true && !known ? reason : '' });
+        confirmReason: event.approved !== true && !known ? reason : '',
+        ...(scopedLayout ? { layoutConfirmId: event.confirm_id } : {}) });
 }
 
 function sendAgentConfirm(nodeId, projectId, approved, expected) {
@@ -3225,7 +3273,7 @@ function agentApprovalBadge(nodeId) {
 function agentPendingConfirmationHtml(nodeId, state, c, readonly) {
     const batch = agentBatchSnapshot(c);
     const label = `<div class="agent-approval-label"><strong>${escapeHtml(agentConfirmLabel(c))}</strong>
-        <span>${escapeHtml(tr('smart.agentApprovalNoDeadline'))}</span></div>`;
+        <span>${escapeHtml(agentConfirmPendingCopy(c))}</span></div>`;
     const body = batch ? agentBatchCard(nodeId, state, c, batch)
         : agentHasPreparedBatch(c) ? '<div class="agent-tui-confirm" role="status">缺少有效的批量预检快照，请重新预检。</div>'
             : agentOrdinaryConfirmationHtml(nodeId, c, readonly);

@@ -424,7 +424,7 @@ async def _apply_mutations(project_id: str, mutations: list, *, trusted_agent_bi
 
 async def _apply_mutations_from_snapshot(
     project_id: str, build_mutations: Callable[[dict], list], *, source: str = "agent",
-    trusted_agent_bindings: bool = False, deletion=None, recheck_before_cas=None,
+    trusted_agent_bindings: bool = False, deletion=None, recheck_before_cas=None, on_committed=None,
 ):
     """Build against one snapshot; announce before applying its CAS mutation."""
     from firefly_projects import RevisionConflict
@@ -463,8 +463,13 @@ async def _apply_mutations_from_snapshot(
                         if recheck_before_cas is not None:
                             with store._lock:
                                 recheck_before_cas(store.canvas(project_id))
-                                return _apply_journaled(store, project_id, mutations, revision, trusted_agent_bindings,
-                                                        context, deletion, persisted)
+                                try:
+                                    return _apply_journaled(store, project_id, mutations, revision, trusted_agent_bindings,
+                                                            context, deletion, persisted)
+                                finally:
+                                    # A post-replace error cannot undo an observed canvas commit.
+                                    if on_committed is not None and persisted.get('touched_node_ids'):
+                                        on_committed()
                         return _apply_journaled(store, project_id, mutations, revision, trusted_agent_bindings,
                                                 context, deletion, persisted)
                     except RevisionConflict as exc:
@@ -1027,6 +1032,7 @@ def _media_card(image, agent_node_id, *, title=None):
 
 
 async def layout_tool_core(project_id: str, owner: str, tool: str, args: dict, *, hosted=False) -> dict:
+    from app.services.agent_confirmation import LayoutApproval, Origin
     from app.services.agent_host import agent_host_manager
     from app.services.agent_ops_context import agent_ops_scope, current_agent_ops_context
 
@@ -1049,7 +1055,12 @@ async def layout_tool_core(project_id: str, owner: str, tool: str, args: dict, *
         snapshot = store.canvas(project_id)
         preview = plan(snapshot)
         active_turn = current_agent_ops_context().turn_id if hosted else None
-        if preview.confirm:
+        session = agent_host_manager.conversation_session(project_id, owner) if active_turn else None
+        # A turn ID alone does not establish a native response lifetime.
+        approval = (LayoutApproval(Origin.capture(session, active_turn), store, snapshot.get('revision'))
+                    if session and session.process is not None and preview.confirm else None)
+
+        async def confirm_layout():
             existing = {node['id'] for node in snapshot.get('nodes', [])}
             details = {"nodes": preview.confirm, "group_id": preview.result.get("group_id")}
             targets = [mutation['node']['id'] for mutation in preview.mutations
@@ -1061,20 +1072,23 @@ async def layout_tool_core(project_id: str, owner: str, tool: str, args: dict, *
             decision = await request_confirmation_core(project_id, owner, tool, details,
                 f"是否{action}以下受保护节点：{names}{more}？", AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS,
                 allow_automatic={entry['id'] for entry in preview.confirm}.issubset(named_nodes),
-                prepared_target_node_ids=targets)
+                prepared_target_node_ids=targets, layout_approval=approval)
             if decision.get("approved") is not True:
                 if decision.get("reason") == "rejected":
                     raise agent_error(409, "CONFIRM_REJECTED", "User rejected the layout operation",
                                       "不要重试相同操作；先询问用户。", retryable=False)
+                if approval is not None:
+                    approval.require_valid()
                 raise agent_error(409, "CONFIRM_PENDING", "Layout confirmation was not received",
                                   "确认画布标签页已打开，再查看最新画布状态。")
 
         def build(canvas):
             nonlocal preview
             if preview.confirm:
-                # Approval covers exactly this snapshot, not a replan that
-                # could introduce newly protected cards or different positions.
-                if (canvas.get("revision") != snapshot.get("revision") or
+                # Approval covers the exact targets and positions in this snapshot.
+                if approval is not None and approval.publish_result is not None:
+                    approval.require_valid(canvas)
+                elif (canvas.get("revision") != snapshot.get("revision") or
                         (active_turn and agent_host_manager.get_current_turn_id(project_id, owner) != active_turn)):
                     raise agent_error(409, "CANVAS_CONFLICT", "Canvas or active turn changed while layout confirmation was pending",
                                       "重新查看画布并发起新的确认，不复用旧批准。")
@@ -1085,8 +1099,17 @@ async def layout_tool_core(project_id: str, owner: str, tool: str, args: dict, *
                                       "重新查看画布并发起新的确认。")
             return preview.mutations
 
-        await _apply_mutations_from_snapshot(project_id, build)
-        return _op_result(preview.result)
+        try:
+            if preview.confirm:
+                await confirm_layout()
+            scoped = approval if approval is not None and approval.publish_result is not None else None
+            await _apply_mutations_from_snapshot(project_id, build,
+                recheck_before_cas=scoped.require_valid if scoped else None,
+                on_committed=scoped.mark_committed if scoped else None)
+            return _op_result(preview.result)
+        finally:
+            if approval is not None:
+                await approval.finish()
 
     if context is None:
         with agent_ops_scope(project_id=project_id, agent_node_id=owner, tool=tool, args=args):
@@ -2709,7 +2732,7 @@ async def request_confirmation_core(
     message: str,
     timeout_seconds: float = 60,
     *, allow_automatic: bool = True, transient_session=None, cancel_event=None, confirm_id=None,
-    prepared_target_node_ids=None, decision_handler=None, waiting_guard=None,
+    prepared_target_node_ids=None, decision_handler=None, waiting_guard=None, layout_approval=None,
 ) -> dict:
     """Share live, replayable approvals between HTTP, MCP and batch workers."""
     if not node_id:
@@ -2721,8 +2744,10 @@ async def request_confirmation_core(
                              allow_automatic=allow_automatic, transient_session=transient_session,
                              cancel_event=cancel_event, confirm_id=confirm_id,
                              prepared_target_node_ids=prepared_target_node_ids, decision_handler=decision_handler,
-                             waiting_guard=waiting_guard)
+                             waiting_guard=waiting_guard, layout_approval=layout_approval)
     if decision.get('approved'):
+        if layout_approval is not None and layout_approval.publish_result is not None:
+            layout_approval.require_valid()
         # Stale approvals must fail before callers debit their generation quota.
         validate_pending(project_id, _app_main.FIREFLY_PROJECT_STORE.canvas(project_id))
     return decision

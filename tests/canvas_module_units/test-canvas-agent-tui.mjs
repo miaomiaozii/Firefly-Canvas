@@ -1024,6 +1024,181 @@ test('sendAgentConfirm: a disconnected session falls back to HTTP with the exact
     fn(ctx, 'cleanupAgentTuiState')('n1');
 });
 
+const layoutGate531 = (suffix, target = suffix) => ({
+    type: 'confirm', confirm_id: `layout-confirm-${suffix}`, tool: 'canvas.align',
+    params: { node_ids: [target] }, message: `对齐 ${target}？`, host: 'pi', generation: 3,
+    turn_id: 'response-1', target_node_ids: [target],
+});
+const layoutEnd531 = ({ confirm_id, tool, host, generation, turn_id, target_node_ids }, reason) => ({
+    type: 'confirm_resolved', confirm_id, tool, host, generation, turn_id, target_node_ids,
+    approved: reason === null, reason,
+});
+function layoutUi531(fetchResponse = () => layoutHistory531([])) {
+    const node = { id: 'n1', type: 'smart-agent', title: 'Agent' };
+    const { ctx, harness, ws, fetchCalls } = loadAgentTuiModule({ nodes: [node], fetchResponse });
+    ctx.AbortController = AbortController;
+    ctx.document.title = '画布';
+    const dialogs = [];
+    let closed = 0;
+    ctx.ffDialog = {
+        askDecision: options => new Promise(resolve => dialogs.push({ options, resolve })),
+        close: () => { closed++; },
+    };
+    const messages = {};
+    ctx.StudioI18n = { register: dict => Object.assign(messages, dict), t: key => messages[key]?.zh || key };
+    evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n/smart-canvas.js'), 'utf8'));
+    const connect = force => fn(ctx, 'connectAgentWebSocket')('n1', 'p1', { force });
+    const receive = (socket, event) => socket.onmessage({ data: JSON.stringify(event) });
+    const session = socket => receive(socket, { type: 'session', host: 'pi', status: 'running' });
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    const body = () => fn(ctx, 'agentNodeBodyHtml')(node);
+    const badge = () => fn(ctx, 'agentApprovalBadge')('n1');
+    const send = (approved, id) => fn(ctx, 'sendAgentConfirm')('n1', 'p1', approved, state.pendingConfirms.get(id));
+    const clean = () => fn(ctx, 'cleanupAgentTuiState')('n1');
+    return { ctx, harness, node, ws, fetchCalls, dialogs, closed: () => closed, connect, receive, session, state, body, badge, send, clean };
+}
+function layoutHistory531(events, lastSeq = events.at(-1)?.[0] ?? 0) {
+    return { ok: true, json: async () => ({
+        events: events.map(([seq, event]) => ({ seq, host: 'pi', event })), last_seq: lastSeq,
+        has_more: false, cursor: null,
+    }) };
+}
+
+test('#531 only scoped layout copy ties the card and modal to the original response', async t => {
+    const h = layoutUi531(); t.after(h.clean);
+    const socket = h.connect(); h.session(socket); await h.state._replayPromise;
+    const scoped = layoutGate531('scoped');
+    h.receive(socket, { ...scoped, seq: 1 });
+    assert.match(h.body(), /data-agent-approval-id="layout-confirm-scoped"[\s\S]*原响应结束后将不执行/);
+    assert.match(h.dialogs[0].options.message, /原响应结束后将不执行/);
+    assert.doesNotMatch(h.dialogs[0].options.message, /无固定时限/);
+    h.dialogs[0].resolve(null); await Promise.resolve();
+    for (const [tool, id] of [['canvas.align', 'external'], ['plan.apply', 'plan'], ['generate.trigger', 'generate']]) {
+        h.receive(socket, { ...scoped, tool, confirm_id: `confirm-${id}` });
+        assert.match(h.dialogs.at(-1).options.message, /无固定时限/);
+        assert.doesNotMatch(h.dialogs.at(-1).options.message, /原响应/);
+        assert.match(h.body(), new RegExp(`data-agent-approval-id="confirm-${id}"[^>]*>[^]*?无固定时限`));
+    }
+    h.receive(socket, { type: 'turn_end', message: { content: [] }, seq: 2 });
+    h.receive(socket, { type: 'agent_end', willRetry: true, turn_id: scoped.turn_id, seq: 3 });
+    h.receive(socket, { type: 'session', host: 'pi', status: 'idle' });
+    await h.state._replayPromise;
+    assert.match(h.badge(), /4 项待确认/);
+    assert.match(h.body(), /data-agent-confirm-approve="layout-confirm-scoped">/);
+    assert.equal(h.state.messages.length, 0, 'runtime phase alone must not produce an outcome');
+});
+
+test('#531 parallel layout gates keep modal ownership, card counts, and outcomes per ID', async t => {
+    const h = layoutUi531(); t.after(h.clean);
+    const socket = h.connect(); h.session(socket); await h.state._replayPromise;
+    const first = layoutGate531('first', '节点甲');
+    const stale = layoutGate531('stale', '节点乙');
+    const next = layoutGate531('next', '节点丙');
+    [first, stale, next].forEach((gate, i) => h.receive(socket, { ...gate, seq: i + 1 }));
+    assert.match(h.badge(), /3 项待确认/);
+    assert.match(h.ctx.document.title, /^\[3 项待确认\] /);
+    assert.equal(h.dialogs.length, 1);
+    assert.match(h.dialogs[0].options.message, /节点甲/);
+    h.receive(socket, { ...layoutEnd531(stale, 'canvas_changed'), seq: 4 });
+    assert.equal(h.closed(), 0, 'a different ID cannot close the visible dialog');
+    assert.match(h.badge(), /2 项待确认/);
+    assert.doesNotMatch(h.body(), /data-agent-confirm-approve="layout-confirm-stale"/);
+    assert.match(h.body(), /画布已变，未执行 · canvas\.align · 节点乙/);
+    h.receive(socket, { ...layoutEnd531(first, 'turn_ended'), seq: 5 });
+    assert.equal(h.closed(), 1);
+    assert.equal(h.dialogs.length, 2);
+    assert.match(h.dialogs[1].options.message, /节点丙/);
+    h.dialogs[0].resolve(true); await Promise.resolve();
+    assert.equal(h.ws.sent.length, 0, 'a dismissed modal callback cannot submit the ended ID');
+    assert.match(h.badge(), /1 项待确认/);
+    h.dialogs[1].resolve(true); await Promise.resolve();
+    assert.deepEqual(h.ws.sent.map(JSON.parse), [{ type: 'confirm', confirm_id: next.confirm_id, approved: true }]);
+    h.receive(socket, { ...layoutEnd531(next, null), seq: 6 });
+    assert.equal(h.badge(), '');
+    assert.equal(h.ctx.document.title, '画布');
+    assert.match(h.body(), /本轮已结束，未执行 · canvas\.align · 节点甲/);
+    assert.match(h.body(), /已批准 · canvas\.align · 节点丙/);
+});
+
+test('#531 replay surfaces terminal-only layout history once and ignores subsequent stale gates', async t => {
+    const gate = layoutGate531('terminal-only', '已过轮节点');
+    const pending = layoutGate531('live', '仍待确认节点');
+    const h = layoutUi531(() => layoutHistory531([[8, layoutEnd531(gate, 'turn_ended')], [9, pending]])); t.after(h.clean);
+    const socket = h.connect(); h.session(socket); await h.state._replayPromise;
+    assert.match(h.body(), /本轮已结束，未执行 · canvas\.align · 已过轮节点/);
+    assert.equal(h.dialogs.length, 1);
+    assert.match(h.dialogs[0].options.message, /仍待确认节点/);
+    h.receive(socket, { ...gate, seq: 10 });
+    h.receive(socket, { ...layoutEnd531(gate, 'canvas_changed'), seq: 11 });
+    assert.doesNotMatch(h.body(), /data-agent-confirm-approve="layout-confirm-terminal-only"|画布已变，未执行/);
+    assert.equal(h.body().match(/本轮已结束，未执行/g).length, 1);
+    assert.match(h.badge(), /1 项待确认/);
+});
+
+test('#531 reconnect catch-up retires the exact gate before buffered layout can open a modal', async t => {
+    const first = layoutGate531('first');
+    const second = layoutGate531('second');
+    let reply;
+    const h = layoutUi531(url => url.includes('since=1')
+        ? new Promise(resolve => { reply = resolve; }) : layoutHistory531([[1, first]]));
+    t.after(h.clean);
+    const old = h.connect(); h.session(old); await h.state._replayPromise;
+    assert.equal(h.dialogs.length, 1);
+    old.onclose();
+    const socket = h.connect(true); h.session(socket);
+    h.receive(socket, { ...second, seq: 3 });
+    h.receive(socket, { ...layoutEnd531(second, 'turn_ended'), seq: 4 });
+    reply(layoutHistory531([[2, layoutEnd531(first, 'canvas_changed')]]));
+    await h.state._replayPromise;
+    assert.equal(h.closed(), 1);
+    assert.equal(h.dialogs.length, 1, 'a buffered gate already known to end must not flash a modal');
+    assert.equal(h.badge(), '');
+    assert.match(h.body(), /画布已变，未执行/);
+    assert.match(h.body(), /本轮已结束，未执行/);
+    h.receive(old, { ...first, seq: 5 });
+    assert.equal(h.badge(), '');
+});
+
+test('#531 a stale websocket receipt reads the journal rather than providing a terminal reason', async t => {
+    const gate = layoutGate531('receipt');
+    let reply;
+    const h = layoutUi531(url => url.includes('since=1')
+        ? new Promise(resolve => { reply = resolve; }) : layoutHistory531([[1, gate]]));
+    t.after(h.clean);
+    const socket = h.connect(); h.session(socket); await h.state._replayPromise;
+    h.send(true, gate.confirm_id);
+    assert.deepEqual(h.ws.sent.map(JSON.parse), [{ type: 'confirm', confirm_id: gate.confirm_id, approved: true }]);
+    h.receive(socket, { type: 'confirm_result', confirm_id: gate.confirm_id, ok: false, status: 409, code: 'CONFIRM_STALE' });
+    assert.match(h.fetchCalls.at(-1).url, /\/events\?since=1&host=pi/);
+    assert.match(h.badge(), /1 项待确认/);
+    assert.doesNotMatch(h.body(), /本轮已结束，未执行|画布已变，未执行/);
+    reply(layoutHistory531([[2, layoutEnd531(gate, 'canvas_changed')]]));
+    await h.state._replayPromise;
+    assert.equal(h.badge(), '');
+    assert.match(h.body(), /画布已变，未执行/);
+});
+
+test('#531 a fresh page after a history cursor conflict redraws outcomes without reviving gates', async t => {
+    const gate = layoutGate531('reload');
+    const response = layoutHistory531([[1, gate], [2, layoutEnd531(gate, 'turn_ended')]]);
+    const h = layoutUi531(url => url.includes('cursor=')
+        ? { ok: false, status: 409, json: async () => ({ detail: 'events log replaced or truncated' }) }
+        : { ...response, json: async () => ({ ...await response.json(), has_more: true, cursor: 'old' }) });
+    t.after(h.clean);
+    const socket = h.connect(); h.session(socket); await h.state._replayPromise;
+    assert.match(h.body(), /本轮已结束，未执行/);
+    fn(h.ctx, 'loadOlderAgentEvents')('n1', h.state);
+    await d2Drain();
+    const retry = h.harness.makeElement('button');
+    const el = h.harness.makeElement('div');
+    el.querySelector = selector => selector === '[data-agent-events-retry]' ? retry : null;
+    fn(h.ctx, 'bindAgentNodeControls')(el, h.node);
+    retry.dispatchEvent(ev('click')); await h.state._replayPromise;
+    assert.equal(h.body().match(/本轮已结束，未执行/g)?.length, 1);
+    assert.equal(h.badge(), '');
+    assert.equal(h.dialogs.length, 0);
+});
+
 // ── #392：请求与权威接收（不再把未确认设置发布到持久节点）──────────────
 test('setAgentModel / setAgentAutonomy 通过权威接收器，不做乐观节点写；纯会话保留运行态', async () => {
     const modelCanvas = { revision: 1, nodes: [{ id: 'n1', type: 'agent', model: 'gpt-x' }] };

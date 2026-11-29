@@ -509,6 +509,7 @@ class AgentSession:
     _last_user_turn_id: Optional[str] = None
     _current_request_id: Optional[str] = None
     _turn_layout_refs: set[str] = field(default_factory=set, repr=False)
+    _layout_response_epoch: int = 0
     _codex_cleanup: bool = False
     _codex_abort_requested: bool = False
     _pi_abort_watchdog: Optional[asyncio.Task] = field(default=None, repr=False)
@@ -1019,6 +1020,8 @@ class AgentHostManager:
         # Capture before persistence or subscribers can drain FIFO into a later user turn.
         if _etype == 'agent_end':
             event['turn_id'] = session._current_turn_id
+            if event.get('willRetry') is not True:
+                session._layout_response_epoch += 1
         if _etype == "tool_execution_start":
             session._tool_ts = getattr(session, "_tool_ts", {})
             session._tool_ts[event.get("toolCallId", "")] = time.monotonic()

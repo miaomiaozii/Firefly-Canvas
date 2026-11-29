@@ -283,6 +283,13 @@ ready 表示当前代次尚未提交且无待决应用；awaiting_confirmation �
 - #484 人工应用仍不向 Agent 注入输入或系统续接，`turn_id=null`，不启动宿主；所有来源的预览仍为 `apply_via=human_apply`，原 Agent 工具 scope 与人工读写口的区别不变。当前代次仅按真实非空持久提交消费；竞争、空操作、故障结算、unknown、幂等 import 查询、真实 receipt 和 undo 限制继续遵守 #484，不以 pending 或批准冒充提交证据。
 - 默认策略由 Pi/Codex、三档及首轮/恢复轮共享：待决不等于拒绝，真正拒绝/失效按真实回执暂停，不承诺无条件自动续跑。manifest 的 plan.apply 及生成的 Pi 说明与待决收据一致；不新增工具、参数 schema、依赖或错误码。待决仅保留在本进程，不承诺重启恢复执行；离线原生管道测试不证明原生 SDK、模型服从或浏览器交互验收。
 
+## 修订（#531）：Hosted 受保护布局门绑定原模型响应
+
+仅真实 hosted 响应中、仍需人工批准的布局门使用 `layout-confirm-` ID。门绑定原响应和原画布 revision，90 秒仍只决定同步等待还是待决收据。Pi 内部 `turn_end` 或带 `willRetry=true` 的 `agent_end` 不撤门；服务端非重试 `agent_end` 终结原响应，即使续接仍用原逻辑轮 ID，也不复活旧门。external、自动免批、无原响应的调用和 #475/#487/#484 不受影响。
+
+- HTTP/WS 决定回执只证明收到当前 ID 的有效决定；重复或陈旧决定返回 `CONFIRM_STALE`，不会恢复宿主。持久化 `confirm_resolved` 是前端按 ID 结算的依据，`turn_ended` 与 `canvas_changed` 分别表示本轮已结束和画布已变，均未执行、不向模型续接这些失效结果。
+- 在写入 start 广播之后、CAS 之前再次核验原响应和 revision。真实提交后不反盖为未执行；首个实际写入使仍基于旧 revision 的并行布局门失效。拒绝或未写入不影响同快照的其它门。日志及撤销继续沿用原操作与轮次归属。
+
 ## 修订（#487）：生成批次子集批准与 batch-only 审批快照
 
 本节仅修订 `generate.preflight/request_batch/batch_status/stop_batch` 的新生成批次，不迁移普通非批次确认或 `canvas.batch_edit`。**显式取代上文 #402 中批次的 `autonomous` 免花钱门例外**：三档批次均先返回真实 `awaiting_confirmation`，不可自动批准。`standard/autonomous` 一次批准当前所选批次；`cautious` 先选择子集（不扣额度、不建任务），再为所选项逐项等待原有真实花钱门。未选择项为 `skipped`；逐项门只批准该项，不能借选择门执行尚未批准的付费调用。

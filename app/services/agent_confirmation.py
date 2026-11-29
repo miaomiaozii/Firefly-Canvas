@@ -71,6 +71,64 @@ class Origin:
                 turn_id=self.turn, host=self.host, generation=self.generation, epoch=self.epoch)
 
 
+LAYOUT_CONFIRM_PREFIX = 'layout-confirm-'
+
+
+def _stale_layout_approval():
+    return agent_error(409, 'CONFIRM_STALE', 'Layout confirmation is no longer actionable',
+                       '查看当前确认结果；如仍需要排版，请基于最新画布重新发起。', retryable=False)
+
+
+async def decide_layout_approval(session, confirm_id, approved):
+    if type(approved) is not bool:
+        raise agent_error(400, 'INVALID_ARGUMENT', 'approved must be a boolean')
+    for handler in list(session.confirm_handlers) if session else ():
+        if getattr(handler, 'layout_confirm_id', None) == confirm_id:
+            await handler(confirm_id, approved)
+            return {'ok': True, 'confirm_id': confirm_id, 'approved': approved}
+    raise _stale_layout_approval()
+
+
+class LayoutApproval:
+    """One human approval for a hosted response and one exact canvas revision (#531)."""
+
+    def __init__(self, origin, store, revision):
+        self.origin = origin
+        self.store = store
+        self.revision = revision
+        session = origin.session
+        self.epoch = session._layout_response_epoch
+        self.reason = None if session._turn_open or session._retrying else 'turn_ended'
+        self.publish_result = None
+        self.committed = False
+
+    def invalid_reason(self, canvas=None):
+        session = self.origin.session
+        if self.reason is None:
+            if session._layout_response_epoch != self.epoch:
+                self.reason = 'turn_ended'
+            elif not self.origin.valid() or session._current_turn_id != self.origin.turn:
+                self.reason = 'session_ended'
+            else:
+                if canvas is None:
+                    canvas = self.store.canvas(session.project_id)
+                if canvas.get('revision') != self.revision:
+                    self.reason = 'canvas_changed'
+        return self.reason
+
+    def require_valid(self, canvas=None):
+        if self.invalid_reason(canvas):
+            raise _stale_layout_approval()
+
+    def mark_committed(self):
+        self.committed = True
+
+    async def finish(self):
+        if self.publish_result is not None:
+            await self.publish_result({'approved': self.committed,
+                                       'reason': None if self.committed else self.reason or 'execution_unverified'})
+
+
 class WaitingOperation:
     def __init__(self, origin):
         self.origin = origin
@@ -78,6 +136,7 @@ class WaitingOperation:
         self.snapshot = None
         self.admitted = False
         self.providers = None
+        self.layout_approval = None
 
     def check(self, project, canvas, *, admit=False):
         if self.snapshot is None:
@@ -161,7 +220,8 @@ def resumable(function):
             except Exception as exc:
                 result = {'error': translate_detail(getattr(exc, 'status_code', 500),
                                                     getattr(exc, 'detail', str(exc)))}
-            if state.origin:
+            layout = state.layout_approval
+            if state.origin and not (layout and layout.reason in ('turn_ended', 'canvas_changed')):
                 try:
                     await state.origin.continue_with(result)
                 except Exception:
@@ -235,7 +295,7 @@ def target_node_ids(params, *, prepared=None, tool=None):
 
 async def request(project, actor, tool, params, message, timeout, *, allow_automatic=True,
                   transient_session=None, cancel_event=None, confirm_id=None, prepared_target_node_ids=None,
-                  waiting_guard=None, decision_handler=None):
+                  waiting_guard=None, decision_handler=None, layout_approval=None):
     from app.services.agent_host import agent_host_manager as host, SAFETY_FLOOR_TOOLS
     store = _api()._app_main.FIREFLY_PROJECT_STORE
     canvas = store.canvas(project)
@@ -260,11 +320,15 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
         'canvas.delete_node', 'canvas.delete_edge', 'canvas.disconnect') else False
     if owned or (allow_automatic and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):
         return {'approved': True}
+    if layout_approval is not None:
+        layout_approval.require_valid(canvas)
     if state:
+        state.layout_approval = layout_approval
         state.snapshot = deepcopy(canvas)
         if tool in ('generate.trigger', 'generate.retry', 'canvas.edit_erase', 'canvas.batch_edit'):
             state.providers = deepcopy(_api()._app_main.load_api_providers(read_only=True))
-    confirm_id = confirm_id or 'confirm-' + uuid4().hex[:12]
+    prefix = LAYOUT_CONFIRM_PREFIX if layout_approval is not None else 'confirm-'
+    confirm_id = confirm_id or prefix + uuid4().hex[:12]
     decision = asyncio.get_running_loop().create_future()
     metadata = {'host': origin.host, 'generation': origin.generation, 'turn_id': origin.turn,
                 'target_node_ids': target_node_ids(params, prepared=prepared_target_node_ids, tool=tool)}
@@ -320,10 +384,21 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
             if decision.done() or not origin.valid() or invalidated():
                 raise agent_error(409, 'CONFIRM_STALE', 'Batch gate changed during decision validation')
             decision.set_result(result)
+        elif layout_approval is not None:
+            if decision.done():
+                raise _stale_layout_approval()
+            layout_approval.require_valid()
+            decision.set_result({'approved': approved, 'reason': None if approved else 'rejected'})
         elif type(approved) is bool and not decision.done():
             valid = origin.valid() and not invalidated()
             decision.set_result({'approved': approved and valid,
                                  'reason': ('rejected' if not approved else None) if valid else 'session_ended'})
+
+    if layout_approval is not None:
+        response.layout_confirm_id = confirm_id
+
+    async def publish_resolution(result):
+        await publish({'type': 'confirm_resolved', 'confirm_id': confirm_id, 'tool': tool, **result, **metadata})
 
     if strict:
         def audit(result):
@@ -392,19 +467,23 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
             if ready is not None:
                 ready.set()
             while not decision.done():
-                if not origin.valid() or invalidated():
-                    decision.set_result({'approved': False, 'reason': 'stopped' if cancel_event and cancel_event.is_set() else 'session_ended'})
+                reason = layout_approval.invalid_reason() if layout_approval is not None else None
+                if reason or not origin.valid() or invalidated():
+                    decision.set_result({'approved': False, 'reason': reason or (
+                        'stopped' if cancel_event and cancel_event.is_set() else 'session_ended')})
                     break
                 await asyncio.wait((decision,), timeout=.1)
             result = decision.result()
-            if strict and audited_resolution is not None:
+            if layout_approval is not None and result['approved']:
+                # A decision receipt is not evidence of admission or a committed layout.
+                layout_approval.publish_result = publish_resolution
+            elif strict and audited_resolution is not None:
                 await publish(audited_resolution, saved=True)
             else:
-                await publish({'type': 'confirm_resolved', 'confirm_id': confirm_id, 'tool': tool, **result, **metadata})
+                await publish_resolution(result)
             return result
         except asyncio.CancelledError:
-            await publish({'type': 'confirm_resolved', 'confirm_id': confirm_id, 'tool': tool,
-                           'approved': False, 'reason': 'stopped', **metadata})
+            await publish_resolution({'approved': False, 'reason': 'stopped'})
             raise
         finally:
             if response in session.confirm_handlers:
