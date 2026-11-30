@@ -33,6 +33,13 @@ def confirmation_transport(*, hosted):
 _LOG = logging.getLogger(__name__)
 
 
+def image_primary_routes_line(rows):
+    pairs = dict.fromkeys((row['model'], row['provider']) for row in rows)
+    if not pairs:
+        return ''
+    return '\n主路由（模型 · 服务商）：' + '、'.join(f'{model} · {provider}' for model, provider in pairs)
+
+
 def _api():
     from app.routers import api_agent_tools
     return api_agent_tools

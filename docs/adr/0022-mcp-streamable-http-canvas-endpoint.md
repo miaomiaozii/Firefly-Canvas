@@ -300,6 +300,11 @@ ready 表示当前代次尚未提交且无待决应用；awaiting_confirmation �
 
 本节仅修订 `generate.preflight/request_batch/batch_status/stop_batch` 的新生成批次，不迁移普通非批次确认或 `canvas.batch_edit`。**显式取代上文 #402 中批次的 `autonomous` 免花钱门例外**：三档批次均先返回真实 `awaiting_confirmation`，不可自动批准。`standard/autonomous` 一次批准当前所选批次；`cautious` 先选择子集（不扣额度、不建任务），再为所选项逐项等待原有真实花钱门。未选择项为 `skipped`；逐项门只批准该项，不能借选择门执行尚未批准的付费调用。
 
+### 修订（#555）：图片模型选择与付费主路由
+
+- Agent `canvas.update_node` 和批次预览中的 `runSettings` 补丁，带 `model` 而未带 `routingMode` 时按 `manual` 处理；显式 `auto` 和只改 `provider_id` 的行为不变，不改写旧节点。托管 Pi 转发同一工具声明的更新字段，只有 `node_id` 或没有有效字段时不发送 PATCH。
+- 生成和重试的付费确认、批次预检及确认文案使用准备后的模型和服务商，不使用节点上的原始选项。单次生成和重试回执也带 `model` / `provider`，包括无确认卡的自主档。它们说明获准的主路由，不代表异步任务已完成，也不抹去批次单独获准的降级链。
+
 ### 项身份、快照与一次决策
 
 - 每项发布服务端生成的不透明 `item_id` 和真实 `node_id`，不是列表下标或客户端声明的映射。编辑/移除后的幸存项保持 ID；移除的 ID 不复用。预检、确认事件的 `params.preflight` 和人工读口共用 prepared 项（含有效正文 `user_prompt`、`final_prompt`、refs、model/provider、aspect_ratio、size、count）。

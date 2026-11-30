@@ -18,35 +18,16 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE_ID = "agent /?&中"
 PROJECT = "project-393"
 
-# Strip TypeScript without rewriting the executor: register every real executor and
-# intercept the fetch it performs. A separate test feeds those requests to FastAPI.
+# Use the generated schema as well as the real executor: its fields now govern the PATCH body.
 NODE_RUNNER = r'''
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
-import vm from "node:vm";
-let source = readFileSync(process.argv[1], "utf8");
-const input = JSON.parse(process.argv[3]);
-const names = input.map(([name]) => name);
-source = source.replace(/^import .*;\r?\n/gm, "")
-    .replace("export default function (pi: ExtensionAPI)", "function register(pi: ExtensionAPI)");
-const calls = [], tools = {};
-const context = {
-    process: { env: { FIREFLY_AGENT_API_BASE: "http://127.0.0.1:3000",
-                      FIREFLY_AGENT_PROJECT_ID: "project-393",
-                      FIREFLY_AGENT_NODE_ID: process.argv[2] } },
-    CANVAS_TOOL_DEFS: names.map(name => ({name, parameters: {properties: {}}})),
-    URLSearchParams, encodeURIComponent,
-    fetch: async (url, options) => {
-        calls.push({url, method: options.method, headers: options.headers,
-                    body: options.body === undefined ? null : JSON.parse(options.body)});
-        return {ok: true, json: async () => ({success: true})};
-    },
-};
-vm.createContext(context);
-vm.runInContext(stripTypeScriptTypes(source), context);
-context.register({registerTool: tool => { tools[tool.name] = tool.execute; }});
-for (const [name, params] of input) await tools[name]("call", params);
-console.log(JSON.stringify(calls));
+import { loadCanvasExecutors } from "./tests/canvas_module_units/agent-canvas-executors.mjs";
+const [agent, input] = process.argv.slice(1);
+const { calls, execute } = loadCanvasExecutors({ base: "http://127.0.0.1:3000", project: "project-393", agent });
+for (const [name, params] of JSON.parse(input)) await execute(name, params);
+console.log(JSON.stringify(calls.map(({url, options}) => ({
+    url: url.href, method: options.method, headers: options.headers,
+    body: options.body === undefined ? null : JSON.parse(options.body),
+}))));
 '''
 
 CASES = [
@@ -78,7 +59,7 @@ CASES = [
 def requests_from_extension(node_id=NODE_ID):
     result = subprocess.run(
         ["node", "--disable-warning=ExperimentalWarning", "--input-type=module", "-e", NODE_RUNNER,
-         str(ROOT / "app/agent_extensions/canvas-tools.ts"), node_id, json.dumps(CASES)],
+         node_id, json.dumps(CASES)],
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
     )
     return dict(zip((name for name, _ in CASES), json.loads(result.stdout), strict=True))

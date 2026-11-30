@@ -314,22 +314,19 @@ def test_search_snippet_maps_casefolded_match_to_original_unicode_text(chat, pre
 
 
 def test_pi_chat_executor_preserves_project_target_filters_and_cursor():
-    source = (Path(__file__).resolve().parents[1] / 'app/agent_extensions/canvas-tools.ts').read_text(encoding='utf-8')
-    code = source.split('async function readChat', 1)[1].split('const EXECUTORS:', 1)[0]
-    code = 'async function readChat' + code.replace('tool: string', 'tool').replace('params: any', 'params')
     script = '''
-        const PROJECT_ID = 'project-only', NODE_ID = 'actor';
-        const textResult = value => value;
-        async function callApi(path, method) { return {path, method}; }
-    ''' + code + '''
-        const result = await readChat('history', {node_id: 'retired', host: 'codex', before_seq: 42, limit: 7});
-        const url = new URL(result.path, 'http://127.0.0.1:1');
-        if (url.pathname !== '/api/projects/project-only/chat/history' || result.method !== 'GET'
+        import { loadCanvasExecutors } from './tests/canvas_module_units/agent-canvas-executors.mjs';
+        const { calls, execute } = loadCanvasExecutors({ base: 'http://127.0.0.1:1', project: 'project-only', agent: 'actor' });
+        await execute('chat.history', {node_id: 'retired', host: 'codex', before_seq: 42, limit: 7});
+        if (calls.length !== 1) throw new Error('Expected exactly one Pi chat request');
+        const [{ url, options }] = calls;
+        if (url.pathname !== '/api/projects/project-only/chat/history' || options.method !== 'GET'
             || url.searchParams.get('node_id') !== 'retired' || url.searchParams.get('host') !== 'codex'
             || url.searchParams.get('agent_node_id') !== 'actor' || url.searchParams.get('before_seq') !== '42'
             || url.searchParams.get('limit') !== '7') throw new Error('Pi chat contract drift');
     '''
-    result = subprocess.run(['node', '--input-type=module', '-e', script], capture_output=True, text=True, timeout=15)
+    result = subprocess.run(['node', '--input-type=module', '-e', script],
+                            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
 
 

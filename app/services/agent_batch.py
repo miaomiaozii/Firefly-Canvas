@@ -21,7 +21,7 @@ from app.services import agent_refs, agent_image_settings
 from app.services.agent_errors import agent_error
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.agent_ops_context import agent_ops_scope, current_agent_ops_context
-from app.services.agent_confirmation import Origin, _api
+from app.services.agent_confirmation import Origin, _api, image_primary_routes_line
 from app.services.canvas_image_refs import ReferenceGraph
 from firefly_projects import ProjectNotFound, ProjectStoreError
 from firefly_withdrawn_refs import withdrawn_assets
@@ -871,7 +871,7 @@ def _mutation_body(body, action):
                               or len(patch['prompt']) > 100000):
         raise agent_refs.invalid('prompt must be nonempty text of at most 100000 characters')
     if 'runSettings' in patch:
-        agent_image_settings.validate_patch(patch['runSettings'])
+        return {**patch, 'runSettings': agent_image_settings.validate_patch(patch['runSettings'])}
     return patch
 
 
@@ -940,7 +940,7 @@ async def human_mutate(project, actor, batch_id, body, action):
                         'snapshot_sha256': candidate.prepared['snapshot_sha256']}
             params = _gate_params(batch, options, candidate.prepared)
             saved_old, saved_new = handler.batch_prepare_replace(
-                new_id, params, _gate_message(batch, candidate.prepared['total_images']), revision)
+                new_id, params, _gate_message(params), revision)
             if (not batch.origin.valid() or batch.cancelled.is_set() or not handler.batch_pending()
                     or batch.preview is not old or not _batch_source_unchanged(old, source_proof, presets)):
                 raise agent_error(409, 'CONFIRM_STALE', 'Preview origin or inputs ended during audit')
@@ -1062,10 +1062,11 @@ async def _decision(batch, value, items, confirm_id, audit):
             return result
 
 
-def _gate_message(batch, count):
-    return (f'批准生成 {count} 张图片（消耗外部额度）\n'
-            f'备选模型：{json.dumps(list(batch.models), ensure_ascii=False)}\n'
-            f'允许自动重试次数：{min(batch.max_retries, 2)}')
+def _gate_message(params):
+    routes = image_primary_routes_line(params['preflight']['items'])
+    return (f'批准生成 {params["total_images"]} 张图片（消耗外部额度）{routes}\n'
+            f'备选模型：{json.dumps(params["fallback_models"], ensure_ascii=False)}\n'
+            f'允许自动重试次数：{min(params["max_retries"], 2)}')
 
 
 def _gate_params(batch, options, prepared, item=None):
@@ -1073,7 +1074,7 @@ def _gate_params(batch, options, prepared, item=None):
     return {**options, 'total_images': prepared['total_images'], 'preflight': prepared, 'approval_stage': stage}
 
 
-async def _confirm(batch, project, actor, options, count, item=None):
+async def _confirm(batch, project, actor, options, item=None):
     api = _api()
     # Independent batches must return their audited pending receipts without waiting for another human gate.
     gate_key = (batch.loop, project, actor, batch.id)
@@ -1087,10 +1088,9 @@ async def _confirm(batch, project, actor, options, count, item=None):
         while not batch.cancelled.is_set():
             prepared = deepcopy(batch.preview.prepared)
             items = (item,) if item else batch.preview.items
-            count = sum(value.plan.request.count for value in items)
             if item is not None:
                 prepared['items'] = [row for row in prepared['items'] if row['node_id'] == item.node]
-                prepared['total_images'] = count
+                prepared['total_images'] = item.plan.request.count
             confirm_id = batch.confirm_id
             batch.confirmations += 1
             def handler(value):
@@ -1105,9 +1105,9 @@ async def _confirm(batch, project, actor, options, count, item=None):
                                       'snapshot_sha256': prepared['snapshot_sha256']}
             handler.initial_event = batch.pending_event
             batch.pending_event = None
+            params = _gate_params(batch, options, prepared, item)
             result = await api.request_confirmation_core(
-                project, actor, 'generate.request_batch', _gate_params(batch, options, prepared, item),
-                _gate_message(batch, count),
+                project, actor, 'generate.request_batch', params, _gate_message(params),
                 None, allow_automatic=False, transient_session=batch.origin.session,
                 cancel_event=batch.cancelled, confirm_id=confirm_id, decision_handler=handler)
             if result.get('reason') != 'replaced':
@@ -1170,13 +1170,12 @@ async def _run(batch, resumed=None):
     preview = batch.preview
     project, actor = preview.key[0], preview.key[2][0]
     store = api._app_main.FIREFLY_PROJECT_STORE
-    count = sum(item.plan.request.count for item in preview.items)
     options = {'batch_id': batch.id, 'fallback_models': list(batch.models), 'max_retries': batch.max_retries}
     try:
         if resumed is not None:
             chosen, providers = resumed
         else:
-            decision = await _confirm(batch, project, actor, options, count)
+            decision = await _confirm(batch, project, actor, options)
             if not decision.get('approved'):
                 with _LOCK:
                     _fail(batch, decision.get('reason'))
@@ -1202,7 +1201,7 @@ async def _run(batch, resumed=None):
                     if batch.cancelled.is_set() or batch.status == 'paused':
                         break
                     if batch.cautious:
-                        decision = await _confirm(batch, project, actor, options, item.plan.request.count, item)
+                        decision = await _confirm(batch, project, actor, options, item)
                         if not decision.get('approved'):
                             with _LOCK:
                                 _fail(batch, decision.get('reason'))

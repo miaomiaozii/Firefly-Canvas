@@ -21,7 +21,9 @@ import weakref
 from typing import Callable
 
 from app.services.agent_node_state import ownership_fields, project_nodes
-from app.services.agent_confirmation import generation_settlement, originating_turn, resumable, validate_pending
+from app.services.agent_confirmation import (
+    generation_settlement, image_primary_routes_line, originating_turn, resumable, validate_pending,
+)
 
 import sys as _sys
 import os as _os
@@ -1373,11 +1375,9 @@ async def trigger_generation(project_id: str, request: Request, x_agent_project:
     agent = _paid_rest_actor(request)
     node_id = body["node_id"]
     plan = await prepare_generation(project_id, node_id)
-    count = plan.request.count
-    await _server_confirm_gate(request, project_id, "generate.trigger",
-                               {"node_id": node_id, "n": count, "preflight": generation_confirmation_input(project_id, node_id, plan)},
-                               f"节点 {node_id} 生成 {count} 张图片（消耗外部生成额度）")
-    enforce_generation_limit(project_id, agent, count=count)
+    params, message = generation_trigger_confirmation(project_id, node_id, plan)
+    await _server_confirm_gate(request, project_id, "generate.trigger", params, message)
+    enforce_generation_limit(project_id, agent, count=plan.request.count)
     return await _rest_agent_call(request, project_id, "generate.trigger", body,
                                   lambda: trigger_generation_core(project_id, node_id, agent_node_id=agent, plan=plan), agent)
 
@@ -1649,6 +1649,13 @@ def generation_confirmation_input(project_id, node_id, plan):
             'aspect_ratio': plan.request.aspect_ratio, 'size': plan.payload.size, 'count': plan.request.count}
 
 
+def generation_trigger_confirmation(project_id, node_id, plan):
+    count = plan.request.count
+    preflight = generation_confirmation_input(project_id, node_id, plan)
+    return ({'node_id': node_id, 'n': count, 'preflight': preflight},
+            f'节点 {node_id} 生成 {count} 张图片（消耗外部生成额度）' + image_primary_routes_line((preflight,)))
+
+
 def _node_prompt_fields(node):
     return tuple(node.get(key) for key in ("prompt", "text", "promptEditedByUser",
                                             "promptDraftText", "promptDraftHtml", "created_at"))
@@ -1787,6 +1794,7 @@ async def trigger_generation_core(project_id: str, node_id: str, agent_node_id: 
     if context:
         await _broadcast_canvas_updated(project_id, source='agent')
     response = {'task_id': task_id, 'type': 'image', 'node_id': node_id,
+                'model': plan.route.model, 'provider': plan.route.provider_id,
                 'result_node_id': result_node_id, **_geometry(result_node)}
     if context:
         response['op_id'] = context.op_id
@@ -3078,6 +3086,7 @@ async def confirm_batch_prompt(project_id, actor, tool, count, human_count, *, i
     if images is not None:
         params["n"] = images
         message += f"本次还会生成 {images} 张图片（消耗外部生成额度）。"
+        message += image_primary_routes_line(preflight or ())
     targets = {'prepared_target_node_ids': target_node_ids} if target_node_ids is not None else {}
     decision = await request_confirmation_core(project_id, actor, tool, params, message,
                                                AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS, **targets)

@@ -450,15 +450,13 @@ async def _prepare_trigger(project_id, args):
 
 
 async def _impl_trigger(project_id, agent_node_id, args, *, plan=None, retry_caller=None):
-    from app.routers.api_agent_tools import enforce_generation_limit, generation_confirmation_input
+    from app.routers.api_agent_tools import enforce_generation_limit, generation_trigger_confirmation
     if plan is None:
         plan = await _prepare_trigger(project_id, args)
     node_id = args["node_id"]
-    count = plan.request.count
-    await _confirm_gate(project_id, agent_node_id, "generate.trigger",
-                        {"node_id": node_id, "n": count, 'preflight': generation_confirmation_input(project_id, node_id, plan)},
-                        f"节点 {node_id} 生成 {count} 张图片（消耗外部生成额度）")
-    enforce_generation_limit(project_id, agent_node_id, count=count)
+    params, message = generation_trigger_confirmation(project_id, node_id, plan)
+    await _confirm_gate(project_id, agent_node_id, "generate.trigger", params, message)
+    enforce_generation_limit(project_id, agent_node_id, count=plan.request.count)
     return await trigger_generation_core(project_id, node_id, agent_node_id=agent_node_id or "", plan=plan,
                                          retry_caller=retry_caller)
 

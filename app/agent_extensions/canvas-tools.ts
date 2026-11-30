@@ -135,6 +135,10 @@ async function readChat(tool: string, params: any) {
     return textResult(await callApi(`/api/projects/${PROJECT_ID}/chat/${tool}?${query}`, "GET"));
 }
 
+// Use the public schema as the patch allowlist even when callers bypass tool validation.
+const UPDATE_NODE_FIELDS = Object.keys(CANVAS_TOOL_DEFS.find(def => def.name === "canvas.update_node")!.parameters.properties)
+    .filter(key => key !== "node_id");
+
 const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any>> = {
     "agent.present": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/agent/present${gateQuery()}`, "POST", params)),
@@ -188,10 +192,12 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
     },
 
     "canvas.update_node": async (_toolCallId, params) => {
-        const updates: any = {};
-        if (params.title !== undefined) updates.title = params.title;
-        if (params.text !== undefined) updates.text = params.text;
-        if (params.prompt !== undefined) updates.prompt = params.prompt;
+        const updates = Object.fromEntries(UPDATE_NODE_FIELDS
+            .filter(key => Object.hasOwn(params, key) && params[key] !== undefined)
+            .map(key => [key, params[key]]));
+        if (Object.keys(updates).length === 0) {
+            throw new Error("canvas.update_node requires at least one update field besides node_id.");
+        }
         return textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes/${params.node_id}${gateQuery()}`, "PATCH", updates));
     },
 

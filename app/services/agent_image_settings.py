@@ -36,6 +36,9 @@ def validate_patch(value):
             raise invalid("runSettings.routingMode must be auto or manual")
         elif key == "aspect_ratio" and not _saved_ratio(item):
             raise invalid("runSettings.aspect_ratio must be a positive width:height ratio")
+    # #555: Infer intent before composing preview edits; an earlier explicit mode is not part of this edit.
+    if "model" in value and "routingMode" not in value:
+        return {**value, "routingMode": "manual"}
     return value
 
 

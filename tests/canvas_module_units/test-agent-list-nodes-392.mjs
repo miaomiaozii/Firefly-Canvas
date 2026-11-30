@@ -1,53 +1,13 @@
-// #392 stage 1: run the real handwritten pi executors with a fake fetch.
-// Built-in TS stripping avoids pi-stable/typebox runtime dependencies; no HTTP service.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
-import vm from 'node:vm';
+import { loadCanvasExecutors } from './agent-canvas-executors.mjs';
 
-const sourceUrl = new URL('../../app/agent_extensions/canvas-tools.ts', import.meta.url);
-const generated = readFileSync(new URL('../../app/agent_extensions/canvas-tools.generated.ts', import.meta.url), 'utf8');
-// Load the generated declarations: registration completes some schemas using their properties.
-const generatedSource = stripTypeScriptTypes(generated
-    .replace(/^import \{ Type \} from .*;\r?\n/m, '')
-    .replace('export const CANVAS_TOOL_DEFS', 'const CANVAS_TOOL_DEFS'));
-const Type = new Proxy({
-    Object: (properties, opts) => ({ type: 'object', properties, ...opts }),
-    Array: (items, opts) => ({ type: 'array', items, ...opts }),
-    Union: (anyOf, opts) => ({ anyOf, ...opts }),
-    Literal: (value, opts) => ({ const: value, ...opts }),
-    Optional: (schema) => schema,
-}, { get: (methods, name) => methods[name] ?? ((opts) => ({ type: name.toLowerCase(), ...opts })) });
-const defs = vm.runInNewContext(`${generatedSource}\nCANVAS_TOOL_DEFS;`, { Type });
-const source = stripTypeScriptTypes(readFileSync(sourceUrl, 'utf8')
-    .replace(/^import \{ CANVAS_TOOL_DEFS \} from .*;\r?\n/m, '')
-    .replace('export default function', 'function registerCanvasTools'));
 const BASE = 'http://127.0.0.1:9999';
 const PROJECT = 'test-project-392';
 const AGENT = 'agent owner&/?中文';
 
 function loadExecutors({ ok = true, payload = { nodes: [], count: 0, groups: [] } } = {}) {
-    const tools = new Map();
-    const calls = [];
-    vm.runInNewContext(source + '\nregisterCanvasTools(pi);', {
-        process: { env: {
-            FIREFLY_AGENT_API_BASE: BASE,
-            FIREFLY_AGENT_PROJECT_ID: PROJECT,
-            FIREFLY_AGENT_NODE_ID: AGENT,
-        } },
-        URLSearchParams,
-        CANVAS_TOOL_DEFS: defs,
-        pi: { registerTool(def) { tools.set(def.name, def); } },
-        fetch: async (url, options) => {
-            calls.push({ url: new URL(url), options });
-            return { ok, status: ok ? 200 : 400, json: async () => payload };
-        },
-    }, { filename: sourceUrl.pathname });
-    return {
-        calls,
-        execute: (name, params) => tools.get(name).execute('call-392', params),
-    };
+    return loadCanvasExecutors({ base: BASE, project: PROJECT, agent: AGENT, ok, payload });
 }
 
 function assertReadRequest(call) {
