@@ -206,6 +206,14 @@
                 <a id="smartChatDockInstall" href="/static/global-settings.html?panel=chat-dock" data-i18n="smart.chatDockInstall">去设置安装</a>
             </form>
         </dialog>
+        <dialog id="smartChatDockUnsaved" class="smart-chat-dock-help" aria-labelledby="smartChatDockUnsavedTitle" aria-describedby="smartChatDockUnsavedText">
+            <h2 id="smartChatDockUnsavedTitle" data-i18n="smart.chatDockUnsavedTitle">还有媒体未保存</h2>
+            <p id="smartChatDockUnsavedText"></p>
+            <form method="dialog">
+                <button type="submit" value="stay" autofocus data-i18n="smart.chatDockUnsavedStay">留在本页</button>
+                <button type="submit" value="open" data-i18n="smart.chatDockUnsavedOpen">仍然打开</button>
+            </form>
+        </dialog>
         <div id="agentUndoNotice" class="agent-undo-notice" role="status" hidden>
             <span id="agentUndoNoticeText"></span>
             <button id="agentUndoNoticeSettings" type="button">查看节点设置</button>

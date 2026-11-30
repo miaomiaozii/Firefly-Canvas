@@ -47,14 +47,44 @@ _CANVAS_UPLOAD_ERRORS = {
 }
 
 
+def _canvas_iso_media_boxes(content: bytes, *, require_ftyp: bool) -> bool:
+    # Box names in payload data are not evidence that a container has those boxes.
+    offset = 0
+    found = set()
+    image_brands = {b'avif', b'avis', b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'hevm', b'hevs', b'mif1', b'msf1', b'j2ki', b'jxl '}
+    while offset + 8 <= len(content):
+        size = int.from_bytes(content[offset:offset + 4], 'big')
+        box = content[offset + 4:offset + 8]
+        start = offset + 8
+        if size == 1:
+            if start + 8 > len(content):
+                return False
+            size = int.from_bytes(content[start:start + 8], 'big')
+            start += 8
+        elif size == 0:
+            size = len(content) - offset
+        end = offset + size
+        if end < start or end > len(content):
+            return False
+        if box == b'ftyp':
+            if end - start < 8 or (end - start) % 4:
+                return False
+            if content[start:start + 4] in image_brands or any(
+                content[pos:pos + 4] in image_brands for pos in range(start + 8, end, 4)
+            ):
+                return False
+        if box in {b'ftyp', b'moov', b'mdat'}:
+            found.add(box)
+        offset = end
+    required = {b'moov', b'mdat'} | ({b'ftyp'} if require_ftyp else set())
+    return offset == len(content) and required.issubset(found)
+
+
 def _has_canvas_av_signature(content: bytes, kind: str, ext: str) -> bool:
-    # Keep the existing A/V routing without trusting a declared MIME type alone.
-    # This is container recognition, not an A/V decode or codec compatibility check.
+    # Container recognition is not a decode or codec compatibility check.
     head = content[:64]
     if len(head) >= 16 and head[4:8] == b'ftyp':
-        brand = head[8:12]
-        av_brands = {b'qt  ', b'mp41', b'mp42', b'avc1', b'dash', b'M4A ', b'M4V ', b'M4B ', b'MSNV', b'F4V ', b'F4A '}
-        return (brand in av_brands or brand.startswith((b'iso', b'3g'))) and b'moov' in content and b'mdat' in content
+        return _canvas_iso_media_boxes(content, require_ftyp=True)
     if head.startswith(b'OggS\x00'):
         return len(head) >= 27 and len(content) > 27 + head[26]
     if head[:4] in {b'RIFF', b'RIFX', b'RF64'}:
@@ -63,7 +93,7 @@ def _has_canvas_av_signature(content: bytes, kind: str, ext: str) -> bool:
         return b'webm' in head or b'matroska' in head
     if kind == 'video':
         if ext == '.mov' and head[4:8] in {b'moov', b'wide', b'free', b'mdat', b'skip', b'pnot'}:
-            return b'moov' in content and b'mdat' in content
+            return _canvas_iso_media_boxes(content, require_ftyp=False)
         signatures = (b'FLV\x01', b'\x00\x00\x01\xba', b'\x00\x00\x01\xb3', b'0&\xb2u\x8ef\xcf\x11\xa6\xd9\x00\xaa\x00b\xcel')
         return (len(head) > 16 and head.startswith(signatures)) or (
             len(content) > 376 and content[0] == content[188] == content[376] == 0x47
@@ -90,6 +120,42 @@ def _has_canvas_av_signature(content: bytes, kind: str, ext: str) -> bool:
     )
 
 
+def _canvas_gif_has_trailer(content: bytes) -> bool:
+    if len(content) < 13:
+        return False
+    packed = content[10]
+    pos = 13 + (3 * (2 << (packed & 7)) if packed & 128 else 0)
+    while pos < len(content):
+        marker = content[pos]
+        pos += 1
+        if marker == 0x3B:
+            return True
+        if marker == 0x21:
+            pos += 1
+        elif marker == 0x2C and pos + 9 < len(content):
+            packed = content[pos + 8]
+            pos += 10 + (3 * (2 << (packed & 7)) if packed & 128 else 0)
+        else:
+            return False
+        while pos < len(content) and content[pos]:
+            pos += 1 + content[pos]
+        pos += 1
+    return False
+
+
+def _canvas_png_has_end(content: bytes) -> bool:
+    pos = 8
+    while pos + 12 <= len(content):
+        length = int.from_bytes(content[pos:pos + 4], 'big')
+        end = pos + 12 + length
+        if end > len(content):
+            return False
+        if content[pos + 4:pos + 8] == b'IEND':
+            return length == 0 and content[pos + 8:end] == b'\xaeB`\x82'
+        pos = end
+    return False
+
+
 def _canvas_upload_type(content: bytes, name: str, content_type: str) -> tuple[str, str, str]:
     """Return (kind, extension, MIME), or an error code in place of the kind."""
     ext = os.path.splitext(name)[1].lower()
@@ -104,17 +170,15 @@ def _canvas_upload_type(content: bytes, name: str, content_type: str) -> tuple[s
                 return 'unsupported', '', ''
             image_hint = True
             probe.verify()
-        # Pillow can decode pixels without the PNG IEND checksum or GIF trailer.
-        if (canonical[0] == '.png' and not content.endswith(b'\x00\x00\x00\x00IEND\xaeB`\x82')) or (
-            canonical[0] == '.gif' and not content.endswith(b'\x00;')
+        # Pillow decodes some truncated files; check the terminator without rejecting trailing metadata.
+        if (canonical[0] == '.png' and not _canvas_png_has_end(content)) or (
+            canonical[0] == '.gif' and not _canvas_gif_has_trailer(content)
         ):
             return 'invalid', '', ''
         with Image.open(BytesIO(content)) as decoded:
             # Loading only the first frame leaves broken animated uploads undetected.
             for frame in range(getattr(decoded, 'n_frames', 1)):
                 decoded.seek(frame)
-                if Image.MAX_IMAGE_PIXELS is not None and decoded.width * decoded.height > Image.MAX_IMAGE_PIXELS:
-                    return 'invalid', '', ''
                 decoded.load()
         return 'image', *canonical
     except UnidentifiedImageError:

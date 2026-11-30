@@ -22,8 +22,10 @@ export function editor(nodes, setupHarness = () => {}){
     setupHarness(harness);
     loadModules(ctx,['canvas-node-types.js','canvas-core.js','canvas-state.js','project-canvas-mutations.js','canvas-layout-utils.js','canvas-connections.js','canvas-media-history.js','canvas-undo.js','canvas-geometry.js','canvas-image-editor.js','canvas-generation-tasks.js']);
     const constants=readFileSync(path.join(JS_DIR,'smart-canvas.js'),'utf8').split(/\r?\n/).filter(line=>/^const PROMPT_\w+ = (?:[\d]|')/.test(line)).join('\n');
-    const phases=readFileSync(path.join(JS_DIR,'smart-canvas.js'),'utf8').match(/const GENERATION_PROGRESS_PHASES = \[[\s\S]*?\n\];/)[0];
-    vm.runInContext(constants+'\n'+phases+'\n'+declarations('canvas-generation-cascade.js')+'\n'+declarations('smart-canvas.js'),ctx);
+    const source = readFileSync(path.join(JS_DIR,'smart-canvas.js'),'utf8');
+    const phases = source.match(/const GENERATION_PROGRESS_PHASES = \[[\s\S]*?\n\];/)[0];
+    const media = source.match(/^const PROJECT_MEDIA_(?:FIELDS|CONTENT_ERRORS) = new Set\([\s\S]*?\);/gm).join('\n');
+    vm.runInContext([constants,phases,media,declarations('canvas-generation-cascade.js'),declarations('smart-canvas.js')].join('\n'),ctx);
     const renders=[];
     Object.assign(ctx,{
         canvasId:'unit-392',sourceProjectId:'unit-392',SMART_LOG_PREVIEW_NODE_ID:'__preview__',

@@ -658,6 +658,20 @@ async function withProjectMediaImportSlot(operation){
         projectMediaImportWaiters.shift()?.();
     }
 }
+const PROJECT_MEDIA_CONTENT_ERRORS = new Set([
+    '在线模型返回了不支持的图片格式',
+    '在线模型返回的内容不是有效图片',
+    '在线模型返回的视频为空',
+    '在线模型返回的内容不是有效视频',
+    '在线模型返回的内容不是有效视频或不支持的视频格式',
+]);
+function projectMediaImportError(reason, isLocalUpload){
+    const uploadReason = isLocalUpload && (reason === '在线模型返回了不支持的图片格式'
+        ? 'smart.uploadRejectedUnsupported' : reason === '在线模型返回的内容不是有效图片' ? 'smart.uploadRejectedInvalid' : '');
+    const error = new Error(uploadReason ? tr(uploadReason) : reason);
+    error.permanent = PROJECT_MEDIA_CONTENT_ERRORS.has(reason);
+    return error;
+}
 async function importProjectMediaReference(item, attempt=null){
     const projectId = canvas.project_id || canvas.project || canvasId;
     const locatorKeys = ['url','src','output','output_url','outputUrl','path','uri'];
@@ -699,11 +713,10 @@ async function importProjectMediaReference(item, attempt=null){
             const request = async (url, options={}, polling=false) => {
                 const response = await fetch(url, {...options, signal:AbortSignal.timeout(Math.max(1, Math.min(5000, deadline - Date.now())))});
                 if(!response.ok){
-                    const error = new Error(await responseErrorMessage(response, tr(polling ? 'smart.mediaImportStatusFailed' : 'smart.mediaArchiveFailed')));
-                    // A lost import receipt (for example after restart) can be re-reserved by source.
-                    if(polling && response.status === 404 && attempt) delete attempt.taskId;
-                    else error.permanent = response.status >= 400 && response.status < 500 && ![408,429].includes(response.status);
-                    throw error;
+                    const reason = await responseErrorMessage(response, tr(polling ? 'smart.mediaImportStatusFailed' : 'smart.mediaArchiveFailed'));
+                    // Re-reserve only when the server confirms that the old receipt no longer exists.
+                    if(polling && response.status === 404 && reason === '媒体导入任务不存在' && attempt) delete attempt.taskId;
+                    throw projectMediaImportError(reason, isLocalUpload);
                 }
                 return response.json();
             };
@@ -726,16 +739,14 @@ async function importProjectMediaReference(item, attempt=null){
                 const status = (await request(`${endpoint}/${encodeURIComponent(taskId)}`, {}, true)).task || {};
                 if(status.status === 'completed' && status.media?.asset_id) return status.media;
                 if(status.status === 'failed'){
-                    // #543: the server's decoder diagnosis stays visible; a rejected file is not a transport retry.
-                    const uploadReason = isLocalUpload && (status.error === '在线模型返回了不支持的图片格式'
-                        ? 'smart.uploadRejectedUnsupported' : status.error === '在线模型返回的内容不是有效图片'
-                            ? 'smart.uploadRejectedInvalid' : '');
-                    const error = new Error(uploadReason ? tr(uploadReason) : status.error || tr('smart.mediaArchiveFailed'));
-                    error.permanent = true;
-                    throw error;
+                    // #543: retain the decoder diagnosis, but a failed storage attempt is recoverable.
+                    if(attempt) delete attempt.taskId;
+                    throw projectMediaImportError(status.error || tr('smart.mediaArchiveFailed'), isLocalUpload);
                 }
+                if(attempt) return null;
             }
-            throw new Error(tr(attempt ? 'smart.mediaArchiveStillPending' : 'smart.mediaArchiveTimeout'));
+            if(attempt) return null;
+            throw new Error(tr('smart.mediaArchiveTimeout'));
         }).catch(error => {
             projectMediaImportCache.delete(cacheKey);
             throw error;
@@ -768,6 +779,10 @@ async function importProjectMediaReference(item, attempt=null){
     locatorKeys.concat(['href','file','local_path','localPath','remote_url','remoteUrl','preview_url','previewUrl']).forEach(key => delete clean[key]);
     return clean;
 }
+const PROJECT_MEDIA_FIELDS = new Set([
+    'image','images','video','videos','audio','media','outputs','references','input_images',
+    'refs','promptrefs','runpromptrefs','runinputrefs','inputimage'
+]);
 async function materializeProjectMediaReferences(value, importMedia=importProjectMediaReference, mediaContext=false){
     if(Array.isArray(value)) return Promise.all(value.map(item => materializeProjectMediaReferences(item, importMedia, mediaContext)));
     if(typeof value === 'string' && mediaContext) return (value.trim() && await importMedia({url:value})) || value;
@@ -775,14 +790,10 @@ async function materializeProjectMediaReferences(value, importMedia=importProjec
     const imported = value.asset_id || mediaContext ? await importMedia(value) : null;
     if(imported) return imported;
     const clean = {};
-    const mediaKeys = new Set([
-        'image','images','video','videos','audio','media','outputs','references','input_images',
-        'refs','promptrefs','runpromptrefs','runinputrefs','inputimage'
-    ]);
     await Promise.all(Object.keys(value).map(async key => {
         // Preserve key order: the storage diff compares the encoded node against the server shadow.
         clean[key] = value[key];
-        clean[key] = await materializeProjectMediaReferences(value[key], importMedia, mediaKeys.has(key.toLowerCase()));
+        clean[key] = await materializeProjectMediaReferences(value[key], importMedia, PROJECT_MEDIA_FIELDS.has(key.toLowerCase()));
     }));
     return clean;
 }
@@ -5745,7 +5756,8 @@ function connectAssetLibrarySyncSocket(){
             try { activeSocket.close(); } catch(e) { /* #348: Reconnect remains owned by onclose. */ }
         };
     };
-    window.addEventListener('beforeunload', () => {
+    window.addEventListener('beforeunload', event => {
+        if(event?.defaultPrevented) return;
         stopped = true;
         clearTimeout(retryTimer);
         smartAgentViewport.destroy();
@@ -7451,6 +7463,51 @@ function setProjectSaveState(state, text){
         smartSaveButton.disabled = smartSaveButton.dataset.busy === '1' || state === 'saving';
     }
 }
+function newUnsavedProjectMedia(){
+    if(canvas?.format !== 'firefly-canvas-v1' || !canvasLoadReady) return [];
+    const shadow = smartCanvasPendingState().server;
+    const current = canvasForStorage({source:{...canvas, nodes:canvasState.nodes}});
+    const projectId = canvas.project_id || canvas.project || canvasId;
+    const prefix = `/api/project-library/${encodeURIComponent(projectId)}/media/`;
+    function collect(value, counts, media=false){
+        if(Array.isArray(value)){
+            value.forEach(item => collect(item, counts, media));
+            return;
+        }
+        if(!value || value.asset_id) return;
+        const source = media && mediaReferenceSource(value);
+        if(source){
+            let persisted = false;
+            try {
+                const url = new URL(source, location.origin);
+                persisted = url.origin === location.origin && url.pathname.startsWith(prefix) && url.pathname.length > prefix.length;
+            } catch(_error) { /* An unrecognized locator is not evidence of ownership. */ }
+            if(!persisted) counts.set(source, (counts.get(source) || 0) + 1);
+        } else if(typeof value === 'object'){
+            for(const [key, nested] of Object.entries(value)) collect(nested, counts, PROJECT_MEDIA_FIELDS.has(key.toLowerCase()));
+        }
+    }
+    const pending = [];
+    for(const field of ['nodes','connections','history']){
+        const old = new Map((shadow[field] || []).map((row,index) => [row.id || index,row]));
+        (current[field] || []).forEach((row,index) => {
+            const prior = new Map(), next = new Map();
+            collect(old.get(row.id || index), prior);
+            collect(row, next);
+            for(const [source,count] of next){
+                for(let n = prior.get(source) || 0; n < count; n++){
+                    pending.push(JSON.stringify([field, row.id || index, source, n]));
+                }
+            }
+        });
+    }
+    return pending;
+}
+function requestProjectMediaRetry(state){
+    for(const attempt of state.mediaAttempts?.values() || []){
+        if(Number.isFinite(attempt.due)) attempt.due = 0;
+    }
+}
 async function manualSaveCanvas(){
     if(!canvas || canvas.format !== 'firefly-canvas-v1' || !canvasId) return true;
     if(smartSaveButton?.dataset.busy === '1') return false;
@@ -7460,8 +7517,10 @@ async function manualSaveCanvas(){
         smartSaveButton.disabled = true;
     }
     try {
-        const saved = await saveProjectCanvasUntilSettled();
-        if(saved) toast(tr('smart.projectSaved'));
+        const saved = await saveProjectCanvasUntilSettled({retryMedia:true, allowPartial:true});
+        const failures = [...(smartCanvasPendingState().mediaFailures?.values() || [])].flat().length;
+        if(saved && failures) toast(tr('smart.projectPartialSaveNotice').replace('{count}', String(failures)));
+        else if(saved) toast(tr('smart.projectSaved'));
         return saved === true;
     } catch(error){
         toast(error?.message || tr('smart.projectSaveFailed'));
@@ -7474,14 +7533,18 @@ async function manualSaveCanvas(){
         }
     }
 }
-async function saveProjectCanvasUntilSettled({maxAttempts=4}={}){
+async function saveProjectCanvasUntilSettled({maxAttempts=4, retryMedia=false, allowPartial=false}={}){
     if(canvas?.format !== 'firefly-canvas-v1') return true;
+    const projectId = canvasId;
     for(let attempt = 0; attempt < maxAttempts; attempt++){
         clearTimeout(debouncedSaveTimer);
         debouncedSaveTimer = null;
         while(canvasSyncInFlight) await new Promise(resolve => setTimeout(resolve, 50));
-        const saved = await saveCanvas({automatic:false});
-        if(smartCanvasPendingState().mediaFailures?.size && !contentDirty) return false;
+        if(canvasId !== projectId) return false;
+        if(retryMedia && attempt === 0) requestProjectMediaRetry(smartCanvasPendingState());
+        const saved = await saveCanvas({automatic:false, allowPartial});
+        if(canvasId !== projectId) return false;
+        if(smartCanvasPendingState().mediaFailures?.size && !contentDirty) return allowPartial && saved === true;
         // #190：这里原先写 `if(saved !== true) return false;`，第一次失败就退出，
         // maxAttempts 完全无效。saveCanvas 返回 false/undefined 的原因大多是可重试的
         // （冲突、并发保存 in-flight、后台保存超时），内层 mutation 层的重试预算耗尽后
@@ -7627,16 +7690,16 @@ async function projectMediaSaveProjection(storageCanvas, state, server){
                     if(imported) attempts.delete(key);
                     else {
                         attempt.reason = tr('smart.mediaArchiveStillPending');
-                        attempt.due = Date.now() + 250;
+                        attempt.due = Date.now() + (attempt.taskId ? 4000 : 250);
                     }
                     return imported;
                 } catch(error){
-                    attempt.count += 1;
-                    attempt.due = error?.permanent || attempt.count >= 7
-                        ? Infinity : Date.now() + Math.min(30000, 1000 * 2 ** (attempt.count - 1));
-                    const pending = error?.name === 'TimeoutError' || error?.message === tr('smart.mediaArchiveStillPending');
-                    attempt.reason = pending && !Number.isFinite(attempt.due) ? tr('smart.mediaArchiveTimeout')
-                        : pending ? tr('smart.mediaArchiveStillPending') : String(error?.message || tr('smart.mediaArchiveFailed'));
+                    const pending = Boolean(attempt.taskId) || error?.message === tr('smart.mediaArchiveStillPending');
+                    if(!pending) attempt.count = Math.min(7, attempt.count + 1);
+                    attempt.due = error?.permanent ? Infinity : Date.now() + (
+                        attempt.taskId ? 4000 : pending ? 250 : Math.min(60000, 1000 * 2 ** (attempt.count - 1)));
+                    attempt.reason = pending ? tr('smart.mediaArchiveStillPending')
+                        : String(error?.message || tr('smart.mediaArchiveFailed'));
                     return null;
                 }
             })();
@@ -7712,7 +7775,7 @@ function scheduleProjectMediaRetryAfterFlight(state){
     }, 250);
 }
 async function saveCoreCanvasIncrementally(storageCanvas){
-    // Capture intent before archival can overlap a user edit or a server update.
+    // Freeze intent, server shadow and journal seq before the first await: archival can overlap edits and server updates.
     const batch = freezeSmartCanvasSave(storageCanvas);
     const {safe:projectStorageCanvas, desired, deferred} = await projectMediaSaveProjection(storageCanvas, batch.state, batch.server);
     const partial = deferred.changes.length > 0 || batch.state.mediaFailures.size > 0;
@@ -7839,7 +7902,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     const hasLateChanges = acceptSmartCanvasSave(batch, flushResult.canvas, deferred);
     return {saved:true, partial, hasLateChanges};
 }
-async function saveCanvas({automatic=false}={}){
+async function saveCanvas({automatic=false, allowPartial=false}={}){
     if(!canvasId || !canvas) return;
     if(canvasProjectGone) return false;  // #377：已经知道项目没了，一次 PATCH 都不再发
     if(automatic && !contentDirty) return true;
@@ -7896,7 +7959,7 @@ async function saveCanvas({automatic=false}={}){
                 mergeReloadCanvasNow();
             }
         }
-        return result?.saved === true && !result.partial;
+        return result?.saved === true && (allowPartial || !result.partial);
     }
     const batch = freezeSmartCanvasSave(storageCanvas);
     canvasSyncInFlight = true;
@@ -11612,7 +11675,30 @@ function bindConversationNodeControls(el, node){
     });
 }
 
-// #197: live submission and reload replay must enforce the same original-image preconditions.
+function selectedLocalEditMedia(node){
+    const roles = syncLocalEditInputRoles(node);
+    const original = localEditOriginalItem(node);
+    if(!original) throw new Error(localEditOriginalUnavailableText(node));
+    const references = roles.referenceNodes.flatMap(id => {
+        const source = canvasState.nodes.find(item => item.id === id);
+        if(!source) throw new Error(trf('smart.generationMediaCheckFailed', {name:id}));
+        return (source.images || []).filter(item => item?.asset_id || mediaReferenceSource(item));
+    });
+    // #197: both live and replay requests address the pinned original by ID, not by its display URL.
+    return [{asset_id:original.asset_id, name:original.name}, ...references];
+}
+async function assertSavedLocalEditMedia(node){
+    const projectId = canvas?.project_id || canvas?.project || canvasId;
+    const refs = selectedLocalEditMedia(node);
+    const snapshot = JSON.stringify(refs.map(ref => [ref.asset_id, mediaReferenceSource(ref)]));
+    const [, ...referenceIds] = await assertSavedGenerationMedia(refs);
+    if((canvas?.project_id || canvas?.project || canvasId) !== projectId
+        || !canvasState.nodes.includes(node)
+        || JSON.stringify(selectedLocalEditMedia(node).map(ref => [ref.asset_id, mediaReferenceSource(ref)])) !== snapshot){
+        throw new Error(tr('smart.projectConflict'));
+    }
+    return [...new Set(referenceIds)];
+}
 async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_id){
     const projectId = canvas?.project_id || canvas?.project || canvasId;
     try {
@@ -11620,8 +11706,11 @@ async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_
         if(!live.original_asset_id) throw new Error(localEditOriginalUnavailableText(live));
         if(expectedAssetId && expectedAssetId !== live.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
         if(!localEditHasSelection(live)) throw new Error(tr('smart.localEditNeedSelection'));
+        const references = await assertSavedLocalEditMedia(live);
+        if(expectedAssetId && expectedAssetId !== live.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
+        if(!localEditHasSelection(live)) throw new Error(tr('smart.localEditNeedSelection'));
         const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/local-edit`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
-            original_asset_id:live.original_asset_id, reference_asset_ids:live.reference_asset_ids || [], prompt:live.prompt,
+            original_asset_id:live.original_asset_id, reference_asset_ids:references, prompt:live.prompt,
             mode:live.mode, aspect_ratio:live.aspect_ratio || '', size:live.generation_size || '1024x1024', resolution:live.generation_resolution || '1k', selection:live.mode === 'modify' ? live.selection : {type:live.selectionType || 'freehand', points:live.selection}, feather_radius:live.feather_radius, result_node_id:live.id, base_revision:Number(canvas?.revision || 0)
         })});
         if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.localEditFailed')));
@@ -11980,6 +12069,9 @@ function bindLocalEditNodeControls(el, node){
         if(!String(node.prompt || '').trim()){ toast(tr('smart.localEditNeedPrompt')); return; }
         const originalAssetId = node.original_asset_id;
         const button = e.currentTarget;
+        try { await assertSavedLocalEditMedia(node); }
+        catch(error){ toast(error.message || tr('smart.localEditFailed')); return; }
+        if(node._leBusy || originalAssetId !== node.original_asset_id || !localEditHasSelection(node)) return;
         node._leBusy = true;
         button.disabled = true;
         const statusEl = el.querySelector('[data-local-edit-status]');
@@ -13985,8 +14077,8 @@ function reorderInputThumb(currentNode, items, from, to, placement='before'){
 function isSupportedUploadFile(file){
     const type = String(file?.type || '').toLowerCase();
     const name = String(file?.name || '').toLowerCase();
-    return type.startsWith('image/') || type.startsWith('video/') || type.startsWith('audio/')
-        || /\.(png|jpe?g|webp|gif|mp4|webm|mov|m4v|mp3|wav|m4a|aac|ogg|flac)(\?|$)/.test(name);
+    return /^image\/(png|jpe?g|webp|gif|\*)$/.test(type) || type.startsWith('video/') || type.startsWith('audio/')
+        || /\.(png|jpe?g|webp|gif|mp4|webm|mov|m4v|flv|mp3|wav|m4a|aac|ogg|flac)$/.test(name);
 }
 function dataTransferItemEntry(item){
     try { return item?.webkitGetAsEntry?.() || null; } catch { return null; }
@@ -14168,20 +14260,32 @@ function setSmartDropCopyEffect(e, includeAsset=false){
     }
 }
 async function uploadFiles(files){
-    const selected = [...(files || [])].slice(0, SMART_UPLOAD_MAX);
-    if(!selected.length) return [];
-    const form = new FormData();
-    form.append('canvas_media', 'true');
-    selected.forEach(file => form.append('files', file, file.name || 'media'));
-    const response = await fetch('/api/ai/upload', {method:'POST', body:form});
-    if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.toastUploadFail')));
-    const data = await response.json();
-    const reasons = {empty:'Empty', oversize:'Oversize', unsupported:'Unsupported', invalid:'Invalid'};
-    if(data.errors?.length){
-        toast(data.errors.map(({name, code, message}) => `${name || tr('smart.createImportNode')}：${Object.hasOwn(reasons, code)
-            ? tr(`smart.uploadRejected${reasons[code]}`) : message || tr('smart.toastUploadFail')}`).join('；'));
+    const supported = [], rejected = [];
+    for(const file of files || []){
+        if(isSupportedUploadFile(file)) supported.push(file);
+        else rejected.push({name:file.name, code:'unsupported'});
     }
-    return data.files || [];
+    const selected = supported.slice(0, SMART_UPLOAD_MAX);
+    const overflow = supported.length - selected.length;
+    const report = () => {
+        const reasons = {empty:'Empty', oversize:'Oversize', unsupported:'Unsupported', invalid:'Invalid'};
+        const summary = rejected.slice(0, 3).map(({name, code, message}) => `${name || tr('smart.createImportNode')}：${Object.hasOwn(reasons, code)
+            ? tr(`smart.uploadRejected${reasons[code]}`) : message || tr('smart.toastUploadFail')}`);
+        if(rejected.length > 3) summary.push(tr('smart.uploadRejectedMore').replace('{count}', String(rejected.length - 3)));
+        if(overflow) summary.push(tr('smart.uploadRejectedOverflow').replace('{count}', String(overflow)));
+        if(summary.length) toast(summary.join('；'));
+    };
+    try {
+        if(!selected.length) return [];
+        const form = new FormData();
+        form.append('canvas_media', 'true');
+        selected.forEach(file => form.append('files', file, file.name || 'media'));
+        const response = await fetch('/api/ai/upload', {method:'POST', body:form});
+        if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.toastUploadFail')));
+        const data = await response.json();
+        rejected.push(...(data.errors || []));
+        return data.files || [];
+    } finally { report(); }
 }
 function appendImagesToSmartNode(uploaded, targetId='', opts={}){
     const images = [...(uploaded || [])].filter(file => file?.url);
@@ -14225,7 +14329,7 @@ function appendImagesToSmartNode(uploaded, targetId='', opts={}){
 }
 async function handleFiles(files, targetId='', opts={}){
     try {
-        const fileList = [...(files || [])].slice(0, SMART_UPLOAD_MAX);
+        const fileList = [...(files || [])];
         if(!fileList.length) return;
         const projectId = smartProjectId();
         const selected = selectedNode();
@@ -15355,12 +15459,77 @@ async function resolveWorkflowImageRequest(node, options){
     const currentInput = () => imageReferenceInput(node, {innerHTML:options.draftHtml()}, options.ctx, options);
     const input = currentInput();
     const request = await fetchImageReferenceResolution(projectId, input);
+    await assertSavedGenerationMedia(selectedGenerationMedia(request.refs, options.runSettings));
     if((canvas?.project_id || canvas?.project || canvasId) !== projectId
-        || ![node, options.resultNode].every(item => canvasState.nodes.find(n => n.id === item?.id) === item)
+        || ![node, options.resultNode].filter(Boolean).every(item => canvasState.nodes.find(n => n.id === item.id) === item)
         || currentInput() !== input){
         throw new Error(tr('smart.projectConflict'));
     }
     return request;
+}
+
+function selectedGenerationMedia(refs, runSettings){
+    if(runSettings.engine === 'runninghub' && !runningHubSelectedModel(runSettings)){
+        const fields = rhActiveFields(runSettings);
+        const indexes = rhFieldIndexes(fields);
+        const media = rhMediaForRun('', refs);
+        return fields.flatMap(field => {
+            const kind = rhFieldKind(field);
+            if(!['image','video','audio'].includes(kind)) return [];
+            const upstream = media[kind]?.[indexes[rhParamKey(field.nodeId, field.fieldName)] || 0];
+            const url = rhParamValue(field, media, runSettings, fields);
+            return url ? [upstream || {url, kind, name:field.label || field.fieldName}] : [];
+        });
+    }
+    return isApiLikeEngine(runSettings.engine) && runSettings.apiKind === 'video'
+        ? (refs || []).filter(ref => ['image','video','audio'].includes(mediaKindForItem(ref)))
+        : imageRefsOnly(refs);
+}
+
+function generationRequestFingerprint(request){
+    return JSON.stringify([request.prompt, request.displayPrompt,
+        (request.refs || []).map(ref => [mediaReferenceSource(ref), ref.asset_id, ref.kind, ref.agentRefRole, ref.asset_uris])]);
+}
+
+function generationMediaIdentity(ref, projectId){
+    const source = mediaReferenceSource(ref);
+    const asset = String(ref?.asset_id || '');
+    if(!source) return /^[a-zA-Z0-9._-]{1,200}$/.test(asset) ? asset : '';
+    try {
+        const url = new URL(source, window.location.origin);
+        const prefix = `/api/project-library/${encodeURIComponent(projectId)}/media/`;
+        if(url.origin !== window.location.origin || !url.pathname.startsWith(prefix)) return '';
+        const [encoded, suffix, ...rest] = url.pathname.slice(prefix.length).split('/');
+        const located = decodeURIComponent(encoded);
+        if(rest.length || (suffix && suffix !== 'preview') || !/^[a-zA-Z0-9._-]{1,200}$/.test(located)) return '';
+        return !asset || located === asset ? located : '';
+    } catch(_error){ return ''; }
+}
+
+async function assertSavedGenerationMedia(refs){
+    if(canvas?.format !== 'firefly-canvas-v1' || !refs.length) return [];
+    const projectId = canvas.project_id || canvas.project || canvasId;
+    const describe = (ref, index) => ref?.name || ref?.filename || String(index + 1);
+    const rejected = (key, name) => Object.assign(new Error(trf(key, {name})), {smartReferenceRejected:true});
+    const missing = (ref, index) => rejected('smart.generationMediaNotSaved', describe(ref, index));
+    const identities = refs.map((ref,index) => {
+        const asset = generationMediaIdentity(ref, projectId);
+        if(!asset) throw missing(ref, index);
+        return asset;
+    });
+    // An ID or a project-shaped URL alone cannot prove that the referenced bytes exist.
+    const unavailable = () => rejected('smart.generationMediaCheckFailed', describe(refs[0], 0));
+    let data;
+    try {
+        const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/media`, {cache:'no-store'});
+        if(response.ok) data = await response.json();
+    } catch(_error) {
+        throw unavailable();
+    }
+    if(!Array.isArray(data?.items)) throw unavailable();
+    const saved = new Set(data.items.map(item => item.asset_id));
+    identities.forEach((asset,index) => { if(!saved.has(asset)) throw missing(refs[index], index); });
+    return identities;
 }
 
 async function runGeneration(){
@@ -15370,26 +15539,38 @@ async function runGeneration(){
     const selectionError = imageGenerationSelectionError(runSettings);
     if(selectionError){ toast(selectionError); return; }
     let request;
+    const projectAtClick = canvas.project_id || canvas.project || canvasId;
+    const settingsAtClick = JSON.stringify(runSettings);
+    let currentRequestInput;
+    let resolvedFrom;
     if(usesServerImageReferences(runSettings)){
-        const projectId = canvas.project_id || canvas.project || canvasId;
-        const input = imageReferenceInput(node, promptInput, smartLoopContext);
-        const settingsAtClick = JSON.stringify(runSettings);
+        currentRequestInput = () => imageReferenceInput(node, promptInput, smartLoopContext);
+        resolvedFrom = currentRequestInput();
         try {
-            request = await fetchImageReferenceResolution(projectId, input);
+            request = await fetchImageReferenceResolution(projectAtClick, resolvedFrom);
         } catch(error){
             toast(error?.message || tr('smart.errRunFailed'));
             return;
         }
-        // 异步读取期间图、编辑器或项目可能切换，不能把结果写入另一份状态。
-        if((canvas?.project_id || canvas?.project || canvasId) !== projectId || selectedNode() !== node
-            || imageReferenceInput(node, promptInput, smartLoopContext) !== input || JSON.stringify(smartSettingsForNode(node)) !== settingsAtClick){
-            toast(tr('smart.projectConflict'));
-            return;
-        }
-        if(smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node)) return;
     } else {
-        request = buildPromptRequest(node, null, true, smartLoopContext);
+        const assemble = () => buildPromptRequest(node, null, true, smartLoopContext);
+        request = assemble();
+        currentRequestInput = () => generationRequestFingerprint(assemble());
+        resolvedFrom = generationRequestFingerprint(request);
     }
+    try {
+        await assertSavedGenerationMedia(selectedGenerationMedia(request.refs, runSettings));
+    } catch(error){
+        toast(error.message || tr('smart.errRunFailed'));
+        return;
+    }
+    // Async resolution and ownership checks must not authorize a different graph.
+    if((canvas?.project_id || canvas?.project || canvasId) !== projectAtClick || selectedNode() !== node
+        || currentRequestInput() !== resolvedFrom || JSON.stringify(smartSettingsForNode(node)) !== settingsAtClick){
+        toast(tr('smart.projectConflict'));
+        return;
+    }
+    if(smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node)) return;
     const prompt = request.prompt.trim();
     const refs = request.refs;
     const previousSettings = cloneSmartSettings(settings);
@@ -18197,6 +18378,20 @@ smartEdgeReveal?.addEventListener('click', jumpToSmartEdgeRevealNode);
 shell?.addEventListener('pointerdown', () => {
     if(smartEdgeReveal?.classList.contains('visible')) hideSmartEdgeReveal();
 }, true);
+window.addEventListener('beforeunload', event => {
+    const pending = newUnsavedProjectMedia();
+    if(!pending.length || (smartChatDockExitConsent?.projectId === canvasId
+        && pending.every(key => smartChatDockExitConsent.media.has(key)))) return;
+    event?.preventDefault();
+    if(event) event.returnValue = true;
+});
+window.addEventListener('online', () => {
+    if(canvas?.format !== 'firefly-canvas-v1' || !canvasLoadReady || canvasProjectGone) return;
+    const state = smartCanvasPendingState();
+    if(!state.mediaAttempts?.size) return;
+    requestProjectMediaRetry(state);
+    scheduleProjectMediaRetry(state);
+});
 window.addEventListener('pagehide', () => flushPendingCanvasSaveOnExit());
 document.addEventListener('visibilitychange', () => {
     if(document.visibilityState === 'hidden') flushPendingCanvasSaveOnExit();
@@ -18238,6 +18433,17 @@ window.FireflyChatCapture?.connect({
 const smartChatDockButton = document.getElementById('smartChatDockOpen');
 const smartChatDockHelp = document.getElementById('smartChatDockHelp');
 let smartChatDockBusy = false;
+let smartChatDockExitConsent = null;
+function confirmSmartChatDockUnsaved(count){
+    const dialog = document.getElementById('smartChatDockUnsaved');
+    if(!dialog) return Promise.resolve(false);
+    dialog.querySelector('p').textContent = tr('smart.chatDockUnsavedDetail').replace('{count}', String(count));
+    dialog.returnValue = 'stay';
+    return new Promise(resolve => {
+        dialog.addEventListener('close', () => resolve(dialog.returnValue === 'open'), {once:true});
+        dialog.showModal();
+    });
+}
 async function openSmartChatDock(){
     if(smartChatDockBusy) return;
     smartChatDockBusy = true;
@@ -18246,9 +18452,15 @@ async function openSmartChatDock(){
         if(window !== window.top){
             if(await client?.toggleDock()) return;
         } else if(isProjectCanvasData() && (await client?.hello())?.supported){
-            // The shell fetches the project afresh; do not replace a tab whose edits could not be saved.
-            if(!(await manualSaveCanvas())) return;
-            if(await client.openDirect()) return;
+            const projectId = canvasId;
+            if(!await saveProjectCanvasUntilSettled({retryMedia:true, allowPartial:true}) || canvasId !== projectId) return;
+            const media = new Set(newUnsavedProjectMedia());
+            if(media.size && !await confirmSmartChatDockUnsaved(media.size)) return;
+            if(canvasId !== projectId || newUnsavedProjectMedia().some(key => !media.has(key))) return;
+            if(media.size) smartChatDockExitConsent = {projectId, media};
+            try {
+                if(await client.openDirect()) return;
+            } finally { smartChatDockExitConsent = null; }
         }
         if(smartChatDockHelp && !smartChatDockHelp.open) smartChatDockHelp.showModal();
     } finally { smartChatDockBusy = false; }

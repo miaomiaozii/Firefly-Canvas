@@ -683,4 +683,6 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 
 #### 媒体归档隔离（#550）
 
-部分保存需要用同一归档边界识别来源并生成已落盘引用，才能在保留失败素材的同时确认别的改动。`canvas-media-history.js` 的 `mediaReferencesForStorage` 核心引用 **6→7**，`mediaReferenceSource` 新增 **1** 处核心引用；模块→核心 **588（256 自由 + 332 接口）** 不变。含 #543 的 `a527e67d` 与本提交实测核心→模块 **279 / 1032 / 183 / 834 → 280 / 1034 / 183 / 835**。提取和分类规则不变。
+部分保存和付费前检查共用媒体来源语义，避免把失败素材当成已落盘引用。核心复用 `mediaReferencesForStorage` **6→7**、`mediaReferenceSource` **0→7**；复用 `rhMediaForRun` **0→1**，使检查所选素材与 RunningHub 字段组装一致。相对含 #543 的 `a527e67d`，核心→模块 **279 / 1032 / 183 / 834 → 281 / 1041 / 184 / 842**。
+
+模块→核心 **588（256 自由 + 332 接口）→ 602（257 + 345）**。级联 **148→156**（自由侧 **49** 不变）与逐图生成 **98→104**（自由侧 **34→35**）共用校验入口 `assertSavedGenerationMedia`（`hub`）及请求快照 `generationRequestFingerprint`（`util`），以防异步查验期间修改了实际引用。逐图额外读取实时 `canvasState`，确认输入仍属于原画布；`selectedGenerationMedia` 是按引擎选实际入参的 `hub`。用同一提取器实测，未改计数规则。

@@ -6,7 +6,7 @@ const canvas = {...input.canvas, format:'firefly-canvas-v1', project_id:input.pr
 const target = canvas.nodes.find(n => n.id === 'source');
 const ctx = vm.createContext({
     canvas, canvasUsesConnections:Object.hasOwn(canvas, 'connections'), canvasState:{nodes:canvas.nodes, projectMediaLibrary:{items:[]}},
-    URL, window:{location:{origin:'http://localhost'}}, assetLibraryOpen:false, projectMediaImportCache:new Map(),
+    URL, AbortSignal, setTimeout, clearTimeout, window:{location:{origin:'http://localhost'}}, assetLibraryOpen:false, projectMediaImportCache:new Map(),
     projectMediaUrl:id=>`/api/project-library/${input.project}/media/${id}`,
     projectMediaPreviewUrl:id=>`/api/project-library/${input.project}/media/${id}/preview`,
     withProjectMediaImportSlot:operation=>operation(),

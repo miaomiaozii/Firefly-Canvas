@@ -96,8 +96,9 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
 function loadHostFunctions(ctx, source, names){
     for(const name of names){
-        const start = source.indexOf(`function ${name}(`);
-        assert.ok(start >= 0, name);
+        const declaration = source.match(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
+        assert.ok(declaration, name);
+        const start = declaration.index;
         evaluate(ctx, source.slice(start, source.indexOf('\n}', start) + 2));
     }
 }
@@ -123,7 +124,9 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     const calls = [];
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
     loadHostFunctions(ctx, source, ['imageProviders', 'primaryProviderId', 'volcengineProvider', 'orderedProviderModels',
-        'apiProviderById', 'imageProviderSelection', 'imageGenerationSelectionError', 'isApiLikeEngine']);
+        'apiProviderById', 'imageProviderSelection', 'imageGenerationSelectionError', 'isApiLikeEngine',
+        'selectedGenerationMedia', 'generationRequestFingerprint', 'generationMediaIdentity', 'assertSavedGenerationMedia']);
+    loadHostFunctions(ctx, readFileSync('static/js/canvas-media-history.js', 'utf8'), ['mediaReferenceSource']);
     ctx.apiProviders = [{id:'p1', image_models:['m1']}];
     // --- 数据驱动注册表：测试显式喂数据，桩零逻辑（防「第二套假核心」） ---
     harness.flushResult = true;                 // flushProjectCanvasBeforeGeneration 返回值
@@ -882,8 +885,8 @@ for(const statuses of [['succeeded'], ['succeeded', 'succeeded'], ['failed', 'su
 for(const mode of ['failure', 'recoverable', 'cancelled', 'cancelled-partial']) test(`loop slot preserves ${mode}`, async () => {
     const cancelled = mode.startsWith('cancelled');
     const partial = mode === 'cancelled-partial';
-    const node = {id:'slot', images:[]};
-    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const node = {id:'slot', images:[]}, loop = {id:'loop'}, root = {id:'root'};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node,loop,root]});
     loadModules(ctx, ['canvas-generation-cascade.js']);
     const legacy = [];
     Object.assign(ctx, {
@@ -901,7 +904,7 @@ for(const mode of ['failure', 'recoverable', 'cancelled', 'cancelled-partial']) 
             history_record:{id:'server-history', status:cancelled ? 'cancelled' : 'failed'},
             result_node_id:'slot', final_node:{id:'slot', images:partial ? [{url:'/partial.png'}] : [], pending:0, pendingTasks:[]}}}});
     let settled = false;
-    const promise = globalFunction(ctx, 'runLoopRoundIntoSlot')({id:'loop'}, {id:'root'}, node, 1, {})
+    const promise = globalFunction(ctx, 'runLoopRoundIntoSlot')(loop, root, node, 1, {})
         .then(value=>({value}), error=>({error})).finally(()=>{settled = true;});
     for(let i=0; i<20 && !settled; i++){ harness.advanceTimers(); await tick(); }
     assert.ok(settled);
@@ -2268,10 +2271,12 @@ for(const partial of [false, true]) test(`#543 return5: a definitive retrieval f
     assert.deepEqual(harness.fetchLog.map(entry=>entry.url), [`${url}?recover=0`, `${url}?recover=1`]);
 });
 
-test('#438: 无提交标记时重试持久化失败任务，响应丢失仍可重试同一任务', async () => {
+test('#438/#550: retry uses the registered request, even if the current graph has unsaved media', async () => {
     const failed = {taskId:'project_img_original', error:'provider failed'};
-    const node = {id:'img', type:'smart-image', failedGenerationTasks:[failed]};
-    const original = {result_node_id:'img', prompt:'原提示词', size:'768x1024', n:2};
+    const node = {id:'img', type:'smart-image', failedGenerationTasks:[failed],
+        images:[{url:'blob:unsaved-now', name:'unsaved-now.png', kind:'image'}]};
+    const original = {result_node_id:'img', prompt:'原提示词', size:'768x1024', n:2,
+        reference_asset_ids:['original-saved-asset']};
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
     const url = '/api/project-library/proj-1/image-generation-tasks/project_img_original';
     let posts = 0;
@@ -2302,6 +2307,10 @@ test('#438: 无提交标记时重试持久化失败任务，响应丢失仍可�
     await tick();
     await settled;
     assert.equal(node.pendingTasks, undefined);
+    assert.deepEqual(harness.fetchLog.map(entry => entry.url), [
+        `${url}?recover=0`, `${url}/retry`, `${url}?recover=0`, `${url}/retry`,
+        '/api/project-library/proj-1/image-generation-tasks/project_img_retry'
+    ], 'retry must not resolve the live graph, check its media or submit a fresh generation');
 });
 
 for(const mode of ['decline', 'confirm', 'status-unavailable']) test(`#543: unknown paid retry ${mode}`, async () => {

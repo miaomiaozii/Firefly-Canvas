@@ -222,10 +222,10 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        self.assertEqual(rev["reverse_names"], 280)
-        self.assertEqual(rev["reverse_core_refs"], 1036)
-        self.assertEqual(rev["core_dominant_names"], 183)
-        self.assertEqual(rev["core_dominant_core_refs"], 837)
+        self.assertEqual(rev["reverse_names"], 281)
+        self.assertEqual(rev["reverse_core_refs"], 1043)
+        self.assertEqual(rev["core_dominant_names"], 184)
+        self.assertEqual(rev["core_dominant_core_refs"], 844)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 12)
@@ -245,7 +245,11 @@ class CanvasCouplingReportTests(unittest.TestCase):
         })
         self.assertEqual(rows[("canvas-media-history.js", "mediaReferenceSource")], {
             "name": "mediaReferenceSource", "owner": "canvas-media-history.js",
-            "core_refs": 1, "owner_refs": 5, "category": "unclassified",
+            "core_refs": 7, "owner_refs": 5, "category": "unclassified",
+        })
+        self.assertEqual(rows[("canvas-generation-tasks.js", "rhMediaForRun")], {
+            "name": "rhMediaForRun", "owner": "canvas-generation-tasks.js",
+            "core_refs": 1, "owner_refs": 1, "category": "unclassified",
         })
         self.assertEqual(rows[("canvas-result-retrieval.js", "canvasResultRetrieval")], {
             "name": "canvasResultRetrieval", "owner": "canvas-result-retrieval.js",

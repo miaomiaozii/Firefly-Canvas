@@ -36,7 +36,9 @@ function registered(initial, message=formal(), touch=500){
 function editor(initial=seed()){
     const {ctx,harness}=createCanvasContext();
     loadModules(ctx,['canvas-node-types.js','canvas-core.js','canvas-state.js','project-canvas-mutations.js','canvas-connections.js','canvas-media-history.js','canvas-undo.js','canvas-generation-tasks.js','canvas-agent-tui.js']);
-    vm.runInContext(source.match(/^const SMART_ONLINE_ENGINES = .+;$/m)[0],ctx);
+    for(const declaration of source.match(/^const (?:SMART_ONLINE_ENGINES|PROJECT_MEDIA_FIELDS|PROJECT_MEDIA_CONTENT_ERRORS) = new Set\([\s\S]*?\);/gm)){
+        vm.runInContext(declaration, ctx);
+    }
     vm.runInContext(declarations('smart-canvas.js'),ctx);
     Object.assign(ctx,{
         AbortController,canvasId:initial.id,sourceProjectId:initial.project_id,canvasUsesConnections:true,canvasLoadReady:true,

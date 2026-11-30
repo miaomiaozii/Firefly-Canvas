@@ -187,7 +187,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
         const parsed = size ? canvasCore.parseSizeValue(size) : null;
         if(size && !parsed) throw new Error(tr('smart.imageSizeInvalid'));
         const imageRefs = imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX);
-        const ownedRefs = await Promise.all(imageRefs.map(canvasCore.importProjectMediaReference));
+        const ownedRefs = await Promise.all(imageRefs.map(ref => canvasCore.importProjectMediaReference(ref)));
         const reference_asset_ids = ownedRefs.filter(Boolean).map(item => item.asset_id).filter(Boolean);
         if(reference_asset_ids.length !== imageRefs.length) throw new Error(tr('smart.refsNotInProject'));
         // #396：角色位置必须对应实际上传顺序，Agent 和浏览器共用服务端提示词格式。
@@ -286,15 +286,26 @@ async function runEachImageGeneration(refNodes, prompt, runSettings = {}){
     const items = expandEachRuns({refNodes, prompt, ctx:{nodeRect:node => canvasCore.nodeRect(node)}});
     if(!items.length) return {runs:[]};
     requireImageProviderSelection(runSettings);
-    pushUndo();
     const runs = [];
     for(const item of items){
         const refNode = (canvasState.nodes || []).find(node => node.id === item.refNodeId);
         if(!refNode) continue;
         const imageRefs = imageRefsOnly((refNode.images || []).map(image => ({...image, node:refNode})));
         if(!imageRefs.length) continue;
+        const refs = imageRefs.slice(0, 1);
+        if(canvas?.format === 'firefly-canvas-v1'){
+            const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
+            const snapshot = canvasCore.generationRequestFingerprint({refs});
+            await canvasCore.assertSavedGenerationMedia(refs);
+            const current = imageRefsOnly(refNode.images || []).slice(0, 1);
+            if(projectId !== (canvas?.project_id || canvas?.project || canvasCore.canvasId)
+                || !canvasState.nodes.includes(refNode) || canvasCore.generationRequestFingerprint({refs:current}) !== snapshot){
+                throw new Error(tr('smart.projectConflict'));
+            }
+        }
+        if(!runs.length) pushUndo();
         const resultNode = createImageNodeAt(item.resultAnchor, [], {skipUndo:true});
-        const taskResult = await runApiGeneration(item.prompt, imageRefs.slice(0, 1), runSettings, resultNode);
+        const taskResult = await runApiGeneration(item.prompt, refs, runSettings, resultNode);
         runs.push({refNodeId:item.refNodeId, resultNodeId:resultNode.id, taskIds:taskResult.taskIds || []});
     }
     return {runs};

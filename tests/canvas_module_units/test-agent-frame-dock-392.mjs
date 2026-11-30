@@ -28,7 +28,9 @@ function editor(nodes){
     loadModules(ctx, ['canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'project-canvas-mutations.js',
         'canvas-layout-utils.js', 'canvas-connections.js', 'canvas-media-history.js', 'canvas-undo.js',
         'canvas-node-ops.js', 'canvas-agent-tui.js']);
-    vm.runInContext(readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8').match(/^const SMART_ONLINE_ENGINES = .+;$/m)[0], ctx);
+    for(const declaration of readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8').match(/^const (?:SMART_ONLINE_ENGINES|PROJECT_MEDIA_FIELDS|PROJECT_MEDIA_CONTENT_ERRORS) = new Set\([\s\S]*?\);/gm)){
+        vm.runInContext(declaration, ctx);
+    }
     vm.runInContext(declarations('canvas-generation-cascade.js')+'\n'+declarations('canvas-generation-tasks.js')+'\n'+declarations('smart-canvas.js'), ctx);
     const initial = {id:'fixture-392', project_id:'fixture-392', format:'firefly-canvas-v1', revision:4,
         updated_at:400, title:'Agent frame and dock', nodes, connections:[], history:[]};

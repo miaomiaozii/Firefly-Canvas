@@ -2,6 +2,7 @@
 from base64 import b64decode
 from io import BytesIO
 from pathlib import Path
+import warnings
 import wave
 
 from fastapi.testclient import TestClient
@@ -10,6 +11,7 @@ import pytest
 from starlette.datastructures import UploadFile
 
 import main
+from app.core import validate_generated_image
 
 UPLOAD = '/api/ai/upload'
 MAX_BYTES = 50 * 1024 * 1024
@@ -127,6 +129,54 @@ def test_canvas_keeps_webp_animation_and_existing_audio_video_uploads(upload_cli
         ('clip.webm', 'video', 'video/webm', '.webm'),
     ]
     assert_files_on_disk(input_dir, body['files'], [webp, gif, wav, WEBM])
+
+
+def test_canvas_upload_accepts_archive_supported_metadata_and_dimensions(upload_client):
+    client, input_dir = upload_client
+    large = BytesIO()
+    Image.new('1', (10000, 10000), 0).save(large, 'PNG')
+    png, gif = canvas_upload_image_bytes('PNG'), canvas_upload_image_bytes('GIF')
+    items = [
+        ('padded.png', png + b'\0\ntrailing metadata', 'image/png'),
+        ('padded.gif', gif + b'\0', 'image/gif'),
+        ('large.png', large.getvalue(), 'image/png'),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+        assert [validate_generated_image(BytesIO(data))[2] for _, data, _ in items] == [mime for _, _, mime in items]
+        response = post_canvas(client, items)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body['errors'] == []
+    assert [(file['name'], file['mime']) for file in body['files']] == [(name, mime) for name, _, mime in items]
+    assert_files_on_disk(input_dir, body['files'], [data for _, data, _ in items])
+
+
+def test_canvas_upload_recognizes_non_image_mp4_boxes_without_brand_allowlist(upload_client):
+    client, input_dir = upload_client
+
+    def box(tag, data):
+        return (8 + len(data)).to_bytes(4, 'big') + tag + data
+
+    def ftyp(brand):
+        return box(b'ftyp', brand + bytes(4) + brand)
+
+    separate_boxes = box(b'moov', b'') + box(b'mdat', b'fixture data')
+    candidates = [
+        (f'video-{index}.mp4', ftyp(brand) + separate_boxes, 'video/mp4')
+        for index, brand in enumerate((b'XAVC', b'MP4 ', b'mmp4', b'NDSC', b'CAEP', b'M4VP', b'f4v ', b'avc3', b'hvc1'))
+    ]
+    not_movies = [
+        ('image.mp4', ftyp(b'avif') + separate_boxes, 'video/mp4'),
+        ('not-boxes.mp4', ftyp(b'isom') + box(b'mdat', b'moov is not a box here'), 'video/mp4'),
+        ('truncated-box.mp4', (ftyp(b'isom') + separate_boxes)[:-1], 'video/mp4'),
+    ]
+    response = post_canvas(client, candidates + not_movies)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [file['name'] for file in body['files']] == [name for name, _, _ in candidates]
+    assert [err['name'] for err in body['errors']] == [name for name, _, _ in not_movies]
+    assert_files_on_disk(input_dir, body['files'], [data for _, data, _ in candidates])
 
 
 def test_canvas_oversize_read_is_bounded_and_later_sibling_survives(upload_client, monkeypatch):

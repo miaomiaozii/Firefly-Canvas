@@ -288,6 +288,8 @@ test('local-edit preview and request share the saved original, and a missing pin
     const target=e.node('target');
     const requests=[];
     e.ctx.fetch=async(url,opts)=>{
+        if(url.endsWith('/media')) return {ok:true,json:async()=>({items:[{asset_id:'picked'}]})};
+        assert.ok(url.endsWith('/local-edit'));
         requests.push(JSON.parse(opts.body));
         return {ok:true,json:async()=>({assets:{}})};
     };
@@ -328,6 +330,8 @@ test('local-edit pointer selection is measured in the pinned preview’s origina
     drawing.dispatchEvent(event(drawing,{type:'dblclick'}));
     const requests=[];
     e.ctx.fetch=async(url,opts)=>{
+        if(url.endsWith('/media')) return {ok:true,json:async()=>({items:[{asset_id:'picked'}]})};
+        assert.ok(url.endsWith('/local-edit'));
         requests.push(JSON.parse(opts.body));
         return {ok:true,json:async()=>({assets:{}})};
     };

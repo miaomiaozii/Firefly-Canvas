@@ -26,7 +26,10 @@ function editor(initial=seed()){
     const {ctx,harness} = createCanvasContext();
     loadModules(ctx, ['i18n-core.js','canvas-node-types.js','canvas-core.js','project-canvas-mutations.js','canvas-connections.js','canvas-media-history.js','canvas-undo.js']);
     evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n', 'smart-canvas.js'), 'utf8'));
-    vm.runInContext(readFileSync(path.join(JS_DIR,'smart-canvas.js'),'utf8').match(/^const SMART_ONLINE_ENGINES = .+;$/m)[0],ctx);
+    const source = readFileSync(path.join(JS_DIR,'smart-canvas.js'),'utf8');
+    for(const declaration of source.match(/^const (?:SMART_ONLINE_ENGINES|PROJECT_MEDIA_FIELDS|PROJECT_MEDIA_CONTENT_ERRORS) = new Set\([\s\S]*?\);/gm)){
+        vm.runInContext(declaration,ctx);
+    }
     vm.runInContext(declarations('canvas-generation-cascade.js')+'\n'+declarations('canvas-generation-tasks.js')+'\n'+declarations('canvas-agent-tui.js')+'\n'+declarations('smart-canvas.js'), ctx);
     const timers = harness.timers;
     Object.assign(ctx, {
