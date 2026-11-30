@@ -923,21 +923,16 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
             [{"op": "upsert_node", "node": {"id": "result-node", "type": "smart-image", "images": []}}],
             base_revision=0,
         )
-        original_commit = self.store._commit_generation_canvas
-        commit_count = 0
+        original_commit = self.store.fail_image_generation
 
-        def commit_then_raise(project_id, canvas):
-            nonlocal commit_count
-            committed = original_commit(project_id, canvas)
-            commit_count += 1
-            if commit_count == 2:
-                raise OSError("simulated failure after failed history commit")
-            return committed
+        def commit_then_raise(*args, **kwargs):
+            original_commit(*args, **kwargs)
+            raise OSError("simulated failure after failed history commit")
 
         adapter = AsyncMock(side_effect=RuntimeError("provider rejected request"))
         with patch.object(main, "load_api_providers", return_value=self.providers), patch.object(main, "generate_ai_image", adapter), patch.object(
             self.store,
-            "_commit_generation_canvas",
+            "fail_image_generation",
             side_effect=commit_then_raise,
         ):
             submitted = self.client.post(
@@ -1011,10 +1006,10 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
         main.FIREFLY_PROJECT_STORE = self.store
         canvas = self.store.open_project(project["id"])["canvas"]
         records = [item for item in canvas["history"] if item.get("task_id") == task_id]
-        self.assertEqual([item["status"] for item in records], ["cancelled"])
-        self.assertEqual(records[0]["termination_reason"], "service_shutdown")
+        self.assertEqual(records, [])
         node = next(item for item in canvas["nodes"] if item["id"] == "result-node")
-        self.assertNotIn("pendingTasks", node)
+        self.assertEqual(node["pendingTasks"][0]["provider_task"]["slots"], {"0": {"dispatching": True}})
+        self.assertEqual(adapter.await_count, 1)
         time.sleep(0.1)
         self.assertFalse(any(item.get("status") == "succeeded" for item in self.store.open_project(project["id"])["canvas"]["history"] if item.get("task_id") == task_id))
 
@@ -1155,14 +1150,13 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
             {"data": [{"b64_json": tiny_png_base64()}]},
         ))
         original_store_call = main.project_store_call
-        flush_calls = 0
+        faults = threading.Event()
 
         def fail_completion_flush(method_name, *args, **kwargs):
-            nonlocal flush_calls
-            if method_name == "flush":
-                flush_calls += 1
-                if flush_calls == 2:
-                    raise OSError("simulated post-commit flush failure")
+            if method_name == "flush" and any(h.get("status") == "succeeded"
+                    for h in self.store.open_project(project["id"])["canvas"]["history"]):
+                faults.set()
+                raise OSError("simulated post-commit flush failure")
             return original_store_call(method_name, *args, **kwargs)
 
         with patch.object(main, "load_api_providers", return_value=self.providers), patch.object(main, "generate_ai_image", adapter), patch.object(main, "project_store_call", side_effect=fail_completion_flush):
@@ -1180,6 +1174,8 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
             )
             self.assertEqual(submitted.status_code, 202, submitted.text)
             terminal = self.wait_for_task(submitted.json()["task_id"])
+
+            self.assertTrue(faults.wait(2), "post-commit flush was not reached")
 
         self.assertEqual(terminal["status"], "succeeded", terminal)
         records = [item for item in self.store.open_project(project["id"])["canvas"]["history"] if item.get("task_id") == submitted.json()["task_id"]]

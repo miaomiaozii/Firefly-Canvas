@@ -330,7 +330,10 @@ class ResultDownloads:
             if output.get('output_id') in known:
                 continue
             index = output.get('output_order', position)
-            item = next((i for i in queue['items'] if i.get('index') == index and not i.get('output')), None)
+            # Restartable slots preserve their own identity even when siblings finish out of order.
+            item = next((i for i in queue['items'] if not i.get('output') and (
+                i.get('index') == index if i.get('candidate_index') is None
+                else i.get('output_id') == output.get('output_id'))), None)
             if item is None:
                 item = {'id': uuid.uuid4().hex, 'index': index}
                 queue['items'].append(item)
@@ -375,12 +378,25 @@ class ResultDownloads:
             raise InvalidMutation('结果标识无效或不属于本次生成')
         return [item_id for item_id in item_ids if next(i for i in queue['items'] if i['id'] == item_id).get('status') != 'unavailable']
 
-    async def checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None):
+    @staticmethod
+    def generation_pending(queue, canvas):
+        from app.routers.api_project_library import _image_poll_receipt
+        receipt = _image_poll_receipt(canvas, queue['task_id'])
+        if not receipt:
+            return False
+        # The sidecar owns downloads, not a sibling's accepted provider request.
+        covered = {item.get('candidate_index') for item in queue['items']}
+        slots = receipt['slots']
+        count = (queue['history'].get('request_payload') or {}).get('n', 1)
+        return any(i not in covered and not slots.get(str(i), {}).get('settled') for i in range(count))
+
+    async def checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None):
         with self._worker():
             async with self.locks.setdefault(history['id'], _AsyncClaim()):
-                return await self._checkpoint(project_id, history, candidates, raw, provider, mutate=mutate)
+                return await self._checkpoint(project_id, history, candidates, raw, provider,
+                                              mutate=mutate, candidate_index=candidate_index)
 
-    async def _checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None):
+    async def _checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None):
         remote = [item for item in candidates if item.get('type', 'url') == 'url'
                   and str(item.get('value', '')).startswith(('http://', 'https://'))]
         if not remote:
@@ -415,11 +431,19 @@ class ResultDownloads:
             self.sync_saved(queue, opened['canvas'])
             start = max((i.get('index', n) for n, i in enumerate(queue['items'])), default=-1) + 1
             for output_index, candidate in enumerate(candidates):
+                if candidate_index is not None:
+                    prior = next((i for i in queue['items'] if i.get('candidate_index') == candidate_index
+                                  and i.get('upstream_output_index') == output_index), None)
+                    if prior:
+                        ids[id(candidate)] = prior['id']
+                        continue
                 item_id = uuid.uuid4().hex
                 index = start + output_index
                 item = {'id': item_id, 'index': index, 'output_id': 'output-' + item_id,
                         'status': 'pending', 'upstream_task_id': upstream_id,
                         'upstream_output_index': output_index}
+                if candidate_index is not None:
+                    item['candidate_index'] = candidate_index
                 if candidate in remote:
                     item.update(result_metadata(candidate, raw, now))
                 # Inline siblings also own checkpoint slots; journal suspension must not rebind either kind.
@@ -561,6 +585,8 @@ class ResultDownloads:
         queue = self.load(history_id)
         opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', queue['project_id'])
         self.sync_saved(queue, opened['canvas'])
+        if self.generation_pending(queue, opened['canvas']):
+            return queue
         if queue['items'] and all(i.get('output') for i in queue['items']):
             # Every slot is archived: a later write error is not a retrieval failure, and marking
             # download_failed would strand the task with nothing left to retrieve.
@@ -605,6 +631,9 @@ class ResultDownloads:
             self.validate(queue, project_id)
         except ProjectStoreError:
             return self.public({**queue, 'status': 'unavailable', 'error': '原节点或生成记录已失效'})
+        opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', project_id)
+        if self.generation_pending(queue, opened['canvas']):
+            return self.public(queue)
         selected = self.select(queue, item_ids)
         with self.guard:
             self.workers.add(history_id)

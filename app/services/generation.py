@@ -138,7 +138,7 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit)
 import logging
 logger = logging.getLogger(__name__)
 
-async def wait_for_image_task(client, task_id, provider=None, model=''):
+async def wait_for_image_task(client, task_id, provider=None, model='', *, headers=None):
     is_apimart = is_apimart_provider(provider)
     timeout = APIMART_IMAGE_TASK_TIMEOUT if is_apimart else IMAGE_TASK_TIMEOUT
     interval = APIMART_IMAGE_POLL_INTERVAL if is_apimart else IMAGE_POLL_INTERVAL
@@ -148,6 +148,12 @@ async def wait_for_image_task(client, task_id, provider=None, model=''):
     budget = asyncio.timeout_at(deadline)
     last_retry_status = None
     unknown_streak = 0
+    request_options = {'single_attempt': True}
+    if model:
+        request_options['model'] = model
+    if headers is not None:
+        # The account was checked against the receipt; later settings changes cannot redirect this poll.
+        request_options['headers'] = headers
     # #543: Only the poll loop retries a GET, so delays and in-flight reads share one deadline.
     try:
         async with budget:
@@ -157,7 +163,7 @@ async def wait_for_image_task(client, task_id, provider=None, model=''):
                 delay = interval
                 try:
                     payload = await _svc._main('fetch_image_task_payload')(
-                        client, task_id, provider, single_attempt=True, **({'model': model} if model else {}))
+                        client, task_id, provider, **request_options)
                 except httpx.HTTPStatusError as exc:
                     if loop.time() >= deadline:
                         break
@@ -1512,13 +1518,13 @@ def image_task_url_for_provider(provider, task_id, model=''):
         return f'{base_url}/tasks/{task_id}' if base_url.endswith('/v1') else f'{base_url}/v1/tasks/{task_id}'
     return f'{base_url}/images/tasks/{task_id}' if base_url.endswith('/v1') else f'{base_url}/v1/images/tasks/{task_id}'
 
-async def fetch_image_task_payload(client, task_id, provider=None, model='', *, single_attempt=False):
+async def fetch_image_task_payload(client, task_id, provider=None, model='', *, single_attempt=False, headers=None):
     model_arg = {'model': model} if model else {}
     task_url = image_task_url_for_provider(provider, task_id, **model_arg)
     # Preserve the raw query API's retries; the waiter owns its retry policy and deadline.
     response = await httpx_request_with_transient_retries(
         client, 'GET', task_url, attempts=1 if single_attempt else 3,
-        headers=_svc._main('api_headers')(provider=provider, **model_arg))
+        headers=headers if headers is not None else _svc._main('api_headers')(provider=provider, **model_arg))
     if response.status_code == 404:
         # #235: keep not-found in the polling state machine, not a submission retry.
         return {'status': 'NOT_FOUND', 'task_id': task_id, 'message': f'生图任务不存在（task_id={task_id}）'}
@@ -2395,8 +2401,16 @@ def fal_submit_body(model, image_url, params, resolution=None, model_by_resoluti
     return body
 
 
-def fal_url_host(value):
-    return str(value or '').split('://')[-1].split('/', 1)[0].strip().lower()
+def fal_same_origin(base_url, candidate):
+    try:
+        base, url = httpx.URL(base_url), httpx.URL(candidate)
+    except (httpx.InvalidURL, TypeError):
+        return False
+    return (
+        url.scheme in ('https', 'http') and bool(url.host)
+        and not (url.userinfo or url.fragment)
+        and (base.scheme, base.host, base.port) == (url.scheme, url.host, url.port)
+    )
 
 
 def fal_request_urls(base_url, model, request_id, submitted, prefix='fal'):
@@ -2406,13 +2420,11 @@ def fal_request_urls(base_url, model, request_id, submitted, prefix='fal'):
     直连会绕过中转鉴权（fal 官方用 `Authorization: key`，不是 Bearer）→ 必须换回自己域名。
     """
     own = fal_queue_paths(base_url, model, request_id, prefix)
-    base_host = fal_url_host(base_url)
-    urls = {}
-    for name, fallback in (('status', own['status']), ('result', own['result'])):
-        raw = str((submitted or {}).get(f'{name}_url') or '').strip()
-        parsed_host = fal_url_host(raw)
-        urls[name] = raw if raw.startswith('http') and base_host and parsed_host == base_host else fallback
-    return urls
+    provided = {'status': submitted.get('status_url'), 'result': submitted.get('result_url') or submitted.get('response_url')}
+    return {
+        name: url if isinstance(url, str) and fal_same_origin(base_url, url) else own[name]
+        for name, url in provided.items()
+    }
 
 
 FAL_ERROR_HINTS = {
@@ -2471,7 +2483,7 @@ def fal_error_detail(provider_name, stage, response):
     return detail
 
 
-async def generate_fal_queue_image(client, base_url, provider, model, image_refs, params, *, prefix='fal', progress_callback=None, resolution=None, model_by_resolution=None):
+async def generate_fal_queue_image(client, base_url, provider, model, image_refs, params, *, prefix='fal', progress_callback=None, resolution=None, model_by_resolution=None, binding_model=None):
     """fal.ai 队列协议：提交 → 轮询 status → 拉取结果（Topaz 高清修复等 image-to-image 模型）。
 
     必须提供参考图：fal 高清修复类模型没有「文生图」语义，提前提而不是让上游 422。
@@ -2504,65 +2516,106 @@ async def generate_fal_queue_image(client, base_url, provider, model, image_refs
         raise HTTPException(status_code=response.status_code, detail=fal_error_detail(provider_name, '任务提交', response))
     try:
         submitted = response.json()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"fal 任务提交返回非 JSON：{(response.text or '')[:300]}") from exc
+    except (ValueError, UnicodeError) as exc:
+        raise _fal_unknown_outcome() from exc
+    if not isinstance(submitted, dict):
+        raise _fal_unknown_outcome()
     request_id = str(submitted.get('request_id') or submitted.get('requestId') or submitted.get('id') or '').strip()
     if not request_id:
-        # 部分中转源站同步回结果：直接当完成体处理，不再轮询。
         if extract_image_flexible(submitted):
             return _FalQueueResponse(submitted)
-        raise HTTPException(status_code=502, detail=f"fal 任务提交未返回 request_id：{json.dumps(submitted, ensure_ascii=False)[:400]}")
+        raise _fal_unknown_outcome()
     mark_accepted()
     request_urls = fal_request_urls(base_url, model, request_id, submitted, prefix)
-    status_url = request_urls['status']
-    deadline = time.monotonic() + RESPONSES_POLL_MAX_SECONDS
-    last_status = ''
-    unknown_streak = 0
-    while time.monotonic() < deadline:
-        status_response = await client.get(status_url, headers=headers)
-        if status_response.status_code >= 400:
-            if AGENT_IMAGE_ATTEMPT.get():
-                raise response_failure(status_response, uncertain=True)
-            provider_name = provider.get('name') or provider['id']
-            raise HTTPException(status_code=status_response.status_code, detail=fal_error_detail(provider_name, '任务状态查询', status_response))
-        try:
-            status_payload = status_response.json()
-        except Exception:
-            status_payload = {}
-        status = str(status_payload.get('status') or '').strip().upper()
-        last_status = status or last_status
-        if status in {'COMPLETED', 'SUCCEEDED', 'SUCCESS'}:
-            break
-        if status in {'ERRORED', 'ERROR', 'FAILED', 'CANCELLED'}:
-            logs = ' | '.join(str(item)[:200] for item in (status_payload.get('logs') or [])[:4])
-            raise HTTPException(status_code=502, detail=f"fal 任务失败（{status}）：{logs or '上游未给出日志'}")
-        if status in IMAGE_TASK_UNKNOWN_STATUSES:
-            # #235 终态语义复用（不许另发明）：连续 N 次 provider 明确返回未知/不存在 → 终态 fail
-            # （文案显式带 request_id），不再空转到 25 分钟超时；单次抖动容忍——出现可识别状态即重置计数。
-            unknown_streak += 1
-            if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
-                raise HTTPException(status_code=502, detail=f"fal 任务不存在或状态未知（request_id={request_id}，连续 {unknown_streak} 次状态查询返回 {status}），请确认请求 ID 后显式重试")
-        else:
-            unknown_streak = 0
-        if callable(progress_callback):
-            try:
-                progress_callback('provider_generating', queue_position=status_payload.get('queue_position'), fal_status=status)
-            except Exception:
-                pass
-        await asyncio.sleep(RESPONSES_POLL_INTERVAL)
-    else:
-        raise HTTPException(status_code=502, detail=f"fal 任务未在 {RESPONSES_POLL_MAX_SECONDS / 60:g} 分钟内完成（最后状态：{last_status or '未知'}），可在服务商后台用 request_id {request_id} 查询")
-    result_url = request_urls['result']
-    result_response = await client.get(result_url, headers=headers)
-    if result_response.status_code >= 400:
-        provider_name = provider.get('name') or provider['id']
-        raise HTTPException(status_code=502, detail=fal_error_detail(provider_name, '结果拉取', result_response))
-    try:
-        payload = result_response.json()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"fal 结果返回非 JSON：{(result_response.text or '')[:300]}") from exc
-    payload.setdefault('request_id', request_id)
+    if checkpoint := IMAGE_POLL_RECEIPT.get():
+        await checkpoint(request_id, provider, binding_model or model, headers=headers, fal={
+            'endpoint': model, 'prefix': prefix, 'status': request_urls['status'], 'result': request_urls['result'],
+        })
+    payload = await poll_fal_image_queue(
+        client, provider, request_id, request_urls, headers, progress_callback=progress_callback,
+    )
     return _FalQueueResponse(payload)
+
+
+def _fal_unknown_outcome(request_id=''):
+    detail = '无法确认 fal 任务是否完成，可能已扣费；系统不会自动重发。'
+    if request_id:
+        detail += f' request_id={request_id}'
+    error = HTTPException(status_code=504 if request_id else 502, detail=detail)
+    error.submission_unknown = True
+    error.upstream_task_id = request_id
+    return error
+
+
+async def poll_fal_image_queue(client, provider, request_id, request_urls, headers, *, progress_callback=None):
+    """Poll only the selected endpoints; a completed status does not reset the result deadline."""
+    budget = asyncio.timeout(RESPONSES_POLL_MAX_SECONDS)
+    last_retry_status = None
+
+    async def query(name, stage):
+        nonlocal last_retry_status
+        while True:
+            delay = RESPONSES_POLL_INTERVAL
+            try:
+                response = await client.get(request_urls[name], headers=headers, follow_redirects=False)
+                status = response.status_code
+                if 500 <= status < 600 or status in (408, 425, 429):
+                    last_retry_status = status
+                    try:
+                        retry_after = _retry_after_seconds(response)
+                    except OSError:
+                        retry_after = None
+                    if retry_after is not None:
+                        delay = max(delay, min(30.0, retry_after))
+                elif status >= 300:
+                    if AGENT_IMAGE_ATTEMPT.get() and name == 'status':
+                        raise response_failure(response, uncertain=True)
+                    error = HTTPException(
+                        status_code=status if name == 'status' else 502,
+                        detail=fal_error_detail(provider.get('name') or provider['id'], stage, response),
+                    )
+                    error.upstream_status = status
+                    raise error
+                else:
+                    payload = response.json()
+                    if isinstance(payload, dict):
+                        return payload
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError, httpx.RemoteProtocolError,
+                    httpx.DecodingError, json.JSONDecodeError, UnicodeDecodeError):
+                pass
+            await asyncio.sleep(delay)
+
+    try:
+        async with budget:
+            unknown_streak = 0
+            while True:
+                status_payload = await query('status', '任务状态查询')
+                status = str(status_payload.get('status') or '').strip().upper()
+                if status in {'COMPLETED', 'SUCCEEDED', 'SUCCESS'}:
+                    break
+                if status in {'ERRORED', 'ERROR', 'FAILED', 'CANCELLED'}:
+                    logs = ' | '.join(str(item)[:200] for item in (status_payload.get('logs') or [])[:4])
+                    raise HTTPException(status_code=502, detail=f"fal 任务失败（{status}）：{logs or '上游未给出日志'}")
+                # #235: Transient GETs supply no task observation and do not affect the streak.
+                unknown_streak = unknown_streak + 1 if status in IMAGE_TASK_UNKNOWN_STATUSES else 0
+                if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
+                    raise HTTPException(status_code=502, detail=f'fal 任务不存在或状态未知（request_id={request_id}，连续 {unknown_streak} 次状态查询返回 {status}），请确认请求 ID 后显式重试')
+                if callable(progress_callback):
+                    try:
+                        progress_callback('provider_generating', queue_position=status_payload.get('queue_position'), fal_status=status)
+                    except Exception:
+                        pass
+                await asyncio.sleep(RESPONSES_POLL_INTERVAL)
+            payload = await query('result', '结果拉取')
+            payload.setdefault('request_id', request_id)
+            return payload
+    except Exception as exc:
+        if not isinstance(exc, TimeoutError) or not budget.expired():
+            exc.upstream_task_id = request_id
+            raise
+    error = _fal_unknown_outcome(request_id)
+    error.upstream_status = last_retry_status
+    raise error
 
 
 class _FalQueueResponse:
@@ -2715,13 +2768,12 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             report_progress('receiving', bytes_done=len(content), bytes_total=response_total or len(content))
             return response
         if image_request_mode == 'fal':
-            # fal.ai 平台兼容（comfly /fal/ 前缀）：Topaz 高清修复等队列模型。
-            # 参数不写死 —— fal_request.params 来自服务商配置；body 里没有 model/size/quality。
             fal_spec = fal_request_spec(provider, model)
             response = await generate_fal_queue_image(
                 client, base_url, provider, fal_spec['endpoint'] or model, image_refs, fal_spec['params'],
                 prefix=fal_spec['path_prefix'], progress_callback=progress_callback,
                 resolution=(image_parameters or {}).get('resolution'), model_by_resolution=fal_spec['model_by_resolution'],
+                binding_model=model,
             )
         elif image_request_mode == 'openai-video-proxy':
             body = {'model': model, 'prompt': prompt, 'aspect_ratio': routed_image_params.get('aspect_ratio') or runninghub_aspect_from_size(size, '1:1')}

@@ -348,7 +348,7 @@ def _image_poll_receipt(canvas, task_id):
     return None
 
 
-def durable_project_image_task(canvas: Mapping[str, Any], task_id: str) -> Optional[Dict[str, Any]]:
+def durable_project_image_task(canvas: Mapping[str, Any], task_id: str, *, for_poll: bool = False) -> Optional[Dict[str, Any]]:
     clean_task_id = str(task_id or '').strip()
     # A terminal history record is the durable commit marker.  Read it before a
     # stale pending node so a crash between the two snapshot writes cannot turn
@@ -356,7 +356,8 @@ def durable_project_image_task(canvas: Mapping[str, Any], task_id: str) -> Optio
     for record in reversed(canvas.get('history') or []):
         if not isinstance(record, dict) or str(record.get('task_id') or record.get('taskId') or '') != clean_task_id:
             continue
-        if record.get('status') == 'running' and _image_poll_receipt(canvas, clean_task_id):
+        nonterminal = {'running', 'generated_pending_download', 'download_failed'} if for_poll else {'running'}
+        if record.get('status') in nonterminal and _image_poll_receipt(canvas, clean_task_id):
             break
         return {
             'id': clean_task_id,
@@ -492,6 +493,7 @@ def recover_project_image_task(
     termination_error: str = '服务重启后无法确认任务是否已调用在线模型；为避免重复计费，任务已终止，请显式重试',
     for_retry: bool = False,
     for_download: bool = False,
+    for_poll: bool = False,
     lock_held: bool = False,
 ) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """Reconcile one durable task under the project lock after registry loss."""
@@ -499,7 +501,7 @@ def recover_project_image_task(
     with nullcontext() if lock_held else project_lifecycle_lock(project_id):
         opened = _app_main.project_store_call('open_project', project_id)
         canvas = opened.get('canvas') or {}
-        durable = durable_project_image_task(canvas, task_id)
+        durable = durable_project_image_task(canvas, task_id, for_poll=for_poll)
         if durable is None:
             return opened, None
         if for_download or durable.get('status') in {'generated_pending_download', 'download_failed'}:
@@ -699,19 +701,39 @@ async def _reopen_image_poll(route, receipt):
     task_id = receipt['task_id']
     if receipt['deadline'] <= time.time():
         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
-    provider = _app_main.get_api_provider_exact(route.provider_id)
+    try:
+        provider = _app_main.get_api_provider_exact(route.provider_id)
+    except HTTPException as exc:
+        raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN) from exc
     if not isinstance(provider, dict) or provider.get('id') != route.provider_id:
         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
     provider = _soon_url_auto_provider(provider, model)
-    identity = provider_identity(provider, _app_main.api_headers(provider=provider, model=model), model=model)
-    if identity != receipt['identity']:
+    fal = receipt.get('fal')
+    if fal is not None:
+        spec = _image_generation.fal_request_spec(provider, model)
+        if (
+            _image_generation.effective_image_request_mode(provider, model) != 'fal'
+            or (spec['endpoint'] or model) != fal['endpoint']
+            or spec['path_prefix'] != fal['prefix']
+            or not all(_image_generation.fal_same_origin(provider.get('base_url'), fal[key])
+                       for key in ('status', 'result'))
+        ):
+            raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
+    try:
+        headers = _app_main.api_headers(provider=provider, model=fal['endpoint'] if fal is not None else model)
+    except HTTPException as exc:
+        raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN) from exc
+    if provider_identity(provider, headers, model=model) != receipt['identity']:
         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
-    url = image_task_url_for_provider(provider, task_id, model=model)
+    urls = (fal['status'], fal['result']) if fal is not None else image_task_url_for_provider(provider, task_id, model=model)
     async with _image_generation._create_image_transport_client(
-        client_factory=httpx.AsyncClient, upstream_url=url, direct=load_upstream_direct(),
+        provider, client_factory=httpx.AsyncClient, target_url=urls, direct=load_upstream_direct(),
         phase_tag='poll', max_upload_retries=0, timeout=_app_main.AI_REQUEST_TIMEOUT,
     ) as client:
-        raw = await wait_for_image_task(client, task_id, provider, model=model)
+        if fal is not None:
+            raw = await _image_generation.poll_fal_image_queue(client, provider, task_id, fal, headers)
+        else:
+            raw = await wait_for_image_task(client, task_id, provider, model=model, headers=headers)
     return extract_image(raw), raw
 
 
@@ -819,14 +841,21 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 accepted_token = AGENT_IMAGE_ACCEPTED.set(False)
                 slot = receipt['slots'].get(str(candidate_index), {})
 
-                async def checkpoint(upstream_id, provider, model):
+                async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None):
                     # Persist before the first GET, including when it never returns.
+                    if fal is not None:
+                        poll_timeout = _image_generation.RESPONSES_POLL_MAX_SECONDS
+                    else:
+                        poll_timeout = (_image_generation.APIMART_IMAGE_TASK_TIMEOUT if is_apimart_provider(provider)
+                                        else _image_generation.IMAGE_TASK_TIMEOUT)
                     await record_slot(candidate_index, {
                         'task_id': upstream_id, 'model': model,
-                        'identity': provider_identity(provider, _app_main.api_headers(provider=provider, model=model), model=model),
-                        'deadline': min(deadline, time.time() + (
-                            _image_generation.APIMART_IMAGE_TASK_TIMEOUT if is_apimart_provider(provider)
-                            else _image_generation.IMAGE_TASK_TIMEOUT)),
+                        'identity': provider_identity(
+                            provider, headers if headers is not None else _app_main.api_headers(provider=provider, model=model),
+                            model=model,
+                        ),
+                        'deadline': min(deadline, time.time() + poll_timeout),
+                        **({'fal': fal} if fal is not None else {}),
                     })
 
                 receipt_token = IMAGE_POLL_RECEIPT.set(None if hooks or restart else checkpoint)
@@ -892,14 +921,16 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     if not provider or provider.get('id') != route.provider_id:
                         raise ProjectStoreError('原服务商配置不可用，已停止结果下载')
                     download_ids = await result_queue.checkpoint(project_id, checkpoint_history, candidates, raw,
-                        provider, mutate=hooks.mutate if hooks else None)
+                        provider, mutate=hooks.mutate if hooks else None,
+                        candidate_index=None if hooks else candidate_index)
                 published = True
                 for output_index, candidate in enumerate(candidates):
                     raise_if_project_image_task_cancelled(task_id)
-                    output_id = f'output-{task_id}-{candidate_index}-{output_index}'
+                    checkpoint_id = download_ids.get(id(candidate))
+                    identity = hashlib.sha256(f'{task_id}:{candidate_index}:{output_index}'.encode()).hexdigest()[:32]
+                    output_id = f'output-{checkpoint_id or identity}'
                     if not hooks and any(item.get('output_id') == output_id for item in generated_items):
                         continue
-                    checkpoint_id = download_ids.get(id(candidate))
                     download_id = checkpoint_id if (candidate.get('type', 'url') == 'url'
                         and str(candidate.get('value', '')).startswith(('https://', 'http://'))) else None
                     if not download_id:
@@ -960,7 +991,12 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         except Exception:
                             pass
                 if not hooks and published:
-                    await record_slot(candidate_index, {**receipt['slots'].get(str(candidate_index), {}), 'settled': True})
+                    try:
+                        await record_slot(candidate_index, {**receipt['slots'].get(str(candidate_index), {}), 'settled': True})
+                    except (ProjectStoreError, OSError):
+                        # The Store can commit outputs even when its follow-on snapshot fails.
+                        # If interrupted before terminal publication, recovery reconciles the same output IDs.
+                        logger.warning('[gen-task %s] could not checkpoint settled slot', task_id[:8])
                 await set_candidate_phase(candidate_index, 'completed')
             try:
                 candidate_results = await asyncio.wait_for(
@@ -1076,7 +1112,12 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 orphan_ids.update((item.get('asset_id') for item in generated_items if item.get('asset_id') and item.get('asset_id') not in preexisting_asset_ids))
             await cleanup_project_generation_orphans(project_id)
             return
-        queued_result = downloads(_app_main).find_task(project_id, task_id)
+        result_queue = downloads(_app_main)
+        queued_result = result_queue.find_task(project_id, task_id)
+        if queued_result and not hooks:
+            opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
+            if result_queue.generation_pending(queued_result, opened['canvas']):
+                queued_result = None
         if queued_result:
             logger.warning('[gen-task %s] retrieval write failed (%s)', task_id[:8],
                            type(exc.cause if isinstance(exc, _CandidateWriteFailure) else exc).__name__)
@@ -1773,14 +1814,20 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
     # #342：重查/恢复会下载上游成品、写入项目媒体并 complete/fail 任务（GET 改状态），
     # 属副作用 GET，要求显式同源头（Origin/Referer）。
     ensure_same_origin_request(request)
-    queued_result = downloads(_app_main).find_task(project_id, task_id)
+    result_queue = downloads(_app_main)
+    queued_result = result_queue.find_task(project_id, task_id)
+    poll_before_download = False
     if queued_result:
         opened, durable = await asyncio.to_thread(recover_project_image_task, project_id, task_id, for_download=True)
         if durable is None:
             raise HTTPException(status_code=404, detail='项目生图任务不存在')
-        return {**durable, 'task_id': task_id, 'project_id': project_id,
-                'status': queued_result.get('status'), 'download': downloads(_app_main).public(queued_result),
-                'result': durable_project_image_result(project_id, opened['canvas'], durable)}
+        poll_before_download = result_queue.generation_pending(queued_result, opened['canvas'])
+        if not poll_before_download:
+            if durable['status'] in {'succeeded', 'failed', 'timeout', 'cancelled'}:
+                return {**durable, 'result': durable_project_image_result(project_id, opened['canvas'], durable)}
+            return {**durable, 'task_id': task_id, 'project_id': project_id,
+                    'status': queued_result.get('status'), 'download': result_queue.public(queued_result),
+                    'result': durable_project_image_result(project_id, opened['canvas'], durable)}
     with CANVAS_TASK_LOCK:
         current = copy.deepcopy(CANVAS_TASKS.get(str(task_id)) or {})
     if current:
@@ -1794,7 +1841,7 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
         return recovered if recovered is not None else current
 
     try:
-        opened, durable = await asyncio.to_thread(recover_project_image_task, project_id, str(task_id))
+        opened, durable = await asyncio.to_thread(recover_project_image_task, project_id, str(task_id), for_poll=poll_before_download)
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if durable is None:

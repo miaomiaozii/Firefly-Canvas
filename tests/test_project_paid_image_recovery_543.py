@@ -7,12 +7,13 @@ import time
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 
 import main
 from app.routers.api_project_library import shutdown_project_generation_tasks
-from app.services import generation
+from app.services import generation, result_downloads
 from firefly_projects import ProjectStore
 
 
@@ -80,12 +81,12 @@ class PaidImageHarness:
     def posts(self):
         return sum(method == 'POST' for method, _ in self.calls)
 
-    def submit(self, *, provider_id=PROVIDER['id']):
+    def submit(self, *, provider_id=PROVIDER['id'], count=1):
         response = self.client.post(self.endpoint + '/image-generation-tasks', json={
             'prompt': 'synthetic image', 'routing_mode': 'auto', 'provider_id': provider_id,
             'size': '1024x1024', 'width': 1024, 'height': 1024, 'aspect_ratio': '1:1', 'resolution': '1k',
             'reference_asset_ids': [], 'media_type': 'image', 'result_node_id': 'result-node', 'base_revision': 1,
-            'idempotency_key': 'fixture-543',
+            'idempotency_key': 'fixture-543', 'n': count,
         })
         assert response.status_code == 202, response.text
         task_id = response.json()['task_id']
@@ -205,15 +206,29 @@ def test_543_graceful_shutdown_keeps_accepted_task_recoverable(paid_image_543):
     assert [method for method, _ in h.calls] == ['POST', 'GET', 'GET']
 
 
-def test_543_restart_does_not_poll_with_different_credentials(paid_image_543):
+@pytest.mark.parametrize('change', ['key-changed', 'key-removed', 'provider-removed', 'provider-disabled'])
+def test_543_restart_does_not_poll_without_original_binding(paid_image_543, change):
     h = paid_image_543
     h.poll_responses = [asyncio.CancelledError()]
     task_id = h.submit()
     h.restart(task_id)
-    h.monkeypatch.setattr(main, 'api_headers', lambda **_kwargs: {'Authorization': 'Bearer different-account'})
+
+    def changed_headers(**_kwargs):
+        if change == 'key-removed':
+            raise HTTPException(status_code=400, detail='未配置测试服务商的 API Key')
+        return {'Authorization': 'Bearer different-account'}
+
+    if change.startswith('key-'):
+        h.monkeypatch.setattr(main, 'api_headers', changed_headers)
+    else:
+        providers = [] if change == 'provider-removed' else [{**PROVIDER, 'enabled': False}]
+        h.monkeypatch.setattr(main, 'load_api_providers', lambda: providers)
     task = h.wait_terminal(task_id)
     assert task['submission_unknown'] is True
     assert '可能已扣费' in task['error']
+    retry = h.client.post(h.task_url(task_id) + '/retry')
+    assert retry.status_code == 409, retry.text
+    assert retry.json()['detail']['code'] == 'image_submission_unknown'
     assert [method for method, _ in h.calls] == ['POST', 'GET']
 
 
@@ -248,6 +263,79 @@ def test_543_reachable_runninghub_receipt_is_not_an_orphan(paid_image_543):
     assert task['submission_unknown'] is True
     assert '可能已扣费' in task['error']
     assert [method for method, _ in h.calls] == ['POST']
+
+
+@pytest.mark.parametrize('startup', [False, True], ids=['first-status-get', 'after-app-startup'])
+def test_543_download_sidecar_does_not_hide_interrupted_paid_sibling(tmp_path, monkeypatch, startup):
+    h = PaidImageHarness(tmp_path, monkeypatch)
+    http_client = httpx.AsyncClient
+    asset_url = 'https://result-assets.invalid/one.png'
+    asset_calls = []
+    post_count = 0
+    second_polls = 0
+
+    def generation_transport(*_args, **_kwargs):
+        async def serve(request):
+            nonlocal post_count, second_polls
+            h.calls.append((request.method, str(request.url)))
+            assert request.url.host == 'paid-images.invalid'
+            if request.method == 'POST':
+                post_count += 1
+                return httpx.Response(200, json={'task_id': str(post_count), 'status': 'queued'})
+            assert request.method == 'GET'
+            if request.url.path == '/v1/images/tasks/1':
+                return httpx.Response(200, json={'status': 'completed', 'data': [{'url': asset_url}]})
+            assert request.url.path == '/v1/images/tasks/2'
+            second_polls += 1
+            if second_polls == 1:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    canvas = h.store.canvas(h.project)
+                    if any(record.get('outputs') for record in canvas['history']):
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    pytest.fail('first sibling was not published')
+                worker = next(task for task in asyncio.all_tasks()
+                              if task.get_coro().__name__ == 'run_project_image_task')
+                worker.cancel()
+                await asyncio.sleep(0)
+            return httpx.Response(200, json=paid_stub_output())
+
+        return http_client(transport=httpx.MockTransport(serve), trust_env=False)
+
+    def asset_transport(request):
+        asset_calls.append((request.method, str(request.url)))
+        assert asset_calls == [('GET', asset_url)]
+        payload = base64.b64decode(paid_stub_output()['data'][0]['b64_json'])
+        return httpx.Response(200, stream=httpx.ByteStream(payload),
+                              headers={'Content-Type': 'image/png', 'Content-Length': str(len(payload))})
+
+    async def local_stream(url, destination, state, save):
+        async def resolve(candidate):
+            assert candidate == asset_url
+            return candidate, {}, {}
+
+        return await real_stream(url, destination, state, save, resolve=resolve,
+            client_factory=lambda **kw: http_client(transport=httpx.MockTransport(asset_transport), **kw))
+
+    real_stream = result_downloads.stream_result
+    monkeypatch.setattr(result_downloads, 'stream_result', local_stream)
+    monkeypatch.setattr(generation, '_create_image_transport_client', generation_transport)
+    try:
+        task_id = h.submit(count=2)
+        h.restart(task_id)
+        assert second_polls == 1, h.calls
+        assert asset_calls == [('GET', asset_url)]
+        if startup:
+            asyncio.run(result_downloads.downloads(main).startup())
+        task = h.wait_terminal(task_id)
+        assert task['status'] == 'succeeded', task
+        assert len(task['result']['image_items']) == 2, task
+        assert second_polls == 2, h.calls
+    finally:
+        h.close()
+        assert post_count == 2, h.calls
 
 
 def test_543_explicit_provider_failure_stays_terminal(paid_image_543):
