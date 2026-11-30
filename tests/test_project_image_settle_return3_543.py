@@ -243,14 +243,20 @@ def test_partial_cancel_settles_only_outstanding_slot(settlement_image_harness, 
              has_receipt=[bool(r.get('image_poll')) for r in records])
     expected = prefix + ([settlement_poll(SECOND)] if faults else [])
     assert h.calls == expected
-    assert result['status'] == ('succeeded' if faults else 'cancelled'), result
+    assert result['status'] == ('failed' if slot_1_failed else 'succeeded' if faults else 'cancelled'), result
+    if slot_1_failed:
+        assert result['error'].startswith('1 张图片服务商生成失败（1/2 已写回画布）'), result
     results = output_ids(result['result']['history_record']['outputs'])
     assert results[0] == first_output and len(results) == (2 if faults and not slot_1_failed else 1)
     assert output_ids(h.node()['images']) == results and not h.node().get('pendingTasks')
     record, = records
     if faults:
         assert record['id'] == prior['id']
-    assert not result.get('submission_unknown') and not result['can_recover'] and 'recover' not in result
+    assert not result.get('submission_unknown') and not result['can_recover']
+    if slot_1_failed:
+        assert result['recover']['status'] == 'failed'
+    else:
+        assert 'recover' not in result
     assert 'image_poll' not in result and 'image_poll' not in record
     assert not record.get('submission_unknown')
 
@@ -260,5 +266,16 @@ def test_partial_cancel_settles_only_outstanding_slot(settlement_image_harness, 
     assert reopened['status'] == result['status'] and output_ids(reopened['result']['image_items']) == results
     assert not reopened.get('submission_unknown') and not reopened['can_recover'] and 'recover' not in reopened
     assert h.history(task_id) == records and h.calls == expected
-    assert h.client.post(url + '/retry?acknowledge_possible_charge=1').status_code == 409
-    assert h.calls == expected
+    if slot_1_failed:
+        retried = h.client.post(url + '/retry')
+        assert retried.status_code == 202, retried.text
+        retry_id = retried.json()['task_id']
+        h.ids.append(retry_id)
+        assert h.wait_terminal(retry_id)['status'] == 'succeeded'
+        await_settlement_value(lambda: h.worker_stopped(retry_id))
+        extra_calls = h.calls[len(expected):]
+        assert Counter(extra_calls) == Counter([SUBMIT, SUBMIT, settlement_poll(f'{PROVIDER_TASK}-3'),
+                                                settlement_poll(f'{PROVIDER_TASK}-4')]), extra_calls
+    else:
+        assert h.client.post(url + '/retry?acknowledge_possible_charge=1').status_code == 409
+        assert h.calls == expected

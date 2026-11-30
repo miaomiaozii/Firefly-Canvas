@@ -9,7 +9,10 @@ const activeSmartTaskPolls = new Map();
 // #543：页面会话内按项目保留读状态和失败卡关闭记录，不参与画布保存、复制或 revision 合并。
 const smartProjectImageFailureScopes = new Map();
 const SMART_IMAGE_HISTORY_STATUS_LIMIT = 4;
+const SMART_IMAGE_HISTORY_STATUS_ATTEMPTS = 3;
+const SMART_IMAGE_HISTORY_BACKOFF_MS = 1000;
 let activeSmartImageHistoryStatusReads = 0;
+let activeSmartImageHistoryScope = null;
 
 const smartGenerationNodeRevisions = new Map();
 
@@ -549,7 +552,7 @@ function projectImageFailureScope(){
     const projectId = canvas?.project_id || canvas?.project || canvas?.id || '';
     let scope = smartProjectImageFailureScopes.get(projectId);
     if(!scope){
-        scope = {byNode:new Map(), checked:new Set(), dismissed:new Set(), candidates:new Map(), queued:[], renderQueued:false};
+        scope = {byNode:new Map(), checked:new Set(), reads:new Map(), dismissed:new Set(), candidates:new Map(), queued:[], renderQueued:false};
         smartProjectImageFailureScopes.set(projectId, scope);
     }
     return scope;
@@ -573,7 +576,7 @@ function smartFailedGenerationTasks(node){
 
 function smartProjectImageRecoveries(node){
     return [...(projectImageFailureScope().byNode.get(node?.id)?.values() || [])]
-        .filter(task => task.canRecover === true).sort((a, b) => b.at - a.at);
+        .filter(task => task.canRecover === true || task.statusUnavailable).sort((a, b) => b.at - a.at);
 }
 
 function clearSmartFailedGenerationTasks(node){
@@ -588,8 +591,15 @@ function clearSmartFailedGenerationTasks(node){
 }
 
 function resumeSmartProjectImageFailures(){
-    if(canvas?.format !== 'firefly-canvas-v1') return;
-    const scope = projectImageFailureScope();
+    const scope = canvas?.format === 'firefly-canvas-v1' ? projectImageFailureScope() : null;
+    if(scope !== activeSmartImageHistoryScope){
+        for(const read of activeSmartImageHistoryScope?.reads.values() || []){
+            clearTimeout(read.timer);
+            read.timer = null;
+        }
+        activeSmartImageHistoryScope = scope;
+    }
+    if(!scope) return;
     const owners = new Map(canvasState.nodes.map(node => [node.id, node]));
     const candidates = new Map();
     let removed = false;
@@ -613,45 +623,90 @@ function resumeSmartProjectImageFailures(){
     drainSmartImageHistoryStatusReads();
 }
 
+function smartImageHistoryScopeIsCurrent(scope){
+    return scope && activeSmartImageHistoryScope === scope && canvas?.format === 'firefly-canvas-v1'
+        && projectImageFailureScope() === scope;
+}
+
 function scheduleSmartImageHistoryRender(scope){
     if(scope.renderQueued) return;
     scope.renderQueued = true;
     void Promise.resolve().then(() => {
         scope.renderQueued = false;
-        if(projectImageFailureScope() === scope) canvasCore.render();
+        if(smartImageHistoryScopeIsCurrent(scope)) canvasCore.render();
     });
 }
 
 function drainSmartImageHistoryStatusReads(){
-    if(canvas?.format !== 'firefly-canvas-v1') return;
-    const scope = projectImageFailureScope();
+    const scope = activeSmartImageHistoryScope;
+    if(!smartImageHistoryScopeIsCurrent(scope)) return;
     while(scope.queued.length && activeSmartImageHistoryStatusReads < SMART_IMAGE_HISTORY_STATUS_LIMIT){
         const task = scope.queued.pop();
-        if(scope.checked.has(task.taskId)) continue;
-        scope.checked.add(task.taskId);
+        const id = task.taskId;
+        if(scope.checked.has(id)) continue;
+        let read = scope.reads.get(id);
+        if(!read) scope.reads.set(id, read = {attempts:0, inFlight:false, retryAt:0, timer:null});
+        if(read.inFlight || read.timer !== null) continue;
+        if(read.attempts >= SMART_IMAGE_HISTORY_STATUS_ATTEMPTS){
+            // 状态未知时只允许用户取回原单，不能把读取失败当作可重新计费的依据。
+            showSmartImageHistoryFailure(scope, task, {statusUnavailable:true, error:tr('smart.queryFailed')});
+            continue;
+        }
+        const delay = read.retryAt - performance.now();
+        if(delay > 0){
+            read.timer = setTimeout(() => {
+                read.timer = null;
+                if(!smartImageHistoryScopeIsCurrent(scope)) return;
+                const current = scope.candidates.get(id);
+                if(!current) return;
+                scope.queued.push(current);
+                drainSmartImageHistoryStatusReads();
+            }, delay);
+            continue;
+        }
+        read.attempts++;
+        read.inFlight = true;
         activeSmartImageHistoryStatusReads++;
-        void readSmartImageHistoryStatus(scope, task, projectImageTaskUrl(task.taskId)).finally(() => {
+        void readSmartImageHistoryStatus(scope, task, projectImageTaskUrl(id), read).finally(() => {
+            read.inFlight = false;
             activeSmartImageHistoryStatusReads--;
+            const current = scope.candidates.get(id);
+            if(smartImageHistoryScopeIsCurrent(scope) && current && !scope.checked.has(id)) scope.queued.push(current);
             drainSmartImageHistoryStatusReads();
         });
     }
 }
 
-async function readSmartImageHistoryStatus(scope, task, taskUrl){
+async function readSmartImageHistoryStatus(scope, task, taskUrl, read){
     let body;
     try {
         // 收据归服务端：历史扫描只读本地状态，不能隐式查询上游。
         const response = await fetch(`${taskUrl}?recover=0`);
-        if(!response.ok) return;
-        body = await response.json();
+        if(response.status === 404) body = null;
+        else if(response.ok){
+            const data = await response.json();
+            if(typeof data?.status === 'string' && data.status.trim()) body = data;
+        }
     } catch {
+        // #348：网络错误和不可解析的响应都不证明原单已结算；用退避和耗尽提示处理。
+    }
+    if(body === undefined){
+        read.retryAt = performance.now() + SMART_IMAGE_HISTORY_BACKOFF_MS * 2 ** (read.attempts - 1);
         return;
     }
-    const current = scope.candidates.get(task.taskId);
-    if(current?.nodeId !== task.nodeId || body?.submission_unknown !== true || !['failed', 'timeout'].includes(body.status)) return;
+    const id = task.taskId;
+    const current = scope.candidates.get(id);
+    if(!smartImageHistoryScopeIsCurrent(scope) || current?.nodeId !== task.nodeId || scope.checked.has(id)) return;
+    scope.checked.add(id);
+    scope.reads.delete(id);
+    if(body?.submission_unknown !== true || !['failed', 'timeout'].includes(body.status)) return;
+    showSmartImageHistoryFailure(scope, current, {canRecover:body.can_recover === true, error:body.error || current.error});
+}
+
+function showSmartImageHistoryFailure(scope, task, details){
     const tasks = projectImageFailureState(scope, task.nodeId);
     if(tasks.has(task.taskId)) return;
-    tasks.set(task.taskId, {...current, canRecover:body.can_recover === true, error:body.error || current.error, fromHistory:true});
+    tasks.set(task.taskId, {...task, ...details, fromHistory:true});
     scheduleSmartImageHistoryRender(scope);
 }
 
@@ -661,7 +716,7 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
     const scope = projectImageFailureScope();
     const paidTasks = scope.byNode.get(nodeId);
     const paid = paidTasks?.get(localTaskId);
-    if(paid && paid.canRecover !== true) return;
+    if(paid && paid.canRecover !== true && !paid.statusUnavailable) return;
     const task = paid || smartPendingTasks(node).find(item => item.taskId === localTaskId)
         || canvasCore.smartRecoverableImageTask(node);
     if(!task || task.taskId !== localTaskId || task.querying) return;
@@ -686,7 +741,10 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
             if(projectImageFailureScope() !== scope) return;
             const result = body.result || {};
             if(paid){
-                if(typeof body.can_recover === 'boolean') paid.canRecover = body.can_recover;
+                if(typeof body.can_recover === 'boolean'){
+                    paid.canRecover = body.can_recover;
+                    delete paid.statusUnavailable;
+                }
                 // Partial recovery must adopt the authoritative node/history too, even when the task remains failed.
                 const hasOutputs = result.image_items?.length || result.images?.length || result.final_node?.images?.length;
                 if(body.status === 'succeeded' || hasOutputs){
@@ -805,6 +863,7 @@ async function pollSmartCanvasTask(taskId){
                     ? new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id, kind:task.kind || 'image', message:task.error || tr('smart.errRunFailed')})
                     : new Error(task.error || tr('smart.errRunFailed'));
                 if(paidRecovery) error.canRecover = task.can_recover === true;
+                // 服务端终态失败须保留失败卡和入口，不按网络问题重试。
                 error.providerFailure = true;
                 if(failureResult?.history_recorded || pendingHistoryRecorded) error.smartGenerationLogged = true;
                 if(failureResult?.project_node_applied) error.projectNodeApplied = true;
@@ -1033,7 +1092,8 @@ async function resumeSmartPendingNode(node, logContext={}){
                 canvasCore.scheduleSave();
                 return {cancelled:true};
             }
-            // 服务端终态失败直接进入 failedGenerationTasks，不能按关键词误判成网络错误做 3 轮无效重试。
+            // 区分服务商失败和网络问题：服务端终态失败靠 providerFailure 直接进入失败清单，
+            // 不依赖错误文案匹配，也不做网络重试。
             const isProviderFailure = e && (e.providerFailure || (e.message && (e.message.includes('failed') || e.message.includes('cancelled') || e.message.includes('timeout') || e.message.includes('sensitive') || e.message.includes('FAILURE'))));
 
             if(isProviderFailure){
@@ -1142,7 +1202,7 @@ async function retryFailedGeneration(nodeId, expectedTaskId){
 async function retryFailedGenerationInner(node, expectedTaskId){
     const [failedTask] = smartFailedGenerationTasks(node);
     // 远端更新替换了失败卡时，旧按钮不能触发另一条任务的计费。
-    if(expectedTaskId && failedTask?.taskId !== expectedTaskId) return;
+    if((expectedTaskId && failedTask?.taskId !== expectedTaskId) || failedTask?.statusUnavailable) return;
     const readProjectId = () => canvas.project_id || canvas.project || canvasCore.canvasId;
     const projectId = readProjectId();
     let durableRetry;

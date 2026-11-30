@@ -1879,7 +1879,7 @@ for(const check of ['concurrency', 'eligibility', 'deduplication']) test(`#543 r
     }
 });
 
-test('#543 return3: only authoritative unknown history can show a failure, and failed reads also count', async () => {
+test('#543 return4: only current unknown history can show a failure or retry its status read', async () => {
     const node = {id:'img', type:'smart-image', images:[]};
     const history = ['unknown', 'confirmed', 'unavailable'].map((name, index) => ({task_id:`project_img_${name}`,
         result_node_id:node.id, status:'failed', submission_unknown:true, completed_at:index+1}));
@@ -1897,7 +1897,165 @@ test('#543 return3: only authoritative unknown history can show a failure, and f
     evaluate(ctx, 'canvas = {...canvas, revision:8, history:canvas.history.map(record => ({...record, submission_unknown:false}))}');
     resume();
     assert.doesNotMatch(card().html, /generation-failed-panel/);
-    assert.equal(harness.fetchLog.length, 3, 'no repeat GET, even after a failed read');
+    harness.advanceTimers();
+    await tick();
+    assert.equal(harness.fetchLog.length, 3, 'no retry once the task is no longer a candidate');
+});
+
+function imageHistoryFixture(taskCount=1){
+    const node = {id:'img', type:'smart-image', images:[]};
+    const history = Array.from({length:taskCount}, (_, i) => ({task_id:`project_img_original_${i}`,
+        result_node_id:node.id, status:'failed', submission_unknown:true, completed_at:i+1, error:'original unknown'}));
+    const {ctx, harness, calls} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history}});
+    ctx.scheduleStateSave = () => calls.push('scheduleStateSave');
+    let time = 0;
+    ctx.performance.now = () => time;
+    const setTimeout = ctx.setTimeout;
+    ctx.setTimeout = (fn, ms, ...args) => {
+        const id = setTimeout(fn, ms, ...args);
+        harness.timers.find(timer => timer.id === id).due = time + ms;
+        return id;
+    };
+    const advance = async ms => {
+        time += ms;
+        for(const timer of harness.timers.filter(item => !item.cancelled && !item.fired && item.due <= time)){
+            timer.fired = true;
+            timer.fn(...timer.args);
+        }
+        await tick();
+    };
+    const resume = globalFunction(ctx, 'resumeSmartPendingTasks');
+    const revise = () => { evaluate(ctx, 'canvas = {...canvas, revision:canvas.revision + 1}'); resume(); };
+    const taskId = history[0].task_id;
+    return {ctx, node, harness, calls, advance, resume, revise, taskId,
+        url:`/api/project-library/proj-1/image-generation-tasks/${taskId}`,
+        card:bindFailedImageCard(ctx, harness, node)};
+}
+
+for(const [name, fail] of [
+    ['503', () => fakeResponse({ok:false, status:503})],
+    ['network', () => { throw new TypeError('offline fixture'); }],
+    ['non-JSON', () => ({ok:true, status:200, json:async()=>{ throw new SyntaxError('HTML fixture'); }})],
+    ['JSON without status', () => fakeResponse({data:{detail:'proxy error'}})],
+]) test(`#543 return4: ${name} retries with backoff without a remote save`, async () => {
+    const {harness, advance, resume, revise, url, card} = imageHistoryFixture();
+    harness.fetchResponder = () => harness.fetchLog.length < 3 ? fail()
+        : fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true}});
+    resume();
+    await tick();
+    assert.doesNotMatch(card().html, /generation-failed-panel|data-image-task-query/);
+    revise();
+    await advance(999);
+    assert.equal(harness.fetchLog.length, 1, 'revision and early clock must not bypass first backoff');
+    await advance(1);
+    assert.equal(harness.fetchLog.length, 2, 'second attempt independently fires at 1s');
+    await advance(1999);
+    assert.equal(harness.fetchLog.length, 2, 'third attempt backs off for a further 2s');
+    await advance(1);
+    assert.match(card().html, /generation-failed-panel/);
+    assert.match(card().html, /data-image-task-query/);
+    revise();
+    await advance(60_000);
+    assert.deepEqual(harness.fetchLog.map(({url: read, options})=>[read, options?.method ?? 'GET']),
+        Array.from({length:3}, () => [`${url}?recover=0`, 'GET']));
+});
+
+test('#543 return4: 404 is a valid answer even with no JSON body', async () => {
+    const {harness, advance, resume, revise, card} = imageHistoryFixture();
+    let parsed = 0;
+    harness.fetchResponder = () => ({ok:false, status:404, json:async()=>{ parsed++; throw new SyntaxError(); }});
+    resume();
+    await tick();
+    revise();
+    await advance(60_000);
+    assert.equal(parsed, 0);
+    assert.equal(harness.fetchLog.length, 1);
+    assert.doesNotMatch(card().html, /generation-failed-panel|data-image-task-query/);
+});
+
+test('#543 return4: all retries share four in-flight slots and exhaust at three reads per original', async () => {
+    const {harness, advance, resume, revise, card} = imageHistoryFixture(9);
+    const inFlight = [];
+    harness.fetchResponder = () => new Promise(resolve => inFlight.push(resolve));
+    const fail = () => {
+        assert.ok(inFlight.length > 0 && inFlight.length <= 4, `${inFlight.length} in-flight reads`);
+        for(const resolve of inFlight.splice(0)) resolve(fakeResponse({ok:false, status:503}));
+    };
+    resume();
+    assert.equal(inFlight.length, 4);
+    fail();
+    await tick();
+    assert.equal(inFlight.length, 4);
+    await advance(1000);
+    revise();
+    assert.equal(inFlight.length, 4, 'eligible retries wait for a slot instead of starting a separate queue');
+    for(let step = 0; step < 15; step++){
+        if(inFlight.length) fail();
+        await advance(1000);
+    }
+    const reads = Object.groupBy(harness.fetchLog, ({url})=>url);
+    assert.equal(Object.keys(reads).length, 9);
+    for(const [url, requests] of Object.entries(reads)){
+        assert.match(url, /\?recover=0$/);
+        assert.equal(requests.length, 3, url);
+    }
+    assert.match(card().html, /generation-failed-panel/);
+});
+
+for(const hasImage of [false, true]) test(`#543 return4: exhausted reads visibly warn and only allow manual original GET (${hasImage ? 'existing image' : 'empty node'})`, async () => {
+    const {ctx, node, harness, calls, advance, resume, revise, taskId, url, card} = imageHistoryFixture();
+    if(hasImage) node.images.push({url:'/existing.png', kind:'image'});
+    let confirmations = 0;
+    ctx.ffDialog = {ask:async()=>{ confirmations++; return true; }};
+    harness.fetchResponder = (requestUrl, options) => {
+        assert.equal(options?.method ?? 'GET', 'GET');
+        if(requestUrl === `${url}?recover=0`) return fakeResponse({ok:false, status:503});
+        assert.equal(requestUrl, `${url}?recover=1`);
+        return fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true, recover:{status:'running'}}});
+    };
+    resume();
+    await tick();
+    await advance(1000);
+    await advance(2000);
+    revise();
+    await advance(60_000);
+    assert.equal(harness.fetchLog.length, 3);
+    const fallback = card();
+    assert.match(fallback.html, /smart\.queryFailed/);
+    assert.doesNotMatch(fallback.html, /data-image-task-retry/, 'unreadable status is not a paid retry authorization');
+    if(hasImage) assert.match(fallback.html, /\/existing\.png/);
+    else assert.match(fallback.html, /generation-failed-panel/);
+    fallback.click('[data-image-task-query]', taskId);
+    await tick();
+    assert.deepEqual(harness.fetchLog.map(({url:read})=>read), [`${url}?recover=0`, `${url}?recover=0`, `${url}?recover=0`, `${url}?recover=1`]);
+    assert.equal(confirmations, 0);
+    assert.equal(harness.element('toast').textContent, 'smart.taskStillGenerating');
+    assert.deepEqual(calls.filter(call=>/Save/.test(call)), [], 'status checks and an unfinished manual GET do not persist the canvas');
+    assert.equal(node.failedGenerationTasks, undefined);
+});
+
+test('#543 return4: switching projects cancels backoff and suppresses stale in-flight writes', async () => {
+    const {ctx, node, harness, calls, advance, resume, taskId} = imageHistoryFixture(2);
+    let finishOld;
+    harness.fetchResponder = url => url.includes(taskId)
+        ? new Promise(resolve => { finishOld = resolve; })
+        : fakeResponse({ok:false, status:503});
+    resume();
+    await tick();
+    const retry = harness.timers.find(timer => !timer.cancelled && !timer.fired && timer.due === 1000);
+    assert.ok(retry, 'old project really had a backoff pending');
+    const newNode = {id:node.id, type:node.type, images:[]};
+    ctx.__newNode = newNode;
+    evaluate(ctx, 'canvas = {...canvas, project_id:"proj-2", nodes:[__newNode], history:[]}; canvasState.nodes = canvas.nodes;');
+    resume();
+    assert.equal(retry.cancelled, true);
+    finishOld(fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true}}));
+    await advance(60_000);
+    assert.equal(harness.fetchLog.length, 2, 'neither an old GET nor a GET against the new project was scheduled');
+    assert.deepEqual(calls, [], 'old callback did not render or write the new project');
+    assert.deepEqual(newNode, {id:node.id, type:node.type, images:[]});
+    assert.equal(globalFunction(ctx, 'smartProjectImageRecoveries')(newNode).length, 0);
 });
 
 test('#543 return3: latest failure card and each original recovery have separate authority', async () => {

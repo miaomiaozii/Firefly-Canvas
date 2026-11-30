@@ -9646,7 +9646,7 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, queuedProgress, [], [], smartProjectTaskInfo(node), node.id);
     }
     if(node.pending){
-        // 写回期间保持提交时固化的格子数及几何。
+        // 按提交时固化的 _batchTotal 渲染占位格，写回期间格子数和几何不变，已写回的图按序填入。
         const count = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node.pending) || 1));
         const progress = smartPendingTasks(node).find(task => task?.progress)?.progress || {};
         const completed = (imgs || []).slice(0, count);
@@ -9691,7 +9691,8 @@ function projectImageRecoveryButtonHtml(node, task, title=''){
     const querying = Boolean(task.querying);
     const label = tr(querying ? 'smart.queryingEllipsis' : 'smart.recoverImageResult');
     const copy = title ? (querying ? `${title} · ${label}` : title) : label;
-    return `<button type="button" class="generation-failed-url" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${querying ? 'disabled' : ''}>${ico(querying ? 'loader-2' : 'download')}<span>${escapeHtml(copy)}</span></button>`;
+    const text = task.statusUnavailable && !querying ? `${tr('smart.queryFailed')} · ${copy}` : copy;
+    return `<button type="button" class="generation-failed-url" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${querying ? 'disabled' : ''}>${ico(querying ? 'loader-2' : 'download')}<span>${escapeHtml(text)}</span></button>`;
 }
 function projectImageRecoveryActionsHtml(node, tasks, overlay=false){
     if(!tasks.length) return '';
@@ -9702,8 +9703,9 @@ function projectImageRecoveryActionsHtml(node, tasks, overlay=false){
     }
     // #543：失败卡只说明最近一单，其他已付费的原单仍须能按 ID 单独取回。
     const label = `${tr('smart.recoverImageResult')} (${tasks.length})`;
+    const summary = tasks.some(task => task.statusUnavailable) ? `${tr('smart.queryFailed')} · ${label}` : label;
     return `<details data-image-recovery-list ${position}>
-        <summary class="generation-failed-url">${escapeHtml(label)}${ico('chevron-down')}</summary>
+        <summary class="generation-failed-url">${escapeHtml(summary)}${ico('chevron-down')}</summary>
         <div data-thumb-scroll="1" style="display:grid;justify-items:start;max-height:96px;overflow:auto">
             ${tasks.map(task => projectImageRecoveryButtonHtml(node, task, trf('smart.taskIdLabel', {id:task.taskId.replace(/^project_img_/, '')}))).join('')}
         </div>
@@ -9718,7 +9720,7 @@ function failedGenerationBodyHtml(node, latest, layout, recoveries){
             <span class="generation-failed-error">${escapeHtml(error)}</span>
             <div class="generation-failed-actions">
                 ${projectImageRecoveryActionsHtml(node, recoveries)}
-                <button type="button" class="generation-failed-retry" data-image-task-retry="${escapeAttr(node.id)}" data-task-id="${escapeAttr(latest.taskId || '')}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg><span>${escapeHtml(tr('smart.regenerate'))}</span></button>
+                ${latest.statusUnavailable ? '' : `<button type="button" class="generation-failed-retry" data-image-task-retry="${escapeAttr(node.id)}" data-task-id="${escapeAttr(latest.taskId || '')}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg><span>${escapeHtml(tr('smart.regenerate'))}</span></button>`}
                 <button type="button" class="generation-failed-url" data-image-task-url="${escapeAttr(node.id)}"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span>${escapeHtml(tr('smart.manualUrlFill'))}</span></button>
             </div>
         </div>

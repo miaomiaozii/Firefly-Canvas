@@ -198,6 +198,41 @@ def _generation_history_run_id(record: Dict[str, Any], pending_tasks: List[Dict[
                or pending.get("run_id") or (pending.get("requestPayload") or {}).get("run_id") or "")
 
 
+def _image_retry_preserves_recovered_outputs(
+    node: Dict[str, Any], history: List[Dict[str, Any]], task_id: str,
+) -> bool:
+    # #543: follow durable retry links without changing the pending request or the node-wide batch flag.
+    pending = next((task for task in node.get("pendingTasks") or []
+                    if isinstance(task, dict) and task.get("taskId") == task_id), {})
+    retry_key = str(pending.get("idempotencyKey") or "")
+    if not retry_key.startswith("retry:"):
+        return False
+    # A recovery that has already been removed or replaced must not affect later completions.
+    visible_ids = {str(item["output_id"]) for item in node.get("images") or []
+                   if isinstance(item, dict) and item.get("output_id")}
+    if not visible_ids:
+        return False
+    history_by_task = {
+        str(record["task_id"]): record for record in history
+        if isinstance(record, dict) and record.get("type") == "online-image"
+        and record.get("result_node_id") == node.get("id") and record.get("task_id")
+    }
+    seen = set()
+    while retry_key.startswith("retry:"):
+        parent_id = retry_key.removeprefix("retry:")
+        record = history_by_task.get(parent_id)
+        if record is None or parent_id in seen:
+            break
+        seen.add(parent_id)
+        if record.get("recovered") and any(
+            str(item.get("output_id") or "") in visible_ids
+            for item in record.get("outputs") or [] if isinstance(item, dict)
+        ):
+            return True
+        retry_key = str(record.get("idempotency_key") or "")
+    return False
+
+
 class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMixin, ProjectUsageMixin, ProjectUndoStackMixin, ProjectAnnotationsMixin):
     _MEDIA_ASSET_ID_FIELDS = frozenset({
         "original_asset_id", "originalAssetId",
@@ -3240,8 +3275,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             for item in prior_record.get("outputs") or []:
                 if isinstance(item, dict):
                     remember_output(item)
-            # Manual retrieval adds an occurrence to the latest node, not a replacement generation.
-            if append_recovered or (batch_active and batch_applied) or partial:
+            should_append = append_recovered or (batch_active and batch_applied) or partial
+            if not should_append and media_kind == "image" and completed_task_id:
+                should_append = _image_retry_preserves_recovered_outputs(
+                    node, opened.get("history") or [], completed_task_id,
+                )
+            if should_append:
                 merged_media = copy.deepcopy(node.get("images") or [])
                 for item in clean_media:
                     output_id = self._valid_output_id(item.get("output_id"))
@@ -3251,11 +3290,6 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     merged_media.append(copy.deepcopy(item))
                     remember_output(item)
                 node["images"] = merged_media
-                if append_recovered and media_kind == "image" and completed_task_id and any(
-                    item.get("idempotencyKey") == f"retry:{completed_task_id}" for item in pending_tasks
-                ):
-                    # #543: a pending retry must append even if it began before any image existed.
-                    node["_generationBatchApplied"] = True
             else:
                 node["images"] = clean_media
                 if batch_active:
