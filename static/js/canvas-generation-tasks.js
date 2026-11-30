@@ -1020,6 +1020,7 @@ async function retryFailedGenerationInner(node){
                     return;
                 }
                 const payload = task.request_payload;
+                // #348: 取回失败仍可检查原请求是否能重提，但未取回不能视为允许重新计费。
                 if(task.submission_unknown && isPaidProjectTask){
                     unverifiedPaidTask = true;
                     if(payload?.result_node_id === node.id && payload.prompt){
@@ -1051,7 +1052,7 @@ async function retryFailedGenerationInner(node){
     if(retry){
         const {url, payload, failedId} = retry;
         try {
-            // #438: Use the server's retry key instead of risking a second paid POST after an ambiguous response.
+            // #438: 服务端按原任务去重；即使重试请求已落盘但响应丢失，再点也是同一次重试。
             const acknowledgement = unknownRetry ? '?acknowledge_possible_charge=true' : '';
             const response = await fetch(`${url}/retry${acknowledgement}`, {method:'POST'});
             const task = await response.json();

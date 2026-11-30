@@ -244,7 +244,7 @@ def test_543_fal_terminal_http_error_never_retries_get(fal_image_543):
     h.status_responses.append(httpx.Response(422, json={'message': 'permanent fal refusal'}))
     h.submit()
     task = h.wait_terminal()
-    assert task['status'] == 'failed' and not task.get('submission_unknown'), task
+    assert task['status'] == 'failed' and task.get('submission_unknown') is True, task
     assert h.calls == [SUBMIT, STATUS]
 
 

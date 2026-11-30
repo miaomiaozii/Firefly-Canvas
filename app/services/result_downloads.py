@@ -273,7 +273,11 @@ class ResultDownloads:
         if not self.root.exists():
             return None
         for path in self._paths():
-            queue = self.load(path.stem)
+            try:
+                queue = self.load(path.stem)
+            except FileNotFoundError:
+                # Completion can remove the sidecar after enumeration; do not hide corrupt queues.
+                continue
             if queue['project_id'] == project_id and queue['task_id'] == task_id:
                 return queue
         return None

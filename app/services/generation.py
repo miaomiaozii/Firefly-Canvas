@@ -198,7 +198,9 @@ async def wait_for_image_task(client, task_id, provider=None, model='', *, heade
                         reason = image_task_fail_reason(payload)
                         if AGENT_IMAGE_ATTEMPT.get():
                             raise UpstreamImageFailure(reason, uncertain=True)
-                        raise HTTPException(status_code=502, detail=f'生图任务失败：{reason}')
+                        error = HTTPException(status_code=502, detail=f'生图任务失败：{reason}')
+                        error.provider_confirmed_failure = True
+                        raise error
                     # #235: Count consecutive task observations; a transient GET supplies none.
                     unknown_streak = unknown_streak + 1 if status in IMAGE_TASK_UNKNOWN_STATUSES else 0
                     if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
@@ -2523,6 +2525,7 @@ async def generate_fal_queue_image(client, base_url, provider, model, image_refs
     request_id = str(submitted.get('request_id') or submitted.get('requestId') or submitted.get('id') or '').strip()
     if not request_id:
         if extract_image_flexible(submitted):
+            # 部分中转源站同步回结果：直接当完成体处理，不再轮询。
             return _FalQueueResponse(submitted)
         raise _fal_unknown_outcome()
     mark_accepted()
@@ -2570,10 +2573,9 @@ async def poll_fal_image_queue(client, provider, request_id, request_urls, heade
                 elif status >= 300:
                     if AGENT_IMAGE_ATTEMPT.get() and name == 'status':
                         raise response_failure(response, uncertain=True)
-                    error = HTTPException(
-                        status_code=status if name == 'status' else 502,
-                        detail=fal_error_detail(provider.get('name') or provider['id'], stage, response),
-                    )
+                    # fal 查询地址可能带签名；原始响应不能进入端点错误或生成历史。
+                    error = HTTPException(status_code=status if name == 'status' else 502,
+                                          detail=f'fal {stage}失败（HTTP {status}）')
                     error.upstream_status = status
                     raise error
                 else:
@@ -2595,8 +2597,10 @@ async def poll_fal_image_queue(client, provider, request_id, request_urls, heade
                     break
                 if status in {'ERRORED', 'ERROR', 'FAILED', 'CANCELLED'}:
                     logs = ' | '.join(str(item)[:200] for item in (status_payload.get('logs') or [])[:4])
-                    raise HTTPException(status_code=502, detail=f"fal 任务失败（{status}）：{logs or '上游未给出日志'}")
-                # #235: Transient GETs supply no task observation and do not affect the streak.
+                    error = HTTPException(status_code=502, detail=f"fal 任务失败（{status}）：{logs or '上游未给出日志'}")
+                    error.provider_confirmed_failure = True
+                    raise error
+                # #235: Allow a single unknown response; only consecutive provider observations stop polling.
                 unknown_streak = unknown_streak + 1 if status in IMAGE_TASK_UNKNOWN_STATUSES else 0
                 if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
                     raise HTTPException(status_code=502, detail=f'fal 任务不存在或状态未知（request_id={request_id}，连续 {unknown_streak} 次状态查询返回 {status}），请确认请求 ID 后显式重试')
@@ -2768,6 +2772,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             report_progress('receiving', bytes_done=len(content), bytes_total=response_total or len(content))
             return response
         if image_request_mode == 'fal':
+            # 支持 comfly /fal/ 前缀；fal_request.params 来自服务商配置，不硬编码 model/size/quality。
             fal_spec = fal_request_spec(provider, model)
             response = await generate_fal_queue_image(
                 client, base_url, provider, fal_spec['endpoint'] or model, image_refs, fal_spec['params'],

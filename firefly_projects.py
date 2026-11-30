@@ -834,6 +834,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     if isinstance(node, dict):
                         for key in runtime_keys:
                             node.pop(key, None)
+                self._strip_portable_image_history(history)
                 media_index = {"items": {}}
                 for asset_id, record, source_path in media_snapshot:
                     record.pop("path", None)
@@ -861,6 +862,34 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 shutil.rmtree(duplicate_dir, ignore_errors=True)
                 raise
 
+    @staticmethod
+    def _strip_paid_image_runtime(canvas: Dict[str, Any], terminal_ids: Optional[set[str]] = None) -> None:
+        # A portable snapshot does not confer ownership of a paid request. A
+        # local rollback only drops receipts that the live history already settled.
+        for node in canvas.get("nodes") or []:
+            if not isinstance(node, dict) or not isinstance(tasks := node.get("pendingTasks"), list):
+                continue
+            kept = [task for task in tasks if not (
+                isinstance(task, dict) and isinstance(task.get("provider_task"), dict)
+                and task["provider_task"].get("kind") == "image-poll-v1"
+                and (terminal_ids is None or str(task.get("taskId") or "") in terminal_ids)
+            )]
+            if len(kept) == len(tasks):
+                continue
+            if kept:
+                node["pendingTasks"] = kept
+                node["pending"] = sum(max(1, task.get("count", 1)) if isinstance(task, dict)
+                                      and type(task.get("count", 1)) is int else 1 for task in kept)
+            else:
+                for key in ("pendingTasks", "pending", "running", "queued", "_generationBatchApplied", "runStartedAt"):
+                    node.pop(key, None)
+
+    @staticmethod
+    def _strip_portable_image_history(records: list) -> None:
+        for record in records:
+            if isinstance(record, dict) and record.get("type") == "online-image":
+                record.pop("image_poll", None)
+
     def export_fly_to(self, project_id: str, target: Path | str) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         destination = Path(target).expanduser().resolve()
@@ -874,6 +903,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 project_payload = _read_json(directory / "project.json")
                 canvas_payload = _read_json(directory / "canvas.json")
                 history_payload = _read_json(directory / "history.json")
+                self._strip_paid_image_runtime(canvas_payload)
+                self._strip_portable_image_history(history_payload.get("records") or [])
                 media_index = {"items": {}}
                 media_files: List[tuple[str, Path]] = []
                 media_root = (directory / "media").resolve()
@@ -1240,6 +1271,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             source_connections = source_canvas.get("connections") or []
             if not isinstance(source_nodes, list) or not isinstance(source_connections, list):
                 raise ProjectStoreError("Fly 画布节点或连线格式无效")
+            self._strip_paid_image_runtime(source_canvas)
             for node in source_nodes:
                 if not isinstance(node, dict):
                     raise ProjectStoreError("Fly 画布包含无效节点")
@@ -1259,6 +1291,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if not isinstance(history_payload, dict) or not isinstance(history_payload.get("records"), list):
                     raise ProjectStoreError("Fly 生成历史格式无效")
                 source_history = copy.deepcopy(history_payload["records"][-5000:])
+            self._strip_portable_image_history(source_history)
             if self._contains_external_media_reference(source_history):
                 raise ProjectStoreError("Fly 生成历史包含外部媒体引用")
             packaged_media_index: Dict[str, Dict[str, Any]] = {}
@@ -3086,6 +3119,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         task_id: str = "",
         require_pending: bool = False,
         partial: bool = False,
+        append_recovered: bool = False,
     ) -> Dict[str, Any]:
         """Atomically attach generated project originals to a visible node and history.
 
@@ -3160,6 +3194,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             node = next((item for item in nodes if str(item.get("id") or "") == node_id), None)
             if node is not None and str(node.get("type") or "") not in {"image", NODE_TYPE_IMAGE}:
                 raise InvalidMutation("生成结果只能写入图片节点")
+            if node is None and append_recovered:
+                raise InvalidMutation("原结果节点已删除，不能写回取回的图片")
             if node is None:
                 node = {
                     "id": node_id,
@@ -3198,7 +3234,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             for item in prior_record.get("outputs") or []:
                 if isinstance(item, dict):
                     remember_output(item)
-            if (batch_active and batch_applied) or partial:
+            # Manual retrieval adds an occurrence to the latest node, not a replacement generation.
+            if append_recovered or (batch_active and batch_applied) or partial:
                 merged_media = copy.deepcopy(node.get("images") or [])
                 for item in clean_media:
                     output_id = self._valid_output_id(item.get("output_id"))
@@ -3378,6 +3415,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         task_id: str = "",
         require_pending: bool = False,
         partial: bool = False,
+        append_recovered: bool = False,
     ) -> Dict[str, Any]:
         """Backward-compatible image specialization of complete_media_generation."""
         return self.complete_media_generation(
@@ -3389,6 +3427,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             task_id=task_id,
             require_pending=require_pending,
             partial=partial,
+            append_recovered=append_recovered,
         )
 
     def apply_mutations(

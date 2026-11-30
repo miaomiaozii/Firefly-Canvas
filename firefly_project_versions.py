@@ -274,6 +274,13 @@ class ProjectVersionsMixin:
                 canvas = copy.deepcopy(target["canvas"])
                 # Restoring creative content must not reactivate withdrawn historical inputs (#460).
                 preserve_withdrawals(canvas, current)
+                terminal_ids = {
+                    str(record.get("task_id") or record.get("taskId") or "")
+                    for record in self._load_history(project_id)
+                    if record.get("type") == "online-image"
+                    and record.get("status") in {"succeeded", "failed", "timeout", "cancelled"}
+                }
+                self._strip_paid_image_runtime(canvas, terminal_ids)
                 canvas.pop("_recovery", None)
                 canvas["id"] = project_id
                 canvas["project_id"] = project_id
