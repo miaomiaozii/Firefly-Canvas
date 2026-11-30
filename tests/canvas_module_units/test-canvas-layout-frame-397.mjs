@@ -68,6 +68,26 @@ test('ordinary groups without independent image cards retain the original sizes'
     assert.deepEqual(errors, []);
 });
 
+test('Ctrl over an independent image chooses the same drop despite a following frame', () => {
+    const member = {...result, images:[picture('member')]};
+    const peer = {...result, id:'peer', x:250, images:[picture('peer')]};
+    const target = {...sourceCard, x:800, images:[picture('target-1'),picture('target-2')]};
+    for(const frameFirst of [true,false]){
+        for(const chatFrame of [true,false]){
+            const group = {id:'main',type:'smart-group',chatFrame,x:40,y:70,items:['result','peer']};
+            const e = fixture(frameFirst ? [group, member, peer, target] : [target, group, member, peer]);
+            const node = e.node('result');
+            const box = e.rect('main');
+            e.ctx.dragState = {ctrlGroup:true,groupIds:['result'],imageMemberships:[{card:node,frame:e.node('main'),rect:box}]};
+            node.x = 740;
+            assert.ok(e.rect('main').x + e.rect('main').width > 810, 'the live frame overlaps the external card');
+            const outside = e.ctx.ctrlMemberDrop(node, {x:810,y:180});
+            assert.equal(outside[chatFrame ? 'connect' : 'merge']?.id, 'source');
+            assert.deepEqual(fromContext(e.ctx.ctrlMemberDrop(node, {x:box.x+12,y:box.y+50})), {}, 'pointer inside the starting frame');
+        }
+    }
+});
+
 function assertInside(outer, inner) {
     assert.ok(inner.x >= outer.x && inner.y >= outer.y);
     assert.ok(inner.x + inner.width <= outer.x + outer.width);

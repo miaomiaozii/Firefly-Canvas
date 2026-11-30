@@ -15618,13 +15618,13 @@ function mergeImageNodesIntoGroup(sourceId, targetId){
     canvasState.selectedImage = {nodeId:'', index:-1};
     return true;
 }
-function smartGroupTargetForDraggedNode(draggedNode, originalGroups=[]){
+function smartGroupTargetForDraggedNode(draggedNode, originalGroups=[], point=null){
     if(!draggedNode || isIndependentGroupCard(draggedNode, originalGroups)) return null;
     const r = nodeRect(draggedNode);
     // 回到自己的组只算移动；被整体拖动的组也不是另一个落点。
     const excluded = new Set([draggedNode.id, ...(dragState?.groupIds || []), ...originalGroups]);
-    const cx = r.x + r.width / 2;
-    const cy = r.y + r.height / 2;
+    const cx = point?.x ?? (r.x + r.width / 2);
+    const cy = point?.y ?? (r.y + r.height / 2);
     const groups = canvasState.nodes
         .filter(node => isSmartGroupNode(node) && !excluded.has(node.id))
         .map(group => ({group, rect:nodeRect(group)}))
@@ -15633,6 +15633,26 @@ function smartGroupTargetForDraggedNode(draggedNode, originalGroups=[]){
     groups.sort((a, b) => (canvasState.nodes.indexOf(b.group) - canvasState.nodes.indexOf(a.group)));
     const group = groups[0].group;
     return isIndependentGroupCard(group) ? null : group;
+}
+function pointInSmartFrame(point, rect){
+    return point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y && point.y <= rect.y + rect.height;
+}
+function ctrlMemberDrop(node, point){
+    if(!dragState.ctrlGroup || dragState.groupIds.length !== 1) return null;
+    const memberships = dragState.imageMemberships?.filter(({card}) => card.id === node?.id) || [];
+    if(!memberships.length) return null;
+    // #547: use the starting frame; an unsized frame follows its card during the gesture.
+    if(memberships.some(({rect}) => pointInSmartFrame(point, rect))) return {};
+    const frames = memberships.map(({frame}) => frame);
+    const frameIds = frames.map(frame => frame.id);
+    const group = smartGroupTargetForDraggedNode(node, frameIds, point);
+    if(group) return {group};
+    const excluded = [...frameIds, ...frames.flatMap(frame => frame.items || [])];
+    const target = rectOverlapNode(node.id, point.x, point.y, 0, 0, excluded);
+    if(!canAutoConnectDraggedNode(node, target)) return {};
+    const canMerge = (node.images || []).length && (target.images || []).length > 1 &&
+        !isIndependentGroupCard(node) && !isIndependentGroupCard(target);
+    return canMerge ? {merge:target} : {connect:target};
 }
 function addDraggedNodesToSmartGroup(draggedNodes, group){
     if(!isSmartGroupNode(group) || isIndependentGroupCard(group) || (draggedNodes || []).some(node => isIndependentGroupCard(node))) return false;
@@ -16316,9 +16336,11 @@ window.onmousemove = e => {
         setAssetDragOver(false);
     }
     const draggedRect = nodeRect(node);
-    const rawTarget = dragState.ctrlGroup
+    const point = screenToWorld(e);
+    const memberDrop = ctrlMemberDrop(node, point);
+    const rawTarget = memberDrop ? (memberDrop.connect || memberDrop.merge) : dragState.ctrlGroup
         ? ([NODE_TYPE_PROMPT,NODE_TYPE_LOOP].includes(node.type)
-            ? dragConnectTargetFor(node, screenToWorld(e))
+            ? dragConnectTargetFor(node, point)
             : rectOverlapNode(node.id, draggedRect.x, draggedRect.y, draggedRect.width, draggedRect.height, dragState.groupIds))
         : null;
     const target = isSmartGroupNode(rawTarget) ? null : rawTarget;
@@ -16443,23 +16465,25 @@ window.onmouseup = e => {
         const draggedNodes = (dragState.group || []).map(item => canvasState.nodes.find(n => n.id === item.id)).filter(Boolean);
         const originalFrames = new Map();
         const retained = new Set();
-        // #547: containment uses the starting box, not the unsized frame following a card outwards.
+        const point = screenToWorld(e);
+        const memberDrop = ctrlMemberDrop(draggedNode, point);
+        // #547: use start bounds even if this gesture expanded a derived frame.
         const memberships = (dragState.imageMemberships || []).map(entry => {
             const {card, frame, rect} = entry;
             if(!originalFrames.has(card.id)) originalFrames.set(card.id, []);
             originalFrames.get(card.id).push(frame.id);
             const box = nodeRect(card);
-            const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+            const landing = memberDrop ? point : {x:box.x + box.width / 2, y:box.y + box.height / 2};
             const movesWithFrame = dragState.groupIds.includes(frame.id);
-            const stays = movesWithFrame || (cx >= rect.x && cx <= rect.x + rect.width && cy >= rect.y && cy <= rect.y + rect.height);
+            const stays = movesWithFrame || pointInSmartFrame(landing, rect);
             if(stays) retained.add(card.id);
             return {...entry, movesWithFrame, stays};
         });
         const memberDrops = draggedNodes.filter(card => originalFrames.has(card.id) && !retained.has(card.id))
-            .map(card => ({card, target:smartGroupTargetForDraggedNode(card, originalFrames.get(card.id))}));
+            .map(card => ({card, target:memberDrop ? memberDrop.group : smartGroupTargetForDraggedNode(card, originalFrames.get(card.id))}));
         const externalNodes = draggedNodes.filter(node => !originalFrames.has(node.id));
         const externalDrop = draggedNode && !originalFrames.has(draggedNode.id) ? draggedNode : null;
-        const autoTarget = externalDrop && dragState.ctrlGroup ? dragConnectTargetFor(externalDrop, screenToWorld(e)) : null;
+        const autoTarget = externalDrop && dragState.ctrlGroup ? dragConnectTargetFor(externalDrop, point) : null;
         const insertHit = externalDrop?.type === NODE_TYPE_LOOP && dragState.ctrlGroup && (dragState.group || []).length <= 1
             ? insertionConnectionForNode(externalDrop)
             : null;
@@ -16468,13 +16492,20 @@ window.onmouseup = e => {
             ? rectOverlapNode(externalDrop.id, draggedRect.x, draggedRect.y, draggedRect.width, draggedRect.height, dragState.groupIds)
             : null;
         const smartGroupTarget = externalDrop ? smartGroupTargetForDraggedNode(externalDrop) : null;
-        const dropIds = [...draggedNodes, draggedNode, autoTarget, groupTarget, smartGroupTarget,
+        const dropIds = [...draggedNodes, draggedNode, autoTarget, groupTarget, smartGroupTarget, memberDrop?.connect, memberDrop?.merge,
             ...memberships.map(({frame}) => frame), ...memberDrops.map(({target}) => target)].filter(Boolean).map(node => node.id);
         const dropTargets = [...new Map([...smartHumanRelatedTargets(dropIds), ...smartHumanGeometryTargets(dropIds)].map(node => [node.id,node])).values()]
             .filter(node => !dragState.createdIds.includes(node.id));
         const dropEdit = beginSmartNodeInputEdit(dropTargets, ['x','y','w','h','images','title','scale','items']);
+        // Finish a wire before any membership or frame geometry changes enter the undo.
+        const memberConnected = memberDrop?.connect && connectInputNode(draggedNode.id, memberDrop.connect.id);
+        if(memberConnected){
+            restoreDraggedNodePosition();
+            if(canvasState.selectedId === draggedNode.id) canvasState.selectedId = '';
+            contentChanged = true;
+        }
         for(const {card, frame, rect, movesWithFrame, stays} of memberships){
-            if(movesWithFrame) continue;
+            if(memberConnected || movesWithFrame) continue;
             if(!savedSmartNodeSize(frame)) freezeIndependentSmartGroupGeometry(frame, rect);
             if(!stays){
                 frame.items = frame.items.filter(id => id !== card.id);
@@ -16482,8 +16513,9 @@ window.onmouseup = e => {
             }
         }
         for(const {card, target} of memberDrops){
-            if(target && addDraggedNodesToSmartGroup([card], target)) contentChanged = true;
+            if(!memberConnected && target && addDraggedNodesToSmartGroup([card], target)) contentChanged = true;
         }
+        if(memberDrop?.merge && mergeImageNodesIntoGroup(draggedNode.id, memberDrop.merge.id)) contentChanged = true;
         if(
             insertHit &&
             insertLoopNodeIntoConnection(draggedNode, insertHit)
