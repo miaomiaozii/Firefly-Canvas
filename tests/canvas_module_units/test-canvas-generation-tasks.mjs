@@ -2224,6 +2224,50 @@ test('#543: partial paid recovery keeps the remaining query, but an upstream dia
     assert.equal(harness.fetchLog.filter(entry=>entry.options?.method === 'POST').length, 0);
 });
 
+for(const partial of [false, true]) test(`#543 return5: a definitive retrieval failure preserves server detail (${partial ? 'partial' : 'empty'})`, async () => {
+    const {ctx, harness, node} = imageHistoryFixture();
+    const card = bindFailedImageCard(ctx, harness, node);
+    const taskId = 'project_img_original_0';
+    const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
+    const error = partial ? '1/2 已写回画布' : '0/2 已写回画布';
+    const history = {id:'h1', task_id:taskId, result_node_id:node.id, status:'failed',
+        submission_unknown:false, error};
+    const images = partial ? [{url:'/partial.png', kind:'image', output_id:'persisted'}] : [];
+    const resume = globalFunction(ctx, 'resumeSmartPendingTasks');
+    harness.fetchResponder = (requestUrl, options) => {
+        assert.notEqual(options?.method, 'POST');
+        if(requestUrl === `${url}?recover=0`) return fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true}});
+        assert.equal(requestUrl, `${url}?recover=1`);
+        if(!partial){
+            evaluate(ctx, `canvas = {...canvas, revision:8, history:[${JSON.stringify(history)}]}`);
+            resume();
+        }
+        return fakeResponse({data:{status:'failed', error, submission_unknown:false, can_recover:false,
+            recover:{status:'failed', error:'provider failed'}, result:{image_items:images, final_node:{id:node.id, images},
+                result_node_id:node.id, project_revision:8, history_recorded:true, history_record:history}}});
+    };
+    resume();
+    await tick();
+    card().click('[data-image-task-query]');
+    await tick();
+    if(partial){
+        assert.match(card().html, /\/partial\.png/);
+        assert.equal(harness.element('toast').textContent, error);
+    }else{
+        assert.match(card().html, /generation-failed-panel/);
+        evaluate(ctx, `canvas = {...canvas, revision:9, history:[${JSON.stringify(history)}]}`);
+        resume();
+        await tick();
+        assert.match(card().html, /generation-failed-panel/);
+        assert.match(card().html, /0\/2 已写回画布/);
+        assert.match(card().html, /data-image-task-retry="img"/);
+        globalFunction(ctx, 'clearSmartFailedGenerationTasks')(node);
+        assert.doesNotMatch(card().html, /generation-failed-panel/);
+    }
+    assert.doesNotMatch(card().html, /data-image-task-query/);
+    assert.deepEqual(harness.fetchLog.map(entry=>entry.url), [`${url}?recover=0`, `${url}?recover=1`]);
+});
+
 test('#438: 无提交标记时重试持久化失败任务，响应丢失仍可重试同一任务', async () => {
     const failed = {taskId:'project_img_original', error:'provider failed'};
     const node = {id:'img', type:'smart-image', failedGenerationTasks:[failed]};
@@ -2269,8 +2313,11 @@ for(const mode of ['decline', 'confirm', 'status-unavailable']) test(`#543: unkn
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
     const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
     let confirmations = 0;
-    ctx.ffDialog = {ask: async ({message}) => {
+    ctx.ffDialog = {ask: async ({message, confirmText, cancelText, danger}) => {
         assert.equal(message, 'smart.retryUnknownCharge');
+        assert.equal(confirmText, 'smart.retryUnknownConfirm');
+        assert.equal(cancelText, 'common.cancel');
+        assert.equal(danger, true);
         confirmations++;
         return mode === 'confirm';
     }};

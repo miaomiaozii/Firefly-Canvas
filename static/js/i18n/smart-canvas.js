@@ -1167,6 +1167,7 @@
         "smart.recoveredResults": { zh: "已取回 {n} 张生成结果", en: "Recovered {n} generation result(s)" },
         "smart.noRetryableRequest": { zh: "没有可重试的请求，请重新发起生成", en: "No retryable request — please start a new generation" },
         "smart.retryUnknownTitle": { zh: "确认重新生成", en: "Confirm another generation" },
+        "smart.retryUnknownConfirm": { zh: "重新生成，可能再次扣费", en: "Generate again (may charge again)" },
         "smart.retryUnknownCharge": { zh: "上一笔生成结果未知，可能已扣费。请先核对服务商任务；继续会重新提交，可能再次扣费。", en: "The previous generation may already have been charged. Check the provider first. Continuing submits a new request and may charge you again." },
         "smart.retryUnknownChargeRecover": { zh: "上一笔生成结果未知，可能已扣费。可先取消并点击「取回」查询原结果，不会重新计费。继续会重新提交，可能再次扣费。", en: "The previous generation may already have been charged. You can cancel and click Retrieve to check for the original result at no charge. Continuing submits a new request and may charge you again." },
         "smart.recoverSubmitFailed": { zh: "恢复生图提交失败", en: "Failed to recover the image generation submit" },

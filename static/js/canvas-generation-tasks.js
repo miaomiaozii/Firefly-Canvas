@@ -745,8 +745,15 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
                     paid.canRecover = body.can_recover;
                     delete paid.statusUnavailable;
                 }
-                // Partial recovery must adopt the authoritative node/history too, even when the task remains failed.
                 const hasOutputs = result.image_items?.length || result.images?.length || result.final_node?.images?.length;
+                const confirmedFailure = body.status === 'failed' && body.submission_unknown !== true && body.can_recover !== true;
+                // A clicked retrieval is local feedback, even if a canvas update has already dropped the history card.
+                const currentNode = canvasState.nodes.find(item => item.id === nodeId);
+                if(confirmedFailure && !hasOutputs && currentNode && !currentNode.images?.length){
+                    paid.fromHistory = false;
+                    projectImageFailureState(scope, nodeId).set(task.taskId, paid);
+                }
+                // Partial recovery must adopt authoritative outputs even when another candidate failed.
                 if(body.status === 'succeeded' || hasOutputs){
                     const applied = absorbProjectGenerationResult(result, task.taskId);
                     const target = canvasState.nodes.find(item => item.id === nodeId);
@@ -762,7 +769,8 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
                         return;
                     }
                 }
-                paid.error = body.recover?.error || (body.recover?.status === 'running' ? tr('smart.taskStillGenerating') : body.error || tr('smart.errRunFailed'));
+                paid.error = (confirmedFailure && body.error) || body.recover?.error ||
+                    (body.recover?.status === 'running' ? tr('smart.taskStillGenerating') : body.error || tr('smart.errRunFailed'));
                 toast(paid.error.slice(0, 160));
                 return;
             }
@@ -1255,6 +1263,9 @@ async function retryFailedGenerationInner(node, expectedTaskId){
         const confirmed = await window.ffDialog?.ask({
             title: tr('smart.retryUnknownTitle'),
             message: tr(unknownRetry.canRecover ? 'smart.retryUnknownChargeRecover' : 'smart.retryUnknownCharge'),
+            confirmText: tr('smart.retryUnknownConfirm'),
+            cancelText: tr('common.cancel'),
+            danger: true,
         });
         if(confirmed !== true || readProjectId() !== projectId) return;
     }
