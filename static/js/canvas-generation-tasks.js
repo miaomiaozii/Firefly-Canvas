@@ -6,6 +6,8 @@
 let transientSmartCloudLinks = [];
 
 const activeSmartTaskPolls = new Map();
+// Eligibility comes from the task API; keep it outside canvas saves and copies.
+let smartProjectImageFailureScope = {projectId:'', byNode:new Map()};
 
 const smartGenerationNodeRevisions = new Map();
 
@@ -541,28 +543,123 @@ function applyResultReferenceNote(targetNode, result){
     else delete targetNode.reference_note;
 }
 
+function projectImageFailureScope(){
+    const projectId = canvas?.project_id || canvas?.project || canvas?.id || '';
+    // Remote merges replace the canvas object, but must not release a recovery in flight.
+    if(smartProjectImageFailureScope.projectId !== projectId){
+        smartProjectImageFailureScope = {projectId, byNode:new Map()};
+    }
+    return smartProjectImageFailureScope;
+}
+
+function projectImageFailureState(nodeId){
+    const {byNode} = projectImageFailureScope();
+    let tasks = byNode.get(nodeId);
+    if(!tasks) byNode.set(nodeId, tasks = new Map());
+    return tasks;
+}
+
+function smartFailedGenerationTasks(node){
+    const local = Array.isArray(node?.failedGenerationTasks) ? node.failedGenerationTasks : [];
+    const paid = projectImageFailureScope().byNode.get(node?.id);
+    if(!paid?.size) return local;
+    const tasks = new Map(local.map(item => [item.taskId, item]));
+    for(const item of paid.values()){
+        if(!item.checking) tasks.set(item.taskId, item);
+    }
+    return [...tasks.values()];
+}
+
+function resumeSmartProjectImageFailures(){
+    if(canvas?.format !== 'firefly-canvas-v1') return;
+    const scope = projectImageFailureScope();
+    const owners = new Map(canvasState.nodes.map(node => [node.id, node]));
+    for(const record of canvas.history || []){
+        const owner = owners.get(record?.result_node_id);
+        const taskId = smartHistoryTaskId(record);
+        if(!owner || !taskId.startsWith('project_img_')) continue;
+        if(!['failed', 'timeout'].includes(record.status)){
+            scope.byNode.get(owner.id)?.delete(taskId);
+            continue;
+        }
+        if(!record.submission_unknown && !record.bound_image_poll) continue;
+        if(smartPendingTasks(owner).some(item => item.taskId === taskId)) continue;
+        const tasks = projectImageFailureState(owner.id);
+        const previous = tasks.get(taskId);
+        if(previous?.checking || previous?.querying) continue;
+        const revision = canvas.revision;
+        if(previous && previous.revision === revision) continue;
+        // The receipt stays server-owned. Reload only reads status; provider queries require a click.
+        const check = {...previous, taskId, checking:true};
+        tasks.set(taskId, check);
+        void fetch(`${projectImageTaskUrl(taskId)}?recover=0`).then(async response => {
+            if(!response.ok) throw new Error(await response.text());
+            const body = await response.json();
+            if(projectImageFailureScope() !== scope || tasks.get(taskId) !== check) return;
+            if(!['failed', 'timeout'].includes(body.status)) tasks.delete(taskId);
+            else tasks.set(taskId, {taskId, revision, canRecover:body.can_recover === true, error:body.error || record.error});
+            canvasCore.render();
+        }).catch(() => {
+            if(tasks.get(taskId) !== check) return;
+            if(previous) tasks.set(taskId, previous);
+            else tasks.delete(taskId);
+        });
+    }
+}
+
 async function querySmartImageTaskNow(nodeId, localTaskId){
     const node = canvasState.nodes.find(n => n.id === nodeId);
     if(!node) return;
-    const task = smartPendingTasks(node).find(item => item.taskId === localTaskId) || canvasCore.smartRecoverableImageTask(node);
-    if(!task || task.querying) return;
-    const recoverTaskId = task.recoverTaskId || extractUpstreamTaskId(task.error || '');
-    if(!recoverTaskId){
+    const scope = projectImageFailureScope();
+    const paidTasks = scope.byNode.get(nodeId);
+    const paid = paidTasks?.get(localTaskId);
+    if(paid && (paid.canRecover !== true || paid.checking)) return;
+    const task = paid || smartPendingTasks(node).find(item => item.taskId === localTaskId)
+        || canvasCore.smartRecoverableImageTask(node);
+    if(!task || task.taskId !== localTaskId || task.querying) return;
+    const taskUrl = projectImageTaskUrl(task.taskId);
+    const projectTask = taskUrl.startsWith('/api/project-library/');
+    if(paid && !projectTask) return;
+    const recoverTaskId = paid ? '' : (task.recoverTaskId || extractUpstreamTaskId(task.error || ''));
+    if(!paid && !recoverTaskId){
         toast(tr('smart.queryMissingTaskId'));
         return;
     }
     task.querying = true;
-    task.recoverTaskId = recoverTaskId;
     canvasCore.render();
+    let saveOutputs = false;
     try {
         let data;
-        const taskUrl = projectImageTaskUrl(task.taskId || localTaskId);
-        if(taskUrl.startsWith('/api/project-library/')){
-            // #234：项目任务走项目 GET 主动取回（?recover=1），succeeded 成品直接落本项目画布/历史
-            const response = await fetch(taskUrl + (taskUrl.includes('?') ? '&' : '?') + 'recover=1');
+        if(projectTask){
+            const response = await fetch(`${taskUrl}?recover=1`);
             if(!response.ok) throw new Error(await response.text());
             const body = await response.json();
+            if(projectImageFailureScope() !== scope) return;
             const result = body.result || {};
+            if(paid){
+                if(typeof body.can_recover === 'boolean') paid.canRecover = body.can_recover;
+                paid.revision = Math.max(Number(canvas.revision || 0), Number(result.project_revision || 0));
+                // Partial recovery must adopt the authoritative node/history too, even when the task remains failed.
+                const hasOutputs = result.image_items?.length || result.images?.length || result.final_node?.images?.length;
+                if(body.status === 'succeeded' || hasOutputs){
+                    const applied = absorbProjectGenerationResult(result, task.taskId);
+                    const target = canvasState.nodes.find(item => item.id === nodeId);
+                    if(target && !applied?.project_node_applied && hasOutputs){
+                        const outputs = result.image_items?.length ? result.image_items : (result.images?.length ? result.images : result.final_node.images);
+                        finalizeSmartPendingTask(target, task.taskId, resultMediaUrls(outputs));
+                        applyResultReferenceNote(target, result);
+                        saveOutputs = true;
+                    }
+                    if(body.status === 'succeeded'){
+                        paidTasks.delete(task.taskId);
+                        if(target?.failedGenerationTasks) target.failedGenerationTasks = target.failedGenerationTasks.filter(item => item.taskId !== task.taskId);
+                        return;
+                    }
+                }
+                paid.error = body.recover?.error || (body.recover?.status === 'running' ? tr('smart.taskStillGenerating') : body.error || tr('smart.errRunFailed'));
+                toast(paid.error.slice(0, 160));
+                return;
+            }
             data = {
                 status: (body.recover && body.recover.status === 'running') ? 'running' : body.status,
                 images: result.images || [],
@@ -576,13 +673,11 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
         }
         if(data.status === 'succeeded'){
             task.failed = false;
-            task.querying = false;
             finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(data.image_items?.length ? data.image_items : (data.images?.length ? data.images : data)), task.kind || 'image');
             if(data.reference_note) node.reference_note = String(data.reference_note);
             node.recoveredGenerationTasks = (node.recoveredGenerationTasks || []).filter(item => item.taskId !== task.taskId);
             if(!node.recoveredGenerationTasks.length) delete node.recoveredGenerationTasks;
-            canvasCore.render();
-            canvasCore.scheduleSave();
+            saveOutputs = true;
             return;
         }
         if(data.status === 'failed'){
@@ -593,13 +688,18 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
             toast(task.error);
         }
     } catch(e){
+        if(projectImageFailureScope() !== scope) return;
         task.error = e.message || tr('smart.queryFailed');
         toast(task.error.slice(0, 160));
     } finally {
-        const latest = smartPendingTasks(node).find(item => item.taskId === localTaskId);
-        if(latest) latest.querying = false;
-        canvasCore.render();
-        canvasCore.scheduleStateSave();
+        task.querying = false;
+        if(projectImageFailureScope() === scope){
+            const latest = smartPendingTasks(node).find(item => item.taskId === localTaskId);
+            if(latest) latest.querying = false;
+            canvasCore.render();
+            if(saveOutputs) canvasCore.scheduleSave();
+            else if(!paid) canvasCore.scheduleStateSave();
+        }
     }
 }
 
@@ -651,25 +751,24 @@ async function pollSmartCanvasTask(taskId){
             if(task.status === 'failed'){
                 const failureResult = absorbProjectGenerationResult(task.result || {}, taskId);
                 const pendingHistoryRecorded = !failureResult?.history_recorded && failSmartPendingHistoryLog(taskId, task.error || tr('smart.errRunFailed'));
-                const recoverTaskId = task.bound_image_poll || task.submission_unknown ? '' : (task.upstream_task_id || extractUpstreamTaskId(task.error || ''));
+                const paidRecovery = task.bound_image_poll || task.submission_unknown || task.can_recover === true;
+                const recoverTaskId = paidRecovery ? '' : (task.upstream_task_id || extractUpstreamTaskId(task.error || ''));
                 const error = recoverTaskId
                     ? new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id, kind:task.kind || 'image', message:task.error || tr('smart.errRunFailed')})
                     : new Error(task.error || tr('smart.errRunFailed'));
-                // 服务端终态失败：前端必须直接进入 failedGenerationTasks，
-                // 不能按关键词误判成网络错误做 3 轮无效重试（用户反馈的
-                // “失败取回机制不生效”根因之一）。
+                if(paidRecovery) error.canRecover = task.can_recover === true;
+                // 服务商终态不走网络重试，即使错误文案未命中关键词。
                 error.providerFailure = true;
                 if(failureResult?.history_recorded || pendingHistoryRecorded) error.smartGenerationLogged = true;
                 if(failureResult?.project_node_applied) error.projectNodeApplied = true;
                 throw error;
             }
             if(task.status === 'timeout'){
-                // #41：任务级硬超时是终态——按失败处理，立即清理 pending/计时器，
-                // 不再进入 30 分钟轮询超时路径。
                 const timeoutResult = absorbProjectGenerationResult(task.result || {}, taskId);
                 const pendingHistoryRecorded = !timeoutResult?.history_recorded && failSmartPendingHistoryLog(taskId, task.error || tr('smart.errRunTimeout'));
                 const error = new Error(task.error || tr('smart.errRunTimeout'));
                 error.generationTimedOut = true;
+                if(task.bound_image_poll || task.submission_unknown || task.can_recover === true) error.canRecover = task.can_recover === true;
                 error.providerFailure = true;
                 if(timeoutResult?.history_recorded || pendingHistoryRecorded) error.smartGenerationLogged = true;
                 if(timeoutResult?.project_node_applied) error.projectNodeApplied = true;
@@ -891,6 +990,10 @@ async function resumeSmartPendingNode(node, logContext={}){
             const isProviderFailure = e && (e.providerFailure || (e.message && (e.message.includes('failed') || e.message.includes('cancelled') || e.message.includes('timeout') || e.message.includes('sensitive') || e.message.includes('FAILURE'))));
             
             if(isProviderFailure){
+                if(typeof e.canRecover === 'boolean'){
+                    projectImageFailureState(node.id).set(task.taskId, {taskId:task.taskId,
+                        revision:canvas.revision, canRecover:e.canRecover, error:e.message});
+                }
                 // 服务端应用过快照也必须保留失败任务，否则会丢失重试入口。
                 node.failedGenerationTasks = Array.isArray(node.failedGenerationTasks) ? node.failedGenerationTasks : [];
                 if(!node.failedGenerationTasks.some(item => item.taskId === task.taskId)){
@@ -988,7 +1091,7 @@ async function retryFailedGeneration(nodeId){
 }
 
 async function retryFailedGenerationInner(node){
-    const failedTasks = Array.isArray(node.failedGenerationTasks) ? node.failedGenerationTasks.slice() : [];
+    const failedTasks = smartFailedGenerationTasks(node).slice();
     const readProjectId = () => canvas.project_id || canvas.project || canvasCore.canvasId;
     const projectId = readProjectId();
     let durableRetry;
@@ -1020,14 +1123,14 @@ async function retryFailedGenerationInner(node){
                     return;
                 }
                 const payload = task.request_payload;
-                // #348: 取回失败仍可检查原请求是否能重提，但未取回不能视为允许重新计费。
+                // #348: 带上游诊断的任务走原有取回流程，不能把未取回当作允许重新计费。
                 if(task.submission_unknown && isPaidProjectTask){
                     unverifiedPaidTask = true;
                     if(payload?.result_node_id === node.id && payload.prompt){
-                        unknownRetry ||= {url, payload, failedId:failedTask.taskId};
+                        unknownRetry ||= {url, payload, failedId:failedTask.taskId, canRecover:task.can_recover === true};
                     }
                 }else if(isPaidProjectTask){
-                    if(task.status === 'failed' && (!task.upstream_task_id || task.bound_image_poll) && !task.recover){
+                    if(task.status === 'failed' && task.can_recover !== true && (!task.upstream_task_id || task.bound_image_poll) && !task.recover){
                         if(payload?.result_node_id === node.id && payload.prompt){
                             durableRetry ||= {url, payload, failedId:failedTask.taskId};
                         }
@@ -1044,7 +1147,8 @@ async function retryFailedGenerationInner(node){
     if(readProjectId() !== projectId) return;
     if(unknownRetry){
         const confirmed = await window.ffDialog?.ask({
-            title: tr('smart.retryUnknownTitle'), message: tr('smart.retryUnknownCharge'),
+            title: tr('smart.retryUnknownTitle'),
+            message: tr(unknownRetry.canRecover ? 'smart.retryUnknownChargeRecover' : 'smart.retryUnknownCharge'),
         });
         if(confirmed !== true || readProjectId() !== projectId) return;
     }
@@ -1149,6 +1253,7 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
 }
 
 function resumeSmartPendingTasks(){
+    resumeSmartProjectImageFailures();
     canvasState.nodes.filter(node => smartGenerationSubmissions(node).length).forEach(node => {
         smartGenerationSubmissions(node).forEach(submission => {
             void resumeSmartGenerationSubmission(node, submission);

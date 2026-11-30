@@ -109,7 +109,7 @@ def test_bound_fal_query_failure_requires_ack_and_keeps_manual_get(tmp_path, mon
         task = h.get(h.task_url + '?recover=1')
         assert task['status'] == 'succeeded', task
         assert len(task['result']['image_items']) == 1
-        assert h.calls[count:] == [RESULT], h.calls
+        assert h.calls[count:] == [STATUS, RESULT], h.calls
     finally:
         h.close()
         assert h.calls.count(SUBMIT) == 1, h.calls
@@ -155,6 +155,8 @@ def test_fal_token_stays_private_then_is_deleted(tmp_path, monkeypatch):
         with zipfile.ZipFile(io.BytesIO(package.content)) as archive:
             assert all(not any(t in archive.read(name) for t in tokens) for name in archive.namelist())
         assert h.wait_terminal()['status'] == 'succeeded'
+        h.forget_worker()
+        h.store.flush(h.project)
         assert all(not any(t in p.read_bytes() for t in tokens) for p in Path(h.root).rglob('*') if p.is_file())
     finally:
         h.close()

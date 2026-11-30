@@ -1734,7 +1734,7 @@ for (const scenario of ['no outputs', 'cancelled', 'http error', 'network error'
     const node = {id:'branch', type:'smart-image', images:[], failedGenerationTasks:failures};
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
-    for(const name of ['nodeBodyHtml', 'failedGenerationBodyHtml']){
+    for(const name of ['nodeBodyHtml', 'failedGenerationBodyHtml', 'projectImageRecoveryButtonHtml']){
         const start = source.indexOf(`function ${name}(`);
         const end = source.indexOf('\n}', start) + 2;
         assert.ok(start >= 0 && end > start);
@@ -1764,6 +1764,151 @@ for (const scenario of ['no outputs', 'cancelled', 'http error', 'network error'
     assert.equal(node._retryInFlight, false);
     assert.equal(harness.fetchLog.length, 1);
     assert.ok(harness.fetchLog.every(entry => !entry.options || !entry.options.method || entry.options.method === 'GET'), 'no POST without a submission');
+});
+
+function bindFailedImageCard(ctx, harness, node){
+    const source = readFileSync('static/js/smart-canvas.js', 'utf8');
+    loadHostFunctions(ctx, source, ['nodeBodyHtml', 'failedGenerationBodyHtml', 'smartRecoverableImageTask',
+        'projectImageRecoveryButtonHtml', 'imageTaskRecoverBodyHtml', 'bindNodeEvents']);
+    const el = harness.makeElement();
+    el.dataset.id = node.id;
+    Object.assign(ctx, {
+        isSmartAgentTaskNode:()=>false, isSmartConversationNode:()=>false, isSmartAgentNode:()=>false,
+        isSmartGroupNode:()=>false, isSmartImageNode:()=>true, promptNodeFlowView:{},
+        imageForDisplay:image=>image, escapeHtml:String, escapeAttr:String, ico:()=>'',
+        mediaKindForItem:image=>image.kind, singleMediaHtml:image=>image.url,
+        imageNameBadgeHtml:()=>'', imageResolutionBadgeHtml:()=>'', imageMarkButtonHtml:()=>'',
+        world:{querySelectorAll:selector=>selector === '.image-node' ? [el] : []},
+    });
+    const render = globalFunction(ctx, 'nodeBodyHtml');
+    const bind = globalFunction(ctx, 'bindNodeEvents');
+    return () => {
+        const html = render(node, {width:100, height:100});
+        const buttons = [...html.matchAll(/<button\b[^>]*>/g)].map(([tag]) => {
+            const button = harness.makeElement('button');
+            for(const [,name,value] of tag.matchAll(/data-([\w-]+)="([^"]*)"/g)){
+                button.dataset[name.replace(/-([a-z])/g, (_, c)=>c.toUpperCase())] = value;
+            }
+            button.disabled = /\bdisabled\b/.test(tag);
+            return button;
+        });
+        el.querySelectorAll = selector => {
+            const match = /^\[data-([\w-]+)\]$/.exec(selector);
+            if(!match) return [];
+            const key = match[1].replace(/-([a-z])/g, (_, c)=>c.toUpperCase());
+            return buttons.filter(button => key in button.dataset);
+        };
+        bind();
+        const click = selector => {
+            const button = el.querySelectorAll(selector)[0];
+            assert.ok(button && !button.disabled, selector);
+            button.dispatchEvent({type:'click', preventDefault(){}, stopPropagation(){}});
+        };
+        return {html, click};
+    };
+}
+
+for(const mode of ['poll', 'reload', 'dispatching']) test(`#543 return2: ${mode} manual image recovery`, async () => {
+    const taskId = 'project_img_original';
+    const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
+    const reload = mode === 'reload';
+    const canRecover = mode !== 'dispatching';
+    const node = {id:'img', type:'smart-image', images:[]};
+    if(!reload) node.pendingTasks = [{taskId, kind:'image', count:1}];
+    const history = {id:'h1', task_id:taskId, result_node_id:node.id, status:'failed', type:'online-image',
+        bound_image_poll:true, submission_unknown:true, error:'paid, result unknown'};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history:reload ? [history] : []}});
+    const card = bindFailedImageCard(ctx, harness, node);
+    const confirmations = [];
+    ctx.ffDialog = {ask:async ({message}) => { confirmations.push(message); return false; }};
+    const failed = {status:'failed', error:history.error, bound_image_poll:true, submission_unknown:true,
+        can_recover:canRecover, request_payload:{prompt:'original', result_node_id:node.id}, result:{
+            history_recorded:true, history_record:history, result_node_id:node.id,
+            final_node:{id:node.id, images:[]}, project_revision:7,
+        }};
+    const output = {url:'/archived.png', output_id:'out-1', kind:'image'};
+    let queries = 0;
+    harness.fetchResponder = (requestUrl, options) => {
+        assert.notEqual(options?.method, 'POST');
+        if(requestUrl === url || requestUrl === `${url}?recover=0`) return fakeResponse({data:failed});
+        assert.equal(requestUrl, `${url}?recover=1`);
+        if(++queries === 1) return fakeResponse({data:{...failed, recover:{status:'running'}}});
+        return fakeResponse({data:{status:'succeeded', can_recover:false, result:{
+            ...failed.result, history_record:{...history, status:'succeeded'}, project_revision:8,
+            final_node:{id:node.id, images:[output]}, image_items:[output],
+        }}});
+    };
+    if(reload){
+        globalFunction(ctx, 'resumeSmartPendingTasks')();
+        await tick();
+        assert.deepEqual(harness.fetchLog.map(entry=>entry.url), [`${url}?recover=0`]);
+    }else{
+        const settled = globalFunction(ctx, 'resumeSmartPendingNode')(node);
+        harness.advanceTimers();
+        await settled;
+        assert.equal(harness.fetchLog.length, 1);
+    }
+    assert.match(card().html, /generation-failed-panel/);
+    assert.match(card().html, /paid, result unknown/);
+    assert.equal(card().html.includes('data-image-task-query'), canRecover);
+    assert.equal(queries, 0, 'poll and reload must not query previously paid results');
+    if(canRecover){
+        card().click('[data-image-task-retry]');
+        await tick();
+        assert.deepEqual(confirmations, ['smart.retryUnknownChargeRecover']);
+        confirmations.length = 0;
+        const failedCard = card();
+        failedCard.click('[data-image-task-query]');
+        // The journal replaces the canvas object when applying a server broadcast.
+        evaluate(ctx, 'canvas = {...canvas}');
+        failedCard.click('[data-image-task-query]');
+        await tick();
+        assert.equal(queries, 1, 'double click emits one recovery GET');
+        assert.equal(node.images.length, 0, 'running is not a completed result');
+        assert.equal(harness.element('toast').textContent, 'smart.taskStillGenerating');
+        card().click('[data-image-task-query]');
+        await tick();
+        assert.equal(queries, 2);
+        assert.deepEqual(fromContext(node.images), [output]);
+        assert.ok(!node.failedGenerationTasks?.length, 'paid result replaces the failure state');
+    }
+    assert.deepEqual(confirmations, [], 'manual query must not open paid confirmation');
+    assert.equal(harness.fetchLog.filter(entry=>entry.options?.method === 'POST').length, 0);
+});
+
+test('#543: partial paid recovery keeps the remaining query, but an upstream diagnostic cannot grant it', async () => {
+    const taskId = 'project_img_batch';
+    const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
+    const node = {id:'img', type:'smart-image', images:[], pendingTasks:[{taskId, kind:'image', count:2}]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const card = bindFailedImageCard(ctx, harness, node);
+    const image = {url:'/partial.png', kind:'image', output_id:'partial'};
+    const failed = {status:'failed', bound_image_poll:true, submission_unknown:true, can_recover:true,
+        error:'task_id=upstream-diagnostic'};
+    const result = {history_recorded:true, result_node_id:node.id, project_revision:8,
+        final_node:{id:node.id, images:[image]}, image_items:[image]};
+    let queries = 0;
+    harness.fetchResponder = (requestUrl, options) => {
+        assert.notEqual(options?.method, 'POST');
+        if(requestUrl === url) return fakeResponse({data:failed});
+        assert.equal(requestUrl, `${url}?recover=1`);
+        return fakeResponse({data:{...failed, result, can_recover:++queries === 1,
+            upstream_task_id:'upstream-diagnostic'}});
+    };
+    const settled = globalFunction(ctx, 'resumeSmartPendingNode')(node);
+    harness.advanceTimers();
+    await settled;
+    card().click('[data-image-task-query]');
+    await tick();
+    assert.deepEqual(fromContext(node.images), [image]);
+    assert.match(card().html, /\/partial\.png/);
+    card().click('[data-image-task-query]');
+    await tick();
+    assert.deepEqual(fromContext(node.images), [image], 'canonical partial output is not duplicated');
+    assert.doesNotMatch(card().html, /data-image-task-query/);
+    assert.equal(queries, 2);
+    assert.equal(harness.fetchLog.filter(entry=>entry.options?.method === 'POST').length, 0);
 });
 
 test('#438: 无提交标记时重试持久化失败任务，响应丢失仍可重试同一任务', async () => {

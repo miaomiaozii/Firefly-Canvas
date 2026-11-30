@@ -518,7 +518,7 @@ def test_ordinary_accepted_task_keeps_runtime_profile_for_get_only_poll(runtime,
     runtime['ContextVar'] = ContextVar
     load_soon_runtime_ast(BASE / 'app/services/providers.py', {'_AGENT_BATCH_QUOTA_AUTH', 'api_headers'}, runtime)
     load_soon_runtime_ast(BASE / 'app/services/generation.py', {'IMAGE_POLL_RECEIPT', 'image_task_url_for_provider',
-         'fetch_image_task_payload', 'wait_for_image_task'}, runtime)
+         'fetch_image_task_payload', 'image_query_outcome', 'wait_for_image_task'}, runtime)
     load_soon_runtime_ast(BASE / 'app/core.py', {'image_task_data', 'image_task_status', 'httpx_request_with_transient_retries',
          'IMAGE_TASK_SUCCESS_STATUSES', 'IMAGE_TASK_FAILED_STATUSES', 'IMAGE_TASK_UNKNOWN_STATUSES',
          'IMAGE_TASK_UNKNOWN_TERMINAL_AFTER'}, runtime)
