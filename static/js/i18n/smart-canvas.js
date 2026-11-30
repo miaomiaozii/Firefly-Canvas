@@ -806,6 +806,7 @@
         "smart.groupToolbarDownload": { zh: "批量下载", en: "Download all" },
         "smart.groupToolbarUngroup": { zh: "解散分组", en: "Ungroup" },
         "smart.groupArranged": { zh: "已整理分组", en: "Group arranged" },
+        "smart.groupArrangedAbsorbed": { zh: "已将 {n} 张图片收进分组；原图卡的提示词和生成设置不保留，可撤销。", en: "{n} images moved into the group. The original cards’ prompts and generation settings were not kept. You can undo this." },
         "smart.groupNothingToArrange": { zh: "分组内没有可整理的节点", en: "Nothing to arrange in this group" },
         "smart.groupNoImages": { zh: "分组内没有图片", en: "No images in this group" },
         "smart.groupNeedsTwoImages": { zh: "分组至少需要 2 张图片才能宫格拼接", en: "A grid merge needs at least 2 images in the group" },

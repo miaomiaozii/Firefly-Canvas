@@ -1241,9 +1241,13 @@ function isSmartGroupCompactMember(node){
 function isLayoutFrameOrMember(node){
     return Boolean(isSmartLayoutFrame(node) || layoutFrameContainingNode(node?.id));
 }
-// 旧组会吸收图片、压缩成员或合并分组；这些操作不适用于排版框及其独立卡片（#397）。
+// #397 / #547: neither a frame nor its cards may be folded into a thumbnail group.
+function isIndependentGroupCard(node){
+    return isLayoutFrameOrMember(node) || canvasState.nodes.some(group =>
+        isSmartGroupNode(group) && group.chatFrame && (group === node || (Array.isArray(group.items) && group.items.includes(node?.id))));
+}
 function isSmartGroupableNode(node){
-    return Boolean(node && !isLayoutFrameOrMember(node)
+    return Boolean(node && !isIndependentGroupCard(node)
         && (isSmartImageNode(node) || node.type === NODE_TYPE_PROMPT || node.type === NODE_TYPE_LOOP || isSmartGroupNode(node)));
 }
 // 分组当前缩放比例（1=原始）。分组就像“画布中的画布”：缩放分组时组内所有成员（含提示词）整体等比缩放+
@@ -1257,25 +1261,23 @@ function scaleSmartGroupMemberToZoom(group, member, zoom){
     member.h = Math.max(40, Math.round((Number(r.height) || 0) * zoom));
     if(isSmartImageNode(member)) member.scale = 1;
 }
-// 把指向 fromId 的连线/输入引用改接到 toId（吸收图片入组后保留“来源 → 分组”的连线），并去重去自环。
-// 把一张图片节点的图片吸收进分组（收进卡片内的缩略图网格），然后删除该图片节点。
 function absorbImageNodeIntoSmartGroup(group, child){
+    if(isIndependentGroupCard(group) || !isSmartGroupableNode(child)) return 0;
     const add = (child.images || []).map(img => stripImageGenerationMeta({...img}));
-    if(!add.length) return false;
+    if(!add.length) return 0;
     group.images = [...(group.images || []), ...add];
     // 清掉显式尺寸，让缩略图网格按图片数自动整理排列（“放入图片自动整理”）。
     delete group.w; delete group.h;
     rerouteSmartConnections(child.id, group.id);
     canvasState.nodes = canvasState.nodes.filter(n => n.id !== child.id); if(canvas) canvas.nodes = canvasState.nodes;
     canvasState.nodes.forEach(g => { if(isSmartGroupNode(g) && Array.isArray(g.items)) g.items = g.items.filter(id => id !== child.id); });
-    return true;
+    return add.length;
 }
 function addNodeToSmartGroup(group, child){
-    if(!isSmartGroupNode(group) || isSmartLayoutFrame(group) || !isSmartGroupableNode(child) || child.id === group.id) return false;
+    if(!isSmartGroupNode(group) || isIndependentGroupCard(group) || !isSmartGroupableNode(child) || child.id === group.id) return false;
     const items = Array.isArray(group.items) ? group.items.slice() : [];
     const zoom = smartGroupZoom(group);
     if(isSmartGroupNode(child)){
-        // 把一个分组拖进另一个分组：吸收它的图片到本组网格，把它的非图片成员并入本组，然后删除被拖分组本体。
         const mergedImages = (child.images || []).map(img => stripImageGenerationMeta({...img}));
         group.images = [...(group.images || []), ...mergedImages];
         if(mergedImages.length){ delete group.w; delete group.h; }
@@ -1292,9 +1294,7 @@ function addNodeToSmartGroup(group, child){
         canvasState.nodes.forEach(g => { if(isSmartGroupNode(g) && Array.isArray(g.items)) g.items = g.items.filter(id => id !== child.id); });
         return true;
     }
-    // 图片节点：收进卡片内的缩略图网格（不再作为画布上的独立节点）。
-    if(isSmartImageNode(child)) return absorbImageNodeIntoSmartGroup(group, child);
-    // 提示词 / 循环：仍作为画布上的成员节点。其余类型（agent/conversation/local-edit/agent-task）拒绝进组。
+    if(isSmartImageNode(child)) return absorbImageNodeIntoSmartGroup(group, child) > 0;
     if(child.type !== NODE_TYPE_PROMPT && child.type !== NODE_TYPE_LOOP) return false;
     if(items.includes(child.id)) return false;
     group.items = [...items, child.id];
@@ -1318,6 +1318,7 @@ function smartGroupImageRefs(group){
         const item = imageForDisplay(img);
         if(item?.url) refs.push({nodeId:group.id, index, source:img, item});
     });
+    if(group.chatFrame) return refs;
     const members = smartGroupMembers(group)
         .filter(isSmartImageNode)
         .slice()
@@ -6874,24 +6875,6 @@ function migrateSmartBatchSizes(){
     });
     return changed;
 }
-// 迁移旧数据：早期把图片节点作为成员（items[]）放进分组的画布，统一把这些图片吸收进 group.images，
-// 让它们显示为卡片内的缩略图网格（新模型）。一次性、幂等。
-function migrateSmartGroupImageMembers(){
-    let changed = false;
-    canvasState.nodes.filter(isSmartGroupNode).forEach(group => {
-        // #469：排版框必须保留独立生图卡及提示词连线，不能按旧缩略图组吸收。
-        if(isSmartLayoutFrame(group)) return;
-        const imageMemberIds = (Array.isArray(group.items) ? group.items : [])
-            .map(id => canvasState.nodes.find(n => n.id === id))
-            .filter(m => m && isSmartImageNode(m) && (m.images || []).some(img => img?.url))
-            .map(m => m.id);
-        imageMemberIds.forEach(id => {
-            const member = canvasState.nodes.find(n => n.id === id);
-            if(member && absorbImageNodeIntoSmartGroup(group, member)) changed = true;
-        });
-    });
-    return changed;
-}
 let canvasRecoveryBlocked = false;
 
 function smartRecoveryLabel(file){
@@ -7033,7 +7016,6 @@ async function loadCanvas(){
         canvasState.nodes = (Array.isArray(canvas.nodes) ? canvas.nodes : []).map(hydrateProjectMediaReferences).map(normalizeLegacySmartNode).filter(Boolean);
         canvas.history = sortSmartHistoryLogs(hydrateProjectMediaReferences(canvas.history || []));
         migrateSmartBatchSizes();
-        migrateSmartGroupImageMembers();
         canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
         canvasState.nodes.forEach(n => {
             const pendingTasks = smartPendingTasks(n);
@@ -9248,7 +9230,7 @@ function smartGroupBodyHtml(node){
     }
     return `<div class="smart-group-card">
         <div class="smart-group-summary"><svg class="ico" aria-hidden="true"><use href="#i-group"/></svg><span>${escapeHtml(summary)}</span></div>
-        ${members.length ? '' : `<div class="smart-group-empty"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span>${escapeHtml(tr('smart.groupDropHint'))}</span></div>`}
+        ${members.length || node.chatFrame ? '' : `<div class="smart-group-empty"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span>${escapeHtml(tr('smart.groupDropHint'))}</span></div>`}
     </div>`;
 }
 function localEditOriginalItem(node){
@@ -10013,7 +9995,7 @@ function smartGroupToolbarHtml(node){
     const hasContent = (node.images || []).some(img => img?.url) || smartGroupMembers(node).length > 0;
     const imageCount = (node.images || []).filter(img => img?.url).length;
     const actions = [
-        {key:'arrange', icon:'layout-grid', label:tr('smart.groupToolbarArrange'), enabled:hasContent},
+        {key:'arrange', icon:'layout-grid', label:tr('smart.groupToolbarArrange'), enabled:hasContent && !node.chatFrame},
         {key:'preview', icon:'eye', label:tr('smart.modePreview'), enabled:imageCount > 0},
         {key:'grid', icon:'grid-3x3', label:tr('smart.nodeToolbarGridJoin'), enabled:imageCount > 1},
         {key:'download', icon:'download', label:tr('smart.groupToolbarDownload'), enabled:imageCount > 0},
@@ -10031,8 +10013,20 @@ function runSmartGroupToolbarAction(nodeId, action){
     canvasState.selectedIds = [];
     canvasState.selectedImage = {nodeId:'', index:-1};
     if(action === 'arrange'){
-        if(arrangeSmartGroupMembers(group)){ render(); toast(tr('smart.groupArranged')); }
-        else toast(tr('smart.groupNothingToArrange'));
+        if(group.chatFrame) return;
+        const members = smartGroupMembers(group);
+        if(!members.length && !smartGroupImageRefs(group).length){
+            toast(tr('smart.groupNothingToArrange'));
+            return;
+        }
+        // #547: only the explicit toolbar action may migrate old cards, in the same undo as layout.
+        pushUndo();
+        const count = members.reduce((total, node) => total + (isSmartImageNode(node)
+            && (node.images || []).some(img => img?.url) ? absorbImageNodeIntoSmartGroup(group, node) : 0), 0);
+        arrangeSmartGroupMembers(group, {skipUndo:true});
+        render();
+        scheduleSave();
+        toast(count ? trf('smart.groupArrangedAbsorbed', {n:count}) : tr('smart.groupArranged'));
         return;
     }
     if(action === 'ungroup'){ ungroupNode(nodeId); return; }
@@ -15573,7 +15567,7 @@ function ungroupNode(groupId){
 function mergeImageNodesIntoGroup(sourceId, targetId){
     const source = canvasState.nodes.find(n => n.id === sourceId);
     const target = canvasState.nodes.find(n => n.id === targetId);
-    if(!source || !target || source.id === target.id || isLayoutFrameOrMember(source) || isLayoutFrameOrMember(target)) return false;
+    if(!source || !target || source.id === target.id || isIndependentGroupCard(source) || isIndependentGroupCard(target)) return false;
     if(!(source.images || []).length || !(target.images || []).length) return false;
     const sourceImages = (source.images || []).map(img => stripImageGenerationMeta({...img}));
     target.images = [...(target.images || []).map(img => stripImageGenerationMeta(img)), ...sourceImages];
@@ -15589,8 +15583,7 @@ function mergeImageNodesIntoGroup(sourceId, targetId){
     return true;
 }
 function smartGroupTargetForDraggedNode(draggedNode){
-    // 允许把一个分组拖进另一个分组（拖来的分组的成员会作为输入并入目标分组）。自身/被拖分组及其成员已在 excluded 中排除。
-    if(!draggedNode || isLayoutFrameOrMember(draggedNode)) return null;
+    if(!draggedNode || isIndependentGroupCard(draggedNode)) return null;
     const r = nodeRect(draggedNode);
     const excluded = new Set([draggedNode.id, ...(dragState?.groupIds || [])]);
     const cx = r.x + r.width / 2;
@@ -15602,11 +15595,10 @@ function smartGroupTargetForDraggedNode(draggedNode){
     if(!groups.length) return null;
     groups.sort((a, b) => (canvasState.nodes.indexOf(b.group) - canvasState.nodes.indexOf(a.group)));
     const group = groups[0].group;
-    return isSmartLayoutFrame(group) ? null : group;
+    return isIndependentGroupCard(group) ? null : group;
 }
-// 把一个或多个被拖动的节点批量加入目标分组（支持多选拖入）。入组后只整理一次并选中目标分组。
 function addDraggedNodesToSmartGroup(draggedNodes, group){
-    if(!isSmartGroupNode(group) || isSmartLayoutFrame(group) || (draggedNodes || []).some(isLayoutFrameOrMember)) return false;
+    if(!isSmartGroupNode(group) || isIndependentGroupCard(group) || (draggedNodes || []).some(isIndependentGroupCard)) return false;
     const list = (draggedNodes || []).filter(n => n && n.id !== group.id);
     if(!list.length) return false;
     // #148: 过滤掉不能进组的节点类型（agent/conversation/local-edit/agent-task），并 toast 提示。
@@ -15652,7 +15644,7 @@ function openCreateMenu(event, options={}){
     const refFrameCard = createMenu.querySelector('[data-create-type="ref-frame"]');
     if(refFrameCard){
         const refGroup = options.groupId ? canvasState.nodes.find(n => n.id === options.groupId) : null;
-        const isRefGroup = isSmartGroupNode(refGroup) && !isSmartLayoutFrame(refGroup);
+        const isRefGroup = isSmartGroupNode(refGroup);
         refFrameCard.hidden = !isRefGroup;
         if(isRefGroup){
             const refTitleEl = refFrameCard.querySelector('.create-card-title');

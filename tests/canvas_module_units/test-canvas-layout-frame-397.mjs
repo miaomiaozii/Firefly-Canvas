@@ -126,8 +126,8 @@ test('upload onto a frame creates a separate card, and removing the frame retain
     assert.deepEqual(e.links(), links);
 });
 
-test('legacy smart groups and chatFrames still render thumbnails and absorb dropped images', () => {
-    for(const marker of [{}, {chatFrame:true}, {chatFrame:true, layoutFrame:true}, {layoutFrame:'true'}]) {
+test('ordinary legacy smart groups still render thumbnails and absorb dropped images', () => {
+    for(const marker of [{}, {layoutFrame:'true'}]) {
         const legacy = {...frame, ...marker, items:['result','prompt']};
         if(!Object.hasOwn(marker,'layoutFrame')) delete legacy.layoutFrame;
         const links = [edge('prompt','result'), edge('source','result')];
@@ -146,6 +146,38 @@ test('legacy smart groups and chatFrames still render thumbnails and absorb drop
         assert.equal(e.node('main').images[0].asset_id, 'source');
         assert.deepEqual(e.links(), [links[0], edge('main','result')]);
         assert.equal(e.node('main').chatFrame, marker.chatFrame);
+    }
+});
+
+test('chat frames keep owned thumbnails but never absorb or merge independently saved cards', () => {
+    for(const marker of [{chatFrame:true}, {chatFrame:true, layoutFrame:true}]) {
+        const {layoutFrame, ...chat} = {...frame, ...marker};
+        if(Object.hasOwn(marker, 'layoutFrame')) chat.layoutFrame = layoutFrame;
+        const ordinary = {...frame, id:'ordinary', layoutFrame:false, items:[]};
+        const links = [edge('prompt','result'), edge('source','result')];
+        const e = fixture([{...chat, images:[picture('owned')]}, {...result, images:[picture()]}, prompt, sourceCard, ordinary], links);
+        const group = e.node('main'), source = e.node('source'), member = e.node('result');
+        const before = e.stored();
+        assert.match(e.html().main, /owned\.png/);
+        assert.doesNotMatch(e.html().main, /result\.png/);
+        assert.match(e.html().main, /data-smart-group-action="preview"/);
+        assert.equal(e.ctx.addNodeToSmartGroup(group, source), false);
+        assert.equal(e.ctx.addDraggedNodesToSmartGroup([source], group), false);
+        assert.equal(e.ctx.addNodeToSmartGroup(e.node('ordinary'), group), false);
+        assert.equal(e.ctx.addNodeToSmartGroup(e.node('ordinary'), member), false);
+        assert.equal(e.ctx.mergeImageNodesIntoGroup(group.id, source.id), false);
+        e.ctx.runSmartGroupToolbarAction(group.id, 'arrange');
+        assert.deepEqual(e.stored(), before);
+        assert.deepEqual(e.links(), links);
+        group.images = [];
+        assert.doesNotMatch(e.html().main, /smart-group-single-thumb|smart-group-thumb-grid/);
+        e.ctx.undoSuppressed = false;
+        const incoming = e.ctx.appendImagesToSmartNode([picture('drop')], group.id, {skipUndo:true});
+        assert.equal(e.node(incoming.id), incoming);
+        assert.equal(incoming.images[0].asset_id, 'drop');
+        assert.deepEqual(fromContext(group.items), chat.items);
+        assert.equal(group.images.length, 0);
+        assert.deepEqual(e.links(), links);
     }
 });
 
@@ -180,7 +212,12 @@ test('layout frame and cards can be moved without nesting, absorbing, rearrangin
     assert.equal(ctx.isSmartRunnableNode(f), false);
     assert.equal(ctx.connectInputNode(f.id, s.id), false);
     assert.equal(ctx.connectInputNode(s.id, f.id), false);
-    assert.equal(ctx.toggleGroupRefFrame(f.id), false);
-    assert.deepEqual(e.stored(), before);
+    assert.equal(ctx.toggleGroupRefFrame(f.id), true);
+    assert.equal(f.refFrame, true);
+    assert.equal(ctx.isSmartLayoutFrame(f), true);
+    assert.deepEqual(e.stored(), before.map(n => n.id === f.id ? {...n, refFrame:true, userTouchedAt:1234} : n));
+    assert.equal(ctx.toggleGroupRefFrame(f.id), true);
+    assert.equal(f.refFrame, false);
+    assert.equal(ctx.isSmartLayoutFrame(f), true);
     assert.deepEqual(e.links(), links);
 });

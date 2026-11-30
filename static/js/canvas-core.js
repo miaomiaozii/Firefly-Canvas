@@ -102,7 +102,7 @@ function isSmartGroupNode(node){
 }
 
 function isSmartLayoutFrame(node){
-    return isSmartGroupNode(node) && node.layoutFrame === true && !node.chatFrame && !node.refFrame;
+    return isSmartGroupNode(node) && node.layoutFrame === true && !node.chatFrame;
 }
 
 function layoutFrameContainingNode(nodeId){

@@ -143,7 +143,7 @@ test('layout frames retain independently sized cards, even when a card matches o
         {id:'card',type:'smart-image',x:88,y:99,w:313,h:325,_batchTotal:4,pending:4,images:[]}]);
     const before=e.stored();
     assert.equal(e.ctx.migrateSmartBatchSizes(),false);
-    assert.equal(e.ctx.migrateSmartGroupImageMembers(),false);
+    assert.equal(e.ctx.arrangeSmartGroupMembers(e.node('frame')),false);
     assert.deepEqual(e.stored(),before);
     const rect=e.ctx.imageLayout([],1,e.node('card'));
     assert.deepEqual([rect.width,rect.height],[313,325]);

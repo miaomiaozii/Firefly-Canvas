@@ -34,7 +34,7 @@ function fixture(initial = seed()) {
     const e = editor([]);
     loadModules(e.ctx, ['canvas-node-ops.js', 'canvas-agent-tui.js']);
     evaluate(e.ctx, mediaConstants);
-    // Exercise real load/migrate/complete/save code; DOM, background polling and HTTP are unit seams.
+    // Keep the production load, Arrange, undo and save handlers under test.
     Object.assign(e.ctx, {
         canvasId:'unit-469', sourceProjectId:'unit-469', canvasLoadReady:false, smartTitleText:null,
         conversationCanvasLastAcceptedRevision:0, smartNodeRunTokens:new Map(), smartCascadeRuns:new Map(),
@@ -101,8 +101,8 @@ test('explicit layout frame migration is an idempotent no-op for generated cards
     await e.load();
     e.complete();
     const before = e.snapshot();
-    assert.equal(e.ctx.migrateSmartGroupImageMembers(), false);
-    assert.equal(e.ctx.migrateSmartGroupImageMembers(), false);
+    e.ctx.runSmartGroupToolbarAction('main','arrange');
+    e.ctx.runSmartGroupToolbarAction('main','arrange');
     assertIndependent(e.snapshot(), before);
 });
 
@@ -141,26 +141,74 @@ test('incremental save and fresh reopen preserve layout cards, images, geometry 
     assertIndependent(again.snapshot(), edited);
 });
 
-test('legacy thumbnail-group migration still absorbs images, reroutes edges and remains idempotent', () => {
-    for(const marker of [{}, {layoutFrame:false}, {layoutFrame:'true'}, {chatFrame:true},
-        {layoutFrame:true, chatFrame:true}, {layoutFrame:true, refFrame:true}]) {
-        const e = editor([
-            {id:'legacy', type:'smart-group', ...marker, items:['prompt','result'], w:810, h:380},
+test('opening and unrelated save preserve chat, reference and ordinary legacy frame members', async () => {
+    for(const marker of [{chatFrame:true}, {layoutFrame:true, chatFrame:true}, {layoutFrame:true, refFrame:true}, {refFrame:true}, {}]) {
+        const original = seed();
+        const group = original.nodes.find(node => node.id === 'main');
+        delete group.layoutFrame;
+        Object.assign(group, marker, marker.chatFrame ? {chatFrameFor:'agent', images:[image('owned')]} : {});
+        for(const node of original.nodes.filter(node => node.type === 'smart-image' && node.id.startsWith('main-'))) {
+            node.prompt = `Saved result prompt ${node.id}`;
+            node.runSettings.prompt = node.prompt;
+            node.images = [image(node.id)];
+        }
+        const e = fixture(original);
+        await e.load();
+        assert.deepEqual(e.requests.map(({method}) => method), ['GET']);
+        assert.equal(e.server().revision, original.revision);
+        const before = e.snapshot();
+        e.node('details-prompt-0').text += ' edited';
+        await e.save();
+        const reopened = fixture(e.server());
+        await reopened.load();
+        const actual = reopened.snapshot();
+        for(const expected of before.nodes.filter(node => node.id === 'main' || node.id.startsWith('main-result-'))) {
+            const saved = actual.nodes.find(node => node.id === expected.id);
+            assert.ok(saved, `missing ${expected.id}: ${JSON.stringify(marker)}`);
+            for(const field of ['items', 'chatFrame', 'refFrame', 'layoutFrame', 'prompt', 'runSettings', 'images', 'x', 'y', 'w', 'h']) {
+                assert.deepEqual(saved[field], expected[field], `${expected.id}.${field}`);
+            }
+        }
+        assert.equal(before.nodes.filter(node => node.id.startsWith('main-result-')).length, 2);
+        assert.deepEqual(actual.connections, original.connections);
+        assert.equal(e.server().revision, original.revision + 1);
+    }
+});
+
+test('only explicit Arrange absorbs old images and one undo restores them before save and reopen', async () => {
+    for(const marker of [{}, {layoutFrame:false}, {layoutFrame:'true'}, {refFrame:true}]) {
+        const e = fixture({...seed(), nodes:[
+            {id:'legacy', type:'smart-group', ...marker, items:['prompt','result','empty'], w:810, h:380},
             {id:'prompt', type:'smart-prompt', text:'Legacy instruction'},
-            {id:'result', type:'smart-image', images:[image('one'), image('two')]},
+            {id:'result', type:'smart-image', prompt:'Legacy image prompt', runSettings:{engine:'api'}, images:[image('one'), image('two')]},
             {id:'empty', type:'smart-image', images:[]},
-        ]);
-        loadModules(e.ctx, ['canvas-node-ops.js', 'canvas-agent-tui.js']);
-        evaluate(e.ctx, 'canvas.connections=[{from:"prompt",to:"result",kind:"input"}]');
-        e.node('legacy').items.push('empty');
-        assert.equal(e.ctx.migrateSmartGroupImageMembers(), true, JSON.stringify(marker));
+        ], connections:[{from:'prompt',to:'result',kind:'input'}]});
+        await e.load();
+        const before = e.snapshot();
+        e.ctx.trf = (key, args) => key + ':' + args.n;
+        e.ctx.arrangeSmartGroupMembers(e.node('legacy'), {skipUndo:true});
+        assert.ok(e.node('result'), 'internal geometry-only arrange must not absorb');
+        // Reload replaces geometry from the GET; the explicit command is the only undoable edit.
+        await e.load();
+        e.ctx.runSmartGroupToolbarAction('legacy','arrange');
+        assert.equal(e.harness.toasts.at(-1), 'smart.groupArrangedAbsorbed:2');
         assert.equal(e.node('result'), undefined);
         assert.deepEqual(fromContext(e.node('legacy').images).map(img => img.asset_id), ['one','two']);
         assert.deepEqual(fromContext(e.node('legacy').items), ['prompt','empty']);
-        assert.equal(e.node('legacy').w, undefined);
-        assert.equal(e.node('legacy').h, undefined);
+        assert.ok(e.node('legacy').w > 0 && e.node('legacy').h > 0);
         assert.ok(e.node('empty'), 'empty legacy members are not absorbed');
         assert.deepEqual(fromContext(evaluate(e.ctx, 'canvas.connections')), [{from:'prompt',to:'legacy',kind:'input'}]);
-        assert.equal(e.ctx.migrateSmartGroupImageMembers(), false);
+        assert.equal(evaluate(e.ctx, 'undoStack.length'), 1);
+        await e.ctx.performUndo();
+        const byId = rows => Object.fromEntries(rows.map(node => [node.id, node]));
+        assert.deepEqual(byId(e.snapshot().nodes), byId(before.nodes));
+        assert.deepEqual(e.snapshot().connections, before.connections);
+        e.node('prompt').text += ' after undo';
+        await e.save();
+        const reopened = fixture(e.server());
+        await reopened.load();
+        assert.deepEqual(reopened.node('result').prompt, 'Legacy image prompt');
+        assert.deepEqual(reopened.snapshot().nodes.find(node => node.id === 'result').images, byId(before.nodes).result.images);
+        assert.deepEqual(reopened.snapshot().connections, before.connections);
     }
 });
