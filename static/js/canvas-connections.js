@@ -130,13 +130,12 @@ function renderConnections(){
     const activeCascadeCount = (activeRunPath?.states && Object.values(activeRunPath.states).filter(state => state && state !== 'done').length) || 0;
     const reduceMotion = activeCascadeCount > 24;
     const selectedConnIds = new Set(selectedNodeIds());
-    // 合并连线：同一来源连到同一分组的多个成员，合成一条到分组的连线（A→A1/A2/A3 显示为 A→分组），
-    // 减少“每张图都拖一条线”的杂乱。history 连线不合并。
     const buckets = new Map();
     const items = [];
     const managedPairs = new Map();
     const ordinaryPairs = new Set();
-    // #397: keep card endpoints even if the other end touches a legacy group.
+    const nodeById = new Map(canvasState.nodes.map(node => [node.id, node]));
+    // #397: layout frames keep their individual connections, including internal edges.
     const layoutFrameEndpoints = new Set(canvasState.nodes.filter(isSmartLayoutFrame)
         .flatMap(frame => [frame.id, ...(Array.isArray(frame.items) ? frame.items : [])]));
     conns.forEach(conn => {
@@ -157,10 +156,10 @@ function renderConnections(){
         const keepEndpoints = layoutFrameEndpoints.has(conn.from) || layoutFrameEndpoints.has(conn.to);
         const fromScope = keepEndpoints ? '' : smartGroupScopeId(conn.from);
         const toScope = keepEndpoints ? '' : smartGroupScopeId(conn.to);
-        // 同一分组内部的连线（成员↔成员、成员↔分组本体）属于内部关系，入组后隐藏，保持整洁。
+        // #395: ordinary internal edges stay hidden; managed reference edges remain individually accessible.
         if(fromScope && fromScope === toScope) return;
-        // 终点是某分组的成员：把同一来源连到该分组各成员的线合并成一条到分组的线。
-        const isMemberTarget = toScope && toScope !== conn.to;
+        // #547: an independent image card has a real port; only compact member targets need aggregation.
+        const isMemberTarget = toScope && toScope !== conn.to && !isSmartImageNode(nodeById.get(conn.to));
         if(isMemberTarget){
             const key = `${conn.from}|${toScope}|${kind}`;
             let b = buckets.get(key);

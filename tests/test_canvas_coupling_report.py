@@ -222,10 +222,10 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        self.assertEqual(rev["reverse_names"], 275)
-        self.assertEqual(rev["reverse_core_refs"], 1028)
+        self.assertEqual(rev["reverse_names"], 276)
+        self.assertEqual(rev["reverse_core_refs"], 1025)
         self.assertEqual(rev["core_dominant_names"], 182)
-        self.assertEqual(rev["core_dominant_core_refs"], 834)
+        self.assertEqual(rev["core_dominant_core_refs"], 830)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 33)
         self.assertEqual(rows[("canvas-generation-cascade.js", "composer")]["core_refs"], 66)
@@ -256,7 +256,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
             ("canvas-layout-utils.js", "BATCH_STATUSBAR_H"): (5, 0),
             ("canvas-layout-utils.js", "BATCH_THUMB"): (24, 3),
             ("canvas-layout-utils.js", "SINGLE_IMAGE_LAYOUT"): (1, 4),
-            ("canvas-layout-utils.js", "SMART_GROUP_LAYOUT"): (8, 7),
+            ("canvas-layout-utils.js", "SMART_GROUP_LAYOUT"): (9, 7),
             ("canvas-layout-utils.js", "getBatchThumbGridSize"): (8, 0),
             ("canvas-node-ops.js", "SMART_GROUP_MAX_VISIBLE_ROWS"): (6, 1),
         }

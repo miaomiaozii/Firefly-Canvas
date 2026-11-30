@@ -5,8 +5,8 @@ import path from 'node:path';
 import {evaluate, fromContext, JS_DIR, loadModules} from './harness.mjs';
 import {editor} from './smart-human-handlers-harness-392.mjs';
 
-const mediaConstants = readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8').split(/\r?\n/)
-    .filter(line => /^const MEDIA_(NODE_DEFAULT_SCALE|GROUP_THUMB_BASE|GROUP_MAX_VISIBLE_ROWS) =/.test(line)).join('\n');
+const layoutConstants = readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8').split(/\r?\n/)
+    .filter(line => /^const (MEDIA_(NODE_DEFAULT_SCALE|GROUP_THUMB_BASE|GROUP_MAX_VISIBLE_ROWS)|SMART_GROUP_ARRANGE_(PADDING|GAP|HEADER)) =/.test(line)).join('\n');
 const copy = value => JSON.parse(JSON.stringify(value));
 const image = id => ({asset_id:id, url:`/api/project-library/unit-469/media/${id}`, name:`${id}.png`, kind:'image', natural_w:1024, natural_h:1024});
 
@@ -33,7 +33,7 @@ function seed() {
 function fixture(initial = seed()) {
     const e = editor([]);
     loadModules(e.ctx, ['canvas-node-ops.js', 'canvas-agent-tui.js']);
-    evaluate(e.ctx, mediaConstants);
+    evaluate(e.ctx, layoutConstants);
     // Keep the production load, Arrange, undo and save handlers under test.
     Object.assign(e.ctx, {
         canvasId:'unit-469', sourceProjectId:'unit-469', canvasLoadReady:false, smartTitleText:null,

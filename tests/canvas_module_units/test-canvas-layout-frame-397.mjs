@@ -126,26 +126,62 @@ test('upload onto a frame creates a separate card, and removing the frame retain
     assert.deepEqual(e.links(), links);
 });
 
-test('ordinary legacy smart groups still render thumbnails and absorb dropped images', () => {
+test('all frame kinds supply owned then visually ordered member images', () => {
+    for(const marker of [{}, {chatFrame:true}, {layoutFrame:true}, {layoutFrame:true, refFrame:true}]) {
+        const {layoutFrame, ...group} = frame;
+        const later = {...result, id:'later', x:130, y:420, images:[picture('later')]};
+        const ready = {...result, images:[picture('first')]};
+        const e = fixture([{...group, ...marker, images:[picture('owned')], items:[later.id, ready.id]}, later, ready]);
+        assert.deepEqual(Array.from(e.ctx.imagesForNode(e.node('main')), item => item.asset_id), ['owned','first','later']);
+    }
+});
+
+test('ordinary legacy groups render each image once and still absorb dropped images', () => {
     for(const marker of [{}, {layoutFrame:'true'}]) {
         const legacy = {...frame, ...marker, items:['result','prompt']};
         if(!Object.hasOwn(marker,'layoutFrame')) delete legacy.layoutFrame;
         const links = [edge('prompt','result'), edge('source','result')];
         const e = fixture([legacy, {...result, images:[picture()]}, prompt, sourceCard], links);
-        assert.notEqual(e.rect('main').width, 810);
+        assert.deepEqual(e.rect('main'), {x:50,y:70,width:810,height:380});
         const html = e.html();
-        assert.match(html.main, /smart-group-thumb-grid/);
+        assert.doesNotMatch(html.main, /smart-group-thumb-grid|smart-group-single-thumb|result\.png/);
+        assert.equal((html.result.match(/\/project-media\/result\.png/g) || []).length > 0, true);
         assert.match(html.main, /data-smart-group-action="arrange"/);
         assert.match(html.main, /data-resize="1"/);
         assert.match(html.prompt, /smart-group-member-node/);
         const svg = e.ctx.renderConnections();
         assert.equal(curve(svg, 0), undefined);
-        assert.match(curve(svg, 1), / 50 \d+(?:\.\d+)?$/);
+        assert.match(curve(svg, 1), / 70 \d+(?:\.\d+)?$/);
         assert.equal(e.ctx.addNodeToSmartGroup(e.node('main'), e.node('source')), true);
         assert.equal(e.node('source'), undefined);
         assert.equal(e.node('main').images[0].asset_id, 'source');
         assert.deepEqual(e.links(), [links[0], edge('main','result')]);
         assert.equal(e.node('main').chatFrame, marker.chatFrame);
+    }
+});
+
+test('owned thumbnails and independent members have separate rendering with a read-only bounds fallback', () => {
+    const {layoutFrame, w, h, ...unsized} = frame;
+    const members = [{...result, x:-30, y:20, images:[picture('left')]}, {...sourceCard, x:720, y:355}];
+    const owned = [picture('owned-one'), picture('owned-two')];
+    for(const [hasSize, hasOwned, hasMembers] of [[true,false,true],[true,true,false],[true,true,true],[false,false,true]]){
+        const group = {...unsized, ...(hasSize ? {w,h} : {}), images:hasOwned ? owned : [], items:hasMembers ? members.map(n=>n.id) : []};
+        const e = fixture([group, ...(hasMembers ? members : [])]);
+        const before = e.stored();
+        const html = e.html();
+        const occurrences = id => Object.values(html).filter(card => card.includes(`/project-media/${id}.png`)).length;
+        assert.equal(occurrences('owned-one'), hasOwned ? 1 : 0);
+        assert.equal(occurrences('owned-two'), hasOwned ? 1 : 0);
+        assert.equal(occurrences('left'), hasMembers ? 1 : 0);
+        assert.equal(occurrences('source'), hasMembers ? 1 : 0);
+        assert.equal(html.main.includes('smart-group-thumb-grid'), hasOwned);
+        if(hasSize) assertBox(html.main, {x:50,y:70,width:w,height:h});
+        else {
+            const box = e.rect('main');
+            assertBox(html.main, box);
+            members.forEach(node=>assertInside(box,e.rect(node.id)));
+        }
+        assert.deepEqual(e.stored(), before);
     }
 });
 
@@ -212,12 +248,19 @@ test('layout frame and cards can be moved without nesting, absorbing, rearrangin
     assert.equal(ctx.isSmartRunnableNode(f), false);
     assert.equal(ctx.connectInputNode(f.id, s.id), false);
     assert.equal(ctx.connectInputNode(s.id, f.id), false);
-    assert.equal(ctx.toggleGroupRefFrame(f.id), true);
-    assert.equal(f.refFrame, true);
-    assert.equal(ctx.isSmartLayoutFrame(f), true);
-    assert.deepEqual(e.stored(), before.map(n => n.id === f.id ? {...n, refFrame:true, userTouchedAt:1234} : n));
-    assert.equal(ctx.toggleGroupRefFrame(f.id), true);
-    assert.equal(f.refFrame, false);
-    assert.equal(ctx.isSmartLayoutFrame(f), true);
+    assert.equal(ctx.toggleGroupRefFrame(f.id), false);
+    assert.equal(f.refFrame, undefined);
+    assert.deepEqual(e.stored(), before);
     assert.deepEqual(e.links(), links);
+});
+
+test('only an existing reference flag may be cleared from a layout frame', () => {
+    const e = fixture([{...frame, refFrame:true}, result, prompt]);
+    const f = e.node('main');
+    assert.equal(e.ctx.isSmartLayoutFrame(f), true);
+    assert.equal(e.ctx.toggleGroupRefFrame(f.id), true);
+    assert.equal(e.ctx.isSmartLayoutFrame(f), true);
+    assert.equal(f.refFrame, false);
+    assert.equal(e.ctx.toggleGroupRefFrame(f.id), false);
+    assert.deepEqual(fromContext(f.items), frame.items);
 });

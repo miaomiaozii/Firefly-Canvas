@@ -141,9 +141,10 @@ function createSmartGroupNode(x, y, options={}){
     return node;
 }
 
+// #323: the server reads refFrame from the canvas store; the UI only writes the flag.
 function toggleGroupRefFrame(groupId){
     const group = canvasState.nodes.find(n => n.id === groupId);
-    if(!isSmartGroupNode(group)) return false;
+    if(!isSmartGroupNode(group) || (isSmartLayoutFrame(group) && !group.refFrame)) return false;
     pushUndo();
     const action = canvasCore.beginSmartHumanEdit([group], {fields:['refFrame'],
         project:node => canvasCore.canvasForStorage({source:{...canvas, nodes:[node], history:[]}}).nodes[0]});
@@ -162,8 +163,9 @@ function moveNodeElementsDuringDrag(){
         const n = canvasState.nodes.find(x => x.id === id);
         const el = canvasCore.world.querySelector(`.image-node[data-id="${CSS.escape(id)}"]`);
         if(n && el){
-            el.style.left = `${n.x || 0}px`;
-            el.style.top = `${n.y || 0}px`;
+            const position = isSmartGroupNode(n) ? canvasCore.nodeRect(n) : n;
+            el.style.left = `${position.x || 0}px`;
+            el.style.top = `${position.y || 0}px`;
         }
     });
     const active = selectedNode();
@@ -180,8 +182,12 @@ function updateNodeElementDuringResize(node){
         canvasCore.render();
         return;
     }
-    const imgs = isSmartGroupNode(node) ? canvasCore.smartGroupImageRefs(node).map(ref => ref.item) : (node.images || []);
-    const layout = canvasCore.imageLayout(imgs, nodeScale(node), node);
+    const layout = canvasCore.imageLayout(node.images || [], nodeScale(node), node);
+    const imgs = layout.refs ? layout.refs.map(ref => ref.item) : (node.images || []);
+    if(isSmartGroupNode(node)){
+        el.style.left = `${layout.x ?? (node.x || 0)}px`;
+        el.style.top = `${layout.y ?? (node.y || 0)}px`;
+    }
     el.style.width = `${layout.width}px`;
     el.style.height = `${layout.height}px`;
     const body = el.querySelector('.node-body');

@@ -1268,12 +1268,14 @@ function absorbImageNodeIntoSmartGroup(group, child){
     group.images = [...(group.images || []), ...add];
     // 清掉显式尺寸，让缩略图网格按图片数自动整理排列（“放入图片自动整理”）。
     delete group.w; delete group.h;
+    // 吸收后保留来源 → 分组的连线，并去重去自环。
     rerouteSmartConnections(child.id, group.id);
     canvasState.nodes = canvasState.nodes.filter(n => n.id !== child.id); if(canvas) canvas.nodes = canvasState.nodes;
     canvasState.nodes.forEach(g => { if(isSmartGroupNode(g) && Array.isArray(g.items)) g.items = g.items.filter(id => id !== child.id); });
     return add.length;
 }
 function addNodeToSmartGroup(group, child){
+    // agent/conversation/local-edit/agent-task 不能进入普通组。
     if(!isSmartGroupNode(group) || isIndependentGroupCard(group) || !isSmartGroupableNode(child) || child.id === group.id) return false;
     const items = Array.isArray(group.items) ? group.items.slice() : [];
     const zoom = smartGroupZoom(group);
@@ -1306,19 +1308,16 @@ function smartGroupContainingNode(nodeId){
     if(!nodeId) return null;
     return canvasState.nodes.find(n => isSmartGroupNode(n) && Array.isArray(n.items) && n.items.includes(nodeId)) || null;
 }
-// 节点所属的“分组作用域”ID：成员返回其分组，分组本体返回自身，否则空。
-// 用于连线合并/隐藏：同一作用域内部的连线属于分组内部关系，无需画出。
-// 汇总分组内所有图片成员的图片，按阅读顺序（先行后列：成员当前 y 再 x）排成一维序列。
-// 返回 [{nodeId, index, source, item}]——source 是成员节点里真实的图片对象（写回自然尺寸用），
-// item 是 imageForDisplay 后的展示对象。预览左右切换、批量下载、宫格拼接都以它为数据源。
+function smartGroupOwnedImageRefs(group){
+    return (group.images || []).flatMap((source, index) => {
+        const item = imageForDisplay(source);
+        return item?.url ? [{nodeId:group.id, index, source, item}] : [];
+    });
+}
+// #547: 图片来源不能由缩略图推导；独立成员仍是生成参考、预览和下载的一部分。
 function smartGroupImageRefs(group){
     if(!isSmartGroupNode(group)) return [];
-    const refs = [];
-    (group.images || []).forEach((img, index) => {
-        const item = imageForDisplay(img);
-        if(item?.url) refs.push({nodeId:group.id, index, source:img, item});
-    });
-    if(group.chatFrame) return refs;
+    const refs = smartGroupOwnedImageRefs(group);
     const members = smartGroupMembers(group)
         .filter(isSmartImageNode)
         .slice()
@@ -1352,7 +1351,7 @@ function smartGroupPendingMembersExtraHeight(node){
 }
 function smartGroupThumbLayout(node){
     if(isSmartLayoutFrame(node)) return null;
-    const refs = smartGroupImageRefs(node).filter(ref => ref.item?.url);
+    const refs = smartGroupOwnedImageRefs(node);
     if(!refs.length) return null;
     const compactMembers = smartGroupCompactMembers(node);
     const count = refs.length + compactMembers.length;
@@ -1408,7 +1407,7 @@ const SMART_GROUP_ARRANGE_HEADER = 44;
 // 每个成员在所属单元格内居中；最后把分组框尺寸收敛到正好包住所有成员。
 function arrangeSmartGroupMembers(group, options={}){
     if(!isSmartGroupNode(group) || isSmartLayoutFrame(group)) return false;
-    const hasThumbImages = smartGroupImageRefs(group).some(ref => ref.item?.url);
+    const hasThumbImages = smartGroupOwnedImageRefs(group).length > 0;
     if(hasThumbImages){
         const compactMembers = smartGroupCompactMembers(group);
         if(!options.skipUndo) pushUndo();
@@ -1736,10 +1735,26 @@ function layoutFrameBatchGrid(grid, size){
 }
 function imageLayout(images, scale=1, node=null){
     if(node?.type === NODE_TYPE_GROUP){
-        const frameSize = isSmartLayoutFrame(node) ? savedSmartNodeSize(node) : null;
-        const groupThumbLayout = smartGroupThumbLayout(node);
-        if(groupThumbLayout) return groupThumbLayout;
-        return {cols:1, rows:1, ...(frameSize || smartGroupLayoutSize(node)), thumb:96, single:true};
+        const frame = isSmartLayoutFrame(node);
+        const thumbs = smartGroupThumbLayout(node);
+        const savedSize = savedSmartNodeSize(node);
+        const layout = thumbs || {cols:1, rows:1, ...smartGroupLayoutSize(node), thumb:96, single:true};
+        if(savedSize) return {...layout, ...savedSize};
+        if(frame) return layout;
+        const members = smartGroupMembers(node);
+        if(!members.length) return layout;
+        // #547: absent bounds are presentation only; loading an old group cannot rewrite its canvas.
+        const x = Number(node.x) || 0, y = Number(node.y) || 0;
+        const {PADDING:pad, SUMMARY_H:summary, SUMMARY_GAP:gap} = SMART_GROUP_LAYOUT;
+        const {left, top, right, bottom} = members.reduce((bounds, member) => {
+            const rect = nodeRect(member);
+            bounds.left = Math.min(bounds.left, rect.x - pad);
+            bounds.top = Math.min(bounds.top, rect.y - pad - summary - gap);
+            bounds.right = Math.max(bounds.right, rect.x + rect.width + pad);
+            bounds.bottom = Math.max(bounds.bottom, rect.y + rect.height + pad);
+            return bounds;
+        }, {left:x, top:y, right:x + layout.width, bottom:y + layout.height});
+        return {...layout, x:left, y:top, width:right-left, height:bottom-top};
     }
     const layoutFrame = layoutFrameContainingNode(node?.id);
     // #397: the server lays out cards using their saved outer boxes. Keep the regular card body, not the compact group UI.
@@ -1936,7 +1951,7 @@ function fitSmartLoopNode(node){
 }
 function nodeRect(node){
     const layout = imageLayout(node.images || [], nodeScale(node), node);
-    return {x:node.x || 0, y:node.y || 0, width:layout.width, height:layout.height};
+    return {x:layout.x ?? (node.x || 0), y:layout.y ?? (node.y || 0), width:layout.width, height:layout.height};
 }
 function smartArrangeAtomicIds(ids){
     const out = new Set((ids || []).filter(id => canvasState.nodes.some(n => n.id === id)));
@@ -6852,7 +6867,7 @@ function migrateSmartBatchSizes(){
         const images = node.images || [];
         const pending = Number(node.pending) > 0 || Boolean(node.queued);
         const count = isSmartGroupNode(node)
-            ? smartGroupImageRefs(node).length + smartGroupCompactMembers(node).length
+            ? smartGroupOwnedImageRefs(node).length + smartGroupCompactMembers(node).length
             : Math.max(1, Math.min(8, Number(node._batchTotal) || (pending ? Number(node.pending) : 0) || images.length));
         if(count < 2) return;
         if(!isSmartGroupNode(node) && (!isSmartImageNode(node) || !(Number(node._batchTotal) > 1 || pending || node._generationAspect))) return;
@@ -6862,7 +6877,9 @@ function migrateSmartBatchSizes(){
         let oldH = oldGridH + 64 + (pending ? BATCH_STATUSBAR_H : 0);
         let newH = grid.gridH + BATCH_NODE_PAD_V + (pending ? BATCH_STATUSBAR_H : 0);
         if(isSmartGroupNode(node)){
-            const refs = smartGroupImageRefs(node);
+            // #547: keep saved bounds of groups that still have independent cards.
+            if(smartGroupMembers(node).some(isSmartImageNode)) return;
+            const refs = smartGroupOwnedImageRefs(node);
             const visibleRows = Math.min(smartGroupCompactMembers(node).length ? count : SMART_GROUP_MAX_VISIBLE_ROWS, grid.rows);
             const extra = smartGroupPendingMembersExtraHeight(node);
             oldH = 14 + 8 + mediaGroupGridHeight(refs.map(ref => ref.item), grid.cols, visibleRows, 136) + 32 + extra;
@@ -9992,13 +10009,14 @@ function runSmartNodeToolbarAction(nodeId, action){
 // 与多图节点的 smart-node-floating-menu 同款样式与定位（选中分组时浮在卡片上方）。
 function smartGroupToolbarHtml(node){
     if(!isSmartGroupNode(node) || isSmartLayoutFrame(node)) return '';
-    const hasContent = (node.images || []).some(img => img?.url) || smartGroupMembers(node).length > 0;
-    const imageCount = (node.images || []).filter(img => img?.url).length;
+    const refs = smartGroupImageRefs(node);
+    const hasContent = refs.length > 0 || smartGroupMembers(node).length > 0;
+    const gridCount = refs.filter(ref => mediaKindForItem(ref.item) === 'image').length;
     const actions = [
         {key:'arrange', icon:'layout-grid', label:tr('smart.groupToolbarArrange'), enabled:hasContent && !node.chatFrame},
-        {key:'preview', icon:'eye', label:tr('smart.modePreview'), enabled:imageCount > 0},
-        {key:'grid', icon:'grid-3x3', label:tr('smart.nodeToolbarGridJoin'), enabled:imageCount > 1},
-        {key:'download', icon:'download', label:tr('smart.groupToolbarDownload'), enabled:imageCount > 0},
+        {key:'preview', icon:'eye', label:tr('smart.modePreview'), enabled:refs.length > 0},
+        {key:'grid', icon:'grid-3x3', label:tr('smart.nodeToolbarGridJoin'), enabled:gridCount > 1},
+        {key:'download', icon:'download', label:tr('smart.groupToolbarDownload'), enabled:refs.length > 0},
         {key:'ungroup', icon:'ungroup', label:tr('smart.groupToolbarUngroup'), enabled:true}
     ];
     return `<div class="smart-node-floating-menu" data-smart-group-menu="1">${actions.map(action => `
@@ -10030,24 +10048,22 @@ function runSmartGroupToolbarAction(nodeId, action){
         return;
     }
     if(action === 'ungroup'){ ungroupNode(nodeId); return; }
-    // 图片已收进分组（group.images），预览/下载/拼接直接复用单节点机器（分组就是一个多图容器）。
-    const imageCount = (group.images || []).filter(img => img?.url).length;
-    if(!imageCount){ toast(tr('smart.groupNoImages')); return; }
+    const refs = smartGroupImageRefs(group);
+    if(!refs.length){ toast(tr('smart.groupNoImages')); return; }
     if(action === 'preview'){
-        const first = (group.images || []).findIndex(img => img?.url);
-        openImagePreview(nodeId, Math.max(0, first));
+        openGroupImagePreview(nodeId, refs, 0);
         return;
     }
-    if(action === 'download'){ zipDownloadImageItems(group.title, (group.images || []).map(imageForDisplay)); return; }
+    if(action === 'download'){ zipDownloadImageItems(group.title, refs.map(ref => ref.item)); return; }
     if(action === 'grid'){
-        if(imageCount <= 1){ toast(tr('smart.groupNeedsTwoImages')); return; }
-        const first = (group.images || []).findIndex(img => img?.url);
-        openImageEditor(nodeId, Math.max(0, first));
+        const gridRefs = refs.filter(ref => mediaKindForItem(ref.item) === 'image');
+        if(gridRefs.length <= 1){ toast(tr('smart.groupNeedsTwoImages')); return; }
+        openImageEditor(gridRefs[0].nodeId, gridRefs[0].index);
         if(imageEditModal.classList.contains('open')){
+            gridJoinGroupId = nodeId;
             setImageEditMode('grid', true);
             setGridOperationMode('join');
         }
-        return;
     }
 }
 function formatRunDuration(ms){
@@ -10175,7 +10191,7 @@ function render(){
         const agentCardStatus = isAgent ? agentCardStatusHtml(node.id) : '';
         const titleKind = isAgent ? '<span class="agent-title-kind">Agent</span>' : '';
         const headActions = isAgent ? agentHeadActionButtonsHtml(node) : deleteBtn;
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
+        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}" style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
             <div class="node-head"><div class="node-title">${titleKind}${escapeHtml(title)}</div><div class="node-head-meta">${agentCardStatus}</div><div class="node-actions">${headActions}</div></div>
             ${!isAgent && !isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button></div>` : ''}
             ${smartGroupToolbarHtml(node)}
@@ -12703,21 +12719,21 @@ function updateZoomLabel(){
     if(!el) return;
     el.textContent = Math.round((imageEditMode === 'preview' ? previewZoom : imageEditZoom) * 100) + '%';
 }
+function openGroupImagePreview(groupId, seq, pos){
+    const ref = seq[pos];
+    openImageEditor(ref.nodeId, ref.index);
+    if(!imageEditModal.classList.contains('open')) return;
+    // The editor resets navigation on open; the group still owns the sequence, not the current card.
+    Object.assign(previewNavState, {groupId, seq, seqPos:pos});
+    setImageEditMode('preview');
+}
 function navigatePreviewImage(delta){
     if(!imageEditModal.classList.contains('open') || imageEditMode !== 'preview') return;
-    // 分组预览：跨成员节点按整组序列左右切换（openImageEditor 会重置 previewNavState，故切换后重新挂回分组上下文）。
-    if(previewNavState.groupId && Array.isArray(previewNavState.seq) && previewNavState.seq.length > 1){
-        const groupId = previewNavState.groupId;
-        const seq = previewNavState.seq;
-        const pos = (Number(previewNavState.seqPos || 0) + Number(delta || 0) + seq.length) % seq.length;
-        const ref = seq[pos];
-        openImageEditor(ref.nodeId, ref.index);
-        if(imageEditModal.classList.contains('open')){
-            previewNavState.groupId = groupId;
-            previewNavState.seq = seq;
-            previewNavState.seqPos = pos;
-            // openImageEditor 重置了 previewNavState，需在恢复分组上下文后重算导航/下载全部按钮。
-            setImageEditMode('preview');
+    if(previewNavState.groupId && Array.isArray(previewNavState.seq)){
+        const {groupId, seq, seqPos} = previewNavState;
+        if(seq.length > 1){
+            const pos = (Number(seqPos || 0) + Number(delta || 0) + seq.length) % seq.length;
+            openGroupImagePreview(groupId, seq, pos);
         }
         return;
     }
@@ -15585,6 +15601,7 @@ function mergeImageNodesIntoGroup(sourceId, targetId){
 function smartGroupTargetForDraggedNode(draggedNode){
     if(!draggedNode || isIndependentGroupCard(draggedNode)) return null;
     const r = nodeRect(draggedNode);
+    // 不把自身或随被拖分组移动的成员再当作落点。
     const excluded = new Set([draggedNode.id, ...(dragState?.groupIds || [])]);
     const cx = r.x + r.width / 2;
     const cy = r.y + r.height / 2;
@@ -15644,7 +15661,7 @@ function openCreateMenu(event, options={}){
     const refFrameCard = createMenu.querySelector('[data-create-type="ref-frame"]');
     if(refFrameCard){
         const refGroup = options.groupId ? canvasState.nodes.find(n => n.id === options.groupId) : null;
-        const isRefGroup = isSmartGroupNode(refGroup);
+        const isRefGroup = isSmartGroupNode(refGroup) && (!isSmartLayoutFrame(refGroup) || refGroup.refFrame);
         refFrameCard.hidden = !isRefGroup;
         if(isRefGroup){
             const refTitleEl = refFrameCard.querySelector('.create-card-title');
@@ -16076,7 +16093,7 @@ window.onmousemove = e => {
         const minW = node.type === NODE_TYPE_PROMPT ? 260 : node.type === NODE_TYPE_LOOP ? 252 : node.type === NODE_TYPE_AGENT ? 330 : node.type === NODE_TYPE_TASK ? 280 : node.type === NODE_TYPE_LOCAL_EDIT ? 360 : node.type === NODE_TYPE_GROUP ? SMART_GROUP_MIN_WIDTH : 48;
         // 拖拽预览阶段就用内容最小高度钳制，使拖拽中即不低于 min，松手后尺寸与拖拽末态一致（不跳变）
         const minH = node.type === NODE_TYPE_PROMPT ? promptNodeMinHeight(node) : node.type === NODE_TYPE_LOOP ? smartLoopHeight(node) : node.type === NODE_TYPE_AGENT ? 270 : node.type === NODE_TYPE_TASK ? 210 : node.type === NODE_TYPE_LOCAL_EDIT ? 360 : node.type === NODE_TYPE_GROUP ? SMART_GROUP_MIN_HEIGHT : 48;
-        if(node.type === NODE_TYPE_GROUP && smartGroupImageRefs(node).some(ref => ref.item?.url)){
+        if(node.type === NODE_TYPE_GROUP && smartGroupOwnedImageRefs(node).length){
             // 图片分组：和普通节点一样直接改 w/h，缩略图网格按新尺寸实时重排。不要走下面的“成员缩放”那套，
             // 否则拖动过程里会按成员包围盒/缩放比例收缩，松手才回到拖动宽度（用户反馈的“变宽时先缩小”）。
             node.w = Math.max(minW, Math.round(resizeState.startW + dx));

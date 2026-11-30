@@ -451,13 +451,13 @@ test('renderConnections: cascade state classes (active/done) and green color fro
     assert.ok(doneSvg.includes('stroke="var(--connection-cascade)"'), 'done 仍是级联绿色');
 });
 
-test('renderConnections: merges A->member lines into one A->group line; hides same-scope lines; skips history', () => {
+test('renderConnections: merges connections to compact members and hides ordinary internal edges', () => {
     const { ctx, harness } = loadConnectionsModule({
         nodes: [
             { id: 'A', x: 0, y: 0 },
             { id: 'G', type: 'smart-group', x: 2000, y: 0 },
-            { id: 'M1', x: 2100, y: 0 },
-            { id: 'M2', x: 2200, y: 0 },
+            { id: 'M1', type: 'smart-prompt', x: 2100, y: 0 },
+            { id: 'M2', type: 'smart-loop', x: 2200, y: 0 },
         ],
         connections: [
             { from: 'A', to: 'M1' },
