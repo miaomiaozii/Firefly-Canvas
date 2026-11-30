@@ -1165,6 +1165,8 @@
         "smart.writeFailedMaxRetries": { zh: "写入失败，已达最大重试次数", en: "Write failed — max retries reached" },
         "smart.recoveredResults": { zh: "已取回 {n} 张生成结果", en: "Recovered {n} generation result(s)" },
         "smart.noRetryableRequest": { zh: "没有可重试的请求，请重新发起生成", en: "No retryable request — please start a new generation" },
+        "smart.retryUnknownTitle": { zh: "确认重新生成", en: "Confirm another generation" },
+        "smart.retryUnknownCharge": { zh: "上一笔生成结果未知，可能已扣费。请先核对服务商任务；继续会重新提交，可能再次扣费。", en: "The previous generation may already have been charged. Check the provider first. Continuing submits a new request and may charge you again." },
         "smart.recoverSubmitFailed": { zh: "恢复生图提交失败", en: "Failed to recover the image generation submit" },
         "smart.groupSelectRequired": { zh: "请选择要放入分组的节点", en: "Select the nodes to group" },
         "smart.groupUnsupportedType": { zh: "Agent/对话/本地编辑/任务节点不能加入分组", en: "Agent/conversation/local-edit/task nodes cannot be added to a group" },

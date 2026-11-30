@@ -651,7 +651,7 @@ async function pollSmartCanvasTask(taskId){
             if(task.status === 'failed'){
                 const failureResult = absorbProjectGenerationResult(task.result || {}, taskId);
                 const pendingHistoryRecorded = !failureResult?.history_recorded && failSmartPendingHistoryLog(taskId, task.error || tr('smart.errRunFailed'));
-                const recoverTaskId = task.upstream_task_id || extractUpstreamTaskId(task.error || '');
+                const recoverTaskId = task.bound_image_poll || task.submission_unknown ? '' : (task.upstream_task_id || extractUpstreamTaskId(task.error || ''));
                 const error = recoverTaskId
                     ? new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id, kind:task.kind || 'image', message:task.error || tr('smart.errRunFailed')})
                     : new Error(task.error || tr('smart.errRunFailed'));
@@ -992,13 +992,20 @@ async function retryFailedGenerationInner(node){
     const readProjectId = () => canvas.project_id || canvas.project || canvasCore.canvasId;
     const projectId = readProjectId();
     let durableRetry;
+    let unknownRetry;
+    let unverifiedPaidTask = false;
     if(failedTasks.length){
         for(const failedTask of failedTasks){
             if(readProjectId() !== projectId) return;
+            const url = projectImageTaskUrl(failedTask.taskId);
+            const isPaidProjectTask = url.startsWith('/api/project-library/') &&
+                String(failedTask.taskId || '').startsWith('project_img_');
             try{
-                const url = projectImageTaskUrl(failedTask.taskId);
                 const response = await fetch(url);
-                if(!response.ok) continue;
+                if(!response.ok){
+                    unverifiedPaidTask ||= isPaidProjectTask;
+                    continue;
+                }
                 const task = await response.json();
                 if(readProjectId() !== projectId) return;
                 const outputs = Array.isArray(task?.result?.history_record?.outputs) ? task.result.history_record.outputs : [];
@@ -1013,25 +1020,40 @@ async function retryFailedGenerationInner(node){
                     return;
                 }
                 const payload = task.request_payload;
-                // 带上游诊断的任务走原有取回流程，不能把未取回当作允许重新计费。
-                if(!durableRetry && url.startsWith('/api/project-library/') &&
-                    String(failedTask.taskId || '').startsWith('project_img_') &&
-                    task.status === 'failed' && !task.upstream_task_id && !task.recover &&
-                    payload?.result_node_id === node.id && payload.prompt){
-                    durableRetry = {url, payload, failedId:failedTask.taskId};
+                if(task.submission_unknown && isPaidProjectTask){
+                    unverifiedPaidTask = true;
+                    if(payload?.result_node_id === node.id && payload.prompt){
+                        unknownRetry ||= {url, payload, failedId:failedTask.taskId};
+                    }
+                }else if(isPaidProjectTask){
+                    if(task.status === 'failed' && (!task.upstream_task_id || task.bound_image_poll) && !task.recover){
+                        if(payload?.result_node_id === node.id && payload.prompt){
+                            durableRetry ||= {url, payload, failedId:failedTask.taskId};
+                        }
+                    }else{
+                        unverifiedPaidTask = true;
+                    }
                 }
-            }catch(_){
-                // #348: 取回失败仍可检查原请求是否能重新提交，保留日志用于排查。
-                console.warn('[generation-tasks] 失败任务取回请求出错，将检查是否可重新提交', _);
+            }catch(error){
+                unverifiedPaidTask ||= isPaidProjectTask;
+                console.warn('[generation-tasks] 失败任务取回请求出错', error);
             }
         }
     }
     if(readProjectId() !== projectId) return;
-    if(durableRetry){
-        const {url, payload, failedId} = durableRetry;
+    if(unknownRetry){
+        const confirmed = await window.ffDialog?.ask({
+            title: tr('smart.retryUnknownTitle'), message: tr('smart.retryUnknownCharge'),
+        });
+        if(confirmed !== true || readProjectId() !== projectId) return;
+    }
+    const retry = unknownRetry || (!unverifiedPaidTask && durableRetry);
+    if(retry){
+        const {url, payload, failedId} = retry;
         try {
-            // #438：服务端按原任务去重。即使 POST 已落盘但响应丢失，再点也是同一次重试。
-            const response = await fetch(`${url}/retry`, {method:'POST'});
+            // #438: Use the server's retry key instead of risking a second paid POST after an ambiguous response.
+            const acknowledgement = unknownRetry ? '?acknowledge_possible_charge=true' : '';
+            const response = await fetch(`${url}/retry${acknowledgement}`, {method:'POST'});
             const task = await response.json();
             if(!response.ok || !task.task_id || !task.idempotency_key){
                 throw new Error(typeof task.detail === 'string' ? task.detail : tr('smart.recoverSubmitFailed'));
@@ -1046,7 +1068,7 @@ async function retryFailedGenerationInner(node){
         }
         return;
     }
-    const submission = smartGenerationSubmissions(node).find(item => item && item.requestPayload);
+    const submission = !unverifiedPaidTask && smartGenerationSubmissions(node).find(item => item && item.requestPayload);
     if(submission){
         node.failedGenerationTasks = [];
         // 显式重试使用新幂等键，避免服务端重放同一个已失败任务。

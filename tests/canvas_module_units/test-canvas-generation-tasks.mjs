@@ -1802,6 +1802,39 @@ test('#438: 无提交标记时重试持久化失败任务，响应丢失仍可�
     assert.equal(node.pendingTasks, undefined);
 });
 
+for(const mode of ['decline', 'confirm', 'status-unavailable']) test(`#543: unknown paid retry ${mode}`, async () => {
+    const taskId = 'project_img_unknown';
+    const failed = {taskId, error:'可能已扣费'};
+    const payload = {result_node_id:'img', prompt:'original'};
+    const node = {id:'img', type:'smart-image', failedGenerationTasks:[failed],
+        generationSubmissions:[{idempotencyKey:'existing', requestPayload:payload}]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
+    let confirmations = 0;
+    ctx.ffDialog = {ask: async ({message}) => {
+        assert.equal(message, 'smart.retryUnknownCharge');
+        confirmations++;
+        return mode === 'confirm';
+    }};
+    harness.fetchResponder = (requestUrl, options) => {
+        if(requestUrl === url){
+            if(mode === 'status-unavailable') return fakeResponse({ok:false, status:503});
+            return fakeResponse({data:{status:'failed', submission_unknown:true, upstream_task_id:'original',
+                request_payload:payload, result:{}}});
+        }
+        assert.equal(requestUrl, `${url}/retry?acknowledge_possible_charge=true`);
+        assert.equal(options.method, 'POST');
+        throw new Error('response lost');
+    };
+    const settled = globalFunction(ctx, 'retryFailedGeneration')('img');
+    for(let i = 0; i < 8; i++){ await tick(); harness.advanceTimers(); }
+    await settled;
+    assert.equal(confirmations, mode === 'status-unavailable' ? 0 : 1);
+    assert.deepEqual(harness.fetchLog.filter(entry => entry.options?.method === 'POST').map(entry => entry.url),
+        mode === 'confirm' ? [`${url}/retry?acknowledge_possible_charge=true`] : []);
+    assert.deepEqual(fromContext(node.failedGenerationTasks), [failed]);
+});
+
 test('retryFailedGeneration: 先取回已归档输出（无新计费），无归档则换新幂等键重新生成', async () => {
     // ---- 路径 1：服务端已归档成功输出 → 直接取回，零 POST ----
     {

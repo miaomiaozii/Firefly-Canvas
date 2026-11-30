@@ -22,6 +22,7 @@ from .image_request_budget import (PreparedReference as _BudgetPreparedReference
 
 # #493：每候选发送副本报告（ContextVar 任务本地）：路由快照后写入历史与节点标注；原图永不动，重试重算直接覆盖。
 _REFERENCE_PREPARATION = ContextVar('reference_preparation', default=None)
+IMAGE_POLL_RECEIPT = ContextVar('image_poll_receipt', default=None)
 
 
 def clear_reference_preparation():
@@ -142,40 +143,70 @@ async def wait_for_image_task(client, task_id, provider=None, model=''):
     timeout = APIMART_IMAGE_TASK_TIMEOUT if is_apimart else IMAGE_TASK_TIMEOUT
     interval = APIMART_IMAGE_POLL_INTERVAL if is_apimart else IMAGE_POLL_INTERVAL
     initial_delay = APIMART_IMAGE_INITIAL_POLL_DELAY if is_apimart else 0
-    deadline = time.monotonic() + timeout
-    last_payload = {}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    budget = asyncio.timeout_at(deadline)
+    last_retry_status = None
     unknown_streak = 0
-    while time.monotonic() < deadline:
-        if initial_delay:
-            await asyncio.sleep(min(initial_delay, max(0.0, deadline - time.monotonic())))
-            initial_delay = 0
-            if time.monotonic() >= deadline:
-                break
-        last_payload = await _svc._main('fetch_image_task_payload')(client, task_id, provider, **({'model': model} if model else {}))
-        status = image_task_status(last_payload)
-        if not status:
-            try:
-                if extract_image(last_payload):
-                    return last_payload
-            except HTTPException:
-                pass
-        if status in IMAGE_TASK_SUCCESS_STATUSES:
-            return last_payload
-        if status in IMAGE_TASK_FAILED_STATUSES:
-            if AGENT_IMAGE_ATTEMPT.get():
-                raise UpstreamImageFailure(image_task_fail_reason(last_payload), uncertain=True)
-            raise HTTPException(status_code=502, detail=f'生图任务失败：{image_task_fail_reason(last_payload)}')
-        if status in IMAGE_TASK_UNKNOWN_STATUSES:
-            # #235: tolerate one unknown response, but never regenerate an accepted task.
-            unknown_streak += 1
-            if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
-                raise HTTPException(status_code=502, detail=f'生图任务不存在或状态未知（task_id={task_id}，连续 {unknown_streak} 次查询返回 {status}），请确认任务 ID 后显式重试')
-        else:
-            unknown_streak = 0
-        await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
-    raw_text = json.dumps(last_payload, ensure_ascii=False)[:800] if last_payload else ''
-    extra = f'，最后响应：{raw_text}' if raw_text else ''
-    raise HTTPException(status_code=504, detail=f'生图任务超时（已等待 {int(timeout)} 秒），task_id={task_id}{extra}')
+    # #543: Only the poll loop retries a GET, so delays and in-flight reads share one deadline.
+    try:
+        async with budget:
+            if initial_delay:
+                await asyncio.sleep(min(initial_delay, max(0.0, deadline - loop.time())))
+            while loop.time() < deadline:
+                delay = interval
+                try:
+                    payload = await _svc._main('fetch_image_task_payload')(
+                        client, task_id, provider, single_attempt=True, **({'model': model} if model else {}))
+                except httpx.HTTPStatusError as exc:
+                    if loop.time() >= deadline:
+                        break
+                    code = exc.response.status_code
+                    if not (500 <= code < 600 or code in (408, 425, 429)):
+                        exc.upstream_status = code
+                        raise
+                    last_retry_status = code
+                    try:
+                        retry_after = _retry_after_seconds(exc.response)
+                    except OSError:
+                        # Some dates are outside the platform's local timestamp range.
+                        retry_after = None
+                    if retry_after is not None:
+                        delay = max(interval, min(30.0, retry_after))
+                except (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError, httpx.RemoteProtocolError,
+                        httpx.DecodingError, json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+                else:
+                    if loop.time() >= deadline:
+                        break
+                    status = image_task_status(payload)
+                    if not status:
+                        try:
+                            if extract_image(payload):
+                                return payload
+                        except HTTPException:
+                            pass
+                    if status in IMAGE_TASK_SUCCESS_STATUSES:
+                        return payload
+                    if status in IMAGE_TASK_FAILED_STATUSES:
+                        reason = image_task_fail_reason(payload)
+                        if AGENT_IMAGE_ATTEMPT.get():
+                            raise UpstreamImageFailure(reason, uncertain=True)
+                        raise HTTPException(status_code=502, detail=f'生图任务失败：{reason}')
+                    # #235: Count consecutive task observations; a transient GET supplies none.
+                    unknown_streak = unknown_streak + 1 if status in IMAGE_TASK_UNKNOWN_STATUSES else 0
+                    if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
+                        raise HTTPException(status_code=502, detail=f'生图任务不存在或状态未知（task_id={task_id}，连续 {unknown_streak} 次查询返回 {status}），请确认任务 ID 后显式重试')
+                await asyncio.sleep(min(delay, max(0.0, deadline - loop.time())))
+    except Exception as exc:
+        if not isinstance(exc, TimeoutError) or not budget.expired():
+            exc.upstream_task_id = task_id
+            raise
+    error = HTTPException(status_code=504, detail=f'生图任务超时（已等待 {int(timeout)} 秒），结果未知，task_id={task_id}')
+    error.upstream_task_id = task_id
+    error.upstream_status = last_retry_status
+    error.submission_unknown = True
+    raise error
 
 def smart_owned_result_items(images: List[Any], paths: List[str]) -> List[Any]:
     """Return generated results, including legacy results without the marker."""
@@ -1481,9 +1512,13 @@ def image_task_url_for_provider(provider, task_id, model=''):
         return f'{base_url}/tasks/{task_id}' if base_url.endswith('/v1') else f'{base_url}/v1/tasks/{task_id}'
     return f'{base_url}/images/tasks/{task_id}' if base_url.endswith('/v1') else f'{base_url}/v1/images/tasks/{task_id}'
 
-async def fetch_image_task_payload(client, task_id, provider=None, model=''):
-    task_url = image_task_url_for_provider(provider, task_id, **({'model': model} if model else {}))
-    response = await httpx_request_with_transient_retries(client, 'GET', task_url, attempts=3, headers=_svc._main('api_headers')(provider=provider, **({'model': model} if model else {})))
+async def fetch_image_task_payload(client, task_id, provider=None, model='', *, single_attempt=False):
+    model_arg = {'model': model} if model else {}
+    task_url = image_task_url_for_provider(provider, task_id, **model_arg)
+    # Preserve the raw query API's retries; the waiter owns its retry policy and deadline.
+    response = await httpx_request_with_transient_retries(
+        client, 'GET', task_url, attempts=1 if single_attempt else 3,
+        headers=_svc._main('api_headers')(provider=provider, **model_arg))
     if response.status_code == 404:
         # #235: keep not-found in the polling state machine, not a submission retry.
         return {'status': 'NOT_FOUND', 'task_id': task_id, 'message': f'生图任务不存在（task_id={task_id}）'}
@@ -2936,6 +2971,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 raise
         mark_accepted()
         try:
+            if checkpoint := IMAGE_POLL_RECEIPT.get():
+                await checkpoint(task_id, provider, model)
             task_result = await wait_for_image_task(client, task_id, provider, model=model)
             # The poll response may omit the submission id; retrieval must retain its original identity (#493).
             if isinstance(task_result, dict) and not extract_task_id(task_result):
