@@ -4,17 +4,23 @@ import sys as _sys
 import os as _os
 _app_main = _sys.modules.get(_os.environ.get('FIREFLY_MAIN_MODULE', '')) or _sys.modules.get('main') or _sys.modules['__main__']
 import os
-import re
 import base64
-import shutil
 import uuid
 import mimetypes
-from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field
-from app.core import (Base64UploadRequest, BaseModel, Field, File, HTTPException, Image, LOCAL_IMAGE_IMPORT_EXTS, LOCAL_IMAGE_IMPORT_MAX_BYTES, List, LocalImageImportRequest, Request, UploadFile, _local_upload_kind_ext, _os, _sys, base64, ensure_same_origin_request, mimetypes, normalize_local_image_path, os, re, shutil, urllib, uuid)
-from app.core import _local_upload_kind_ext
+from io import BytesIO
+from struct import error as StructError
+from typing import Annotated
+
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from PIL import Image, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
+
+from app.core import (
+    Base64UploadRequest, LocalImageImportRequest, _local_upload_kind_ext,
+    _sniff_image_ext_bytes, ensure_same_origin_request, normalize_local_image_path,
+)
 from app.services import local_assets as _local_assets
-from app.services.local_assets import import_local_image_file
+from app.services.local_assets import import_local_image_file  # noqa: F401 - re-exported by main
 _from_main_names = ['output_path_for', 'output_url_for']
 import app.services as _svc
 for _nm in _from_main_names:
@@ -26,48 +32,155 @@ for _nm in _from_main_names:
 router = APIRouter()
 
 
-@router.post('/api/ai/upload')
-async def upload_ai_reference(files: List[UploadFile]=File(...)):
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_CANVAS_IMAGE_FORMATS = {
+    'PNG': ('.png', 'image/png'), 'JPEG': ('.jpg', 'image/jpeg'),
+    'WEBP': ('.webp', 'image/webp'), 'GIF': ('.gif', 'image/gif'),
+}
+_CANVAS_IMAGE_EXTS = {ext for ext, _ in _CANVAS_IMAGE_FORMATS.values()} | {'.jpeg'}
+_CANVAS_IMAGE_MIMES = {mime for _, mime in _CANVAS_IMAGE_FORMATS.values()} | {'image/jpg'}
+_CANVAS_UPLOAD_ERRORS = {
+    'empty': '你上传的文件为空。',
+    'oversize': '你上传的文件超过单个文件 50 MiB 的上限。',
+    'unsupported': '你上传的文件格式不受支持。图片支持 PNG、JPEG、WebP、GIF。',
+    'invalid': '你上传的文件已损坏或不是有效的媒体文件。图片支持 PNG、JPEG、WebP、GIF。',
+}
+
+
+def _has_canvas_av_signature(content: bytes, kind: str, ext: str) -> bool:
+    # Keep the existing A/V routing without trusting a declared MIME type alone.
+    # This is container recognition, not an A/V decode or codec compatibility check.
+    head = content[:64]
+    if len(head) >= 16 and head[4:8] == b'ftyp':
+        brand = head[8:12]
+        av_brands = {b'qt  ', b'mp41', b'mp42', b'avc1', b'dash', b'M4A ', b'M4V ', b'M4B ', b'MSNV', b'F4V ', b'F4A '}
+        return (brand in av_brands or brand.startswith((b'iso', b'3g'))) and b'moov' in content and b'mdat' in content
+    if head.startswith(b'OggS\x00'):
+        return len(head) >= 27 and len(content) > 27 + head[26]
+    if head[:4] in {b'RIFF', b'RIFX', b'RF64'}:
+        return len(head) > 20 and head[8:12] in ({b'WAVE'} if kind == 'audio' else {b'AVI ', b'AVIX'})
+    if head.startswith(b'\x1aE\xdf\xa3'):
+        return b'webm' in head or b'matroska' in head
+    if kind == 'video':
+        if ext == '.mov' and head[4:8] in {b'moov', b'wide', b'free', b'mdat', b'skip', b'pnot'}:
+            return b'moov' in content and b'mdat' in content
+        signatures = (b'FLV\x01', b'\x00\x00\x01\xba', b'\x00\x00\x01\xb3', b'0&\xb2u\x8ef\xcf\x11\xa6\xd9\x00\xaa\x00b\xcel')
+        return (len(head) > 16 and head.startswith(signatures)) or (
+            len(content) > 376 and content[0] == content[188] == content[376] == 0x47
+        )
+    if len(head) >= 42 and head.startswith((b'fLaC\x00\x00\x00\x22', b'fLaC\x80\x00\x00\x22')):
+        return True
+    if len(head) > 16 and head.startswith((b'#!AMR\n', b'#!AMR-WB\n', b'ADIF')):
+        return True
+    if len(head) > 20 and head[:4] == b'FORM' and head[8:12] in {b'AIFF', b'AIFC'}:
+        return True
+    offset = 0
+    if len(head) >= 10 and head.startswith(b'ID3') and all(byte < 128 for byte in head[6:10]):
+        offset = 10 + sum(byte << shift for byte, shift in zip(head[6:10], (21, 14, 7, 0)))
+        if head[5] & 0x10:
+            offset += 10
+    frame = content[offset:offset + 4]
+    if len(content) < offset + 8 or frame[0] != 0xff:
+        return False
+    if frame[1] & 0xf6 == 0xf0:  # ADTS AAC sync; its layer bits must be zero.
+        return frame[2] & 0x3c < 0x34
+    return (
+        frame[1] & 0xe0 == 0xe0 and frame[1] & 0x18 != 0x08 and frame[1] & 0x06 != 0
+        and frame[2] & 0xf0 != 0xf0 and frame[2] & 0x0c != 0x0c
+    )
+
+
+def _canvas_upload_type(content: bytes, name: str, content_type: str) -> tuple[str, str, str]:
+    """Return (kind, extension, MIME), or an error code in place of the kind."""
+    ext = os.path.splitext(name)[1].lower()
+    mime = content_type.split(';', 1)[0].strip()
+    image_hint = ext in _CANVAS_IMAGE_EXTS or mime in _CANVAS_IMAGE_MIMES or (
+        _sniff_image_ext_bytes(content[:16]) in _CANVAS_IMAGE_EXTS
+    )
+    try:
+        with Image.open(BytesIO(content)) as probe:
+            canonical = _CANVAS_IMAGE_FORMATS.get(probe.format)
+            if canonical is None:
+                return 'unsupported', '', ''
+            image_hint = True
+            probe.verify()
+        # Pillow can decode pixels without the PNG IEND checksum or GIF trailer.
+        if (canonical[0] == '.png' and not content.endswith(b'\x00\x00\x00\x00IEND\xaeB`\x82')) or (
+            canonical[0] == '.gif' and not content.endswith(b'\x00;')
+        ):
+            return 'invalid', '', ''
+        with Image.open(BytesIO(content)) as decoded:
+            # Loading only the first frame leaves broken animated uploads undetected.
+            for frame in range(getattr(decoded, 'n_frames', 1)):
+                decoded.seek(frame)
+                if Image.MAX_IMAGE_PIXELS is not None and decoded.width * decoded.height > Image.MAX_IMAGE_PIXELS:
+                    return 'invalid', '', ''
+                decoded.load()
+        return 'image', *canonical
+    except UnidentifiedImageError:
+        pass
+    except (OSError, ValueError, SyntaxError, EOFError, IndexError, OverflowError, StructError, Image.DecompressionBombError):
+        if image_hint:
+            return 'invalid', '', ''
+
+    kind, media_ext = _local_upload_kind_ext(name, content_type)
+    if kind in {'audio', 'video'} and _has_canvas_av_signature(content, kind, media_ext):
+        return kind, media_ext, content_type
+    return ('invalid' if image_hint or kind in {'audio', 'video'} else 'unsupported'), '', ''
+
+
+def _save_ai_reference(content: bytes, name: str, kind: str, ext: str, content_type: str) -> dict:
+    filename = f'ai_ref_{uuid.uuid4().hex[:12]}{ext}'
+    path = output_path_for(filename, 'input')
+    with open(path, 'wb') as f:
+        f.write(content)
+    return {'url': output_url_for(filename, 'input'), 'name': name or filename, 'kind': kind, 'mime': content_type}
+
+
+async def _upload_canvas_media(files: list[UploadFile]) -> dict:
     uploaded = []
-    image_exts = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
-    video_exts = {'.mp4', '.webm', '.mov', '.m4v', '.flv'}
-    audio_exts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'}
-    doc_exts = {'.pdf', '.txt', '.md', '.markdown', '.doc', '.docx', '.xls', '.xlsx', '.csv', '.json', '.zip', '.yaml', '.yml', '.log'}
-    max_upload_bytes = 50 * 1024 * 1024
+    errors = []
+    for index, file in enumerate(files):
+        name = file.filename or ''
+        if file.size is not None and file.size > _MAX_UPLOAD_BYTES:
+            code = 'oversize'
+        else:
+            content = await file.read(_MAX_UPLOAD_BYTES + 1)
+            if len(content) > _MAX_UPLOAD_BYTES:
+                code = 'oversize'
+            elif not content:
+                code = 'empty'
+            else:
+                kind, ext, content_type = await run_in_threadpool(
+                    _canvas_upload_type, content, name, (file.content_type or '').lower(),
+                )
+                if kind not in _CANVAS_UPLOAD_ERRORS:
+                    uploaded.append(await run_in_threadpool(_save_ai_reference, content, name, kind, ext, content_type))
+                    continue
+                code = kind
+        errors.append({'index': index, 'name': name, 'code': code, 'message': _CANVAS_UPLOAD_ERRORS[code]})
+    return {'files': uploaded, 'errors': errors}
+
+
+@router.post('/api/ai/upload')
+async def upload_ai_reference(files: list[UploadFile] = File(...), canvas_media: Annotated[bool, Form()] = False):
+    if canvas_media:
+        return await _upload_canvas_media(files)
+    uploaded = []
     for file in files:
         content = await file.read()
         if not content:
             continue
-        if len(content) > max_upload_bytes:
-            raise HTTPException(status_code=413, detail=f"{file.filename or '文件'} 超过 50MB，无法上传")
-        ext = os.path.splitext(file.filename or '')[1].lower()
+        name = file.filename or ''
+        if len(content) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"{name or '文件'} 超过 50MB，无法上传")
         content_type = (file.content_type or '').lower()
-        kind = 'image'
-        if ext in video_exts or content_type.startswith('video/'):
-            kind = 'video'
-            if ext not in video_exts:
-                ext = '.webm' if 'webm' in content_type else '.mov' if 'quicktime' in content_type else '.mp4'
-        elif ext in audio_exts or content_type.startswith('audio/'):
-            kind = 'audio'
-            if ext not in audio_exts:
-                ext = '.wav' if 'wav' in content_type else '.ogg' if 'ogg' in content_type else '.m4a' if 'mp4' in content_type else '.mp3'
-        elif ext in image_exts or content_type.startswith('image/'):
-            kind = 'image'
-            if ext not in image_exts:
-                ext = '.jpg' if 'jpeg' in content_type else '.webp' if 'webp' in content_type else '.gif' if 'gif' in content_type else '.png'
-        elif ext in doc_exts or content_type.startswith(('text/', 'application/')):
+        kind, ext = _local_upload_kind_ext(name, content_type)
+        if kind is None:
             kind = 'file'
             if not ext:
-                ext = mimetypes.guess_extension(content_type) or '.bin'
-        else:
-            kind = 'file'
-            if not ext:
-                ext = '.bin'
-        filename = f'ai_ref_{uuid.uuid4().hex[:12]}{ext}'
-        path = output_path_for(filename, 'input')
-        with open(path, 'wb') as f:
-            f.write(content)
-        uploaded.append({'url': output_url_for(filename, 'input'), 'name': file.filename or filename, 'kind': kind, 'mime': content_type})
+                ext = (mimetypes.guess_extension(content_type) if content_type.startswith(('text/', 'application/')) else None) or '.bin'
+        uploaded.append(_save_ai_reference(content, name, kind, ext, content_type))
     return {'files': uploaded}
 
 

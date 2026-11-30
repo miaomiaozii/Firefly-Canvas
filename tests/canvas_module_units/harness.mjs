@@ -244,6 +244,7 @@ export function createCanvasContext({ locationSearch = '' } = {}) {
     // `new URLSearchParams(location.search)` 直接 ReferenceError。
     ctx.URL = URL;
     ctx.URLSearchParams = URLSearchParams;
+    ctx.AbortSignal = AbortSignal;
     ctx.console = console;
     ctx.queueMicrotask = (fn) => { Promise.resolve().then(fn); };
     ctx.setTimeout = (fn, ms, ...args) => {

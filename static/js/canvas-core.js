@@ -597,9 +597,11 @@ function createSmartCanvasPendingJournal({mergeValue}={}){
             return smartCanvasDataClone(entry);
         },
         checkpoint(){ return {seq}; },
-        acknowledge(token){
+        acknowledge(token, deferred){
             if(!Number.isSafeInteger(token?.seq) || token.seq < 0) throw new TypeError('Invalid canvas journal checkpoint');
             pending = pending.filter(entry => entry.seq > token.seq);
+            // Deferred edits precede any user input recorded while the safe subset was in flight.
+            if(deferred?.changes.length) pending.unshift({seq:token.seq, delta:smartCanvasDataClone(deferred)});
         },
         replay(serverCanvas){
             let replayed = smartCanvasDataClone(serverCanvas || {});

@@ -495,6 +495,76 @@ test('R4d: media import changes reference identity without losing a later rename
     assert.equal(sent[1].mutations.find(item=>item.node?.id==='prompt').node.images[0].name,'late rename');
 });
 
+test('#550: a partial acknowledgement preserves the failed image and later edits across a 409 rebase', async()=>{
+    const initial = seed();
+    initial.nodes.push({id:'other', type:'smart-image', images:[{asset_id:'durable', name:'existing'}]});
+    const e = editor(initial);
+    const pending = {id:'pending', type:'smart-image', images:[{output_id:'pending-output', url:'/assets/input/broken.png', name:'before'}]};
+    e.live().nodes.push(pending);
+    e.live().connections.push({id:'safe-edge', sourceNodeId:'prompt', targetNodeId:'other'}, {id:'pending-edge', from:'other', to:'pending'});
+    e.edit('safe local edit');
+    const remote = copy(initial);
+    remote.revision = 5;
+    remote.updated_at = 500;
+    remote.nodes.push({id:'new-remote', type:'smart-prompt', text:'keep remote'});
+    const sent = [];
+    let release;
+    e.ctx.fetch = async (url, options) => {
+        if(url.endsWith('/media/import')) return {ok:false, status:500, json:async()=>({detail:'Temporary archive error'})};
+        assert.equal(options.method, 'PATCH');
+        sent.push(JSON.parse(options.body));
+        if(sent.length === 1){
+            await new Promise(resolve => {release = resolve;});
+            return {ok:false, status:409, json:async()=>({detail:{canvas:remote}})};
+        }
+        return {ok:true, status:200, json:async()=>({saved:true, revision:6, updated_at:600})};
+    };
+    const saving = e.call('saveCanvas');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof release, 'function', 'the safe PATCH proceeds despite failed archive');
+    e.live().nodes.find(node => node.id === 'pending').images[0].name = 'renamed while saving';
+    e.call('scheduleSave');
+    release();
+    assert.equal(await saving, false, 'partial save cannot be reported as a full save');
+    assert.equal(sent.length, 2);
+    for(const batch of sent){
+        assert.equal(batch.mutations.find(change => change.node?.id === 'prompt')?.node.text, 'safe local edit');
+        assert.ok(batch.mutations.some(change => change.edge?.id === 'safe-edge'));
+        assert.doesNotMatch(JSON.stringify(batch), /broken\.png|pending-edge|pending-output/);
+    }
+    assert.equal(e.ctx.persistedCoreSnapshot.nodes.pending, undefined);
+    assert.equal(e.ctx.persistedCoreSnapshot.edges['pending-edge'], undefined);
+    assert.ok(e.ctx.persistedCoreSnapshot.edges['safe-edge']);
+    assert.deepEqual(e.state().nodes.find(node => node.id === 'pending').images, [{...pending.images[0], name:'renamed while saving'}]);
+    assert.ok(e.live().connections.some(edge => edge.id === 'pending-edge'));
+    assert.ok(e.live().nodes.some(node => node.id === 'new-remote'));
+});
+
+test('#550: a legacy bad URL is neither erased nor rewritten while an unrelated node saves', async()=>{
+    const initial = seed();
+    const legacy = {id:'legacy-image', type:'smart-image', images:[{url:'/assets/input/broken.png', name:'legacy'}]};
+    initial.nodes.push(legacy);
+    const e = editor(initial);
+    e.edit('safe edit');
+    const sent = [];
+    let imports = 0;
+    e.ctx.fetch = async (url, options) => {
+        if(url.endsWith('/media/import')){
+            imports++;
+            return {ok:false, status:400, json:async()=>({detail:'Unusable source'})};
+        }
+        sent.push(JSON.parse(options.body));
+        return {ok:true, status:200, json:async()=>({saved:true, revision:5, updated_at:500})};
+    };
+    assert.equal(await e.call('saveCanvas'), false);
+    assert.equal(await e.call('saveCanvas'), false);
+    assert.equal(imports, 1, 'known permanent failure is not repeatedly requested');
+    assert.equal(sent.length, 1);
+    assert.doesNotMatch(JSON.stringify(sent), /legacy-image|broken\.png/);
+    assert.deepEqual(JSON.parse(e.ctx.persistedCoreSnapshot.nodes['legacy-image']), legacy);
+    assert.deepEqual(e.state().nodes.find(node => node.id === 'legacy-image').images, legacy.images);
+});
+
 test('#375: redo of an Agent addition retains terminal result received while its undo is pending',async()=>{
     const e=editor();const remote=seed();remote.revision=5;remote.updated_at=500;
     remote.nodes.push({id:'task',type:'agent-task',status:'queued',result:null});
