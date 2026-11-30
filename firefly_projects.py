@@ -3133,6 +3133,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             raise InvalidMutation("生成结果缺少画布节点标识")
         clean_media = copy.deepcopy(media)
         clean_history = copy.deepcopy(history_record)
+        # #543: an explicit null retires the bound receipt in the same commit as the last output.
+        retire_image_poll = append_recovered and media_kind == "image" and (
+            "image_poll" in clean_history and clean_history["image_poll"] is None
+        )
+        if retire_image_poll:
+            clean_history.pop("image_poll")
         if media_kind not in {"image", "video"}:
             raise InvalidMutation("生成结果媒体类型不受支持")
         if not clean_media:
@@ -3245,6 +3251,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     merged_media.append(copy.deepcopy(item))
                     remember_output(item)
                 node["images"] = merged_media
+                if append_recovered and media_kind == "image" and completed_task_id and any(
+                    item.get("idempotencyKey") == f"retry:{completed_task_id}" for item in pending_tasks
+                ):
+                    # #543: a pending retry must append even if it began before any image existed.
+                    node["_generationBatchApplied"] = True
             else:
                 node["images"] = clean_media
                 if batch_active:
@@ -3313,6 +3324,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     for key, value in clean_history.items():
                         if key != "outputs":
                             merged_record[key] = copy.deepcopy(value)
+                    if retire_image_poll:
+                        merged_record.pop("image_poll", None)
                     merged_record["outputs"] = self._merge_generation_outputs(
                         merged_record.get("outputs") or [],
                         clean_history.get("outputs") or [],

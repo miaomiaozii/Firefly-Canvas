@@ -222,12 +222,17 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        self.assertEqual(rev["reverse_names"], 276)
-        self.assertEqual(rev["reverse_core_refs"], 1028)
-        self.assertEqual(rev["core_dominant_names"], 182)
-        self.assertEqual(rev["core_dominant_core_refs"], 833)
+        self.assertEqual(rev["reverse_names"], 279)
+        self.assertEqual(rev["reverse_core_refs"], 1032)
+        self.assertEqual(rev["core_dominant_names"], 183)
+        self.assertEqual(rev["core_dominant_core_refs"], 834)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 33)
+        for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),
+                                           ("clearSmartFailedGenerationTasks", 2, 3),
+                                           ("smartProjectImageRecoveries", 1, 0)):
+            row = rows[("canvas-generation-tasks.js", name)]
+            self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
         self.assertEqual(rows[("canvas-generation-cascade.js", "composer")]["core_refs"], 66)
         self.assertEqual(rows[("canvas-node-types.js", "NODE_TYPE_IMAGE")], {
             "name": "NODE_TYPE_IMAGE", "owner": "canvas-node-types.js",

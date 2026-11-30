@@ -138,6 +138,8 @@ CATEGORY_BY_NAME = {
     "smartGroupImageRefs": "hub",
     "smartRecoverableImageTask": "hub",
     "smartFailedGenerationTasks": "hub",
+    "clearSmartFailedGenerationTasks": "hub",
+    "smartProjectImageRecoveries": "hub",
     # #392: classify the actual owner responsibilities, never filter the counts.
     "finalizePendingCanvasUndo": "hub",
     "reconcileCanvasDeltaMediaReferences": "util",

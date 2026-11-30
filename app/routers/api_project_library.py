@@ -542,7 +542,7 @@ def recover_project_image_task(
             failed_at = _app_main.now_ms()
             created_at = round(durable['created_at'] * 1000) if task_id.startswith('agent_img_') else failed_at
             failure_record = {
-                'id': f'generation-{uuid.uuid4().hex}',
+                'id': receipt['history_id'] if uncertain_cancel else f'generation-{uuid.uuid4().hex}',
                 'task_id': task_id,
                 'idempotency_key': durable.get('idempotency_key') or task_id,
                 'type': 'online-image',
@@ -1762,20 +1762,27 @@ async def _recover_bound_image_once(project_id, task_id, task):
     key = (project_id, task_id)
     with CANVAS_TASK_LOCK:
         current = CANVAS_TASKS.get(task_id)
-        if (key in _MANUAL_IMAGE_POLLS or not current
-                or current.get('status') not in {'failed', 'timeout'} or current.get('retry_task_id')):
+        if key in _MANUAL_IMAGE_POLLS or not current or current.get('status') not in {'failed', 'timeout'}:
             return None
         receipt = _bound_image_receipt(current)
         slots = receipt.get('slots') or {}
-        bound = [(index, slot) for index, slot in slots.items()
-                 if slot.get('task_id') and not slot.get('settled')]
+        remaining = {index: slot for index, slot in slots.items() if not slot.get('settled')}
+        bound = [(index, slot) for index, slot in remaining.items() if slot.get('task_id')]
         if not bound:
             return None
         _MANUAL_IMAGE_POLLS.add(key)
         snapshot = copy.deepcopy(current)
     try:
         prior = snapshot.get('history_record') or (snapshot.get('result') or {}).get('history_record') or {}
-        remaining = dict(slots)
+        if not prior:
+            # A failed cancel can leave only the pending receipt and its partial history on disk.
+            try:
+                opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
+            except (HTTPException, ProjectStoreError, OSError):
+                return {**snapshot, 'recover': {'status': 'unknown', 'error': _IMAGE_UNKNOWN}}
+            prior = next((record for record in opened['canvas'].get('history') or []
+                          if record.get('id') == receipt['history_id'] and record.get('task_id') == task_id), {})
+        retired = set(slots) - set(remaining)
         diagnostics = {}
         changed = False
         confirmed_error = '服务商明确返回任务失败。'
@@ -1796,6 +1803,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                         identity = hashlib.sha256(f'{task_id}:{index}:{ordinal}'.encode()).hexdigest()[:32]
                         recovered.append({**item, 'output_id': f'output-{identity}'})
                 outstanding = {k: v for k, v in remaining.items() if k != index}
+                outputs = [*(prior.get('outputs') or []), *_history_output_entries(recovered, 'image')]
+                succeeded = not outstanding and bool(outputs)
                 record = {**prior, 'id': prior.get('id') or receipt['history_id'],
                           'task_id': task_id, 'type': 'online-image',
                           'result_node_id': snapshot['result_node_id'],
@@ -1804,17 +1813,19 @@ async def _recover_bound_image_once(project_id, task_id, task):
                           'actual_model': snapshot.get('model') or '',
                           'upstream_task_id': next((item['task_id'] for item in outstanding.values()
                                                     if item.get('task_id')), slot['task_id']),
-                          'status': 'failed' if outstanding or outcome == 'failed' else 'succeeded',
-                          'submission_unknown': bool(outstanding), 'bound_image_poll': True,
+                          'status': 'succeeded' if succeeded else 'failed',
+                          'submission_unknown': bool(outstanding), 'bound_image_poll': not succeeded,
                           'recovered': bool(recovered) or prior.get('recovered', False),
-                          'error': _IMAGE_UNKNOWN if outstanding else confirmed_error if outcome == 'failed' else '',
-                          'image_poll': {**receipt, 'slots': outstanding},
-                          'outputs': [*(prior.get('outputs') or []), *_history_output_entries(recovered, 'image')]}
+                          'error': _IMAGE_UNKNOWN if outstanding else '' if succeeded else confirmed_error,
+                          'image_poll': {**receipt, 'slots': outstanding} if outstanding else None,
+                          'outputs': outputs}
                 if recovered:
                     canvas = await asyncio.to_thread(
                         _app_main.project_store_call, 'complete_image_generation', project_id,
                         snapshot['result_node_id'], recovered, record, task_id=task_id, append_recovered=True)
                 else:
+                    if not outstanding:
+                        record.pop('image_poll')
                     canvas = await asyncio.to_thread(
                         _app_main.project_store_call, 'fail_image_generation', project_id,
                         snapshot['result_node_id'], task_id, record)
@@ -1834,13 +1845,15 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 if CANVAS_TASKS.get(task_id) is current:
                     current.pop('image_poll', None)
                     current.update(snapshot)
+            retired.add(index)
             try:
                 await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
             except Exception:
-                # The durable receipt can still need its URL if the flush failed.
+                # A failed flush cannot authorize removal of the original URLs.
                 pass
             else:
-                await _retire_private_image_polls(project_id, receipt, [index])
+                await _retire_private_image_polls(project_id, receipt, retired)
+                retired.clear()
             if outcome == 'failed':
                 diagnostics['failed'] = confirmed_error
         if changed:
@@ -2342,9 +2355,6 @@ async def retry_project_image_task(project_id: str, task_id: str, request: Reque
     content = json.loads(bytes(response.body).decode('utf-8'))
     retry_task_id = str(content.get('task_id') or '')
     with CANVAS_TASK_LOCK:
-        previous = CANVAS_TASKS.get(str(task_id))
-        if isinstance(previous, dict):
-            previous['retry_task_id'] = retry_task_id
         retry_task = CANVAS_TASKS.get(retry_task_id)
         if isinstance(retry_task, dict):
             retry_task['retry_of_task_id'] = str(task_id)

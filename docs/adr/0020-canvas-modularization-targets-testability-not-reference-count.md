@@ -667,7 +667,7 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 
 #### 失败生图取回入口（#543）
 
-失败卡使用 `canvas-generation-tasks.js` 的 `smartFailedGenerationTasks` 投影，避免核心猜测后台收据；反向新增一行（核心 1、owner 1，`hub`），实测 **275 / 1027 / 182 / 833 → 276 / 1028 / 182 / 833**。正向模块自由引用和接口计数不变。
+失败卡使用 `canvas-generation-tasks.js` 的 `smartFailedGenerationTasks` 投影，避免核心猜测后台收据；同节点只展示最新失败卡，仍保留逐单取回入口。核心通过 `clearSmartFailedGenerationTasks` 和 `smartProjectImageRecoveries` 使用同一投影，避免清空本地卡后由历史重新挂回。这三行均按 `hub` 计数，核心／owner 引用分别为 **1/1、2/3、1/0**。用同一提取器对含 #547 的 `026d19cf` 与候选实测，反向 **276 / 1028 / 182 / 833 → 279 / 1032 / 183 / 834**，正向仍为 **588 = 256 自由 + 332 接口**。
 
 #### 画布焦点与 Agent 停靠选择（#535）
 

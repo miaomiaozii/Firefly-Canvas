@@ -1734,7 +1734,7 @@ for (const scenario of ['no outputs', 'cancelled', 'http error', 'network error'
     const node = {id:'branch', type:'smart-image', images:[], failedGenerationTasks:failures};
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
-    for(const name of ['nodeBodyHtml', 'failedGenerationBodyHtml', 'projectImageRecoveryButtonHtml']){
+    for(const name of ['nodeBodyHtml', 'failedGenerationBodyHtml', 'projectImageRecoveryButtonHtml', 'projectImageRecoveryActionsHtml']){
         const start = source.indexOf(`function ${name}(`);
         const end = source.indexOf('\n}', start) + 2;
         assert.ok(start >= 0 && end > start);
@@ -1769,7 +1769,7 @@ for (const scenario of ['no outputs', 'cancelled', 'http error', 'network error'
 function bindFailedImageCard(ctx, harness, node){
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
     loadHostFunctions(ctx, source, ['nodeBodyHtml', 'failedGenerationBodyHtml', 'smartRecoverableImageTask',
-        'projectImageRecoveryButtonHtml', 'imageTaskRecoverBodyHtml', 'bindNodeEvents']);
+        'projectImageRecoveryButtonHtml', 'projectImageRecoveryActionsHtml', 'imageTaskRecoverBodyHtml', 'bindNodeEvents']);
     const el = harness.makeElement();
     el.dataset.id = node.id;
     Object.assign(ctx, {
@@ -1781,9 +1781,10 @@ function bindFailedImageCard(ctx, harness, node){
         world:{querySelectorAll:selector=>selector === '.image-node' ? [el] : []},
     });
     const render = globalFunction(ctx, 'nodeBodyHtml');
+    const recoveryState = globalFunction(ctx, 'smartProjectImageRecoveries');
     const bind = globalFunction(ctx, 'bindNodeEvents');
     return () => {
-        const html = render(node, {width:100, height:100});
+        const html = render(node, {width:100, height:100}, recoveryState(node));
         const buttons = [...html.matchAll(/<button\b[^>]*>/g)].map(([tag]) => {
             const button = harness.makeElement('button');
             for(const [,name,value] of tag.matchAll(/data-([\w-]+)="([^"]*)"/g)){
@@ -1799,14 +1800,168 @@ function bindFailedImageCard(ctx, harness, node){
             return buttons.filter(button => key in button.dataset);
         };
         bind();
-        const click = selector => {
-            const button = el.querySelectorAll(selector)[0];
+        const click = (selector, taskId) => {
+            const button = el.querySelectorAll(selector).find(item => !taskId || item.dataset.taskId === taskId);
             assert.ok(button && !button.disabled, selector);
             button.dispatchEvent({type:'click', preventDefault(){}, stopPropagation(){}});
         };
         return {html, click};
     };
 }
+
+test('#543 return3: manual URL clears the real history-derived failure card without losing its original', async () => {
+    const taskId = 'project_img_original';
+    const node = {id:'img', type:'smart-image', images:[]};
+    const history = [{task_id:taskId, result_node_id:node.id, status:'failed', submission_unknown:true, error:'history-only failure'}];
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history}});
+    const card = bindFailedImageCard(ctx, harness, node);
+    Object.assign(ctx, {
+        ffDialog:{input:async()=>'/replacement.png'}, File,
+        uploadProjectMedia:async()=>({id:'replacement', url:'/replacement.png'}),
+    });
+    harness.fetchResponder = url => url === '/replacement.png'
+        ? {ok:true, blob:async()=>new Blob(['fixture'])}
+        : fakeResponse({data:{status:'failed', can_recover:true, submission_unknown:true}});
+    const resume = globalFunction(ctx, 'resumeSmartPendingTasks');
+    resume();
+    await tick();
+    assert.match(card().html, /generation-failed-panel/);
+    assert.match(card().html, /history-only failure/);
+    assert.equal(node.failedGenerationTasks, undefined, 'the displayed failure came from history, not the node');
+    card().click('[data-image-task-url]');
+    await tick();
+    assert.deepEqual(fromContext(node.failedGenerationTasks), [], 'real manual URL handler cleared the node');
+    assert.equal(harness.element('toast').textContent, 'smart.imageWrittenToCanvas', 'the actual clear path completed');
+    evaluate(ctx, 'canvas = {...canvas, revision:8}');
+    resume();
+    await tick();
+    const after = card().html;
+    assert.doesNotMatch(after, /generation-failed-panel/, `history-derived cleared card returned: ${after}`);
+    assert.match(after, /data-task-id="project_img_original"/, 'clearing the card did not discard the original recovery');
+    assert.equal(harness.fetchLog.filter(({url})=>url.endsWith('?recover=0')).length, 1);
+});
+
+for(const check of ['concurrency', 'eligibility', 'deduplication']) test(`#543 return3: 200 history failures: ${check}`, async () => {
+    const node = {id:'img', type:'smart-image', images:[]};
+    const history = Array.from({length:200}, (_, i) => ({task_id:`project_img_${i}`, result_node_id:node.id,
+        status:'failed', submission_unknown:i % 2 === 0, bound_image_poll:true, completed_at:i+1}));
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history}});
+    const pending = [];
+    harness.fetchResponder = () => new Promise(resolve => pending.push(resolve));
+    const resume = globalFunction(ctx, 'resumeSmartPendingTasks');
+    resume();
+    const peakAtOpen = pending.length;
+    if(check === 'deduplication'){
+        evaluate(ctx, 'canvas = {...canvas, revision:8}');
+        resume();
+        assert.equal(harness.fetchLog.length, peakAtOpen, 'a mid-scan revision must not enqueue duplicate requests');
+    }
+    for(let rounds = 0; pending.length && rounds < history.length; rounds++){
+        for(const resolve of pending.splice(0)) resolve(fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true}}));
+        await tick();
+        if(check === 'concurrency') assert.ok(pending.length <= 4, `later batch in flight: ${pending.length}`);
+    }
+    const firstRead = harness.fetchLog.map(({url})=>url);
+    if(check === 'concurrency') assert.ok(peakAtOpen <= 4, `opening got ${peakAtOpen} in-flight GETs`);
+    if(check === 'eligibility'){
+        const expected = history.filter(item=>item.submission_unknown).map(item=>item.task_id).sort();
+        assert.deepEqual(firstRead.map(url=>/\/([^/]+)\?recover=0$/.exec(url)?.[1]).sort(), expected);
+        assert.equal(globalFunction(ctx, 'smartFailedGenerationTasks')(node).length, 1);
+    }
+    if(check === 'deduplication'){
+        assert.equal(new Set(firstRead).size, 100);
+        assert.equal(firstRead.length, 100);
+        evaluate(ctx, 'canvas = {...canvas, revision:9}');
+        resume();
+        assert.equal(harness.fetchLog.length, firstRead.length, 'remote revision must not cause any more GETs');
+    }
+});
+
+test('#543 return3: only authoritative unknown history can show a failure, and failed reads also count', async () => {
+    const node = {id:'img', type:'smart-image', images:[]};
+    const history = ['unknown', 'confirmed', 'unavailable'].map((name, index) => ({task_id:`project_img_${name}`,
+        result_node_id:node.id, status:'failed', submission_unknown:true, completed_at:index+1}));
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history}});
+    const card = bindFailedImageCard(ctx, harness, node);
+    harness.fetchResponder = url => {
+        if(url.includes('unavailable')) return fakeResponse({ok:false, status:503});
+        return fakeResponse({data:{status:'failed', ...(url.includes('confirmed') ? {} : {submission_unknown:true})}});
+    };
+    const resume = globalFunction(ctx, 'resumeSmartPendingTasks');
+    resume();
+    await tick();
+    assert.match(card().html, /data-image-task-retry="img" data-task-id="project_img_unknown"/);
+    evaluate(ctx, 'canvas = {...canvas, revision:8, history:canvas.history.map(record => ({...record, submission_unknown:false}))}');
+    resume();
+    assert.doesNotMatch(card().html, /generation-failed-panel/);
+    assert.equal(harness.fetchLog.length, 3, 'no repeat GET, even after a failed read');
+});
+
+test('#543 return3: latest failure card and each original recovery have separate authority', async () => {
+    const node = {id:'img', type:'smart-image', images:[]};
+    const older = {task_id:'project_img_old', result_node_id:node.id, status:'failed', submission_unknown:true,
+        error:'older recoverable error', completed_at:10};
+    const recent = {...older, task_id:'project_img_recent', error:'recent recoverable error', completed_at:20};
+    const latest = {taskId:'project_img_latest', error:'latest confirmed error', at:30};
+    node.failedGenerationTasks = [latest];
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history:[older, recent]}});
+    const card = bindFailedImageCard(ctx, harness, node);
+    const output = {url:'/recovered-old-original.png', kind:'image', output_id:'old-output'};
+    const recovered = [];
+    harness.fetchResponder = (url, options) => {
+        assert.notEqual(options?.method, 'POST');
+        const match = /\/(project_img_(?:old|recent))\?recover=([01])$/.exec(url);
+        assert.ok(match, url);
+        if(match[2] === '1'){
+            recovered.push(match[1]);
+            if(match[1] === older.task_id) return fakeResponse({data:{status:'succeeded', can_recover:false, result:{
+                history_recorded:true, result_node_id:node.id, project_revision:8,
+                final_node:{id:node.id, images:[output]}, image_items:[output],
+            }}});
+        }
+        return fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true}});
+    };
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    await tick();
+    assert.match(card().html, /generation-failed-error">latest confirmed error</);
+    assert.doesNotMatch(card().html, /generation-failed-error">(?:older|recent) recoverable error</);
+    card().click('[data-image-task-query]', older.task_id);
+    await tick();
+    assert.deepEqual(fromContext(node.images), [output], 'the older original can actually adopt its own result');
+    assert.match(card().html, /\/recovered-old-original\.png/);
+    assert.doesNotMatch(card().html, /generation-failed-panel|data-task-id="project_img_old"/);
+    card().click('[data-image-task-query]', recent.task_id);
+    await tick();
+    assert.deepEqual(recovered, [older.task_id, recent.task_id]);
+});
+
+test('#543 return3: retry reads only the failure named by the current card', async () => {
+    const latest = {taskId:'project_img_latest', error:'latest', at:30};
+    const node = {id:'img', type:'smart-image', images:[], failedGenerationTasks:[{taskId:'project_img_old', at:10}, latest]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const card = bindFailedImageCard(ctx, harness, node);
+    let confirmations = 0;
+    ctx.ffDialog = {ask:async()=>{ confirmations++; return false; }};
+    harness.fetchResponder = () => fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true,
+        request_payload:{prompt:'p', result_node_id:node.id}}});
+    const shown = card();
+    shown.click('[data-image-task-retry]', latest.taskId);
+    await tick();
+    assert.deepEqual(harness.fetchLog.map(({url})=>url), [
+        '/api/project-library/proj-1/image-generation-tasks/project_img_latest?recover=0',
+    ]);
+    assert.equal(confirmations, 1);
+    node.failedGenerationTasks.push({taskId:'project_img_remote', at:40});
+    shown.click('[data-image-task-retry]', latest.taskId);
+    await tick();
+    assert.equal(harness.fetchLog.length, 1, 'a stale button cannot retry a newer task');
+    node.failedGenerationTasks.pop();
+    assert.deepEqual(fromContext(node.failedGenerationTasks), [{taskId:'project_img_old', at:10}, latest]);
+});
 
 for(const mode of ['poll', 'reload', 'dispatching']) test(`#543 return2: ${mode} manual image recovery`, async () => {
     const taskId = 'project_img_original';
@@ -1919,7 +2074,7 @@ test('#438: 无提交标记时重试持久化失败任务，响应丢失仍可�
     const url = '/api/project-library/proj-1/image-generation-tasks/project_img_original';
     let posts = 0;
     harness.fetchResponder = (requestUrl, options) => {
-        if(requestUrl === url) return fakeResponse({data:{status:'failed', request_payload:original}});
+        if(requestUrl === `${url}?recover=0`) return fakeResponse({data:{status:'failed', request_payload:original}});
         if(requestUrl === `${url}/retry`){
             assert.equal(options.method, 'POST');
             assert.equal(options.body, undefined, '服务端重放原快照，不用当前节点重建请求');
@@ -1962,7 +2117,7 @@ for(const mode of ['decline', 'confirm', 'status-unavailable']) test(`#543: unkn
         return mode === 'confirm';
     }};
     harness.fetchResponder = (requestUrl, options) => {
-        if(requestUrl === url){
+        if(requestUrl === `${url}?recover=0`){
             if(mode === 'status-unavailable') return fakeResponse({ok:false, status:503});
             return fakeResponse({data:{status:'failed', submission_unknown:true, upstream_task_id:'original',
                 request_payload:payload, result:{}}});
@@ -1987,7 +2142,7 @@ test('retryFailedGeneration: 先取回已归档输出（无新计费），无归
         const nodes = [node];
         const { ctx, harness, calls } = loadGenerationTasksModule({ nodes });
         harness.fetchResponder = (url) => {
-            assert.equal(url, '/api/project-library/proj-1/image-generation-tasks/project_img_1');
+            assert.equal(url, '/api/project-library/proj-1/image-generation-tasks/project_img_1?recover=0');
             return fakeResponse({ data: { status: 'failed', result: { history_record: { outputs: [{ asset_id: 'a1', kind: 'image' }] } } } });
         };
         await globalFunction(ctx, 'retryFailedGeneration')('img-1');
@@ -2014,7 +2169,7 @@ test('retryFailedGeneration: 先取回已归档输出（无新计费），无归
         const nodes = [node];
         const { ctx, harness } = loadGenerationTasksModule({ nodes });
         harness.fetchResponder = (url, options) => {
-            if (url === '/api/project-library/proj-1/image-generation-tasks/project_img_1') {
+            if (url === '/api/project-library/proj-1/image-generation-tasks/project_img_1?recover=0') {
                 return fakeResponse({ data: { status: 'failed', result: {} } });
             }
             if (url === '/api/project-library/proj-1/image-generation-tasks') {

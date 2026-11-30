@@ -142,8 +142,13 @@ def image_query_outcome(payload, *, fal=False):
     """Classify an observation before treating any attached data as a result."""
     if not isinstance(payload, dict):
         return 'unknown', ''
-    outer_status = payload.get('status') or (None if fal else payload.get('task_status'))
-    status = str(outer_status or ('' if fal else image_task_status(payload))).strip().upper()
+    if fal:
+        status = str(payload.get('status') or '').strip().upper()
+    else:
+        # #543: The inner task state outranks envelope metadata; an outer-only state
+        # still gates images when the nested object is just a result container.
+        status = image_task_status(payload).strip() or str(
+            payload.get('status') or payload.get('task_status') or '').strip().upper()
     success = {'COMPLETED', 'SUCCEEDED', 'SUCCESS'} if fal else IMAGE_TASK_SUCCESS_STATUSES
     failed = {'ERRORED', 'ERROR', 'FAILED', 'CANCELLED'} if fal else IMAGE_TASK_FAILED_STATUSES
     if status in failed:

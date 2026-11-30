@@ -9620,7 +9620,7 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
     const h = layout.batchThumbHeight || BATCH_THUMB.HEIGHT;
     return `<div class="pending-batch-stack"><div class="loading-skeleton generation-placeholder-grid" style="grid-template-columns:repeat(${cols}, ${w}px);grid-template-rows:repeat(${rows}, ${h}px);gap:${layout.batchGap ?? BATCH_THUMB.GAP}px;width:100%;box-sizing:border-box;justify-content:center;align-content:center">${cells}</div>${statusbar}</div>`;
 }
-function nodeBodyHtml(node, layout){
+function nodeBodyHtml(node, layout, recoveries=[]){
     if(isSmartAgentTaskNode(node)) return agentTaskNodeBodyHtml(node);
     if(node.type === NODE_TYPE_GROUP) return smartGroupBodyHtml(node);
     if(isSmartConversationNode(node)) return conversationNodeBodyHtml(node);
@@ -9629,29 +9629,29 @@ function nodeBodyHtml(node, layout){
     if(node.type === NODE_TYPE_LOOP) return smartLoopBodyHtml(node);
     if(node.type === NODE_TYPE_LOCAL_EDIT) return localEditBodyHtml(node);
     const imgs = (node.images || []).map(imageForDisplay);
+    const recoveryOverlay = recoveries.length ? projectImageRecoveryActionsHtml(node, recoveries, true) : '';
     const retrievalBody = window.canvasResultRetrieval?.nodeHtml(node, layout, (source, index, style) => {
         const img = imageForDisplay(source);
         return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
     });
-    if(retrievalBody) return retrievalBody;
+    if(retrievalBody) return recoveryOverlay + retrievalBody;
     const recoverTask = smartRecoverableImageTask(node);
     if(recoverTask && imgs.length === 0){
-        return imageTaskRecoverBodyHtml(node, recoverTask, layout);
+        return recoveryOverlay + imageTaskRecoverBodyHtml(node, recoverTask, layout);
     }
-    const failures = !node.pending && !smartPendingTasks(node).length ? smartFailedGenerationTasks(node) : [];
-    if(failures.length && imgs.length === 0) return failedGenerationBodyHtml(node, failures, layout);
-    const partialRecovery = imgs.length ? projectImageRecoveryButtonHtml(node, failures.find(task => task.canRecover === true), true) : '';
+    const [failure] = !node.pending && !smartPendingTasks(node).length ? smartFailedGenerationTasks(node) : [];
+    if(failure && imgs.length === 0) return failedGenerationBodyHtml(node, failure, layout, recoveries);
     if(node.queued && imgs.length === 0 && !node.pending){
         const queuedProgress = smartPendingTasks(node).find(task => task?.progress)?.progress || {};
-        return generationPlaceholderHtml(layout, 1, true, queuedProgress, [], [], smartProjectTaskInfo(node), node.id);
+        return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, queuedProgress, [], [], smartProjectTaskInfo(node), node.id);
     }
     if(node.pending){
-        // 以提交时固化的 _batchTotal 渲染占位格（写回期间格子数/几何不变），已写回的图按序填入
+        // 写回期间保持提交时固化的格子数及几何。
         const count = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node.pending) || 1));
         const progress = smartPendingTasks(node).find(task => task?.progress)?.progress || {};
         const completed = (imgs || []).slice(0, count);
         const candidatePhases = Array.isArray(progress?.candidate_phases) ? progress.candidate_phases : [];
-        return generationPlaceholderHtml(layout, count, false, progress, completed, candidatePhases, smartProjectTaskInfo(node), node.id);
+        return recoveryOverlay + generationPlaceholderHtml(layout, count, false, progress, completed, candidatePhases, smartProjectTaskInfo(node), node.id);
     }
     if(imgs.length > 1 || (imgs.length === 1 && Number(node?._batchTotal) > 1)){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
@@ -9672,10 +9672,10 @@ function nodeBodyHtml(node, layout){
         const batchSlots = !node.pending && Number(node?._batchTotal) > 1 ? Math.min(8, Number(node._batchTotal)) : 0;
         const missingSlots = isBatchSpec && fixedCellH > 0 ? Math.max(0, batchSlots - imgs.length) : 0;
         const emptySlotHtml = Array.from({length: missingSlots}).map(() => `<div class="thumb-empty-slot" style="--thumb-w:${layout.thumb}px;--thumb-h:${fixedCellH}px" aria-hidden="true"></div>`).join('');
-        return `${partialRecovery}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(img)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`).join('')}${emptySlotHtml}</div>`;
+        return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(img)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`).join('')}${emptySlotHtml}</div>`;
     }
-    if(imgs[0]) return `${partialRecovery}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
-    return `<div class="node-drop" data-upload-action="files">
+    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
+    return `${recoveryOverlay}<div class="node-drop" data-upload-action="files">
         <span class="upload-node-main"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg></span>
         <span class="upload-node-title">${escapeHtml(tr('smart.createImportNode'))}</span>
         <span class="upload-node-sub">${escapeHtml(tr('smart.uploadNodeHint'))}</span>
@@ -9687,25 +9687,38 @@ function smartRecoverableImageTask(node){
     if(!Array.isArray(node?.recoveredGenerationTasks)) return null;
     return node.recoveredGenerationTasks.find(task => task.failed && task.recoverTaskId) || null;
 }
-function projectImageRecoveryButtonHtml(node, task, overlay=false){
-    if(!task) return '';
+function projectImageRecoveryButtonHtml(node, task, title=''){
     const querying = Boolean(task.querying);
     const label = tr(querying ? 'smart.queryingEllipsis' : 'smart.recoverImageResult');
-    return `<button type="button" class="generation-failed-url" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${overlay ? 'style="position:absolute;top:8px;left:8px;z-index:8"' : ''} ${querying ? 'disabled' : ''}>${ico(querying ? 'loader-2' : 'download')}<span>${escapeHtml(label)}</span></button>`;
+    const copy = title ? (querying ? `${title} · ${label}` : title) : label;
+    return `<button type="button" class="generation-failed-url" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${querying ? 'disabled' : ''}>${ico(querying ? 'loader-2' : 'download')}<span>${escapeHtml(copy)}</span></button>`;
 }
-function failedGenerationBodyHtml(node, tasks, layout){
-    const recoverable = tasks.find(task => task.canRecover === true);
-    const latest = recoverable || tasks[tasks.length - 1] || {};
+function projectImageRecoveryActionsHtml(node, tasks, overlay=false){
+    if(!tasks.length) return '';
+    const position = overlay ? 'style="position:absolute;top:8px;left:8px;z-index:8;max-width:calc(100% - 16px)"' : '';
+    if(tasks.length === 1){
+        const button = projectImageRecoveryButtonHtml(node, tasks[0]);
+        return overlay ? `<div ${position}>${button}</div>` : button;
+    }
+    // #543：失败卡只说明最近一单，其他已付费的原单仍须能按 ID 单独取回。
+    const label = `${tr('smart.recoverImageResult')} (${tasks.length})`;
+    return `<details data-image-recovery-list ${position}>
+        <summary class="generation-failed-url">${escapeHtml(label)}${ico('chevron-down')}</summary>
+        <div data-thumb-scroll="1" style="display:grid;justify-items:start;max-height:96px;overflow:auto">
+            ${tasks.map(task => projectImageRecoveryButtonHtml(node, task, trf('smart.taskIdLabel', {id:task.taskId.replace(/^project_img_/, '')}))).join('')}
+        </div>
+    </details>`;
+}
+function failedGenerationBodyHtml(node, latest, layout, recoveries){
     const error = String(latest.error || tr('smart.errRunFailed')).slice(0, 200);
-    const recovered = tasks.length > 1 ? trf('smart.includingPrevFailed', {n: tasks.length - 1}) : '';
     return `<div class="loading-cell single generation-failed" style="width:${layout.width}px;height:${layout.height}px" role="status" aria-label="${escapeHtml(tr('smart.generationFailed'))}">
         <div class="generation-failed-panel">
             <span class="generation-failed-icon"><svg class="ico" aria-hidden="true"><use href="#i-triangle-alert"/></svg></span>
-            <span class="generation-failed-title">${escapeHtml(tr('smart.generationFailed'))}${escapeHtml(recovered)}</span>
+            <span class="generation-failed-title">${escapeHtml(tr('smart.generationFailed'))}</span>
             <span class="generation-failed-error">${escapeHtml(error)}</span>
             <div class="generation-failed-actions">
-                ${projectImageRecoveryButtonHtml(node, recoverable)}
-                <button type="button" class="generation-failed-retry" data-image-task-retry="${escapeAttr(node.id)}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg><span>${escapeHtml(tr('smart.regenerate'))}</span></button>
+                ${projectImageRecoveryActionsHtml(node, recoveries)}
+                <button type="button" class="generation-failed-retry" data-image-task-retry="${escapeAttr(node.id)}" data-task-id="${escapeAttr(latest.taskId || '')}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg><span>${escapeHtml(tr('smart.regenerate'))}</span></button>
                 <button type="button" class="generation-failed-url" data-image-task-url="${escapeAttr(node.id)}"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span>${escapeHtml(tr('smart.manualUrlFill'))}</span></button>
             </div>
         </div>
@@ -10161,9 +10174,12 @@ function render(){
     // 移动 DOM 节点会打断输入法合成会话,导致输入中断(即使保留焦点描边也接不上)。
     const promptHadFocus = document.activeElement === promptInput;
     const reusableNodes = new Map();
+    const openRecoveryLists = new Map();
     world.querySelectorAll('.image-node').forEach(el => {
         const node = canvasState.nodes.find(n => n.id === el.dataset.id);
         if(smartNodeHasLiveMedia(node)) reusableNodes.set(node.id, el);
+        const recoveryScroll = el.querySelector('[data-image-recovery-list][open] [data-thumb-scroll]');
+        if(recoveryScroll) openRecoveryLists.set(el.dataset.id, recoveryScroll.scrollTop);
     });
     const nodeHtmlEntries = canvasState.nodes
         .filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID)
@@ -10199,7 +10215,7 @@ function render(){
         const isHistory = isHistoryGroupNode(node);
         const isGroup = isImageNode && imgs.length > 1;
         const isPending = Boolean(node.pending || isQueued);
-        const body = nodeBodyHtml(node, layout);
+        const body = nodeBodyHtml(node, layout, smartProjectImageRecoveries(node));
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
         const hint = isLayoutFrame ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
         const deletedInputCount = Array.isArray(node.deletedInputTombstones) ? node.deletedInputTombstones.length : 0;
@@ -10250,6 +10266,15 @@ function render(){
         const fresh = renderedNodeEls.get(entry.node.id);
         if(!fresh) return;
         world.appendChild(fresh);
+        // 扫描历史会多次重绘，不能打断正在选择原单的用户。
+        if(openRecoveryLists.has(entry.node.id)){
+            const list = fresh.querySelector('[data-image-recovery-list]');
+            if(list){
+                list.setAttribute('open', '');
+                const scroller = list.querySelector('[data-thumb-scroll]');
+                if(scroller) scroller.scrollTop = openRecoveryLists.get(entry.node.id);
+            }
+        }
         const reusable = reusableNodes.get(entry.node.id);
         if(reusable){
             transplantSmartMediaElements(reusable, fresh);
@@ -11847,6 +11872,10 @@ function bindNodeEvents(){
                 runSmartGroupToolbarAction(btn.dataset.nodeId || id, btn.dataset.smartGroupAction);
             });
         });
+        el.querySelectorAll('[data-image-recovery-list]').forEach(list => {
+            list.addEventListener('mousedown', event => event.stopPropagation());
+            list.addEventListener('click', event => event.stopPropagation());
+        });
         el.querySelectorAll('[data-image-task-query]').forEach(btn => {
             btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
             btn.addEventListener('click', e => {
@@ -11858,7 +11887,7 @@ function bindNodeEvents(){
             btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
             btn.addEventListener('click', e => {
                 e.preventDefault(); e.stopPropagation();
-                retryFailedGeneration(btn.dataset.imageTaskRetry);
+                retryFailedGeneration(btn.dataset.imageTaskRetry, btn.dataset.taskId);
             });
         });
         el.querySelectorAll('[data-image-task-url]').forEach(btn => {
@@ -11884,10 +11913,9 @@ function bindNodeEvents(){
                     const file = new File([blob], `image_${Date.now()}.png`, {type:'image/png'});
                     toast(tr('smart.uploadingToCanvas'));
                     const media = await uploadProjectMedia(file);
-                    // 使用 media 创建图片节点，完成该任务
                     const images = [{id:media.id, url:media.url}];
                     finalizeSmartPendingTask(node, null, images, 'image', 1);
-                    node.failedGenerationTasks = []; // 清除失败任务
+                    clearSmartFailedGenerationTasks(node);
                     render();
                     scheduleSave();
                     toast(tr('smart.imageWrittenToCanvas'));
@@ -15226,7 +15254,7 @@ async function runGeneration(){
             delete history.w;
             delete history.h;
             pendingNode.images = [];
-            pendingNode.failedGenerationTasks = [];
+            clearSmartFailedGenerationTasks(pendingNode);
             pendingNode.recoveredGenerationTasks = [];
             canvasState.selectedImage = {nodeId:'', index:-1};
         }

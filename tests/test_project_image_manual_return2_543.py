@@ -23,8 +23,8 @@ def test_manual_shared_image_requires_authoritative_status(tmp_path, monkeypatch
         h.restart(key)
         url = h.task_url(key)
         pending = h.client.get(url + '?recover=0').json()
-        output = paid_stub_output()
-        h.poll_responses = [{'status': status, 'data': output} if wrapped else {**output, 'status': status}]
+        images = paid_stub_output()['data']
+        h.poll_responses = [{'status': status, 'data': {'data': images} if wrapped else images}]
         count = len(h.calls)
         result = h.client.get(url + '?recover=1').json()
         assert result['status'] == 'failed', result
