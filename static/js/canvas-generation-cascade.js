@@ -506,13 +506,14 @@ function clearNodeRunningState(node){
 function pushRightSideNodes(sourceNode, delta){
     const shift = Math.ceil(Number(delta) || 0);
     if(!sourceNode || shift <= 0 || layoutFrameContainingNode(sourceNode.id)) return;
-    const sourceRight = (Number(sourceNode.x) || 0) + canvasCore.nodeRect(sourceNode).width - shift;
+    const sourceRect = canvasCore.nodeRect(sourceNode);
+    const sourceRight = sourceRect.x + sourceRect.width - shift;
     const downstreamIds = new Set(downstreamNodesForId(sourceNode.id).map(n => n.id));
     canvasState.nodes.forEach(n => {
         // #397: the generation spacing heuristic must not break the saved frame layout.
         if(!n || n.id === sourceNode.id || isSmartLayoutFrame(n) || layoutFrameContainingNode(n.id)) return;
         const r = canvasCore.nodeRect(n);
-        const shouldShift = downstreamIds.has(n.id) || (Number(r.x) > sourceRight && Math.abs((Number(r.y) || 0) - (Number(sourceNode.y) || 0)) < 520);
+        const shouldShift = downstreamIds.has(n.id) || (Number(r.x) > sourceRight && Math.abs(r.y - sourceRect.y) < 520);
         if(shouldShift) n.x = (Number(n.x) || 0) + shift;
     });
 }
@@ -536,16 +537,17 @@ function candidatePoolPosition(node, estW, estH){
         .map(n => canvasCore.nodeRect(n))
         .filter(Boolean);
     const spot = CanvasPlacement.findFreeSpot(
-        { x: Math.round((Number(node.x) || 0) + r.width + 80), y: Math.round(Number(node.y) || 0) },
+        { x: Math.round(r.x + r.width + 80), y: Math.round(r.y) },
         { w: estW, h: estH }, boxes);
     if(!spot.exhausted) return { x: Math.round(spot.x), y: Math.round(spot.y) };
-    return {x:Math.round((Number(node.x) || 0) + Math.max(0, (r.width - estW) / 2)), y:Math.round((Number(node.y) || 0) + r.height + 56)};
+    return {x:Math.round(r.x + Math.max(0, (r.width - estW) / 2)), y:Math.round(r.y + r.height + 56)};
 }
 
 function appendOutputsToNode(node, additions, kind='image', options={}){
     if(!node || !additions?.length) return [];
     node = canvasCore.liveSmartNode(node);
-    const beforeRight = (Number(node.x) || 0) + canvasCore.nodeRect(node).width;
+    const before = canvasCore.nodeRect(node);
+    const beforeRight = before.x + before.width;
     const existing = cleanHistoryImages(node.images || []);
     const seen = new Set(existing.map(img => `${img.kind || ''}|${img.url || ''}`));
     const next = cleanHistoryImages(additions).filter(img => {
@@ -563,7 +565,8 @@ function appendOutputsToNode(node, additions, kind='image', options={}){
         delete node.w;
         delete node.h;
     }
-    const afterRight = (Number(node.x) || 0) + canvasCore.nodeRect(node).width;
+    const after = canvasCore.nodeRect(node);
+    const afterRight = after.x + after.width;
     const skipShift = options.skipShift || Boolean(canvasCore.smartLoopContext?.nodeId);
     if(!skipShift) pushRightSideNodes(node, afterRight - beforeRight + 36);
     return next;

@@ -1241,10 +1241,11 @@ function isSmartGroupCompactMember(node){
 function isLayoutFrameOrMember(node){
     return Boolean(isSmartLayoutFrame(node) || layoutFrameContainingNode(node?.id));
 }
-// #397 / #547: neither a frame nor its cards may be folded into a thumbnail group.
-function isIndependentGroupCard(node){
+// #397 / #547: preserve independent cards while they still belong to a frame.
+function isIndependentGroupCard(node, leavingGroups=[]){
     return isLayoutFrameOrMember(node) || canvasState.nodes.some(group =>
-        isSmartGroupNode(group) && group.chatFrame && (group === node || (Array.isArray(group.items) && group.items.includes(node?.id))));
+        isSmartGroupNode(group) && group.chatFrame && (group === node ||
+            (!leavingGroups.includes(group.id) && Array.isArray(group.items) && group.items.includes(node?.id))));
 }
 function isSmartGroupableNode(node){
     return Boolean(node && !isIndependentGroupCard(node)
@@ -1314,7 +1315,7 @@ function smartGroupOwnedImageRefs(group){
         return item?.url ? [{nodeId:group.id, index, source, item}] : [];
     });
 }
-// #547: 图片来源不能由缩略图推导；独立成员仍是生成参考、预览和下载的一部分。
+// #547: 自有图在前，成员按画布阅读顺序；source 保留原对象供自然尺寸写回。
 function smartGroupImageRefs(group){
     if(!isSmartGroupNode(group)) return [];
     const refs = smartGroupOwnedImageRefs(group);
@@ -1733,16 +1734,25 @@ function layoutFrameBatchGrid(grid, size){
     const batchThumbHeight = Math.max(1, Math.round(thumb * 3 / 4));
     return {...size, thumb, batchThumbHeight, batchGap:gap, gridHeight:grid.rows * batchThumbHeight + (grid.rows - 1) * gap};
 }
+function hasIndependentSmartGroupImages(node){
+    return isSmartGroupNode(node) && !isSmartLayoutFrame(node) && smartGroupMembers(node).some(isSmartImageNode);
+}
+function freezeIndependentSmartGroupGeometry(node, rect){
+    if(!hasIndependentSmartGroupImages(node)) return;
+    const {x,y,width,height} = rect || nodeRect(node);
+    Object.assign(node, {x,y,w:width,h:height});
+}
 function imageLayout(images, scale=1, node=null){
     if(node?.type === NODE_TYPE_GROUP){
         const frame = isSmartLayoutFrame(node);
         const thumbs = smartGroupThumbLayout(node);
         const savedSize = savedSmartNodeSize(node);
-        const layout = thumbs || {cols:1, rows:1, ...smartGroupLayoutSize(node), thumb:96, single:true};
-        if(savedSize) return {...layout, ...savedSize};
-        if(frame) return layout;
+        const groupSize = smartGroupLayoutSize(node);
+        const layout = thumbs || {cols:1, rows:1, ...groupSize, thumb:96, single:true};
+        if(frame) return savedSize ? {...layout, ...savedSize} : layout;
+        if(!hasIndependentSmartGroupImages(node)) return layout;
+        if(savedSize) return {...layout, ...groupSize};
         const members = smartGroupMembers(node);
-        if(!members.length) return layout;
         // #547: absent bounds are presentation only; loading an old group cannot rewrite its canvas.
         const x = Number(node.x) || 0, y = Number(node.y) || 0;
         const {PADDING:pad, SUMMARY_H:summary, SUMMARY_GAP:gap} = SMART_GROUP_LAYOUT;
@@ -1972,6 +1982,7 @@ function smartArrangeAtomicIds(ids){
 function translateSmartNodeWithMembers(node, dx, dy, seen=new Set()){
     if(!node || seen.has(node.id)) return;
     seen.add(node.id);
+    freezeIndependentSmartGroupGeometry(node);
     node.x = Math.round((Number(node.x) || 0) + dx);
     node.y = Math.round((Number(node.y) || 0) + dy);
     if(isSmartGroupNode(node)){
@@ -10191,7 +10202,7 @@ function render(){
         const agentCardStatus = isAgent ? agentCardStatusHtml(node.id) : '';
         const titleKind = isAgent ? '<span class="agent-title-kind">Agent</span>' : '';
         const headActions = isAgent ? agentHeadActionButtonsHtml(node) : deleteBtn;
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}" style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
+        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}" style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
             <div class="node-head"><div class="node-title">${titleKind}${escapeHtml(title)}</div><div class="node-head-meta">${agentCardStatus}</div><div class="node-actions">${headActions}</div></div>
             ${!isAgent && !isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button></div>` : ''}
             ${smartGroupToolbarHtml(node)}
@@ -12081,6 +12092,7 @@ function bindNodeEvents(){
             if(!node || isSmartLayoutFrame(node)) return;
             const rect = nodeRect(node);
             resizeState = {id, startX:e.clientX, startY:e.clientY, startW:rect.width, startH:rect.height,
+                frameRect:hasIndependentSmartGroupImages(node) ? rect : null,
                 moved:false, humanEdit:beginSmartNodeHumanEdit(smartHumanGeometryTargets([id]), ['x','y','w','h','scale','_memberZoom'])};
             const imageAspect = resizeImageAspect(node, el, rect);
             if(imageAspect){
@@ -12088,8 +12100,8 @@ function bindNodeEvents(){
                 resizeState.startSize = {w:node.w, h:node.h, scale:node.scale};
                 resizeState.pointer = {x:e.clientX, y:e.clientY};
             }
-            // 用本次手势的快照，避免分组成员回退到此前的位置。
-            if(isSmartGroupNode(node)){
+            // 非独立成员组沿用以手势快照为基准的整体缩放。
+            if(isSmartGroupNode(node) && !resizeState.frameRect){
                 resizeState.startZoom = smartGroupZoom(node);
                 const gx0 = Number(node.x) || 0, gy0 = Number(node.y) || 0;
                 let maxR = gx0, maxB = gy0, hasM = false;
@@ -12160,10 +12172,14 @@ function bindNodeEvents(){
 function startSmartNodeDrag(node, startX, startY, {ctrlGroup=false, altDuplicated=false}={}){
     const dragIds = smartNodeDragIds(node, canvasState.selectedIds.includes(node.id) ? canvasState.selectedIds : [node.id]);
     const nodes = dragIds.map(id => canvasState.nodes.find(n => n.id === id)).filter(Boolean);
-    const group = nodes.map(n => ({id:n.id, ox:Number(n.x) || 0, oy:Number(n.y) || 0}));
+    const group = nodes.map(n => ({id:n.id, ox:Number(n.x) || 0, oy:Number(n.y) || 0,
+        size:{w:n.w,h:n.h}, frameRect:hasIndependentSmartGroupImages(n) ? nodeRect(n) : null}));
+    const imageMemberships = altDuplicated ? [] : nodes.filter(isSmartImageNode).flatMap(card =>
+        canvasState.nodes.filter(frame => isSmartGroupNode(frame) && !isSmartLayoutFrame(frame) && frame.items?.includes(card.id))
+            .map(frame => ({card, frame, rect:nodeRect(frame)})));
     dragState = {id:node.id, startX, startY, ox:node.x || 0, oy:node.y || 0, group, groupIds:group.map(item => item.id), ctrlGroup,
-        altDuplicated, createdIds:altDuplicated ? [node.id] : [], geometryEdited:false,
-        humanEdit:beginSmartNodeHumanEdit(nodes.filter(n => !altDuplicated || n.id !== node.id), ['x','y'])};
+        imageMemberships, altDuplicated, createdIds:altDuplicated ? [node.id] : [], geometryEdited:false,
+        humanEdit:beginSmartNodeHumanEdit(nodes.filter(n => !altDuplicated || n.id !== node.id), ['x','y','w','h'])};
     if(composerDragSettleTimer){
         clearTimeout(composerDragSettleTimer);
         composerDragSettleTimer = 0;
@@ -12195,6 +12211,10 @@ function restoreDraggedNodePosition(){
         if(n){
             n.x = item.ox;
             n.y = item.oy;
+            if(item.frameRect){
+                if(item.size.w === undefined) delete n.w; else n.w = item.size.w;
+                if(item.size.h === undefined) delete n.h; else n.h = item.size.h;
+            }
         }
     });
 }
@@ -15598,11 +15618,11 @@ function mergeImageNodesIntoGroup(sourceId, targetId){
     canvasState.selectedImage = {nodeId:'', index:-1};
     return true;
 }
-function smartGroupTargetForDraggedNode(draggedNode){
-    if(!draggedNode || isIndependentGroupCard(draggedNode)) return null;
+function smartGroupTargetForDraggedNode(draggedNode, originalGroups=[]){
+    if(!draggedNode || isIndependentGroupCard(draggedNode, originalGroups)) return null;
     const r = nodeRect(draggedNode);
-    // 不把自身或随被拖分组移动的成员再当作落点。
-    const excluded = new Set([draggedNode.id, ...(dragState?.groupIds || [])]);
+    // 回到自己的组只算移动；被整体拖动的组也不是另一个落点。
+    const excluded = new Set([draggedNode.id, ...(dragState?.groupIds || []), ...originalGroups]);
     const cx = r.x + r.width / 2;
     const cy = r.y + r.height / 2;
     const groups = canvasState.nodes
@@ -15615,7 +15635,7 @@ function smartGroupTargetForDraggedNode(draggedNode){
     return isIndependentGroupCard(group) ? null : group;
 }
 function addDraggedNodesToSmartGroup(draggedNodes, group){
-    if(!isSmartGroupNode(group) || isIndependentGroupCard(group) || (draggedNodes || []).some(isIndependentGroupCard)) return false;
+    if(!isSmartGroupNode(group) || isIndependentGroupCard(group) || (draggedNodes || []).some(node => isIndependentGroupCard(node))) return false;
     const list = (draggedNodes || []).filter(n => n && n.id !== group.id);
     if(!list.length) return false;
     // #148: 过滤掉不能进组的节点类型（agent/conversation/local-edit/agent-task），并 toast 提示。
@@ -16093,6 +16113,13 @@ window.onmousemove = e => {
         const minW = node.type === NODE_TYPE_PROMPT ? 260 : node.type === NODE_TYPE_LOOP ? 252 : node.type === NODE_TYPE_AGENT ? 330 : node.type === NODE_TYPE_TASK ? 280 : node.type === NODE_TYPE_LOCAL_EDIT ? 360 : node.type === NODE_TYPE_GROUP ? SMART_GROUP_MIN_WIDTH : 48;
         // 拖拽预览阶段就用内容最小高度钳制，使拖拽中即不低于 min，松手后尺寸与拖拽末态一致（不跳变）
         const minH = node.type === NODE_TYPE_PROMPT ? promptNodeMinHeight(node) : node.type === NODE_TYPE_LOOP ? smartLoopHeight(node) : node.type === NODE_TYPE_AGENT ? 270 : node.type === NODE_TYPE_TASK ? 210 : node.type === NODE_TYPE_LOCAL_EDIT ? 360 : node.type === NODE_TYPE_GROUP ? SMART_GROUP_MIN_HEIGHT : 48;
+        if(resizeState.frameRect){
+            freezeIndependentSmartGroupGeometry(node, resizeState.frameRect);
+            node.w = Math.max(minW, Math.round(resizeState.startW + dx));
+            node.h = Math.max(minH, Math.round(resizeState.startH + dy));
+            updateNodeElementDuringResize(node);
+            return;
+        }
         if(node.type === NODE_TYPE_GROUP && smartGroupOwnedImageRefs(node).length){
             // 图片分组：和普通节点一样直接改 w/h，缩略图网格按新尺寸实时重排。不要走下面的“成员缩放”那套，
             // 否则拖动过程里会按成员包围盒/缩放比例收缩，松手才回到拖动宽度（用户反馈的“变宽时先缩小”）。
@@ -16257,8 +16284,9 @@ window.onmousemove = e => {
     (dragState.group || [{id:dragState.id, ox:dragState.ox, oy:dragState.oy}]).forEach(item => {
         const n = canvasState.nodes.find(x => x.id === item.id);
         if(!n) return;
-        n.x = item.ox + moveDx;
-        n.y = item.oy + moveDy;
+        if(item.frameRect) freezeIndependentSmartGroupGeometry(n, item.frameRect);
+        n.x = (item.frameRect?.x ?? item.ox) + moveDx;
+        n.y = (item.frameRect?.y ?? item.oy) + moveDy;
     });
     // #253：拖拽对齐吸附——对被拖主节点做 center/edge 阈值吸附（屏幕 8px 阈值换算世界坐标），
     // 整组同步偏移并画参考线；ctrlGroup 连线拖拽时跳过并清线。
@@ -16401,10 +16429,7 @@ window.onmouseup = e => {
         if(droppedOnAssetPanel && draggedNode && (draggedNode.images || []).length){
             const imagesToSave = (draggedNode.images || []).filter(img => img?.url);
             imagesToSave.forEach(img => addUrlToAssetLibrary(img.url, img.name || draggedNode.title || 'image', img));
-            (dragState.group || [{id:dragState.id, ox:dragState.ox, oy:dragState.oy}]).forEach(item => {
-                const n = canvasState.nodes.find(x => x.id === item.id);
-                if(n){ n.x = item.ox; n.y = item.oy; }
-            });
+            restoreDraggedNodePosition();
             setAssetDragOver(false);
             if(dragState.altDuplicated){ commitPendingUndo(); scheduleSave(); }
             else discardPendingUndo();
@@ -16415,22 +16440,50 @@ window.onmouseup = e => {
             render();
             return;
         }
-        const autoTarget = draggedNode && dragState.ctrlGroup ? dragConnectTargetFor(draggedNode, screenToWorld(e)) : null;
-        const insertHit = draggedNode?.type === NODE_TYPE_LOOP && dragState.ctrlGroup && (dragState.group || []).length <= 1
-            ? insertionConnectionForNode(draggedNode)
-            : null;
-        const draggedRect = draggedNode ? nodeRect(draggedNode) : null;
-        const groupTarget = draggedNode && (draggedNode.images || []).length && (dragState.group || []).length <= 1 && draggedRect
-            ? rectOverlapNode(draggedNode.id, draggedRect.x, draggedRect.y, draggedRect.width, draggedRect.height, dragState.groupIds)
-            : null;
-        // 拖入分组：单个节点、多选（批量拖入）或整个分组（其成员会并入目标分组）都允许并入主分组下的目标分组。
-        // 目标分组由主拖动节点的中心命中决定；smartGroupTargetForDraggedNode 已排除正在被拖动的节点/分组。
         const draggedNodes = (dragState.group || []).map(item => canvasState.nodes.find(n => n.id === item.id)).filter(Boolean);
-        const smartGroupTarget = draggedNode ? smartGroupTargetForDraggedNode(draggedNode) : null;
-        const dropIds = [...draggedNodes, draggedNode, autoTarget, groupTarget, smartGroupTarget].filter(Boolean).map(node => node.id);
+        const originalFrames = new Map();
+        const retained = new Set();
+        // #547: containment uses the starting box, not the unsized frame following a card outwards.
+        const memberships = (dragState.imageMemberships || []).map(entry => {
+            const {card, frame, rect} = entry;
+            if(!originalFrames.has(card.id)) originalFrames.set(card.id, []);
+            originalFrames.get(card.id).push(frame.id);
+            const box = nodeRect(card);
+            const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+            const movesWithFrame = dragState.groupIds.includes(frame.id);
+            const stays = movesWithFrame || (cx >= rect.x && cx <= rect.x + rect.width && cy >= rect.y && cy <= rect.y + rect.height);
+            if(stays) retained.add(card.id);
+            return {...entry, movesWithFrame, stays};
+        });
+        const memberDrops = draggedNodes.filter(card => originalFrames.has(card.id) && !retained.has(card.id))
+            .map(card => ({card, target:smartGroupTargetForDraggedNode(card, originalFrames.get(card.id))}));
+        const externalNodes = draggedNodes.filter(node => !originalFrames.has(node.id));
+        const externalDrop = draggedNode && !originalFrames.has(draggedNode.id) ? draggedNode : null;
+        const autoTarget = externalDrop && dragState.ctrlGroup ? dragConnectTargetFor(externalDrop, screenToWorld(e)) : null;
+        const insertHit = externalDrop?.type === NODE_TYPE_LOOP && dragState.ctrlGroup && (dragState.group || []).length <= 1
+            ? insertionConnectionForNode(externalDrop)
+            : null;
+        const draggedRect = externalDrop ? nodeRect(externalDrop) : null;
+        const groupTarget = (externalDrop?.images || []).length && (dragState.group || []).length <= 1 && draggedRect
+            ? rectOverlapNode(externalDrop.id, draggedRect.x, draggedRect.y, draggedRect.width, draggedRect.height, dragState.groupIds)
+            : null;
+        const smartGroupTarget = externalDrop ? smartGroupTargetForDraggedNode(externalDrop) : null;
+        const dropIds = [...draggedNodes, draggedNode, autoTarget, groupTarget, smartGroupTarget,
+            ...memberships.map(({frame}) => frame), ...memberDrops.map(({target}) => target)].filter(Boolean).map(node => node.id);
         const dropTargets = [...new Map([...smartHumanRelatedTargets(dropIds), ...smartHumanGeometryTargets(dropIds)].map(node => [node.id,node])).values()]
             .filter(node => !dragState.createdIds.includes(node.id));
-        const dropEdit = beginSmartNodeInputEdit(dropTargets, ['x','y','images','title','scale','items']);
+        const dropEdit = beginSmartNodeInputEdit(dropTargets, ['x','y','w','h','images','title','scale','items']);
+        for(const {card, frame, rect, movesWithFrame, stays} of memberships){
+            if(movesWithFrame) continue;
+            if(!savedSmartNodeSize(frame)) freezeIndependentSmartGroupGeometry(frame, rect);
+            if(!stays){
+                frame.items = frame.items.filter(id => id !== card.id);
+                contentChanged = true;
+            }
+        }
+        for(const {card, target} of memberDrops){
+            if(target && addDraggedNodesToSmartGroup([card], target)) contentChanged = true;
+        }
         if(
             insertHit &&
             insertLoopNodeIntoConnection(draggedNode, insertHit)
@@ -16440,7 +16493,7 @@ window.onmouseup = e => {
             render();
         } else if(
             smartGroupTarget &&
-            addDraggedNodesToSmartGroup(draggedNodes.length ? draggedNodes : [draggedNode], smartGroupTarget)
+            addDraggedNodesToSmartGroup(externalNodes.length ? externalNodes : [draggedNode], smartGroupTarget)
         ){
             stateChanged = true;
             contentChanged = true;
@@ -16467,8 +16520,8 @@ window.onmouseup = e => {
             restoreDraggedNodePosition();
             if(canvasState.selectedId === draggedNode.id) canvasState.selectedId = '';
             render();
-        } else if(draggedNode && (draggedNode.images || []).length && (dragState.group || []).length <= 1){
-            const r = nodeRect(draggedNode);
+        } else if((externalDrop?.images || []).length && (dragState.group || []).length <= 1){
+            const r = nodeRect(externalDrop);
             const target = rectOverlapNode(draggedNode.id, r.x, r.y, r.width, r.height, dragState.groupIds);
             if(target && isSmartGroupNode(target)){
                 if((dragState.group || []).some(item => {
@@ -16498,10 +16551,11 @@ window.onmouseup = e => {
             stateChanged = true;
             contentChanged = true;
         }
-        // 拖出（没落到任何分组上）：普通节点退出所在分组；子分组退出时把它并入过的成员从主分组里撤掉。
-        if(draggedNode && !smartGroupTarget && pruneSmartGroupMembershipsForNode(draggedNode)){
-            stateChanged = true;
+        if(draggedNode && !smartGroupTarget && !originalFrames.has(draggedNode.id) && pruneSmartGroupMembershipsForNode(draggedNode)){
             contentChanged = true;
+        }
+        if(contentChanged){
+            stateChanged = true;
             render();
         }
         if(finishSmartNodeHumanEdit(dropEdit)) stateChanged = true;
@@ -17279,7 +17333,7 @@ function nudgeSelectedNodes(dir, step, repeat){
     const dx = dir === 'arrowleft' ? -step : dir === 'arrowright' ? step : 0;
     const dy = dir === 'arrowup' ? -step : dir === 'arrowdown' ? step : 0;
     if(!repeat) pushUndo();
-    const action = beginSmartNodeHumanEdit(smartHumanGeometryTargets(ids), ['x','y']);
+    const action = beginSmartNodeHumanEdit(smartHumanGeometryTargets(ids), ['x','y','w','h']);
     ids.forEach(id => {
         const moved = canvasState.nodes.find(n => n.id === id);
         if(!moved) return;

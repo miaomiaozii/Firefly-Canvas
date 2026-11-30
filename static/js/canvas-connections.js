@@ -135,7 +135,7 @@ function renderConnections(){
     const managedPairs = new Map();
     const ordinaryPairs = new Set();
     const nodeById = new Map(canvasState.nodes.map(node => [node.id, node]));
-    // #397: layout frames keep their individual connections, including internal edges.
+    // #397: keep layout-frame ports even if the other end touches a legacy group.
     const layoutFrameEndpoints = new Set(canvasState.nodes.filter(isSmartLayoutFrame)
         .flatMap(frame => [frame.id, ...(Array.isArray(frame.items) ? frame.items : [])]));
     conns.forEach(conn => {
@@ -158,7 +158,7 @@ function renderConnections(){
         const toScope = keepEndpoints ? '' : smartGroupScopeId(conn.to);
         // #395: ordinary internal edges stay hidden; managed reference edges remain individually accessible.
         if(fromScope && fromScope === toScope) return;
-        // #547: an independent image card has a real port; only compact member targets need aggregation.
+        // #547: aggregate compact member targets to reduce duplicate lines; independent cards keep their own ports.
         const isMemberTarget = toScope && toScope !== conn.to && !isSmartImageNode(nodeById.get(conn.to));
         if(isMemberTarget){
             const key = `${conn.from}|${toScope}|${kind}`;
@@ -589,8 +589,10 @@ function smartGroupScopeId(nodeId){
     return isSmartGroupNode(node) ? node.id : '';
 }
 function moveSmartNodeAtom(node, x, y){
-    const dx = Math.round(x - (Number(node.x) || 0));
-    const dy = Math.round(y - (Number(node.y) || 0));
+    // Arrange targets visual boxes, which can differ from legacy unsized frame positions.
+    const rect = canvasCore.nodeRect(node);
+    const dx = Math.round(x - rect.x);
+    const dy = Math.round(y - rect.y);
     translateSmartNodeWithMembers(node, dx, dy);
 }
 function shellPoint(event){

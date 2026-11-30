@@ -148,6 +148,7 @@ function toggleGroupRefFrame(groupId){
     pushUndo();
     const action = canvasCore.beginSmartHumanEdit([group], {fields:['refFrame'],
         project:node => canvasCore.canvasForStorage({source:{...canvas, nodes:[node], history:[]}}).nodes[0]});
+    // 参考身份只改变整框取图资格，不改变成员排版。
     group.refFrame = !group.refFrame;
     canvasCore.finishSmartHumanEdit(action, canvasState.nodes);
     render();

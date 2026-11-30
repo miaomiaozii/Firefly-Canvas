@@ -34,6 +34,40 @@ function fixture(nodes = [frame, result, prompt, sourceCard], links = []) {
     return e;
 }
 
+test('ordinary groups without independent image cards retain the original sizes', () => {
+    const g = {id:'main', type:'smart-group', x:50, y:70, items:[]};
+    const p = {...prompt, x:90,y:420};
+    const one = [picture('one')];
+    const two = [...one, picture('two')];
+    const cases = [
+        ['empty legacy height', {w:420,h:220}, [], 420, 286],
+        ['prompt legacy height', {w:420,h:220,items:['prompt']}, [p], 420, 286],
+        ['small prompt', {w:120,h:120,items:['prompt']}, [p], 340, 130],
+        ['small empty', {w:80,h:80}, [], 340, 130],
+        ['single own small', {w:120,h:120,images:one}, [], 292, 314],
+        ['single own large', {w:900,h:900,images:one}, [], 292, 314],
+        ['own and prompt small', {w:120,h:120,images:two,items:['prompt']}, [p], 436, 254],
+        ['prompt unsized', {items:['prompt']}, [p], 340, 286],
+        ['own and prompt unsized', {images:two,items:['prompt']}, [p], 436, 254],
+        ['two own small', {w:120,h:120,images:two}, [], 120, 120],
+        ['two own unsized', {images:two}, [], 436, 254],
+        ['independent legacy height', {w:420,h:220,items:['result']}, [result], 420, 286],
+        ['independent small', {w:120,h:120,items:['result']}, [result], 340, 130],
+    ];
+    const errors = [];
+    for(const [name, attrs, members, width, height] of cases){
+        const e = fixture([{...g, ...attrs}, ...members]);
+        const before = e.stored();
+        const expected = {x:50,y:70,width,height};
+        try {
+            assert.deepEqual(e.rect('main'), expected);
+            assertBox(e.html().main, expected);
+            assert.deepEqual(e.stored(), before);
+        } catch (err) { errors.push(`${name}: ${err.message}`); }
+    }
+    assert.deepEqual(errors, []);
+});
+
 function assertInside(outer, inner) {
     assert.ok(inner.x >= outer.x && inner.y >= outer.y);
     assert.ok(inner.x + inner.width <= outer.x + outer.width);

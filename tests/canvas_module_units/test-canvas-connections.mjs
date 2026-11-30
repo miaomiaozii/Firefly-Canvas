@@ -479,7 +479,7 @@ test('renderConnections: merges connections to compact members and hides ordinar
     assert.equal(svg.split('conn-line').length - 1, 1, '整层只有 1 条可见线');
 });
 
-test('renderConnections: history kind never drawn; >24 non-done cascade states switch on reduce-motion', () => {
+test('renderConnections: skips history; >24 non-done cascade states switch on reduce-motion', () => {
     // history 不渲染。
     const { ctx } = loadConnectionsModule({
         nodes: [{ id: 'A', x: 0, y: 0 }, { id: 'B', x: 1000, y: 0 }],

@@ -2696,8 +2696,8 @@ function positionHistoryGroupForNode(node, group){
     if(!node || !group) return;
     const r = canvasCore.nodeRect(node);
     const gr = canvasCore.nodeRect(group);
-    if(!Number.isFinite(Number(group.x))) group.x = Math.round((Number(node.x) || 0) + Math.max(0, (r.width - gr.width) / 2));
-    if(!Number.isFinite(Number(group.y))) group.y = Math.round((Number(node.y) || 0) + r.height + 56);
+    if(!Number.isFinite(Number(group.x))) group.x = Math.round(r.x + Math.max(0, (r.width - gr.width) / 2));
+    if(!Number.isFinite(Number(group.y))) group.y = Math.round(r.y + r.height + 56);
 }
 
 function ensureHistoryGroupForNode(node){
@@ -2737,7 +2737,8 @@ function ensureHistoryGroupForNode(node){
 function replaceOutputsToNodeWithHistory(node, additions, kind='image', meta=null, options={}){
     if(!node || !additions?.length) return [];
     node = canvasCore.liveSmartNode(node);
-    const beforeRight = (Number(node.x) || 0) + canvasCore.nodeRect(node).width;
+    const before = canvasCore.nodeRect(node);
+    const beforeRight = before.x + before.width;
     const existing = cleanHistoryImages(node.images || []);
     const next = cleanHistoryImages(additions);
     if(!next.length) return [];
@@ -2761,7 +2762,8 @@ function replaceOutputsToNodeWithHistory(node, additions, kind='image', meta=nul
         delete node.h;
     }
     if(meta) canvasCore.attachRunMeta(node, meta);
-    const afterRight = (Number(node.x) || 0) + canvasCore.nodeRect(node).width;
+    const after = canvasCore.nodeRect(node);
+    const afterRight = after.x + after.width;
     const skipShift = options.skipShift || Boolean(canvasCore.smartLoopContext?.nodeId);
     if(!skipShift) pushRightSideNodes(node, afterRight - beforeRight + 36);
     canvasState.selectedImage = {nodeId:'', index:-1};
