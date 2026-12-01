@@ -3491,6 +3491,62 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             force_empty=force_empty, trusted_agent_bindings=False,
         )
 
+    def append_excel_import(self, project_id: str, key: str, digest: str, prepare: Callable) -> Dict[str, Any]:
+        project_id = _clean_project_id(project_id)
+        with self._lock:
+            canvas = self.open_project(project_id)["canvas"]
+            previous = self._canvases[project_id]
+            receipts = canvas.setdefault("_excel_import_receipts", {})
+            if key in receipts:
+                saved = receipts[key]
+                if saved["digest"] != digest:
+                    raise RevisionConflict(canvas, "此导入确认已用于不同的计划")
+                return {**saved["receipt"], "replayed": True}
+
+            mutations, bounds = prepare(self, canvas)
+            node_ids, edge_ids = [], []
+            occupied_nodes = {self._entity_id(node) for node in canvas.get("nodes", [])}
+            occupied_edges = {self._entity_id(edge) for edge in canvas.get("connections", [])}
+            for mutation in mutations:
+                operation = mutation.get("op")
+                if operation == "upsert_node":
+                    item, occupied, added = mutation["node"], occupied_nodes, node_ids
+                elif operation == "upsert_edge":
+                    item, occupied, added = mutation["edge"], occupied_edges, edge_ids
+                    if item["from"] not in node_ids or item["to"] not in node_ids:
+                        raise InvalidMutation("Excel 导入只能连接本次新增的节点")
+                else:
+                    raise InvalidMutation("Excel 导入只能追加节点和连线")
+                identity = self._entity_id(item)
+                if not identity or identity in occupied:
+                    raise RevisionConflict(previous, "导入目标标识已存在，未修改画布")
+                occupied.add(identity)
+                added.append(identity)
+                self._apply_mutation(canvas, mutation, trusted_agent_bindings=False)
+
+            canvas.pop("history", None)
+            canvas.pop("_recovery", None)
+            revision = int(previous.get("revision") or 0) + 1
+            canvas.update(revision=revision, updated_at=max(_now_ms(), int(previous.get("updated_at") or 0) + 1))
+            receipt = {"revision": revision, "node_ids": node_ids, "edge_ids": edge_ids, "bounds": bounds}
+            # Persist the replay receipt with the nodes, including after a normal undo removes them.
+            receipts[key] = {"digest": digest, "receipt": receipt}
+            replaced = False
+
+            def canvas_replaced():
+                nonlocal replaced
+                replaced = True
+
+            self._canvases[project_id] = canvas
+            try:
+                self.flush(project_id, _on_canvas_replaced=canvas_replaced)
+            except BaseException:
+                if not replaced:
+                    self._canvases[project_id] = previous
+                    self._schedule_snapshot(project_id)
+                raise
+            return {**receipt, "replayed": False}
+
     def apply_agent_host_mutations(
         self,
         project_id: str,
@@ -3675,7 +3731,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         with self._lock:
             self._persisted_canvas_listeners.remove(listener)
 
-    def flush(self, project_id: str) -> Dict[str, Any]:
+    def flush(self, project_id: str, *, _on_canvas_replaced: Callable[[], None] | None = None) -> Dict[str, Any]:
         """Persist the canvas and related documents; retain the existing result contract.
 
         Subscribers observe the canvas replacement under the store lock before
@@ -3691,10 +3747,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if canvas is None:
                 canvas = self.open_project(project_id)["canvas"]
             persisted_canvas = self._project_canvas_for_persistence(canvas)
-            if self._persisted_canvas_listeners:
+            if self._persisted_canvas_listeners or _on_canvas_replaced is not None:
                 listeners = tuple(self._persisted_canvas_listeners)
 
                 def notify_replaced() -> None:
+                    if _on_canvas_replaced is not None:
+                        _on_canvas_replaced()
                     errors: List[BaseException] = []
                     for listener in listeners:
                         try:

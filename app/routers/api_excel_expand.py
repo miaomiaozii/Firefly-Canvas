@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import hashlib
+import json
 import logging
 import mimetypes
 import os
@@ -10,10 +12,12 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
+from uuid import UUID, uuid4
 
 from layout_engine import DeterministicLayout
 
 from app.core import ProjectNotFound, RevisionConflict
+from firefly_projects import InvalidMutation
 from app.services.excel_plan_mutation import build_mutations
 
 logger = logging.getLogger(__name__)
@@ -25,90 +29,56 @@ _app_main = sys.modules.get(os.environ.get('FIREFLY_MAIN_MODULE', '')) or sys.mo
 
 
 class ExpandPlanRequest(BaseModel):
-    """展开计划请求。"""
-    project_id: str  # 项目 ID
-    plan: Dict[str, Any]  # Plan IR 的 to_dict() 输出
+    project_id: str
+    plan: Dict[str, Any]
+    import_key: UUID | None = None
 
 
 @router.post("/api/excel/expand-plan")
 async def expand_plan(request: Request, payload: ExpandPlanRequest) -> Dict[str, Any]:
-    """将 Plan IR 原子展开为工作流节点。
-
-    实现：
-    - 接收 project_id 和 Plan IR
-    - 获取当前画布状态
-    - 使用确定性布局器计算节点位置
-    - 生成画布操作序列（节点、边）
-    - 原子性地应用所有操作
-    """
     project_id = payload.project_id
     plan = payload.plan
+    tasks = plan.get("tasks")
+    if not isinstance(tasks, list) or not tasks or any(not isinstance(task, dict) for task in tasks):
+        raise HTTPException(status_code=400, detail="Plan IR 中没有有效任务")
 
-    # 验证 Plan IR 结构
-    if not plan or "tasks" not in plan:
-        raise HTTPException(status_code=400, detail="无效的 Plan IR")
-
-    tasks = plan.get("tasks", [])
-
-    if not tasks:
-        raise HTTPException(status_code=400, detail="Plan IR 中没有任务")
-
-    # 0. 上传参考图字节为项目资产（替换假的 asset_id 为真实 ID）
-    await _upload_reference_images(project_id, tasks)
-
-    # 1. 获取当前画布（项目不存在 → 404）
     try:
-        opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
-    except ProjectNotFound:
-        raise HTTPException(status_code=404, detail="项目不存在")
-    canvas = opened['canvas']
-    base_revision = int(canvas.get('revision') or 0)
+        serialized = json.dumps(plan, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+        digest = hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=400, detail="无效的 Plan IR") from error
 
-    operations = DeterministicLayout().generate_canvas_operations(plan, canvas)
-    mutations = build_mutations(operations)
+    key = (payload.import_key or uuid4()).hex
+    for index, task in enumerate(tasks, 1):
+        task['task_id'] = f'excel-{key}-{index}'
 
-    # 版本冲突 → 409
-    if mutations:
-        try:
-            await asyncio.to_thread(
-                _app_main.project_store_call,
-                'apply_mutations',
-                project_id,
-                mutations,
-                base_revision=base_revision
-            )
-        except RevisionConflict:
-            raise HTTPException(status_code=409, detail="画布已被其他操作修改，请刷新后重试")
-        await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
+    def prepare(store, canvas):
+        _upload_reference_images(store, project_id, tasks)
+        operations = DeterministicLayout().generate_canvas_operations(plan, canvas)
+        return build_mutations(operations), _calculate_bounds(operations)
 
-    # 5. 统计结果
-    nodes_created = sum(1 for op in operations if op['type'] == 'create_node')
-    edges_created = sum(1 for op in operations if op['type'] == 'create_edge')
-
-    # 6. 计算新建节点的包围盒（用于前端视口总览）
-    bounds = _calculate_bounds(operations)
-
+    try:
+        receipt = await asyncio.to_thread(
+            _app_main.project_store_call, 'append_excel_import', project_id, key, digest, prepare,
+        )
+    except ProjectNotFound as error:
+        raise HTTPException(status_code=404, detail="项目不存在") from error
+    except RevisionConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except InvalidMutation as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    nodes_created, edges_created = len(receipt['node_ids']), len(receipt['edge_ids'])
     return {
         "success": True,
         "message": f"展开成功：{nodes_created} 节点, {edges_created} 边",
         "project_id": project_id,
         "nodes_created": nodes_created,
         "edges_created": edges_created,
-        "bounds": bounds,
+        **receipt,
     }
 
 
-async def _upload_reference_images(project_id: str, tasks: List[Dict[str, Any]]) -> None:
-    """将 Plan IR 中携带的参考图字节上传为项目资产。
-
-    遍历所有任务的 generation_references，对有 data（base64）字段的引用：
-    1. 解码字节
-    2. 通过 project_store_call('import_media') 上传为项目资产
-    3. 用真实 asset_id 替换假的 asset_id（原为 maps/xxx.png 路径）
-    4. 清除 data 字段（避免重复上传）
-
-    无 data 字段的引用（如已有真实 asset_id）保持不变。
-    """
+def _upload_reference_images(store, project_id: str, tasks: List[Dict[str, Any]]) -> None:
     for task in tasks:
         refs = task.get("generation_references", [])
         if not refs:
@@ -131,22 +101,12 @@ async def _upload_reference_images(project_id: str, tasks: List[Dict[str, Any]])
             if not mime_type:
                 mime_type = "image/png"
             try:
-                record = await asyncio.to_thread(
-                    _app_main.project_store_call,
-                    'import_media',
-                    project_id,
-                    data,
-                    filename,
-                    mime_type,
-                    {"source": ref.get("source", "Excel参考图")}
-                )
-                # 用真实 asset_id 替换（不设置 url，避免被项目存储校验为外部引用）
+                record = store.import_media(project_id, data, filename, mime_type, {"source": ref.get("source", "Excel参考图")})
                 ref["asset_id"] = record.get("asset_id", "")
-            except Exception as e:
-                # 上传失败不阻塞展开，节点仍会创建（空节点）
-                logger.warning(f"[ExcelExpand] 参考图上传失败: {filename}: {e}")
+            except Exception as error:
+                logger.warning("[ExcelExpand] 参考图上传失败: %s: %s", filename, error)
             finally:
-                ref["data"] = None  # 清除，避免重复上传
+                ref.pop("data", None)
 
 
 def _calculate_bounds(operations: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:

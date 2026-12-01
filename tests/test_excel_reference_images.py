@@ -135,17 +135,15 @@ class TestExcelReferenceImages(unittest.TestCase):
         # 2 边：提示词→生图 + 参考图→生图
         self.assertEqual(body["edges_created"], 2, f"期望 2 边，实际 {body['edges_created']}")
 
-        # 验证画布上确实有参考图节点
         canvas = self.store.canvas(project["id"])
-        node_ids = {n["id"] for n in canvas["nodes"]}
-        self.assertIn("excel_1-prompt", node_ids)
-        self.assertIn("excel_1-image", node_ids)
-        self.assertIn("excel_1-ref-0", node_ids, "缺少参考图节点 excel_1-ref-0")
-
-        # 验证边连通性
-        edge_pairs = {(e["from"], e["to"]) for e in canvas.get("connections", [])}
-        self.assertIn(("excel_1-prompt", "excel_1-image"), edge_pairs)
-        self.assertIn(("excel_1-ref-0", "excel_1-image"), edge_pairs)
+        task_id, = {node['excel_task_id'] for node in canvas['nodes']}
+        self.assertRegex(task_id, r'^excel-[0-9a-f]{32}-1$')
+        self.assertEqual({node['id'] for node in canvas['nodes']}, {
+            f'{task_id}-prompt', f'{task_id}-image', f'{task_id}-ref-0',
+        })
+        self.assertEqual({(edge['from'], edge['to']) for edge in canvas['connections']}, {
+            (f'{task_id}-prompt', f'{task_id}-image'), (f'{task_id}-ref-0', f'{task_id}-image'),
+        })
 
     def test_expand_plan_without_reference_images(self):
         """expand-plan：无参考图的任务不应生成参考图节点。"""
@@ -184,10 +182,8 @@ class TestExcelReferenceImages(unittest.TestCase):
         self.assertEqual(body["edges_created"], 1, f"期望 1 边，实际 {body['edges_created']}")
 
         canvas = self.store.canvas(project["id"])
-        node_ids = {n["id"] for n in canvas["nodes"]}
-        self.assertIn("excel_1-prompt", node_ids)
-        self.assertIn("excel_1-image", node_ids)
-        self.assertNotIn("excel_1-ref-0", node_ids)
+        task_id, = {node['excel_task_id'] for node in canvas['nodes']}
+        self.assertEqual({node['id'] for node in canvas['nodes']}, {f'{task_id}-prompt', f'{task_id}-image'})
 
 
     def test_expand_plan_uploads_base64_reference_images(self):
@@ -234,13 +230,9 @@ class TestExcelReferenceImages(unittest.TestCase):
         self.assertTrue(body["success"])
         self.assertEqual(body["nodes_created"], 3, f"期望 3 节点，实际 {body['nodes_created']}")
 
-        # 验证画布上确实有参考图节点
         canvas = self.store.canvas(project["id"])
-        node_ids = {n["id"] for n in canvas["nodes"]}
-        self.assertIn("excel_1-ref-0", node_ids, "缺少参考图节点 excel_1-ref-0")
-
-        # 验证参考图节点的 asset_id 不是假的路径，而是真实的 SHA256 digest
-        ref_node = next(n for n in canvas["nodes"] if n["id"] == "excel_1-ref-0")
+        ref_node, = [node for node in canvas['nodes'] if node.get('excel_ref_index') == 0]
+        self.assertEqual(ref_node['id'], f"{ref_node['excel_task_id']}-ref-0")
         ref_images = ref_node.get("images", [])
         self.assertGreater(len(ref_images), 0, "参考图节点没有 images 数据")
         asset_id = ref_images[0].get("asset_id", "")

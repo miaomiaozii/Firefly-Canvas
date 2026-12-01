@@ -1867,7 +1867,7 @@
         {
           "module": "tests/excel_import_browser.py",
           "ordinal": 1,
-          "ast_sha256": "28e549c271230c789329100b5ebb8608be7f4b0037545e275685e3ccea4133e3"
+          "ast_sha256": "5b5ca6d4cba7266f1934d69e043c6c5b0005bd77ffac6f5d3715f88562cdf1cc"
         },
         {
           "module": "tests/fly_fixes_browser.py",

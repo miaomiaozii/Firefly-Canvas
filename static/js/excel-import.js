@@ -4,13 +4,11 @@
  */
 
 const ExcelImport = {
-    // 状态
-    planIR: null,          // 解析后的 Plan IR
+    flow: null,
     isProcessing: false,
-    previewEl: null,
 
-    // 初始化
-    init() {
+    init(canvasPort) {
+        this.canvasPort = canvasPort;
         this.setupEventListeners();
     },
 
@@ -93,43 +91,48 @@ const ExcelImport = {
         this.processExcelFile(file);
     },
 
-    // 处理 Excel 文件（上传到 API）
     async processExcelFile(file) {
-        if (this.isProcessing) {
-            console.warn('[ExcelImport] Already processing');
+        if (this.isProcessing) return;
+        const projectId = this.canvasPort.getProjectId();
+        if (!projectId) {
+            this.showError('未找到项目 ID，请先选择一个项目');
             return;
         }
-
         this.isProcessing = true;
+        this.flow = null;
         this.showLoading('正在解析 Excel 文件...');
 
         try {
             const formData = new FormData();
             formData.append('file', file);
-
-            const response = await fetch('/api/excel/import-plan', {
-                method: 'POST',
-                body: formData,
-            });
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`API 错误: ${response.status} - ${errorText}`);
-            }
+            const response = await fetch('/api/excel/import-plan', {method:'POST', body:formData});
+            if (!response.ok) throw new Error(`API 错误: ${response.status} - ${await response.text()}`);
 
             const plan = await response.json();
-            this.planIR = plan;
-
-            this.hideLoading();
-            this.showPlanPreview(plan);
-
+            if (projectId !== this.canvasPort.getProjectId()) {
+                this.removeExistingUI();
+                return;
+            }
+            const importKey = this.newImportKey();
+            const body = JSON.stringify({project_id:projectId, plan, import_key:importKey});
+            this.flow = {projectId, plan, importKey, body};
+            this.showPlanPreview(this.flow);
         } catch (error) {
-            this.hideLoading();
-            console.error('[ExcelImport] Error:', error);
-            this.showError(error.message);
+            this.removeExistingUI();
+            if (projectId === this.canvasPort.getProjectId()) this.showError(error.message);
         } finally {
             this.isProcessing = false;
         }
+    },
+
+    newImportKey() {
+        if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+        // Firefly can run on a LAN origin where only getRandomValues is available.
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+        return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
     },
 
     // 显示加载状态
@@ -157,17 +160,14 @@ const ExcelImport = {
         document.body.appendChild(overlay);
     },
 
-    // 隐藏加载状态
-    hideLoading() {
-        const overlay = document.getElementById('excel-import-overlay');
-        if (overlay) {
-            overlay.remove();
-        }
-    },
-
-    // 显示计划预览卡片
-    showPlanPreview(plan) {
+    showPlanPreview(flow) {
+        const {plan} = flow;
         this.removeExistingUI();
+        const cancel = () => {
+            if (this.flow !== flow || this.isProcessing) return;
+            overlay.remove();
+            this.flow = null;
+        };
 
         const overlay = document.createElement('div');
         overlay.className = 'excel-import-overlay';
@@ -176,7 +176,6 @@ const ExcelImport = {
         const card = document.createElement('div');
         card.className = 'excel-import-card excel-preview-card';
 
-        // 标题
         const header = document.createElement('div');
         header.className = 'excel-preview-header';
 
@@ -186,20 +185,15 @@ const ExcelImport = {
         const closeBtn = document.createElement('button');
         closeBtn.className = 'excel-preview-close';
         closeBtn.innerHTML = '&times;';
-        closeBtn.addEventListener('click', () => {
-            overlay.remove();
-            this.planIR = null;
-        });
+        closeBtn.addEventListener('click', cancel);
 
         header.appendChild(title);
         header.appendChild(closeBtn);
         card.appendChild(header);
 
-        // 内容
         const content = document.createElement('div');
         content.className = 'excel-preview-content';
 
-        // 计算统计信息
         const tasks = plan.tasks || [];
         const totalTasks = tasks.length;
         const mainImageCount = tasks.filter(t => (t.section || '').includes('主图')).length;
@@ -232,7 +226,6 @@ const ExcelImport = {
         securityNotice.style.cssText = 'background: #fff3cd; color: #856404; padding: 8px 12px; border-radius: 4px; font-size: 12px; margin-bottom: 12px;';
         content.appendChild(securityNotice);
 
-        // 任务列表
         if (plan.tasks && plan.tasks.length > 0) {
             const taskList = document.createElement('div');
             taskList.className = 'excel-task-list';
@@ -269,24 +262,18 @@ const ExcelImport = {
 
         card.appendChild(content);
 
-        // 操作按钮
         const actions = document.createElement('div');
         actions.className = 'excel-preview-actions';
 
         const cancelBtn = document.createElement('button');
         cancelBtn.className = 'excel-btn excel-btn-secondary';
         cancelBtn.textContent = '取消';
-        cancelBtn.addEventListener('click', () => {
-            overlay.remove();
-            this.planIR = null;
-        });
+        cancelBtn.addEventListener('click', cancel);
 
         const expandBtn = document.createElement('button');
         expandBtn.className = 'excel-btn excel-btn-primary';
-        expandBtn.textContent = '展开到画布';
-        expandBtn.addEventListener('click', () => {
-            this.expandPlan();
-        });
+        expandBtn.textContent = flow.receipt ? '重试刷新画布' : flow.submitted ? '重试展开' : '展开到画布';
+        expandBtn.addEventListener('click', () => this.expandPlan(flow));
 
         actions.appendChild(cancelBtn);
         actions.appendChild(expandBtn);
@@ -309,69 +296,53 @@ const ExcelImport = {
         return sections;
     },
 
-    // 展开计划到画布
-    async expandPlan() {
-        if (!this.planIR) return;
-
-        // 获取当前项目 ID
-        const projectId = this._getProjectId();
-        if (!projectId) {
-            this.showError('未找到项目 ID，请先选择一个项目');
+    async expandPlan(flow = this.flow) {
+        if (!flow || flow !== this.flow || this.isProcessing) return;
+        const {projectId, importKey, body} = flow;
+        const isCurrent = () => projectId === this.canvasPort.getProjectId();
+        if (!isCurrent()) {
+            this.flow = null;
+            this.removeExistingUI();
             return;
         }
 
-        this.showLoading('正在展开计划到画布...');
-
+        this.isProcessing = true;
+        this.showLoading(flow.receipt ? '正在刷新画布...' : '正在展开计划到画布...');
         try {
-            const response = await fetch('/api/excel/expand-plan', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    project_id: projectId,
-                    plan: this.planIR
-                }),
-            });
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`展开失败: ${response.status} - ${errorText}`);
-            }
-
-            const result = await response.json();
-            this.hideLoading();
-            this.showSuccess('计划已展开到画布！');
-
-            // 关闭预览
-            const overlay = document.getElementById('excel-preview-overlay');
-            if (overlay) {
-                overlay.remove();
-            }
-
-            // 触发画布刷新（如果产品支持）
-            if (window.refreshSmartCanvas) {
-                window.refreshSmartCanvas();
-            }
-
-            // 视口总览：pan/zoom 到展开内容的包围盒
-            if (result.bounds && window.fitBoundsViewport) {
-                // 等待画布刷新完成后再调整视口
-                if (window.waitForCanvasRefresh) {
-                    window.waitForCanvasRefresh().then(() => {
-                        window.fitBoundsViewport(result.bounds);
-                    });
-                } else {
-                    setTimeout(() => {
-                        window.fitBoundsViewport(result.bounds);
-                    }, 500);
+            if (!flow.receipt) {
+                if (!await this.canvasPort.prepare(projectId)) throw new Error('画布未能保存，尚未提交本次展开。');
+                if (!isCurrent()) return;
+                // A lost response is ambiguous: explicit retry must send the exact same request.
+                flow.submitted = true;
+                const response = await fetch('/api/excel/expand-plan', {
+                    method:'POST', headers:{'Content-Type':'application/json'}, body,
+                });
+                if (!response.ok) throw new Error(`展开失败: ${response.status} - ${await response.text()}`);
+                const receipt = await response.json();
+                if (!Array.isArray(receipt?.node_ids) || !Array.isArray(receipt?.edge_ids)) {
+                    throw new Error('服务端未返回可确认的展开结果。');
                 }
+                flow.receipt = receipt;
             }
 
+            if (!isCurrent()) return;
+            const status = await this.canvasPort.adopt(projectId, importKey, flow.receipt);
+            if (!isCurrent()) return;
+            if (!status) throw new Error('计划已提交，但尚未同步到画布，请重试刷新。');
+            this.flow = null;
+            this.removeExistingUI();
+            this.showSuccess(status === 'absent' ? '本次导入的节点已不在画布中。' : '计划已展开到画布！');
         } catch (error) {
-            this.hideLoading();
-            console.error('[ExcelImport] Expand error:', error);
-            this.showError(error.message);
+            if (isCurrent()) {
+                this.showPlanPreview(flow);
+                this.showError(error.message);
+            }
+        } finally {
+            this.isProcessing = false;
+            if (!isCurrent()) {
+                this.flow = null;
+                this.removeExistingUI();
+            }
         }
     },
 
@@ -409,33 +380,11 @@ const ExcelImport = {
         const div = document.createElement('div');
         div.textContent = text;
         return div.innerHTML;
-    },
-
-    // 获取项目 ID
-    _getProjectId() {
-        // 1. 从全局 canvasId 获取
-        if (window.canvasId) return window.canvasId;
-
-        // 2. 从 URL 参数获取
-        const params = new URLSearchParams(window.location.search);
-        const projectId = params.get('project') || params.get('project_id');
-        if (projectId) return projectId;
-
-        // 3. 从路径获取
-        const pathParts = window.location.pathname.split('/').filter(Boolean);
-        if (pathParts.length >= 2 && pathParts[0] === 'project') {
-            return pathParts[1];
-        }
-
-        return null;
     }
 };
 
-// 初始化（兼容 DOM 已加载和未加载两种情况）
-if (document.readyState !== 'loading') {
-    ExcelImport.init();
-} else {
-    document.addEventListener('DOMContentLoaded', () => {
-        ExcelImport.init();
-    });
+{
+    const init = () => ExcelImport.init(excelImportCanvas);
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once:true});
+    else init();
 }

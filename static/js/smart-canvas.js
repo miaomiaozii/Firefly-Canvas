@@ -5513,6 +5513,48 @@ window.refreshSmartCanvas = () => mergeReloadCanvasNow();
 window.waitForCanvasRefresh = projectId => mergeReloadCanvasNow(projectId);
 window.fitBoundsViewport = fitBoundsViewport;
 
+const excelImportUndoKeys = new Set();
+const excelImportCanvas = {
+    getProjectId: () => canvasId,
+    prepare: prepareExcelImport,
+    adopt: adoptExcelImport,
+};
+
+async function prepareExcelImport(projectId){
+    if(projectId !== canvasId || !canvasLoadReady || canvas?.format !== 'firefly-canvas-v1' || canvasProjectGone) return false;
+    // Server layout needs the saved geometry, including moves inside the autosave window.
+    return await saveProjectCanvasUntilSettled() === true && projectId === canvasId;
+}
+
+async function adoptExcelImport(projectId, importKey, receipt){
+    if(projectId !== canvasId) return false;
+    const key = `${projectId}:${importKey}`;
+    if(excelImportUndoKeys.has(key)) return 'already-adopted';
+    savePromptDraftForCurrent();
+    if(!await mergeReloadCanvasNow(projectId) || projectId !== canvasId || undoSuppressed) return false;
+    if(excelImportUndoKeys.has(key)) return 'already-adopted';
+
+    const baseline = smartCanvasPendingState().server;
+    if(Number(baseline.revision || 0) < Number(receipt.revision || 0)) return false;
+    const imported = (live, server, ids) => {
+        const requested = new Set(ids);
+        const saved = new Set((server || []).map(entity => entity.id));
+        return live.filter(entity => requested.has(entity.id) && saved.has(entity.id));
+    };
+    // A broadcast may have merged the import already or along with unrelated edits.
+    // The receipt, not the difference between canvas snapshots, defines this action.
+    const nodes = imported(canvasState.nodes, baseline.nodes, receipt.node_ids);
+    if(!nodes.length){
+        excelImportUndoKeys.add(key);
+        return 'absent';
+    }
+    const connections = imported(canvas.connections || [], baseline.connections, receipt.edge_ids);
+    pushUndo({actionDeltaVersion:1, actionDelta:smartCanvasActionDelta({nodes:[], connections:[]}, {nodes, connections})});
+    excelImportUndoKeys.add(key);
+    if(receipt.bounds) fitBoundsViewport(receipt.bounds);
+    return 'adopted';
+}
+
 function scheduleCanvasMergeReload(delay=200, minUpdatedAt=0){
     clearTimeout(canvasSyncTimer);
     canvasSyncTimer = setTimeout(() => {

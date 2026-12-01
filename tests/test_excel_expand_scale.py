@@ -190,15 +190,20 @@ class TestScale60Expansion(unittest.TestCase):
         self.assertEqual(body["nodes_created"], 140)
         self.assertEqual(body["edges_created"], 80)
 
-        # 验证画布上确实有这些节点
         canvas = self.store.canvas(project["id"])
-        node_ids = {n["id"] for n in canvas["nodes"]}
-        for i in range(1, 61):
-            task_id = f"excel_{i}"
-            self.assertIn(f"{task_id}-prompt", node_ids)
-            self.assertIn(f"{task_id}-image", node_ids)
-            if i % 3 == 0:
-                self.assertIn(f"{task_id}-ref-0", node_ids)
+        by_id = {node['id']: node for node in canvas['nodes']}
+        self.assertEqual(set(body['node_ids']), set(by_id))
+        self.assertEqual(set(body['edge_ids']), {edge['id'] for edge in canvas['connections']})
+        tasks = {node['excel_task_id'] for node in by_id.values()}
+        self.assertEqual(len(tasks), 60)
+        namespace, _, _ = next(iter(tasks)).rpartition('-')
+        self.assertRegex(namespace, r'^excel-[0-9a-f]{32}$')
+        for index in range(1, 61):
+            task_id = f'{namespace}-{index}'
+            self.assertEqual(by_id[f'{task_id}-prompt']['type'], 'smart-prompt')
+            self.assertEqual(by_id[f'{task_id}-image']['type'], 'smart-image')
+            if index % 3 == 0:
+                self.assertEqual(by_id[f'{task_id}-ref-0']['images'][0]['asset_id'], asset_ids[index])
 
     def test_expand_api_409_conflict(self):
         """API：并发展开冲突报 409（通过直接调用 apply_mutations 模拟）。"""

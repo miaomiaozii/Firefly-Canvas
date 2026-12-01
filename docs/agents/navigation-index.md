@@ -187,6 +187,8 @@
 | `canvas-chat-capture.js` | #515 普通 AI 对话标签页的手动采集接收层：同窗消息校验、提示词撤销、原图上传及视口落点；宿主能力显式注入 | `extensions/chat-dock/tests/`（扩展协议与浏览器中继） |
 | `smart-canvas.js` | 主脚本：节点体渲染、提示词构建、`runGeneration` 编排与启动初始化 | 其余画布浏览器测试 |
 
+`static/js/excel-import.js` 是独立 Excel 页面入口；#552 的确认键、原子追加和定向撤销见 `tests/test_excel_reimport_552.py`、`tests/excel_import_browser.py`。
+
 ## 注释规范
 
 生产代码注释只用于解释以下六类内容，其余意图由命名、测试名与 ADR 表达：

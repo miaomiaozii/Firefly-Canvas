@@ -1,15 +1,15 @@
-"""Issue 96：Excel 导入浏览器端到端验收。
+"""Issues #96 / #552：本地生产 ASGI + 真实 Chromium 的 Excel 导入验收。
 
-覆盖：
-- 正常路径：拖拽 .xlsx → 预览面板（任务统计/Plan IR）→ 展开 → 8 个节点（DOM + 服务器落盘一致）
-- 异常路径：非 xlsx 文件、损坏 xlsx、非 xlsx 文件名、空任务计划展开
+通过浏览器 DOM 事件拖放工作簿和图片，编辑提示词，点击展开、重试及撤销。
+覆盖无效输入、复导入命名空间、提交后响应丢失，以及重载后的节点、边和素材。
 
-运行：python tests\\excel_import_browser.py
+运行：python -B tests\\excel_import_browser.py
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -45,22 +45,27 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
     }
 
 
-def build_xlsx_base64() -> str:
-    xlsx_bytes = make_xlsx_bytes(FIXTURE_SHEETS)
-    return base64.b64encode(xlsx_bytes).decode("ascii")
+def verify_disk(projects: Path, project_id: str, persisted: dict) -> str:
+    path = projects / project_id / "canvas.json"
+    canvas = json.loads(path.read_text(encoding="utf-8"))
+    nodes = {node["id"]: node for node in canvas["nodes"]}
+    if (sorted(node["id"] for node in canvas["nodes"]) != sorted(persisted["ids"])
+            or sorted(edge["id"] for edge in canvas["connections"]) != sorted(persisted["edges"])
+            or nodes[persisted["promptId"]]["text"] != persisted["editedText"]
+            or [img["asset_id"] for img in nodes[persisted["imageId"]]["images"]] != [persisted["assetId"]]):
+        raise AssertionError(f"{path} did not persist the first import with the edited prompt and image")
+    return f"落盘 canvas.json：revision={canvas['revision']}，仅保留首批节点、连接、提示词与素材引用"
 
 
 def main() -> int:
     browser = harness.find_browser()
-    if not browser:
-        print("未找到可用的 Chromium/Chrome 浏览器，跳过 Excel 导入浏览器验收。")
-        return 0
-
+    xlsx = make_xlsx_bytes(FIXTURE_SHEETS)
+    png = harness.image_bytes("excel prior node", (46, 92, 138))
     with tempfile.TemporaryDirectory(prefix="firefly-excel-e2e-") as root:
-        store = ProjectStore(Path(root) / "projects", snapshot_delay=0)
+        projects = Path(root) / "projects"
+        store = ProjectStore(projects, snapshot_delay=0)
         fixture = seed_store(store)
-        harness.CLIENT_SCRIPT = CLIENT_SCRIPT
-        print(f"excel e2e project={fixture['project_id']} xlsx_bytes={len(make_xlsx_bytes(FIXTURE_SHEETS))}", flush=True)
+        print(f"excel e2e browser={browser} project={fixture['project_id']} xlsx_bytes={len(xlsx)}", flush=True)
         app = harness.load_production_app(Path(root) / "runtime", store)
         server = harness.ConversationBrowserServer(store, app, client_script=CLIENT_SCRIPT)
         server.start()
@@ -73,21 +78,26 @@ def main() -> int:
                     (1280, 800),
                     fixture,
                     result_timeout=180,
-                    extra_query={"xlsx": build_xlsx_base64()},
+                    extra_query={"xlsx": base64.b64encode(xlsx).decode("ascii"), "png": base64.b64encode(png).decode("ascii")},
+                    extra_args=harness.OFFLINE_BROWSER_ARGS,
                 )
-            except RuntimeError as error:
-                print(f"Excel 导入浏览器验收未通过：{str(error).encode('gbk', errors='replace').decode('gbk')}")
+                disk_check = verify_disk(projects, fixture["project_id"], result["persisted"])
+                if server.conversation_requests or app.state.conversation_adapter_calls:
+                    raise AssertionError("Excel browser flow unexpectedly used conversation routes or adapter")
+            except (RuntimeError, AssertionError) as error:
+                print(f"Excel 导入浏览器验收未通过：{error}")
                 return 1
         finally:
             server.close()
             store.close()
 
     assertions = result.get("assertions") or []
-    print(f"PASS: Excel 导入浏览器验收通过：{len(assertions)} 项断言全部通过。")
+    print(f"PASS: Excel 导入浏览器验收通过：{len(assertions)} 项浏览器断言全部通过。")
     for item in assertions:
         detail = f"（{item['detail']}）" if item.get("detail") else ""
-        text = f"- {item['name']}{detail}"
-        print(text.encode("gbk", errors="replace").decode("gbk"))
+        print(f"- {item['name']}{detail}")
+    print(f"- {disk_check}")
+    print("- 未触发对话路由或对话适配器")
     return 0
 
 
