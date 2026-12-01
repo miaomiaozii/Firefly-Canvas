@@ -67,9 +67,7 @@ CATEGORY_BY_NAME = {
     # 实测引用数：saveCanvas 4 / acceptProjectGenerationRegistration 4 / importProjectMediaReference 3。
     "saveCanvas": "hub",
     "importProjectMediaReference": "hub",
-    "selectedGenerationMedia": "hub",
-    "assertSavedGenerationMedia": "hub",
-    "generationRequestFingerprint": "util",
+    "prepareGenerationRequest": "hub",
     "acceptProjectGenerationRegistration": "hub",
     # 同一批正则修正后浮现的单模块引用（共 25 处），按现有约定分类：
     # util = 纯辅助（对齐 apiErrorMessage / formatRunDuration）；dom = DOM 元素与刷新动作（对齐 refreshIcons）；

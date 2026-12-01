@@ -17,6 +17,12 @@ let activeSmartImageHistoryScope = null;
 const smartGenerationNodeRevisions = new Map();
 
 const activeSmartSubmissionRecoveries = new Set();
+const registeredSmartSubmissions = new Set();
+function rememberRegisteredSmartSubmission(key){
+    // A rebase started before registration can still deliver a snapshot carrying the old marker.
+    registeredSmartSubmissions.add(key);
+    if(registeredSmartSubmissions.size > 512) registeredSmartSubmissions.delete(registeredSmartSubmissions.values().next().value);
+}
 // #189: idempotency keys of generation requests whose pre-generation flush failed.
 // They stay pending until the canvas save settles, when markAutosaveSaved() replays
 // them (the server dedupes by key). In-memory only: after a page reload the persisted
@@ -216,38 +222,45 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             base_revision:Number(canvas.revision || 0),
             idempotency_key:runOptions.idempotencyKey || `browser:${projectId}:${pendingHistoryId || uid('generation')}`
         };
-        const submission = upsertSmartGenerationSubmission(resultNode, {
-            idempotencyKey:payload.idempotency_key,
-            requestPayload:{...payload},
-            pendingHistoryId,
-            count,
-            prompt,
-            createdAt:nowMs()
-        });
-        canvasCore.scheduleSave();
-        if(!await flushProjectCanvasBeforeGeneration()){
-            // #189：保存未确认时保留提交标记，落盘后用同一幂等键重放，避免取消或重复注册。
-            // 等待键独立于节点，因为 409 rebase 会替换节点并丢掉尚未落盘的内存标记。
-            smartPendingPersistenceKeys.add(payload.idempotency_key);
+        // A save/rebase can expose the marker to recovery while the foreground still owns the submission.
+        const recoveryKey = JSON.stringify([projectId, resultNode.id, payload.idempotency_key]);
+        activeSmartSubmissionRecoveries.add(recoveryKey);
+        try {
+            const submission = upsertSmartGenerationSubmission(resultNode, {
+                idempotencyKey:payload.idempotency_key,
+                requestPayload:{...payload},
+                pendingHistoryId,
+                count,
+                prompt,
+                createdAt:nowMs()
+            });
             canvasCore.scheduleSave();
-            const pendingError = new Error(tr('smart.canvasSavePendingResume'));
-            pendingError.smartSavePendingResume = true;
-            throw pendingError;
+            if(!await flushProjectCanvasBeforeGeneration()){
+                // #189：保存未确认时保留提交标记，等落盘后用同一幂等键重放；rebase 可能替换节点。
+                smartPendingPersistenceKeys.add(payload.idempotency_key);
+                canvasCore.scheduleSave();
+                const pendingError = new Error(tr('smart.canvasSavePendingResume'));
+                pendingError.smartSavePendingResume = true;
+                throw pendingError;
+            }
+            // 提交标记保存于前一 revision；首次注册要用最新版本，重复请求仍按幂等键返回原任务。
+            payload.base_revision = Number(canvas.revision || payload.base_revision || 0);
+            if(submission) submission.requestPayload = {...payload};
+            const task = await postProjectImageTaskWithReplay(projectId, payload);
+            if(task.task_id) rememberRegisteredSmartSubmission(recoveryKey);
+            const taskResult = {taskIds:[task.task_id].filter(Boolean), count, providerId:task.route?.provider_id || '', model:task.route?.model || '', route:task.route, projectRevision:task.project_revision, registeredNode:task.registered_node, pendingHistoryId, idempotencyKey:task.idempotency_key || payload.idempotency_key};
+            await canvasCore.acceptProjectGenerationRegistration(taskResult);
+            const refreshedNode = canvasState.nodes.find(item => item.id === resultNode.id) || resultNode;
+            refreshedNode.runStartedAt = nowMs();
+            delete refreshedNode.runFinishedAt;
+            delete refreshedNode.runElapsedMs;
+            refreshedNode.runTimerHidden = false;
+            clearSmartGenerationSubmission(refreshedNode, payload.idempotency_key);
+            canvasCore.scheduleSave();
+            return taskResult;
+        } finally {
+            activeSmartSubmissionRecoveries.delete(recoveryKey);
         }
-        // 提交标记保存于前一 revision；首次注册要用最新版本，重复请求仍按幂等键返回原任务。
-        payload.base_revision = Number(canvas.revision || payload.base_revision || 0);
-        if(submission) submission.requestPayload = {...payload};
-        const task = await postProjectImageTaskWithReplay(projectId, payload);
-        const taskResult = {taskIds:[task.task_id].filter(Boolean), count, providerId:task.route?.provider_id || '', model:task.route?.model || '', route:task.route, projectRevision:task.project_revision, registeredNode:task.registered_node, pendingHistoryId, idempotencyKey:task.idempotency_key || payload.idempotency_key};
-        await canvasCore.acceptProjectGenerationRegistration(taskResult);
-        const refreshedNode = canvasState.nodes.find(item => item.id === resultNode.id) || resultNode;
-        refreshedNode.runStartedAt = nowMs();
-        delete refreshedNode.runFinishedAt;
-        delete refreshedNode.runElapsedMs;
-        refreshedNode.runTimerHidden = false;
-        clearSmartGenerationSubmission(canvasState.nodes.find(item => item.id === resultNode.id) || resultNode, payload.idempotency_key);
-        canvasCore.scheduleSave();
-        return taskResult;
     }
     const payload = {prompt, provider_id:runSettings.provider_id, model:runSettings.model, size:sizeForRun(runSettings), quality:runSettings.quality || 'auto', n:1, reference_images:imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX)};
     const tasks = await Promise.all(Array.from({length:count}, () => fetch('/api/canvas-image-tasks', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(async r => {
@@ -292,16 +305,12 @@ async function runEachImageGeneration(refNodes, prompt, runSettings = {}){
         if(!refNode) continue;
         const imageRefs = imageRefsOnly((refNode.images || []).map(image => ({...image, node:refNode})));
         if(!imageRefs.length) continue;
-        const refs = imageRefs.slice(0, 1);
+        let refs = imageRefs.slice(0, 1);
         if(canvas?.format === 'firefly-canvas-v1'){
-            const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
-            const snapshot = canvasCore.generationRequestFingerprint({refs});
-            await canvasCore.assertSavedGenerationMedia(refs);
-            const current = imageRefsOnly(refNode.images || []).slice(0, 1);
-            if(projectId !== (canvas?.project_id || canvas?.project || canvasCore.canvasId)
-                || !canvasState.nodes.includes(refNode) || canvasCore.generationRequestFingerprint({refs:current}) !== snapshot){
-                throw new Error(tr('smart.projectConflict'));
-            }
+            const current = () => canvasState.nodes.find(node => node.id === item.refNodeId);
+            const prepared = await canvasCore.prepareGenerationRequest(() => ({refs:imageRefsOnly(current()?.images || []).slice(0, 1)}),
+                runSettings, () => Boolean(current()));
+            refs = prepared.refs;
         }
         if(!runs.length) pushUndo();
         const resultNode = createImageNodeAt(item.resultAnchor, [], {skipUndo:true});
@@ -1317,13 +1326,15 @@ async function retryFailedGenerationInner(node, expectedTaskId){
 async function resumeSmartGenerationSubmission(node, submission, registeredRetry){
     const nodeId = String(node?.id || '');
     const idempotencyKey = String(submission?.idempotencyKey || '');
-    const recoveryKey = `${nodeId}:${idempotencyKey}`;
-    if(!nodeId || !idempotencyKey || activeSmartSubmissionRecoveries.has(recoveryKey)) return;
+    if(!nodeId || !idempotencyKey) return;
+    const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
+    const recoveryKey = JSON.stringify([projectId, nodeId, idempotencyKey]);
+    if(activeSmartSubmissionRecoveries.has(recoveryKey) || (!registeredRetry && registeredSmartSubmissions.has(recoveryKey))) return;
     activeSmartSubmissionRecoveries.add(recoveryKey);
     try {
-        const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
         const payload = {...(submission.requestPayload || {}), idempotency_key:idempotencyKey, result_node_id:nodeId, base_revision:Number(canvas.revision || 0)};
         const task = registeredRetry?.task || await postProjectImageTaskWithReplay(projectId, payload);
+        if(task.task_id) rememberRegisteredSmartSubmission(recoveryKey);
         const pendingHistoryId = String(submission.pendingHistoryId || smartPendingHistoryId(task.task_id));
         const taskResult = {
             taskIds:[task.task_id].filter(Boolean),

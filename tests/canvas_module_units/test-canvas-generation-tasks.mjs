@@ -99,7 +99,9 @@ function loadHostFunctions(ctx, source, names){
         const declaration = source.match(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
         assert.ok(declaration, name);
         const start = declaration.index;
-        evaluate(ctx, source.slice(start, source.indexOf('\n}', start) + 2));
+        const lineEnd = source.indexOf('\n', start);
+        const firstLine = source.slice(start, lineEnd);
+        evaluate(ctx, /}\s*$/.test(firstLine) ? firstLine : source.slice(start, source.indexOf('\n}', start) + 2));
     }
 }
 
@@ -125,7 +127,8 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
     loadHostFunctions(ctx, source, ['imageProviders', 'primaryProviderId', 'volcengineProvider', 'orderedProviderModels',
         'apiProviderById', 'imageProviderSelection', 'imageGenerationSelectionError', 'isApiLikeEngine',
-        'selectedGenerationMedia', 'generationRequestFingerprint', 'generationMediaIdentity', 'assertSavedGenerationMedia']);
+        'selectedGenerationMedia', 'generationRequestFingerprint', 'generationMediaIdentity', 'assertSavedGenerationMedia',
+        'prepareGenerationRequest', 'liveNode']);
     loadHostFunctions(ctx, readFileSync('static/js/canvas-media-history.js', 'utf8'), ['mediaReferenceSource']);
     ctx.apiProviders = [{id:'p1', image_models:['m1']}];
     // --- 数据驱动注册表：测试显式喂数据，桩零逻辑（防「第二套假核心」） ---
@@ -420,8 +423,10 @@ test('foreground resolution cannot write a pending run after the live graph chan
     });
     evaluate(ctx, "settings = {engine:'api', apiKind:'image'};");
     let release;
-    harness.fetchResponder = url => {
+    harness.fetchResponder = (url, options) => {
         assert.match(url, /image-reference-resolution$/);
+        const prompt = JSON.parse(options.body).prompt_html;
+        if(prompt !== 'initial prompt') return fakeResponse({data:{prompt, refs:[]}});
         return new Promise(resolve => { release = resolve; });
     };
     const run = globalFunction(ctx, 'runGeneration')();
@@ -430,7 +435,72 @@ test('foreground resolution cannot write a pending run after the live graph chan
     await run;
     assert.deepEqual(messages, ['smart.projectConflict']);
     assert.deepEqual(node.images, [{url:'/original.png'}]);
-    assert.equal(harness.fetchLog.length, 1);
+    assert.equal(harness.fetchLog.length, 2);
+});
+
+for(const change of ['extra slot', 'different reference']) test(`#550: re-resolution distinguishes ${change}`, async () => {
+    const {ctx, harness} = loadGenerationTasksModule();
+    let input = JSON.stringify({asset:'original', nodes:[]});
+    let release;
+    ctx.imageRefsOnly = refs => refs;
+    ctx.mediaKindForItem = ref => ref.kind;
+    ctx.fetchImageReferenceResolution = async (_project, snapshot) => ({prompt:'unchanged',
+        refs:[{asset_id:JSON.parse(snapshot).asset, kind:'image'}]});
+    harness.fetchResponder = url => {
+        assert.equal(url, '/api/project-library/proj-1/media');
+        return new Promise(resolve => { release = resolve; });
+    };
+    const prepare = globalFunction(ctx, 'prepareGenerationRequest');
+    const run = prepare(() => input, {engine:'api', apiKind:'image'}, () => true, {server:true});
+    await tick();
+    input = JSON.stringify({asset:change === 'extra slot' ? 'original' : 'replacement', nodes:['new slot']});
+    release(fakeResponse({data:{items:[{asset_id:'original'}, {asset_id:'replacement'}]}}));
+    if(change === 'extra slot') assert.equal((await run).refs[0].asset_id, 'original');
+    else await assert.rejects(run, /smart\.projectConflict/);
+});
+
+for(const scenario of ['archived', 'stopped', 'timeout']) test(`#550: selected upload wait ${scenario}`, async () => {
+    const {ctx, harness} = loadGenerationTasksModule();
+    const waiting = new Map();
+    let time = 0;
+    let current = true;
+    let polls = 0;
+    ctx.mediaKindForItem = ref => ref.kind;
+    ctx.smartCanvasPendingState = () => ({mediaAttempts:waiting});
+    ctx.trf = (key, {name}) => `${key}: ${name}`;
+    ctx.Date = class extends Date { static now(){ return time; } };
+    ctx.importProjectMediaReference = async (_ref, receipt, deadline) => {
+        assert.equal(deadline, 30000);
+        polls++;
+        receipt.taskId ||= 'import-1';
+        assert.equal(receipt.taskId, 'import-1');
+        if(scenario === 'archived' && polls > 1) return {asset_id:'saved'};
+        return null;
+    };
+    harness.fetchResponder = url => {
+        assert.equal(url, '/api/project-library/proj-1/media');
+        return fakeResponse({data:{items:[{asset_id:'saved'}]}});
+    };
+    const receiptMap = new Map();
+    const p = globalFunction(ctx, 'assertSavedGenerationMedia')([{url:'/raw.png', name:'fresh.png', kind:'image'}],
+        {receipts:receiptMap, isCurrent:() => current});
+    const result = scenario === 'archived' ? p : assert.rejects(p, scenario === 'stopped'
+        ? /smart\.projectConflict/ : /smart\.generationMediaStillSaving: fresh\.png/);
+    await tick();
+    if(scenario === 'stopped') current = false;
+    time = scenario === 'timeout' ? 30000 : 500;
+    assert.equal(harness.advanceTimers(), 1, 'pending receipt is polled again only after the wait');
+    if(scenario === 'archived'){
+        assert.deepEqual(Array.from(await result), ['saved']);
+        assert.deepEqual([...receiptMap.values()], ['saved']);
+        assert.equal(harness.fetchLog.length, 1);
+        assert.equal(polls, 2);
+    } else {
+        await result;
+        assert.equal(harness.fetchLog.length, 0);
+        assert.equal(polls, 1);
+    }
+    assert.equal([...waiting.values()][0].generationWaiters, 0);
 });
 
 // #441：真实调用链必须保留逐任务归属，完成顺序不能决定谁消费占位。
@@ -1336,6 +1406,27 @@ test('runApiGeneration: flush success sends exactly one POST with the durable pa
     assert.equal(node.runFinishedAt, undefined);
     assert.equal(node.runElapsedMs, undefined);
     assert.equal(node.runTimerHidden, false);
+});
+
+test('#550: a foreground registration owns its marker through a later stale rebase', async () => {
+    const node = {id:'img', type:'smart-image'};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    let marker, release;
+    const run = globalFunction(ctx, 'runApiGeneration');
+    const resume = globalFunction(ctx, 'resumeSmartGenerationSubmission');
+    ctx.flushProjectCanvasBeforeGeneration = async () => {
+        marker = fromContext(node.generationSubmissions[0]);
+        await resume(node, marker);
+        return true;
+    };
+    harness.fetchResponder = () => new Promise(resolve => { release = resolve; });
+    const pending = run('image', [], {provider_id:'p1', model:'m1'}, node);
+    await tick();
+    assert.equal(harness.fetchLog.length, 1);
+    release(fakeResponse({data:{task_id:'project_img_receipt'}}));
+    assert.deepEqual(fromContext((await pending).taskIds), ['project_img_receipt']);
+    await resume({...node, generationSubmissions:[marker]}, marker);
+    assert.equal(harness.fetchLog.length, 1, 'the known receipt suppresses the stale marker, not registered retry');
 });
 
 test('resumeSmartGenerationSubmission: rejected(409) clears the marker, unknown(500x2) keeps it, double-fire guard', async () => {

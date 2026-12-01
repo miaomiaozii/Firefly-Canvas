@@ -543,6 +543,36 @@ test('#550: a partial acknowledgement preserves the failed image and later edits
     assert.ok(e.live().nodes.some(node => node.id === 'new-remote'));
 });
 
+test('#550: failed reads of an existing media receipt back off; healthy pending reads stay at four seconds', async()=>{
+    const initial = seed();
+    const source = '/assets/input/fresh.png';
+    const draft = {...initial, nodes:[...initial.nodes, {id:'pending', type:'smart-image', images:[{url:source, kind:'image'}]}]};
+    const e = editor(initial);
+    const key = JSON.stringify(['image', source]);
+    const attempt = {count:0, due:0, taskId:'original-receipt'};
+    const state = {mediaAttempts:new Map([[key, attempt]])};
+    let clock = 5000;
+    e.ctx.Date = class extends Date { static now(){ return clock; } };
+    const timer = e.ctx.setTimeout;
+    e.ctx.setTimeout = (fn, delay, ...args) => delay === 100 ? queueMicrotask(() => fn(...args)) : timer(fn, delay, ...args);
+    let reads = 0;
+    e.ctx.fetch = async (url, options) => {
+        assert.equal(url, '/api/project-library/e2e-tabbit-a2/media/import/original-receipt');
+        assert.equal(options.method, undefined);
+        if(++reads <= 8) return {ok:false, status:503, json:async()=>({detail:'status route offline'})};
+        return {ok:true, status:200, json:async()=>({task:{status:'pending'}})};
+    };
+    for(const delay of [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 4000]){
+        const projected = await e.call('projectMediaSaveProjection', draft, state, initial);
+        assert.equal(attempt.due - clock, delay);
+        assert.equal(attempt.taskId, 'original-receipt', 'a failed status read cannot reserve a second import');
+        assert.equal(projected.safe.nodes.some(node => node.id === 'pending'), false);
+        clock += delay;
+    }
+    assert.equal(reads, 9);
+    assert.equal(attempt.count, 0);
+});
+
 test('#550: a legacy bad URL is neither erased nor rewritten while an unrelated node saves', async()=>{
     const initial = seed();
     const legacy = {id:'legacy-image', type:'smart-image', images:[{url:'/assets/input/broken.png', name:'legacy'}]};

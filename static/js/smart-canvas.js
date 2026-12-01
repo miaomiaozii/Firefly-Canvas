@@ -672,7 +672,7 @@ function projectMediaImportError(reason, isLocalUpload){
     error.permanent = PROJECT_MEDIA_CONTENT_ERRORS.has(reason);
     return error;
 }
-async function importProjectMediaReference(item, attempt=null){
+async function importProjectMediaReference(item, attempt=null, batchDeadline=attempt?.batchDeadline){
     const projectId = canvas.project_id || canvas.project || canvasId;
     const locatorKeys = ['url','src','output','output_url','outputUrl','path','uri'];
     const sourceUrl = locatorKeys.map(key => item?.[key]).find(value => typeof value === 'string' && value.trim());
@@ -702,7 +702,6 @@ async function importProjectMediaReference(item, attempt=null){
     const itemKind = mediaKindForItem(item);
     const expectedKind = ['image','video','audio'].includes(itemKind) ? itemKind : '';
     const cacheKey = `${projectId}\n${expectedKind}\n${sourceUrl}`;
-    const batchDeadline = attempt?.batchDeadline;
     let task = projectMediaImportCache.get(cacheKey);
     if(!task){
         const sourceLocator = item.originalRemoteUrl || item.originalLocalUrl || item.remote_url || item.remoteUrl || item.local_path || item.localPath || sourceUrl;
@@ -716,7 +715,10 @@ async function importProjectMediaReference(item, attempt=null){
                     const reason = await responseErrorMessage(response, tr(polling ? 'smart.mediaImportStatusFailed' : 'smart.mediaArchiveFailed'));
                     // Re-reserve only when the server confirms that the old receipt no longer exists.
                     if(polling && response.status === 404 && reason === '媒体导入任务不存在' && attempt) delete attempt.taskId;
-                    throw projectMediaImportError(reason, isLocalUpload);
+                    const error = projectMediaImportError(reason, isLocalUpload);
+                    error.projectMediaSourceUnavailable = !polling && response.status === 400 &&
+                        (reason === '媒体必须先成为本机输出或上传文件' || reason === '媒体预期类型不受支持');
+                    throw error;
                 }
                 return response.json();
             };
@@ -741,13 +743,23 @@ async function importProjectMediaReference(item, attempt=null){
                 if(status.status === 'failed'){
                     // #543: retain the decoder diagnosis, but a failed storage attempt is recoverable.
                     if(attempt) delete attempt.taskId;
-                    throw projectMediaImportError(status.error || tr('smart.mediaArchiveFailed'), isLocalUpload);
+                    const error = projectMediaImportError(status.error || tr('smart.mediaArchiveFailed'), isLocalUpload);
+                    error.projectMediaSourceUnavailable = true;
+                    throw error;
                 }
                 if(attempt) return null;
             }
             if(attempt) return null;
             throw new Error(tr('smart.mediaArchiveTimeout'));
-        }).catch(error => {
+        }).then(media => {
+            if(!media) projectMediaImportCache.delete(cacheKey);
+            if(media && attempt?.referenceNotice){
+                const notice = document.getElementById('toast');
+                if(notice?.textContent === attempt.referenceNotice) notice.classList.remove('show');
+                delete attempt.referenceNotice;
+            }
+            return media;
+        }, error => {
             projectMediaImportCache.delete(cacheKey);
             throw error;
         });
@@ -756,15 +768,13 @@ async function importProjectMediaReference(item, attempt=null){
     let media, waitTimer;
     try {
         media = attempt ? await Promise.race([task, new Promise((_, reject) => {
-            waitTimer = setTimeout(() => reject(new Error(tr('smart.mediaArchiveStillPending'))), Math.max(1, batchDeadline - Date.now()));
+            waitTimer = setTimeout(() => reject(Object.assign(new Error(tr('smart.mediaArchiveStillPending')), {projectMediaWaitExpired:true})),
+                Math.max(1, batchDeadline - Date.now()));
         })]) : await task;
     } finally {
         clearTimeout(waitTimer);
     }
-    if(!media){
-        projectMediaImportCache.delete(cacheKey);
-        return null;
-    }
+    if(!media) return null;
     if((canvas.project_id || canvas.project || canvasId) !== projectId) throw new Error(tr('smart.mediaArchiveFailed'));
     const catalogItem = {
         ...media,
@@ -7685,21 +7695,20 @@ async function projectMediaSaveProjection(storageCanvas, state, server){
             operation = (async () => {
                 if(attempt.due > Date.now()) return null;
                 try {
-                    attempt.batchDeadline = batchDeadline;
-                    const imported = await importProjectMediaReference(item, attempt);
+                    const imported = await importProjectMediaReference(item, attempt, batchDeadline);
                     if(imported) attempts.delete(key);
                     else {
+                        attempt.count = 0;
                         attempt.reason = tr('smart.mediaArchiveStillPending');
                         attempt.due = Date.now() + (attempt.taskId ? 4000 : 250);
                     }
                     return imported;
                 } catch(error){
-                    const pending = Boolean(attempt.taskId) || error?.message === tr('smart.mediaArchiveStillPending');
+                    const pending = error?.projectMediaWaitExpired && !attempt.taskId;
                     if(!pending) attempt.count = Math.min(7, attempt.count + 1);
                     attempt.due = error?.permanent ? Infinity : Date.now() + (
-                        attempt.taskId ? 4000 : pending ? 250 : Math.min(60000, 1000 * 2 ** (attempt.count - 1)));
-                    attempt.reason = pending ? tr('smart.mediaArchiveStillPending')
-                        : String(error?.message || tr('smart.mediaArchiveFailed'));
+                        pending ? 250 : Math.min(60000, 1000 * 2 ** (attempt.count - 1)));
+                    attempt.reason = String(error?.message || tr('smart.mediaArchiveFailed'));
                     return null;
                 }
             })();
@@ -7720,7 +7729,7 @@ async function projectMediaSaveProjection(storageCanvas, state, server){
     const groups = ['nodes','connections','history'];
     const collected = await Promise.all(groups.map(kind => Promise.all((storageCanvas[kind] || []).map((entry,index) => record(entry, kind, index)))));
     const [nodes, edges, history] = collected;
-    for(const key of attempts.keys()) if(!used.has(key)) attempts.delete(key);
+    for(const [key,attempt] of attempts) if(!used.has(key) && !attempt.generationWaiters) attempts.delete(key);
     state.mediaFailures = failures;
     const desired = {...storageCanvas};
     groups.forEach((kind, index) => { desired[kind] = collected[index].map(({value}) => value); });
@@ -11688,13 +11697,18 @@ function selectedLocalEditMedia(node){
     return [{asset_id:original.asset_id, name:original.name}, ...references];
 }
 async function assertSavedLocalEditMedia(node){
+    const project = canvas;
     const projectId = canvas?.project_id || canvas?.project || canvasId;
-    const refs = selectedLocalEditMedia(node);
-    const snapshot = JSON.stringify(refs.map(ref => [ref.asset_id, mediaReferenceSource(ref)]));
-    const [, ...referenceIds] = await assertSavedGenerationMedia(refs);
-    if((canvas?.project_id || canvas?.project || canvasId) !== projectId
-        || !canvasState.nodes.includes(node)
-        || JSON.stringify(selectedLocalEditMedia(node).map(ref => [ref.asset_id, mediaReferenceSource(ref)])) !== snapshot){
+    const current = () => canvas === project && (canvas?.project_id || canvas?.project || canvasId) === projectId
+        && canvasState.nodes.find(item => item.id === node.id);
+    const input = live => ({refs:selectedLocalEditMedia(live), prompt:live.prompt, displayPrompt:JSON.stringify([
+        live.localEditInputRoles, live.mode, live.aspect_ratio, live.generation_size, live.generation_resolution,
+        live.selectionType, live.selection, live.feather_radius
+    ])});
+    const initial = input(node);
+    const receipts = new Map();
+    const [, ...referenceIds] = await assertSavedGenerationMedia(initial.refs, {receipts, isCurrent:current});
+    if(!current() || generationRequestFingerprint(input(current()), {receipts}) !== generationRequestFingerprint(initial, {receipts})){
         throw new Error(tr('smart.projectConflict'));
     }
     return [...new Set(referenceIds)];
@@ -11707,6 +11721,7 @@ async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_
         if(expectedAssetId && expectedAssetId !== live.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
         if(!localEditHasSelection(live)) throw new Error(tr('smart.localEditNeedSelection'));
         const references = await assertSavedLocalEditMedia(live);
+        live = canvasState.nodes.find(node => node.id === live.id) || live;
         if(expectedAssetId && expectedAssetId !== live.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
         if(!localEditHasSelection(live)) throw new Error(tr('smart.localEditNeedSelection'));
         const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/local-edit`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
@@ -12069,10 +12084,16 @@ function bindLocalEditNodeControls(el, node){
         if(!String(node.prompt || '').trim()){ toast(tr('smart.localEditNeedPrompt')); return; }
         const originalAssetId = node.original_asset_id;
         const button = e.currentTarget;
+        bindLocalEditNodeControls.preparing ??= new Set();
+        const key = JSON.stringify([canvas?.project_id || canvas?.project || canvasId, node.id]);
+        if(bindLocalEditNodeControls.preparing.has(key) || node._leBusy) return;
+        bindLocalEditNodeControls.preparing.add(key);
         try { await assertSavedLocalEditMedia(node); }
         catch(error){ toast(error.message || tr('smart.localEditFailed')); return; }
-        if(node._leBusy || originalAssetId !== node.original_asset_id || !localEditHasSelection(node)) return;
-        node._leBusy = true;
+        finally { bindLocalEditNodeControls.preparing.delete(key); }
+        const active = canvasState.nodes.find(item => item.id === node.id);
+        if(!active || active._leBusy || originalAssetId !== active.original_asset_id || !localEditHasSelection(active)) return;
+        active._leBusy = true;
         button.disabled = true;
         const statusEl = el.querySelector('[data-local-edit-status]');
         if(statusEl) statusEl.textContent = tr('smart.localEditGenerating');
@@ -15455,17 +15476,14 @@ async function resolveWorkflowImageRequest(node, options){
     const selectionError = imageGenerationSelectionError(options.runSettings);
     if(selectionError) throw new Error(selectionError);
     if(!usesServerImageReferences(options.runSettings)) return null;
-    const projectId = canvas.project_id || canvas.project || canvasId;
-    const currentInput = () => imageReferenceInput(node, {innerHTML:options.draftHtml()}, options.ctx, options);
-    const input = currentInput();
-    const request = await fetchImageReferenceResolution(projectId, input);
-    await assertSavedGenerationMedia(selectedGenerationMedia(request.refs, options.runSettings));
-    if((canvas?.project_id || canvas?.project || canvasId) !== projectId
-        || ![node, options.resultNode].filter(Boolean).every(item => canvasState.nodes.find(n => n.id === item.id) === item)
-        || currentInput() !== input){
-        throw new Error(tr('smart.projectConflict'));
-    }
-    return request;
+    const currentInput = () => {
+        const live = liveNode(node);
+        return imageReferenceInput(live, {innerHTML:options.draftHtml(live)}, options.ctx, options);
+    };
+    const settingsAtClick = JSON.stringify(smartSettingsForNode(liveNode(node)));
+    const isCurrent = () => [node, options.resultNode, options.sourceNode].filter(Boolean).every(item => canvasState.nodes.some(n => n.id === item.id))
+        && JSON.stringify(smartSettingsForNode(liveNode(node))) === settingsAtClick && !options.ctx?.runState?.stopRequested;
+    return prepareGenerationRequest(currentInput, options.runSettings, isCurrent, {server:true, hold:options.hold});
 }
 
 function selectedGenerationMedia(refs, runSettings){
@@ -15483,12 +15501,18 @@ function selectedGenerationMedia(refs, runSettings){
     }
     return isApiLikeEngine(runSettings.engine) && runSettings.apiKind === 'video'
         ? (refs || []).filter(ref => ['image','video','audio'].includes(mediaKindForItem(ref)))
-        : imageRefsOnly(refs);
+        : imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX);
 }
 
-function generationRequestFingerprint(request){
+function generationRequestFingerprint(request, {refs=(request.refs || []), receipts=null}={}){
+    const projectId = canvas?.project_id || canvas?.project || canvasId;
     return JSON.stringify([request.prompt, request.displayPrompt,
-        (request.refs || []).map(ref => [mediaReferenceSource(ref), ref.asset_id, ref.kind, ref.agentRefRole, ref.asset_uris])]);
+        refs.map(ref => {
+            const source = mediaReferenceSource(ref);
+            const key = source ? JSON.stringify([mediaKindForItem(ref), source]) : '';
+            const asset = generationMediaIdentity(ref, projectId) || (!ref.asset_id && receipts?.get(key));
+            return [asset ? ['asset',asset] : ['source',source,ref.asset_id], mediaKindForItem(ref), ref.agentRefRole, ref.asset_uris || {}];
+        })]);
 }
 
 function generationMediaIdentity(ref, projectId){
@@ -15506,17 +15530,58 @@ function generationMediaIdentity(ref, projectId){
     } catch(_error){ return ''; }
 }
 
-async function assertSavedGenerationMedia(refs){
+async function assertSavedGenerationMedia(refs, {receipts=new Map(), isCurrent=()=>true}={}){
     if(canvas?.format !== 'firefly-canvas-v1' || !refs.length) return [];
     const projectId = canvas.project_id || canvas.project || canvasId;
     const describe = (ref, index) => ref?.name || ref?.filename || String(index + 1);
     const rejected = (key, name) => Object.assign(new Error(trf(key, {name})), {smartReferenceRejected:true});
     const missing = (ref, index) => rejected('smart.generationMediaNotSaved', describe(ref, index));
-    const identities = refs.map((ref,index) => {
+    const deadline = Date.now() + 30000;
+    const current = () => (canvas?.project_id || canvas?.project || canvasId) === projectId && isCurrent();
+    const requireCurrent = () => { if(!current()) throw new Error(tr('smart.projectConflict')); };
+    const identities = await Promise.all(refs.map(async (ref,index) => {
         const asset = generationMediaIdentity(ref, projectId);
-        if(!asset) throw missing(ref, index);
-        return asset;
-    });
+        if(asset) return asset;
+        const source = mediaReferenceSource(ref);
+        if(!source || ref.asset_id) throw missing(ref, index);
+        const key = JSON.stringify([mediaKindForItem(ref), source]);
+        const attempts = smartCanvasPendingState().mediaAttempts ??= new Map();
+        if(!attempts.has(key)) attempts.set(key, {count:0, due:0, reason:''});
+        const attempt = attempts.get(key);
+        attempt.generationWaiters = (attempt.generationWaiters || 0) + 1;
+        let retryDelay = 500;
+        try {
+            // Saving and generation share the in-flight import and its durable receipt.
+            while(Date.now() < deadline){
+                requireCurrent();
+                try {
+                    if(attempt.due === Infinity) throw Object.assign(missing(ref, index), {permanent:true});
+                    const imported = await importProjectMediaReference(ref, attempt, deadline);
+                    requireCurrent();
+                    if(imported?.asset_id){
+                        receipts.set(key, imported.asset_id);
+                        return imported.asset_id;
+                    }
+                    retryDelay = 500;
+                } catch(error){
+                    requireCurrent();
+                    if(error.permanent || error.projectMediaSourceUnavailable){
+                        const rejection = missing(ref, index);
+                        attempt.referenceNotice = rejection.message;
+                        throw rejection;
+                    }
+                    retryDelay = Math.min(60000, retryDelay * 2);
+                }
+                if(Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, Math.min(retryDelay, deadline - Date.now())));
+            }
+            const timeout = rejected('smart.generationMediaStillSaving', describe(ref, index));
+            attempt.referenceNotice = timeout.message;
+            throw timeout;
+        } finally {
+            attempt.generationWaiters -= 1;
+        }
+    }));
+    requireCurrent();
     // An ID or a project-shaped URL alone cannot prove that the referenced bytes exist.
     const unavailable = () => rejected('smart.generationMediaCheckFailed', describe(refs[0], 0));
     let data;
@@ -15526,50 +15591,79 @@ async function assertSavedGenerationMedia(refs){
     } catch(_error) {
         throw unavailable();
     }
+    requireCurrent();
     if(!Array.isArray(data?.items)) throw unavailable();
     const saved = new Set(data.items.map(item => item.asset_id));
     identities.forEach((asset,index) => { if(!saved.has(asset)) throw missing(refs[index], index); });
     return identities;
 }
 
+async function prepareGenerationRequest(read, runSettings, isCurrent, {server=false, hold=false}={}){
+    const project = canvas;
+    const projectId = project.project_id || project.project || canvasId;
+    const receipts = new Map();
+    const current = () => canvas === project && (canvas?.project_id || canvas?.project || canvasId) === projectId && isCurrent();
+    const conflict = () => new Error(tr('smart.projectConflict'));
+    let input = read();
+    const request = server ? await fetchImageReferenceResolution(projectId, input) : input;
+    if(!current()) throw conflict();
+    const select = value => selectedGenerationMedia(value.refs, runSettings);
+    const fingerprint = value => generationRequestFingerprint(value, {refs:select(value), receipts});
+    await assertSavedGenerationMedia(select(request), {receipts, isCurrent:current});
+    const expected = fingerprint(request);
+    const verify = async () => {
+        if(!server){
+            if(!current() || fingerprint(read()) !== expected) throw conflict();
+            return;
+        }
+        // Geometry and another round's slots can change the input envelope without changing this request.
+        for(let retry=0; retry<4; retry++){
+            if(!current()) throw conflict();
+            const latest = read();
+            if(latest === input) return;
+            const resolved = await fetchImageReferenceResolution(projectId, latest);
+            if(!current() || fingerprint(resolved) !== expected) throw conflict();
+            if(read() === latest){ input = latest; return; }
+        }
+        throw conflict();
+    };
+    if(receipts.size){
+        request.refs = (request.refs || []).map(ref => {
+            const asset = receipts.get(JSON.stringify([mediaKindForItem(ref), mediaReferenceSource(ref)]));
+            return asset ? {...ref, asset_id:asset, url:projectMediaUrl(asset)} : ref;
+        });
+    }
+    if(hold) return {request, verify, isVerified:() => current() && (server ? read() === input : fingerprint(read()) === expected)};
+    await verify();
+    return request;
+}
+
 async function runGeneration(){
-    const node = selectedNode();
+    let node = selectedNode();
     if(!node || isSmartLayoutFrame(node) || (smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node))) return;
     const runSettings = smartSettingsForNode(node);
     const selectionError = imageGenerationSelectionError(runSettings);
     if(selectionError){ toast(selectionError); return; }
+    runGeneration.preparing ??= new Set();
+    const key = JSON.stringify([canvas.project_id || canvas.project || canvasId, node.id]);
+    if(runGeneration.preparing.has(key)) return;
+    runGeneration.preparing.add(key);
     let request;
-    const projectAtClick = canvas.project_id || canvas.project || canvasId;
     const settingsAtClick = JSON.stringify(runSettings);
-    let currentRequestInput;
-    let resolvedFrom;
-    if(usesServerImageReferences(runSettings)){
-        currentRequestInput = () => imageReferenceInput(node, promptInput, smartLoopContext);
-        resolvedFrom = currentRequestInput();
-        try {
-            request = await fetchImageReferenceResolution(projectAtClick, resolvedFrom);
-        } catch(error){
-            toast(error?.message || tr('smart.errRunFailed'));
-            return;
-        }
-    } else {
-        const assemble = () => buildPromptRequest(node, null, true, smartLoopContext);
-        request = assemble();
-        currentRequestInput = () => generationRequestFingerprint(assemble());
-        resolvedFrom = generationRequestFingerprint(request);
-    }
+    const server = usesServerImageReferences(runSettings);
+    const read = server ? () => imageReferenceInput(liveNode(node), promptInput, smartLoopContext)
+        : () => buildPromptRequest(liveNode(node), null, true, smartLoopContext);
+    // 异步读取期间图、编辑器或项目可能切换，不能把结果写入另一份状态。
+    const isCurrent = () => selectedNode()?.id === node.id && JSON.stringify(smartSettingsForNode(selectedNode())) === settingsAtClick;
     try {
-        await assertSavedGenerationMedia(selectedGenerationMedia(request.refs, runSettings));
+        request = await prepareGenerationRequest(read, runSettings, isCurrent, {server});
     } catch(error){
-        toast(error.message || tr('smart.errRunFailed'));
+        toast(error?.message || tr('smart.errRunFailed'));
         return;
+    } finally {
+        runGeneration.preparing.delete(key);
     }
-    // Async resolution and ownership checks must not authorize a different graph.
-    if((canvas?.project_id || canvas?.project || canvasId) !== projectAtClick || selectedNode() !== node
-        || currentRequestInput() !== resolvedFrom || JSON.stringify(smartSettingsForNode(node)) !== settingsAtClick){
-        toast(tr('smart.projectConflict'));
-        return;
-    }
+    node = liveNode(node);
     if(smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node)) return;
     const prompt = request.prompt.trim();
     const refs = request.refs;
@@ -18452,6 +18546,7 @@ async function openSmartChatDock(){
         if(window !== window.top){
             if(await client?.toggleDock()) return;
         } else if(isProjectCanvasData() && (await client?.hello())?.supported){
+            // The shell fetches the project afresh; do not replace a tab whose edits could not be saved.
             const projectId = canvasId;
             if(!await saveProjectCanvasUntilSettled({retryMedia:true, allowPartial:true}) || canvasId !== projectId) return;
             const media = new Set(newUnsavedProjectMedia());
