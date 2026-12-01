@@ -647,15 +647,18 @@ function defaultSmartApiResolution(model){
     return isGptImageAutoSizeModel(model) ? '4k' : '1k';
 }
 async function withProjectMediaImportSlot(operation){
-    if(activeProjectMediaImports >= 3){
+    // Three slow imports leave a slot for a new source, without consuming all six HTTP/1.1 connections.
+    if(activeProjectMediaImports >= 4){
         await new Promise(resolve => projectMediaImportWaiters.push(resolve));
+    } else {
+        activeProjectMediaImports += 1;
     }
-    activeProjectMediaImports += 1;
     try {
         return await operation();
     } finally {
-        activeProjectMediaImports -= 1;
-        projectMediaImportWaiters.shift()?.();
+        const next = projectMediaImportWaiters.shift();
+        if(next) next();
+        else activeProjectMediaImports -= 1;
     }
 }
 const PROJECT_MEDIA_CONTENT_ERRORS = new Set([
@@ -707,10 +710,12 @@ async function importProjectMediaReference(item, attempt=null, batchDeadline=att
         const sourceLocator = item.originalRemoteUrl || item.originalLocalUrl || item.remote_url || item.remoteUrl || item.local_path || item.localPath || sourceUrl;
         task = withProjectMediaImportSlot(async () => {
             const endpoint = `/api/project-library/${encodeURIComponent(projectId)}/media/import`;
-            // The save projection can stop waiting without discarding a shared import response or its receipt.
-            const deadline = Date.now() + (attempt ? 30000 : 10 * 60 * 1000);
+            // Save and Run have their own wait budgets. Neither can discard an accepted POST's delayed receipt.
+            const deadline = Date.now() + 10 * 60 * 1000;
             const request = async (url, options={}, polling=false) => {
-                const response = await fetch(url, {...options, signal:AbortSignal.timeout(Math.max(1, Math.min(attempt ? 30000 : 5000, deadline - Date.now())))});
+                const remaining = deadline - Date.now();
+                const timeout = Math.max(1, polling ? Math.min(5000, remaining) : remaining);
+                const response = await fetch(url, {...options, signal:AbortSignal.timeout(timeout)});
                 if(!response.ok){
                     const reason = await responseErrorMessage(response, tr(polling ? 'smart.mediaImportStatusFailed' : 'smart.mediaArchiveFailed'));
                     // Re-reserve only when the server confirms that the old receipt no longer exists.
@@ -5586,16 +5591,10 @@ async function prepareExcelImport(projectId){
     if(projectId !== canvasId || !canvasLoadReady || canvas?.format !== 'firefly-canvas-v1' || canvasProjectGone) return false;
     const saved = await saveProjectCanvasUntilSettled({allowPartial:true});
     if(saved !== true || projectId !== canvasId || !canvasLoadReady || canvas?.format !== 'firefly-canvas-v1' || canvasProjectGone) return false;
-    // A blocked row can also defer geometry, links or text. Media edits can defer their ownership timestamp with them.
+    // Only the acknowledged media projection may remain pending; edits recorded after it need their own save.
     observeSmartCanvasPending();
-    const {journal, conflicts} = smartCanvasPendingState();
-    if(conflicts?.length) return false;
-    const paths = journal.entries().flatMap(({delta}) => delta.changes.map(({path}) => path));
-    const isMediaPath = ([collection, , ...fields]) => (collection === 'nodes' || collection === 'connections') &&
-        fields.some(field => PROJECT_MEDIA_FIELDS.has(field.toLowerCase()));
-    const mediaNodeIds = new Set(paths.filter(path => path[0] === 'nodes' && isMediaPath(path)).map(([, node]) => node.id));
-    return paths.every(path => isMediaPath(path) ||
-        (path[0] === 'nodes' && path.length === 3 && path[2] === 'userTouchedAt' && mediaNodeIds.has(path[1].id)));
+    const {journal, conflicts, excelMediaDeferredSeq} = smartCanvasPendingState();
+    return !conflicts?.length && journal.entries().every(entry => entry.seq === excelMediaDeferredSeq);
 }
 
 async function adoptExcelImport(projectId, importKey, receipt){
@@ -7668,12 +7667,13 @@ function freezeSmartCanvasSave(storageCanvas){
     return {state, checkpoint:state.journal.checkpoint(), baseline:smartCanvasDataClone(persistedCoreSnapshot),
         server:smartCanvasDataClone(state.server), revision:Number(storageCanvas.revision || 0)};
 }
-function acceptSmartCanvasSave(batch, serverCanvas, deferred){
+function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false){
     observeSmartCanvasPending();
     const hasLateChanges = batch.state.journal.entries().some(entry => entry.seq > batch.checkpoint.seq);
     // No acknowledgement on ambiguous media identity. The caller retries with
     // the same intent; even a server-accepted batch must not erase live edits.
     batch.state.journal.acknowledge(batch.checkpoint, deferred);
+    batch.state.excelMediaDeferredSeq = excelMediaOnly ? batch.checkpoint.seq : null;
     // A newer response may already have arrived while this request was in
     // flight. Remove the acknowledged overlay against that pure shadow, not
     // against a stale ack which the revision guard would simply ignore.
@@ -7760,14 +7760,21 @@ async function projectMediaSaveProjection(storageCanvas, state, server){
     const through = (edge, side) => edge[side] ?? edge[side === 'from' ? 'source' : 'target']
         ?? edge[`${side}Node`] ?? edge[side === 'from' ? 'sourceNodeId' : 'targetNodeId'];
     const previousEdges = new Map((server.connections || []).filter(edge => edge.id).map(edge => [edge.id,edge]));
-    safe.connections = edges.map(row => row.blocked || omitted.has(through(row.entry,'from')) || omitted.has(through(row.entry,'to'))
+    const touchesOmitted = edge => omitted.has(through(edge,'from')) || omitted.has(through(edge,'to'));
+    safe.connections = edges.map(row => row.blocked || touchesOmitted(row.entry)
         ? previousEdges.get(row.entry.id) : row.value).filter(Boolean);
     const previousHistory = new Set((server.history || []).map(entry => entry.id));
     // The API validates the whole history list. Keep a legacy broken entry untouched without resubmitting it.
     const holdHistory = history.some(row => row.blocked && (!row.entry.id || previousHistory.has(row.entry.id)));
     safe.history = holdHistory ? server.history || [] : history.filter(row => !row.blocked).map(row => row.value);
     const deferred = smartCanvasActionDelta(smartCanvasPendingData(safe), smartCanvasPendingData(desired));
-    return {safe, desired, deferred};
+    if(!deferred.changes.length) return {safe, desired, deferred, excelMediaOnly:false};
+    // History and edges blocked on their own media are not part of the node deferral.
+    const heldNodes = new Set(nodes.filter(row => row.blocked).map(row => String(row.entry.id)));
+    const heldEdges = new Set(Object.keys(projectCanvasSnapshot({connections:edges.filter(row => touchesOmitted(row.entry)).map(row => row.entry)}).edges));
+    const excelMediaOnly = deferred.changes.every(({path:[collection, entity]}) =>
+        collection === 'nodes' ? heldNodes.has(entity?.id) : collection === 'connections' && heldEdges.has(entity?.id));
+    return {safe, desired, deferred, excelMediaOnly};
 }
 function showProjectMediaSaveState(){
     const state = smartCanvasPendingState();
@@ -7796,7 +7803,7 @@ function scheduleProjectMediaRetryAfterFlight(state){
 async function saveCoreCanvasIncrementally(storageCanvas){
     // Freeze intent, server shadow and journal seq before the first await: archival can overlap edits and server updates.
     const batch = freezeSmartCanvasSave(storageCanvas);
-    const {safe:projectStorageCanvas, desired, deferred} = await projectMediaSaveProjection(storageCanvas, batch.state, batch.server);
+    const {safe:projectStorageCanvas, desired, deferred, excelMediaOnly} = await projectMediaSaveProjection(storageCanvas, batch.state, batch.server);
     const partial = deferred.changes.length > 0 || batch.state.mediaFailures.size > 0;
     const changeSet = buildCoreMutations(projectStorageCanvas, batch.baseline);
     const baselineHistory = JSON.parse(batch.baseline?.meta || '{}').history || [];
@@ -7810,7 +7817,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
         reconcileSmartCanvasSaveMedia(batch, storageCanvas, desired);
         // A server response during import invalidates a no-write confirmation.
         if(Number(batch.state.server?.revision || 0) !== batch.revision) return {saved:false, hasLateChanges:true};
-        const hasLateChanges = acceptSmartCanvasSave(batch, batch.server, deferred);
+        const hasLateChanges = acceptSmartCanvasSave(batch, batch.server, deferred, excelMediaOnly);
         return {saved:true, partial, hasLateChanges};
     }
     setProjectSaveState('saving', tr('smart.projectSaving'));
@@ -7918,7 +7925,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     }
     observeSmartCanvasPending();
     reconcileSmartCanvasSaveMedia(batch, storageCanvas, desired);
-    const hasLateChanges = acceptSmartCanvasSave(batch, flushResult.canvas, deferred);
+    const hasLateChanges = acceptSmartCanvasSave(batch, flushResult.canvas, deferred, excelMediaOnly);
     return {saved:true, partial, hasLateChanges};
 }
 async function saveCanvas({automatic=false, allowPartial=false}={}){

@@ -543,38 +543,142 @@ test('#550: a partial acknowledgement preserves the failed image and later edits
     assert.ok(e.live().nodes.some(node => node.id === 'new-remote'));
 });
 
-test('#550: a save budget cannot abort the same slow import that Run is waiting for', async()=>{
+test('#550: Excel preflight permits only rows held by the confirmed save projection', async t=>{
+    for(const failSafeEdit of [false, true]) await t.test(failSafeEdit ? 'unrelated failed save' : 'preserves deferred rows', async()=>{
+        const initial = seed();
+        initial.nodes.push({id:'image', type:'smart-image', x:10, w:160, title:'before', images:[]});
+        initial.nodes.push({id:'group', type:'smart-group', items:['image']});
+        const e = editor(initial);
+        const image = e.live().nodes.find(node => node.id === 'image');
+        Object.assign(image, {x:40, w:250, title:'dropped title', promptDraftText:'held prompt', images:[{url:'/assets/input/a.png', name:'a.png'}]});
+        e.live().nodes.push({id:'new-image', type:'smart-image', images:[{url:'/assets/input/b.png', name:'b.png'}]});
+        e.live().nodes.find(node => node.id === 'group').items.push('new-image');
+        e.live().connections.push({id:'deferred-wire', from:'image', to:'new-image'});
+        e.edit('safe prompt');
+        const writes = [];
+        e.ctx.fetch = async (url, options) => {
+            if(url.endsWith('/media/import')) return {ok:false, status:500, json:async()=>({detail:'Temporary archive error'})};
+            if(url.endsWith('/flush')) return {ok:true, json:async()=>({saved:true, revision:5})};
+            assert.equal(options.method, 'PATCH');
+            writes.push(JSON.parse(options.body).mutations);
+            if(failSafeEdit) return {ok:false, status:500, json:async()=>({detail:'Unrelated PATCH failed'})};
+            return {ok:true, status:200, json:async()=>({saved:true, revision:5, updated_at:500})};
+        };
+        const allowed = await e.call('prepareExcelImport', initial.id);
+        assert.equal(writes[0].find(change => change.node?.id === 'prompt')?.node.text, 'safe prompt');
+        if(!failSafeEdit){
+            const remote = copy(initial);
+            remote.revision = 6;
+            remote.updated_at = 600;
+            remote.nodes[0].text = 'safe prompt';
+            remote.nodes.push({id:'sheet-import', type:'smart-image', images:[{asset_id:'excel-asset'}]});
+            assert.equal(e.call('applyMergedServerCanvas', remote), true);
+            assert.ok(e.live().nodes.some(node => node.id === 'sheet-import'));
+        }
+        assert.doesNotMatch(JSON.stringify(writes), /dropped title|new-image|deferred-wire|held prompt/);
+        const live = e.state();
+        const held = live.nodes.find(node => node.id === 'image');
+        assert.deepEqual([held.x, held.w, held.title, held.promptDraftText, held.images[0].url], [40,250,'dropped title','held prompt','/assets/input/a.png']);
+        assert.deepEqual(live.nodes.find(node => node.id === 'group').items, ['image','new-image']);
+        assert.ok(live.connections.some(edge => edge.id === 'deferred-wire'));
+        assert.equal(allowed, !failSafeEdit);
+    });
+});
+
+test('#550: Excel rejects an independently deferred edge and an edit after the confirmed save', async t=>{
+    for(const late of [false,true]) await t.test(late ? 'unacknowledged edit' : 'edge between existing nodes', async()=>{
+        const initial = seed();
+        initial.nodes.push({id:'image', type:'smart-image', images:[]});
+        initial.connections.push({id:'old-wire', from:'image', to:'prompt'});
+        const e = editor(initial);
+        const media = {url:'/assets/input/blocked.png', name:'blocked.png'};
+        if(late) e.live().nodes.find(node => node.id === 'image').images.push(media);
+        else e.live().connections[0].refs = [media];
+        const calls = [];
+        e.ctx.fetch = async (url, options) => {
+            calls.push([url, options.method]);
+            assert.ok(url.endsWith('/media/import'));
+            return {ok:false, status:500, json:async()=>({detail:'Temporary archive error'})};
+        };
+        if(late){
+            const settle = e.ctx.saveProjectCanvasUntilSettled;
+            e.ctx.saveProjectCanvasUntilSettled = async options => {
+                const saved = await settle(options);
+                assert.equal(saved, true);
+                e.edit('unacknowledged prompt');
+                return saved;
+            };
+        }
+        assert.equal(await e.call('prepareExcelImport', initial.id), false);
+        assert.equal(calls.length, 1);
+        assert.deepEqual(late ? e.state().nodes[1].images : e.state().connections[0].refs, [media]);
+    });
+});
+
+test('#550: save and Run timeouts do not discard a 40-second import response', async()=>{
     const e = editor();
-    const deadlines = [];
+    const timeouts = [];
     let clock = 100;
     e.ctx.Date = class extends Date { static now(){ return clock; } };
-    e.ctx.AbortSignal = {timeout(ms){ deadlines.push(ms); return new AbortController().signal; }};
+    e.ctx.AbortSignal = {timeout(ms){
+        const controller = new AbortController();
+        timeouts.push({at:clock + ms, controller});
+        return controller.signal;
+    }};
     const source = {kind:'image', url:'/assets/input/fresh.png', name:'fresh.png'};
     const attempt = {count:0, due:0};
     let finish;
     let posts = 0;
     e.ctx.fetch = async (_url, {method, signal}) => {
         assert.equal(method, 'POST');
-        assert.equal(signal.aborted, false);
         posts++;
-        return new Promise(resolve => { finish = resolve; });
+        return new Promise((resolve, reject) => {
+            finish = resolve;
+            signal.addEventListener('abort', () => reject(signal.reason), {once:true});
+        });
     };
-    const saving = e.call('importProjectMediaReference', source, attempt, 1600);
-    const running = e.call('importProjectMediaReference', source, attempt, 30100);
+    const saving = assert.rejects(e.call('importProjectMediaReference', source, attempt, 1600), {projectMediaWaitExpired:true});
+    const running = assert.rejects(e.call('importProjectMediaReference', source, attempt, 30100), {projectMediaWaitExpired:true});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(posts, 1);
-    assert.deepEqual(deadlines, [30000]);
-    const saveDeadline = e.timers.find(timer => timer.ms === 1500);
-    assert.ok(saveDeadline);
-    clock = 1600;
-    saveDeadline.fired = true;
-    saveDeadline.fn();
-    await assert.rejects(saving, {projectMediaWaitExpired:true});
-    clock = 3600;
+    const advance = elapsed => {
+        clock = 100 + elapsed;
+        for(const timer of timeouts) if(timer.at <= clock) timer.controller.abort();
+        e.timers.find(timer => timer.ms === elapsed)?.fn();
+    };
+    advance(1500);
+    await saving;
+    advance(30000);
+    await running;
+    advance(40000);
     finish({ok:true, json:async()=>({media:{asset_id:'fresh-id', kind:'image'}})});
-    assert.equal((await running).asset_id, 'fresh-id');
-    assert.equal((await e.call('importProjectMediaReference', source, attempt, 5100)).asset_id, 'fresh-id');
-    assert.equal(posts, 1);
+    await new Promise(resolve => setImmediate(resolve));
+    const archived = e.call('importProjectMediaReference', source, attempt, 42000);
+    assert.equal(posts, 1, 'a caller after the late receipt must reuse the original response');
+    assert.equal((await archived).asset_id, 'fresh-id');
+});
+
+test('#550: three hung imports do not block a fourth, and at most four use the network', async()=>{
+    const e = editor();
+    const pending = new Map();
+    const started = [];
+    const response = name => ({ok:true, json:async()=>({media:{asset_id:`id-${name}`, kind:'image'}})});
+    e.ctx.fetch = async (_url, {method, body}) => {
+        assert.equal(method, 'POST');
+        const {name} = JSON.parse(body);
+        started.push(name);
+        if(name === 'good') return response(name);
+        return new Promise(resolve => pending.set(name, () => resolve(response(name))));
+    };
+    const load = name => e.call('importProjectMediaReference', {kind:'image', url:`/assets/input/${name}.png`, name});
+    const blocked = ['a','b','c'].map(load);
+    const good = load('good');
+    const extra = load('extra');
+    assert.deepEqual(started, ['a','b','c','good']);
+    assert.equal((await good).asset_id, 'id-good');
+    assert.deepEqual(started, ['a','b','c','good','extra']);
+    for(const finish of pending.values()) finish();
+    await Promise.all([...blocked,extra]);
 });
 
 test('#550: failed reads of an existing media receipt back off; healthy pending reads stay at four seconds', async()=>{
