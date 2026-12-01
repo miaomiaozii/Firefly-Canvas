@@ -3941,7 +3941,9 @@ async def open_firefly_project(project_id: str):
         reaped = await asyncio.to_thread(reap_orphan_project_image_pending, project_id)
         if reaped is not None:
             await manager.broadcast_canvas_updated(project_id, int(reaped.get('updated_at') or _app_main.now_ms()))
-        return await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
+        opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
+        opened['canvas'].pop('_excel_import_receipts', None)
+        return opened
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ProjectStoreError as exc:

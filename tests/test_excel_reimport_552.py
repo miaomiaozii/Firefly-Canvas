@@ -1,9 +1,12 @@
 """The page's upload and expand endpoints must never replace an existing import."""
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from threading import Barrier
+from hashlib import sha256
+import json
+from threading import Barrier, Event
 from uuid import UUID
+from zipfile import ZipFile
 
 import firefly_projects
 
@@ -133,6 +136,130 @@ def test_excel_same_confirmation_is_committed_once_552(excel_http_552, concurren
             assert excel_canvas_552(client, project)['nodes'] == []
     finally:
         reopened.close()
+
+
+def test_excel_reference_import_allows_project_reads_and_canvas_edits_552(excel_http_552, monkeypatch):
+    client, project, store = excel_http_552
+    other = store.create_project('Other project')['id']
+    plan = excel_plan_552(client, '布局采用最新画布')
+    png = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7S0AAAAASUVORK5CYII=')
+    plan['tasks'][0]['generation_references'] = [{
+        'asset_id': 'reference.png', 'data': b64encode(png).decode('ascii'),
+    }]
+    entered, release, read_done, patch_done = Event(), Event(), Event(), Event()
+    import_media = store.import_media
+
+    def held_import(*args, **kwargs):
+        entered.set()
+        assert release.wait(30), 'test did not release reference import'
+        return import_media(*args, **kwargs)
+
+    def read_other():
+        try:
+            return excel_canvas_552(client, other)
+        finally:
+            read_done.set()
+
+    moved = {'id': 'edited-during-import', 'type': 'smart-prompt', 'x': 8000, 'w': 200, 'text': '保留此编辑'}
+
+    def patch_current():
+        try:
+            return client.patch(f'/api/project-library/{project}/canvas', json={
+                'base_revision': 0, 'mutations': [{'op': 'upsert_node', 'node': moved}],
+            })
+        finally:
+            patch_done.set()
+
+    monkeypatch.setattr(store, 'import_media', held_import)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        expanding = pool.submit(excel_expand_552, client, project, plan, '23f0b608-643f-4f9c-8d60-c0692026a26a')
+        try:
+            assert entered.wait(10), 'reference import was not reached'
+            reading = pool.submit(read_other)
+            editing = pool.submit(patch_current)
+            finished_while_held = (read_done.wait(3), patch_done.wait(3))
+        finally:
+            release.set()
+        response = expanding.result(timeout=10)
+        editing.result(timeout=10)
+        reading.result(timeout=10)
+    assert finished_while_held == (True, True), 'project read and canvas PATCH must finish before releasing the reference import'
+    assert editing.result().status_code == 200
+    assert response.status_code == 200, response.text
+    canvas = excel_canvas_552(client, project)
+    assert next(node for node in canvas['nodes'] if node['id'] == moved['id']) == moved
+    assert all(node['x'] >= 8200 for node in canvas['nodes'] if node['id'] in response.json()['node_ids'])
+
+
+@pytest.mark.parametrize('surface', ['open', 'duplicate', 'export', 'import'])
+def test_excel_receipts_do_not_leave_original_project_552(excel_http_552, tmp_path, surface):
+    client, project, store = excel_http_552
+    plan = excel_plan_552(client, '收据只属于原项目')
+    key = '0312b25b-106b-4a07-af63-493a6e20f290'
+    response = excel_expand_552(client, project, plan, key)
+    assert response.status_code == 200, response.text
+    source = json.loads((store.root / project / 'canvas.json').read_bytes())
+    assert UUID(key).hex in source['_excel_import_receipts']
+
+    if surface == 'open':
+        canvas = excel_canvas_552(client, project)
+    elif surface == 'duplicate':
+        duplicate_id = store.duplicate_project(project)['id']
+        canvas = json.loads((store.root / duplicate_id / 'canvas.json').read_bytes())
+    else:
+        package = tmp_path / 'source.fly'
+        store.export_fly_to(project, package)
+        with ZipFile(package) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        if surface == 'export':
+            canvas = json.loads(members['canvas.json'])
+        else:
+            # An older package can contain receipts and still have a valid integrity manifest.
+            members['canvas.json'] = json.dumps(source).encode('utf-8')
+            manifest = json.loads(members['manifest.json'])
+            canvas_entry = next(entry for entry in manifest['files'] if entry['path'] == 'canvas.json')
+            canvas_entry.update(size=len(members['canvas.json']), sha256=sha256(members['canvas.json']).hexdigest())
+            members['manifest.json'] = json.dumps(manifest).encode('utf-8')
+            with ZipFile(package, 'w') as archive:
+                for name, contents in members.items():
+                    archive.writestr(name, contents)
+            imported_id = store.import_fly(package)['id']
+            canvas = json.loads((store.root / imported_id / 'canvas.json').read_bytes())
+
+    assert {node['id'] for node in canvas['nodes']} == set(response.json()['node_ids'])
+    assert '_excel_import_receipts' not in canvas
+    assert excel_expand_552(client, project, plan, key).json()['replayed'] is True
+
+
+def test_excel_receipt_retention_uses_commit_order_not_replay_order_552(excel_http_552):
+    client, project, store = excel_http_552
+    plan = excel_plan_552(client, '保留最近的确认')
+    keys = [UUID(int=i) for i in range(65, 0, -1)]
+    for index, key in enumerate(keys):
+        if index == 64:
+            assert excel_expand_552(client, project, plan, str(keys[0])).json()['replayed'] is True
+        response = excel_expand_552(client, project, plan, str(key))
+        assert response.status_code == 200 and response.json()['replayed'] is False, response.text
+    persisted = json.loads((store.root / project / 'canvas.json').read_bytes())
+    assert list(persisted['_excel_import_receipts']) == [key.hex for key in keys[1:]]
+    assert len(persisted['nodes']) == 130
+    assert excel_expand_552(client, project, plan, str(keys[1])).json()['replayed'] is True
+
+
+def test_restoring_pre_import_version_also_rewinds_receipt_552(excel_http_552):
+    client, project, store = excel_http_552
+    versions_url = f'/api/project-library/{project}/versions'
+    original_version = client.get(versions_url).json()['versions'][0]['id']
+    plan = excel_plan_552(client, '导入前的版本没有收据')
+    key = 'e4859758-2441-4a73-8943-40926567e3b5'
+    assert excel_expand_552(client, project, plan, key).json()['replayed'] is False
+    assert excel_expand_552(client, project, plan, key).json()['replayed'] is True
+    restored = client.post(f'{versions_url}/{original_version}/restore')
+    assert restored.status_code == 200, restored.text
+    assert excel_canvas_552(client, project)['nodes'] == []
+    response = excel_expand_552(client, project, plan, key)
+    assert response.status_code == 200 and response.json()['replayed'] is False
+    assert len(excel_canvas_552(client, project)['nodes']) == 2
 
 
 @pytest.mark.parametrize('collision', ['node', 'edge'])

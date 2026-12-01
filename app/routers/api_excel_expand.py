@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 
 from layout_engine import DeterministicLayout
 
-from app.core import ProjectNotFound, RevisionConflict
+from app.core import PROJECT_LIBRARY_SWITCH_LOCK, ProjectNotFound, RevisionConflict
 from firefly_projects import InvalidMutation
 from app.services.excel_plan_mutation import build_mutations
 
@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# 获取主模块引用（用于访问 project_store_call）
 _app_main = sys.modules.get(os.environ.get('FIREFLY_MAIN_MODULE', '')) or sys.modules.get('main') or sys.modules['__main__']
 
 
@@ -52,15 +51,27 @@ async def expand_plan(request: Request, payload: ExpandPlanRequest) -> Dict[str,
     for index, task in enumerate(tasks, 1):
         task['task_id'] = f'excel-{key}-{index}'
 
-    def prepare(store, canvas):
+    def expand():
+        with PROJECT_LIBRARY_SWITCH_LOCK:
+            store = _app_main.FIREFLY_PROJECT_STORE
+            replay = store.find_excel_import(project_id, key, digest)
+        if replay is not None:
+            return replay
+
+        # Each media write owns its own lock; neither library nor canvas is reserved for the whole upload.
         _upload_reference_images(store, project_id, tasks)
-        operations = DeterministicLayout().generate_canvas_operations(plan, canvas)
-        return build_mutations(operations), _calculate_bounds(operations)
+
+        def prepare(canvas):
+            operations = DeterministicLayout().generate_canvas_operations(plan, canvas)
+            return build_mutations(operations), _calculate_bounds(operations)
+
+        with PROJECT_LIBRARY_SWITCH_LOCK:
+            if store is not _app_main.FIREFLY_PROJECT_STORE:
+                raise HTTPException(status_code=409, detail="项目库已切换，请重新打开项目后导入")
+            return store.append_excel_import(project_id, key, digest, prepare)
 
     try:
-        receipt = await asyncio.to_thread(
-            _app_main.project_store_call, 'append_excel_import', project_id, key, digest, prepare,
-        )
+        receipt = await asyncio.to_thread(expand)
     except ProjectNotFound as error:
         raise HTTPException(status_code=404, detail="项目不存在") from error
     except RevisionConflict as error:
@@ -102,6 +113,7 @@ def _upload_reference_images(store, project_id: str, tasks: List[Dict[str, Any]]
                 mime_type = "image/png"
             try:
                 record = store.import_media(project_id, data, filename, mime_type, {"source": ref.get("source", "Excel参考图")})
+                # 用真实 asset_id 替换（不设置 url，避免被项目存储校验为外部引用）。
                 ref["asset_id"] = record.get("asset_id", "")
             except Exception as error:
                 logger.warning("[ExcelExpand] 参考图上传失败: %s: %s", filename, error)

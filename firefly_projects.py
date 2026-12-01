@@ -840,6 +840,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 source = self.open_project(project_id)
                 source_name = str(source["project"].get("name") or "未命名项目")
                 canvas = copy.deepcopy(source["canvas"])
+                canvas.pop("_excel_import_receipts", None)
                 history = copy.deepcopy(self._histories.get(project_id) or self._load_history(project_id))
                 media_snapshot = []
                 for asset_id in self._load_media_index(project_id)["items"]:
@@ -937,6 +938,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 directory = self.root / project_id
                 project_payload = _read_json(directory / "project.json")
                 canvas_payload = _read_json(directory / "canvas.json")
+                canvas_payload.pop("_excel_import_receipts", None)
                 history_payload = _read_json(directory / "history.json")
                 self._strip_paid_image_runtime(canvas_payload)
                 self._strip_portable_image_history(history_payload.get("records") or [])
@@ -3491,19 +3493,28 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             force_empty=force_empty, trusted_agent_bindings=False,
         )
 
+    @staticmethod
+    def _excel_import_replay(canvas: Dict[str, Any], key: str, digest: str) -> Dict[str, Any] | None:
+        saved = (canvas.get("_excel_import_receipts") or {}).get(key)
+        if saved is None:
+            return None
+        if saved["digest"] != digest:
+            raise RevisionConflict(canvas, "此导入确认已用于不同的计划")
+        return {**saved["receipt"], "replayed": True}
+
+    def find_excel_import(self, project_id: str, key: str, digest: str) -> Dict[str, Any] | None:
+        return self._excel_import_replay(self.open_project(project_id)["canvas"], key, digest)
+
     def append_excel_import(self, project_id: str, key: str, digest: str, prepare: Callable) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         with self._lock:
             canvas = self.open_project(project_id)["canvas"]
             previous = self._canvases[project_id]
-            receipts = canvas.setdefault("_excel_import_receipts", {})
-            if key in receipts:
-                saved = receipts[key]
-                if saved["digest"] != digest:
-                    raise RevisionConflict(canvas, "此导入确认已用于不同的计划")
-                return {**saved["receipt"], "replayed": True}
+            replay = self._excel_import_replay(canvas, key, digest)
+            if replay is not None:
+                return replay
 
-            mutations, bounds = prepare(self, canvas)
+            mutations, bounds = prepare(canvas)
             node_ids, edge_ids = [], []
             occupied_nodes = {self._entity_id(node) for node in canvas.get("nodes", [])}
             occupied_edges = {self._entity_id(edge) for edge in canvas.get("connections", [])}
@@ -3529,8 +3540,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             revision = int(previous.get("revision") or 0) + 1
             canvas.update(revision=revision, updated_at=max(_now_ms(), int(previous.get("updated_at") or 0) + 1))
             receipt = {"revision": revision, "node_ids": node_ids, "edge_ids": edge_ids, "bounds": bounds}
-            # Persist the replay receipt with the nodes, including after a normal undo removes them.
+            # Commit order bounds the replay window; neither replay nor normal undo moves a receipt.
+            receipts = canvas.setdefault("_excel_import_receipts", {})
             receipts[key] = {"digest": digest, "receipt": receipt}
+            while len(receipts) > 64:
+                del receipts[next(iter(receipts))]
             replaced = False
 
             def canvas_replaced():
