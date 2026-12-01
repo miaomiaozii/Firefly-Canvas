@@ -11,7 +11,7 @@ from app.core import _local_upload_kind_ext, banana_model_family, clamp_size_to_
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
 from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import is_soon_openrouter_video_model, soon_gemini_native_model
-from .generation_failures import AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, mark_accepted, response_failure, provider_failure
+from .generation_failures import AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, mark_accepted, response_failure, provider_failure, redact_failure_detail, sensitive_provider_values
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
@@ -3473,18 +3473,37 @@ def _video_receipt_binding(provider, model, submit_url, poll_urls):
     return hashlib.sha256(json.dumps(target, separators=(',', ':')).encode()).hexdigest()
 
 
+def _video_poll_urls(provider, base_url, task_id, submit_url):
+    task_id = str(task_id or '')
+    if task_id in {'', '.', '..'} or re.search(r'[\x00-\x1f\x7f-\x9f]', task_id):
+        raise ValueError('无法安全查询该服务商任务 ID')
+    try:
+        encoded_id = urllib.parse.quote(task_id, safe='')
+    except UnicodeEncodeError as exc:
+        raise ValueError('无法安全查询该服务商任务 ID') from exc
+    # Agnes and Lingjing already encode their opaque IDs for each URL component.
+    if not (is_agnes_provider(provider) or is_lingjing_provider(provider)):
+        task_id = encoded_id
+    return video_task_url_candidates(provider, base_url, task_id, submit_url)
+
+
 def resolve_video_recovery_target(provider, provider_task, model):
     """Resolve polling only from the original provider's current settings."""
     task_id = str(provider_task.get('task_id') or '')
-    if not re.fullmatch(r'[\w.:~-]+', task_id, re.ASCII) or task_id in {'.', '..'}:
-        raise ProjectStoreError('无法安全查询该服务商任务 ID')
     base_url = _svc.video_api_root(provider)
     for submit_url in _svc.video_submit_url_candidates(provider, base_url, model):
-        poll_urls = video_task_url_candidates(provider, base_url, task_id, submit_url)
+        try:
+            poll_urls = _video_poll_urls(provider, base_url, task_id, submit_url)
+        except ValueError as exc:
+            raise ProjectStoreError(str(exc)) from exc
         if 'binding' in provider_task:
             if provider_task['binding'] != _video_receipt_binding(provider, model, submit_url, poll_urls):
-                continue
-        elif provider_task.get('task_url') != submit_url:
+                # A pre-encoding binding proves the candidate, but never supplies a GET target.
+                legacy_urls = video_task_url_candidates(provider, base_url, task_id, submit_url)
+                if provider_task['binding'] != _video_receipt_binding(provider, model, submit_url, legacy_urls):
+                    continue
+        elif (provider_task.get('task_url') != submit_url
+              and provider_task.get('legacy_submit_digest') != hashlib.sha256(submit_url.encode()).hexdigest()):
             # Old receipts can prove equality to a configured candidate, not nominate a destination.
             continue
         targets = [urllib.parse.urlsplit(url) for url in (submit_url, *poll_urls)]
@@ -3494,12 +3513,21 @@ def resolve_video_recovery_target(provider, provider_task, model):
     raise ProjectStoreError('原视频任务的提交地址与当前 API 设置不匹配，请核对服务商配置')
 
 
-async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_urls=None):
+class VideoTaskFailed(HTTPException):
+    """The provider explicitly returned a terminal task status."""
+
+    provider_task_failed = True
+
+
+async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_urls=None, headers=None):
     if poll_urls is None:
         base_url = _svc.video_api_root(provider)
         if not base_url:
             raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider['id']} 未配置 Base URL")
-        poll_urls = video_task_url_candidates(provider, base_url, task_id, submit_url)
+        try:
+            poll_urls = _video_poll_urls(provider, base_url, task_id, submit_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
     deadline = time.monotonic() + VIDEO_POLL_TIMEOUT
     delay = max(2.0, IMAGE_POLL_INTERVAL)
     last_payload = {}
@@ -3510,13 +3538,15 @@ async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_
         only_not_found = True
         for task_url in poll_urls:
             try:
-                response = await client.get(task_url, headers=_svc._main('api_headers')(provider=provider))
+                request_headers = headers if headers is not None else _svc._main('api_headers')(provider=provider)
+                response = await client.get(task_url, headers=request_headers)
                 response.raise_for_status()
                 raw = response.json()
                 break
             except Exception as exc:
                 last_error = exc
                 # #235：只有每个候选都明确返回 404，才能断言上游任务不存在。
+                # 有任何非 404 错误保持旧行为抛最后一个错误。
                 if not (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404):
                     only_not_found = False
                 continue
@@ -3536,7 +3566,7 @@ async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_
         if status in VIDEO_TASK_FAILURE_STATUSES:
             error = task_data.get('error') if isinstance(task_data.get('error'), dict) else {}
             reason = task_data.get('fail_reason') or task_data.get('message') or error.get('message') or raw.get('error') or raw.get('message') or str(raw)
-            raise HTTPException(status_code=502, detail=humanize_video_task_failure(reason))
+            raise VideoTaskFailed(status_code=502, detail=humanize_video_task_failure(reason))
         delay = min(delay * 1.6, 12)
     raise HTTPException(status_code=504, detail=f'视频生成任务超时：{last_payload or task_id}')
 
@@ -4115,6 +4145,37 @@ def video_adapter_incompatible_parameters(payload: CanvasVideoRequest, provider:
             add('generate_audio')
     return incompatible
 
+def _video_reply_envelopes(raw):
+    records = [raw]
+    while records:
+        item = records.pop()
+        if isinstance(item, list):
+            records.extend(reversed(item))
+        elif isinstance(item, dict):
+            yield item
+            records.extend(item.get(key) for key in ('content', 'results', 'result', 'detail', 'data'))
+
+
+def _video_submit_reason(response, raw, envelopes, sensitive):
+    text = response.text
+    if raw is None and (looks_like_html_response(text) or 'text/html' in response.headers.get('content-type', '').lower()):
+        return ('上游视频接口返回了网页 HTML，而不是 JSON。API 设置里的 Base URL 指到了第三方聚合平台的管理后台/网页入口，'
+                '或该平台不支持当前视频接口路径，请核对实际 API 地址及视频端点。')
+    reason = (raw if isinstance(raw, str) else text if raw is None else '')
+    for item in envelopes:
+        error = item.get('error')
+        values = [item.get('fail_reason'), error.get('message') if isinstance(error, dict) else error,
+                  item.get('message'), item.get('detail')]
+        value = next((value for value in values if isinstance(value, str) and value.strip()), '')
+        if value:
+            reason = value
+            break
+    if looks_like_html_response(reason):
+        return '上游视频接口返回了 HTML 诊断，请核对 API 设置里的 Base URL 和视频端点。'
+    reason = re.sub(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]', ' ', reason).strip()
+    return redact_failure_detail(reason, sensitive=sensitive)
+
+
 async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[str, Any], on_provider_task=None):
     incompatible = video_adapter_incompatible_parameters(payload, provider)
     if incompatible:
@@ -4203,6 +4264,8 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
         except httpx.HTTPError as exc:
             log_net_error(f'视频(玉玉) 网络/TLS错误 model={requested_model}', exc)
             raise HTTPException(status_code=502, detail=f'请求上游视频接口失败：{exc}') from exc
+    response = None
+    submit_reason = ''
     try:
         async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as client:
             if is_apimart:
@@ -4458,10 +4521,11 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
                         body['return_last_frame'] = True
                     if payload.generate_audio:
                         body['generate_audio'] = True
-            def unknown_video_submission():
+            def unknown_video_submission(diagnostic=''):
                 error = HTTPException(status_code=502, detail={
                     'code': 'video_submission_unknown',
-                    'message': '无法确认上游是否已接收视频任务，可能已扣费；系统不会自动重发，请先核对服务商任务。',
+                    'message': ('无法确认上游是否已接收视频任务，可能已扣费；系统不会自动重发，请先核对服务商任务。'
+                                + (f' {diagnostic}' if diagnostic else '')),
                     'submission_unknown': True,
                 })
                 error.submission_unknown = True
@@ -4469,6 +4533,10 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
 
             # #544：只有明确未发送或无接受凭据的路由缺失才可换路径，损坏的回执不能当作未扣费。
             submit_headers = _svc._main('api_headers')(provider=provider, model=requested_model)
+            auth = submit_headers.get('Authorization', '')
+            sensitive = (*sensitive_provider_values(provider), api_key, auth,
+                         auth.partition(' ')[2], submit_headers.get('x-goog-api-key', ''))
+            accepted_statuses = VIDEO_TASK_SUCCESS_STATUSES | {'ACCEPTED', 'SUBMITTED', 'PENDING', 'QUEUED', 'PROCESSING', 'RUNNING', 'IN_PROGRESS'}
             for idx, submit_url in enumerate(submit_urls):
                 has_fallback = idx + 1 < len(submit_urls)
                 try:
@@ -4480,62 +4548,64 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
                 except httpx.RequestError as exc:
                     raise unknown_video_submission() from exc
                 endpoint_missing = response.status_code in (404, 405)
-                if not (response.is_success or endpoint_missing):
-                    if response.is_client_error and response.status_code != 408:
-                        response.raise_for_status()
-                    raise unknown_video_submission()
+                malformed_reply = False
                 try:
                     raw = response.json()
                 except (json.JSONDecodeError, UnicodeDecodeError):
-                    if endpoint_missing and response.text.lstrip().startswith(('{', '[')):
-                        raise unknown_video_submission()
+                    malformed_reply = response.text.lstrip().startswith(('{', '['))
                     raw = None
                 task_id = (extract_task_id(raw) or raw.get('id')) if isinstance(raw, dict) else None
-                if task_id or video_output_urls(raw):
+                outputs = video_output_urls(raw)
+                if (response.is_success or endpoint_missing) and (task_id or outputs):
                     break
-                if endpoint_missing:
-                    accepted_statuses = VIDEO_TASK_SUCCESS_STATUSES | {'ACCEPTED', 'SUBMITTED', 'PENDING', 'QUEUED', 'PROCESSING', 'RUNNING', 'IN_PROGRESS'}
-                    records = [raw]
-                    while records:
-                        item = records.pop()
-                        if isinstance(item, list):
-                            records.extend(item)
-                        elif isinstance(item, dict):
-                            if (any(item.get(key) for key in ('task_id', 'taskId', 'submit_id', 'video_id', 'videoId', 'id'))
-                                    or any(str(item.get(key) or '').strip().upper() in accepted_statuses
-                                           for key in ('status', 'task_status'))):
-                                raise unknown_video_submission()
-                            records.extend(item.get(key) for key in ('data', 'detail', 'result', 'results', 'content'))
+
+                envelopes = list(_video_reply_envelopes(raw))
+                statuses = {str(item.get(key) or '').strip().upper() for item in envelopes for key in ('status', 'task_status')}
+                task_evidence = task_id or any(item.get(key) for item in envelopes
+                    for key in ('task_id', 'taskId', 'submit_id', 'video_id', 'videoId', 'id'))
+                accepted = task_evidence or outputs or statuses.intersection(accepted_statuses)
+                submit_reason = _video_submit_reason(response, raw, envelopes, sensitive)
+                diagnostic = f'上游响应（HTTP {response.status_code}）' + (f'：{submit_reason}' if submit_reason else '。')
+                if not accepted and statuses.intersection(VIDEO_TASK_FAILURE_STATUSES):
+                    raise HTTPException(status_code=502, detail=f'上游明确拒绝了视频任务。{diagnostic}')
+                if endpoint_missing and not (malformed_reply or accepted):
                     if has_fallback:
                         continue
                     response.raise_for_status()
-                raise unknown_video_submission()
-            if task_id and on_provider_task is not None:
+                if not endpoint_missing and response.is_client_error and response.status_code != 408:
+                    response.raise_for_status()
+                raise unknown_video_submission(diagnostic)
+
+            poll_urls = None
+            if task_id:
                 try:
-                    # #82/#544：保留实际受理候选的绑定，重启能查原任务，而画布不携带接口 URL。
+                    poll_urls = _video_poll_urls(provider, base_url, task_id, submit_url)
+                except ValueError as exc:
+                    if not outputs:
+                        raise unknown_video_submission(f'{exc}。') from exc
+            if poll_urls and on_provider_task is not None:
+                try:
+                    # #82/#544：绑定实际受理候选；统一格式路径才写收据，可灵/RunningHub 等专属适配器尚未接入。
                     await on_provider_task({
                         'provider_id': str(provider.get('id') or ''),
                         'provider_name': str(provider.get('name') or ''),
                         'model': requested_model,
                         'task_id': str(task_id),
-                        'binding': _video_receipt_binding(
-                            provider, requested_model, submit_url,
-                            video_task_url_candidates(provider, base_url, task_id, submit_url),
-                        ),
+                        'binding': _video_receipt_binding(provider, requested_model, submit_url, poll_urls),
                         'submitted_at': int(time.time() * 1000),
                     })
                 except Exception:
                     pass  # 元数据持久化失败不阻断生成主流程
             result = raw
-            if task_id and (not video_output_urls(raw)):
-                result = await wait_for_video_task(client, provider, task_id, submit_url)
+            if poll_urls and not outputs:
+                result = await wait_for_video_task(client, provider, task_id, submit_url, poll_urls=poll_urls)
             urls = video_output_urls(result)
             if not urls:
                 raise HTTPException(status_code=502, detail=f'视频生成成功但没有返回视频：{result}')
             local_urls = [await _svc._main('save_remote_video_to_output')(url) for url in urls]
             return {'videos': local_urls, 'task_id': task_id, 'raw': result}
     except httpx.HTTPStatusError as exc:
-        text = exc.response.text
+        text = submit_reason if exc.response is response else exc.response.text
         try:
             requested_model = body.get('model', '') or payload.model or ''
         except NameError:

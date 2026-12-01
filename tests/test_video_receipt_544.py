@@ -67,6 +67,9 @@ def video_stub(request):
                 elif mode == 'redirect':
                     self.respond(302, {}, location=base + '/unconfigured-task')
                     return
+                elif mode == 'manual-failed':
+                    self.respond(200, {'status': 'failed', 'message': 'original task refused'})
+                    return
                 self.respond(200, {'status': 'succeeded', 'video_url': base + ASSET})
             elif self.path == ASSET:
                 self.respond(200, VIDEO, 'video/mp4')
@@ -225,7 +228,9 @@ async def _task_result(client, task_url):
 @pytest.mark.parametrize(('video_stub', 'receipt_kind'), [
     ('normal', 'new'), ('fallback', 'new'), ('normal', 'legacy'),
     ('normal', 'legacy-unconfigured'), ('normal', 'config-drift'), ('redirect', 'new'),
-], ids=['new-v2', 'new-v1-fallback', 'legacy', 'legacy-unconfigured', 'config-drift', 'redirect-blocked'],
+    ('normal', 'missing-provider'), ('normal', 'missing-key'), ('manual-failed', 'config-drift'),
+], ids=['new-v2', 'new-v1-fallback', 'legacy', 'legacy-unconfigured', 'config-drift', 'redirect-blocked',
+        'missing-provider', 'missing-key', 'manual-provider-failed'],
     indirect=['video_stub'])
 def test_video_receipt_restart_repolls_only_the_original_configured_task(
     project_env, video_stub, receipt_kind, monkeypatch,
@@ -236,7 +241,8 @@ def test_video_receipt_restart_repolls_only_the_original_configured_task(
         url = f'/api/project-library/{project_id}'
         accepted = FALLBACK if variant == 'fallback' else SUBMIT
         task_poll = f'{accepted}/{TASK_ID}'
-        pending_failure = receipt_kind in {'legacy-unconfigured', 'config-drift'}
+        recoverable = receipt_kind in {'config-drift', 'missing-provider', 'missing-key'}
+        pending_failure = recoverable or receipt_kind == 'legacy-unconfigured'
         will_fail = pending_failure or variant == 'redirect'
         submission_calls = [('POST', SUBMIT, MODEL)]
         if variant == 'fallback':
@@ -320,6 +326,10 @@ def test_video_receipt_restart_repolls_only_the_original_configured_task(
                 if receipt_kind == 'config-drift':
                     changed = {**provider, 'video_generation_endpoint': '/changed/submit'}
                     config.write_text(json.dumps([changed]), encoding='utf-8')
+                elif receipt_kind == 'missing-provider':
+                    config.write_text('[]', encoding='utf-8')
+                elif receipt_kind == 'missing-key':
+                    monkeypatch.setattr(main, 'provider_env_key_value', lambda _provider_id: '')
 
                 first = await client.get(task_url)
                 assert first.status_code == 200, first.text
@@ -329,7 +339,11 @@ def test_video_receipt_restart_repolls_only_the_original_configured_task(
                 if will_fail:
                     assert TASK_ID in result['error']
                     if pending_failure:
-                        assert '当前 API 设置不匹配' in result['error']
+                        assert result['submission_unknown'] is True
+                        assert result['code'] == 'video_submission_unknown'
+                        assert result['can_recover'] is True
+                        assert '可能已扣费' in result['error']
+                        assert calls == submission_calls + [original_poll]
                     assert reopened.list_media(project_id) == []
                 else:
                     item, = result['result']['video_items']
@@ -350,6 +364,40 @@ def test_video_receipt_restart_repolls_only_the_original_configured_task(
                     if will_fail:
                         assert TASK_ID in history['error']
                         assert not history['outputs']
+                        if pending_failure:
+                            assert saved['submission_unknown'] is True
+                            assert saved['can_recover'] is True
+                            assert 'video_poll' not in history
+                        if recoverable:
+                            config.write_text(json.dumps([provider]), encoding='utf-8')
+                            monkeypatch.setattr(main, 'provider_env_key_value', lambda key: 'test-key' if key == PROVIDER_ID else '')
+                            unchanged = await client.get(task_url)
+                            assert unchanged.json()['submission_unknown'] is True
+                            blocked = await client.post(url + '/video-generation-tasks', json={
+                                'prompt': 'retry requires consent', 'result_node_id': 'video', 'duration': 5,
+                                'base_revision': (await _canvas(client, url))['revision'],
+                            })
+                            assert blocked.status_code == 409, blocked.text
+                            assert blocked.json()['detail']['code'] == 'video_submission_unknown'
+                            assert calls == submission_calls + [original_poll]
+                            queried = await client.get(task_url, params={'recover': '1'})
+                            assert queried.status_code == 200, queried.text
+                            recovered = await _task_result(client, task_url)
+                            outcome = 'failed' if variant == 'manual-failed' else 'succeeded'
+                            assert recovered['status'] == outcome, recovered
+                            assert not recovered.get('submission_unknown') and not recovered.get('can_recover')
+                            if outcome == 'succeeded':
+                                output, = recovered['result']['video_items']
+                                assert (await client.get(output['url'])).content == VIDEO
+                            reopened_again = _reopen_store(final_store, project_id, task_id, monkeypatch)
+                            try:
+                                repeated = await client.get(task_url, params={'recover': '1'})
+                                assert repeated.json()['status'] == outcome, repeated.text
+                                current = await _canvas(client, url)
+                                entries = [record for record in current['history'] if record['task_id'] == task_id]
+                                assert len(entries) == 1 and 'video_poll' not in entries[0]
+                            finally:
+                                reopened_again.close()
                     else:
                         output, = history['outputs']
                         assert output['asset_id'] == item['asset_id']
@@ -364,7 +412,9 @@ def test_video_receipt_restart_repolls_only_the_original_configured_task(
         if variant == 'redirect':
             expected += [original_poll, ('GET', f'{FALLBACK}/{TASK_ID}', 'Bearer test-key'),
                          ('GET', f'/v1/tasks/{TASK_ID}', 'Bearer test-key')]
-        elif not will_fail:
+        elif variant == 'manual-failed':
+            expected += [original_poll]
+        elif not will_fail or recoverable:
             expected += [original_poll, ('GET', ASSET, None)]
         print(f'restart {variant}/{receipt_kind} status={result["status"]} provider={calls}'
               + (f' error={result["error"]}' if will_fail else ''))

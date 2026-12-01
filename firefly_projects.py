@@ -870,7 +870,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     if isinstance(node, dict):
                         for key in runtime_keys:
                             node.pop(key, None)
-                self._strip_portable_image_history(history)
+                self._strip_portable_generation_history(history)
                 media_index = {"items": {}}
                 for asset_id, record, source_path in media_snapshot:
                     record.pop("path", None)
@@ -921,10 +921,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     node.pop(key, None)
 
     @staticmethod
-    def _strip_portable_image_history(records: list) -> None:
+    def _strip_portable_generation_history(records: list) -> None:
         for record in records:
-            if isinstance(record, dict) and record.get("type") == "online-image":
+            if not isinstance(record, dict):
+                continue
+            if record.get("type") == "online-image":
                 record.pop("image_poll", None)
+            if record.get("type") == "online-video" and record.pop("video_poll", None):
+                record.pop("bound_video_poll", None)
+                record.pop("can_recover", None)
 
     def export_fly_to(self, project_id: str, target: Path | str) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
@@ -941,7 +946,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 canvas_payload.pop("_excel_import_receipts", None)
                 history_payload = _read_json(directory / "history.json")
                 self._strip_paid_image_runtime(canvas_payload)
-                self._strip_portable_image_history(history_payload.get("records") or [])
+                self._strip_portable_generation_history(history_payload.get("records") or [])
                 media_index = {"items": {}}
                 media_files: List[tuple[str, Path]] = []
                 media_root = (directory / "media").resolve()
@@ -1328,7 +1333,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if not isinstance(history_payload, dict) or not isinstance(history_payload.get("records"), list):
                     raise ProjectStoreError("Fly 生成历史格式无效")
                 source_history = copy.deepcopy(history_payload["records"][-5000:])
-            self._strip_portable_image_history(source_history)
+            self._strip_portable_generation_history(source_history)
             if self._contains_external_media_reference(source_history):
                 raise ProjectStoreError("Fly 生成历史包含外部媒体引用")
             packaged_media_index: Dict[str, Dict[str, Any]] = {}
@@ -2871,6 +2876,35 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 return None
             return self._commit_generation_canvas(project_id, canvas)
 
+    def mark_video_generation_dispatching(self, project_id: str, task_id: str) -> bool:
+        with self._lock:
+            canvas = copy.deepcopy(self.open_project(project_id)["canvas"])
+            canvas.pop("history", None)
+            for node in canvas.get("nodes") or []:
+                for entry in node.get("pendingTasks") or []:
+                    if isinstance(entry, dict) and entry.get("taskId") == task_id and entry.get("kind") == "video":
+                        # A crash after this write cannot establish that the paid POST was never sent.
+                        entry["video_submission_state"] = "dispatching"
+                        # This server-only marker must not invalidate a browser canvas revision.
+                        self._canvases[project_id] = canvas
+                        self.flush(project_id)
+                        return True
+            return False
+
+    def settle_failed_video_poll(self, project_id: str, history_id: str, error: str) -> Dict[str, Any]:
+        with self._lock:
+            canvas = self.open_project(project_id)["canvas"]
+            history = copy.deepcopy(canvas.pop("history", []))
+            for record in history:
+                if record.get("id") == history_id and record.get("video_poll"):
+                    for key in ("video_poll", "bound_video_poll", "submission_unknown", "can_recover", "code", "status_code"):
+                        record.pop(key, None)
+                    record["error"] = error
+                    self._histories[project_id] = history
+                    self._persist_history(project_id)
+                    return self._commit_generation_canvas(project_id, canvas)
+            raise InvalidMutation("原视频收据已结清")
+
     def _end_media_generation(
         self,
         project_id: str,
@@ -3176,6 +3210,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         )
         if retire_image_poll:
             clean_history.pop("image_poll")
+        retire_video_poll = append_recovered and media_kind == "video" and (
+            "video_poll" in clean_history and clean_history["video_poll"] is None
+        )
+        if retire_video_poll:
+            clean_history.pop("video_poll")
         if media_kind not in {"image", "video"}:
             raise InvalidMutation("生成结果媒体类型不受支持")
         if not clean_media:
@@ -3190,6 +3229,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 record for record in opened.get("history") or []
                 if isinstance(record, dict) and history_id and str(record.get("id") or "") == history_id
             ), {})
+            if retire_video_poll and not prior_record.get("video_poll"):
+                raise InvalidMutation("原视频收据已结清，不能再次取回")
             # #491: callbacks replay a task's archived outputs, not a new user
             # occurrence. Only this history's deletion identities suppress them;
             # the same original in another history or an independent copy survives.
@@ -3238,7 +3279,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if node is not None and str(node.get("type") or "") not in {"image", NODE_TYPE_IMAGE}:
                 raise InvalidMutation("生成结果只能写入图片节点")
             if node is None and append_recovered:
-                raise InvalidMutation("原结果节点已删除，不能写回取回的图片")
+                raise InvalidMutation("原结果节点已删除，不能写回取回的媒体")
             if node is None:
                 node = {
                     "id": node_id,
@@ -3362,6 +3403,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             merged_record[key] = copy.deepcopy(value)
                     if retire_image_poll:
                         merged_record.pop("image_poll", None)
+                    if retire_video_poll:
+                        for key in ("video_poll", "bound_video_poll", "submission_unknown", "can_recover", "code", "status_code"):
+                            merged_record.pop(key, None)
                     merged_record["outputs"] = self._merge_generation_outputs(
                         merged_record.get("outputs") or [],
                         clean_history.get("outputs") or [],
@@ -4231,6 +4275,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     and str(record.get("task_id") or "")
                 }
                 # Canvas upserts must not invent a paid task or replace its registered request or receipt.
+                # Only begin_media_generation and the terminal Store methods mutate this list.
                 active_tasks: List[Dict[str, Any]] = []
                 for task in existing_tasks or []:
                     if not isinstance(task, dict):

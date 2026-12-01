@@ -130,6 +130,8 @@ class VideoSubmitHarness:
             message = body['error']
         assert '可能已扣费' in message and '不会自动重发' in message, message
         assert 'provider-private-marker' not in str(body), body
+        assert 'fixture-key-544' not in str(body), body
+        return message
 
     def close(self):
         try:
@@ -163,7 +165,10 @@ def test_historical_corruption_does_not_send_second_post(video_544, status, body
     h.first_reply = httpx.Response(status, text=body)
     result = h.submit()
     assert h.calls == [V1], (h.calls, result)
-    h.assert_unknown(result)
+    print(f'{h.surface} corruption {status}: provider={h.calls}')
+    message = h.assert_unknown(result)
+    if body == HTML:
+        assert 'Base URL 指到了第三方聚合平台的管理后台/网页入口' in message, message
 
 
 @pytest.mark.parametrize('failure', [httpx.ReadTimeout, httpx.ReadError, httpx.WriteError,
@@ -176,14 +181,77 @@ def test_unconfirmed_transport_does_not_send_second_post(video_544, failure):
     h.assert_unknown(result)
 
 
-@pytest.mark.parametrize('status,body', [(200, []), (202, {'message': 'provider-private-marker'}),
-                                         (503, {'error': 'provider-private-marker'})])
-def test_unrecognized_reply_is_unknown(video_544, status, body):
+@pytest.mark.parametrize('status,shape,reason', [
+    (200, 'empty', ''),
+    (200, 'nested-error', 'quota exceeded'),
+    (200, 'coded-message', 'sensitive content'),
+    (202, 'message', 'unrecognized response'),
+    (302, 'message', 'moved upstream'),
+    (408, 'message', 'request timed out'),
+    (500, 'nested-error', 'no channel for model'),
+    (503, 'string-error', 'no channel for model'),
+], ids=['empty', 'quota', 'sensitive-content', 'unrecognized', 'redirect', '408', '500', '503'])
+def test_unrecognized_reply_is_unknown(video_544, status, shape, reason):
+    h = video_544
+    text = reason + ' (provider-private-marker, fixture-key-544) ' + 'x ' * 400
+    body = {'empty': [], 'nested-error': {'error': {'message': text}},
+            'coded-message': {'code': 1001, 'message': text},
+            'message': {'message': text}, 'string-error': {'error': text}}[shape]
+    h.first_reply = httpx.Response(status, json=body, headers={'Location': HOST + '/never-follow'} if status == 302 else {})
+    result = h.submit()
+    print(f'{h.surface} {status} {reason}: provider={h.calls}')
+    assert h.calls == [V1], (h.calls, result)
+    message = h.assert_unknown(result)
+    if reason:
+        assert f'{reason} ([redacted], [redacted])' in message, message
+        assert len(message) < 650, message
+        if h.surface == 'project':
+            assert result[1]['result']['history_record']['error'] == message
+
+
+@pytest.mark.parametrize('status,body,reason', [
+    (200, {'status': 'failed', 'error': 'rejected fixture-key-544'}, 'rejected [redacted]'),
+    (404, {'status': 'failed', 'error': 'rejected fixture-key-544'}, 'rejected [redacted]'),
+    (503, {'data': {'task_status': 'REJECTED', 'error': {'message': 'bad content fixture-key-544'}}},
+     'bad content [redacted]'),
+], ids=['200-failed', '404-failed-no-fallback', '503-nested-rejected'])
+def test_explicit_submission_failure_without_output_is_definitive(video_544, status, body, reason):
     h = video_544
     h.first_reply = httpx.Response(status, json=body)
     result = h.submit()
-    assert h.calls == [V1], h.calls
-    h.assert_unknown(result)
+    print(f'{h.surface} explicit failure {status}: provider={h.calls}')
+    assert h.calls == [V1], (h.calls, result)
+    code, body = result
+    if h.surface == 'project':
+        assert code == 200 and body['status'] == 'failed' and body['status_code'] == 502, result
+        assert not body.get('provider_task'), body
+        message = body['error']
+        assert body['result']['history_record']['error'] == message
+    else:
+        assert code == 502, result
+        message = body['detail']
+    assert isinstance(message, str) and reason in message and '可能已扣费' not in message, message
+    assert 'fixture-key-544' not in str(body) and 'submission_unknown' not in str(body), body
+
+
+def test_failed_status_with_task_id_does_not_prove_rejection(video_544):
+    h = video_544
+    h.first_reply = httpx.Response(503, json={'status': 'failed', 'task_id': FIRST,
+                                             'error': 'no channel for model fixture-key-544'})
+    result = h.submit()
+    print(f'{h.surface} conflicting failure 503: provider={h.calls}')
+    assert h.calls == [V1], (h.calls, result)
+    assert 'no channel for model [redacted]' in h.assert_unknown(result)
+
+
+@pytest.mark.parametrize('task_id', ['.', '..', 'a\rb', 'a\x85b'], ids=['dot', 'dot-dot', 'c0', 'c1'])
+def test_unqueryable_task_ids_never_poll_or_fall_back(video_544, task_id):
+    h = video_544
+    h.first_reply = httpx.Response(200, json={'task_id': task_id, 'status': 'processing'})
+    result = h.submit()
+    print(f'{h.surface} unqueryable ID {task_id!r}: provider={h.calls}')
+    assert h.calls == [V1], (h.calls, result)
+    assert '无法安全查询该服务商任务 ID' in h.assert_unknown(result)
 
 
 @pytest.mark.parametrize('failure', [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, 404, 405])
@@ -249,7 +317,8 @@ def test_project_submission_unknown_survives_reopen(monkeypatch, tmp_path):
                               headers={'origin': 'http://127.0.0.1'})
         reopened = h.client.get(f'/api/project-library/{project}/video-generation-tasks/{task_id}')
         assert reopened.status_code == 200
-        h.assert_unknown((200, reopened.json()))
+        message = h.assert_unknown((200, reopened.json()))
+        assert 'Base URL 指到了第三方聚合平台的管理后台/网页入口' in message
         assert reopened.json()['submission_unknown'] is True
         assert reopened.json()['code'] == 'video_submission_unknown'
         assert reopened.json()['history_record']['submission_unknown'] is True
