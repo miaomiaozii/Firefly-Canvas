@@ -4180,6 +4180,22 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             node = copy.deepcopy(mutation.get("node"))
             if not isinstance(node, dict) or not str(node.get("id") or ""):
                 raise InvalidMutation("节点缺少 id")
+            existing = next(
+                (item for item in canvas.get("nodes") or [] if str(item.get("id") or "") == str(node.get("id") or "")),
+                None,
+            )
+            existing_tasks = existing.get("pendingTasks") if isinstance(existing, dict) else None
+            existing_type = str(existing.get("type") or "") if isinstance(existing, dict) else ""
+            incoming_type = str(node.get("type") or "")
+            server_owned_generation_node = existing_type in {"image", NODE_TYPE_IMAGE} or incoming_type in {"image", NODE_TYPE_IMAGE}
+            incoming_tasks = node.get("pendingTasks")
+            if server_owned_generation_node and isinstance(incoming_tasks, list):
+                for task in incoming_tasks:
+                    if isinstance(task, dict) and (task.get("kind") or "video") == "video":
+                        receipt = task.get("provider_task")
+                        if isinstance(receipt, dict):
+                            # #544: tolerate this legacy field only in the discarded client copy.
+                            receipt.pop("task_url", None)
             if self._contains_external_media_reference(node):
                 raise InvalidMutation("项目节点只能引用项目媒体资源 ID")
             for asset_id in self._collect_asset_ids(node):
@@ -4191,14 +4207,6 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     self.media_record(str(canvas.get("project_id") or ""), asset_id)
                 except ProjectStoreError as exc:
                     raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
-            existing = next(
-                (item for item in canvas.get("nodes") or [] if str(item.get("id") or "") == str(node.get("id") or "")),
-                None,
-            )
-            existing_tasks = existing.get("pendingTasks") if isinstance(existing, dict) else None
-            incoming_tasks = node.get("pendingTasks")
-            existing_type = str(existing.get("type") or "") if isinstance(existing, dict) else ""
-            incoming_type = str(node.get("type") or "")
             # The settings/prompt router also supports the persisted legacy type.
             agent_node_types = (NODE_TYPE_AGENT, "agent")
             if not trusted_agent_bindings and (existing_type in agent_node_types or incoming_type in agent_node_types):
@@ -4212,8 +4220,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     node = protect_agent_bindings(node, existing if existing_type in agent_node_types else None)
                 except ValueError as exc:
                     raise InvalidMutation(str(exc)) from exc
-            server_owned_generation_node = existing_type in {"image", NODE_TYPE_IMAGE} or incoming_type in {"image", NODE_TYPE_IMAGE}
-            if server_owned_generation_node and (isinstance(existing_tasks, list) or isinstance(incoming_tasks, list)):
+            if server_owned_generation_node and (isinstance(existing_tasks, list) or "pendingTasks" in node):
                 if existing_type in {"image", NODE_TYPE_IMAGE}:
                     node["type"] = existing_type
                 terminal_task_ids = {
@@ -4223,12 +4230,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     and str(record.get("status") or "") in {"succeeded", "failed", "cancelled"}
                     and str(record.get("task_id") or "")
                 }
-                # Online generation task identity is server-owned.  Ordinary
-                # canvas upserts may carry a stale copy of pendingTasks, but
-                # they may neither invent a task nor overwrite the registered
-                # request/count/route of an active paid task.  Only
-                # begin_media_generation and the terminal Store methods mutate
-                # this list.
+                # Canvas upserts must not invent a paid task or replace its registered request or receipt.
                 active_tasks: List[Dict[str, Any]] = []
                 for task in existing_tasks or []:
                     if not isinstance(task, dict):
@@ -4247,6 +4249,17 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     node.pop("pendingTasks", None)
                     submissions = node.get("generationSubmissions")
                     node["pending"] = len(submissions) if isinstance(submissions, list) else 0
+            elif isinstance(incoming_tasks, list):
+                # #544: a non-image node cannot host a server-registered video task.
+                non_video_tasks = [
+                    task for task in incoming_tasks
+                    if not isinstance(task, dict) or (task.get("kind") or "video") != "video"
+                ]
+                if len(non_video_tasks) != len(incoming_tasks):
+                    if non_video_tasks:
+                        node["pendingTasks"] = non_video_tasks
+                    else:
+                        node.pop("pendingTasks", None)
             canvas["nodes"] = self._upsert(canvas.get("nodes") or [], node)
         elif operation == "remove_node":
             node_id = str(mutation.get("node_id") or "")

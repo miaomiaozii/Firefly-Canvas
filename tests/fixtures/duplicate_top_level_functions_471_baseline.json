@@ -2963,22 +2963,6 @@
         }
       ]
     },
-    "reserve_project_video_task": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "app/core.py",
-          "ordinal": 1,
-          "ast_sha256": "2f023dc0d573ecf9e7fe893eccd833352308be18c0a6c3e69e68d4f4d4bf64c3"
-        },
-        {
-          "module": "app/routers/api_project_library.py",
-          "ordinal": 1,
-          "ast_sha256": "022279c0bdce28237464666d4969b4e4b4a75bca5973af8cec4a335b0a9f1423"
-        }
-      ]
-    },
     "reset_canvas_result_nodes_for_media": {
       "category": "逻辑已经分叉",
       "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
@@ -3204,7 +3188,7 @@
         {
           "module": "app/routers/api_project_library.py",
           "ordinal": 1,
-          "ast_sha256": "df57f86581393e6bcb12b2dbe9ce0dc33afa6dce5bb51320df71305576e8f8cd"
+          "ast_sha256": "b66781cab33071e97a987c646ae838b76774a889aed019e09bef4f2ec49e13a0"
         },
         {
           "module": "app/services/generation.py",

@@ -1188,6 +1188,7 @@ class ProjectVideoGenerationRequest(BaseModel):
     media_type: str = 'video'
     result_node_id: str = Field(min_length=1, max_length=200)
     base_revision: int = Field(ge=0)
+    idempotency_key: str = Field(default='', max_length=240)
     run_id: str = Field(default='', max_length=240)
 
 class ImageTaskQueryRequest(BaseModel):
@@ -5775,18 +5776,22 @@ def reserve_project_image_task(project_id: str, task_id: str, payload: ProjectIm
 
 def reserve_project_video_task(project_id: str, task_id: str, payload: ProjectVideoGenerationRequest, route):
     with project_lifecycle_lock(project_id):
-        with CANVAS_TASK_LOCK:
-            expiry = time.time() - 24 * 60 * 60
-            for expired_id, expired_task in list(CANVAS_TASKS.items()):
-                if expired_task.get('type') == 'project-online-video' and expired_task.get('status') in {'succeeded', 'failed'} and (float(expired_task.get('updated_at') or 0) < expiry):
-                    CANVAS_TASKS.pop(expired_id, None)
-            active_tasks = [task for task in CANVAS_TASKS.values() if task.get('type') == 'project-online-video' and task.get('status') in {'queued', 'running'}]
-            project_active = [task for task in active_tasks if task.get('project_id') == project_id]
-            if len(active_tasks) >= PROJECT_IMAGE_GENERATION_MAX_PENDING:
-                raise HTTPException(status_code=429, detail='在线视频队列已满，请等待已有任务完成')
-            if len(project_active) >= PROJECT_IMAGE_GENERATION_MAX_PER_PROJECT:
-                raise HTTPException(status_code=429, detail='当前项目同时最多运行 8 个在线视频任务')
-            CANVAS_TASKS[task_id] = {'id': task_id, 'type': 'project-online-video', 'kind': 'video', 'project_id': project_id, 'result_node_id': payload.result_node_id, 'status': 'queued', 'created_at': time.time(), 'updated_at': time.time(), 'result': None, 'error': '', 'provider_id': route.provider_id, 'model': route.model, 'route': route.to_dict()}
+        _reserve_project_video_under_lifecycle_lock(project_id, task_id, payload, route)
+
+
+def _reserve_project_video_under_lifecycle_lock(project_id: str, task_id: str, payload: ProjectVideoGenerationRequest, route):
+    with CANVAS_TASK_LOCK:
+        expiry = time.time() - 24 * 60 * 60
+        for expired_id, expired_task in list(CANVAS_TASKS.items()):
+            if expired_task.get('type') == 'project-online-video' and expired_task.get('status') in {'succeeded', 'failed'} and float(expired_task.get('updated_at') or 0) < expiry:
+                CANVAS_TASKS.pop(expired_id, None)
+        active_tasks = [task for task in CANVAS_TASKS.values() if task.get('type') == 'project-online-video' and task.get('status') in {'queued', 'running'}]
+        project_active = [task for task in active_tasks if task.get('project_id') == project_id]
+        if len(active_tasks) >= PROJECT_IMAGE_GENERATION_MAX_PENDING:
+            raise HTTPException(status_code=429, detail='在线视频队列已满，请等待已有任务完成')
+        if len(project_active) >= PROJECT_IMAGE_GENERATION_MAX_PER_PROJECT:
+            raise HTTPException(status_code=429, detail='当前项目同时最多运行 8 个在线视频任务')
+        CANVAS_TASKS[task_id] = {'id': task_id, 'type': 'project-online-video', 'kind': 'video', 'project_id': project_id, 'result_node_id': payload.result_node_id, 'status': 'queued', 'created_at': time.time(), 'updated_at': time.time(), 'result': None, 'error': '', 'provider_id': route.provider_id, 'model': route.model, 'route': route.to_dict(), 'request_payload': payload.model_dump()}
 
 def build_image_param_fields(engine: str, provider: dict, model: str):
     """返回某平台/引擎的图像生成参数字段定义。客户端按 type 动态渲染并回填到生成请求。

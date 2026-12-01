@@ -157,7 +157,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
                 self.add_result_node({"id": project_id})
                 task_id = f"restart-video-{outcome}"
                 provider_task_id = f"upstream-{outcome}"
-                provider_url = f"{provider['base_url']}/v1/videos"
+                provider_url = f"{provider['base_url']}/v1/videos/generations"
                 pending = {"taskId": task_id, "kind": "video", "count": 1,
                            "providerId": provider["id"], "model": "text-video"}
                 if outcome == "rejected-payload":
