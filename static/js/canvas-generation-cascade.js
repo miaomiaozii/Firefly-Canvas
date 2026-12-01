@@ -1273,7 +1273,7 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
                     roundContexts[offset], resolveImageRequest, singleLoopSlots[offset], true)));
                 await Promise.all(prepared.map(round => round.verify()));
                 throwIfSmartCascadeStopRequested(runState);
-                if(!prepared.every(round => round.isVerified())) throw new Error(tr('smart.projectConflict'));
+                if(!prepared.every(round => round.isVerified())) throw new Error(tr('smart.generationInputChanged'));
                 const root = canvasCore.liveSmartNode(tail);
                 const loopNode = canvasCore.liveSmartNode(loop.node);
                 singleLoopSlots = roundIndexes.map((index, offset) => {

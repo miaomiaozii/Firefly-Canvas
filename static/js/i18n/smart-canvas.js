@@ -1168,6 +1168,7 @@
         "smart.refsNotInProject": { zh: "参考图尚未归入当前项目", en: "Reference images are not in the current project yet" },
         "smart.generationMediaNotSaved": { zh: "无法运行：引用「{name}」尚未保存到当前项目，或原文件已不可用。", en: "Cannot run: “{name}” is not saved in this project or its original file is unavailable." },
         "smart.generationMediaStillSaving": { zh: "无法运行：引用「{name}」仍在保存，请稍后再试。", en: "Cannot run yet: “{name}” is still saving. Please try again shortly." },
+        "smart.generationInputChanged": { zh: "本轮选中的节点、提示词、引用或参数已变更，请确认输入后重新运行。", en: "The selected node, prompt, references, or settings changed. Check the inputs and run again." },
         "smart.generationMediaCheckFailed": { zh: "无法运行：暂时无法确认引用「{name}」已保存，请重试。", en: "Cannot run: could not verify that “{name}” is saved. Please try again." },
         "smart.canvasUnsavedImageStopped": { zh: "画布尚未保存，已停止生图", en: "Canvas not saved yet — image generation stopped" },
         "smart.projectVideoMissingResult": { zh: "项目视频生成缺少结果节点", en: "Project video generation has no result node" },

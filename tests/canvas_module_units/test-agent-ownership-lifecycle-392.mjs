@@ -543,6 +543,40 @@ test('#550: a partial acknowledgement preserves the failed image and later edits
     assert.ok(e.live().nodes.some(node => node.id === 'new-remote'));
 });
 
+test('#550: a save budget cannot abort the same slow import that Run is waiting for', async()=>{
+    const e = editor();
+    const deadlines = [];
+    let clock = 100;
+    e.ctx.Date = class extends Date { static now(){ return clock; } };
+    e.ctx.AbortSignal = {timeout(ms){ deadlines.push(ms); return new AbortController().signal; }};
+    const source = {kind:'image', url:'/assets/input/fresh.png', name:'fresh.png'};
+    const attempt = {count:0, due:0};
+    let finish;
+    let posts = 0;
+    e.ctx.fetch = async (_url, {method, signal}) => {
+        assert.equal(method, 'POST');
+        assert.equal(signal.aborted, false);
+        posts++;
+        return new Promise(resolve => { finish = resolve; });
+    };
+    const saving = e.call('importProjectMediaReference', source, attempt, 1600);
+    const running = e.call('importProjectMediaReference', source, attempt, 30100);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(posts, 1);
+    assert.deepEqual(deadlines, [30000]);
+    const saveDeadline = e.timers.find(timer => timer.ms === 1500);
+    assert.ok(saveDeadline);
+    clock = 1600;
+    saveDeadline.fired = true;
+    saveDeadline.fn();
+    await assert.rejects(saving, {projectMediaWaitExpired:true});
+    clock = 3600;
+    finish({ok:true, json:async()=>({media:{asset_id:'fresh-id', kind:'image'}})});
+    assert.equal((await running).asset_id, 'fresh-id');
+    assert.equal((await e.call('importProjectMediaReference', source, attempt, 5100)).asset_id, 'fresh-id');
+    assert.equal(posts, 1);
+});
+
 test('#550: failed reads of an existing media receipt back off; healthy pending reads stay at four seconds', async()=>{
     const initial = seed();
     const source = '/assets/input/fresh.png';

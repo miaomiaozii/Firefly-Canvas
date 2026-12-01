@@ -236,7 +236,8 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             });
             canvasCore.scheduleSave();
             if(!await flushProjectCanvasBeforeGeneration()){
-                // #189：保存未确认时保留提交标记，等落盘后用同一幂等键重放；rebase 可能替换节点。
+                // #189：保存未确认时保留提交标记，落盘后用同一幂等键重放，避免取消或重复注册。
+                // 等待键独立于节点，因为 409 rebase 会替换节点并丢掉尚未落盘的内存标记。
                 smartPendingPersistenceKeys.add(payload.idempotency_key);
                 canvasCore.scheduleSave();
                 const pendingError = new Error(tr('smart.canvasSavePendingResume'));

@@ -707,10 +707,10 @@ async function importProjectMediaReference(item, attempt=null, batchDeadline=att
         const sourceLocator = item.originalRemoteUrl || item.originalLocalUrl || item.remote_url || item.remoteUrl || item.local_path || item.localPath || sourceUrl;
         task = withProjectMediaImportSlot(async () => {
             const endpoint = `/api/project-library/${encodeURIComponent(projectId)}/media/import`;
-            const deadline = attempt ? Math.min(Date.now() + 1200, batchDeadline) : Date.now() + 10 * 60 * 1000;
-            if(attempt && Date.now() >= deadline) return null;
+            // The save projection can stop waiting without discarding a shared import response or its receipt.
+            const deadline = Date.now() + (attempt ? 30000 : 10 * 60 * 1000);
             const request = async (url, options={}, polling=false) => {
-                const response = await fetch(url, {...options, signal:AbortSignal.timeout(Math.max(1, Math.min(5000, deadline - Date.now())))});
+                const response = await fetch(url, {...options, signal:AbortSignal.timeout(Math.max(1, Math.min(attempt ? 30000 : 5000, deadline - Date.now())))});
                 if(!response.ok){
                     const reason = await responseErrorMessage(response, tr(polling ? 'smart.mediaImportStatusFailed' : 'smart.mediaArchiveFailed'));
                     // Re-reserve only when the server confirms that the old receipt no longer exists.
@@ -5584,8 +5584,18 @@ const excelImportCanvas = {
 
 async function prepareExcelImport(projectId){
     if(projectId !== canvasId || !canvasLoadReady || canvas?.format !== 'firefly-canvas-v1' || canvasProjectGone) return false;
-    // Server layout needs the saved geometry, including moves inside the autosave window.
-    return await saveProjectCanvasUntilSettled() === true && projectId === canvasId;
+    const saved = await saveProjectCanvasUntilSettled({allowPartial:true});
+    if(saved !== true || projectId !== canvasId || !canvasLoadReady || canvas?.format !== 'firefly-canvas-v1' || canvasProjectGone) return false;
+    // A blocked row can also defer geometry, links or text. Media edits can defer their ownership timestamp with them.
+    observeSmartCanvasPending();
+    const {journal, conflicts} = smartCanvasPendingState();
+    if(conflicts?.length) return false;
+    const paths = journal.entries().flatMap(({delta}) => delta.changes.map(({path}) => path));
+    const isMediaPath = ([collection, , ...fields]) => (collection === 'nodes' || collection === 'connections') &&
+        fields.some(field => PROJECT_MEDIA_FIELDS.has(field.toLowerCase()));
+    const mediaNodeIds = new Set(paths.filter(path => path[0] === 'nodes' && isMediaPath(path)).map(([, node]) => node.id));
+    return paths.every(path => isMediaPath(path) ||
+        (path[0] === 'nodes' && path.length === 3 && path[2] === 'userTouchedAt' && mediaNodeIds.has(path[1].id)));
 }
 
 async function adoptExcelImport(projectId, importKey, receipt){
@@ -7704,10 +7714,10 @@ async function projectMediaSaveProjection(storageCanvas, state, server){
                     }
                     return imported;
                 } catch(error){
-                    const pending = error?.projectMediaWaitExpired && !attempt.taskId;
+                    const pending = error?.projectMediaWaitExpired;
                     if(!pending) attempt.count = Math.min(7, attempt.count + 1);
                     attempt.due = error?.permanent ? Infinity : Date.now() + (
-                        pending ? 250 : Math.min(60000, 1000 * 2 ** (attempt.count - 1)));
+                        pending ? (attempt.taskId ? 4000 : 250) : Math.min(60000, 1000 * 2 ** (attempt.count - 1)));
                     attempt.reason = String(error?.message || tr('smart.mediaArchiveFailed'));
                     return null;
                 }
@@ -11697,9 +11707,8 @@ function selectedLocalEditMedia(node){
     return [{asset_id:original.asset_id, name:original.name}, ...references];
 }
 async function assertSavedLocalEditMedia(node){
-    const project = canvas;
     const projectId = canvas?.project_id || canvas?.project || canvasId;
-    const current = () => canvas === project && (canvas?.project_id || canvas?.project || canvasId) === projectId
+    const current = () => !canvasProjectDeleted() && (canvas?.project_id || canvas?.project || canvasId) === projectId
         && canvasState.nodes.find(item => item.id === node.id);
     const input = live => ({refs:selectedLocalEditMedia(live), prompt:live.prompt, displayPrompt:JSON.stringify([
         live.localEditInputRoles, live.mode, live.aspect_ratio, live.generation_size, live.generation_resolution,
@@ -11709,7 +11718,7 @@ async function assertSavedLocalEditMedia(node){
     const receipts = new Map();
     const [, ...referenceIds] = await assertSavedGenerationMedia(initial.refs, {receipts, isCurrent:current});
     if(!current() || generationRequestFingerprint(input(current()), {receipts}) !== generationRequestFingerprint(initial, {receipts})){
-        throw new Error(tr('smart.projectConflict'));
+        throw new Error(tr('smart.generationInputChanged'));
     }
     return [...new Set(referenceIds)];
 }
@@ -15537,8 +15546,8 @@ async function assertSavedGenerationMedia(refs, {receipts=new Map(), isCurrent=(
     const rejected = (key, name) => Object.assign(new Error(trf(key, {name})), {smartReferenceRejected:true});
     const missing = (ref, index) => rejected('smart.generationMediaNotSaved', describe(ref, index));
     const deadline = Date.now() + 30000;
-    const current = () => (canvas?.project_id || canvas?.project || canvasId) === projectId && isCurrent();
-    const requireCurrent = () => { if(!current()) throw new Error(tr('smart.projectConflict')); };
+    const current = () => !canvasProjectDeleted() && (canvas?.project_id || canvas?.project || canvasId) === projectId && isCurrent();
+    const requireCurrent = () => { if(!current()) throw new Error(tr('smart.generationInputChanged')); };
     const identities = await Promise.all(refs.map(async (ref,index) => {
         const asset = generationMediaIdentity(ref, projectId);
         if(asset) return asset;
@@ -15559,10 +15568,12 @@ async function assertSavedGenerationMedia(refs, {receipts=new Map(), isCurrent=(
                     const imported = await importProjectMediaReference(ref, attempt, deadline);
                     requireCurrent();
                     if(imported?.asset_id){
+                        // The next save must consume the completed receipt, not wait for the old polling deadline.
+                        attempt.due = 0;
                         receipts.set(key, imported.asset_id);
                         return imported.asset_id;
                     }
-                    retryDelay = 500;
+                    retryDelay = attempt.taskId ? 4000 : 500;
                 } catch(error){
                     requireCurrent();
                     if(error.permanent || error.projectMediaSourceUnavailable){
@@ -15599,11 +15610,11 @@ async function assertSavedGenerationMedia(refs, {receipts=new Map(), isCurrent=(
 }
 
 async function prepareGenerationRequest(read, runSettings, isCurrent, {server=false, hold=false}={}){
-    const project = canvas;
-    const projectId = project.project_id || project.project || canvasId;
+    const projectId = canvas.project_id || canvas.project || canvasId;
     const receipts = new Map();
-    const current = () => canvas === project && (canvas?.project_id || canvas?.project || canvasId) === projectId && isCurrent();
-    const conflict = () => new Error(tr('smart.projectConflict'));
+    // Persistence replaces the canvas object even if the selected request did not change.
+    const current = () => !canvasProjectDeleted() && (canvas?.project_id || canvas?.project || canvasId) === projectId && isCurrent();
+    const conflict = () => new Error(tr('smart.generationInputChanged'));
     let input = read();
     const request = server ? await fetchImageReferenceResolution(projectId, input) : input;
     if(!current()) throw conflict();

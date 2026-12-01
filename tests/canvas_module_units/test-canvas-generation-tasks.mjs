@@ -153,6 +153,8 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     ctx.render = () => calls.push('render');
     ctx.scheduleSave = () => calls.push('scheduleSave');
     ctx.canvasId = 'cv-1';
+    ctx.canvasProjectGone = false;
+    loadHostFunctions(ctx, source, ['canvasProjectDeleted']);
     ctx.saveCanvas = async () => { calls.push('saveCanvas'); return true; };
     ctx.acceptProjectGenerationRegistration = async (result) => {
         harness.acceptedResults.push(result);
@@ -433,12 +435,12 @@ test('foreground resolution cannot write a pending run after the live graph chan
     ctx.promptInput.innerHTML = 'edit while resolving';
     release(fakeResponse({data:{prompt:'initial prompt', refs:[]}}));
     await run;
-    assert.deepEqual(messages, ['smart.projectConflict']);
+    assert.deepEqual(messages, ['smart.generationInputChanged']);
     assert.deepEqual(node.images, [{url:'/original.png'}]);
     assert.equal(harness.fetchLog.length, 2);
 });
 
-for(const change of ['extra slot', 'different reference']) test(`#550: re-resolution distinguishes ${change}`, async () => {
+for(const change of ['extra slot', 'different reference', 'different project', 'deleted project']) test(`#550: re-resolution distinguishes ${change}`, async () => {
     const {ctx, harness} = loadGenerationTasksModule();
     let input = JSON.stringify({asset:'original', nodes:[]});
     let release;
@@ -453,10 +455,13 @@ for(const change of ['extra slot', 'different reference']) test(`#550: re-resolu
     const prepare = globalFunction(ctx, 'prepareGenerationRequest');
     const run = prepare(() => input, {engine:'api', apiKind:'image'}, () => true, {server:true});
     await tick();
-    input = JSON.stringify({asset:change === 'extra slot' ? 'original' : 'replacement', nodes:['new slot']});
+    evaluate(ctx, 'canvas = {...canvas, revision:canvas.revision + 1}');
+    if(change === 'different project') evaluate(ctx, "canvas = {...canvas, project_id:'another-project'}");
+    if(change === 'deleted project') ctx.canvasProjectGone = true;
+    input = JSON.stringify({asset:change === 'different reference' ? 'replacement' : 'original', nodes:['new slot']});
     release(fakeResponse({data:{items:[{asset_id:'original'}, {asset_id:'replacement'}]}}));
     if(change === 'extra slot') assert.equal((await run).refs[0].asset_id, 'original');
-    else await assert.rejects(run, /smart\.projectConflict/);
+    else await assert.rejects(run, /smart\.generationInputChanged/);
 });
 
 for(const scenario of ['archived', 'stopped', 'timeout']) test(`#550: selected upload wait ${scenario}`, async () => {
@@ -474,6 +479,7 @@ for(const scenario of ['archived', 'stopped', 'timeout']) test(`#550: selected u
         polls++;
         receipt.taskId ||= 'import-1';
         assert.equal(receipt.taskId, 'import-1');
+        receipt.due = time + 4000;
         if(scenario === 'archived' && polls > 1) return {asset_id:'saved'};
         return null;
     };
@@ -485,14 +491,15 @@ for(const scenario of ['archived', 'stopped', 'timeout']) test(`#550: selected u
     const p = globalFunction(ctx, 'assertSavedGenerationMedia')([{url:'/raw.png', name:'fresh.png', kind:'image'}],
         {receipts:receiptMap, isCurrent:() => current});
     const result = scenario === 'archived' ? p : assert.rejects(p, scenario === 'stopped'
-        ? /smart\.projectConflict/ : /smart\.generationMediaStillSaving: fresh\.png/);
+        ? /smart\.generationInputChanged/ : /smart\.generationMediaStillSaving: fresh\.png/);
     await tick();
     if(scenario === 'stopped') current = false;
-    time = scenario === 'timeout' ? 30000 : 500;
+    time = scenario === 'timeout' ? 30000 : 4000;
     assert.equal(harness.advanceTimers(), 1, 'pending receipt is polled again only after the wait');
     if(scenario === 'archived'){
         assert.deepEqual(Array.from(await result), ['saved']);
         assert.deepEqual([...receiptMap.values()], ['saved']);
+        assert.equal([...waiting.values()][0].due, 0, 'the registration flush can consume the completed receipt immediately');
         assert.equal(harness.fetchLog.length, 1);
         assert.equal(polls, 2);
     } else {
