@@ -658,6 +658,115 @@ test('#550: save and Run timeouts do not discard a 40-second import response', a
     assert.equal((await archived).asset_id, 'fresh-id');
 });
 
+for(const statusPolling of [false,true]) test(`#550: ${statusPolling ? 'unchanged task status' : 'an unanswered POST'} cannot reenter autosave`, async()=>{
+    const e = editor();
+    const initial = seed();
+    const pending = {id:'new-image', type:'smart-image', images:[{url:'/assets/input/pending.png', name:'pending.png'}]};
+    e.live().nodes.push(pending);
+    let finish, complete = false, clock = 1000, imports = 0, reads = 0, renders = 0, saves = 0;
+    const sent = [];
+    const indicator = e.harness.element('projectSaveState');
+    e.ctx.Date = class extends Date { static now(){ return clock; } };
+    const nativeTimer = e.ctx.setTimeout;
+    e.ctx.setTimeout = (fn, ms, ...args) => {
+        const id = nativeTimer(fn, ms, ...args);
+        e.timers.find(timer => timer.id === id).at = clock + ms;
+        return id;
+    };
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const advance = async elapsed => {
+        const end = clock + elapsed;
+        for(;;){
+            const next = e.timers.filter(timer => !timer.fired && !timer.cancelled && timer.at <= end)
+                .sort((a,b) => a.at - b.at)[0];
+            if(!next) break;
+            clock = next.at;
+            next.fired = true;
+            next.fn(...next.args);
+            await tick();
+        }
+        clock = end;
+    };
+    e.ctx.render = () => { renders++; };
+    const save = e.ctx.saveCanvas;
+    e.ctx.saveCanvas = (...args) => { saves++; return save(...args); };
+    e.ctx.fetch = async (url, options) => {
+        if(url.endsWith('/media/import')){
+            imports++;
+            if(statusPolling) return {ok:true, status:202, json:async()=>({task:{id:'original'}})};
+            return new Promise(resolve => { finish = resolve; });
+        }
+        if(url.endsWith('/media/import/original')){
+            reads++;
+            return {ok:true, status:200, json:async()=>({task:complete
+                ? {status:'completed', media:{asset_id:'imported', kind:'image'}} : {status:'running'}})};
+        }
+        const receipt = () => ({saved:true, revision:initial.revision + sent.length, updated_at:400 + sent.length * 100});
+        if(url.endsWith('/flush')) return {ok:true, status:200, json:async()=>receipt()};
+        assert.equal(options.method, 'PATCH');
+        sent.push(JSON.parse(options.body).mutations);
+        return {ok:true, status:200, json:async()=>receipt()};
+    };
+    const first = e.call('saveCanvas');
+    await tick();
+    await advance(1500);
+    assert.equal(await first, false);
+    const idleAt = {saves,renders};
+    const warning = indicator.textContent;
+    assert.equal(indicator.dataset.state, 'partial');
+    assert.match(warning, /1/);
+    await advance(30000);
+    assert.deepEqual({saves,renders}, idleAt, 'unchanged in-flight work cannot cause another save or render');
+    assert.equal(indicator.dataset.state, 'partial');
+    assert.equal(indicator.textContent, warning);
+    if(statusPolling) assert.ok(reads > 5, 'the original task still gets polled');
+    assert.equal(imports, 1);
+    assert.equal(sent.length, 0);
+    e.edit('edit while pending');
+    await advance(5000);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].find(change => change.node?.id === 'prompt')?.node.text, 'edit while pending');
+    if(statusPolling) complete = true;
+    else finish({ok:true, json:async()=>({media:{asset_id:'imported', kind:'image'}})});
+    await tick();
+    await advance(6500);
+    assert.equal(imports, 1);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].find(change => change.node?.id === 'new-image')?.node.images[0].asset_id, 'imported');
+    assert.equal(e.state().nodes.find(node => node.id === 'new-image').images[0].asset_id, 'imported');
+    assert.equal(e.node().text, 'edit while pending');
+    assert.equal(indicator.dataset.state, 'saved');
+});
+
+test('#550: a blocked retry cannot postpone another media retry with a later due date', ()=>{
+    const e = editor();
+    let clock = 1000;
+    e.ctx.Date = class extends Date { static now(){ return clock; } };
+    const state = e.call('smartCanvasPendingState');
+    state.mediaAttempts = new Map(['first','second'].map((name,index) => {
+        const item = {kind:'image', url:`/assets/input/${name}.png`, name};
+        return [JSON.stringify([item.kind,item.url]), {item, count:1, due:1100 + index * 200, reason:'Try again'}];
+    }));
+    const posts = [];
+    e.ctx.fetch = (_url, {method,body}) => {
+        assert.equal(method, 'POST');
+        posts.push(JSON.parse(body).name);
+        return new Promise(()=>{});
+    };
+    const wake = ms => {
+        clock += ms;
+        const timer = e.timers.find(timer => !timer.fired && !timer.cancelled && timer.ms === ms);
+        assert.ok(timer, 'the dispatcher must re-arm while a different request is in flight');
+        timer.fired = true;
+        timer.fn();
+    };
+    e.call('scheduleProjectMediaRetry', state);
+    wake(100);
+    assert.deepEqual(posts, ['first']);
+    wake(200);
+    assert.deepEqual(posts, ['first','second']);
+});
+
 test('#550: three hung imports do not block a fourth, and at most four use the network', async()=>{
     const e = editor();
     const pending = new Map();

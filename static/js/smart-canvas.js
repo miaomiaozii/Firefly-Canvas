@@ -699,8 +699,7 @@ async function importProjectMediaReference(item, attempt=null, batchDeadline=att
             }
         }
     } catch(_error) {
-        // #348: 畸形/外部 URL 定位符走普通导入路径（原注释保留）。
-        // Keep the normal import path for malformed or external locators.
+        // #348: 畸形或外部定位符仍由普通导入路径验证。
     }
     const itemKind = mediaKindForItem(item);
     const expectedKind = ['image','video','audio'].includes(itemKind) ? itemKind : '';
@@ -738,7 +737,7 @@ async function importProjectMediaReference(item, attempt=null, batchDeadline=att
                 if(!taskId) throw new Error(tr('smart.mediaImportBadResponse'));
                 if(attempt) attempt.taskId = taskId;
             }
-            setProjectSaveState('importing', tr('smart.projectImporting'));
+            if(!attempt) setProjectSaveState('importing', tr('smart.projectImporting'));
             let pollDelay = 100;
             while(Date.now() + pollDelay < deadline){
                 await new Promise(resolve => setTimeout(resolve, pollDelay));
@@ -772,7 +771,7 @@ async function importProjectMediaReference(item, attempt=null, batchDeadline=att
     }
     let media, waitTimer;
     try {
-        media = attempt ? await Promise.race([task, new Promise((_, reject) => {
+        media = attempt && batchDeadline !== null ? await Promise.race([task, new Promise((_, reject) => {
             waitTimer = setTimeout(() => reject(Object.assign(new Error(tr('smart.mediaArchiveStillPending')), {projectMediaWaitExpired:true})),
                 Math.max(1, batchDeadline - Date.now()));
         })]) : await task;
@@ -7686,6 +7685,30 @@ function reconcileSmartCanvasSaveMedia(batch, frozen, imported){
     finalizePendingCanvasUndo({materializedMedia:{frozen, imported}});
     settleSmartCanvasPendingView();
 }
+function startProjectMediaSaveAttempt(state, key, attempt){
+    const waiting = tr('smart.mediaArchiveStillPending');
+    attempt.reason ||= waiting;
+    // A save only waits briefly for its projection. The import owns the receipt
+    // and wakes the canvas on an outcome, not when a caller stops waiting.
+    attempt.pending = importProjectMediaReference(attempt.item, attempt, null).then(imported => {
+        attempt.imported = imported;
+        attempt.changed ||= Boolean(imported) || attempt.reason !== waiting;
+        attempt.count = 0;
+        attempt.reason = waiting;
+        attempt.due = imported ? Infinity : Date.now() + 4000;
+    }, error => {
+        attempt.changed = true;
+        attempt.count = Math.min(7, attempt.count + 1);
+        attempt.reason = String(error?.message || tr('smart.mediaArchiveFailed'));
+        attempt.due = error?.permanent ? Infinity : Date.now() + Math.min(60000, 1000 * 2 ** (attempt.count - 1));
+    }).finally(() => {
+        delete attempt.pending;
+        if(smartCanvasPendingState.current === state && state.mediaAttempts.get(key) === attempt){
+            scheduleProjectMediaRetry(state);
+        }
+    });
+    return attempt.pending;
+}
 async function projectMediaSaveProjection(storageCanvas, state, server){
     const attempts = state.mediaAttempts ??= new Map();
     const failures = new Map();
@@ -7703,24 +7726,22 @@ async function projectMediaSaveProjection(storageCanvas, state, server){
             let attempt = attempts.get(key);
             if(!attempt){ attempts.set(key, attempt = {count:0, due:0, reason:''}); }
             operation = (async () => {
-                if(attempt.due > Date.now()) return null;
-                try {
-                    const imported = await importProjectMediaReference(item, attempt, batchDeadline);
-                    if(imported) attempts.delete(key);
-                    else {
-                        attempt.count = 0;
-                        attempt.reason = tr('smart.mediaArchiveStillPending');
-                        attempt.due = Date.now() + (attempt.taskId ? 4000 : 250);
+                attempt.item = item;
+                const pending = attempt.pending || (!attempt.imported && attempt.due <= Date.now()
+                    ? startProjectMediaSaveAttempt(state, key, attempt) : null);
+                if(pending){
+                    let timer;
+                    try {
+                        await Promise.race([pending, new Promise(resolve => {
+                            timer = setTimeout(resolve, Math.max(1, batchDeadline - Date.now()));
+                        })]);
+                    } finally {
+                        clearTimeout(timer);
                     }
-                    return imported;
-                } catch(error){
-                    const pending = error?.projectMediaWaitExpired;
-                    if(!pending) attempt.count = Math.min(7, attempt.count + 1);
-                    attempt.due = error?.permanent ? Infinity : Date.now() + (
-                        pending ? (attempt.taskId ? 4000 : 250) : Math.min(60000, 1000 * 2 ** (attempt.count - 1)));
-                    attempt.reason = String(error?.message || tr('smart.mediaArchiveFailed'));
-                    return null;
                 }
+                attempt.changed = false;
+                if(attempt.imported) attempts.delete(key);
+                return attempt.imported || null;
             })();
             operations.set(key, operation);
         }
@@ -7786,19 +7807,28 @@ function showProjectMediaSaveState(){
 }
 function scheduleProjectMediaRetry(state){
     clearTimeout(state.mediaRetryTimer);
-    const due = Math.min(Infinity, ...[...(state.mediaAttempts || [])].map(([,value]) => value.due));
-    if(!Number.isFinite(due) || canvasProjectGone) return;
+    // A real edit/save will re-scan the current references before another request
+    // can start for a deleted or replaced source.
+    if(canvasProjectGone || canvasSyncInFlight || contentDirty) return;
+    const ready = [...(state.mediaAttempts || [])].filter(([,attempt]) => attempt.item && !attempt.pending);
+    const due = Math.min(Infinity, ...ready.map(([,attempt]) => attempt.changed ? 0 : attempt.due));
+    if(!Number.isFinite(due)) return;
     state.mediaRetryTimer = setTimeout(() => {
-        if(smartCanvasPendingState() !== state || canvasProjectGone) return;
-        if(canvasSyncInFlight){ scheduleProjectMediaRetryAfterFlight(state); return; }
-        contentDirty = true;
-        void saveCanvas({automatic:true});
+        if(smartCanvasPendingState() !== state || canvasProjectGone || canvasSyncInFlight || contentDirty) return;
+        let changed = false;
+        for(const [key,attempt] of state.mediaAttempts){
+            if(!attempt.item || attempt.pending) continue;
+            changed ||= Boolean(attempt.changed);
+            if(!attempt.imported && attempt.due <= Date.now()) startProjectMediaSaveAttempt(state, key, attempt);
+        }
+        if(changed){
+            contentDirty = true;
+            void saveCanvas({automatic:true});
+        } else {
+            // An in-flight retry must not hold up other sources with later due dates.
+            scheduleProjectMediaRetry(state);
+        }
     }, Math.max(100, due - Date.now()));
-}
-function scheduleProjectMediaRetryAfterFlight(state){
-    state.mediaRetryTimer = setTimeout(() => {
-        if(smartCanvasPendingState() === state) scheduleProjectMediaRetry(state);
-    }, 250);
 }
 async function saveCoreCanvasIncrementally(storageCanvas){
     // Freeze intent, server shadow and journal seq before the first await: archival can overlap edits and server updates.
@@ -7966,7 +7996,6 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
                 debouncedSaveTimer = null;
                 if(result.hasLateChanges) markContentDirty();
                 showProjectMediaSaveState();
-                scheduleProjectMediaRetry(smartCanvasPendingState());
             } else {
                 const hasLateDurableChanges = result?.saved && hasDurableCanvasChanges();
                 if(result?.saved && !result.hasLateChanges && !hasLateDurableChanges) markAutosaveSaved();
@@ -7978,6 +8007,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
             markContentDirty();
         } finally {
             canvasSyncInFlight = false;
+            scheduleProjectMediaRetry(smartCanvasPendingState());
             // 保存期间到达的 canvas_updated 广播被 in-flight 跳过且确实比本地新时，
             // 补偿一次远程合并，避免对方在保存窗口内的更新丢失（配合 meta poll 兜底）。
             if(pendingRemoteUpdatedAt && pendingRemoteUpdatedAt > Number(canvas?.updated_at || 0)){
