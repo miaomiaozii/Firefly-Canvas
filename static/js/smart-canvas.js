@@ -8103,7 +8103,8 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
     }
 }
 function flushPendingCanvasSaveOnExit(){
-    // Hidden tabs and synthetic recovery signals are best effort, not a durable exit acknowledgement.
+    // Skip the 3s debounce while the document is live. Hidden tabs and synthetic
+    // recovery signals are best effort, not a durable exit acknowledgement.
     if(!canvas || canvas.format !== 'firefly-canvas-v1' || !canvasId) return;
     if(canvasSyncInFlight) return;
     if(!contentDirty && !hasDurableCanvasChanges()) return;
@@ -16317,6 +16318,7 @@ async function deleteCanvasNodeSelection(ids){
     const source = canvasId;
     const targets = ids.map(id => canvasState.nodes.find(node => node.id === id)).filter(Boolean);
     if(!targets.length) return;
+    // #65: If any selected node is generating, cancel its task before deleting the selection.
     if(targets.some(smartNodeInFlight)){
         toast(tr('smart.nodeDeleteBusy'));
         return;
@@ -16350,7 +16352,9 @@ function ungroupNode(groupId, {deferCommit=false}={}){
             const pad = SMART_GROUP_LAYOUT.PADDING;
             const gap = SINGLE_IMAGE_LAYOUT.UNGROUP_GAP;
             const count = groupImages.length;
+            // The batch thumbnail grid owns the column count, including after ungrouping.
             const cols = getBatchThumbGridSize(count).cols;
+            // Restore each image's aspect ratio at the 136px reference width.
             const sizes = groupImages.map(img => {
                 const layoutSize = mediaLayoutSize(img);
                 const aspect = layoutSize.width > 0 && layoutSize.height > 0
@@ -16358,6 +16362,7 @@ function ungroupNode(groupId, {deferCommit=false}={}){
                     : BATCH_THUMB.ASPECT;
                 return getUngroupedImageSize(aspect);
             });
+            // Use the widest column cell and tallest row cell as steps so mixed ratios stay aligned.
             const colWidths = new Array(cols).fill(0);
             const rowsCount = Math.ceil(count / cols);
             const rowHeights = new Array(rowsCount).fill(0);
@@ -18771,10 +18776,10 @@ shell?.addEventListener('pointerdown', () => {
 window.addEventListener('beforeunload', event => {
     if(!event || canvas?.format !== 'firefly-canvas-v1' || !canvasLoadReady || canvasProjectGone) return;
     const {journal, conflicts} = smartCanvasPendingState();
-    // A newer edit can equal the old shadow but still need to undo an in-flight write.
-    if(!hasDurableCanvasChanges() && !(journal.hasPending() && (canvasSyncInFlight || conflicts?.length))) return;
-    if(smartChatDockExitConsent?.projectId === canvasId
-        && smartChatDockExitConsent.snapshot === JSON.stringify(durableSnapshotForCanvas(canvasForStorage()))) return;
+    // A normalized view can differ from disk indefinitely. Only local intent
+    // needs protection, including deferred media and edits after a save checkpoint.
+    if(!journal.hasPending() && !conflicts?.length) return;
+    if(matchesSmartChatDockExitConsent(smartChatDockExitConsent)) return;
     // Unload cannot wait for import, an authoritative PATCH acknowledgement or a conflict merge.
     event.preventDefault();
     event.returnValue = true;
@@ -18831,6 +18836,14 @@ const smartChatDockButton = document.getElementById('smartChatDockOpen');
 const smartChatDockHelp = document.getElementById('smartChatDockHelp');
 let smartChatDockBusy = false;
 let smartChatDockExitConsent = null;
+function matchesSmartChatDockExitConsent(consent){
+    if(!consent) return false;
+    const state = smartCanvasPendingState();
+    // Consent covers this partial save's media, never a later edit or conflict.
+    if(state !== consent.state || state.conflicts?.length || state.journal.checkpoint().seq !== consent.seq) return false;
+    const media = newUnsavedProjectMedia().sort();
+    return media.length === consent.media.length && media.every((key, i) => key === consent.media[i]);
+}
 function confirmSmartChatDockUnsaved(count){
     const dialog = document.getElementById('smartChatDockUnsaved');
     if(!dialog) return Promise.resolve(false);
@@ -18852,12 +18865,15 @@ async function openSmartChatDock(){
             // The shell fetches the project afresh; do not replace a tab whose edits could not be saved.
             const projectId = canvasId;
             if(!await saveProjectCanvasUntilSettled({retryMedia:true, allowPartial:true}) || canvasId !== projectId) return;
-            const pending = newUnsavedProjectMedia();
-            const snapshot = JSON.stringify(durableSnapshotForCanvas(canvasForStorage()));
-            if(pending.length && !await confirmSmartChatDockUnsaved(pending.length)) return;
-            if(canvasId !== projectId || (pending.length
-                && snapshot !== JSON.stringify(durableSnapshotForCanvas(canvasForStorage())))) return;
-            if(pending.length) smartChatDockExitConsent = {projectId, snapshot};
+            const state = smartCanvasPendingState();
+            if(state.conflicts?.length) return;
+            if(state.journal.hasPending()){
+                const media = newUnsavedProjectMedia().sort();
+                const consent = {state, seq:state.journal.checkpoint().seq, media};
+                if(!media.length || !await confirmSmartChatDockUnsaved(media.length)) return;
+                if(!matchesSmartChatDockExitConsent(consent)) return;
+                smartChatDockExitConsent = consent;
+            }
             try {
                 if(await client.openDirect()) return;
             } finally { smartChatDockExitConsent = null; }

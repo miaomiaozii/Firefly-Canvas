@@ -101,36 +101,105 @@ test('#546: dropping a port onto blank canvas undoes and redoes the node and edg
     assert.deepEqual(editGraph(e),after);
 });
 
-test('#546: beforeunload protects edited content but not saved content or viewport state',()=>{
-    const e=editor([original()]);
+function installExitWarning(e){
     e.ctx.smartChatDockExitConsent=null;
-    e.ctx.refreshPersistedDurableSnapshot(e.ctx.canvasForStorage());
     const listener=source.match(/^window\.addEventListener\('beforeunload',[\s\S]*?(?=^window\.addEventListener\('online',)/m)[0];
     let beforeunload;
     e.ctx.window.addEventListener=(type,handler)=>{ if(type==='beforeunload') beforeunload=handler; };
     evaluate(e.ctx,listener);
-    const warn=()=>{
-        const result={defaultPrevented:false, preventDefault(){ this.defaultPrevented=true; }};
-        beforeunload(result);
-        return result.defaultPrevented;
+    return ()=>{
+        const event={defaultPrevented:false, preventDefault(){ this.defaultPrevented=true; }};
+        beforeunload(event);
+        assert.equal(Boolean(event.returnValue),event.defaultPrevented);
+        return event.defaultPrevented;
     };
-    assert.equal(warn(),false);
+}
+
+test('#546: exit follows local intent, not a normalized server/view mismatch',()=>{
+    const e=editor([{...original(),w:313,curated:undefined,runPromptRefs:[]}]);
+    e.ctx.refreshPersistedDurableSnapshot(e.ctx.canvasForStorage());
+    const warn=installExitWarning(e);
+    Object.assign(e.node(),{w:436,curated:true});
+    delete e.node().runPromptRefs;
+    e.ctx.settleSmartCanvasPendingView();
+    assert.equal(e.ctx.hasDurableCanvasChanges(),true,'persisted snapshot stays different');
+    assert.equal(warn(),false,'load-time normalization has no local intent');
     e.ctx.viewport={x:150,y:30,scale:2};
     assert.equal(warn(),false);
+    const {journal}=e.ctx.smartCanvasPendingState();
     e.node().text='first edit';
     e.ctx.scheduleSave();
     assert.equal(warn(),true,'debounced project edit');
-    evaluate(e.ctx,'smartChatDockExitConsent={projectId:canvasId,snapshot:JSON.stringify(durableSnapshotForCanvas(canvasForStorage()))}');
-    assert.equal(warn(),false,'explicit leave consent covers the acknowledged snapshot');
-    e.node().text='new edit after consent';
-    assert.equal(warn(),true,'consent cannot cover subsequent edits');
-    e.ctx.smartChatDockExitConsent=null;
+    const sent=journal.checkpoint();
     e.ctx.canvasSyncInFlight=true;
     e.node().text='keep';
     e.ctx.scheduleSave();
-    assert.equal(warn(),true,'compensating edit may still need saving after an older acknowledgement');
+    journal.acknowledge(sent);
     e.ctx.canvasSyncInFlight=false;
-    assert.equal(warn(),false,'last edit equals committed data and there is no request in flight');
+    assert.equal(warn(),true,'an older acknowledgement cannot cover a compensating edit');
+    journal.acknowledge(journal.checkpoint());
+    assert.equal(warn(),false,'confirmed local intent is gone even if the raw view still differs');
+});
+
+test('#546: exit protects conflicts and new media held by the journal',()=>{
+    const e=editor([original()]);
+    const warn=installExitWarning(e);
+    const state=e.ctx.smartCanvasPendingState();
+    e.ctx.refreshPersistedDurableSnapshot(e.ctx.canvasForStorage());
+    state.conflicts=[{message:'ambiguous edge'}];
+    assert.equal(warn(),true);
+    state.conflicts=[];
+    e.node().images=[{url:'/outputs/new-local.png'}];
+    e.ctx.scheduleSave();
+    assert.equal(warn(),true,'new media has not been archived');
+    const [entry]=state.journal.entries();
+    state.journal.acknowledge(state.journal.checkpoint(),entry.delta);
+    assert.equal(warn(),true,'a partial save has not acknowledged deferred media');
+    e.node().images=[{asset_id:'saved'}];
+    state.journal.acknowledge(state.journal.checkpoint());
+    assert.equal(warn(),false,'archived media no longer needs leave protection');
+});
+
+test('#546: Dock leave consent covers only the confirmed media and journal checkpoint',async()=>{
+    const e=editor([original()]);
+    const warn=installExitWarning(e);
+    e.ctx.window.top=e.ctx.window;
+    e.ctx.smartChatDockBusy=false;
+    e.ctx.saveProjectCanvasUntilSettled=async()=>true;
+    let opens=0;
+    e.ctx.window.FireflyChatDockClient={
+        hello:async()=>({supported:true}),
+        openDirect:async()=>{
+            opens++;
+            assert.equal(warn(),false,'the same media does not trigger a second dialog');
+            e.node().text='edit during extension handoff';
+            e.ctx.scheduleSave();
+            assert.equal(warn(),true,'an edit during the handoff needs its own protection');
+            return true;
+        },
+    };
+    e.node().images=[{url:'/outputs/pending.png'}];
+    e.ctx.scheduleSave();
+    e.ctx.confirmSmartChatDockUnsaved=async count=>{
+        assert.equal(count,1);
+        e.node().text='edit while deciding';
+        e.ctx.scheduleSave();
+        return true;
+    };
+    await e.ctx.openSmartChatDock();
+    assert.equal(opens,0,'consent cannot cover an edit made while the dialog was open');
+    const state=e.ctx.smartCanvasPendingState();
+    const [deferred]=state.journal.entries();
+    state.journal.acknowledge(state.journal.checkpoint(),deferred.delta);
+    e.ctx.confirmSmartChatDockUnsaved=async count=>{
+        assert.equal(count,1);
+        e.node().w=436;
+        e.ctx.settleSmartCanvasPendingView();
+        return true;
+    };
+    await e.ctx.openSmartChatDock();
+    assert.equal(opens,1,'unrelated normalization does not invalidate current consent');
+    assert.equal(warn(),true,'leaving the extension handoff clears consent');
 });
 
 test('generic clone preserves source ownership for automatic callers',()=>{

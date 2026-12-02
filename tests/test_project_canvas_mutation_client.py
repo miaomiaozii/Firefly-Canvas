@@ -206,8 +206,10 @@ for (const lateEdit of [false, true]) {
   const {ctx, harness} = createCanvasContext();
   loadModules(ctx, ['canvas-node-types.js', 'canvas-core.js', 'project-canvas-mutations.js',
     'canvas-connections.js', 'canvas-media-history.js', 'canvas-undo.js']);
-  vm.runInContext(['canvas-generation-tasks.js', 'canvas-agent-tui.js', 'smart-canvas.js']
-    .map(declarations).join('\n'), ctx);
+  const source = readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8');
+  const mediaFields = source.match(/^const PROJECT_MEDIA_FIELDS = new Set\([\s\S]*?\);/m)[0];
+  vm.runInContext([mediaFields, ...['canvas-generation-tasks.js', 'canvas-agent-tui.js', 'smart-canvas.js']
+    .map(declarations)].join('\n'), ctx);
   Object.assign(ctx, {
     canvasState:{nodes:[], selectedId:'prompt', selectedIds:[], selectedImage:{},
       annotations:[], projectMediaLibrary:{items:[]}},

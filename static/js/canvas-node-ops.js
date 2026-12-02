@@ -299,7 +299,8 @@ function deleteNode(id, {deferCommit=false}={}){
         canvasCore.render();
         canvasCore.scheduleSave();
     }
-    // #146: 归档延至撤销窗口结束，避免撤销后的媒体引用失效。
+    // #74 (D1): Unreferenced media moves to the recoverable trash. #146: wait
+    // until the undo window closes so restored nodes retain their media.
     scheduleMediaArchive(removedNodes.flatMap(node => node.images || []));
 }
 
