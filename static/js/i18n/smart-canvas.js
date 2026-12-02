@@ -376,6 +376,7 @@
         "smart.previewZoomIn": { zh: "放大图片", en: "Zoom in" },
         "smart.previewZoomReset": { zh: "复位图片", en: "Reset image" },
         "smart.run": { zh: "运行", en: "Run" },
+        "smart.runSubmitting": { zh: "正在提交", en: "Submitting…" },
         "smart.modePreview": { zh: "预览", en: "Preview" },
         "smart.previewImage": { zh: "预览图片", en: "Preview" },
         "smart.previewHint": { zh: "滚轮缩放，拖动查看，右下角可拉动对比原图", en: "Scroll to zoom, drag to pan. Use the bottom-right control to compare with source." },

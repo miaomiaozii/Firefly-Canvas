@@ -454,6 +454,82 @@ for (const scenario of [
     }
 });
 
+test('#560: Run admission is per node and releases before provider completion', async () => {
+    const nodes = [{id:'a', images:[]}, {id:'b', images:[]}];
+    const {ctx, harness} = loadGenerationTasksModule({nodes});
+    const source = readFileSync('static/js/smart-canvas.js', 'utf8');
+    evaluate(ctx, source.slice(source.indexOf('async function runGeneration(){'), source.indexOf('function updateSelectionBox(')));
+    let selected = nodes[0];
+    let time = 0;
+    const admissions = [];
+    const completions = [];
+    const messages = [];
+    Object.assign(ctx, {
+        selectedNode:()=>selected, buildPromptRequest:()=>({prompt:'test', displayPrompt:'test', refs:[]}),
+        smartNodeInFlight:()=>true, smartNodeAllowsOverlappingRun:()=>true,
+        cloneSmartSettings:value=>({...value}), smartSettingsForNode:()=>({engine:'api', apiKind:'image', provider_id:'p1', count:1}),
+        smartRunNeedsPrompt:()=>true, smartRunSnapshot:()=>({}), snapshotRunMeta:()=>({}),
+        rememberRecentSmartSettings:()=>{}, isSmartGroupNode:()=>false, smartImageUsesWorkflowInput:()=>false,
+        usesServerImageReferences:()=>false, smartLoopContext:null, pushUndo:()=>{}, pendingBoxSize:()=>({w:100, h:100}),
+        attachRunMeta:()=>{}, coolNodeRunningState:()=>{}, syncRunButtonState:()=>{}, liveNode:node=>node,
+        smartRecoverableImageTask:()=>false, clearPromptInput:()=>{}, addSmartGenerationHistory:()=>{},
+        toast:message=>messages.push(message),
+        __submit:(_prompt, _refs, _settings, node, {pendingHistoryId})=>new Promise((resolve,reject)=>admissions.push({id:node.id, pendingHistoryId, resolve, reject})),
+        __poll:node=>new Promise(resolve=>completions.push({id:node.id, resolve})),
+    });
+    ctx.performance.now = () => time;
+    evaluate(ctx, 'runApiGeneration = __submit; resumeSmartPendingNode = __poll;');
+    const click = globalFunction(ctx, 'runGeneration');
+    const a = click();
+    await tick();
+    time = 700;
+    const duplicate = click();
+    await tick();
+    selected = nodes[1];
+    const b = click();
+    await tick();
+    assert.deepEqual(admissions.map(entry=>entry.id), ['a', 'b']);
+    assert.equal(harness.pendingHistoryLogs.length, 2);
+    assert.deepEqual(messages, ['smart.runSubmitting']);
+    admissions[0].resolve({taskIds:['a-first'], count:1});
+    admissions[1].resolve({taskIds:['b-first'], count:1});
+    await tick();
+    assert.deepEqual(completions.map(entry=>entry.id), ['a', 'b']);
+    time = 1299;
+    await click();
+    assert.equal(admissions.length, 2, 'fast acceptance must not end the 600 ms cooldown early');
+    time = 1300;
+    const overlap = click();
+    await tick();
+    assert.deepEqual(admissions.map(entry=>entry.id), ['a', 'b', 'b'], 'admitted work still polling does not own the Run lock');
+    admissions[2].resolve({taskIds:['b-second'], count:1});
+    await tick();
+    assert.deepEqual(Array.from(nodes[1].pendingTasks, task=>task.taskId), ['b-first', 'b-second']);
+    nodes.forEach(node=>{ node.images = [{url:'/done.png'}]; });
+    completions.forEach(entry=>entry.resolve({succeeded:true}));
+    await Promise.all([a, b, duplicate, overlap]);
+
+    selected = nodes[0];
+    const deferred = click();
+    await tick();
+    selected.generationSubmissions = [{idempotencyKey:'saved-intent', pendingHistoryId:admissions[3].pendingHistoryId}];
+    admissions[3].reject(Object.assign(new Error('waiting for save'), {smartSavePendingResume:true}));
+    await deferred;
+    time = 2100;
+    assert.equal(globalFunction(ctx, 'runSubmissionIsBusy')(selected), true);
+    await click();
+    assert.equal(admissions.length, 4, 'a saved replay still owns the unresolved admission');
+    selected.generationSubmissions = [{idempotencyKey:'another-intent', pendingHistoryId:'other'}];
+    const afterReplay = click();
+    await tick();
+    assert.equal(admissions.length, 5, 'a different replay marker does not prolong the completed admission');
+    admissions[4].resolve({taskIds:['a-second'], count:1});
+    await tick();
+    selected.images = [{url:'/done.png'}];
+    completions.at(-1).resolve({succeeded:true});
+    await afterReplay;
+});
+
 test('foreground resolution cannot write a pending run after the live graph changes', async () => {
     const node = {id:'live', images:[{url:'/original.png'}]};
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
@@ -466,7 +542,7 @@ test('foreground resolution cannot write a pending run after the live graph chan
     Object.assign(ctx, {
         selectedNode:()=>node, smartNodeInFlight:()=>false, isSmartLayoutFrame:()=>false,
         smartSettingsForNode:()=>({engine:'api', apiKind:'image', provider_id:'p1'}), isApiLikeEngine:e=>e === 'api',
-        promptInput:{innerHTML:'initial prompt'}, smartLoopContext:null,
+        promptInput:{innerHTML:'initial prompt'}, smartLoopContext:null, syncRunButtonState:()=>{},
         toast:message=>messages.push(message),
         buildPromptRequest:()=>assert.fail('project image must use server refs'),
         pushUndo:()=>assert.fail('stale resolution cannot write pending state')

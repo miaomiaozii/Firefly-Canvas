@@ -272,7 +272,6 @@ let zoomPreviewState = null;
 let runTimerInterval = null;
 const smartCascadeRuns = new Map();
 let smartLoopContext = null;
-let runBtnCooldownToken = 0;
 let smartRhRandomValues = {};
 let lastImagePasteAt = 0;
 let lastNodePasteAt = 0;
@@ -5308,6 +5307,14 @@ function syncRunButtonState(node=selectedNode()){
     const missingPrompt = runnable && !buildPromptRequestForNode(node, null).prompt.trim() && smartRunNeedsPrompt(runSettings);
     const projectVideo = canvas?.format === 'firefly-canvas-v1' && runSettings?.apiKind === 'video' && isApiLikeEngine(runSettings.engine);
     const flightLocked = !projectVideo && smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node);
+    const label = runBtn.querySelector?.('[data-run-label]');
+    if(label){
+        const key = runSubmissionIsBusy(node) ? 'smart.runSubmitting' : 'smart.run';
+        if(label.dataset.i18n !== key){
+            label.dataset.i18n = key;
+            label.textContent = tr(key);
+        }
+    }
     runBtn.disabled = !runnable || flightLocked || smartCascadeIsLoopRunning(node?.id) || missingPrompt || Boolean(selectionError);
     if(selectionError || missingPrompt) runBtn.title = selectionError || tr('smart.toastNeedPrompt');
     else runBtn.removeAttribute('title');
@@ -10075,7 +10082,9 @@ function nodeBodyHtml(node, layout, recoveries=[]){
     if(node.type === NODE_TYPE_LOCAL_EDIT) return localEditBodyHtml(node);
     const imgs = (node.images || []).map(imageForDisplay);
     const videoFailure = projectVideoFailure(node.id);
-    const videoCard = videoFailure?.status === 'failed' ? projectVideoFailureHtml(node, videoFailure) : '';
+    const showVideoFailure = videoFailure?.status === 'failed' && (!smartNodeHasDisplayResult(node)
+        || videoFailure.can_recover === true || videoFailure.code === 'video_registration_unsent');
+    const videoCard = showVideoFailure ? projectVideoFailureHtml(node, videoFailure) : '';
     const recoveryOverlay = videoCard + (recoveries.length ? projectImageRecoveryActionsHtml(node, recoveries, true) : '');
     if(videoCard && !imgs.length && !node.pending) return recoveryOverlay;
     const retrievalBody = window.canvasResultRetrieval?.nodeHtml(node, layout, (source, index, style) => {
@@ -11209,6 +11218,7 @@ function bindLoopNodeControls(el, node){
         };
     });
     el.querySelectorAll('[data-loop-run]').forEach(btn => {
+        btn.onkeydown = suppressRepeatedRunKey;
         btn.onclick = e => {
             e.preventDefault();
             e.stopPropagation();
@@ -12368,11 +12378,15 @@ function bindNodeEvents(){
             list.addEventListener('mousedown', event => event.stopPropagation());
             list.addEventListener('click', event => event.stopPropagation());
         });
-        el.querySelector('[data-project-video-retry]')?.addEventListener('click', event => {
-            event.stopPropagation();
-            if(selectedNode()?.id !== id) focusAndSelectNode(id);
-            if(selectedNode()?.id === id) void runGeneration();
-        });
+        const videoRetry = el.querySelector('[data-project-video-retry]');
+        if(videoRetry){
+            videoRetry.onkeydown = suppressRepeatedRunKey;
+            videoRetry.onclick = event => {
+                event.stopPropagation();
+                if(selectedNode()?.id !== id) focusAndSelectNode(id);
+                if(selectedNode()?.id === id) void runGeneration();
+            };
+        }
         el.querySelectorAll('[data-project-video-receipt]').forEach(btn => {
             btn.addEventListener('mousedown', event => event.stopPropagation());
             btn.addEventListener('click', event => {
@@ -15832,17 +15846,68 @@ async function runGeneration(){
         if(projectVideo) toast(tr('smart.projectVideoAlreadyRunning'));
         return;
     }
-    const selectionError = imageGenerationSelectionError(runSettings);
-    if(selectionError){ toast(selectionError); return; }
-    runGeneration.preparing ??= new Set();
-    const key = JSON.stringify([canvas.project_id || canvas.project || canvasId, node.id]);
-    if(runGeneration.preparing.has(key) || (projectVideo && (resumeSavedProjectVideo.inFlight?.has(key)
-        || hasSmartPendingActionResume('video', node.id)
-        || node.pendingActionResumes?.some(record => record?.kind === 'video')))){
-        if(projectVideo) toast(tr('smart.projectVideoAlreadyRunning'));
+    const key = runSubmissionKey(node);
+    if(runSubmissionIsBusy(node)){
+        toast(tr(projectVideo ? 'smart.projectVideoAlreadyRunning' : 'smart.runSubmitting'));
         return;
     }
-    runGeneration.preparing.add(key);
+    if(projectVideo && (resumeSavedProjectVideo.inFlight?.has(key) || hasSmartPendingActionResume('video', node.id)
+        || node.pendingActionResumes?.some(record => record?.kind === 'video'))){
+        toast(tr('smart.projectVideoAlreadyRunning'));
+        return;
+    }
+    const selectionError = imageGenerationSelectionError(runSettings);
+    if(selectionError){ toast(selectionError); return; }
+    const submissions = runGeneration.submissions ??= new Map();
+    const submission = {until:performance.now() + 600, waiting:true};
+    submissions.set(key, submission);
+    const releaseSubmission = () => {
+        if(!submission.waiting) return;
+        submission.waiting = false;
+        const clear = () => {
+            if(submissions.get(key) !== submission) return;
+            if(!submission.deferred) submissions.delete(key);
+            syncRunButtonState();
+        };
+        const delay = submission.until - performance.now();
+        if(delay > 0) setTimeout(clear, Math.ceil(delay));
+        else clear();
+    };
+    try {
+        syncRunButtonState();
+        await submitGeneration(node, runSettings, projectVideo, releaseSubmission, (resultNodeId, historyId) => {
+            submission.deferred = {resultNodeId, historyId};
+        });
+    } finally {
+        releaseSubmission();
+    }
+}
+
+function runSubmissionKey(node){
+    return JSON.stringify([canvas?.project_id || canvas?.project || canvasId, node.id]);
+}
+
+function runSubmissionIsBusy(node){
+    if(!node) return false;
+    const key = runSubmissionKey(node);
+    const submissions = runGeneration.submissions;
+    const submission = submissions?.get(key);
+    if(!submission) return false;
+    if(submission.waiting || performance.now() < submission.until) return true;
+    if(submission.deferred){
+        const {resultNodeId, historyId} = submission.deferred;
+        const target = canvasState.nodes.find(item => item.id === resultNodeId);
+        if(smartGenerationSubmissions(target).some(marker => marker.pendingHistoryId === historyId)) return true;
+    }
+    submissions.delete(key);
+    return false;
+}
+
+function suppressRepeatedRunKey(event){
+    if(event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+}
+
+async function submitGeneration(node, runSettings, projectVideo, releaseSubmission, holdSubmissionForReplay){
     let request;
     const settingsAtClick = JSON.stringify(runSettings);
     const server = usesServerImageReferences(runSettings);
@@ -15883,8 +15948,6 @@ async function runGeneration(){
     } catch(error){
         toast(error?.message || tr('smart.errRunFailed'));
         return;
-    } finally {
-        runGeneration.preparing.delete(key);
     }
     node = liveNode(node);
     if(smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node)) return;
@@ -16021,6 +16084,7 @@ async function runGeneration(){
                     scheduleSave();
                     await saveCanvas();
                 }
+                releaseSubmission();
                 const outcome = await resumeSmartPendingNode(pendingNode, {run:runLog, runLogStart, taskIds});
                 const completedVideoNode = liveNode(pendingNode);
                 const cancelled = outcome?.cancelled && !outcome.succeeded && !outcome.failure;
@@ -16088,6 +16152,8 @@ async function runGeneration(){
                 scheduleSave();
                 await saveCanvas();
             }
+            // The receipt, not the provider's result, ends this click's submission lock.
+            releaseSubmission();
             const outcome = await resumeSmartPendingNode(pendingNode, {run:runLog, runLogStart, taskIds});
             const completedImageNode = liveNode(pendingNode);
             const cancelled = outcome?.cancelled && !outcome.succeeded && !outcome.failure;
@@ -16120,6 +16186,7 @@ async function runGeneration(){
         settings = previousSettings;
         if(e?.smartSavePendingResume){
             // #189：保存未确认不等于提交失败，保留待提交态供落盘后自动重放。
+            holdSubmissionForReplay(pendingNode.id, pendingHistoryId);
             pendingNode.running = false;
             pendingNode.pending = Math.max(1, Number(pendingNode.pending || 0), smartGenerationSubmissions(pendingNode).length);
             scheduleSave();
@@ -16127,6 +16194,7 @@ async function runGeneration(){
             return;
         }
         if(e?.smartSubmissionUnknown){
+            holdSubmissionForReplay(pendingNode.id, pendingHistoryId);
             pendingNode.running = false;
             pendingNode.pending = Math.max(1, Number(pendingNode.pending || 0), smartGenerationSubmissions(pendingNode).length);
             scheduleSave();
@@ -17701,6 +17769,7 @@ if(composerFlowBtn) composerFlowBtn.onclick = event => {
     if(composerPromptView.mode === 'flow') exitPromptFlow();
     else enterPromptFlow(composerPromptView.mode);
 };
+runBtn.onkeydown = suppressRepeatedRunKey;
 runBtn.onclick = runGeneration;
 fileInput.onchange = () => {
     const groupPoint = pendingGroupUploadPoint;
