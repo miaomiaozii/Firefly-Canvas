@@ -2924,6 +2924,98 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     logger.warning("Local edit recovery failed for %s (%s)", project_id, type(exc).__name__)
         return recovered
 
+    @staticmethod
+    def _image_submission_history_key(record: Any) -> str:
+        if (isinstance(record, dict) and record.get("type") == "online-image"
+                and (record.get("task_id") or record.get("taskId")) and record.get("result_node_id")):
+            return str(record.get("idempotency_key") or "").strip()
+        return ""
+
+    def _image_submission_receipt_keys(
+        self, project_id: str, node_id: str, tasks: Any, *, task_id: str = "",
+    ) -> set[str]:
+        keys = {
+            str(task.get("idempotencyKey") or "").strip()
+            for task in (tasks if isinstance(tasks, list) else [])
+            if isinstance(task, dict) and task.get("kind") in (None, "image")
+            and (receipt_id := str(task.get("taskId") or task.get("task_id") or ""))
+            and (not task_id or receipt_id == task_id)
+        }
+        for record in self._histories.get(project_id, []):
+            if not (key := self._image_submission_history_key(record)) or record["result_node_id"] != node_id:
+                continue
+            if task_id:
+                if str(record.get("task_id") or record.get("taskId")) != task_id:
+                    continue
+            elif record.get("status") not in ("succeeded", "failed", "timeout", "cancelled", "original_deleted"):
+                continue
+            keys.add(key)
+        keys.discard("")
+        return keys
+
+    @staticmethod
+    def _drop_receipted_image_submissions(node: Dict[str, Any], keys: set[str]) -> bool:
+        submissions = node.get("generationSubmissions")
+        if not keys or not isinstance(submissions, list):
+            return False
+        remaining = [entry for entry in submissions if not (
+            isinstance(entry, dict) and str(entry.get("idempotencyKey") or "").strip() in keys
+        )]
+        if len(remaining) == len(submissions):
+            return False
+        if remaining:
+            node["generationSubmissions"] = remaining
+        else:
+            node.pop("generationSubmissions", None)
+        return True
+
+    @staticmethod
+    def _settle_retired_image_submissions(node: Dict[str, Any]) -> None:
+        if node.get("pendingTasks"):
+            return
+        node["pending"] = len(node.get("generationSubmissions") or [])
+        if not node["pending"]:
+            # A stale node can carry busy flags even after its last marker is gone.
+            node["running"] = False
+            node.pop("queued", None)
+
+    def retire_image_generation_submission(
+        self, project_id: str, result_node_id: str, idempotency_key: str, task_id: str,
+    ) -> Dict[str, Any]:
+        project_id = _clean_project_id(project_id)
+        node_id = str(result_node_id or "").strip()
+        key = str(idempotency_key or "").strip()
+        task_id = str(task_id or "").strip()
+        with self._lock:
+            canvas = self.open_project(project_id)["canvas"]
+            node = next((item for item in canvas.get("nodes") or [] if item.get("id") == node_id), None)
+            if node is None or not key or not task_id or not node.get("generationSubmissions"):
+                return canvas
+            if key not in self._image_submission_receipt_keys(project_id, node_id, node.get("pendingTasks"), task_id=task_id):
+                return canvas
+            if not self._drop_receipted_image_submissions(node, {key}):
+                return canvas
+            self._settle_retired_image_submissions(node)
+            canvas.pop("history", None)
+            canvas.pop("_recovery", None)
+            previous = self._canvases[project_id]
+            replaced = False
+
+            def canvas_replaced():
+                nonlocal replaced
+                replaced = True
+
+            result = self._commit_generation_canvas(project_id, canvas)
+            try:
+                self.flush(project_id, _on_canvas_replaced=canvas_replaced)
+            except BaseException:
+                # A retry must not acknowledge a cleanup that never reached disk.
+                if not replaced:
+                    self._canvases[project_id] = previous
+                    self._schedule_snapshot(project_id)
+                raise
+            return result
+
     def begin_media_generation(
         self,
         project_id: str,
@@ -2960,6 +3052,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             tasks = [item for item in existing_tasks if str(item.get("taskId") or "") != task_id]
             tasks.append(task)
             node["pendingTasks"] = tasks
+            if media_kind == "image" and (key := str(task.get("idempotencyKey") or "").strip()):
+                self._drop_receipted_image_submissions(node, {key})
             node["pending"] = max(len(tasks), sum(max(1, int(item.get("count") or 1)) for item in tasks))
             node["running"] = False
             node.pop("queued", None)
@@ -2984,7 +3078,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         task_record: Dict[str, Any],
         *,
         base_revision: int,
-        matches_loop_intent: Callable[[Dict[str, Any], Dict[str, Any]], bool] | None = None,
+        matches_loop_intent: Callable[[Dict[str, Any], Dict[str, Any]], bool | None] | None = None,
     ) -> Dict[str, Any]:
         if matches_loop_intent is not None:
             with self._lock:
@@ -2994,13 +3088,19 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     raise RevisionConflict(opened)
                 try:
                     _, catalog = self.image_reference_snapshot(project_id, include_canvas=False)
-                    if not matches_loop_intent(opened, catalog):
+                    match = matches_loop_intent(opened, catalog)
+                    # An unprovable intent retains ordinary CAS; only a positive proof may cross revisions.
+                    if match is not True and (match is not None or base_revision != revision):
                         raise RevisionConflict(opened)
-                    self.check_image_reference_files(project_id, task_record["referenceAssetIds"])
+                    if match is True:
+                        self.check_image_reference_files(project_id, task_record["referenceAssetIds"])
                 except ProjectStoreError as exc:
                     if isinstance(exc, RevisionConflict):
                         raise
                     raise RevisionConflict(opened) from exc
+                if match is None:
+                    for asset_id in task_record["referenceAssetIds"]:
+                        self.media_record(project_id, asset_id)
                 # #574: accepting proven intent and writing the task must share the CAS lock.
                 return self.begin_media_generation(
                     project_id, result_node_id, task_record, base_revision=revision, media_kind="image",
@@ -4132,11 +4232,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             self.media_record(project_id, asset_id)
                         except ProjectStoreError as exc:
                             raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
-                    # Top-level task_id records are server-owned generation
-                    # terminal markers.  A canvas save may round-trip an
-                    # existing marker, but it may neither invent nor rewrite
-                    # one; otherwise a client could forge success and erase a
-                    # paid active task from pendingTasks/restart recovery.
+                    # Browser history may round-trip a server receipt, not invent or rewrite one.
                     trusted_by_id = {
                         str(item.get("id")): copy.deepcopy(item)
                         for item in history
@@ -4167,8 +4263,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         trusted = trusted_by_id.get(item_id) or trusted_by_task.get(task_id)
                         if trusted is not None:
                             incoming.append(trusted)
-                        elif task_id and (task_id.startswith('agent_img_') or task_id in active_generation_task_ids):
-                            # A browser history save cannot mint a paid Agent replay snapshot.
+                        elif task_id and (task_id.startswith('agent_img_') or task_id in active_generation_task_ids
+                                          or self._image_submission_history_key(item)):
                             continue
                         else:
                             item.pop(AUTO_ARCHIVED_REFS, None)
@@ -4720,6 +4816,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             incoming_type = str(node.get("type") or "")
             server_owned_generation_node = existing_type in {"image", NODE_TYPE_IMAGE} or incoming_type in {"image", NODE_TYPE_IMAGE}
             self._drop_local_edit_markers(node)
+            retired_submissions = False
+            if server_owned_generation_node and node.get("generationSubmissions"):
+                # Only the existing node and stored history can attest a submitted key.
+                receipt_keys = self._image_submission_receipt_keys(
+                    str(canvas.get("project_id") or ""), str(node["id"]), existing_tasks,
+                )
+                retired_submissions = self._drop_receipted_image_submissions(node, receipt_keys)
             incoming_tasks = node.get("pendingTasks")
             if server_owned_generation_node and isinstance(incoming_tasks, list):
                 for task in incoming_tasks:
@@ -4739,13 +4842,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     self.media_record(str(canvas.get("project_id") or ""), asset_id)
                 except ProjectStoreError as exc:
                     raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
-            # The settings/prompt router also supports the persisted legacy type.
+            # Protect legacy Agent nodes too, so changing type twice cannot launder forged bindings.
             agent_node_types = (NODE_TYPE_AGENT, "agent")
             if not trusted_agent_bindings and (existing_type in agent_node_types or incoming_type in agent_node_types):
                 from app.services.agent_node_host_settings import protect_agent_bindings
 
-                # Otherwise changing type twice could launder forged bindings
-                # through the unrestricted non-Agent upsert path.
                 if existing_type in agent_node_types and incoming_type not in agent_node_types:
                     raise InvalidMutation("保存画布时不能更改 Agent 节点的类型")
                 try:
@@ -4796,6 +4897,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             # Carry only the server marker of this incarnation, not one copied by a client from a stale node.
             if isinstance(existing, dict):
                 self._carry_local_edit_markers(existing, node)
+            if retired_submissions:
+                self._settle_retired_image_submissions(node)
             canvas["nodes"] = self._upsert(canvas.get("nodes") or [], node)
         elif operation == "remove_node":
             node_id = str(mutation.get("node_id") or "")

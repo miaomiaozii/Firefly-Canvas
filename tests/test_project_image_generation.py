@@ -1,6 +1,7 @@
 import base64
 import asyncio
 import io
+import json
 import os
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -808,6 +810,125 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertGreater(response.json()['revision'], revision)
         return response.json()['revision']
+
+    def test_574_stale_canvas_patch_cannot_restore_receipted_submission(self):
+        project_id = self.store.create_project('收据取代提交标记')['id']
+        project_url = f'/api/project-library/{project_id}'
+        canvas_url = f'{project_url}/canvas'
+        task_url = f'{project_url}/image-generation-tasks'
+        key = 'browser-marker-receipt'
+        body = {
+            'prompt': 'one paid call', 'provider_id': FAKE_PROVIDER_ID, 'model': 'fake-square',
+            'routing_mode': 'manual', 'n': 1, 'size': '1024x1024', 'aspect_ratio': '1:1',
+            'resolution': '1k', 'result_node_id': 'slot', 'base_revision': 1, 'idempotency_key': key,
+        }
+        marker = {'idempotencyKey': key, 'requestPayload': body}
+        unknown = {'idempotencyKey': 'not-yet-receipted'}
+        stale_node = {'id': 'slot', 'type': 'smart-image', 'pending': 2,
+                      'generationSubmissions': [marker, unknown]}
+        other_node = {'id': 'other', 'type': 'smart-image', 'generationSubmissions': [marker]}
+        stale_upsert = {'op': 'upsert_node', 'node': stale_node}
+        self.loop_image_external_edit(canvas_url, 0, stale_upsert, {'op': 'upsert_node', 'node': other_node})
+
+        def canvas():
+            response = self.client.get(project_url)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()['canvas']
+
+        def node(snapshot, node_id='slot'):
+            return next(item for item in snapshot['nodes'] if item['id'] == node_id)
+
+        canvas_path = self.store_root / project_id / 'canvas.json'
+        entered = threading.Event()
+        released = threading.Event()
+
+        async def blocking_generate(*_args, **_kwargs):
+            entered.set()
+            self.assertTrue(await asyncio.to_thread(released.wait, 15))
+            png = tiny_png_base64()
+            return ({'type': 'b64', 'value': png, 'mime_type': 'image/png'}, {'data': [{'b64_json': png}]})
+
+        adapter = AsyncMock(side_effect=blocking_generate)
+        with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', adapter):
+            submitted = self.client.post(task_url, json=body)
+            self.assertEqual(submitted.status_code, 202, submitted.text)
+            receipt = submitted.json()
+            task_id = receipt['task_id']
+            try:
+                registered = json.loads(canvas_path.read_text(encoding='utf-8'))
+                rejected = self.client.patch(canvas_url, json={'base_revision': 1, 'mutations': [stale_upsert]})
+                self.assertEqual(rejected.status_code, 409, rejected.text)
+                self.assertTrue(entered.wait(5))
+                forged = {'id': 'forged', 'type': 'online-image', 'status': 'succeeded',
+                          'task_id': 'project_img_forged', 'result_node_id': 'slot',
+                          'idempotency_key': unknown['idempotencyKey']}
+                self.loop_image_external_edit(
+                    canvas_url, canvas()['revision'],
+                    {'op': 'set_canvas_meta', 'history': [forged]}, stale_upsert,
+                    {'op': 'upsert_node', 'node': other_node},
+                )
+                pending = canvas()
+                self.assertEqual(node(pending)['generationSubmissions'], [unknown])
+                self.assertNotIn('forged', [row.get('id') for row in pending['history']])
+                self.assertEqual(node(pending, 'other')['generationSubmissions'], [marker])
+                for snapshot in (registered, pending):
+                    self.assertEqual([task['taskId'] for task in node(snapshot)['pendingTasks']], [task_id])
+                    self.assertEqual(node(snapshot)['generationSubmissions'], [unknown])
+                self.assertEqual(receipt['registered_node']['generationSubmissions'], [unknown])
+            finally:
+                released.set()
+                self.assertEqual(self.wait_for_task(task_id)['status'], 'succeeded')
+
+            finished = canvas()
+            self.assertEqual([(row['status'], row['idempotency_key']) for row in finished['history']
+                              if row.get('task_id') == task_id], [('succeeded', key)])
+            self.loop_image_external_edit(canvas_url, finished['revision'], {
+                'op': 'upsert_node',
+                'node': {**node(finished), 'pending': 1, 'running': True, 'queued': True,
+                         'generationSubmissions': [marker]},
+            })
+            reloaded = canvas()
+            self.assertNotIn('generationSubmissions', node(reloaded))
+            self.assertNotIn('pendingTasks', node(reloaded))
+            self.assertEqual(node(reloaded)['pending'], 0)
+            self.assertFalse(node(reloaded)['running'])
+            self.assertFalse(node(reloaded).get('queued'))
+
+            # Recreate the legacy on-disk shape with a real terminal receipt but a leftover marker.
+            self.store.flush(project_id)
+            with main.CANVAS_TASK_LOCK:
+                main.CANVAS_TASKS.pop(task_id, None)
+            for remaining in ([unknown], []):
+                with self.subTest(unknown_marker=bool(remaining)):
+                    legacy_canvas = json.loads(canvas_path.read_text(encoding='utf-8'))
+                    markers = [marker, *remaining]
+                    node(legacy_canvas).update(pending=len(markers), running=True, queued=True, generationSubmissions=markers)
+                    canvas_path.write_text(json.dumps(legacy_canvas), encoding='utf-8')
+                    legacy_store = ProjectStore(self.store_root, snapshot_delay=0)
+                    try:
+                        with patch.object(main, 'FIREFLY_PROJECT_STORE', legacy_store):
+                            mismatch = self.client.post(task_url, json={**body, 'prompt': 'different request'})
+                            self.assertEqual(mismatch.status_code, 409, mismatch.text)
+                            self.assertEqual(node(canvas())['generationSubmissions'], markers)
+                            replay = self.client.post(task_url, json=body)
+                            self.assertEqual(replay.status_code, 202, replay.text)
+                            self.assertEqual(replay.json()['task_id'], task_id)
+                            self.assertEqual(replay.json()['registered_node'].get('generationSubmissions', []), remaining)
+                            again = self.client.post(task_url, json=body)
+                            self.assertEqual(again.status_code, 202, again.text)
+                            self.assertEqual(again.json()['project_revision'], replay.json()['project_revision'])
+                            self.assertEqual(node(canvas(), 'other')['generationSubmissions'], [marker])
+                            persisted = node(json.loads(canvas_path.read_text(encoding='utf-8')))
+                            self.assertEqual(persisted.get('generationSubmissions', []), remaining)
+                            self.assertEqual(persisted['pending'], len(remaining))
+                            self.assertNotIn('pendingTasks', persisted)
+                            if not remaining:
+                                self.assertNotIn('generationSubmissions', persisted)
+                                self.assertFalse(persisted['running'])
+                                self.assertFalse(persisted.get('queued'))
+                    finally:
+                        legacy_store.close()
+        self.assertEqual(adapter.await_count, 1)
 
     def test_574_stale_loop_prompt_edit_conflicts_without_provider_work(self):
         canvas_url, task_url, body, source = self.setup_loop_image_submission()
@@ -1850,6 +1971,164 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
         self.assertEqual(opened["history"][-1]["createdAt"], opened["history"][-1]["created_at"])
         self.assertGreater(opened["history"][-1]["createdAt"], 0)
         self.assertEqual(self.store.list_media(project["id"]), [])
+
+
+@pytest.fixture
+def compat_image_project(tmp_path, monkeypatch):
+    store = ProjectStore(tmp_path / 'projects', snapshot_delay=0)
+    monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', store)
+    png = tiny_png_base64()
+    provider = AsyncMock(return_value=(
+        {'type': 'b64', 'value': png, 'mime_type': 'image/png'}, {'data': [{'b64_json': png}]},
+    ))
+    monkeypatch.setattr(main, 'generate_ai_image', provider)
+    client = TestClient(main.app, base_url='http://127.0.0.1', headers={'origin': 'http://127.0.0.1'})
+    try:
+        response = client.post('/api/project-library', json={'name': '循环兼容登记'})
+        assert response.status_code == 200, response.text
+        yield client, store, response.json()['project']['id'], provider
+    finally:
+        client.close()
+        store.close()
+
+
+@pytest.mark.parametrize('case', ['volcengine', 'explicit-auto-pixels', 'outpaint', 'legacy-ref', 'no-round-state'])
+@pytest.mark.parametrize('stale', [False, True], ids=['latest', 'stale'])
+def test_574_unsupported_loop_uses_main_cas(compat_image_project, monkeypatch, case, stale):
+    submit_loop_compat_case(compat_image_project, monkeypatch, case, stale=stale,
+                            expected_status=409 if stale else 202)
+
+
+@pytest.mark.parametrize('case', ['browser-claims-dedicated', 'browser-claims-legacy', 'generic-api-volcengine',
+                                  'implicit-auto-pixels', 'contradictory-round-state', 'wrong-submission-key'])
+def test_574_supported_loop_mismatch_cannot_elect_main_cas(compat_image_project, monkeypatch, case):
+    submit_loop_compat_case(compat_image_project, monkeypatch, case, stale=False, expected_status=409)
+
+
+@pytest.mark.parametrize('case', ['generic-api-volcengine', 'implicit-auto-pixels'])
+def test_574_supported_loop_with_similar_settings_can_prove_stale_intent(compat_image_project, monkeypatch, case):
+    submit_loop_compat_case(compat_image_project, monkeypatch, case, stale=True, expected_status=202)
+
+
+def test_574_saved_same_key_proof_cannot_be_omitted(compat_image_project, monkeypatch):
+    submit_loop_compat_case(compat_image_project, monkeypatch, 'omitted-loop-proof', stale=False,
+                            expected_status=202)
+
+
+def submit_loop_compat_case(project, monkeypatch, case, *, stale, expected_status):
+    client, store, project_id, adapter = project
+    project_url = f'/api/project-library/{project_id}'
+    canvas_url = f'{project_url}/canvas'
+    task_url = f'{project_url}/image-generation-tasks'
+    prompt = 'saved loop prompt'
+    provider_id = 'volcengine' if case in {'volcengine', 'generic-api-volcengine'} else FAKE_PROVIDER_ID
+    model = 'doubao-seedream-4-0-250828' if provider_id == 'volcengine' else 'gpt-image-2'
+    capabilities = {'arbitrary_size': True, 'aspect_ratios': ['1:1', '3:2'], 'max_reference_images': 4}
+    capabilities['resolutions'] = [] if case == 'implicit-auto-pixels' else ['1k', 'auto']
+    monkeypatch.setattr(main, 'load_api_providers', lambda: [main.normalize_provider({
+        'id': provider_id, 'name': 'Offline image', 'enabled': True,
+        'protocol': 'volcengine' if provider_id == 'volcengine' else 'openai',
+        'base_url': 'https://provider.invalid/v1', 'image_models': [model],
+        'image_model_capabilities': {model: capabilities},
+    })])
+    settings = {'engine': 'volcengine' if case == 'volcengine' else 'api', 'model': model,
+                'ratio': 'square', 'resolution': '1k', 'count': 1, 'routingMode': 'manual'}
+    if case != 'volcengine':
+        settings['provider_id'] = provider_id
+    if case in {'explicit-auto-pixels', 'implicit-auto-pixels'}:
+        settings['resolution'] = 'auto'
+    source = {'id': 'source', 'type': 'smart-image', 'promptDraftHtml': prompt,
+              'promptDraftText': prompt, 'runSettings': settings}
+    slot = {'id': 'slot', 'type': 'smart-image', 'sourceNodeId': 'source'}
+    if case != 'no-round-state':
+        slot.update(loopSourceId='loop', loopRootId='source', loopRoundIndex=1, loopSlotIndex=0)
+    body = {
+        'prompt': prompt, 'routing_mode': 'manual', 'provider_id': provider_id, 'model': model,
+        'size': '1024x1024', 'width': 1024, 'height': 1024, 'aspect_ratio': '1:1', 'resolution': '1k',
+        'n': 1, 'result_node_id': 'slot', 'base_revision': 1, 'idempotency_key': 'loop-round-1',
+        'loop_intent': {'run_settings': dict(settings), 'prompt_html': prompt, 'english': False},
+    }
+    if case == 'explicit-auto-pixels':
+        body.update(size='', width=None, height=None, resolution='auto')
+    elif case == 'outpaint':
+        geometry = {'width': 1200, 'height': 800, 'aspectRatio': '3:2'}
+        source['outpaintSize'] = slot['outpaintSize'] = geometry
+        source['images'] = [{'asset_id': archive_compat_reference(store, project_id, 'outpaint.png'), 'kind': 'image'}]
+        settings.update(ratio='custom', customRatio='3:2')
+        body['loop_intent']['run_settings'] = dict(settings)
+        body.update(size='', width=None, height=None, aspect_ratio='3:2',
+                    reference_asset_ids=[source['images'][0]['asset_id']])
+    elif case in {'legacy-ref', 'browser-claims-legacy'}:
+        # A saved legacy @mention can survive without an owned locator even after browser import.
+        html = (f'{prompt} <span class="mention-image-token" data-url="/output/input/legacy.png" '
+                'data-name="legacy.png" data-kind="image">@legacy.png</span>')
+        if case == 'legacy-ref':
+            source.update(promptDraftHtml=html, promptDraftText=f'{prompt} @legacy.png')
+        body['loop_intent']['prompt_html'] = html
+        body['prompt'] = f'下面是参考图编号：\n图1：legacy.png\n\n用户需求：\n{prompt} 图1'
+        body['reference_asset_ids'] = [archive_compat_reference(store, project_id, 'legacy.png')]
+    elif case == 'browser-claims-dedicated':
+        body['loop_intent']['run_settings']['engine'] = 'volcengine'
+    elif case in {'generic-api-volcengine', 'implicit-auto-pixels'}:
+        if case == 'implicit-auto-pixels':
+            body.update(size='', width=None, height=None, resolution='')
+        if expected_status == 409:
+            body['prompt'] = 'different prompt'
+    elif case == 'contradictory-round-state':
+        slot['loopRoundIndex'] = 99
+    marker_key = 'different-key' if case == 'wrong-submission-key' else body['idempotency_key']
+    slot['generationSubmissions'] = [{'idempotencyKey': marker_key, 'requestPayload': body}]
+    saved = client.patch(canvas_url, json={'base_revision': 0, 'mutations': [
+        *({'op': 'upsert_node', 'node': node} for node in [source, slot, {'id': 'loop', 'type': 'smart-loop'}]),
+        {'op': 'upsert_edge', 'edge': {'id': 'loop-source', 'from': 'loop', 'to': 'source', 'kind': 'input'}},
+    ]})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['revision'] == body['base_revision']
+    if stale:
+        unrelated = client.patch(canvas_url, json={'base_revision': body['base_revision'], 'mutations': [
+            {'op': 'upsert_node', 'node': {'id': 'unrelated', 'type': 'prompt', 'text': 'other editor'}},
+        ]})
+        assert unrelated.status_code == 200, unrelated.text
+        assert unrelated.json()['revision'] > body['base_revision']
+
+    if case == 'omitted-loop-proof':
+        body = {key: value for key, value in body.items() if key != 'loop_intent'}
+        omitted = client.post(task_url, json=body)
+        assert omitted.status_code == 409, omitted.text
+        assert 'canvas' in omitted.json()['detail'], omitted.text
+        adapter.assert_not_awaited()
+        body['idempotency_key'] = 'independent-request-on-same-node'
+
+    response = client.post(task_url, json=body)
+    assert response.status_code == expected_status, response.text
+    if expected_status == 409:
+        assert 'canvas' in response.json()['detail'], response.text
+        adapter.assert_not_awaited()
+        return
+    receipt = response.json()
+    assert receipt['idempotency_key'] == body['idempotency_key']
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        task = client.get(f"/api/canvas-image-tasks/{receipt['task_id']}").json()
+        if task['status'] in {'succeeded', 'failed', 'cancelled'}:
+            break
+        time.sleep(0.02)
+    assert task['status'] == 'succeeded', task
+    if case == 'legacy-ref':
+        with main.CANVAS_TASK_LOCK:
+            main.CANVAS_TASKS.pop(receipt['task_id'], None)
+        replay = client.post(task_url, json=body)
+        assert replay.status_code == 202, replay.text
+        assert replay.json()['task_id'] == receipt['task_id']
+        conflict = client.post(task_url, json={**body, 'prompt': 'different request'})
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.json()['detail']['code'] == 'image_generation_idempotency_conflict'
+    adapter.assert_awaited_once()
+
+
+def archive_compat_reference(store, project_id, name):
+    png = base64.b64decode(tiny_png_base64((90, 41, 130)))
+    return store.import_media(project_id, png, name, 'image/png')['asset_id']
 
 
 if __name__ == "__main__":

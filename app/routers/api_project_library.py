@@ -2569,13 +2569,64 @@ class BrowserProjectImageGenerationRequest(ProjectImageGenerationRequest):
     loop_intent: LoopImageIntent | None = None
 
 
-def matches_saved_loop_image_intent(project_id, payload, providers, canvas, catalog):
+def _loop_image_settings_need_cas(source, canvas, providers):
+    from app.services.agent_image_settings import node_image_provider_id
+    from firefly_generation import checked_image_model
+
+    defaults, node_settings = canvas.get('settings'), source.get('runSettings')
+    settings = {**(defaults if isinstance(defaults, dict) else {}),
+                **(node_settings if isinstance(node_settings, dict) else {})}
+    engine = settings.get('engine', 'api')
+    if settings.get('apiKind') == 'video':
+        return False
+    if engine == 'volcengine':
+        return True
+    if engine not in ('', 'api') or settings.get('resolution') != 'auto':
+        return False
+
+    # An unbound model or malformed capability entry cannot establish this compatibility case.
+    provider_id = node_image_provider_id(source).lower()
+    if not provider_id:
+        return False
+    provider = next((p for p in providers if p.get('id') == provider_id), {})
+    model = checked_image_model(provider, settings.get('model'))
+    capabilities = provider.get('image_model_capabilities')
+    cap = capabilities.get(model) if model and isinstance(capabilities, dict) else None
+    if not isinstance(cap, dict):
+        return False
+    resolutions = cap.get('resolutions')
+    return cap.get('arbitrary_resolution') is True or (isinstance(resolutions, list) and bool(resolutions))
+
+
+def _saved_image_submission_requests(node, idempotency_key):
+    submissions = node.get('generationSubmissions')
+    if not idempotency_key or not isinstance(submissions, list):
+        return []
+    return [entry.get('requestPayload') for entry in submissions if isinstance(entry, dict)
+            and entry.get('idempotencyKey') == idempotency_key]
+
+
+def _matches_omitted_loop_image_intent(payload, canvas, _catalog) -> bool | None:
+    # A proof persisted for this exact submission cannot be stripped to elect ordinary CAS.
+    slot = next((node for node in canvas.get('nodes') or [] if node.get('id') == payload.result_node_id), {})
+    if any(isinstance(saved, dict) and saved.get('loop_intent') is not None
+           for saved in _saved_image_submission_requests(slot, payload.idempotency_key)):
+        return False
+    return None
+
+
+def matches_saved_loop_image_intent(project_id, payload, providers, canvas, catalog) -> bool | None:
+    """Return None only for persisted inputs outside the proof scope (#574), requiring strict CAS."""
     from app.constants import NODE_TYPE_LOOP
     from app.services.agent_image_settings import image_settings
     from app.services.canvas_image_refs import ReferenceGraph, outpaint_geometry, prompt_parts
 
     graph = ReferenceGraph(canvas, project_id, catalog)
     slot = graph.nodes.get(payload.result_node_id) or {}
+    if slot.get('type') not in (NODE_TYPE_IMAGE, 'image'):
+        return False
+    if not any(key in slot for key in ('loopRootId', 'loopSourceId', 'loopRoundIndex', 'loopSlotIndex')):
+        return None
     source_id, loop_id = slot.get('loopRootId'), slot.get('loopSourceId')
     if not (isinstance(source_id, str) and isinstance(loop_id, str)) or slot.get('sourceNodeId') != source_id:
         return False
@@ -2584,21 +2635,7 @@ def matches_saved_loop_image_intent(project_id, payload, providers, canvas, cata
             source_id == payload.result_node_id or loop.get('type') != NODE_TYPE_LOOP):
         return False
 
-    # The persisted submission binds the proof and exact intent to this slot/key. Revision is transport metadata.
-    submissions = slot.get('generationSubmissions')
-    markers = [entry.get('requestPayload') for entry in submissions if isinstance(entry, dict)
-               and entry.get('idempotencyKey') == payload.idempotency_key] if isinstance(submissions, list) else []
-    if (not payload.idempotency_key or len(markers) != 1 or not isinstance(markers[0], dict)
-            or markers[0].get('idempotency_key') != payload.idempotency_key):
-        return False
     try:
-        saved = BrowserProjectImageGenerationRequest.model_validate(markers[0])
-        if project_image_idempotency_signature(saved) != project_image_idempotency_signature(payload):
-            return False
-        proof = payload.loop_intent
-        if source.get('runSettings') != proof.run_settings or graph._saved_parts(source) != prompt_parts(proof.prompt_html):
-            return False
-
         # Reconstruct the selected upstream loop and round rather than trusting client-supplied graph/context.
         visited, stack, selected_loop = set(), [(source, False)], None
         while stack:
@@ -2621,17 +2658,34 @@ def matches_saved_loop_image_intent(project_id, payload, providers, canvas, cata
         if (type(index) is not int or type(slot_index) is not int or not 0 <= slot_index < count
                 or index != start + slot_index * batch):
             return False
-        resolved = graph.resolve(source_id, html=proof.prompt_html, override_source=loop_id, ctx={
-            'index': index, 'total': start + (count - 1) * batch, 'english': proof.english,
-        })
+        if outpaint_geometry(source) or outpaint_geometry(slot) or _loop_image_settings_need_cas(source, canvas, providers):
+            return None
+        ctx = {'index': index, 'total': start + (count - 1) * batch}
+        resolved = graph.resolve(source_id, override_source=loop_id, ctx=ctx)
         pairs = list(graph.owned_image_ids(resolved))
         ids, roles = [asset for asset, _ in pairs], [role or None for _, role in pairs]
-        if (resolved['prompt'].strip() != payload.prompt or not all(ids) or ids != payload.reference_asset_ids
+        if not all(ids):
+            # Legacy locators can be imported by the browser but cannot prove equality to the imported IDs.
+            return None
+
+        # The persisted submission binds the exact intent to this slot/key. Revision is transport metadata.
+        markers = _saved_image_submission_requests(slot, payload.idempotency_key)
+        if (len(markers) != 1 or not isinstance(markers[0], dict)
+                or markers[0].get('idempotency_key') != payload.idempotency_key):
+            return False
+        saved = BrowserProjectImageGenerationRequest.model_validate(markers[0])
+        if project_image_idempotency_signature(saved) != project_image_idempotency_signature(payload):
+            return False
+        proof = payload.loop_intent
+        if source.get('runSettings') != proof.run_settings or graph._saved_parts(source) != prompt_parts(proof.prompt_html):
+            return False
+        if proof.english:
+            # Locale is part of prompt equality, not the saved reference classification.
+            resolved = graph.resolve(source_id, override_source=loop_id, ctx={**ctx, 'english': True})
+        if (resolved['prompt'].strip() != payload.prompt or ids != payload.reference_asset_ids
                 or (roles if any(roles) else []) != payload.reference_roles):
             return False
 
-        if outpaint_geometry(source) or outpaint_geometry(slot):
-            return False
         expected = image_settings(source, canvas, providers, _app_main.model_spec_for)
         expected.update(n=1, provider_id=expected.get('provider_id', '').lower())
         width, height = parse_size_pair(expected['size'])
@@ -2645,6 +2699,25 @@ def matches_saved_loop_image_intent(project_id, payload, providers, canvas, cata
 async def create_project_image_task(project_id: str, payload: BrowserProjectImageGenerationRequest, request: Request):
     ensure_same_origin_request(request)
     return await create_project_image_task_core(project_id, payload)
+
+
+async def _replay_project_image_receipt(project_id, payload, receipt, idempotency_key):
+    if receipt.get('status') == 'registering':
+        receipt = await wait_for_project_image_registration(project_id, str(receipt.get('id') or ''))
+    ensure_project_image_idempotency_match(receipt, payload)
+    task_id, node_id = receipt['id'], receipt.get('result_node_id')
+    # A matching request alone is not a receipt; the Store verifies the recorded task before retiring the marker.
+    canvas = await asyncio.to_thread(
+        _app_main.project_store_call, 'retire_image_generation_submission', project_id, node_id, idempotency_key, task_id,
+    )
+    return JSONResponse(status_code=202, content={
+        'task_id': task_id,
+        'idempotency_key': idempotency_key,
+        'status': receipt.get('status') or 'queued',
+        'route': receipt.get('route') or {},
+        'project_revision': int(canvas.get('revision') or 0),
+        'registered_node': next((item for item in canvas.get('nodes') or [] if item.get('id') == node_id), None),
+    })
 
 
 async def create_project_image_task_core(project_id: str, payload: ProjectImageGenerationRequest, *, prepared=None, hooks=None):
@@ -2672,19 +2745,7 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         if existing is None:
             existing = durable_project_image_task_by_idempotency(canvas, idempotency_key)
         if existing is not None:
-            if existing.get('status') == 'registering':
-                existing = await wait_for_project_image_registration(project_id, str(existing.get('id') or ''))
-                opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
-                canvas = opened.get('canvas') or {}
-            ensure_project_image_idempotency_match(existing, payload)
-            return JSONResponse(status_code=202, content={
-                'task_id': existing['id'],
-                'idempotency_key': idempotency_key,
-                'status': existing.get('status') or 'queued',
-                'route': existing.get('route') or {},
-                'project_revision': int(canvas.get('revision') or 0),
-                'registered_node': next((item for item in canvas.get('nodes') or [] if item.get('id') == existing.get('result_node_id')), None),
-            })
+            return await _replay_project_image_receipt(project_id, payload, existing, idempotency_key)
     if not hooks and idempotency_key.startswith('agent_img_'):
         raise HTTPException(status_code=409, detail='Agent 生图请求不能通过浏览器重新提交')
     loop_intent = getattr(payload, 'loop_intent', None)
@@ -2709,18 +2770,7 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
     task_id = hooks.task_id if hooks else f'project_img_{uuid.uuid4().hex}'
     raced_existing = reserve_project_image_task(project_id, task_id, payload, route)
     if raced_existing is not None:
-        if raced_existing.get('status') == 'registering':
-            raced_existing = await wait_for_project_image_registration(project_id, str(raced_existing.get('id') or ''))
-        opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
-        canvas = opened.get('canvas') or {}
-        return JSONResponse(status_code=202, content={
-            'task_id': raced_existing['id'],
-            'idempotency_key': idempotency_key,
-            'status': raced_existing.get('status') or 'queued',
-            'route': raced_existing.get('route') or {},
-            'project_revision': int(canvas.get('revision') or 0),
-            'registered_node': next((item for item in canvas.get('nodes') or [] if item.get('id') == raced_existing.get('result_node_id')), None),
-        })
+        return await _replay_project_image_receipt(project_id, payload, raced_existing, idempotency_key)
     stable_idempotency_key = idempotency_key or task_id
     durable_request_payload = payload.model_dump()
     if loop_intent is None:
@@ -2772,7 +2822,11 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
             task_record.update(hooks.metadata)
             registered_canvas = await hooks.register(task_record)
         else:
-            intent_check = functools.partial(matches_saved_loop_image_intent, project_id, payload, providers) if loop_intent else None
+            intent_check = None
+            if loop_intent is not None:
+                intent_check = functools.partial(matches_saved_loop_image_intent, project_id, payload, providers)
+            elif isinstance(payload, BrowserProjectImageGenerationRequest) and idempotency_key:
+                intent_check = functools.partial(_matches_omitted_loop_image_intent, payload)
             registered_canvas = await asyncio.to_thread(
                 _app_main.project_store_call, 'begin_image_generation', project_id, payload.result_node_id, task_record,
                 base_revision=payload.base_revision, matches_loop_intent=intent_check,
