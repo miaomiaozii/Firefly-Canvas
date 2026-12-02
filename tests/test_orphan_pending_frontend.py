@@ -13,6 +13,7 @@ from pathlib import Path
 
 from tests.canvas_frontend_sources import ROOT
 from tests.test_canvas_merge_position_guard import (
+    CORE_JS,
     GENERATION_TASKS_JS,
     SMART_CANVAS_JS,
     _merge_harness,
@@ -57,8 +58,9 @@ class OrphanPendingFrontendTests(unittest.TestCase):
                  "pendingTasks": [{"taskId": ORPHAN_ID, "kind": "image", "count": 2}]}
         remote = {"id": NODE_ID, "type": "smart-image", "images": [], "pending": 0, "running": False}
         terminal = _top_level_function(SMART_CANVAS_JS.read_text(encoding="utf-8"), "terminalSmartGenerationTaskIds")
+        receipt_key = _top_level_function(CORE_JS.read_text(encoding="utf-8"), "smartGenerationReceiptKey")
         script = "\n".join([
-            _merge_harness(), terminal, "const NODE_TYPE_TASK = 'agent-task';",
+            _merge_harness(), terminal, receipt_key, "const NODE_TYPE_TASK = 'agent-task';",
             f"const merged = mergeSmartNode({json.dumps(local)}, {json.dumps(remote)},"
             f" terminalSmartGenerationTaskIds([{json.dumps(_terminal_record())}]), {{authoritativeMedia:true}});",
             "console.log(JSON.stringify(merged));",

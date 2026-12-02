@@ -1624,6 +1624,28 @@ test('#550: a foreground registration owns its marker through a later stale reba
     assert.equal(harness.fetchLog.length, 1, 'the known receipt suppresses the stale marker, not registered retry');
 });
 
+for(const receipt of ['pending', 'terminal', 'other-node']) test(`#574: reload handles a ${receipt} registration receipt`, async () => {
+    const marker = {idempotencyKey:'original-key', requestPayload:{prompt:'original'}};
+    const node = {id:'output', generationSubmissions:[marker], pending:1};
+    if(receipt === 'pending') node.pendingTasks = [{taskId:'project_img_original', idempotencyKey:'original-key'}];
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    if(receipt !== 'pending'){
+        evaluate(ctx, `canvas.history = ${JSON.stringify([{type:'online-image', status:'succeeded', task_id:'project_img_original',
+            result_node_id:receipt === 'terminal' ? 'output' : 'other', idempotency_key:'original-key'}])}`);
+    }
+    harness.fetchResponder = (_url, options) => options?.method === 'POST'
+        ? fakeResponse({ok:false, status:409, data:{detail:'stale'}})
+        : fakeResponse({data:{status:'running'}});
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    harness.advanceTimers();
+    await tick();
+    if(receipt === 'pending') assert.deepEqual(harness.fetchLog.map(({url, options})=>[url, options?.method]), [
+        ['/api/project-library/proj-1/image-generation-tasks/project_img_original', undefined]
+    ]);
+    if(receipt === 'terminal') assert.deepEqual(harness.fetchLog, []);
+    if(receipt === 'other-node') assert.equal(JSON.parse(harness.fetchLog[0].options.body).idempotency_key, 'original-key');
+});
+
 test('resumeSmartGenerationSubmission: rejected(409) clears the marker, unknown(500x2) keeps it, double-fire guard', async () => {
     // 409：服务端明确拒绝 → 标记失去意义，清除。
     {

@@ -179,6 +179,14 @@ function smartGenerationSubmissions(node){
         : [];
 }
 
+function smartGenerationReceiptKey(log){
+    if(log?.type !== 'online-image' || !['succeeded', 'failed', 'timeout', 'cancelled', 'original_deleted'].includes(log.status)
+        || !(log.task_id || log.taskId)) return '';
+    const nodeId = log.result_node_id;
+    const key = log.idempotency_key || log.idempotencyKey || log.request?.idempotency_key || log.request?.idempotencyKey;
+    return nodeId && key ? `key:${JSON.stringify([String(nodeId), String(key)])}` : '';
+}
+
 // 提示条（#189 四道关卡下沉：canvas-generation-tasks.js 与 smart-canvas.js 都反向引用它，按 tests/test_canvas_core_layer.py 的守卫要求下沉到 core 层。只碰 #toast 元素与 setTimeout，无核心依赖。）
 function toast(text, duration=1800){
     const el = document.getElementById('toast');

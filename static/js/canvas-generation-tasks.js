@@ -1415,7 +1415,13 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
     if(!nodeId || !idempotencyKey) return;
     const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
     const recoveryKey = JSON.stringify([projectId, nodeId, idempotencyKey]);
-    if(activeSmartSubmissionRecoveries.has(recoveryKey) || (!registeredRetry && registeredSmartSubmissions.has(recoveryKey))) return;
+    if(activeSmartSubmissionRecoveries.has(recoveryKey)) return;
+    if(!registeredRetry){
+        const receiptKey = `key:${JSON.stringify([nodeId, idempotencyKey])}`;
+        if(registeredSmartSubmissions.has(recoveryKey)
+            || smartPendingTasks(node).some(task => (!task.kind || task.kind === 'image') && String(task.idempotencyKey || '') === idempotencyKey)
+            || (canvas.history || []).some(log => smartGenerationReceiptKey(log) === receiptKey)) return;
+    }
     activeSmartSubmissionRecoveries.add(recoveryKey);
     try {
         const payload = {...(submission.requestPayload || {}), idempotency_key:idempotencyKey, result_node_id:nodeId, base_revision:Number(canvas.revision || 0)};

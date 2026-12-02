@@ -5328,11 +5328,11 @@ function syncRunButtonState(node=selectedNode()){
 function terminalSmartGenerationTaskIds(...logLists){
     const terminal = new Set();
     logLists.flat().forEach(log => {
+        const receiptKey = smartGenerationReceiptKey(log);
+        if(receiptKey) terminal.add(receiptKey);
         if(!log || !['succeeded', 'failed', 'cancelled'].includes(String(log.status || ''))) return;
         const taskId = String(log.task_id || log.request?.task_id || log.request?.taskId || '');
-        const idempotencyKey = String(log.idempotency_key || log.idempotencyKey || log.request?.idempotency_key || log.request?.idempotencyKey || '');
         if(taskId) terminal.add(taskId);
-        if(idempotencyKey) terminal.add(`key:${idempotencyKey}`);
     });
     return terminal;
 }
@@ -5347,11 +5347,29 @@ function mergeSmartPendingTaskLists(local, remote, terminalTaskIds=new Set()){
 }
 function mergeSmartSubmissionLists(local, remote, terminalTaskIds=new Set()){
     const merged = new Map();
+    const nodeId = String(remote?.id || local?.id || '');
+    const pendingKeys = new Set([...smartPendingTasks(local), ...smartPendingTasks(remote)]
+        .filter(task => !task.kind || task.kind === 'image').map(task => String(task.idempotencyKey || '')));
     [...smartGenerationSubmissions(local), ...smartGenerationSubmissions(remote)].forEach(submission => {
-        const key = String(submission?.idempotencyKey || '');
-        if(key && !terminalTaskIds.has(`key:${key}`)) merged.set(key, {...(merged.get(key) || {}), ...submission, idempotencyKey:key});
+        const key = String(submission.idempotencyKey);
+        if(pendingKeys.has(key) || terminalTaskIds.has(`key:${JSON.stringify([nodeId, key])}`)) return;
+        merged.set(key, {...(merged.get(key) || {}), ...submission, idempotencyKey:key});
     });
     return [...merged.values()];
+}
+function pruneRegisteredSmartSubmissions(node, terminalTaskIds){
+    const submissions = smartGenerationSubmissions(node);
+    if(!submissions.length) return;
+    const remaining = mergeSmartSubmissionLists(null, node, terminalTaskIds);
+    if(remaining.length === submissions.length) return;
+    if(remaining.length) node.generationSubmissions = remaining;
+    else delete node.generationSubmissions;
+    const pending = smartPendingTasks(node).reduce((total, task) => total + Math.max(1, Number(task.count || 1)), 0);
+    node.pending = Math.max(pending, remaining.length);
+    if(!node.pending){
+        node.running = false;
+        node.queued = false;
+    }
 }
 function smartNodeUsesGenerationMerge(node){
     if(!node || typeof node !== 'object') return false;
@@ -5515,6 +5533,8 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     canvas.history = sortSmartHistoryLogs(canvas.history || []);
     let createdRemoteTaskCards = false;
     canvasState.nodes.forEach(node => {
+        // A still-pending journal entry may contain the marker that preceded the receipt.
+        pruneRegisteredSmartSubmissions(node, terminalTaskIds);
         if(smartPendingTasks(node).length){
             createdRemoteTaskCards = ensureSmartPendingHistoryLogs(node, smartPendingTasks(node)) || createdRemoteTaskCards;
         }
@@ -7172,7 +7192,9 @@ async function loadCanvas(){
         canvas.history = sortSmartHistoryLogs(hydrateProjectMediaReferences(canvas.history || []));
         migrateSmartBatchSizes();
         canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
+        const terminalTaskIds = terminalSmartGenerationTaskIds(canvas.history);
         canvasState.nodes.forEach(n => {
+            pruneRegisteredSmartSubmissions(n, terminalTaskIds);
             const pendingTasks = smartPendingTasks(n);
             if(pendingTasks.length){
                 n.pending = Math.max(pendingTasks.length, Number(n.pending || 0) || pendingTasks.length);

@@ -62,6 +62,34 @@ function editor(initial=seed()){
     };
 }
 
+test('#574: a receipt retires only its matching submission even when the local journal replays', () => {
+    const marker = key => ({idempotencyKey:key, requestPayload:{prompt:key}});
+    const initial = seed();
+    initial.nodes.push({id:'existing', type:'smart-image', images:[], pending:0});
+    const e = editor(initial);
+    e.call('settleSmartCanvasPendingView');
+    const existing = e.live().nodes.find(node => node.id === 'existing');
+    existing.generationSubmissions = ['pending', 'terminal', 'unproven'].map(marker);
+    existing.promptDraftText = 'local edit';
+    e.call('observeSmartCanvasPending');
+    const authoritative = copy(initial);
+    authoritative.revision++;
+    authoritative.nodes.find(node => node.id === 'existing').pendingTasks = [{taskId:'project_img_p', idempotencyKey:'pending', count:2}];
+    authoritative.nodes.push({id:'remote-only', type:'smart-image', running:true, pending:1, generationSubmissions:[marker('terminal')]});
+    authoritative.history = ['existing', 'remote-only'].map(result_node_id => ({id:`record:${result_node_id}`, type:'online-image', status:'succeeded',
+        result_node_id, task_id:`task:${result_node_id}`, idempotency_key:'terminal'}));
+    e.ctx.smartSettingsForNode = () => ({});
+    assert.equal(e.call('applyMergedServerCanvas', authoritative), true);
+    const subject = e.state().nodes.find(node => node.id === 'existing');
+    assert.deepEqual(subject.generationSubmissions.map(submission => submission.idempotencyKey), ['unproven']);
+    assert.equal(subject.promptDraftText, 'local edit');
+    assert.equal(subject.pending, 2);
+    const remoteOnly = e.state().nodes.find(node => node.id === 'remote-only');
+    assert.equal(remoteOnly.generationSubmissions, undefined);
+    assert.equal(remoteOnly.pending, 0);
+    assert.equal(remoteOnly.running, false);
+});
+
 test('#413 completion GET is not branch activity, while new messages and completion turns still protect history', async t=>{
     for(const [handler,args,fields] of [
         ['forkAgentSession',['entry','Fork'],{branches:[{id:'old'},{id:'new'}],current_branch:'new'}],
