@@ -1379,7 +1379,7 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
     with CANVAS_TASK_LOCK:
         current = CANVAS_TASKS.get(task_id)
         if isinstance(current, dict) and (current.get('cancel_requested') or current.get('status') == 'cancelled'):
-            return  # 取消路径接管终态，worker 不应再发单。
+            return  # 取消路径接管终态；worker 不再调用 provider，避免重复计费。
         CANVAS_TASKS[task_id]['status'] = 'running'
         CANVAS_TASKS[task_id]['updated_at'] = time.time()
 
@@ -2997,7 +2997,10 @@ def _finish_manual_video_poll(task_id: str, entry: dict, query: asyncio.Task) ->
 
 
 async def _resume_project_video_generation(task_id: str, project_id: str, durable: Mapping[str, Any]) -> None:
-    """#82：取消手动取回只停止原任务查询，不回滚已经进入结算的结果。"""
+    """#82：只查原付费任务；成功 → 归档 + complete，失败文案带 provider task ID。
+
+    取消手动取回只停止原任务查询，不回滚已经进入结算的结果。
+    """
     prior_history = durable.get('history_record') or {}
     manual = bool(prior_history.get('video_poll'))
     source = prior_history['video_poll'] if manual else durable
@@ -3249,7 +3252,10 @@ async def get_project_video_task(request: Request, project_id: str, task_id: str
 
 @router.post('/api/project-library/{project_id}/video-generation-tasks/{task_id}/cancel')
 async def cancel_project_video_task(project_id: str, task_id: str, request: Request):
-    """#80：生成取消由 Store CAS 仲裁；手动取回取消不改写付费任务。"""
+    """#80：视频任务取消（与图片同构）。立即写 cancelled 终态；worker 若已下载完成，store CAS 仲裁谁赢。
+
+    手动取回的取消只停本次查询，不改写那笔付费任务。
+    """
     ensure_same_origin_request(request)
     with CANVAS_TASK_LOCK:
         current = CANVAS_TASKS.get(str(task_id))
