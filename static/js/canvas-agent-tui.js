@@ -1339,6 +1339,44 @@ function updateAgentStreamingText(state, message) {
     return true;
 }
 
+function scheduleAgentThinkingUpdate(nodeId, state, thought, finishedText) {
+    const binding = state.scrollBinding;
+    if (!binding || binding.body.isConnected === false || binding.timelineGeneration !== state._timelineGeneration
+        || typeof requestAnimationFrame !== 'function') return false;
+    // Reducer state is synchronous; only this mount's DOM projection waits for a frame (#548).
+    binding.thinkingUpdate = { thought, finishedText: finishedText || binding.thinkingUpdate?.finishedText };
+    if (binding.thinkingFrame != null) return true;
+    binding.thinkingFrame = requestAnimationFrame(() => {
+        const update = binding.thinkingUpdate;
+        binding.thinkingFrame = null;
+        binding.thinkingUpdate = null;
+        if (state.scrollBinding !== binding || binding.body.isConnected === false
+            || binding.timelineGeneration !== state._timelineGeneration || !state.thinking?.includes(update.thought)) return;
+        const entry = state.timelineMessages?.get(update.thought);
+        if (!entry || entry.kind !== 'thinking') return;
+        const body = binding.body;
+        if (update.finishedText) finishAgentStreamingText(state, body, update.finishedText);
+        const selector = `[data-agent-entry-key="${entry.key}"]`;
+        const text = body.querySelector(selector)?.querySelector('.agent-tui-thought-live .agent-tui-thinking-text');
+        if (text) text.textContent = update.thought.text;
+        else {
+            const messages = body.querySelector('[data-agent-tui-messages]');
+            if (!messages) { renderAgentNode(nodeId); return; }
+            const html = `<div class="agent-tui-entry" data-agent-entry-key="${escapeAttr(entry.key)}">${agentThoughtHtml(state, entry)}</div>`;
+            const recovery = messages.querySelector('.agent-batch-recovery');
+            if (recovery) recovery.insertAdjacentHTML('beforebegin', html);
+            else messages.insertAdjacentHTML('beforeend', html);
+            messages.querySelector('.agent-tui-empty')?.remove();
+            body.classList.remove('agent-tui-body-empty');
+            bindAgentThought(body.querySelector(selector)?.querySelector('[data-agent-thought]'), nodeId, state);
+        }
+        if (state.scrollState && !state.scrollState.atBottom) state.scrollState.unread = true;
+        updateAgentBackLatest(state);
+        scheduleAgentScrollLayout(state);
+    });
+    return true;
+}
+
 function applyAgentEventBody(nodeId, event, recordedAt) {
     const state = getAgentTuiState(nodeId);
     // Older-page reducers have no projectId; read-only hosts cannot publish active canvas state.
@@ -1349,7 +1387,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
     }
     if (agentNodeRefsApplyEvent(nodeId, event, recordedAt)) return;
     const eventType = event.type;
-    let streamingText = null;
+    let streamingText = null, streamingThought = null, finishedText = null;
 
     switch (eventType) {
         case 'plan':
@@ -1496,16 +1534,20 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             } else if (ame.type === 'thinking_delta') {
                 // Thought boundaries must not move behind later text deltas.
                 const textMessage = state.messages[state.messages.length - 1];
-                if (textMessage) delete textMessage.streaming;
+                if (textMessage?.streaming) {
+                    if (textMessage.role === 'assistant') finishedText = textMessage;
+                    delete textMessage.streaming;
+                }
                 if (!state.thinking) state.thinking = [];
                 const delta = ame.delta || '';
                 const last = state.thinking[state.thinking.length - 1];
                 if (last && last.streaming) {
                     last.text += delta;
+                    streamingThought = last;
                 } else {
-                    const thought = { text: delta, streaming: true };
-                    state.thinking.push(thought);
-                    agentTimelineMessage(state, thought, 'thinking');
+                    streamingThought = { text: delta, streaming: true };
+                    state.thinking.push(streamingThought);
+                    agentTimelineMessage(state, streamingThought, 'thinking');
                 }
             }
             break;
@@ -1688,7 +1730,9 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             break;
     }
 
-    if (state._applyingReplay || !streamingText || !updateAgentStreamingText(state, streamingText)) renderAgentNode(nodeId);
+    if (!state._applyingReplay && (streamingThought && scheduleAgentThinkingUpdate(nodeId, state, streamingThought, finishedText)
+        || streamingText && updateAgentStreamingText(state, streamingText))) return;
+    renderAgentNode(nodeId);
 }
 
 function sendAgentPrompt(nodeId, projectId, message, images = [], options = {}) {
@@ -3403,9 +3447,29 @@ function agentMessageCopyDisabled(msg) {
     return '';
 }
 
+function agentMessageActions(state, message, hasAnchor) {
+    return [
+        ['复制', 'data-agent-msg-copy', agentMessageCopyDisabled(message), '复制回复原文'],
+        ['从此分叉', 'data-agent-msg-fork', agentMessageForkDisabled(state, message, hasAnchor), '打开 Pi 选择器，手动选择这条回复之后的用户消息'],
+    ];
+}
+
 function agentMessageActionsHtml(state, entry, hasAnchor) {
-    const button = (label, attr, reason, hint) => `<button type="button" ${attr}="${escapeAttr(entry.key)}" title="${escapeAttr(reason || hint)}"${reason ? ' disabled' : ''}>${label}</button>`;
-    return `<div class="agent-tui-msg-actions">${button('复制', 'data-agent-msg-copy', agentMessageCopyDisabled(entry.message), '复制回复原文')}${button('从此分叉', 'data-agent-msg-fork', agentMessageForkDisabled(state, entry.message, hasAnchor), '打开 Pi 选择器，手动选择这条回复之后的用户消息')}</div>`;
+    const buttons = agentMessageActions(state, entry.message, hasAnchor).map(([label, attr, reason, hint]) =>
+        `<button type="button" ${attr}="${escapeAttr(entry.key)}" title="${escapeAttr(reason || hint)}"${reason ? ' disabled' : ''}>${label}</button>`);
+    return `<div class="agent-tui-msg-actions">${buttons.join('')}</div>`;
+}
+
+function finishAgentStreamingText(state, body, message) {
+    const entry = state.timelineMessages?.get(message);
+    if (!entry) return;
+    const reply = body.querySelector(`[data-agent-entry-key="${entry.key}"] .agent-tui-msg-streaming`);
+    if (!reply) return;
+    reply.classList.remove('agent-tui-msg-streaming');
+    for (const [, attr, reason, hint] of agentMessageActions(state, message, agentMessageForkAnchors(state.messages).has(message))) {
+        const button = reply.querySelector(`[${attr}]`);
+        if (button) { button.disabled = Boolean(reason); button.title = reason || hint; }
+    }
 }
 
 function agentMessageBylineHtml(msg, date) {
@@ -3651,6 +3715,12 @@ function agentPresentationHtml(message, readonly, state, nodeId) {
     return `<div class="agent-tui-msg agent-tui-presentation" data-agent-presentation="${escapeAttr(p.id)}"><strong>${escapeHtml(p.title || '')}</strong>${content}</div>`;
 }
 
+function agentThoughtHtml(state, entry) {
+    const live = entry.kind === 'thinking';
+    const open = state.thoughtExpanded?.[entry.key] ?? state.thinkingVisible;
+    return `<details class="agent-tui-thought${live ? ' agent-tui-thought-live' : ''}" data-agent-thought="${escapeAttr(entry.key)}"${open ? ' open' : ''}><summary>${agentIco('brain')} ${live ? '思考中' : '思考了'}</summary><div class="agent-tui-thinking-text">${escapeHtml(entry.message.text)}</div></details>`;
+}
+
 function agentNodeBodyHtml(node) {
     const nodeId = node.id;
     const state = getAgentTuiState(nodeId);
@@ -3688,10 +3758,7 @@ function agentNodeBodyHtml(node) {
             const streamingClass = msg.streaming ? ' agent-tui-msg-streaming' : '';
             messagesHtml += `<div class="agent-tui-msg agent-tui-msg-assistant${streamingClass}">${agentMessageBylineHtml(msg, date)}<div class="agent-tui-msg-text">${renderAgentAssistantHtml(msg.text)}</div>${agentMessageActionsHtml(state, entry, forkAnchors.has(msg))}</div>`;
         } else if (msg.role === 'thinking' || entry.kind === 'thinking') {
-            const live = entry.kind === 'thinking';
-            const open = state.thoughtExpanded && state.thoughtExpanded[entry.key] !== undefined
-                ? state.thoughtExpanded[entry.key] : state.thinkingVisible;
-            messagesHtml += `<details class="agent-tui-thought${live ? ' agent-tui-thought-live' : ''}" data-agent-thought="${escapeAttr(entry.key)}"${open ? ' open' : ''}><summary>${agentIco('brain')} ${live ? '思考中' : '思考了'}</summary><div class="agent-tui-thinking-text">${escapeHtml(msg.text)}</div></details>`;
+            messagesHtml += agentThoughtHtml(state, entry);
         } else if (msg.role === 'presentation') {
             messagesHtml += agentPresentationHtml(msg, readonly, state, nodeId);
         } else if (msg.role === 'system') {
@@ -4039,7 +4106,10 @@ function disposeAgentScroll(state) {
     if (!binding) return;
     if (binding.observer) binding.observer.disconnect();
     if (binding.detachObserver) binding.detachObserver.disconnect();
-    if (binding.raf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(binding.raf);
+    if (typeof cancelAnimationFrame === 'function') {
+        if (binding.raf != null) cancelAnimationFrame(binding.raf);
+        if (binding.thinkingFrame != null) cancelAnimationFrame(binding.thinkingFrame);
+    }
     if (binding.intentTimer != null) clearTimeout(binding.intentTimer);
     for (const [target, type, listener, options] of binding.listeners) {
         if (target.removeEventListener) target.removeEventListener(type, listener, options);
@@ -4105,6 +4175,8 @@ function bindAgentScroll(el, state) {
     const layout = () => { scheduleAgentScrollLayout(state); };
     on(body, 'load', layout, true);
     on(body, 'toggle', layout, true);
+    // Keep middle-button canvas panning available from the history (#314/#317).
+    on(body, 'mousedown', event => { if (event.button === 0) event.stopPropagation(); });
     on(window, 'resize', layout);
     on(binding.latest, 'mousedown', event => event.stopPropagation());
     on(binding.latest, 'click', event => {
@@ -4129,6 +4201,7 @@ function bindAgentScroll(el, state) {
     const rows = [...body.querySelectorAll('[data-agent-entry-key]')];
     const rowByKey = new Map(rows.map(row => [row.getAttribute('data-agent-entry-key'), row]));
     const users = agentTimelineSync(state).filter(entry => entry.kind === 'message' && entry.message.role === 'user');
+    binding.timelineGeneration = state._timelineGeneration;
     const entries = users.map(entry => ({ id: entry.key, label: '你', text: entry.message.text,
         element: rowByKey.get(entry.key) })).filter(entry => entry.element);
     state.messageNavigation = createAgentMessageNavigation({
@@ -4137,7 +4210,9 @@ function bindAgentScroll(el, state) {
             const rect = body.getBoundingClientRect();
             const current = rowByKey.get(currentId)?.getBoundingClientRect();
             if (current && current.bottom > rect.top && current.top < rect.bottom) return current;
-            const reading = rows.find(row => { const r = row.getBoundingClientRect(); return r.bottom > rect.top && r.top < rect.bottom; });
+            const reading = Array.from(body.querySelectorAll('[data-agent-entry-key]')).find(row => {
+                const r = row.getBoundingClientRect(); return r.bottom > rect.top && r.top < rect.bottom;
+            });
             return reading ? reading.getBoundingClientRect() : rect;
         },
         onJump: entry => {
@@ -4496,6 +4571,58 @@ async function answerAgentPresentation(nodeId, projectId, state, epoch, message,
     }
 }
 
+function bindAgentThought(thought, nodeId, state) {
+    if (!thought) return;
+    let previousOpen = Boolean(thought.open);
+    const overrides = state.thoughtExpanded, epoch = state.viewEpoch;
+    thought.addEventListener('toggle', () => {
+        // Initial `open` and detached old rows can emit an asynchronous toggle.
+        if (!thought.isConnected || agentTuiState.get(nodeId) !== state || epoch !== state.viewEpoch
+            || overrides !== state.thoughtExpanded || previousOpen === thought.open) return;
+        previousOpen = thought.open;
+        overrides[thought.getAttribute('data-agent-thought')] = thought.open;
+        scheduleAgentScrollLayout(state);
+    });
+}
+
+function disposeAgentAttachmentDrop(state) {
+    const binding = state.attachmentDrop;
+    if (!binding) return;
+    binding.mount.removeEventListener('dragover', binding.dragover);
+    binding.mount.removeEventListener('drop', binding.drop);
+    binding.observer?.disconnect();
+    state.attachmentDrop = null;
+}
+
+function bindAgentAttachmentDrop(el, nodeId, projectId, state) {
+    // The outer mount outlives the rebuilt body. Do not capture any of its replaceable descendants.
+    const mount = el.closest?.('[data-id]') || el;
+    if (state.attachmentDrop?.mount === mount && state.attachmentDrop.projectId === projectId) return;
+    disposeAgentAttachmentDrop(state);
+    const binding = { mount, projectId, dragover(event) {
+        if (Array.from(event.dataTransfer?.types || []).includes('Files')) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+    }, drop(event) {
+        const files = Array.from(event.dataTransfer?.files || []);
+        if (!files.length) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (agentTuiState.get(nodeId) === state && agentViewCanvasId() === projectId
+            && !agentIsReadonly(state) && !state.attachWorking) handleAgentAttachments(nodeId, projectId, files);
+    } };
+    state.attachmentDrop = binding;
+    mount.addEventListener('dragover', binding.dragover);
+    mount.addEventListener('drop', binding.drop);
+    if (typeof MutationObserver === 'function' && document.documentElement) {
+        binding.observer = new MutationObserver(() => {
+            if (state.attachmentDrop === binding && mount.isConnected === false) disposeAgentAttachmentDrop(state);
+        });
+        binding.observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
+}
+
 function bindAgentNodeControls(el, node){
     agentSyncHostView(node, getAgentTuiState(node.id));
     agentNodeRefsBind(el, node);
@@ -4608,18 +4735,7 @@ function bindAgentNodeControls(el, node){
             scheduleAgentScrollLayout(thoughtState);
         });
     });
-    el.querySelectorAll('[data-agent-thought]').forEach(thought => {
-        let previousOpen = Boolean(thought.open);
-        const overrides = thoughtState.thoughtExpanded;
-        thought.addEventListener('toggle', () => {
-            // Initial `open` and detached old rows can emit an asynchronous toggle.
-            if (!thought.isConnected || agentTuiState.get(nodeId) !== thoughtState || thoughtEpoch !== thoughtState.viewEpoch
-                || overrides !== thoughtState.thoughtExpanded || previousOpen === thought.open) return;
-            previousOpen = thought.open;
-            overrides[thought.getAttribute('data-agent-thought')] = thought.open;
-            scheduleAgentScrollLayout(thoughtState);
-        });
-    });
+    el.querySelectorAll('[data-agent-thought]').forEach(thought => bindAgentThought(thought, nodeId, thoughtState));
     el.querySelectorAll('[data-agent-step-jump]').forEach(button => {
         button.addEventListener('mousedown', event => event.stopPropagation());
         button.addEventListener('click', event => {
@@ -4821,20 +4937,7 @@ function bindAgentNodeControls(el, node){
             if (files.length) handleAgentAttachments(nodeId, projectId, files);
         });
     }
-    el.addEventListener('dragover', event => {
-        if (Array.from(event.dataTransfer?.types || []).includes('Files')) {
-            event.preventDefault();
-            event.stopPropagation();
-        }
-    });
-    el.addEventListener('drop', event => {
-        const files = Array.from(event.dataTransfer?.files || []);
-        if (!files.length) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const state = getAgentTuiState(nodeId);
-        if (!agentIsReadonly(state) && !state.attachWorking) handleAgentAttachments(nodeId, projectId, files);
-    });
+    bindAgentAttachmentDrop(el, nodeId, projectId, initialState);
     el.querySelectorAll('[data-agent-attach-remove]').forEach(btn => {
         btn.addEventListener('mousedown', event => event.stopPropagation());
         btn.addEventListener('click', event => {
@@ -4848,13 +4951,8 @@ function bindAgentNodeControls(el, node){
         });
     });
 
-    bindAgentScroll(el, getAgentTuiState(nodeId));
+    bindAgentScroll(el, initialState);
     agentCompletionBridge()?.bind(el, nodeId, initialState);
-    const bodyEl = el.querySelector('[data-agent-tui-body]');
-    if (bodyEl) {
-        // #314/#317：左键仍阻止冒泡（防误拖节点/选区）；中键放行——从消息区起手即可平移画布（shell pan 支持 button 0/1）
-        bodyEl.addEventListener('mousedown', event => { if (event.button === 0) event.stopPropagation(); });
-    }
 }
 
 function renderAgentNode(nodeId) {
@@ -5385,6 +5483,7 @@ function removeAgentDockElement(el){
     if(agentDockResizePreview?.element === el) agentDockResizePreview = null;
     const state = agentTuiState.get(el.dataset.id);
     if(state && state.scrollBinding?.body === el.querySelector('[data-agent-tui-body]')) disposeAgentScroll(state);
+    if (state?.attachmentDrop?.mount === el) disposeAgentAttachmentDrop(state);
     el.remove();
 }
 
@@ -5402,6 +5501,7 @@ function cleanupAgentTuiState(nodeId) {
     const state = agentTuiState.get(nodeId);
     if (state) {
         disposeAgentScroll(state);
+        disposeAgentAttachmentDrop(state);
         closeAgentModelPicker(state);
         if (state.stopStatusTimer) clearTimeout(state.stopStatusTimer);
         if (state.effortNoticeTimer) clearTimeout(state.effortNoticeTimer);

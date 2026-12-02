@@ -3385,6 +3385,110 @@ test('#422 已挂载的流式文字更新原位渲染，不重建整棵历史', 
     assert.equal(tree.latest.hidden, false);
 });
 
+test('#548 thinking deltas share one frame and update only the mounted thought', () => {
+    const { ctx, harness } = loadAgentTuiModule();
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    const tree = d2ScrollDom(harness, { top: 500 });
+    fn(ctx, 'bindAgentScroll')(tree.el, state);
+    tree.body.dispatchEvent(ev('wheel'));
+    tree.body.scrollTop = 500;
+    tree.body.dispatchEvent(ev('scroll'));
+    harness.flushRafs();
+    const row = harness.makeElement('div');
+    const text = harness.makeElement('div');
+    let writes = 0, value = '';
+    Object.defineProperty(text, 'textContent', { get: () => value, set: next => { writes++; value = next; } });
+    row.querySelector = selector => selector === '.agent-tui-thought-live .agent-tui-thinking-text' ? text : null;
+    tree.body.querySelector = selector => selector === '[data-agent-tui-messages]' ? tree.messages
+        : selector === '[data-agent-entry-key="entry:1"]' ? row : null;
+    let renders = 0;
+    ctx.renderAgentNode = () => { renders++; };
+    for (const delta of ['逐', '帧', '<safe>']) {
+        ctx.handleAgentEvent('n1', { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta } });
+    }
+    assert.equal(renders, 0);
+    assert.equal(writes, 0);
+    assert.equal(harness.rafQueue.length, 1);
+    harness.flushRafs();
+    assert.equal(writes, 1);
+    assert.equal(text.textContent, '逐帧<safe>');
+    assert.equal(state.thinking[0].text, text.textContent);
+    assert.equal(tree.body.scrollTop, 500);
+    assert.equal(tree.latest.hidden, false);
+    harness.flushRafs();
+
+    ctx.handleAgentEvent('n1', { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'late' } });
+    assert.equal(harness.rafQueue.length, 1);
+    ctx.disposeAgentScroll(state);
+    harness.flushRafs();
+    assert.equal(writes, 1, 'no queued update may touch an unmounted card');
+    assert.equal(state.thinking[0].text, '逐帧<safe>late', 'a later mount can read the complete reducer state');
+});
+
+test('#548 the first thought inserts an escaped row before recovery without rebuilding the card', () => {
+    const { ctx, harness } = loadAgentTuiModule();
+    const state = fn(ctx, 'getAgentTuiState')('n1');
+    const tree = d2ScrollDom(harness);
+    fn(ctx, 'bindAgentScroll')(tree.el, state);
+    harness.flushRafs();
+    const recovery = harness.makeElement('section');
+    const empty = harness.makeElement('div');
+    tree.messages.querySelector = selector => selector === '.agent-batch-recovery' ? recovery
+        : selector === '.agent-tui-empty' ? empty : null;
+    const writes = [];
+    recovery.insertAdjacentHTML = (...args) => writes.push(args);
+    tree.messages.insertAdjacentHTML = () => assert.fail('The recovery row must stay last');
+    let removed = 0;
+    empty.remove = () => { removed++; };
+    ctx.renderAgentNode = () => assert.fail('The initial thought must not replace the composer');
+    for (const delta of ['<first>', ' & second']) {
+        ctx.handleAgentEvent('n1', { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta } });
+    }
+    harness.flushRafs();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0][0], 'beforebegin');
+    assert.match(writes[0][1], /data-agent-entry-key="entry:1"/);
+    assert.match(writes[0][1], /&lt;first&gt; &amp; second/);
+    assert.equal(removed, 1);
+});
+
+test('#548 a rebound attachment surface has one drop listener and removes it when detached', () => {
+    const { ctx, harness } = loadAgentTuiModule();
+    const { mutations } = d2Observers(ctx);
+    ctx.document.documentElement = harness.makeElement('html');
+    ctx.connectAgentWebSocket = () => {};
+    ctx.replayAgentEvents = () => {};
+    const node = { id: 'n1', type: 'agent' };
+    const card = harness.makeElement('div');
+    card.isConnected = true;
+    const listeners = new Map();
+    card.addEventListener = (type, callback) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(callback);
+    };
+    card.removeEventListener = (type, callback) => listeners.get(type)?.delete(callback);
+    const attachments = [];
+    ctx.handleAgentAttachments = (...args) => { attachments.push(args); };
+    ctx.bindAgentNodeControls(card, node);
+    const body = harness.makeElement('div');
+    body.closest = selector => selector === '[data-id]' ? card : null;
+    for (let i = 0; i < 2; i++) ctx.bindAgentNodeControls(body, node);
+    assert.equal(listeners.get('drop').size, 1);
+    assert.equal(listeners.get('dragover').size, 1);
+    const attachment = { name: 'fixture.png', type: 'image/png' };
+    for (const listener of listeners.get('drop')) {
+        listener({ dataTransfer: { files: [attachment] }, preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(attachments.length, 1);
+    assert.equal(attachments[0][0], node.id);
+    assert.equal(attachments[0][2][0], attachment);
+    card.isConnected = false;
+    for (const observer of mutations) observer.fire();
+    assert.equal(listeners.get('drop').size, 0);
+    assert.equal(listeners.get('dragover').size, 0);
+    assert.ok(mutations.every(observer => observer.disconnected));
+});
+
 test('#422 用户滚轮意图在 ResizeObserver 通知后仍能脱离底部', () => {
     const { ctx, harness } = loadAgentTuiModule();
     const { sizes } = d2Observers(ctx);
