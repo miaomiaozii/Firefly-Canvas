@@ -5352,7 +5352,8 @@ function mergeSmartSubmissionLists(local, remote, terminalTaskIds=new Set()){
         .filter(task => !task.kind || task.kind === 'image').map(task => String(task.idempotencyKey || '')));
     [...smartGenerationSubmissions(local), ...smartGenerationSubmissions(remote)].forEach(submission => {
         const key = String(submission.idempotencyKey);
-        if(pendingKeys.has(key) || terminalTaskIds.has(`key:${JSON.stringify([nodeId, key])}`)) return;
+        if(pendingKeys.has(key) || terminalTaskIds.has(`key:${JSON.stringify([nodeId, key])}`)
+            || savedImageSubmissionState(nodeId, key) === 'retired') return;
         merged.set(key, {...(merged.get(key) || {}), ...submission, idempotencyKey:key});
     });
     return [...merged.values()];
@@ -10114,6 +10115,20 @@ async function cancelProjectVideoRecovery(taskId){
     }
 }
 
+function unverifiedImageSubmissionsHtml(node, overlay){
+    const markers = unverifiedImageSubmissions(node);
+    if(!markers.length) return '';
+    return `<div class="image-submission-review ${overlay ? 'image-submission-review-overlay' : ''}">
+        ${markers.map(marker => `<div class="image-submission-review-card">
+            <span role="status">${escapeHtml(tr('smart.savedSubmissionUnknown'))}</span>
+            <div>
+                <button class="generation-failed-retry" type="button" data-image-submission-retry="${escapeAttr(node.id)}" data-submission-key="${escapeAttr(marker.idempotencyKey)}" ${marker.requestPayload?.prompt ? '' : 'disabled'}>${escapeHtml(tr('smart.savedSubmissionRetry'))}</button>
+                <button class="generation-failed-url" type="button" data-image-submission-abandon="${escapeAttr(node.id)}" data-submission-key="${escapeAttr(marker.idempotencyKey)}">${escapeHtml(tr('smart.savedSubmissionAbandon'))}</button>
+            </div>
+        </div>`).join('')}
+    </div>`;
+}
+
 function nodeBodyHtml(node, layout, recoveries=[]){
     if(isSmartAgentTaskNode(node)) return agentTaskNodeBodyHtml(node);
     if(node.type === NODE_TYPE_GROUP) return smartGroupBodyHtml(node);
@@ -10716,7 +10731,9 @@ function render(){
         const isHistory = isHistoryGroupNode(node);
         const isGroup = isImageNode && imgs.length > 1;
         const isPending = Boolean(node.pending || isQueued);
-        const body = nodeBodyHtml(node, layout, smartProjectImageRecoveries(node));
+        const reviewInBody = isImageNode && !imgs.length && !smartPendingTasks(node).length;
+        const review = unverifiedImageSubmissionsHtml(node, !reviewInBody);
+        const body = reviewInBody && review ? review : nodeBodyHtml(node, layout, smartProjectImageRecoveries(node));
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
         const hint = isLayoutFrame ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
         const deletedInputCount = Array.isArray(node.deletedInputTombstones) ? node.deletedInputTombstones.length : 0;
@@ -10736,6 +10753,7 @@ function render(){
             ${archiveReasons?.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(archiveReasons.join('\n'))}">${escapeHtml(tr('smart.mediaNotSaved'))}：${escapeHtml(archiveReasons[0])}</div>` : ''}
             ${nodeReferenceNoteHtml(node)}
             <div class="node-body">${body}</div>
+            ${reviewInBody ? '' : review}
             ${isCompactMember && (isPrompt || isLoop) ? '<div class="smart-group-member-grab" title="' + escapeHtml(tr('smart.dragToUngroup')) + '"></div>' : ''}
             <div class="node-hint">${hint}</div>
             ${!isLayoutFrame && (node.type === NODE_TYPE_IMAGE || imgs.length || node.pending || isQueued || isPrompt || isLoop || isConversation || isAgent || isAgentTask || isLocalEdit || isSmartGroup) && !isLockedBatchGenNode(node) ? '<div class="node-resize-handle" data-resize="1"></div>' : ''}
@@ -12450,6 +12468,14 @@ function bindNodeEvents(){
             btn.addEventListener('click', e => {
                 e.preventDefault(); e.stopPropagation();
                 retryFailedGeneration(btn.dataset.imageTaskRetry, btn.dataset.taskId);
+            });
+        });
+        el.querySelectorAll('[data-image-submission-retry], [data-image-submission-abandon]').forEach(btn => {
+            btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault(); e.stopPropagation();
+                const {imageSubmissionRetry, imageSubmissionAbandon, submissionKey} = btn.dataset;
+                void resolveSavedImageSubmission(imageSubmissionRetry || imageSubmissionAbandon, submissionKey, imageSubmissionRetry ? 'retry' : 'abandon');
             });
         });
         el.querySelectorAll('[data-image-task-url]').forEach(btn => {

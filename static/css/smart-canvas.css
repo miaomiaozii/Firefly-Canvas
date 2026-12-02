@@ -667,6 +667,10 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .generation-failed-retry:disabled,.generation-failed-url:disabled { opacity:.55; cursor:default; }
 .project-video-receipt { display:grid; justify-items:start; gap:4px; max-width:100%; padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--text); font-size:12px; overflow-wrap:anywhere; }
 .project-video-receipt-overlay { position:absolute; top:8px; left:8px; z-index:8; max-width:calc(100% - 16px); }
+.image-submission-review { display:grid; gap:4px; max-height:100%; overflow:auto; }
+.image-submission-review-overlay { position:absolute; top:32px; left:8px; right:8px; z-index:8; max-height:calc(100% - 40px); }
+.image-submission-review-card { padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--text); font-size:12px; }
+.image-submission-review-card .generation-failed-url { margin-inline-start:4px; background:var(--soft); color:var(--text); }
 @keyframes shimmer { 0% { background-position:200% 0; } 100% { background-position:-200% 0; } }
 .generation-placeholder { position:relative; display:grid; place-items:center; overflow:hidden; isolation:isolate; box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent); }
 .generation-placeholder::after { content:""; position:absolute; inset:-35%; z-index:0; background:radial-gradient(circle, color-mix(in srgb, var(--accent) 18%, transparent) 0%, transparent 66%); animation:generation-placeholder-breathe 1.8s ease-in-out infinite; }

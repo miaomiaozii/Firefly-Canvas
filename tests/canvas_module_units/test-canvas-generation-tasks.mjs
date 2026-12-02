@@ -1495,6 +1495,94 @@ for(const [saved, error] of [
     assert.equal(harness.pendingHistoryLogs.length, 0);
 });
 
+for (const status of [404, 503, 'network-error', 200]) test(`#576 saved marker only looks up original submission on load (${status})`, async () => {
+    const key = 'browser:proj-1:ph-old';
+    const marker = {idempotencyKey:key, requestPayload:{prompt:'old image', n:1}, createdAt:1};
+    const node = {id:'img-old', type:'smart-image', pending:1, running:true, generationSubmissions:[marker]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    harness.fetchResponder = () => {
+        if(status === 'network-error') throw new TypeError('lookup connection lost');
+        return fakeResponse({ok:status === 200, status, data:{task_id:'project_img_original', idempotency_key:key}});
+    };
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    await tick();
+    assert.equal(harness.fetchLog.filter(item => item.options?.method === 'POST').length, 0);
+    const lookup = harness.fetchLog.find(item => item.url.includes('/by-idempotency?'));
+    assert.ok(lookup, 'project open must verify the original key without registering a task');
+    const params = new URL(lookup.url, 'http://localhost').searchParams;
+    assert.equal(params.get('idempotency_key'), key);
+    assert.equal(params.get('result_node_id'), node.id);
+    if (status === 200) {
+        assert.equal(node.pendingTasks[0].taskId, 'project_img_original');
+        assert.equal(node.generationSubmissions, undefined);
+    } else {
+        assert.equal(node.generationSubmissions[0].idempotencyKey, key);
+    }
+});
+
+test('#576 an original terminal receipt clears the saved marker’s busy state', async () => {
+    const key = 'browser:proj-1:ph-old';
+    const taskId = 'project_img_original';
+    const node = {id:'img-old', pending:1, running:true,
+        generationSubmissions:[{idempotencyKey:key, requestPayload:{prompt:'old'}}]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    harness.fetchResponder = url => url.includes('/by-idempotency?')
+        ? fakeResponse({data:{task_id:taskId, idempotency_key:key}})
+        : fakeResponse({data:{status:'succeeded', result:{history_recorded:true, result_node_id:node.id,
+            history_record:{id:'generation-original', task_id:taskId, idempotency_key:key, status:'succeeded'},
+            final_node:{id:node.id, images:[{url:'/original.png', kind:'image'}], pending:1, running:true}}}});
+    let done = false;
+    const lookup = globalFunction(ctx, 'lookupSavedImageSubmission')(node.id, key).finally(() => { done = true; });
+    for(let i = 0; i < 20 && !done; i++){
+        await tick();
+        harness.advanceTimers();
+    }
+    assert.ok(done, 'original task status should settle');
+    await lookup;
+    assert.equal(node.pending, 0);
+    assert.equal(node.running, false);
+    assert.equal(node.generationSubmissions, undefined);
+    assert.equal(node.images[0].url, '/original.png');
+    assert.ok(harness.fetchLog.every(entry => entry.options?.method !== 'POST'));
+});
+
+test('#576 abandon retires only the chosen saved marker without a POST', async () => {
+    const first = {idempotencyKey:'first', requestPayload:{prompt:'first'}};
+    const second = {idempotencyKey:'second', requestPayload:{prompt:'second'}};
+    const node = {id:'img-old', pending:2, generationSubmissions:[first, second]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    harness.fetchResponder = () => fakeResponse({ok:false, status:404});
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    await tick();
+    await globalFunction(ctx, 'resolveSavedImageSubmission')(node.id, first.idempotencyKey, 'abandon');
+    assert.deepEqual(node.generationSubmissions.map(marker => marker.idempotencyKey), ['second']);
+    assert.equal(node.pending, 1);
+    assert.ok(harness.fetchLog.every(entry => entry.options?.method !== 'POST'));
+});
+
+test('#576 a lost resubmission response cannot cause a second POST', async () => {
+    const marker = {idempotencyKey:'old', requestPayload:{prompt:'old', n:1}};
+    const node = {id:'img-old', pending:1, generationSubmissions:[marker]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    harness.flushResult = true;
+    harness.fetchResponder = (_url, options) => {
+        if(options?.method === 'POST') throw new Error('lost response');
+        return fakeResponse({ok:false, status:503});
+    };
+    const resume = globalFunction(ctx, 'resumeSmartPendingTasks');
+    resume();
+    await tick();
+    await globalFunction(ctx, 'resolveSavedImageSubmission')(node.id, marker.idempotencyKey, 'retry');
+    resume();
+    await tick();
+    const posts = harness.fetchLog.filter(entry => entry.options?.method === 'POST');
+    assert.equal(posts.length, 1);
+    const newKey = JSON.parse(posts[0].options.body).idempotency_key;
+    assert.notEqual(newKey, marker.idempotencyKey);
+    assert.equal(node.generationSubmissions[0].idempotencyKey, newKey);
+    assert.ok(harness.fetchLog.some(entry => entry.url.includes(encodeURIComponent(newKey))));
+});
+
 test('runApiGeneration: flush failure keeps the marker, save-settle replay reuses the SAME idempotency_key (#189)', async () => {
     const node = { id: 'img-1', type: 'smart-image' };
     const nodes = [node];
@@ -1633,17 +1721,26 @@ for(const receipt of ['pending', 'terminal', 'other-node']) test(`#574: reload h
         evaluate(ctx, `canvas.history = ${JSON.stringify([{type:'online-image', status:'succeeded', task_id:'project_img_original',
             result_node_id:receipt === 'terminal' ? 'output' : 'other', idempotency_key:'original-key'}])}`);
     }
-    harness.fetchResponder = (_url, options) => options?.method === 'POST'
-        ? fakeResponse({ok:false, status:409, data:{detail:'stale'}})
+    const hub = readFileSync(new URL('../../static/js/smart-canvas.js', import.meta.url), 'utf8');
+    for (const name of ['terminalSmartGenerationTaskIds', 'mergeSmartSubmissionLists', 'pruneRegisteredSmartSubmissions']) {
+        evaluate(ctx, hub.match(new RegExp(`^function ${name}\\([^]*?^}`, 'm'))[0]);
+    }
+    harness.fetchResponder = url => url.includes('/by-idempotency?')
+        ? fakeResponse({ok:false, status:404})
         : fakeResponse({data:{status:'running'}});
+    // Match the load/merge order: project the authoritative receipts before resuming.
+    evaluate(ctx, 'pruneRegisteredSmartSubmissions(canvasState.nodes[0], terminalSmartGenerationTaskIds(canvas.history || []))');
     globalFunction(ctx, 'resumeSmartPendingTasks')();
     harness.advanceTimers();
     await tick();
-    if(receipt === 'pending') assert.deepEqual(harness.fetchLog.map(({url, options})=>[url, options?.method]), [
-        ['/api/project-library/proj-1/image-generation-tasks/project_img_original', undefined]
+    const requests = harness.fetchLog.map(({url, options}) => [url, options?.method || 'GET']);
+    if(receipt === 'pending') assert.deepEqual(requests, [
+        ['/api/project-library/proj-1/image-generation-tasks/project_img_original', 'GET']
     ]);
-    if(receipt === 'terminal') assert.deepEqual(harness.fetchLog, []);
-    if(receipt === 'other-node') assert.equal(JSON.parse(harness.fetchLog[0].options.body).idempotency_key, 'original-key');
+    if(receipt === 'terminal') assert.deepEqual(requests, []);
+    if(receipt === 'other-node') assert.deepEqual(requests, [
+        ['/api/project-library/proj-1/image-generation-tasks/by-idempotency?idempotency_key=original-key&result_node_id=output', 'GET']
+    ]);
 });
 
 test('resumeSmartGenerationSubmission: rejected(409) clears the marker, unknown(500x2) keeps it, double-fire guard', async () => {
@@ -2680,7 +2777,7 @@ for(const mode of ['decline', 'confirm', 'status-unavailable']) test(`#543: unkn
     assert.deepEqual(fromContext(node.failedGenerationTasks), [failed]);
 });
 
-test('retryFailedGeneration: 先取回已归档输出（无新计费），无归档则换新幂等键重新生成', async () => {
+test('retryFailedGeneration: 先取回归档，旧提交需要单独的计费确认入口', async () => {
     // ---- 路径 1：服务端已归档成功输出 → 直接取回，零 POST ----
     {
         const node = { id: 'img-1', type: 'smart-image', failedGenerationTasks: [{ taskId: 'project_img_1', error: 'boom' }] };
@@ -2704,7 +2801,7 @@ test('retryFailedGeneration: 先取回已归档输出（无新计费），无归
         assert.equal(node._retryInFlight, false, '防连点标志在 finally 清除');
         assert.ok(calls.some(c => c === 'edgeReveal:img-1'), '取回的图触发 edge reveal');
     }
-    // ---- 路径 2：无归档 → 新幂等键重新提交（不换键会永远重放同一个已失败任务）----
+    // #576：一个任务失败不等于授权提交另一个未经确认的旧标记。
     {
         const node = {
             id: 'img-2', type: 'smart-image',
@@ -2717,6 +2814,7 @@ test('retryFailedGeneration: 先取回已归档输出（无新计费），无归
             if (url === '/api/project-library/proj-1/image-generation-tasks/project_img_1?recover=0') {
                 return fakeResponse({ data: { status: 'failed', result: {} } });
             }
+            if (url.includes('/by-idempotency?')) return fakeResponse({ok:false, status:404});
             if (url === '/api/project-library/proj-1/image-generation-tasks') {
                 const body = JSON.parse(options.body);
                 return fakeResponse({ data: { task_id: 'project_img_2', idempotency_key: body.idempotency_key, route: { provider_id: 'p1', model: 'm1' } } });
@@ -2726,17 +2824,21 @@ test('retryFailedGeneration: 先取回已归档输出（无新计费），无归
             }
             throw new Error('unexpected url ' + url);
         };
-        const settled = globalFunction(ctx, 'retryFailedGeneration')('img-2');
+        await globalFunction(ctx, 'retryFailedGeneration')('img-2');
+        assert.equal(harness.fetchLog.filter(entry => entry.options?.method === 'POST').length, 0);
+        const resolve = globalFunction(ctx, 'resolveSavedImageSubmission');
+        const settled = resolve('img-2', 'k-old', 'retry');
+        await resolve('img-2', 'k-old', 'retry');
         await tick();
-        // 提交已发出：POST 带新幂等键。
         const postEntry = harness.fetchLog.find(f => f.url === '/api/project-library/proj-1/image-generation-tasks' && f.options.method === 'POST');
         assert.ok(postEntry, '重新生成发了 POST');
         const body = JSON.parse(postEntry.options.body);
-        assert.ok(body.idempotency_key.startsWith('regen-'), '新幂等键以 regen- 开头（显式重试是新的尝试）');
+        assert.match(body.idempotency_key, /^browser:proj-1:/);
+        assert.equal(harness.fetchLog.filter(entry => entry.options?.method === 'POST').length, 1);
         assert.notEqual(body.idempotency_key, 'k-old');
         assert.equal(body.result_node_id, 'img-2');
         assert.equal(body.prompt, 'p');
-        assert.deepEqual(fromContext(node.failedGenerationTasks), [], '重新提交时清除旧失败');
+        assert.equal(node.failedGenerationTasks[0].taskId, 'project_img_1', '旧失败属于另一笔任务');
         // 此刻 pending 任务已进节点、轮询在等 2000ms 受控定时器。
         assert.equal(node.pendingTasks.length, 1);
         assert.equal(node.pendingTasks[0].taskId, 'project_img_2');

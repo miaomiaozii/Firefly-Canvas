@@ -134,16 +134,15 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("result?.project_node_applied", self.source)
         self.assertIn("if(smartHistoryModal?.classList.contains('open')) scheduleSmartHistoryWindowRender(true);", self.source)
 
-    def test_project_submission_outcome_is_durable_and_replayed_with_the_same_key(self):
+    def test_project_submission_distinguishes_saved_intent_from_same_page_save_retry(self):
         self.assertIn("function upsertSmartGenerationSubmission(node, submission)", self.source)
         self.assertIn("requestPayload:{...payload}", self.source)
         self.assertIn("if(!await flushProjectCanvasBeforeGeneration())", self.source)
-        self.assertIn("async function postProjectImageTaskWithReplay(projectId, payload)", self.source)
         self.assertIn("unknown.smartSubmissionUnknown = true", self.source)
-        self.assertIn("async function resumeSmartGenerationSubmission(node, submission, registeredRetry)", self.source)
-        self.assertIn("registeredRetry?.task || await postProjectImageTaskWithReplay(projectId, payload)", self.source)
+        self.assertIn("smartPendingPersistenceKeys.has(s.idempotencyKey)", self.source)
         self.assertIn("idempotency_key:idempotencyKey", self.source)
-        self.assertIn("smartGenerationSubmissions(node).forEach", self.source)
+        self.assertIn("image-generation-tasks/by-idempotency?", self.source)
+        self.assertIn("lookupSavedImageSubmission(node.id, submission.idempotencyKey)", self.source)
 
     def test_project_merge_preserves_distinct_output_occurrences_that_share_one_asset(self):
         match = re.search(

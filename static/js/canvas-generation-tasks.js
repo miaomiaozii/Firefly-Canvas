@@ -23,11 +23,9 @@ function rememberRegisteredSmartSubmission(key){
     registeredSmartSubmissions.add(key);
     if(registeredSmartSubmissions.size > 512) registeredSmartSubmissions.delete(registeredSmartSubmissions.values().next().value);
 }
-// #189: idempotency keys of generation requests whose pre-generation flush failed.
-// They stay pending until the canvas save settles, when markAutosaveSaved() replays
-// them (the server dedupes by key). In-memory only: after a page reload the persisted
-// marker is recovered by the existing load-path resumeSmartPendingTasks() instead.
+// #189: only this page owns the right to submit after its pre-generation save failed.
 const smartPendingPersistenceKeys = new Set();
+let savedImageSubmissionScope = null;
 // Pending action runtime claims; durable records live on the anchored node.
 // video/local-edit/photoshop retain clear-on-send. Conversation keeps its record
 // and claim until formal registration is confirmed under the original request key;
@@ -124,17 +122,17 @@ function clearSmartGenerationSubmission(node, idempotencyKey){
     else delete node.generationSubmissions;
 }
 
-async function postProjectImageTaskWithReplay(projectId, payload){
+async function postProjectImageTaskWithReplay(projectId, payload, maxAttempts=2){
     let lastError = null;
-    for(let attempt = 0; attempt < 2; attempt += 1){
+    for(let attempt = 0; attempt < maxAttempts; attempt += 1){
         try {
             const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/image-generation-tasks`, {
                 method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
             });
             const data = await response.json().catch(() => ({}));
-            if(response.ok) return data;
+            if(response.ok && (maxAttempts > 1 || data.task_id)) return data;
             const error = new Error(apiErrorMessage(data, tr('smart.errRunFailed')));
-            if(response.status < 500){
+            if(!response.ok && response.status < 500){
                 error.smartSubmissionRejected = true;
                 throw error;
             }
@@ -142,9 +140,9 @@ async function postProjectImageTaskWithReplay(projectId, payload){
         } catch(error) {
             if(error?.smartSubmissionRejected) throw error;
             if(error?.message && !lastError) lastError = error;
-            if(attempt >= 1 || error?.name === 'AbortError') break;
+            if(attempt >= maxAttempts - 1 || error?.name === 'AbortError') break;
         }
-        await sleep(250);
+        if(maxAttempts > 1) await sleep(250);
     }
     const unknown = new Error(canvasCore.trf('smart.submitUnknownRecoverDetail', {m: lastError?.message || tr('smart.networkInterrupted')}));
     unknown.smartSubmissionUnknown = true;
@@ -1029,6 +1027,15 @@ function absorbProjectGenerationResult(result, taskId=''){
         }
         applyResultReferenceNote(resultNode, result);
         if(!smartPendingTasks(resultNode).length){
+            const originalKey = result.history_record?.idempotency_key;
+            // A terminal lookup can return the old canvas counters for the marker just retired.
+            if(originalKey && result.history_record?.task_id === taskId
+                && savedImageSubmissionState(resultNode.id, originalKey) === 'retired'
+                && !smartGenerationSubmissions(resultNode).length){
+                resultNode.pending = 0;
+                resultNode.running = false;
+                resultNode.queued = false;
+            }
             delete resultNode._pendingHistoryId;
             resultNode.runFinishedAt = nowMs();
             if(!resultNode.runStartedAt) resultNode.runStartedAt = resultNode.runFinishedAt;
@@ -1398,22 +1405,120 @@ async function retryFailedGenerationInner(node, expectedTaskId){
     }
     const submission = !unverifiedPaidTask && smartGenerationSubmissions(node).find(item => item && item.requestPayload);
     if(submission){
-        clearSmartFailedGenerationTasks(node);
-        // 显式重试使用新幂等键，避免服务端重放同一个已失败任务。
-        submission.idempotencyKey = `regen-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        await resumeSmartGenerationSubmission(node, submission);
-        canvasCore.render();
+        // A task failure does not authorize charging for a different, unverified marker.
+        await lookupSavedImageSubmission(node.id, submission.idempotencyKey);
         return;
     }
     canvasCore.render();
     toast(tr('smart.noRetryableRequest'));
 }
 
-async function resumeSmartGenerationSubmission(node, submission, registeredRetry){
+function savedImageSubmissions(){
+    const projectId = canvas?.project_id || canvas?.project || canvasCore.canvasId;
+    if(savedImageSubmissionScope?.projectId !== projectId || !savedImageSubmissionScope){
+        savedImageSubmissionScope = {projectId, states:new Map()};
+    }
+    return savedImageSubmissionScope;
+}
+
+function savedImageSubmissionKey(nodeId, key){
+    return JSON.stringify([nodeId, key]);
+}
+
+function savedImageSubmissionState(nodeId, key){
+    return savedImageSubmissions().states.get(savedImageSubmissionKey(nodeId, key));
+}
+
+function unverifiedImageSubmissions(node){
+    return smartGenerationSubmissions(node).filter(item => savedImageSubmissionState(node.id, item.idempotencyKey) === 'unverified');
+}
+
+function currentSavedImageSubmission(scope, nodeId, key){
+    if(savedImageSubmissions() !== scope) return null;
+    const node = canvasState.nodes.find(item => item.id === nodeId);
+    const marker = smartGenerationSubmissions(node).find(item => item.idempotencyKey === key);
+    return node && marker ? {node, marker} : null;
+}
+
+function retireSavedImageSubmission(node, key){
+    // A concurrent canvas rebase must not restore a marker this page already resolved.
+    savedImageSubmissions().states.set(savedImageSubmissionKey(node.id, key), 'retired');
+    clearSmartGenerationSubmission(node, key);
+    node.pending = Math.max(smartGenerationSubmissions(node).length,
+        smartPendingTasks(node).reduce((sum, task) => sum + Math.max(1, Number(task.count || 1)), 0));
+    if(!node.pending) node.running = false;
+    canvasCore.scheduleSave();
+}
+
+async function lookupSavedImageSubmission(nodeId, key){
+    const scope = savedImageSubmissions();
+    const markerKey = savedImageSubmissionKey(nodeId, key);
+    const inFlightKey = JSON.stringify([scope.projectId, nodeId, key]);
+    if(!scope.projectId || scope.states.has(markerKey) || activeSmartSubmissionRecoveries.has(inFlightKey)
+        || smartPendingPersistenceKeys.has(key)) return;
+    scope.states.set(markerKey, 'looking');
+    const query = new URLSearchParams({idempotency_key:key, result_node_id:nodeId});
+    let original;
+    try {
+        const response = await fetch(`/api/project-library/${encodeURIComponent(scope.projectId)}/image-generation-tasks/by-idempotency?${query}`, {
+            cache:'no-store', signal:globalThis.AbortSignal?.timeout?.(8000)
+        });
+        if(response.ok) original = await response.json();
+    } catch {
+        // #348: lookup failure goes to the unverified card, never to a paid submit.
+        console.warn('Saved image submission lookup unavailable');
+    }
+    const current = currentSavedImageSubmission(scope, nodeId, key);
+    if(!current){
+        scope.states.delete(markerKey);
+        return;
+    }
+    if(typeof original?.task_id !== 'string' || !original.task_id || original.idempotency_key !== key){
+        scope.states.set(markerKey, 'unverified');
+        canvasCore.render();
+        return;
+    }
+    await resumeSmartGenerationSubmission(current.node, current.marker, {task:original, reconnect:true});
+}
+
+async function resolveSavedImageSubmission(nodeId, key, action){
+    const scope = savedImageSubmissions();
+    const markerKey = savedImageSubmissionKey(nodeId, key);
+    const current = currentSavedImageSubmission(scope, nodeId, key);
+    if(!current || scope.states.get(markerKey) !== 'unverified') return;
+    if(action === 'abandon') {
+        retireSavedImageSubmission(current.node, key);
+        canvasCore.render();
+        await flushProjectCanvasBeforeGeneration();
+        return;
+    }
+    const request = current.marker.requestPayload;
+    if(action !== 'retry' || !request?.prompt) return;
+    const freshKey = `browser:${scope.projectId}:${globalThis.crypto?.randomUUID?.() || uid('generation')}`;
+    const newMarkerKey = savedImageSubmissionKey(nodeId, freshKey);
+    retireSavedImageSubmission(current.node, key);
+    upsertSmartGenerationSubmission(current.node, {...current.marker,
+        idempotencyKey:freshKey, requestPayload:{...request, idempotency_key:freshKey}});
+    scope.states.set(newMarkerKey, 'sending');
+    canvasCore.render();
+    try {
+        if(!await flushProjectCanvasBeforeGeneration()) return;
+        const latest = currentSavedImageSubmission(scope, nodeId, freshKey);
+        if(latest) await resumeSmartGenerationSubmission(latest.node, latest.marker, undefined, 1);
+    } catch {
+        if(savedImageSubmissions() === scope) toast(tr('smart.projectSaveFailed'));
+    } finally {
+        if(scope.states.get(newMarkerKey) === 'sending') scope.states.delete(newMarkerKey);
+        if(currentSavedImageSubmission(scope, nodeId, freshKey)) await lookupSavedImageSubmission(nodeId, freshKey);
+    }
+}
+
+async function resumeSmartGenerationSubmission(node, submission, registeredRetry, maxAttempts=2){
     const nodeId = String(node?.id || '');
     const idempotencyKey = String(submission?.idempotencyKey || '');
     if(!nodeId || !idempotencyKey) return;
-    const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
+    const scope = savedImageSubmissions();
+    const projectId = scope.projectId;
     const recoveryKey = JSON.stringify([projectId, nodeId, idempotencyKey]);
     if(activeSmartSubmissionRecoveries.has(recoveryKey)) return;
     if(!registeredRetry){
@@ -1425,8 +1530,9 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
     activeSmartSubmissionRecoveries.add(recoveryKey);
     try {
         const payload = {...(submission.requestPayload || {}), idempotency_key:idempotencyKey, result_node_id:nodeId, base_revision:Number(canvas.revision || 0)};
-        const task = registeredRetry?.task || await postProjectImageTaskWithReplay(projectId, payload);
+        const task = registeredRetry?.task || await postProjectImageTaskWithReplay(projectId, payload, maxAttempts);
         if(task.task_id) rememberRegisteredSmartSubmission(recoveryKey);
+        if(savedImageSubmissions() !== scope) return;
         const pendingHistoryId = String(submission.pendingHistoryId || smartPendingHistoryId(task.task_id));
         const taskResult = {
             taskIds:[task.task_id].filter(Boolean),
@@ -1440,12 +1546,9 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
             idempotencyKey:task.idempotency_key || idempotencyKey
         };
         await canvasCore.acceptProjectGenerationRegistration(taskResult);
-        const currentNode = canvasState.nodes.find(item => String(item.id || '') === nodeId) || node;
-        if(registeredRetry){
-            clearSmartFailedGenerationTasks(currentNode);
-        }else{
-            clearSmartGenerationSubmission(currentNode, idempotencyKey);
-        }
+        if(savedImageSubmissions() !== scope) return;
+        const currentNode = canvasState.nodes.find(item => String(item.id || '') === nodeId);
+        if(!currentNode) return;
         const taskIds = taskResult.taskIds;
         const newTasks = taskIds.map(taskId => ({
             taskId,
@@ -1460,6 +1563,13 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
             idempotencyKey
         }));
         currentNode.pendingTasks = [...smartPendingTasks(currentNode).filter(item => !taskIds.includes(item.taskId)), ...newTasks];
+        // Keep the saved intent until the original task is represented locally.
+        if(registeredRetry?.reconnect || maxAttempts === 1){
+            retireSavedImageSubmission(currentNode, idempotencyKey);
+        }else{
+            if(registeredRetry) clearSmartFailedGenerationTasks(currentNode);
+            else clearSmartGenerationSubmission(currentNode, idempotencyKey);
+        }
         // 恢复提交同样固化比例（size 取原始请求快照，服务端 task_record 也带 size）。
         const resumeSize = String((submission?.requestPayload?.size || payload?.size || submission?.size || ''));
         currentNode._generationAspect = parseSizeAspect(resumeSize);
@@ -1472,12 +1582,15 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
         canvasCore.scheduleSave();
         await resumeSmartPendingNode(currentNode, {taskIds});
     } catch(error) {
+        if(savedImageSubmissions() !== scope) return;
         if(!registeredRetry && !error?.smartSubmissionUnknown){
-            const currentNode = canvasState.nodes.find(item => String(item.id || '') === nodeId) || node;
-            clearSmartGenerationSubmission(currentNode, idempotencyKey);
+            const currentNode = canvasState.nodes.find(item => String(item.id || '') === nodeId);
+            if(maxAttempts === 1 && currentNode) retireSavedImageSubmission(currentNode, idempotencyKey);
+            else clearSmartGenerationSubmission(currentNode, idempotencyKey);
             canvasCore.scheduleSave();
         }
-        toast((error?.message || tr('smart.recoverSubmitFailed')).slice(0, 160));
+        if(registeredRetry?.reconnect) scope.states.delete(savedImageSubmissionKey(nodeId, idempotencyKey));
+        if(maxAttempts !== 1 || !error?.smartSubmissionUnknown) toast((error?.message || tr('smart.recoverSubmitFailed')).slice(0, 160));
     } finally {
         activeSmartSubmissionRecoveries.delete(recoveryKey);
     }
@@ -1485,11 +1598,15 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
 
 function resumeSmartPendingTasks(){
     resumeSmartProjectImageFailures();
-    canvasState.nodes.filter(node => smartGenerationSubmissions(node).length).forEach(node => {
-        smartGenerationSubmissions(node).forEach(submission => {
-            void resumeSmartGenerationSubmission(node, submission);
-        });
-    });
+    for(const node of canvasState.nodes){
+        for(const submission of smartGenerationSubmissions(node)){
+            if(savedImageSubmissionState(node.id, submission.idempotencyKey) === 'retired'){
+                retireSavedImageSubmission(node, submission.idempotencyKey);
+            }else{
+                void lookupSavedImageSubmission(node.id, submission.idempotencyKey);
+            }
+        }
+    }
     canvasState.nodes.filter(node => smartPendingTasks(node).length).forEach(node => {
         // #348: 页面加载后的后台恢复；resumeSmartPendingNode 内部已按任务自行处理失败。
         void resumeSmartPendingNode(node).catch(error => { /* #348: 同上——后台恢复的 fire-and-forget 跟踪 */ });

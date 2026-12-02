@@ -222,17 +222,20 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        self.assertEqual(rev["reverse_names"], 283)
-        self.assertEqual(rev["reverse_core_refs"], 1051)
-        self.assertEqual(rev["core_dominant_names"], 185)
-        self.assertEqual(rev["core_dominant_core_refs"], 846)
+        self.assertEqual(rev["reverse_names"], 286)
+        self.assertEqual(rev["reverse_core_refs"], 1055)
+        self.assertEqual(rev["core_dominant_names"], 187)
+        self.assertEqual(rev["core_dominant_core_refs"], 849)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
-        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 35)
+        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 36)
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),
-                                           ("clearSmartFailedGenerationTasks", 2, 3),
-                                           ("smartProjectImageRecoveries", 1, 0)):
+                                           ("clearSmartFailedGenerationTasks", 2, 2),
+                                           ("smartProjectImageRecoveries", 1, 0),
+                                           ("savedImageSubmissionState", 1, 3),
+                                           ("unverifiedImageSubmissions", 1, 0),
+                                           ("resolveSavedImageSubmission", 1, 0)):
             row = rows[("canvas-generation-tasks.js", name)]
             self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
         self.assertEqual(rows[("canvas-generation-cascade.js", "composer")]["core_refs"], 66)

@@ -40,6 +40,7 @@ function editor(initial=seed()){
         pendingRemoteUpdatedAt:0,pendingAgentMergeFingerprint:'',pendingAgentMergeUndo:false,
         conversationCanvasLastAcceptedRevision:0,smartGenerationNodeRevisions:new Map(),smartNodeRunTokens:new Map(),smartRunTokens:new Map(),
         projectMediaImportCache:new Map(),activeProjectMediaImports:0,projectMediaImportWaiters:[],
+        savedImageSubmissionScope:null,
         SMART_LOG_PREVIEW_NODE_ID:'__preview__',DEBOUNCED_SAVE_MS:3000,viewport:{x:0,y:0,scale:1},canvasDefaultSmartSettings:{},initialSmartSettings:{},
         smartSaveButton:null,smartHistoryModal:null,assetLibraryOpen:false,
         // Rendering and unrelated background polling are browser I/O, not the
@@ -88,6 +89,16 @@ test('#574: a receipt retires only its matching submission even when the local j
     assert.equal(remoteOnly.generationSubmissions, undefined);
     assert.equal(remoteOnly.pending, 0);
     assert.equal(remoteOnly.running, false);
+});
+
+test('#574/#576: a terminal receipt and a retired local intent suppress only their own node and key', () => {
+    const e = editor();
+    const node = (id, keys, pendingTasks=[]) => ({id, generationSubmissions:keys.map(idempotencyKey => ({idempotencyKey})), pendingTasks});
+    const receipts = e.call('terminalSmartGenerationTaskIds', [{type:'online-image', status:'succeeded', result_node_id:'one', task_id:'task-one', idempotency_key:'receipt'}]);
+    e.ctx.savedImageSubmissionState = (id, key) => id === 'one' && key === 'abandoned' ? 'retired' : '';
+    const merged = (id, pending=[]) => fromContext(e.call('mergeSmartSubmissionLists', node(id, ['receipt','abandoned','pending','keep']), node(id, ['keep'], pending), receipts)).map(item => item.idempotencyKey);
+    assert.deepEqual(merged('one', [{taskId:'pending-task', idempotencyKey:'pending'}]), ['keep']);
+    assert.deepEqual(merged('two'), ['receipt','abandoned','pending','keep']);
 });
 
 test('#413 completion GET is not branch activity, while new messages and completion turns still protect history', async t=>{
