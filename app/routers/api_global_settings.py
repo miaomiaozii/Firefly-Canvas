@@ -38,8 +38,12 @@ def save_global_preferences(theme: Optional[str], language: str, autosave_interv
 
 
 def switch_project_library(path: str, move_existing: bool):
+    from app.routers.api_project_library import project_has_active_local_edit
+
     global FIREFLY_PROJECT_STORE, PROJECT_LIBRARY_MIGRATION_ACTIVE
     with PROJECT_LIBRARY_SWITCH_LOCK:
+        if project_has_active_local_edit():
+            raise ProjectStoreError('仍有局部编辑正在执行，请等待完成后再移动项目库')
         PROJECT_LIBRARY_MIGRATION_ACTIVE = True
         old_store = _app_main.FIREFLY_PROJECT_STORE
         new_store = None

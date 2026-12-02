@@ -952,7 +952,7 @@
         {
           "module": "app/routers/api_project_library.py",
           "ordinal": 1,
-          "ast_sha256": "6cb1b0916a71ae9b61972a15919183e965a8baf1d4c3a6c2c2d05001e48cfc7e"
+          "ast_sha256": "9778202843b181f4e855da850793b594b34e13a3db840e5ffef126aadea6f777"
         },
         {
           "module": "app/services/projects.py",
@@ -2619,7 +2619,7 @@
         {
           "module": "app/routers/api_project_library.py",
           "ordinal": 1,
-          "ast_sha256": "89d2eac99343a61d8d96e5e37bb0a960de6a74ee2a8e2c87e4b593ee7b8adeac"
+          "ast_sha256": "898c4e9306bf6c6b7119debd1918b92214a09cbec7ea05f255dbf37660e06496"
         },
         {
           "module": "app/services/agents.py",
@@ -3940,7 +3940,7 @@
         {
           "module": "app/routers/api_global_settings.py",
           "ordinal": 1,
-          "ast_sha256": "ff4b967d617f243bbd329c393960d34f8c0dd5325fbaa8ceb4d3f4e5abbc727d"
+          "ast_sha256": "960c2113b24d411ca31f09db778e79c9e03b7a71e80f419a4a74b1dd8c9adeda"
         },
         {
           "module": "app/services/projects.py",

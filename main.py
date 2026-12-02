@@ -126,17 +126,14 @@ async def canvas_diagnostics(request: Request):
     return {'ok': True}
 
 async def project_local_edit_online_adapter(request: Dict[str, Any]) -> bytes:
-    """Run local-edit generation through the normal routed online boundary.
+    """Return the model bytes; the endpoint owns compositing and archiving."""
+    from app.services.local_edit_provider import download_local_edit_result, local_edit_attempt, local_edit_error
 
-    The local-edit endpoint owns cropping and compositing; this adapter only
-    turns the already-prepared input asset plus project references into one
-    routed image request and returns the model image bytes.
-    """
     project_id = str(request.get("project_id") or "").strip()
     input_asset_id = str(request.get("input_asset_id") or "").strip()
     reference_asset_ids = [str(value).strip() for value in request.get("reference_asset_ids") or [] if str(value).strip()]
     if not project_id or not input_asset_id:
-        raise ProjectStoreError("局部编辑在线适配器缺少项目或模型输入资源")
+        raise local_edit_error("INVALID_PARAMS")
     if input_asset_id not in reference_asset_ids:
         reference_asset_ids.insert(0, input_asset_id)
     prompt = str(request.get("prompt") or "").strip()
@@ -159,25 +156,34 @@ async def project_local_edit_online_adapter(request: Dict[str, Any]) -> bytes:
         provider_id=str(request.get("provider_id") or ""),
         model=str(request.get("model") or ""),
     )
-    result = await project_agent_default_image_adapter({
-        "project_id": project_id,
-        "task_id": f"local-edit-{uuid.uuid4().hex}",
-        "model_type": "image",
-        "count": 1,
-        "prompt": prompt,
-        "params": {
-            "size": size,
-            "aspect_ratio": request_snapshot.aspect_ratio,
-            "resolution": request_snapshot.resolution,
-            "quality": request_snapshot.quality,
-            "provider_id": route.provider_id,
-            "model": route.model,
-            "reference_asset_ids": reference_asset_ids,
-        },
-    })
-    candidate = (result.get("images") or [None])[0]
-    candidate_type = str(candidate.get("type") or "").strip().lower() if isinstance(candidate, dict) else ""
-    value = (candidate.get("url") or candidate.get("value") or candidate.get("b64_json")) if isinstance(candidate, dict) else candidate
+    with local_edit_attempt():
+        result = await project_agent_default_image_adapter({
+            "project_id": project_id,
+            "task_id": request.get("task_id") or f"local-edit-{uuid.uuid4().hex}",
+            "model_type": "image",
+            "count": 1,
+            "prompt": prompt,
+            "params": {
+                "size": size,
+                "aspect_ratio": request_snapshot.aspect_ratio,
+                "resolution": request_snapshot.resolution,
+                "quality": request_snapshot.quality,
+                "provider_id": route.provider_id,
+                "model": route.model,
+                "reference_asset_ids": reference_asset_ids,
+            },
+        })
+    candidate = ((result.get("images") if isinstance(result, dict) else None) or [None])[0]
+    candidate_type = ""
+    if isinstance(candidate, dict):
+        value = candidate.get("url") or candidate.get("value")
+        if value:
+            candidate_type = str(candidate.get("type") or "").strip().lower()
+        else:
+            value = candidate.get("b64_json")
+            candidate_type = "b64"
+    else:
+        value = candidate
     if isinstance(value, str):
         if value.startswith("data:") and ";base64," in value:
             value = value.split(";base64,", 1)[1]
@@ -187,13 +193,19 @@ async def project_local_edit_online_adapter(request: Dict[str, Any]) -> bytes:
             try:
                 decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
             except (ValueError, binascii.Error):
-                decoded = b""
-            if decoded:
-                return decoded
-    path = output_file_from_url(value)
-    if path and Path(path).is_file():
-        return Path(path).read_bytes()
-    raise ProjectStoreError("在线局部编辑没有返回可读取的图片")
+                raise local_edit_error("DAMAGED_IMAGE") from None
+            if not decoded:
+                raise local_edit_error("DAMAGED_IMAGE")
+            return decoded
+        try:
+            path = output_file_from_url(value)
+            if path and Path(path).is_file():
+                return Path(path).read_bytes()
+        except (OSError, HTTPException, ValueError):
+            raise local_edit_error("DAMAGED_IMAGE") from None
+        if value.lower().startswith(("http://", "https://")):
+            return await download_local_edit_result(value)
+    raise local_edit_error("DAMAGED_IMAGE" if value is not None else "SUBMISSION_UNKNOWN")
 
 def conversation_pending_task_keys(
     project_id: str,
@@ -362,6 +374,14 @@ async def startup_event():
     global GLOBAL_LOOP, PROJECT_MEDIA_IMPORT_ACCEPTING, PROJECT_MEDIA_IMPORT_SHUTTING_DOWN, PROJECT_CONVERSATION_RUNNER
     GLOBAL_LOOP = asyncio.get_running_loop()
     _core_runtime.GLOBAL_LOOP = GLOBAL_LOOP
+    try:
+        if not await _r_api_project_library.drain_project_local_edits():
+            raise ProjectStoreError('仍有局部编辑未结算')
+        await asyncio.to_thread(project_store_call, 'recover_interrupted_local_edits')
+    except (OSError, ProjectStoreError):
+        logger.warning('局部编辑任务对账失败，暂不接受新的在线局部编辑')
+    else:
+        _r_api_project_library.enable_project_local_edits()
     _r_api_agent_tools.start_agent_ops_lifetime()
     from app.services.result_downloads import downloads
     from app.routers.api_project_library import _recover_project_image_result_link
@@ -450,6 +470,7 @@ async def shutdown_event():
             PROJECT_MEDIA_IMPORT_ACCEPTING = True
     # Agent cleanup can still use the store; drain it before any store closes.
     await _r_api_agent_tools.shutdown_agent_ops_lifetime()
+    local_edits_drained = await _r_api_project_library.drain_project_local_edits()
     video_drained = await _r_api_project_library.shutdown_project_generation_tasks()
     if video_drained is not False:
         with CANVAS_TASK_LOCK:
@@ -479,8 +500,11 @@ async def shutdown_event():
         # Joining the shared executor here would defeat the drain deadline. Leave the Store open
         # for remaining writes; on restart, any durable accepted receipt can resume querying.
         raise RuntimeError("Project generation workers did not drain; ProjectStore left open")
+    if not local_edits_drained:
+        raise RuntimeError("Local-edit workers did not drain; ProjectStore left open")
     await asyncio.to_thread(project_store_call, "close")
     _r_api_project_library._end_video_generation_shutdown()
+    _r_api_project_library.enable_project_local_edits()
 
 
 @asynccontextmanager

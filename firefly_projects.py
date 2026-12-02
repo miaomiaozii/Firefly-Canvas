@@ -11,9 +11,10 @@ import copy
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
-from app.constants import NODE_TYPE_AGENT, NODE_TYPE_IMAGE
+from app.constants import NODE_TYPE_AGENT, NODE_TYPE_IMAGE, NODE_TYPE_LOCAL_EDIT
 import re
 import shutil
 import stat
@@ -35,6 +36,8 @@ DEFAULT_PROJECTS_ROOT = Path(r"D:\Firefly-Canvas-Projects")
 MEDIA_TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 ORIGINAL_MEDIA_TRANSACTION_FORMAT = "firefly-original-media-transaction-v1"
 ORIGINAL_MEDIA_TRANSACTION_NAME = "original-media-transaction.json"
+LOCAL_EDIT_RECEIPTS_NAME = "local-edit-receipts.json"
+logger = logging.getLogger(__name__)
 
 
 class ProjectStoreError(RuntimeError):
@@ -900,10 +903,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
     @staticmethod
     def _strip_paid_image_runtime(canvas: Dict[str, Any], terminal_ids: Optional[set[str]] = None) -> None:
-        # A portable snapshot does not confer ownership of a paid request. A
-        # local rollback only drops receipts that the live history already settled.
+        # Restored snapshots cannot confer local-edit ownership. Image polls have a separate live recovery protocol.
         for node in canvas.get("nodes") or []:
-            if not isinstance(node, dict) or not isinstance(tasks := node.get("pendingTasks"), list):
+            if not isinstance(node, dict):
+                continue
+            ProjectStore._drop_local_edit_markers(node)
+            tasks = node.get("pendingTasks")
+            if not isinstance(tasks, list):
                 continue
             kept = [task for task in tasks if not (
                 isinstance(task, dict) and isinstance(task.get("provider_task"), dict)
@@ -1117,6 +1123,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     or trash_metadata.get("project_id") != project_id
                 ):
                     raise ProjectStoreError("项目回收站元数据与项目标识不一致")
+                canvas_path = self._safe_project_path(source, "canvas.json")
+                try:
+                    canvas = _read_json(canvas_path)
+                except (FileNotFoundError, ValueError):
+                    canvas = None  # Opening the project will recover the canvas without local-edit markers.
+                if canvas is not None and self._drop_canvas_local_edit_markers(canvas):
+                    _write_json_atomic(canvas_path, self._project_canvas_for_persistence(canvas), keep_backup=False)
                 os.replace(source, target)
                 try:
                     (target / "trash.json").unlink()
@@ -2202,6 +2215,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         restored[key] = copy.deepcopy(snapshot[key])
                     else:
                         restored.pop(key, None)
+                cls._drop_local_edit_markers(restored)
+                cls._carry_local_edit_markers(node, restored)
             cls._remove_deleted_asset_tombstone(restored, "deletedOutputTombstones", asset_id)
             cls._remove_deleted_asset_tombstone(restored, "deletedInputTombstones", asset_id)
             restored_nodes.append(restored)
@@ -2589,6 +2604,303 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     "removed_files": [item.get("media_filename") for item in deleted_items],
                     "reset_node_ids": reset_node_ids,
                 }
+
+    @staticmethod
+    def _is_local_edit_marker(task: Any) -> bool:
+        return isinstance(task, dict) and task.get("kind") == NODE_TYPE_LOCAL_EDIT
+
+    @classmethod
+    def _drop_local_edit_markers(cls, node: Dict[str, Any], task_id: str | None = None) -> bool:
+        tasks = node.get("pendingTasks")
+        if not isinstance(tasks, list):
+            return False
+        kept = [task for task in tasks if not (
+            cls._is_local_edit_marker(task) and (task_id is None or task.get("taskId") == task_id)
+        )]
+        if len(kept) == len(tasks):
+            return False
+        if kept:
+            node["pendingTasks"] = kept
+            node["pending"] = sum(max(1, task["count"]) if isinstance(task, dict)
+                                  and type(task.get("count")) is int else 1 for task in kept)
+        else:
+            node.pop("pendingTasks", None)
+            submissions = node.get("generationSubmissions")
+            if isinstance(submissions, list) and submissions:
+                node["pending"] = len(submissions)
+            else:
+                node.pop("pending", None)
+        return True
+
+    @classmethod
+    def _drop_canvas_local_edit_markers(cls, canvas: Dict[str, Any]) -> bool:
+        changed = False
+        for node in canvas.get("nodes") or []:
+            if isinstance(node, dict) and cls._drop_local_edit_markers(node):
+                changed = True
+        return changed
+
+    @staticmethod
+    def _append_local_edit_marker(node: Dict[str, Any], marker: Dict[str, Any]) -> None:
+        tasks = node.get("pendingTasks")
+        kept = tasks if isinstance(tasks, list) else []
+        node["pendingTasks"] = [*kept, copy.deepcopy(marker)]
+        node["pending"] = 1 + sum(max(1, task["count"]) if isinstance(task, dict)
+                                  and type(task.get("count")) is int else 1 for task in kept)
+
+    @classmethod
+    def _carry_local_edit_markers(cls, existing: Dict[str, Any], node: Dict[str, Any]) -> None:
+        if existing.get("type") != NODE_TYPE_LOCAL_EDIT or node.get("type") != NODE_TYPE_LOCAL_EDIT:
+            return
+        tasks = existing.get("pendingTasks")
+        if isinstance(tasks, list):
+            for task in tasks:
+                if cls._is_local_edit_marker(task):
+                    cls._append_local_edit_marker(node, task)
+
+    @staticmethod
+    def _valid_local_edit_receipt(record: Any) -> bool:
+        if not isinstance(record, dict) or record.get("state") not in ("admitting", "running", "settling", "terminal"):
+            return False
+        if not all(isinstance(record.get(name), str) for name in ("digest", "node_id", "task_id")):
+            return False
+        receipt = record.get("receipt")
+        if not isinstance(receipt, dict) or not {"history", "node", "assets", "failure"} <= receipt.keys():
+            return False
+        history = receipt["history"]
+        failure = receipt["failure"]
+        if not isinstance(history, dict) or history.get("id") != record["task_id"] or type(history.get("created_at")) is not int:
+            return False
+        if any(receipt[name] is not None and not isinstance(receipt[name], dict) for name in ("node", "assets", "failure")):
+            return False
+        if failure is not None and (type(failure.get("http_status")) is not int or not isinstance(failure.get("detail"), dict)):
+            return False
+        return record["state"] != "settling" or (
+            isinstance(record.get("base_canvas"), str) and isinstance(record.get("settled_canvas"), str)
+            and type(record.get("revision")) is int and type(record.get("updated_at")) is int
+        )
+
+    def _local_edit_receipts(self, project_id: str) -> tuple[Path, Dict[str, Any]]:
+        path = self._safe_project_path(self._project_directory(project_id), LOCAL_EDIT_RECEIPTS_NAME)
+        try:
+            payload = _read_json(path)
+        except FileNotFoundError:
+            return path, {}
+        except (OSError, ValueError) as exc:
+            raise ProjectStoreError("无法读取局部编辑任务记录，未继续提交") from exc
+        receipts = payload.get("receipts")
+        if not isinstance(receipts, dict) or not all(self._valid_local_edit_receipt(record) for record in receipts.values()):
+            raise ProjectStoreError("局部编辑任务记录格式无效，未继续提交")
+        return path, receipts
+
+    def _local_edit_replay(
+        self, project_id: str, path: Path, receipts: Dict[str, Any], key: str, digest: str, canvas: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        record = receipts[key]
+        if record["digest"] != digest:
+            raise RevisionConflict(canvas, "此幂等键已用于不同的局部编辑请求")
+        if record["state"] == "settling":
+            return self._apply_local_edit_intent(project_id, path, receipts, key)
+        return copy.deepcopy(record["receipt"])
+
+    @staticmethod
+    def _local_edit_target(canvas: Dict[str, Any], node_id: str) -> Dict[str, Any] | None:
+        return next((node for node in canvas.get("nodes") or [] if isinstance(node, dict)
+                     and node.get("id") == node_id), None)
+
+    def lookup_local_edit(self, project_id: str, key: str, digest: str) -> Dict[str, Any] | None:
+        with self._lock:
+            canvas = self.canvas(project_id)
+            path, receipts = self._local_edit_receipts(project_id)
+            return self._local_edit_replay(project_id, path, receipts, key, digest, canvas) if key in receipts else None
+
+    def begin_local_edit(
+        self, project_id: str, key: str, digest: str, *, base_revision: int, history: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        with self._lock:
+            opened = self.canvas(project_id)
+            path, receipts = self._local_edit_receipts(project_id)
+            if key in receipts:
+                receipt = self._local_edit_replay(project_id, path, receipts, key, digest, opened)
+                return {"admitted": False, "receipt": receipt}
+            if base_revision != int(opened.get("revision") or 0):
+                raise RevisionConflict(opened)
+            node_id = str(history.get("result_node_id") or "")
+            canvas = self._project_canvas_for_persistence(opened)
+            node = self._local_edit_target(canvas, node_id)
+            if node is None or node.get("type") != NODE_TYPE_LOCAL_EDIT:
+                raise InvalidMutation("局部编辑任务必须绑定已保存的局部编辑节点")
+            if any(record["node_id"] == node_id and record["state"] != "terminal" for record in receipts.values()):
+                raise RevisionConflict(opened, "该节点已有进行中的局部编辑任务")
+            task_id = str(history.get("id") or f"local-edit-{uuid.uuid4().hex}")
+            started = int(history.get("created_at") or history.get("createdAt") or _now_ms())
+            pending_history = {**copy.deepcopy(history), "id": task_id,
+                               "type": NODE_TYPE_LOCAL_EDIT, "status": "running", "result_node_id": node_id,
+                               "created_at": started, "createdAt": started}
+            receipt = {"history": pending_history, "node": None, "assets": None, "failure": None}
+            record = {"digest": digest, "task_id": task_id, "node_id": node_id, "state": "admitting", "receipt": receipt}
+            receipts[key] = record
+            self._append_local_edit_marker(node, {
+                "kind": NODE_TYPE_LOCAL_EDIT, "taskId": task_id, "count": 1, "created_at": started, "createdAt": started,
+            })
+            previous = self._canvases[project_id]
+            canvas.update(revision=int(previous.get("revision") or 0) + 1,
+                          updated_at=max(_now_ms(), int(previous.get("updated_at") or 0) + 1))
+            try:
+                # Only a durable running receipt permits payment. An interrupted admission cannot have called the provider.
+                _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
+                self._canvases[project_id] = canvas
+                self.flush(project_id)
+                record["state"] = "running"
+                _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
+            except BaseException:
+                self._canvases[project_id] = previous
+                try:
+                    self.flush(project_id)
+                    del receipts[key]
+                    _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
+                except Exception as exc:
+                    logger.warning("Local edit admission rollback failed for %s (%s)", project_id, type(exc).__name__)
+                raise
+            return {"admitted": True, "receipt": copy.deepcopy(receipt)}
+
+    def _local_edit_canvas_digest(self, canvas: Dict[str, Any]) -> str:
+        data = json.dumps(self._project_canvas_for_persistence(canvas), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+    def _local_edit_owned_node(self, canvas: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any] | None:
+        node = self._local_edit_target(canvas, record["node_id"])
+        if node is not None and node.get("type") == NODE_TYPE_LOCAL_EDIT and any(
+            self._is_local_edit_marker(task) and task.get("taskId") == record["task_id"]
+            for task in node.get("pendingTasks") or []
+        ):
+            return node
+        return None
+
+    def _local_edit_terminal_history(self, project_id: str, history: Dict[str, Any]) -> list[Dict[str, Any]]:
+        return copy.deepcopy([
+            item for item in self._histories[project_id]
+            if not isinstance(item, dict) or item.get("id") != history["id"]
+        ][-4999:] + [history])
+
+    def _apply_local_edit_intent(self, project_id: str, path: Path, receipts: Dict[str, Any], key: str) -> Dict[str, Any]:
+        record = receipts[key]
+        canvas = self._project_canvas_for_persistence(self.canvas(project_id))
+        receipt = record["receipt"]
+        fingerprint = self._local_edit_canvas_digest(canvas)
+        if fingerprint == record["base_canvas"]:
+            node = self._local_edit_owned_node(canvas, record)
+            if node is not None:
+                node_index = canvas["nodes"].index(node)
+                if receipt["node"] is not None:
+                    canvas["nodes"][node_index] = copy.deepcopy(receipt["node"])
+                else:
+                    self._drop_local_edit_markers(node, record["task_id"])
+            canvas.update(revision=record["revision"], updated_at=record["updated_at"])
+        elif fingerprint != record["settled_canvas"]:
+            # If the canvas diverged after intent, the archived payment is known but attachment is not safe.
+            receipt["node"] = None
+            node = self._local_edit_owned_node(canvas, record)
+            if node is not None:
+                self._drop_local_edit_markers(node, record["task_id"])
+            canvas.update(revision=int(canvas.get("revision") or 0) + 1,
+                          updated_at=max(_now_ms(), int(canvas.get("updated_at") or 0) + 1))
+        self._canvases[project_id] = canvas
+        self._histories[project_id] = self._local_edit_terminal_history(project_id, receipt["history"])
+        self._persist_history(project_id)
+        self.flush(project_id)
+        receipts[key] = {name: record[name] for name in ("digest", "node_id", "task_id", "receipt")}
+        receipts[key]["state"] = "terminal"
+        _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
+        return copy.deepcopy(receipt)
+
+    def finish_local_edit(
+        self, project_id: str, key: str, *, history: Dict[str, Any], node_fields: Dict[str, Any] | None = None,
+        assets: Dict[str, Any] | None = None, failure: Dict[str, Any] | None = None,
+        compatible: Callable[[Dict[str, Any], Dict[str, Any]], bool] | None = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            opened = self.canvas(project_id)
+            path, receipts = self._local_edit_receipts(project_id)
+            record = receipts.get(key)
+            if record is None or record["state"] == "admitting":
+                raise InvalidMutation("局部编辑任务未登记")
+            if record["state"] == "terminal":
+                return copy.deepcopy(record["receipt"])
+            if record["state"] == "settling":
+                return self._apply_local_edit_intent(project_id, path, receipts, key)
+            submitted = record["receipt"]["history"]
+            terminal = {**copy.deepcopy(submitted), **copy.deepcopy(history), "id": submitted["id"],
+                        "type": NODE_TYPE_LOCAL_EDIT, "result_node_id": record["node_id"],
+                        "created_at": submitted["created_at"], "createdAt": submitted["createdAt"],
+                        "status": "failed" if failure is not None else "succeeded"}
+            canvas = self._project_canvas_for_persistence(opened)
+            base_canvas = self._local_edit_canvas_digest(canvas)
+            node = self._local_edit_owned_node(canvas, record)
+            applied = None
+            if node is not None:
+                matches = failure is None and node_fields is not None
+                if matches and compatible is not None:
+                    try:
+                        matches = compatible(opened, copy.deepcopy(node))
+                    except Exception as exc:
+                        matches = False
+                        logger.warning("Local edit compatibility check failed for %s (%s)", project_id, type(exc).__name__)
+                self._drop_local_edit_markers(node, record["task_id"])
+                if matches:
+                    node.update(copy.deepcopy({name: value for name, value in node_fields.items()
+                                               if name not in {"id", "type", "pending", "pendingTasks"}}))
+                    applied = node
+            canvas.update(revision=int(canvas.get("revision") or 0) + 1,
+                          updated_at=max(_now_ms(), int(canvas.get("updated_at") or 0) + 1))
+            receipt = {"history": terminal, "node": applied, "assets": copy.deepcopy(assets), "failure": copy.deepcopy(failure)}
+            # Store the known terminal outcome before either projection. Recovery must never turn it into an unknown charge.
+            record.update(state="settling", base_canvas=base_canvas, settled_canvas=self._local_edit_canvas_digest(canvas),
+                          revision=canvas["revision"], updated_at=canvas["updated_at"], receipt=receipt)
+            _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
+            return self._apply_local_edit_intent(project_id, path, receipts, key)
+
+    def recover_interrupted_local_edits(self) -> int:
+        recovered = 0
+        with self._lock:
+            for directory in self.root.iterdir() if self.root.exists() else ():
+                if not (directory / LOCAL_EDIT_RECEIPTS_NAME).is_file():
+                    continue
+                project_id = directory.name
+                try:
+                    path, receipts = self._local_edit_receipts(project_id)
+                    for key in list(receipts):
+                        if receipts[key]["state"] == "settling":
+                            self._apply_local_edit_intent(project_id, path, receipts, key)
+                            recovered += 1
+                    for key in list(receipts):
+                        record = receipts[key]
+                        if record["state"] == "admitting":
+                            canvas = self.canvas(project_id)
+                            node = self._local_edit_owned_node(canvas, record)
+                            if node is not None:
+                                self._drop_local_edit_markers(node, record["task_id"])
+                                self._canvases[project_id] = self._project_canvas_for_persistence(canvas)
+                                self.flush(project_id)
+                            del receipts[key]
+                            _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
+                        elif record["state"] == "running":
+                            completed = _now_ms()
+                            code = "local_edit_submission_unknown"
+                            message = "服务重启后局部编辑结果不明，可能已扣费；请先核对服务商任务与用量"
+                            self.finish_local_edit(project_id, key, history={
+                                "completed_at": completed,
+                                "runMs": max(0, completed - record["receipt"]["history"]["created_at"]),
+                                "error": message, "code": code, "submission_unknown": True,
+                            }, failure={"http_status": 409, "detail": {
+                                "code": code, "message": message, "submission_unknown": True,
+                            }})
+                            # finish reads from disk; retain its new state if this scan also discards an admission.
+                            path, receipts = self._local_edit_receipts(project_id)
+                            recovered += 1
+                except (ProjectStoreError, OSError, ValueError) as exc:
+                    logger.warning("Local edit recovery failed for %s (%s)", project_id, type(exc).__name__)
+        return recovered
 
     def begin_media_generation(
         self,
@@ -3960,6 +4272,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 chosen = valid[0]
             data = _read_json(chosen[1])
             if file == "canvas.json" and data.get("id") == project_id:
+                self._drop_canvas_local_edit_markers(data)
                 try:
                     current = _read_json(primary)
                 except (OSError, ValueError):
@@ -4131,6 +4444,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             # 以前这一步直接把坏内容用备份顶掉（keep_backup=False），现场从此不存在，
             # 而“第二次编辑的内容没了”这种事故只能靠那份现场定因。
             corrupt_saved = firefly_json_io.quarantine_corrupt_json(primary)
+            self._drop_canvas_local_edit_markers(canvas)
             _write_json_atomic(primary, self._project_canvas_for_persistence(canvas), keep_backup=False)
             # 记录自动回退（issue #94，ADR 0018）：前端据此打开恢复向导，
             # 让用户显式确认恢复目标，而不是静默使用旧状态。
@@ -4250,6 +4564,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             existing_type = str(existing.get("type") or "") if isinstance(existing, dict) else ""
             incoming_type = str(node.get("type") or "")
             server_owned_generation_node = existing_type in {"image", NODE_TYPE_IMAGE} or incoming_type in {"image", NODE_TYPE_IMAGE}
+            self._drop_local_edit_markers(node)
             incoming_tasks = node.get("pendingTasks")
             if server_owned_generation_node and isinstance(incoming_tasks, list):
                 for task in incoming_tasks:
@@ -4296,7 +4611,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 # Only begin_media_generation and the terminal Store methods mutate this list.
                 active_tasks: List[Dict[str, Any]] = []
                 for task in existing_tasks or []:
-                    if not isinstance(task, dict):
+                    if not isinstance(task, dict) or self._is_local_edit_marker(task):
                         continue
                     task_id = str(task.get("taskId") or task.get("task_id") or "")
                     if not task_id or task_id in terminal_task_ids:
@@ -4323,6 +4638,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         node["pendingTasks"] = non_video_tasks
                     else:
                         node.pop("pendingTasks", None)
+            # Carry only the server marker of this incarnation, not one copied by a client from a stale node.
+            if isinstance(existing, dict):
+                self._carry_local_edit_markers(existing, node)
             canvas["nodes"] = self._upsert(canvas.get("nodes") or [], node)
         elif operation == "remove_node":
             node_id = str(mutation.get("node_id") or "")

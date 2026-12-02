@@ -3843,6 +3843,8 @@ def export_project_package(project_id: str, path: str):
             raise ProjectMediaImportActive('项目仍有图片正在生成，请稍后再导出')
         if project_has_active_video_generation(project_id):
             raise ProjectMediaImportActive('项目仍有视频正在生成，请稍后再导出')
+        if project_has_active_local_edit(project_id):
+            raise ProjectMediaImportActive('项目仍有局部编辑正在执行，请稍后再导出')
         if project_has_active_conversation(project_id):
             raise ProjectMediaImportActive('项目仍有对话任务待完成或待恢复，请稍后再导出')
         with PROJECT_LIBRARY_SWITCH_LOCK:
@@ -3857,6 +3859,8 @@ def duplicate_project_snapshot(project_id: str):
             raise ProjectMediaImportActive('项目仍有图片正在生成，请稍后再复制')
         if project_has_active_video_generation(project_id):
             raise ProjectMediaImportActive('项目仍有视频正在生成，请稍后再复制')
+        if project_has_active_local_edit(project_id):
+            raise ProjectMediaImportActive('项目仍有局部编辑正在执行，请稍后再复制')
         if project_has_active_conversation(project_id):
             raise ProjectMediaImportActive('项目仍有对话任务待完成或待恢复，请稍后再复制')
         if project_has_active_agent_task(project_id):
@@ -3891,6 +3895,8 @@ def project_lifecycle_store_call(method_name: str, project_id: str, *, block_act
             raise ProjectMediaImportActive('项目仍有图片正在生成，请等待完成后再删除')
         if block_active_import and project_has_active_video_generation(project_id):
             raise ProjectMediaImportActive('项目仍有视频正在生成，请等待完成后再删除')
+        if block_active_import and project_has_active_local_edit(project_id):
+            raise ProjectMediaImportActive('项目仍有局部编辑正在执行，请等待完成后再删除')
         if block_active_import and project_has_active_conversation(project_id, trashed=method_name == 'purge_trashed_project'):
             raise ProjectMediaImportActive('项目仍有对话任务待完成或待恢复，不能删除')
         if block_active_import and project_has_active_agent_task(project_id):
@@ -3959,6 +3965,8 @@ def _assert_cleanup_owners_clear(project_id: str, *, action: str) -> None:
         raise ProjectMediaImportActive(f'项目仍有图片正在生成，不能{action}永久清理')
     if project_has_active_video_generation(project_id):
         raise ProjectMediaImportActive(f'项目仍有视频正在生成，不能{action}永久清理')
+    if project_has_active_local_edit(project_id):
+        raise ProjectMediaImportActive(f'项目仍有局部编辑正在执行，不能{action}永久清理')
     if project_has_pending_generation_handoff(project_id):
         raise ProjectMediaImportActive(f'项目仍有生成媒体待处理，不能{action}永久清理')
     if project_has_cleanup_blocking_conversation(project_id):
@@ -4825,7 +4833,7 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
     result['saved_revision'] = int(status.get('saved_revision') or 0)
     return result
 
-def _resolve_local_edit_original(project_id: str, target: dict, connected: dict, requested_id: str) -> dict:
+def _resolve_local_edit_original(store: ProjectStore, project_id: str, target: dict, connected: dict, requested_id: str) -> dict:
     items = [item for item in (connected.get('images') or []) if isinstance(item, dict)]
     # 只有旧节点（字段缺失）可以按顺序取图；显式固定的资源失效时不能换图发单。
     if 'source_media_id' in target:
@@ -4838,7 +4846,7 @@ def _resolve_local_edit_original(project_id: str, target: dict, connected: dict,
         if all(item.get('role') == 'mask' for item in matching):
             raise ProjectStoreError('局部编辑选定的原图是遮罩，不能作为原图')
         try:
-            original = _app_main.project_store_call('media_record', project_id, pinned_id)
+            original = store.media_record(project_id, pinned_id)
         except ProjectNotFound as exc:
             raise ProjectStoreError('局部编辑选定的原图资源不存在，请重新选择原图') from exc
         if original.get('kind') != 'image':
@@ -4851,7 +4859,7 @@ def _resolve_local_edit_original(project_id: str, target: dict, connected: dict,
         if item.get('role') == 'mask' or not isinstance(asset_id, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,200}', asset_id):
             continue
         try:
-            original = _app_main.project_store_call('media_record', project_id, asset_id)
+            original = store.media_record(project_id, asset_id)
         except ProjectNotFound:
             continue
         if original.get('kind') == 'image':
@@ -4861,97 +4869,298 @@ def _resolve_local_edit_original(project_id: str, target: dict, connected: dict,
     raise ProjectStoreError('原图角色连线上没有可用的非遮罩项目图片')
 
 
-@router.post('/api/project-library/{project_id}/local-edit')
-@router.post('/api/project-library/{project_id}/local-edit-tasks')
-async def create_project_local_edit(project_id: str, payload: ProjectLocalEditRequest):
-    """Run one local-edit operation through an injectable offline/online adapter."""
+_LOCAL_EDIT_WORKERS: dict[asyncio.Task, str] = {}
+_LOCAL_EDIT_SHUTTING_DOWN = False
+
+
+def project_has_active_local_edit(project_id: str | None = None) -> bool:
+    with CANVAS_TASK_LOCK:
+        return any(not worker.done() and (project_id is None or owner == project_id)
+                   for worker, owner in _LOCAL_EDIT_WORKERS.items())
+
+
+async def drain_project_local_edits() -> bool:
+    global _LOCAL_EDIT_SHUTTING_DOWN
+    with CANVAS_TASK_LOCK:
+        _LOCAL_EDIT_SHUTTING_DOWN = True
+        workers = [worker for worker in _LOCAL_EDIT_WORKERS if not worker.done()]
+    if not workers:
+        return True
+    # A paid edit owns the Store through archiving and settlement, not just until the HTTP request exits.
+    _, pending = await asyncio.wait(workers, timeout=30)
+    return not pending
+
+
+def enable_project_local_edits() -> None:
+    global _LOCAL_EDIT_SHUTTING_DOWN
+    with CANVAS_TASK_LOCK:
+        _LOCAL_EDIT_SHUTTING_DOWN = False
+
+
+def _local_edit_source_binding(canvas, target_id):
+    nodes = {str(node.get('id')): node for node in canvas.get('nodes') or []}
+    role_edges = {
+        role: [edge for edge in canvas.get('connections') or []
+               if str(edge.get('to')) == target_id and edge.get('kind', 'flow') == 'input' and edge.get('role') == role]
+        for role in ('original', 'references', 'prompt')
+    }
+    if len(role_edges['original']) != 1:
+        raise ProjectStoreError('局部编辑必须连接恰好一个原图输入')
+    source_id = str(role_edges['original'][0].get('from'))
+    return nodes, role_edges, source_id
+
+
+def _local_edit_prepare(store, project_id, payload, canvas, mode):
+    from local_edit import crop_rect, validate_rect
+
+    nodes, role_edges, source_id = _local_edit_source_binding(canvas, payload.result_node_id)
+    target = nodes.get(payload.result_node_id)
+    if not target or target.get('type') != NODE_TYPE_LOCAL_EDIT:
+        raise ProjectStoreError('局部编辑结果节点必须先存在于当前项目')
+    original = _resolve_local_edit_original(store, project_id, target, nodes.get(source_id) or {}, payload.original_asset_id)
+    connected_reference_assets = {
+        str(image['asset_id']) for edge in role_edges['references']
+        for image in (nodes.get(str(edge.get('from'))) or {}).get('images') or []
+        if isinstance(image, dict) and image.get('asset_id')
+    }
+    if set(payload.reference_asset_ids) - connected_reference_assets:
+        raise ProjectStoreError('参考资源必须来自局部编辑的参考角色连线')
+    prompt_sources = [nodes.get(str(edge.get('from'))) for edge in role_edges['prompt']]
+    texts = [str(item.get('text') or item.get('prompt') or '').strip() for item in prompt_sources if item is not None]
+    composed_prompt = '\n\n'.join(text for text in texts if text)
+    if composed_prompt and payload.prompt.strip() != composed_prompt:
+        raise ProjectStoreError('提示词必须按直接连接的提示词节点顺序组合，或在没有提示词连线时显式输入')
+    references = []
+    for asset_id in payload.reference_asset_ids:
+        record = store.media_record(project_id, asset_id)
+        if record.get('kind') != 'image':
+            raise ProjectStoreError('参考输入必须是项目图片媒体')
+        references.append(Path(record['path']).read_bytes())
+    try:
+        source_image = as_rgba(Path(original['path']).read_bytes())
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ProjectStoreError('局部编辑原图无法读取') from exc
+    selection = payload.selection
+    if mode == 'modify':
+        raw_rect = selection.get('rect') if isinstance(selection, dict) and selection.get('rect') is not None else selection
+        region = validate_rect(raw_rect, source_image.size, payload.aspect_ratio or None)
+        selection = list(region)
+        model_input = encode_png(crop_rect(source_image, region))
+        selection_bytes = selection_json({'type': 'rect', 'rect': selection, 'aspect_ratio': payload.aspect_ratio})
+    else:
+        region = rasterize_preserve_mask(selection, source_image.size, 0)
+        if region.getbbox() is None:
+            raise ValueError('局部保留选区不能为空')
+        model_input = encode_png(source_image)
+        selection_bytes = encode_png(region)
+    return original, source_id, source_image, references, selection, region, model_input, selection_bytes
+
+
+def _local_edit_save_inputs(store, project_id, mode, original, model_input, selection_bytes):
+    if mode == 'modify':
+        model_asset = store.import_media(project_id, model_input, 'local-edit-input.png', 'image/png',
+                                         {'type': 'local_edit_model_input', 'mode': mode})
+        selection_asset = store.import_media(project_id, selection_bytes, 'selection.json', 'application/json',
+                                             {'type': 'local_edit_selection', 'mode': mode})
+    else:
+        model_asset = original
+        selection_asset = store.import_media(project_id, selection_bytes, 'preserve-mask.png', 'image/png',
+                                             {'type': 'local_edit_mask', 'mode': mode})
+    return model_asset, selection_asset
+
+
+def _local_edit_begin(store, project_id, key, digest, payload, history):
+    with project_lifecycle_lock(project_id), PROJECT_LIBRARY_SWITCH_LOCK:
+        if _app_main.FIREFLY_PROJECT_STORE is not store:
+            raise ProjectStoreError('项目库已切换，请重新打开项目')
+        return store.begin_local_edit(project_id, key, digest, base_revision=payload.base_revision, history=history)
+
+
+def _local_edit_public_response(store, project_id, receipt, *, replayed):
+    failure = receipt.get('failure')
+    if failure:
+        raise HTTPException(status_code=failure['http_status'], detail=failure['detail'])
+    history = receipt['history']
+    if history['status'] == 'running':
+        return JSONResponse(status_code=202, content={
+            'ok': True, 'replayed': replayed, 'task': {'id': history['id'], 'status': 'running'},
+        })
+    opened = store.open_project(project_id)
+    opened['canvas'].pop('_excel_import_receipts', None)
+    for record in opened['canvas'].get('history') or []:
+        if isinstance(record, dict):
+            record.pop('video_poll', None)
+    # A retry returns the original result, but must not hand the UI a stale canvas to apply.
+    return {'ok': True, 'mode': history['mode'], 'replayed': replayed, 'node': receipt.get('node'),
+            'assets': receipt.get('assets'), 'canvas': opened, 'task': {'id': history['id'], 'status': history['status']}}
+
+
+async def _run_project_local_edit(store: ProjectStore, project_id: str, payload: ProjectLocalEditRequest):
+    from app.services.local_edit_provider import local_edit_error, local_edit_failure
+
     mode = str(payload.mode or '').strip().lower()
     if mode not in {'modify', 'retain', '局部修改', '局部保留'}:
         raise HTTPException(status_code=400, detail='局部编辑模式必须是 modify 或 retain')
     mode = 'modify' if mode in {'modify', '局部修改'} else 'retain'
+    task_id = f'local-edit-{uuid.uuid4().hex}'
+    key = payload.idempotency_key or task_id
     started_at = _app_main.now_ms()
     try:
-        opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
-        if payload.base_revision != opened['canvas']['revision']:
-            raise RevisionConflict(opened['canvas'])
-        target = next((item for item in opened['canvas'].get('nodes', []) if str(item.get('id')) == payload.result_node_id), None)
-        if not target or target.get('type') != NODE_TYPE_LOCAL_EDIT:
-            raise ProjectStoreError('局部编辑结果节点必须先存在于当前项目')
-        incoming = [edge for edge in opened['canvas'].get('connections', []) if str(edge.get('to')) == payload.result_node_id and edge.get('kind', 'flow') == 'input']
-        role_edges = {role: [edge for edge in incoming if edge.get('role') == role] for role in ('original', 'references', 'prompt')}
-        if len(role_edges['original']) != 1:
-            raise ProjectStoreError('局部编辑必须连接恰好一个原图输入')
-        connected_original = next((item for item in opened['canvas'].get('nodes', []) if str(item.get('id')) == str(role_edges['original'][0].get('from'))), None)
-        original = await asyncio.to_thread(_resolve_local_edit_original, project_id, target, connected_original or {}, payload.original_asset_id)
-        connected_reference_assets = []
-        for edge in role_edges['references']:
-            source = next((item for item in opened['canvas'].get('nodes', []) if str(item.get('id')) == str(edge.get('from'))), None)
-            connected_reference_assets.extend((str(image.get('asset_id')) for image in (source or {}).get('images', []) if image.get('asset_id')))
-        if set(payload.reference_asset_ids) - set(connected_reference_assets):
-            raise ProjectStoreError('参考资源必须来自局部编辑的参考角色连线')
-        prompt_sources = [next((item for item in opened['canvas'].get('nodes', []) if str(item.get('id')) == str(edge.get('from'))), None) for edge in role_edges['prompt']]
-        prompt_texts = [str(item.get('text') or item.get('prompt') or '').strip() for item in prompt_sources if isinstance(item, dict)]
-        prompt_texts = [text for text in prompt_texts if text]
-        composed_prompt = '\n\n'.join(prompt_texts)
-        if composed_prompt and payload.prompt.strip() != composed_prompt:
-            raise ProjectStoreError('提示词必须按直接连接的提示词节点顺序组合，或在没有提示词连线时显式输入')
-        original_bytes = await asyncio.to_thread(Path(original['path']).read_bytes)
-        references: List[Tuple[str, bytes]] = []
-        for asset_id in payload.reference_asset_ids:
-            record = await asyncio.to_thread(_app_main.project_store_call, 'media_record', project_id, asset_id)
-            if record.get('kind') != 'image':
-                raise ProjectStoreError('参考输入必须是项目图片媒体')
-            references.append((asset_id, await asyncio.to_thread(Path(record['path']).read_bytes)))
-        source_image = as_rgba(original_bytes)
-        selection_asset: Dict[str, Any]
-        model_input_asset: Dict[str, Any]
-        persisted_selection: Any = payload.selection
-        if mode == 'modify':
-            raw_rect = payload.selection.get('rect') if isinstance(payload.selection, dict) and payload.selection.get('rect') is not None else payload.selection
-            from local_edit import crop_rect, validate_rect
-            rect = validate_rect(raw_rect, source_image.size, payload.aspect_ratio or None)
-            persisted_selection = list(rect)
-            model_input = encode_png(crop_rect(source_image, rect))
-            model_input_asset = await asyncio.to_thread(_app_main.project_store_call, 'import_media', project_id, model_input, 'local-edit-input.png', 'image/png', {'type': 'local_edit_model_input', 'mode': mode})
-            selection_asset = await asyncio.to_thread(_app_main.project_store_call, 'import_media', project_id, selection_json({'type': 'rect', 'rect': list(rect), 'aspect_ratio': payload.aspect_ratio}), 'selection.json', 'application/json', {'type': 'local_edit_selection', 'mode': mode})
-        else:
-            preserve_mask = rasterize_preserve_mask(payload.selection, source_image.size, 0)
-            if preserve_mask.getbbox() is None:
-                raise ValueError('局部保留选区不能为空')
-            model_input = encode_png(source_image)
-            model_input_asset = original
-            selection_asset = await asyncio.to_thread(_app_main.project_store_call, 'import_media', project_id, encode_png(preserve_mask), 'preserve-mask.png', 'image/png', {'type': 'local_edit_mask', 'mode': mode})
-        request_data = {'project_id': project_id, 'input_asset_id': model_input_asset['asset_id'], 'reference_asset_ids': [model_input_asset['asset_id'], *[asset_id for asset_id, _content in references]], 'mode': mode, 'image': model_input, 'references': [content for _asset_id, content in references], 'prompt': payload.prompt, 'selection': persisted_selection, 'aspect_ratio': payload.aspect_ratio, 'size': payload.size, 'resolution': payload.resolution, 'source_size': list(source_image.size)}
-        if inspect.iscoroutinefunction(_app_main.local_edit_adapter):
-            adapter_result = _app_main.local_edit_adapter(request_data)
-            adapter_result = await adapter_result
-        else:
-            adapter_result = await asyncio.to_thread(_app_main.local_edit_adapter, request_data)
-            if inspect.isawaitable(adapter_result):
-                adapter_result = await adapter_result
-        model_image = as_rgba(adapter_result)
-        if mode == 'modify':
-            result_image = composite_rect(source_image, model_image, rect, payload.feather_radius)
-        else:
-            result_image = composite_preserve(source_image, model_image, preserve_mask, payload.feather_radius)
-        model_asset = await asyncio.to_thread(_app_main.project_store_call, 'import_media', project_id, encode_png(model_image), 'model-result.png', 'image/png', {'type': 'local_edit_model_result', 'mode': mode})
-        output_asset = await asyncio.to_thread(_app_main.project_store_call, 'import_media', project_id, encode_png(result_image), 'local-edit-output.png', 'image/png', {'type': 'local_edit_composite', 'mode': mode})
-        node = copy.deepcopy(target)
-        node.update({'id': payload.result_node_id, 'type': NODE_TYPE_LOCAL_EDIT, 'mode': mode, 'inputs': {'original': {'asset_id': payload.original_asset_id}, 'references': [{'asset_id': item} for item, _content in references], 'prompt': payload.prompt}, 'input_roles': {'original': {'asset_id': payload.original_asset_id}, 'references': [{'asset_id': item} for item, _content in references], 'prompt': payload.prompt}, 'original_asset_id': payload.original_asset_id, 'reference_asset_ids': [item for item, _content in references], 'model_input_asset_id': model_input_asset['asset_id'], 'model_result_asset_id': model_asset['asset_id'], 'selection_asset_id': selection_asset['asset_id'] if mode == 'modify' else '', 'mask_asset_id': selection_asset['asset_id'] if mode == 'retain' else '', 'selection': persisted_selection, 'feather_radius': payload.feather_radius, 'generation_size': payload.size, 'generation_resolution': payload.resolution, 'images': [{'asset_id': output_asset['asset_id'], 'kind': 'image', 'name': 'local-edit-output.png'}], 'output_asset_id': output_asset['asset_id'], 'outputKind': 'image'})
-        completed_at = _app_main.now_ms()
-        history_record = {'id': f'local-edit-{uuid.uuid4().hex}', 'type': NODE_TYPE_LOCAL_EDIT, 'status': 'succeeded', 'mode': mode, 'prompt': payload.prompt, 'selection': persisted_selection, 'aspect_ratio': payload.aspect_ratio, 'feather_radius': payload.feather_radius, 'generation_size': payload.size, 'generation_resolution': payload.resolution, 'created_at': started_at, 'createdAt': started_at, 'completed_at': completed_at, 'runMs': max(0, completed_at - started_at), 'platform': 'Local Edit', 'model': mode, 'original_asset_id': payload.original_asset_id, 'reference_asset_ids': [item for item, _content in references], 'model_input_asset_id': model_input_asset['asset_id'], 'model_result_asset_id': model_asset['asset_id'], 'selection_asset_id': selection_asset['asset_id'] if mode == 'modify' else '', 'mask_asset_id': selection_asset['asset_id'] if mode == 'retain' else '', 'output_asset_id': output_asset['asset_id'], 'result_node_id': payload.result_node_id}
-        existing_history = opened['canvas'].get('history') if isinstance(opened.get('canvas'), dict) else []
-        history_records = [item for item in existing_history or [] if isinstance(item, dict)][-4999:] + [history_record]
-        changed = await asyncio.to_thread(_app_main.project_store_call, 'apply_mutations', project_id, [{'op': 'upsert_node', 'node': node}, {'op': 'set_canvas_meta', 'history': history_records}], base_revision=payload.base_revision)
-        await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
-        await manager.broadcast_canvas_updated(project_id, int(changed.get('updated_at') or _app_main.now_ms()))
-        return {'ok': True, 'mode': mode, 'node': node, 'assets': {'original': payload.original_asset_id, 'model_input': model_input_asset, 'model_result': model_asset, 'selection': selection_asset, 'output': output_asset}, 'canvas': await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)}
+        normalized = payload.model_dump(mode='json', exclude={'base_revision', 'idempotency_key'})
+        normalized['mode'] = mode
+        digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+                                           allow_nan=False).encode('utf-8')).hexdigest()
+        receipt = await asyncio.to_thread(store.lookup_local_edit, project_id, key, digest)
+        if receipt is not None:
+            return await asyncio.to_thread(_local_edit_public_response, store, project_id, receipt, replayed=True)
+        canvas = (await asyncio.to_thread(store.open_project, project_id))['canvas']
+        if payload.base_revision != canvas['revision']:
+            receipt = await asyncio.to_thread(store.lookup_local_edit, project_id, key, digest)
+            if receipt is not None:
+                return await asyncio.to_thread(_local_edit_public_response, store, project_id, receipt, replayed=True)
+            raise RevisionConflict(canvas)
+        (original, source_id, source_image, references, selection, region,
+         model_input, selection_bytes) = await asyncio.to_thread(_local_edit_prepare, store, project_id, payload, canvas, mode)
+        history = {
+            'id': task_id, 'type': NODE_TYPE_LOCAL_EDIT, 'status': 'running', 'mode': mode,
+            'prompt': payload.prompt, 'selection': selection, 'aspect_ratio': payload.aspect_ratio,
+            'feather_radius': payload.feather_radius, 'generation_size': payload.size,
+            'generation_resolution': payload.resolution, 'created_at': started_at, 'createdAt': started_at,
+            'platform': 'Local Edit', 'model': mode, 'original_asset_id': payload.original_asset_id,
+            'reference_asset_ids': list(payload.reference_asset_ids), 'result_node_id': payload.result_node_id,
+        }
+        admission = await asyncio.to_thread(_local_edit_begin, store, project_id, key, digest, payload, history)
+        if not admission['admitted']:
+            return await asyncio.to_thread(_local_edit_public_response, store, project_id, admission['receipt'], replayed=True)
     except RevisionConflict as exc:
-        raise HTTPException(status_code=409, detail={'message': str(exc), 'canvas': exc.canvas}) from exc
+        canvas = copy.deepcopy(exc.canvas)
+        canvas.pop('_excel_import_receipts', None)
+        for record in canvas.get('history') or []:
+            if isinstance(record, dict):
+                record.pop('video_poll', None)
+        raise HTTPException(status_code=409, detail={'message': str(exc), 'canvas': canvas}) from exc
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ProjectStoreError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail='局部编辑登记失败，未提交模型') from exc
+
+    failure = None
+    node_fields = assets = None
+    try:
+        model_input_asset, selection_asset = await asyncio.to_thread(
+            _local_edit_save_inputs, store, project_id, mode, original, model_input, selection_bytes)
+        history.update(model_input_asset_id=model_input_asset['asset_id'],
+                       selection_asset_id=selection_asset['asset_id'] if mode == 'modify' else '',
+                       mask_asset_id=selection_asset['asset_id'] if mode == 'retain' else '')
+    except (ProjectStoreError, OSError, ValueError, TypeError):
+        failure = {'http_status': 503, 'detail': {'code': 'local_edit_input_unavailable',
+                   'message': '局部编辑输入无法存档，未提交模型', 'submission_unknown': False}}
+
+    if failure is None:
+        request_data = {
+            'project_id': project_id, 'task_id': task_id, 'input_asset_id': model_input_asset['asset_id'],
+            'reference_asset_ids': [model_input_asset['asset_id'], *payload.reference_asset_ids],
+            'mode': mode, 'image': model_input, 'references': references, 'prompt': payload.prompt,
+            'selection': selection, 'aspect_ratio': payload.aspect_ratio, 'size': payload.size,
+            'resolution': payload.resolution, 'source_size': list(source_image.size),
+        }
+        try:
+            adapter = _app_main.local_edit_adapter
+            raw = adapter(request_data) if inspect.iscoroutinefunction(adapter) else await asyncio.to_thread(adapter, request_data)
+            if inspect.isawaitable(raw):
+                raw = await raw
+        except Exception as exc:
+            error = local_edit_failure(exc)
+            failure = {'http_status': error.status, 'detail': {'code': error.code, 'message': error.message,
+                       'submission_unknown': error.submission_unknown}}
+        else:
+            try:
+                model_image = as_rgba(raw)
+                result_image = (composite_rect(source_image, model_image, region, payload.feather_radius)
+                                if mode == 'modify' else composite_preserve(source_image, model_image, region, payload.feather_radius))
+            except (OSError, ValueError, TypeError, Image.DecompressionBombError):
+                error = local_edit_error('DAMAGED_IMAGE')
+                failure = {'http_status': error.status, 'detail': {'code': error.code, 'message': error.message,
+                           'submission_unknown': error.submission_unknown}}
+            else:
+                try:
+                    model_asset = await asyncio.to_thread(store.import_media, project_id, encode_png(model_image),
+                        'model-result.png', 'image/png', {'type': 'local_edit_model_result', 'mode': mode})
+                    history['model_result_asset_id'] = model_asset['asset_id']
+                    output_asset = await asyncio.to_thread(store.import_media, project_id, encode_png(result_image),
+                        'local-edit-output.png', 'image/png', {'type': 'local_edit_composite', 'mode': mode})
+                    history['output_asset_id'] = output_asset['asset_id']
+                except (ProjectStoreError, OSError, ValueError, TypeError):
+                    failure = {'http_status': 503, 'detail': {'code': 'local_edit_archive_failed',
+                               'message': '模型已返回局部编辑结果，但保存项目媒体失败', 'submission_unknown': False}}
+                else:
+                    inputs = {'original': {'asset_id': payload.original_asset_id},
+                              'references': [{'asset_id': item} for item in payload.reference_asset_ids],
+                              'prompt': payload.prompt}
+                    node_fields = {
+                        'mode': mode, 'inputs': inputs, 'input_roles': inputs, 'selection': selection,
+                        'feather_radius': payload.feather_radius, 'generation_size': payload.size,
+                        'generation_resolution': payload.resolution, 'outputKind': 'image',
+                        'images': [{'asset_id': output_asset['asset_id'], 'kind': 'image', 'name': 'local-edit-output.png'}],
+                        **{name: history[name] for name in (
+                            'original_asset_id', 'reference_asset_ids', 'model_input_asset_id', 'model_result_asset_id',
+                            'selection_asset_id', 'mask_asset_id', 'output_asset_id')},
+                    }
+                    assets = {'original': payload.original_asset_id, 'model_input': model_input_asset, 'model_result': model_asset,
+                              'selection': selection_asset, 'output': output_asset}
+
+    def compatible(latest, node):
+        try:
+            nodes, _, current_source = _local_edit_source_binding(latest, payload.result_node_id)
+            if source_id != current_source:
+                return False
+            _resolve_local_edit_original(store, project_id, node, nodes.get(current_source) or {}, payload.original_asset_id)
+        except (ProjectStoreError, OSError, ValueError, TypeError):
+            return False
+        return True
+
+    completed_at = _app_main.now_ms()
+    history.update(status='failed' if failure else 'succeeded', completed_at=completed_at,
+                   runMs=max(0, completed_at - started_at))
+    if failure:
+        detail = failure['detail']
+        history.update(error=detail['message'], code=detail['code'], submission_unknown=detail['submission_unknown'])
+    try:
+        receipt = await asyncio.to_thread(store.finish_local_edit, project_id, key, history=history, node_fields=node_fields,
+                                          assets=assets, failure=failure, compatible=compatible)
+    except (ProjectStoreError, OSError):
+        logger.warning('Cannot settle local edit %s in ProjectStore', task_id)
+        raise HTTPException(status_code=503, detail={
+            'code': 'local_edit_settlement_unavailable', 'message': '局部编辑结果暂未写入历史，请勿重新提交；服务商可能已扣费',
+        }) from None
+    await manager.broadcast_canvas_updated(project_id, completed_at)
+    return await asyncio.to_thread(_local_edit_public_response, store, project_id, receipt, replayed=False)
+
+
+@router.post('/api/project-library/{project_id}/local-edit')
+@router.post('/api/project-library/{project_id}/local-edit-tasks')
+async def create_project_local_edit(project_id: str, payload: ProjectLocalEditRequest):
+    with PROJECT_LIBRARY_SWITCH_LOCK, CANVAS_TASK_LOCK:
+        if _LOCAL_EDIT_SHUTTING_DOWN:
+            raise HTTPException(status_code=503, detail='应用正在关闭，未提交局部编辑')
+        store = _app_main.FIREFLY_PROJECT_STORE
+        if store is None:
+            raise HTTPException(status_code=503, detail='项目库不可用')
+        worker = asyncio.create_task(_run_project_local_edit(store, project_id, payload))
+        _LOCAL_EDIT_WORKERS[worker] = project_id
+
+    def finished(task):
+        with CANVAS_TASK_LOCK:
+            _LOCAL_EDIT_WORKERS.pop(task, None)
+        if not task.cancelled():
+            task.exception()
+
+    worker.add_done_callback(finished)
+    # Unplugging the browser does not cancel a possibly charged operation.
+    return await asyncio.shield(worker)
+
 
 @router.post('/api/project-library/{project_id}/flush')
 async def flush_firefly_project(project_id: str):

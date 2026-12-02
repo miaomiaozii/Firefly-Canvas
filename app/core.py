@@ -367,24 +367,27 @@ BAILIAN_LOCAL_EDIT_TIMEOUT_S = 180
 
 
 def _bailian_local_edit_adapter(request: Dict[str, Any]) -> bytes:
-    """#290 production local-edit adapter（同步）：qwen-image-edit-max-2026-01-16（model_specs.json：img2img + size）。
-
-    ADR 0007：REST 链已在调用本 adapter 前裁好选区（request['image'] = 裁剪区 PNG 字节），
-    模型只收到裁剪图 + prompt，绝不发送 mask。调用方式镜像既有图片生成链路
-    （app/services/generation.py:1499-1726）：provider_endpoint_url + api_headers +
-    /images/generations JSON body（image 数组传 data URL，与 reference_to_data_url 约定一致），
-    images_api_unsupported 时回退 OpenAI /images/edits multipart（同 post_openai_edits 模式）。
-    """
+    """Submit the prepared crop, never the mask (ADR 0007)."""
+    from app.services.generation_failures import response_failure
+    from app.services.local_edit_provider import download_local_edit_result, local_edit_attempt, local_edit_error
     from app.services.providers import api_headers, get_api_provider_exact, provider_endpoint_url
 
+    # Only the project router persists a model-input asset; preserve #290's MCP adapter contract.
+    project_edit = bool(request.get('input_asset_id'))
     prompt = str(request.get('prompt') or '').strip()
     if not prompt:
+        if project_edit:
+            raise local_edit_error('INVALID_PARAMS')
         raise ValueError('局部编辑 prompt 为空')
     image_bytes = bytes(request.get('image') or b'')
     if not image_bytes:
+        if project_edit:
+            raise local_edit_error('INVALID_PARAMS')
         raise ValueError('局部编辑图像为空')
     provider = get_api_provider_exact(BAILIAN_PROVIDER_ID)
     if provider is None:
+        if project_edit:
+            raise local_edit_error('AUTH_FAILED')
         raise RuntimeError('bailian provider 未注册（api_providers.json），无法调用 qwen 局部编辑模型')
     model = str(request.get('model') or BAILIAN_LOCAL_EDIT_MODEL)
     size = str(request.get('size') or '').strip()
@@ -402,18 +405,20 @@ def _bailian_local_edit_adapter(request: Dict[str, Any]) -> bytes:
         'size': size,
         'response_format': 'b64_json',
         'n': 1,
-        # OpenAI 兼容 image 数组：每项为 URL 或 base64（model_specs.json 登记约定）
         'image': ['data:image/png;base64,' + base64.b64encode(image_bytes).decode('ascii')],
     }
     gen_url = provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/images/generations')
-    edit_url = provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits')
     headers = api_headers(json_body=True, provider=provider, model=model)
-    with _bailian_http_session() as session:
-        response = session.post(gen_url, headers=headers, json=body, timeout=BAILIAN_LOCAL_EDIT_TIMEOUT_S)
+    post_options = {'allow_redirects': False} if project_edit else {}
+    if project_edit and request.get('task_id'):
+        headers = {**headers, 'Idempotency-Key': str(request['task_id'])}
+    with (local_edit_attempt() if project_edit else nullcontext()), _bailian_http_session() as session:
+        response = session.post(gen_url, headers=headers, json=body, timeout=BAILIAN_LOCAL_EDIT_TIMEOUT_S, **post_options)
+        if project_edit and not 200 <= int(response.status_code) < 300:
+            raise response_failure(response)
         if int(response.status_code) >= 400 and images_api_unsupported(response):
-            # 回退 OpenAI /images/edits multipart（镜像 app/services/generation.py post_openai_edits 模式）
             response = session.post(
-                edit_url,
+                provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits'),
                 headers={'Accept': 'application/json', 'Authorization': headers.get('Authorization', '')},
                 data={'model': model, 'prompt': prompt, 'n': '1'},
                 files={'image': ('edit.png', image_bytes, 'image/png')},
@@ -424,12 +429,29 @@ def _bailian_local_edit_adapter(request: Dict[str, Any]) -> bytes:
         try:
             data = response.json()
         except Exception:  # noqa: BLE001
+            if project_edit:
+                raise local_edit_error('SUBMISSION_UNKNOWN') from None
             raise RuntimeError(f'qwen-image-edit 返回非 JSON 响应（状态 {response.status_code}）：{str(response.text)[:300]}')
-    image = extract_image(data)
+        if project_edit:
+            if not isinstance(data, dict):
+                raise local_edit_error('SUBMISSION_UNKNOWN')
+            if data.get('error'):
+                raise response_failure(response)
+        image = extract_image(data)
+        if project_edit and (not isinstance(image, dict) or image.get('type') not in {'url', 'b64'} or not image.get('value')):
+            raise local_edit_error('SUBMISSION_UNKNOWN')
     if not isinstance(image, dict) or image.get('type') not in {'url', 'b64'} or not image.get('value'):
         raise RuntimeError('qwen-image-edit 返回中没有可识别的图片数据')
     if image.get('type') == 'b64':
-        return base64.b64decode(image['value'])
+        try:
+            return base64.b64decode(image['value'])
+        except (ValueError, TypeError):
+            if project_edit:
+                raise local_edit_error('DAMAGED_IMAGE') from None
+            raise
+    if project_edit:
+        # The project router offloads this synchronous adapter to a worker thread.
+        return asyncio.run(download_local_edit_result(str(image['value'])))
     with _bailian_http_session() as session:
         download = session.get(str(image['value']), timeout=BAILIAN_LOCAL_EDIT_TIMEOUT_S)
     if int(download.status_code) >= 400:
@@ -1385,6 +1407,7 @@ class ProjectLocalEditRequest(BaseModel):
     feather_radius: float = Field(default=0, ge=0, le=256)
     result_node_id: str = Field(min_length=1, max_length=200)
     base_revision: int = Field(ge=0)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, pattern=r'^[A-Za-z0-9._:-]+$')
 
 class ProjectHistoryDeleteRequest(BaseModel):
     history_id: str
