@@ -113,3 +113,94 @@ def test_paid_image_finishes_without_recreating_its_deleted_target(tmp_path, mon
         release.set()
         finish_download.set()
         harness.close()
+
+
+@pytest.mark.parametrize(('restore_kind', 'target_survives'), [
+    ('version', False), ('version', True), ('backup', False), ('backup', True),
+])
+def test_canvas_restore_preserves_paid_image_when_it_removes_the_target(
+    tmp_path, monkeypatch, restore_kind, target_survives,
+):
+    harness = PaidImageHarness(tmp_path, monkeypatch)
+    polled, release = Event(), Event()
+
+    def canvas():
+        response = harness.client.get(harness.endpoint)
+        assert response.status_code == 200, response.text
+        return response.json()['canvas']
+
+    def patch(*mutations):
+        response = harness.client.patch(harness.endpoint + '/canvas', json={
+            'base_revision': canvas()['revision'], 'mutations': list(mutations),
+        })
+        assert response.status_code == 200, response.text
+
+    def save_version():
+        response = harness.client.post(harness.endpoint + '/flush')
+        assert response.status_code == 200, response.text
+        versions = harness.client.get(harness.endpoint + '/versions')
+        assert versions.status_code == 200, versions.text
+        return versions.json()['versions'][0]['id']
+
+    def hold_result():
+        polled.set()
+        assert release.wait(8), 'test never released the provider result'
+
+    harness.before_poll = hold_result
+    try:
+        original = next(n for n in canvas()['nodes'] if n['id'] == 'result-node')
+        patch({'op': 'remove_node', 'node_id': 'result-node'},
+              {'op': 'upsert_node', 'node': {'id': 'other', 'type': 'smart-prompt'}})
+        deleted_version = save_version()
+        canvas_file = harness.root / harness.project / 'canvas.json'
+        deleted_snapshot = canvas_file.read_bytes()
+        patch({'op': 'upsert_node', 'node': original})
+        task_id = harness.submit(base_revision=canvas()['revision'])
+        assert polled.wait(8)
+        assert [method for method, _ in harness.calls] == ['POST', 'GET']
+        version = save_version() if target_survives else deleted_version
+        assert target_survives == (version != deleted_version)
+        if restore_kind == 'version':
+            response = harness.client.post(harness.endpoint + f'/versions/{version}/restore')
+        else:
+            backup_name = 'canvas.json.bak-3'
+            # Keep the chosen flushed snapshot independent of normal backup rotation during submission.
+            canvas_file.with_name(backup_name).write_bytes(
+                canvas_file.read_bytes() if target_survives else deleted_snapshot,
+            )
+            response = harness.client.post(f'/api/canvases/{harness.project}/recovery/restore', json={
+                'file': 'canvas.json', 'backup': backup_name,
+            })
+        assert response.status_code == 200, response.text
+        assert any(node['id'] == 'result-node' for node in canvas()['nodes']) == target_survives
+
+        release.set()
+        task = harness.wait_terminal(task_id)
+        assert task['status'] == 'succeeded', task.get('error')
+        assert len(task['result']['image_items']) == 1
+        image = task['result']['image_items'][0]
+        asset = harness.client.get(image['url'])
+        assert asset.status_code == 200
+        assert asset.content == base64.b64decode(paid_stub_output()['data'][0]['b64_json'])
+        harness.restart(task_id)
+        durable = canvas()
+        media = harness.client.get(harness.endpoint + '/media')
+        assert media.status_code == 200, media.text
+        assert [item['asset_id'] for item in media.json()['items']] == [image['asset_id']]
+        records = [record for record in durable['history'] if record.get('task_id') == task_id]
+        assert len(records) == 1 and records[0]['status'] == 'succeeded'
+        assert [item['output_id'] for item in records[0]['outputs']] == [image['output_id']]
+        targets = [node for node in durable['nodes'] if node['id'] == 'result-node']
+        if target_survives:
+            assert len(targets) == 1 and targets[0]['images'][0]['asset_id'] == image['asset_id']
+            assert not records[0].get('result_node_note')
+        else:
+            assert not targets
+            assert records[0]['result_node_note'] == '原节点已删除'
+            replay = harness.client.get(harness.task_url(task_id) + '?recover=0').json()
+            assert replay['result']['final_node'] is None
+            assert replay['result']['project_node_applied'] is True
+        assert [method for method, _ in harness.calls] == ['POST', 'GET']
+    finally:
+        release.set()
+        harness.close()

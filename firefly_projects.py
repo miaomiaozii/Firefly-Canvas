@@ -3013,6 +3013,30 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             raise InvalidMutation("原节点或生成记录已失效")
         return opened, history
 
+    @staticmethod
+    def _browser_image_callback_keys(project_id, node):
+        if (not isinstance(node, dict) or not isinstance(node.get("id"), str)
+                or node.get("type") not in ("image", NODE_TYPE_IMAGE)):
+            return set()
+        return {
+            (project_id, node["id"], task["taskId"])
+            for task in node.get("pendingTasks") or []
+            if isinstance(task, dict) and task.get("kind") == "image"
+            and re.fullmatch(r"project_img_[0-9a-f]{32}", str(task.get("taskId") or ""))
+        }
+
+    def _removed_browser_image_callbacks(self, project_id, current, replacement):
+        retained_ids = {
+            node["id"] for node in replacement.get("nodes") or []
+            if isinstance(node, dict) and isinstance(node.get("id"), str)
+        }
+        return {
+            key
+            for node in (current or {}).get("nodes") or []
+            for key in self._browser_image_callback_keys(project_id, node)
+            if key[1] not in retained_ids
+        }
+
     def _is_detached_image_download(self, project_id, node_id, task_id, history):
         return (project_id, node_id, task_id) in self._deleted_browser_image_tasks or bool(
             (history or {}).get("result_node_note") == "原节点已删除")
@@ -4059,14 +4083,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if normalized.get("op") == "remove_node":
                     node_id = str(normalized.get("node_id") or "")
                     owner = next((node for node in canvas.get("nodes", []) if node.get("id") == node_id), {})
-                    if owner.get("type") in {"image", NODE_TYPE_IMAGE}:
-                        # Keep the admitted callback's identity, not permission to republish onto an undone node.
-                        deleted_browser_tasks.update(
-                            (project_id, node_id, task["taskId"])
-                            for task in owner.get("pendingTasks") or []
-                            if isinstance(task, dict) and task.get("kind") == "image"
-                            and re.fullmatch(r"project_img_[0-9a-f]{32}", str(task.get("taskId") or ""))
-                        )
+                    # Keep the admitted callback's identity, not permission to republish onto an undone node.
+                    deleted_browser_tasks.update(self._browser_image_callback_keys(project_id, owner))
                 if normalized.get("op") == "set_canvas_meta" and "history" in normalized:
                     incoming_history = normalized.pop("history")
                     if not isinstance(incoming_history, list):
@@ -4360,6 +4378,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     raise ProjectStoreError("没有可读取的备份")
                 chosen = valid[0]
             data = _read_json(chosen[1])
+            removed_callbacks = set()
             if file == "canvas.json" and data.get("id") == project_id:
                 self._drop_canvas_local_edit_markers(data)
                 try:
@@ -4368,6 +4387,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     current = None
                 if isinstance(current, dict) and current.get("id") == project_id:
                     preserve_withdrawals(data, current)
+                # The admitted worker owns the live canvas, which can be ahead of the primary.
+                live = self._canvases.get(project_id, current)
+                if isinstance(live, dict) and live.get("id") == project_id:
+                    removed_callbacks = self._removed_browser_image_callbacks(project_id, live, data)
             quarantined = None
             if primary.is_file():
                 # #345：改名走公共实现（第三副本收掉）；改不动就报错不恢复——
@@ -4376,14 +4399,19 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if moved is None:
                     raise ProjectStoreError(f"{file} 损坏但改名隔离失败，未执行恢复（坏文件仍在原地）")
                 quarantined = moved.name
+            def canvas_replaced():
+                self._deleted_browser_image_tasks.update(removed_callbacks)
+                self._canvases.pop(project_id, None)
+                self._saved_revisions.pop(project_id, None)
+
             _write_json_atomic(
                 primary,
                 self._project_canvas_for_persistence(data) if file == "canvas.json" else data,
                 keep_backup=False,
+                **({"on_replaced": canvas_replaced} if removed_callbacks else {}),
             )
-            if file == "canvas.json":
-                self._canvases.pop(project_id, None)
-                self._saved_revisions.pop(project_id, None)
+            if file == "canvas.json" and not removed_callbacks:
+                canvas_replaced()
             mark = self._recovery_marks.get(project_id)
             if mark and mark.get("file") == file:
                 self._recovery_marks.pop(project_id, None)

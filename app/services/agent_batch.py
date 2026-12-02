@@ -1398,7 +1398,7 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
                         and all(_proven_separate(pools, exhausted | {pool}, candidate, batch, providers)
                                 for candidate in remaining)):
                     exhausted.add(pool)
-                    return
+                    return  # Do not retry the rejected item in this worker.
                 batch.status, batch.reason = 'paused', code
                 if not partial and status['status'] != 'download_failed':
                     row['status'] = 'paused'

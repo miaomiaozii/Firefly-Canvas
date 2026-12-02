@@ -828,7 +828,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     received_output = False
     retry_missing_count = 0
     retry_download_slots = set()
-    reference_reports = []
+    reference_reports = []  # #493 §4.4：每个候选自己的压缩报告；随生成记录落盘
     writing_outputs = False
 
     def browser_failure_description(failure):
@@ -1266,7 +1266,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             queued_result = await result_queue.failed(queued_result['history_id'],
                 exc.cause if isinstance(exc, _CandidateWriteFailure) else exc,
                 generation_failure=generation_failure, archived=hooks.archived if generation_failure else ())
-            # failed() may settle the task when it finds every queued output already archived.
+            # failed() completes the task itself when every slot is archived; never downgrade that terminal.
             if queued_result.get('status') != 'succeeded':
                 with CANVAS_TASK_LOCK:
                     CANVAS_TASKS[task_id].update(status=queued_result.get('status') or 'download_failed',

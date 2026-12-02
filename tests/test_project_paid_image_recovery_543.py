@@ -81,11 +81,11 @@ class PaidImageHarness:
     def posts(self):
         return sum(method == 'POST' for method, _ in self.calls)
 
-    def submit(self, *, provider_id=PROVIDER['id'], count=1):
+    def submit(self, *, provider_id=PROVIDER['id'], count=1, base_revision=1):
         response = self.client.post(self.endpoint + '/image-generation-tasks', json={
             'prompt': 'synthetic image', 'routing_mode': 'auto', 'provider_id': provider_id,
             'size': '1024x1024', 'width': 1024, 'height': 1024, 'aspect_ratio': '1:1', 'resolution': '1k',
-            'reference_asset_ids': [], 'media_type': 'image', 'result_node_id': 'result-node', 'base_revision': 1,
+            'reference_asset_ids': [], 'media_type': 'image', 'result_node_id': 'result-node', 'base_revision': base_revision,
             'idempotency_key': 'fixture-543', 'n': count,
         })
         assert response.status_code == 202, response.text

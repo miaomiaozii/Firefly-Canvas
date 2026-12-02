@@ -2121,6 +2121,8 @@ async def generate_minimax_provider_image(prompt, size, model, reference_images=
     if aspect_ratio:
         body['aspect_ratio'] = aspect_ratio
     if use_edits:
+        # 参考图：本地项目媒体复用画布现有压缩辅助转 data URI（最长边 1536，远低于 H3
+        # 单文件 64MiB / 宽高 [128,8192] 的限制）；公网 URL 原样透传（H3 也支持）。
         body['images'] = []
         for index, ref in enumerate(image_refs, start=1):
             try:
@@ -2581,6 +2583,7 @@ async def generate_fal_queue_image(client, base_url, provider, model, image_refs
     _require_image_reference_limit(image_refs, 1)
     if not image_refs:
         raise HTTPException(status_code=400, detail='高清修复模型需要一张参考图（选一张画布上的图作为输入）')
+    # fal 不会拉本机路径：站内参考图必须先公网化（图床 → PUBLIC_MEDIA_BASE_URL 公网基址）。
     try:
         image_url = await _svc.fal_reference_public_url(image_refs[0])
     except HTTPException as exc:
@@ -2818,6 +2821,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     gen_url = _svc.provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/images/generations')
     edit_url = _svc.provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits')
     image_refs, mask_refs = _split_image_reference_roles(reference_images)
+    # #493：预算判定移入分支内用 client.build_request 实测实际序列化；不再预扫参考图求和（旧 8M 求和策略已被用户裁定替换）。
     image_request_mode = effective_image_request_mode(provider, model)
     _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, 6) if image_request_mode == 'openai-video-proxy' else ONLINE_IMAGE_REFERENCE_MAX)
     # #249: Long-running image modes share the configured read timeout; other phases are engineering limits.
