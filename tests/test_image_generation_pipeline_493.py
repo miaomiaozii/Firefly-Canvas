@@ -82,7 +82,7 @@ def pipeline(monkeypatch, tmp_path):
               _warnings=warnings, _struct=struct, _GenerationPngInfo=PngInfo,
               content_type_for_path=lambda p: mimetypes.guess_type(p)[0] or 'application/octet-stream')
     media.__dict__.update(ns)
-    bodies('app/services/media.py', {'_generation_reference_value', 'generation_reference_bytes', 'generation_reference_to_data_url'}, media.__dict__)
+    bodies('app/services/media.py', {'_generation_reference_value', 'generation_reference_bytes', 'generation_reference_to_data_url', 'is_explicit_image_mask'}, media.__dict__)
     bodies('app/services/conversation.py', {'gemini_generation_reference_part'}, ns)
     ns.update(httpx=httpx, asyncio=asyncio, time=time, random=random, json=json, uuid=uuid, Path=Path,
               tempfile=tempfile, urllib=urllib, logger=logging.getLogger('pipeline493'),
@@ -104,7 +104,8 @@ def pipeline(monkeypatch, tmp_path):
               _record_current_image_decode=transport._record_current_image_decode,
               _generation_reference_to_data_url=media.generation_reference_to_data_url,
               _generation_reference_bytes=media.generation_reference_bytes,
-              _generation_reference_value=media._generation_reference_value)
+              _generation_reference_value=media._generation_reference_value,
+              is_explicit_image_mask=media.is_explicit_image_mask)
     budget_spec = importlib.util.spec_from_file_location('_budget493', BASE / 'app/services/image_request_budget.py')
     budget_mod = importlib.util.module_from_spec(budget_spec)
     monkeypatch.setitem(sys.modules, '_budget493', budget_mod)  # dataclass 注解后处理需要模块在 sys.modules
@@ -121,7 +122,7 @@ def pipeline(monkeypatch, tmp_path):
     bodies('app/core.py', {'gemini_image_config', 'validate_generated_image'}, ns)
     bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider'}, ns)
     bodies('app/services/generation.py', {'generate_gemini_provider_image', 'run_provider_generation_with_backoff',
-           '_gemini_generation_reference_part',
+           '_gemini_generation_reference_part', '_split_image_reference_roles', '_require_image_reference_limit', '_raise_unavailable_image_reference',
            '_extract_generation_image', '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)
     ns.update(_GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,
               _GENERATION_DOWNLOAD_CHUNK_BYTES=1024**2, _GENERATION_DOWNLOAD_MAX_WORKERS=6,

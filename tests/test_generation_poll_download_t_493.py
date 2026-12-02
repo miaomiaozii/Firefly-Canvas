@@ -55,9 +55,12 @@ def ns():
     async def resolve(host, port):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1' if host == 'private.invalid' else '93.184.216.34', port))]
     scope['_resolve_generation_host'] = resolve
+    scope['Mapping'] = typing.Mapping
+    bind_poll_download_ast('app/services/media.py', {'_generation_reference_value', 'is_explicit_image_mask'}, scope)
     bind_poll_download_ast('app/services/generation.py', {'_download_generation_asset', '_parallel_range_download', 'image_task_url_for_provider',
           'fetch_image_task_payload', 'wait_for_image_task', '_generate_soon_url_candidate', '_generate_ai_image_impl',
-          '_extract_generation_image',
+          '_extract_generation_image', '_split_image_reference_roles', '_require_image_reference_limit',
+          '_raise_unavailable_image_reference',
           # #493：发送副本阶梯接缝在 _generate_ai_image_impl 内被调用；助手与预算模块必须同步进 scope。
           'open_reference_preparation', 'record_reference_preparation', 'snapshot_reference_preparation', 'clear_reference_preparation',
           '_budgeted_prepared_references', '_reference_report', '_budgeted_json_send'}, scope)

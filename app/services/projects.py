@@ -77,12 +77,24 @@ def switch_project_library(path: str, move_existing: bool):
                     os.makedirs(migration['target'], exist_ok=True)
             PROJECT_LIBRARY_MIGRATION_ACTIVE = False
 
+def is_persisted_local_edit_mask(record: Dict[str, Any]) -> bool:
+    # A content hash can have several sources. Mixed provenance cannot prove a mask use.
+    sources = [source for source in [record.get('source'), *(record.get('sources') or [])] if isinstance(source, dict)]
+    return bool(sources) and all(source.get('type') == 'local_edit_mask' for source in sources)
+
+
+def require_project_image_reference(record: Dict[str, Any], asset_id: str) -> None:
+    if record.get('kind') != 'image':
+        raise ProjectStoreError(f'参考资源不是图片: {asset_id}')
+    if is_persisted_local_edit_mask(record):
+        raise ProjectStoreError(f'局部编辑遮罩不能作为参考图: {asset_id}')
+
+
 def project_image_references(project_id: str, asset_ids: List[str]) -> List[Dict[str, Any]]:
     references = []
     for index, asset_id in enumerate(asset_ids):
         record = _svc._main('project_store_call')('media_record', project_id, asset_id)
-        if record.get('kind') != 'image':
-            raise ProjectStoreError(f'参考资源不是图片: {asset_id}')
+        require_project_image_reference(record, asset_id)
         references.append({'url': f"/api/project-library/{urllib.parse.quote(project_id, safe='')}/media/{urllib.parse.quote(asset_id, safe='')}", 'name': record.get('name') or f'reference-{index + 1}.png', 'kind': 'image', 'mime': record.get('mime_type') or 'image/png', 'asset_id': asset_id})
     return references
 

@@ -4,6 +4,7 @@ import app.services as _svc  # noqa: E402
 from .generation import (open_reference_preparation as _open_reference_preparation,
                          snapshot_reference_preparation as _snapshot_reference_preparation)
 from .image_request_budget import report_note as _report_note
+from .media import is_explicit_image_mask
 
 # #212: 默认全局资源库的规范名 + 历史默认名（加载时一次性迁移）。
 # 只认默认库的稳定身份 id='default' 且名字为已知历史名，用户自己重命名的库不受影响。
@@ -164,14 +165,25 @@ async def build_online_image_result(payload: OnlineImageRequest, *, canvas_selec
         provider, model = canvas_selection
         dispatch_options = {'lock_model': True}
     request_size = snap_size_to_multiple(payload.size, 16)
-    refs = [ref.model_dump() for ref in payload.reference_images if ref.url]
-    image_refs = image_references(refs)
+    refs = []
+    for index, item in enumerate(payload.reference_images, start=1):
+        ref = item.model_dump()
+        if is_explicit_image_mask(ref):
+            if item.url.strip():
+                refs.append(ref)
+            continue
+        if not item.url.strip():
+            raise HTTPException(status_code=400, detail=f'第 {index} 张参考图缺少地址，请重新选择参考图')
+        # Legacy clients can omit both fields; an opaque image locator is still a reference.
+        if (item.kind.strip() or item.mime.strip()) and not is_image_reference(ref):
+            raise HTTPException(status_code=400, detail=f'第 {index} 个参考资源不是图片')
+        refs.append(ref)
     count = max(1, min(8, int(payload.n or 1)))
 
     async def generate_one():
         image_data, raw_item = await _svc._main('run_provider_generation_with_backoff')(
             provider['id'], _svc._main('generate_ai_image'),
-            payload.prompt, request_size, payload.quality, model, image_refs, provider['id'], **dispatch_options,
+            payload.prompt, request_size, payload.quality, model, refs, provider['id'], **dispatch_options,
         )
         try:
             image_items = extract_images(raw_item) if isinstance(raw_item, dict) else [image_data]
@@ -209,7 +221,7 @@ async def build_online_image_result(payload: OnlineImageRequest, *, canvas_selec
     _prep_report = _snapshot_reference_preparation()
     attach_reference_preparation(result['image_items'], _prep_report)
     if _prep_report and _prep_report.get('changed'):
-        # 裁定 §4.4：历史/节点用预渲染文案，前端不重复实现阶梯语义。
+        # #493 §4.4：历史和画布共用一份文案，避免两处实现压缩阶梯语义。
         result['reference_preparation'] = _prep_report
         result['reference_note'] = _report_note(_prep_report)
     _svc.save_to_history(result)

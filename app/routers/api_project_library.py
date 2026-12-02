@@ -31,7 +31,9 @@ from app.services.agent_errors import agent_error
 from app.services.agent_refs import with_role_prefix
 from app.services.canvas_image_selection import require_canvas_image_provider, route_canvas_image
 from app.services.canvas_viewport import invalidate_project
+from app.services.media import is_explicit_image_mask
 from app.services.misc import run_routed_image_candidate
+from app.services.projects import is_persisted_local_edit_mask, project_image_references, require_project_image_reference
 from app.services.project_image_tools import ImageToolError, MAX_BATCH_BYTES, MAX_IMAGE_BYTES, render_image
 from app.services import generation as _image_generation
 from app.services.generation import (
@@ -135,15 +137,6 @@ def project_video_request(payload: ProjectVideoGenerationRequest) -> VideoGenera
         payload, code='inconsistent_video_dimensions', message='size 与 width/height 不一致'
     )
     return VideoGenerationRequest(prompt=payload.prompt, size=size, width=width, height=height, aspect_ratio=aspect_ratio, resolution=resolution, duration=payload.duration, image_reference_asset_ids=tuple(payload.image_reference_asset_ids), video_reference_asset_ids=tuple(payload.video_reference_asset_ids), audio_reference_asset_ids=tuple(payload.audio_reference_asset_ids), media_type=payload.media_type, quality=payload.quality, count=payload.n, seed=payload.seed, enhance_prompt=payload.enhance_prompt, enable_upsample=payload.enable_upsample, watermark=payload.watermark, camera_fixed=payload.camera_fixed, return_last_frame=payload.return_last_frame, generate_audio=payload.generate_audio)
-
-def project_image_references(project_id: str, asset_ids: List[str]) -> List[Dict[str, Any]]:
-    references = []
-    for index, asset_id in enumerate(asset_ids):
-        record = _app_main.project_store_call('media_record', project_id, asset_id)
-        if record.get('kind') != 'image':
-            raise ProjectStoreError(f'参考资源不是图片: {asset_id}')
-        references.append({'url': f"/api/project-library/{urllib.parse.quote(project_id, safe='')}/media/{urllib.parse.quote(asset_id, safe='')}", 'name': record.get('name') or f'reference-{index + 1}.png', 'kind': 'image', 'mime': record.get('mime_type') or 'image/png', 'asset_id': asset_id})
-    return references
 
 def project_video_references(project_id: str, asset_ids: List[str], kind: str) -> List[Dict[str, Any]]:
     references = []
@@ -2561,7 +2554,8 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         planned = {image.asset_id for image in hooks.legacy_images} if hooks else set()
         for asset_id in payload.reference_asset_ids:
             if asset_id not in planned:
-                await asyncio.to_thread(_app_main.project_store_call, 'media_record', project_id, asset_id)
+                record = await asyncio.to_thread(_app_main.project_store_call, 'media_record', project_id, asset_id)
+                require_project_image_reference(record, asset_id)
         route = prepared[1] if prepared else route_canvas_image(
             request_snapshot, payload, _app_main.load_api_providers(), _app_main.route_image_generation,
         )
@@ -4836,6 +4830,15 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
     result['saved_revision'] = int(status.get('saved_revision') or 0)
     return result
 
+def _is_local_edit_mask_occurrence(node: dict, image: dict) -> bool:
+    if is_explicit_image_mask(image):
+        return True
+    # Historical retain nodes recorded the mask by asset ID; source_media_id pins an original, not a mask.
+    return (not str(image.get('role') or '').strip()
+            and node.get('type') == NODE_TYPE_LOCAL_EDIT and node.get('mode') == 'retain'
+            and bool(node.get('mask_asset_id')) and node['mask_asset_id'] == image.get('asset_id'))
+
+
 def _resolve_local_edit_original(store: ProjectStore, project_id: str, target: dict, connected: dict, requested_id: str) -> dict:
     items = [item for item in (connected.get('images') or []) if isinstance(item, dict)]
     # 只有旧节点（字段缺失）可以按顺序取图；显式固定的资源失效时不能换图发单。
@@ -4846,7 +4849,7 @@ def _resolve_local_edit_original(store: ProjectStore, project_id: str, target: d
         matching = [item for item in items if item.get('asset_id') == pinned_id]
         if not matching:
             raise ProjectStoreError('局部编辑选定的原图不在原图角色连线上，请重新选择原图')
-        if all(item.get('role') == 'mask' for item in matching):
+        if all(_is_local_edit_mask_occurrence(connected, item) for item in matching):
             raise ProjectStoreError('局部编辑选定的原图是遮罩，不能作为原图')
         try:
             original = store.media_record(project_id, pinned_id)
@@ -4854,18 +4857,20 @@ def _resolve_local_edit_original(store: ProjectStore, project_id: str, target: d
             raise ProjectStoreError('局部编辑选定的原图资源不存在，请重新选择原图') from exc
         if original.get('kind') != 'image':
             raise ProjectStoreError('局部编辑选定的原图资源不是图片')
+        if is_persisted_local_edit_mask(original):
+            raise ProjectStoreError('局部编辑选定的原图是遮罩，不能作为原图')
         if requested_id != pinned_id:
             raise ProjectStoreError('请求原图与节点选定的原图不一致')
         return original
     for item in items:
         asset_id = item.get('asset_id')
-        if item.get('role') == 'mask' or not isinstance(asset_id, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,200}', asset_id):
+        if _is_local_edit_mask_occurrence(connected, item) or not isinstance(asset_id, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,200}', asset_id):
             continue
         try:
             original = store.media_record(project_id, asset_id)
         except ProjectNotFound:
             continue
-        if original.get('kind') == 'image':
+        if original.get('kind') == 'image' and not is_persisted_local_edit_mask(original):
             if requested_id != asset_id:
                 raise ProjectStoreError('未固定原图的局部编辑节点必须使用原图连线的首张非遮罩图片')
             return original
@@ -4921,12 +4926,17 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
     if not target or target.get('type') != NODE_TYPE_LOCAL_EDIT:
         raise ProjectStoreError('局部编辑结果节点必须先存在于当前项目')
     original = _resolve_local_edit_original(store, project_id, target, nodes.get(source_id) or {}, payload.original_asset_id)
-    connected_reference_assets = {
-        str(image['asset_id']) for edge in role_edges['references']
-        for image in (nodes.get(str(edge.get('from'))) or {}).get('images') or []
-        if isinstance(image, dict) and image.get('asset_id')
-    }
-    if set(payload.reference_asset_ids) - connected_reference_assets:
+    connected_reference_assets, connected_masks = set(), set()
+    for edge in role_edges['references']:
+        node = nodes.get(str(edge.get('from'))) or {}
+        for image in node.get('images') or []:
+            if isinstance(image, dict) and image.get('asset_id'):
+                assets = connected_masks if _is_local_edit_mask_occurrence(node, image) else connected_reference_assets
+                assets.add(str(image['asset_id']))
+    missing_references = set(payload.reference_asset_ids) - connected_reference_assets
+    if missing_references & connected_masks:
+        raise ProjectStoreError('局部编辑遮罩不能作为参考图')
+    if missing_references:
         raise ProjectStoreError('参考资源必须来自局部编辑的参考角色连线')
     prompt_sources = [nodes.get(str(edge.get('from'))) for edge in role_edges['prompt']]
     texts = [str(item.get('text') or item.get('prompt') or '').strip() for item in prompt_sources if item is not None]
@@ -4936,8 +4946,7 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
     references = []
     for asset_id in payload.reference_asset_ids:
         record = store.media_record(project_id, asset_id)
-        if record.get('kind') != 'image':
-            raise ProjectStoreError('参考输入必须是项目图片媒体')
+        require_project_image_reference(record, asset_id)
         references.append(Path(record['path']).read_bytes())
     try:
         source_image = as_rgba(Path(original['path']).read_bytes())

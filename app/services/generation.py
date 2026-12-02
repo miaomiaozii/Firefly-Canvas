@@ -12,7 +12,7 @@ from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QU
 from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import is_soon_openrouter_video_model, soon_gemini_native_model
 from .generation_failures import AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, mark_accepted, response_failure, provider_failure, redact_failure_detail, sensitive_provider_values
-from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value
+from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
 from .image_transport import create_image_transport_client as _create_image_transport_client, image_response_json as _image_response_json, record_image_decode as _record_image_decode, _record_current_image_decode, _image_upload_retry_scope, image_upload_progress as _image_upload_progress
@@ -2065,6 +2065,28 @@ def _minimax_collect_result(provider_name, raw):
                 image_data = {'type': 'b64', 'value': b64.strip(), 'mime_type': mime_type}
     return (image_data, errors)
 
+def _split_image_reference_roles(references):
+    # Names are labels, not provenance. Project ID-only legacy mask checks belong to the project boundary.
+    images, masks = [], []
+    for ref in references or []:
+        if is_explicit_image_mask(ref):
+            masks.append(ref)
+        else:
+            if not _generation_reference_value(ref):
+                _raise_unavailable_image_reference(len(images) + 1)
+            images.append(ref)
+    return images, masks
+
+
+def _require_image_reference_limit(image_refs, limit):
+    if len(image_refs) > limit:
+        raise HTTPException(status_code=400, detail=f'当前接口最多接收 {limit} 张参考图（收到 {len(image_refs)} 张），请减少参考图后重试')
+
+
+def _raise_unavailable_image_reference(index):
+    raise HTTPException(status_code=400, detail=f'第 {index} 张参考图无法读取或不能用于当前接口，请重新选择参考图')
+
+
 async def generate_minimax_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None, progress_callback=None):
     """#330 MiniMax H3 Image：有参考图 → /images/edits（图生图），否则 → /images/generations（文生图）。
 
@@ -2074,9 +2096,8 @@ async def generate_minimax_provider_image(prompt, size, model, reference_images=
     """
     params = image_parameters or {}
     provider_name = str((provider or {}).get('name') or (provider or {}).get('id') or 'MiniMax')
-    refs = [ref for ref in (reference_images or []) if isinstance(ref, dict) and str(ref.get('url') or '').strip()]
-    mask_refs = [ref for ref in refs if str(ref.get('role') or '').strip().lower() == 'mask' or str(ref.get('name') or '').lower().endswith('_mask.png')]
-    image_refs = [ref for ref in refs if ref not in mask_refs]
+    image_refs, _ = _split_image_reference_roles(reference_images)
+    _require_image_reference_limit(image_refs, MINIMAX_REFERENCE_MAX)
     use_edits = bool(image_refs)
     body = {
         'model': model,
@@ -2091,14 +2112,16 @@ async def generate_minimax_provider_image(prompt, size, model, reference_images=
     if aspect_ratio:
         body['aspect_ratio'] = aspect_ratio
     if use_edits:
-        # 参考图：本地项目媒体复用画布现有压缩辅助转 data URI（最长边 1536，远低于 H3
-        # 单文件 64MiB / 宽高 [128,8192] 的限制）；公网 URL 原样透传（H3 也支持）。
-        body['images'] = [
-            {'image_url': _svc._main('reference_to_data_url')(ref, max_size=1536)}
-            for ref in image_refs[:MINIMAX_REFERENCE_MAX]
-        ]
-        for index, item in enumerate(body['images'], start=1):
-            _minimax_check_reference(provider_name, index, item['image_url'])
+        body['images'] = []
+        for index, ref in enumerate(image_refs, start=1):
+            try:
+                image_url = _svc._main('reference_to_data_url')(ref, max_size=1536)
+            except OSError:
+                _raise_unavailable_image_reference(index)
+            if not image_url.startswith('data:image/') and _svc.public_reference_target(image_url)[0] != 'public':
+                _raise_unavailable_image_reference(index)
+            _minimax_check_reference(provider_name, index, image_url)
+            body['images'].append({'image_url': image_url})
     base_url = str((provider or {}).get('base_url') or _svc._main('AI_BASE_URL') or '').strip().rstrip('/')
     if not base_url:
         raise HTTPException(status_code=400, detail=f'{provider_name} 未配置 Base URL（国内站默认 https://api.minimax.cn，也可用 https://api.minimaxi.com）')
@@ -2515,23 +2538,17 @@ async def generate_fal_queue_image(client, base_url, provider, model, image_refs
     必须提供参考图：fal 高清修复类模型没有「文生图」语义，提前提而不是让上游 422。
     """
     paths = fal_queue_paths(base_url, model, prefix=prefix)
-    image_url = ''
-    relay_error = ''
-    for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]:
-        # fal 不会拉本机路径：站内参考图必须先公网化（图床 → PUBLIC_MEDIA_BASE_URL 公网基址）。
-        try:
-            image_url = await _svc.fal_reference_public_url(ref)
-        except HTTPException as exc:
-            if AGENT_IMAGE_ATTEMPT.get():
-                raise UpstreamImageFailure('参考图公网 URL 上传失败', code='ref_upload_failed') from exc
-            relay_error = str(exc.detail)
-            continue
-        if image_url:
-            break
-    if not image_url:
-        if relay_error:
-            raise HTTPException(status_code=400, detail=relay_error)
+    _require_image_reference_limit(image_refs, 1)
+    if not image_refs:
         raise HTTPException(status_code=400, detail='高清修复模型需要一张参考图（选一张画布上的图作为输入）')
+    try:
+        image_url = await _svc.fal_reference_public_url(image_refs[0])
+    except HTTPException as exc:
+        if AGENT_IMAGE_ATTEMPT.get():
+            raise UpstreamImageFailure('参考图公网 URL 上传失败', code='ref_upload_failed') from exc
+        raise
+    if not image_url:
+        _raise_unavailable_image_reference(1)
     body = fal_submit_body(model, image_url, params, resolution, model_by_resolution)
     headers = _svc._main('api_headers')(provider=provider, model=model)
     response = await client.post(paths, headers=headers, json=body)
@@ -2760,11 +2777,9 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider['id']} 未配置 Base URL")
     gen_url = _svc.provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/images/generations')
     edit_url = _svc.provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits')
-    refs = [ref for ref in reference_images or [] if ref.get('url')]
-    mask_refs = [ref for ref in refs if str(ref.get('role') or '').strip().lower() == 'mask' or str(ref.get('name') or '').lower().endswith('_mask.png')]
-    image_refs = [ref for ref in refs if ref not in mask_refs]
+    image_refs, mask_refs = _split_image_reference_roles(reference_images)
     image_request_mode = effective_image_request_mode(provider, model)
-    # #493：预算判定移入分支内用 client.build_request 实测实际序列化；不再预扫参考图求和（旧 8M 求和策略已被用户裁定替换）。
+    _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, 6) if image_request_mode == 'openai-video-proxy' else ONLINE_IMAGE_REFERENCE_MAX)
     # #249: Long-running image modes share the configured read timeout; other phases are engineering limits.
     request_timeout = httpx.Timeout(connect=20.0, read=AI_REQUEST_TIMEOUT, write=120.0, pool=20.0) if is_gpt2 or is_apimart or image_request_mode in {'openai-json', 'openai-video-proxy', 'openai-responses', 'fal'} else AI_REQUEST_TIMEOUT
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=request_timeout, target_url=(gen_url, edit_url, base_url), direct=load_upstream_direct()) as client:
@@ -2809,23 +2824,23 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             if routed_image_params.get('resolution'):
                 body['resolution'] = routed_image_params['resolution']
             video_url = f'{base_url}/videos' if base_url.endswith('/v1') else f'{base_url}/v1/videos'
-            refs_for_proxy = image_refs[:6]
-            local_image_paths = [_svc.openai_video_proxy_local_image_path(ref) for ref in refs_for_proxy]
+            local_image_paths = [_svc.openai_video_proxy_local_image_path(ref) for ref in image_refs]
             has_local_images = any(local_image_paths)
             if has_local_images:
                 form_data = {key: value for key, value in body.items()}
-                for ref, local_path in zip(refs_for_proxy, local_image_paths):
+                for index, (ref, local_path) in enumerate(zip(image_refs, local_image_paths), start=1):
                     if local_path:
                         continue
                     url = await _svc.openai_video_proxy_public_reference_url(ref)
-                    if url:
-                        existing_images = form_data.get('images')
-                        if isinstance(existing_images, list):
-                            existing_images.append(url)
-                        elif existing_images:
-                            form_data['images'] = [existing_images, url]
-                        else:
-                            form_data['images'] = url
+                    if not url:
+                        _raise_unavailable_image_reference(index)
+                    existing_images = form_data.get('images')
+                    if isinstance(existing_images, list):
+                        existing_images.append(url)
+                    elif existing_images:
+                        form_data['images'] = [existing_images, url]
+                    else:
+                        form_data['images'] = url
                 files = []
                 for local_path in local_image_paths:
                     if not local_path:
@@ -2840,8 +2855,14 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                         return sync_client.post(video_url, headers=headers, data=form_data, files=files)
                 response = await asyncio.to_thread(post_video_proxy_multipart)
             else:
-                if refs_for_proxy:
-                    body['images'] = [await _svc.openai_video_proxy_public_reference_url(ref) for ref in refs_for_proxy]
+                if image_refs:
+                    urls = []
+                    for index, ref in enumerate(image_refs, start=1):
+                        url = await _svc.openai_video_proxy_public_reference_url(ref)
+                        if not url:
+                            _raise_unavailable_image_reference(index)
+                        urls.append(url)
+                    body['images'] = urls
                 response = await httpx_request_with_transient_retries(client, 'POST', video_url, attempts=1, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         elif image_request_mode == 'openai-responses':
             tool = {'type': 'image_generation'}
@@ -2854,21 +2875,20 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             input_text = f'{size_instruction}\n\n{prompt}' if size_instruction else prompt
             content = [{'type': 'input_text', 'text': input_text}]
             force_public_refs = bool(locked_recommended_provider_rule(provider.get('id'), provider.get('name'), base_url))
-            for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]:
+            for index, ref in enumerate(image_refs, start=1):
                 image_url = await _svc.responses_input_image_url(ref, require_public_url=force_public_refs)
-                if image_url:
-                    content.append({'type': 'input_image', 'image_url': image_url})
+                if not image_url:
+                    _raise_unavailable_image_reference(index)
+                content.append({'type': 'input_image', 'image_url': image_url})
             body = {'model': model, 'input': [{'role': 'user', 'content': content}], 'tools': [tool], 'tool_choice': {'type': 'image_generation'}}
             responses_url = _svc.provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/responses')
             response = await post_openai_responses(client, responses_url, _svc._main('api_headers')(provider=provider, model=model), body)
         elif image_request_mode == 'openai-json':
             # `extra_body` is an OpenAI SDK client-side option that the SDK merges into the top level. Soon ignored a
-            # literal `extra_body.image` over raw HTTP and generated as if no reference was sent (paid probes,
-            # D:/ff-qa/soon-ref-probe/), so Soon gets top-level fields. Other openai-json providers (Agnes) keep the
-            # old shape until verified against them.
+            # literal `extra_body.image` over raw HTTP and generated as if no reference was sent, so Soon needs
+            # top-level fields. Other openai-json providers (Agnes) keep their existing contract.
             top_level_fields = urllib.parse.urlsplit(str(provider.get('base_url') or '')).netloc.lower() == 'api.soonstudio.ai'
             extra_body = {'response_format': 'url'}
-            refs_slice = image_refs[:ONLINE_IMAGE_REFERENCE_MAX]
             body = {'model': model, 'prompt': prompt}
             if not routed_image_params.get('aspect_ratio'):
                 body['size'] = size
@@ -2886,9 +2906,9 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 # holding one connection for the whole generation (observed 66s), which is easier to drop mid-way.
                 headers_json = {**headers_json, 'x-studio-channel-group': 'default', 'x-studio-request-model': model}
                 json_url = gen_url + ('&' if '?' in gen_url else '?') + 'async=true'
-            prepared_refs = _budgeted_prepared_references(refs_slice)
+            prepared_refs = _budgeted_prepared_references(image_refs)
 
-            def build_json_request(refs_list, _body=body, _extra=extra_body, _has_refs=bool(refs_slice), _top=top_level_fields):
+            def build_json_request(refs_list, _body=body, _extra=extra_body, _has_refs=bool(image_refs), _top=top_level_fields):
                 sent = dict(_body)
                 images = [r.data_url() for r in refs_list] if _has_refs else None
                 if _top:
@@ -2907,11 +2927,9 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             body = {'model': model, 'prompt': prompt, 'n': 1, 'size': apimart_size, 'resolution': resolution, 'official_fallback': False}
             if preserve_model and routed_image_params.get('aspect_ratio'):
                 body['aspect_ratio'] = routed_image_params['aspect_ratio']
-            # #500 review 裁定：废 4096 强制预缩放（原 :786 行）——基线发原图字节；
-            # 与 soon 同走 _budgeted_json_send 统一阶梯/水位（apimart 未登记上限 →
-            # 真实 413 驱动 UNKNOWN 政策），压不动再失败。远程参考图仍直通不压。
+            # #500：基线保留原图字节，未登记的体积上限由真实 413 决定；远程参考图不能压缩。
             headers_json = _svc._main('api_headers')(provider=provider, model=model)
-            prepared_refs = _budgeted_prepared_references(image_refs[:ONLINE_IMAGE_REFERENCE_MAX])
+            prepared_refs = _budgeted_prepared_references(image_refs)
 
             def build_apimart_request(refs_list, _body=body, _has_refs=bool(image_refs)):
                 sent = dict(_body)
@@ -2935,17 +2953,20 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             edit_failed_status = None
             edit_failed_text = ''
             try:
-                for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]:
-                    path = _svc._main('output_file_from_url')(ref.get('url', ''))
+                for index, ref in enumerate(image_refs, start=1):
+                    path = _svc._main('output_file_from_url')(_generation_reference_value(ref))
                     if not path:
-                        continue
-                    if inline_base64:
-                        filename, payload, mime_type = await asyncio.to_thread(_openai_edit_reference_upload, path, True)
-                        files.append(('image', (filename, payload, mime_type)))
-                        continue
-                    fh = open(path, 'rb')
-                    opened.append(fh)
-                    files.append(('image', (os.path.basename(path), fh, content_type_for_path(path))))
+                        _raise_unavailable_image_reference(index)
+                    try:
+                        if inline_base64:
+                            upload = await asyncio.to_thread(_openai_edit_reference_upload, path, True)
+                        else:
+                            fh = open(path, 'rb')
+                            opened.append(fh)
+                            upload = (os.path.basename(path), fh, content_type_for_path(path))
+                    except OSError:
+                        _raise_unavailable_image_reference(index)
+                    files.append(('image', upload))
                 if mask_refs:
                     mask_path = _svc._main('output_file_from_url')(mask_refs[0].get('url', ''))
                     if mask_path:

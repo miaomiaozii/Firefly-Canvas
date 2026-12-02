@@ -506,7 +506,7 @@ if __name__ == '__main__':
 
 CONTRACT_BASE_URL = 'https://provider.invalid/v1'
 CONTRACT_PARAMETERS = {'width': 2048, 'height': 1152, 'aspect_ratio': '16:9', 'resolution': '2k', 'media_type': 'image'}
-CONTRACT_REFERENCES = [{'url': 'https://refs.invalid/a.png'}, {'url': 'https://refs.invalid/b.png'}, {'url': 'https://refs.invalid/a.png'}]
+CONTRACT_REFERENCE = {'url': 'https://refs.invalid/a.png'}
 
 
 class FalFinalRequestGoldenTests(unittest.TestCase):
@@ -538,7 +538,7 @@ class FalFinalRequestGoldenTests(unittest.TestCase):
         ):
             image, raw = asyncio.run(APP.generate_ai_image(
                 'provider family contract prompt', '2048x1152', 'high', MODEL,
-                list(CONTRACT_REFERENCES), fixture['id'], preserve_model=True, image_parameters=CONTRACT_PARAMETERS,
+                [CONTRACT_REFERENCE], fixture['id'], preserve_model=True, image_parameters=CONTRACT_PARAMETERS,
             ))
 
         posted = [request for request in capture.requests if str(request['method']).upper() == 'POST']

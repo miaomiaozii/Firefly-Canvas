@@ -88,6 +88,10 @@ def reference_to_data_url(ref, max_size=None, max_bytes=None):
         encoded = base64.b64encode(f.read()).decode('ascii')
     return f'data:{content_type_for_path(path)};base64,{encoded}'
 
+def is_explicit_image_mask(ref) -> bool:
+    return isinstance(ref, dict) and str(ref.get('role') or '').strip().lower() == 'mask'
+
+
 def _generation_reference_value(ref) -> str:
     raw = ref.get('url', '') if isinstance(ref, Mapping) else getattr(ref, 'url', ref)
     return str(raw or '').strip()
