@@ -4232,7 +4232,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             self.media_record(project_id, asset_id)
                         except ProjectStoreError as exc:
                             raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
-                    # Browser history may round-trip a server receipt, not invent or rewrite one.
+                    # Top-level task_id records are server-owned generation terminal markers. A canvas save may
+                    # round-trip an existing marker, but it may neither invent nor rewrite one; otherwise a client
+                    # could forge success and erase a paid active task from pendingTasks/restart recovery.
                     trusted_by_id = {
                         str(item.get("id")): copy.deepcopy(item)
                         for item in history
@@ -4265,6 +4267,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             incoming.append(trusted)
                         elif task_id and (task_id.startswith('agent_img_') or task_id in active_generation_task_ids
                                           or self._image_submission_history_key(item)):
+                            # A browser history save cannot mint a paid Agent replay snapshot or an image receipt (#574).
                             continue
                         else:
                             item.pop(AUTO_ARCHIVED_REFS, None)
