@@ -749,6 +749,42 @@ for(const foreground of [true, false]) test(`legacy recovered tasks claim only t
     assert.equal(history.filter(log=>log.task_id === 'legacy-b').length, 1);
 });
 
+test('#545: generation recovery ignores a server-owned local-edit marker', async () => {
+    const marker = {taskId:'local-edit-receipt', kind:'local-edit', count:1};
+    const node = {id:'edit', type:'local-edit', images:[], pending:1, pendingTasks:[marker]};
+    const {ctx, harness, calls} = loadGenerationTasksModule({nodes:[node]});
+    ctx.sleep = async()=>{};
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    for(let i=0; i<8; i++){ harness.advanceTimers(); await tick(); }
+    assert.deepEqual(harness.fetchLog, [], 'a local-edit receipt is not a generation status ID');
+    assert.equal(harness.element('toast').textContent, '');
+    assert.equal(node.failedGenerationTasks, undefined);
+    assert.ok(!calls.includes('scheduleSave'));
+});
+
+test('#545: inbound nodes discard only the local-edit marker and its pending count', () => {
+    const {ctx} = loadGenerationTasksModule();
+    loadHostFunctions(ctx, readFileSync('static/js/smart-canvas.js', 'utf8'), ['normalizeLegacySmartNode']);
+    const normalize = globalFunction(ctx, 'normalizeLegacySmartNode');
+    const marker = {taskId:'local-edit-receipt', kind:'local-edit', count:1};
+    const justEdit = normalize({id:'edit', type:'local-edit', pending:1, pendingTasks:[marker]});
+    assert.deepEqual(fromContext(justEdit.pendingTasks), []);
+    assert.equal(justEdit.pending, 0);
+
+    const generation = [{taskId:'legacy-id'}, {taskId:'project_img_test', kind:'image', count:3},
+        {taskId:'project_vid_test', kind:'video', count:2}];
+    const mixed = normalize({id:'mixed', type:'local-edit', pending:7, pendingTasks:[marker, ...generation]});
+    assert.deepEqual(fromContext(mixed.pendingTasks), generation);
+    assert.deepEqual(fromContext(globalFunction(ctx, 'smartPendingTasks')(mixed)), generation);
+    assert.equal(mixed.pending, 6);
+
+    const submissions = [{idempotencyKey:'submission-a'}, {idempotencyKey:'submission-b'}];
+    const withSubmissions = normalize({id:'submitting', type:'local-edit', pending:2, pendingTasks:[marker],
+        generationSubmissions:submissions});
+    assert.equal(withSubmissions.pending, 2);
+    assert.deepEqual(fromContext(withSubmissions.generationSubmissions), submissions);
+});
+
 test('retry of one task does not finalize its still-polling sibling twice', async () => {
     const node = {id:'multi', images:[], pending:3, pendingTasks:[{taskId:'a', count:1}, {taskId:'b', count:1}, {taskId:'c', count:1}]};
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});

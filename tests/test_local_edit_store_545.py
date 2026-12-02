@@ -206,6 +206,41 @@ def test_replay_repairs_terminal_intent_only_for_exact_digest(local_edit_store_f
     assert json.loads(path.read_text(encoding='utf-8'))['receipts']['key']['state'] == 'terminal'
 
 
+def test_terminal_retention_keeps_active_receipts_and_does_not_refresh_replays(local_edit_store_fixture):
+    store, project_id = local_edit_store_fixture
+    revision = store.canvas(project_id)['revision']
+    store.apply_mutations(project_id, [
+        {'op': 'upsert_node', 'node': {'id': node_id, 'type': 'local-edit'}}
+        for node_id in ('active', 'late')
+    ], base_revision=revision)
+    for node_id in ('active', 'late'):
+        store.begin_local_edit(project_id, node_id, 'digest', base_revision=store.canvas(project_id)['revision'],
+                               history={'id': f'history-{node_id}', 'result_node_id': node_id, 'created_at': 1})
+    for index in range(65):
+        key = f'expired-{index}'
+        assert begin(store, project_id, key=key, revision=store.canvas(project_id)['revision'])['admitted']
+        settle_local_edit_fixture(store, project_id, key=key)
+        if index == 63:
+            assert store.lookup_local_edit(project_id, 'expired-0', 'digest')['history']['status'] == 'succeeded'
+    settle_local_edit_fixture(store, project_id, key='late')
+
+    restarted = ProjectStore(store.root)
+    try:
+        path = store.root / project_id / firefly_projects.LOCAL_EDIT_RECEIPTS_NAME
+        records = json.loads(path.read_text(encoding='utf-8'))['receipts']
+        assert set(records) == {'active', 'late', *(f'expired-{index}' for index in range(2, 65))}
+        assert restarted.lookup_local_edit(project_id, 'active', 'digest')['history']['status'] == 'running'
+        assert restarted.lookup_local_edit(project_id, 'late', 'digest')['history']['status'] == 'succeeded'
+        assert restarted.lookup_local_edit(project_id, 'expired-0', 'digest') is None
+        assert any(item['id'] == 'history-expired-0' for item in restarted.canvas(project_id)['history'])
+        replay = restarted.begin_local_edit(project_id, 'expired-0', 'digest',
+                                            base_revision=restarted.canvas(project_id)['revision'],
+                                            history={'id': 'new-task', 'result_node_id': 'target', 'created_at': 2})
+        assert replay['admitted'] and replay['receipt']['history']['id'] == 'new-task'
+    finally:
+        restarted.close()
+
+
 def test_restart_skips_corrupt_receipts_and_repairs_other_projects(local_edit_store_fixture):
     store, project_id = local_edit_store_fixture
     begin(store, project_id)

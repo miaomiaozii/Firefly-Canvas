@@ -367,7 +367,12 @@ BAILIAN_LOCAL_EDIT_TIMEOUT_S = 180
 
 
 def _bailian_local_edit_adapter(request: Dict[str, Any]) -> bytes:
-    """Submit the prepared crop, never the mask (ADR 0007)."""
+    """Send the prepared image, never the mask (ADR 0007).
+
+    Bailian's OpenAI-compatible generations endpoint accepts the input image as a data URL.
+    The legacy MCP adapter falls back to multipart edits on an unsupported-endpoint response.
+    Project local edits do not replay a rejected or ambiguous submission at a second endpoint.
+    """
     from app.services.generation_failures import response_failure
     from app.services.local_edit_provider import download_local_edit_result, local_edit_attempt, local_edit_error
     from app.services.providers import api_headers, get_api_provider_exact, provider_endpoint_url
@@ -405,6 +410,7 @@ def _bailian_local_edit_adapter(request: Dict[str, Any]) -> bytes:
         'size': size,
         'response_format': 'b64_json',
         'n': 1,
+        # The OpenAI-compatible image array accepts URLs or base64 data URLs.
         'image': ['data:image/png;base64,' + base64.b64encode(image_bytes).decode('ascii')],
     }
     gen_url = provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/images/generations')
@@ -417,6 +423,7 @@ def _bailian_local_edit_adapter(request: Dict[str, Any]) -> bytes:
         if project_edit and not 200 <= int(response.status_code) < 300:
             raise response_failure(response)
         if int(response.status_code) >= 400 and images_api_unsupported(response):
+            # Legacy clients can use the OpenAI multipart edits endpoint for an unsupported generations route.
             response = session.post(
                 provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits'),
                 headers={'Accept': 'application/json', 'Authorization': headers.get('Authorization', '')},

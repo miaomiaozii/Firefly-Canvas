@@ -548,7 +548,8 @@ async function runApiVideoGeneration(prompt, refs, runSettings=settings, resultN
 
 function smartPendingTasks(node){
     if(!node || !Array.isArray(node.pendingTasks)) return [];
-    return node.pendingTasks.filter(task => task && task.taskId);
+    // 局部编辑收据由项目刷新对账，不属于生成状态轮询。
+    return node.pendingTasks.filter(task => task?.taskId && task.kind !== 'local-edit');
 }
 
 function projectImageTaskUrl(taskId){

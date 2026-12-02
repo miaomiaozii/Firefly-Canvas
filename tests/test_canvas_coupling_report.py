@@ -223,10 +223,11 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
         self.assertEqual(rev["reverse_names"], 283)
-        self.assertEqual(rev["reverse_core_refs"], 1054)
+        self.assertEqual(rev["reverse_core_refs"], 1055)
         self.assertEqual(rev["core_dominant_names"], 186)
-        self.assertEqual(rev["core_dominant_core_refs"], 855)
+        self.assertEqual(rev["core_dominant_core_refs"], 856)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
+        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 32)
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 12)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),

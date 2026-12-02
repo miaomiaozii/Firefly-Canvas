@@ -126,7 +126,11 @@ async def canvas_diagnostics(request: Request):
     return {'ok': True}
 
 async def project_local_edit_online_adapter(request: Dict[str, Any]) -> bytes:
-    """Return the model bytes; the endpoint owns compositing and archiving."""
+    """Run local-edit generation through the normal routed online boundary.
+
+    Only send the prepared model input and project references; the endpoint owns
+    selection coordinates, masks, compositing, and archiving.
+    """
     from app.services.local_edit_provider import download_local_edit_result, local_edit_attempt, local_edit_error
 
     project_id = str(request.get("project_id") or "").strip()

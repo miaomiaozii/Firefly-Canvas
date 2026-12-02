@@ -37,6 +37,7 @@ MEDIA_TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 ORIGINAL_MEDIA_TRANSACTION_FORMAT = "firefly-original-media-transaction-v1"
 ORIGINAL_MEDIA_TRANSACTION_NAME = "original-media-transaction.json"
 LOCAL_EDIT_RECEIPTS_NAME = "local-edit-receipts.json"
+LOCAL_EDIT_TERMINAL_RECEIPTS = 64
 logger = logging.getLogger(__name__)
 
 
@@ -903,7 +904,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
     @staticmethod
     def _strip_paid_image_runtime(canvas: Dict[str, Any], terminal_ids: Optional[set[str]] = None) -> None:
-        # Restored snapshots cannot confer local-edit ownership. Image polls have a separate live recovery protocol.
+        # A portable snapshot does not confer ownership of a paid request. A
+        # local rollback only drops image receipts that the live history already settled.
+        # Local-edit ownership instead resides in its independent ledger, never in a snapshot.
         for node in canvas.get("nodes") or []:
             if not isinstance(node, dict):
                 continue
@@ -2809,8 +2812,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._histories[project_id] = self._local_edit_terminal_history(project_id, receipt["history"])
         self._persist_history(project_id)
         self.flush(project_id)
+        # Order terminal receipts by settlement, not admission or replay. Keep all unfinished intents.
+        del receipts[key]
         receipts[key] = {name: record[name] for name in ("digest", "node_id", "task_id", "receipt")}
         receipts[key]["state"] = "terminal"
+        terminal_keys = [saved_key for saved_key, saved in receipts.items() if saved["state"] == "terminal"]
+        for expired_key in terminal_keys[:-LOCAL_EDIT_TERMINAL_RECEIPTS]:
+            del receipts[expired_key]
         _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
         return copy.deepcopy(receipt)
 
@@ -2869,11 +2877,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 project_id = directory.name
                 try:
                     path, receipts = self._local_edit_receipts(project_id)
-                    for key in list(receipts):
-                        if receipts[key]["state"] == "settling":
-                            self._apply_local_edit_intent(project_id, path, receipts, key)
-                            recovered += 1
-                    for key in list(receipts):
+                    for key in [key for key, record in receipts.items() if record["state"] == "settling"]:
+                        self._apply_local_edit_intent(project_id, path, receipts, key)
+                        recovered += 1
+                    for key in [key for key, record in receipts.items() if record["state"] != "terminal"]:
                         record = receipts[key]
                         if record["state"] == "admitting":
                             canvas = self.canvas(project_id)

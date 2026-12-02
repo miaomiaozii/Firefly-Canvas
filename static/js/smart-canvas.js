@@ -983,6 +983,12 @@ function smartImageUsesWorkflowInput(node, ctx=smartLoopContext){
 }
 function normalizeLegacySmartNode(node){
     if(!node || typeof node !== 'object') return node;
+    // 服务端用局部编辑收据标记在途操作，前端不继承其运行态。
+    if(Array.isArray(node.pendingTasks) && node.pendingTasks.some(task => task?.kind === 'local-edit')){
+        node.pendingTasks = node.pendingTasks.filter(task => task?.kind !== 'local-edit');
+        const count = smartPendingTasks(node).reduce((total, task) => total + Math.max(1, Number(task.count) || 1), 0);
+        node.pending = Math.max(count, smartGenerationSubmissions(node).length);
+    }
     delete node.dockCollapsed; // #407：不继承旧版本落盘的收起态，刷新按视口重判
     if(node.type === 'smart-container'){
         const fallbackImage = node.inputImage?.url ? stripImageGenerationMeta({
