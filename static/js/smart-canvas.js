@@ -8103,8 +8103,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
     }
 }
 function flushPendingCanvasSaveOnExit(){
-    // 崩溃恢复兜底：页面被隐藏/关闭/刷新时，不等 3s 防抖立即落盘，
-    // 避免防抖窗口内关页导致未保存数据丢失。
+    // Hidden tabs and synthetic recovery signals are best effort, not a durable exit acknowledgement.
     if(!canvas || canvas.format !== 'firefly-canvas-v1' || !canvasId) return;
     if(canvasSyncInFlight) return;
     if(!contentDirty && !hasDurableCanvasChanges()) return;
@@ -11403,9 +11402,7 @@ function handlePortDrop(drag, e){
     const target = drag.fromPort === 'in' ? canvasState.nodes.find(node => node.id === drag.fromId) : null;
     const rewiresOriginal = isLocalEditOriginalPort(target);
     const action = beginSmartNodeInputEdit([target], rewiresOriginal ? ['source_media_id','original_asset_id','selection','_leSelectionAsset'] : []);
-    undoSuppressed = true;
-    const newNode = createImageNodeAt(p, [], {select:true, skipUndo:true});
-    undoSuppressed = false;
+    const newNode = createImageNodeAt(p, [], {select:true, skipUndo:true, deferCommit:true});
     const fromId = drag.fromPort === 'out' ? drag.fromId : newNode.id;
     const toId = drag.fromPort === 'out' ? newNode.id : drag.fromId;
     if(connectInputNode(fromId, toId) && rewiresOriginal) applyLocalEditOriginalRewirePin(target, null);
@@ -12369,7 +12366,9 @@ function bindNodeEvents(){
         el.querySelectorAll('.node-delete').forEach(btn => {
             btn.addEventListener('click', e => {
                 e.preventDefault(); e.stopPropagation();
-                deleteNodeFromButton(id);
+                const selected = selectedNodeIds();
+                if(selected.length > 1 && selected.includes(id)) void deleteCanvasNodeSelection(selected);
+                else void deleteNodeFromButton(id);
             });
         });
         el.querySelectorAll('[data-smart-group-action]').forEach(btn => {
@@ -14527,9 +14526,7 @@ function appendImagesToSmartNode(uploaded, targetId='', opts={}){
     if(!node){
         const groupRect = targetGroup ? nodeRect(targetGroup) : null;
         const center = opts.point || (groupRect ? {x:groupRect.x + groupRect.width / 2, y:groupRect.y + groupRect.height / 2} : viewportCenter());
-        undoSuppressed = true;
-        node = createImageNodeAt(center, []);
-        undoSuppressed = false;
+        node = createImageNodeAt(center, [], {skipUndo:true, deferCommit:true});
     }
     const previousCount = (node.images || []).length;
     const preserveSize = Boolean(layoutFrameContainingNode(node.id));
@@ -16316,12 +16313,35 @@ function groupSelectedNodes(){
     render();
     scheduleSave();
 }
-function ungroupNode(groupId){
+async function deleteCanvasNodeSelection(ids){
+    const source = canvasId;
+    const targets = ids.map(id => canvasState.nodes.find(node => node.id === id)).filter(Boolean);
+    if(!targets.length) return;
+    if(targets.some(smartNodeInFlight)){
+        toast(tr('smart.nodeDeleteBusy'));
+        return;
+    }
+    // #353: 撤销可恢复画布节点，但不能恢复被删除的 Agent 会话。
+    if(targets.some(isSmartAgentNode) && !await ffDialog.ask({
+        title:tr('common.confirmTitle'), message:tr('smart.agentDeleteConfirm'),
+        confirmText:tr('common.confirm'), cancelText:tr('common.cancel'), danger:true,
+    })) return;
+    if(canvasId !== source || targets.some(node => !canvasState.nodes.includes(node))) return;
+    if(targets.some(smartNodeInFlight)){
+        toast(tr('smart.nodeDeleteBusy'));
+        return;
+    }
+    pushUndo();
+    // A nested save would seal this undo after the first deletion, before the rest.
+    for(const node of targets) deleteNode(node.id, {deferCommit:true});
+    render();
+    scheduleSave();
+}
+function ungroupNode(groupId, {deferCommit=false}={}){
     const group = canvasState.nodes.find(n => n.id === groupId);
     if(!group) return false;
-    // 释放智能分组：把收进卡片的图片重新拆成独立图片节点（平铺在分组原位置），提示词/循环成员原地保留，再删除分组容器。
     if(isSmartGroupNode(group)){
-        pushUndo();
+        if(!deferCommit) pushUndo();
         const action = beginSmartNodeInputEdit(smartHumanRelatedTargets([groupId]), ['items']);
         const memberIds = smartGroupMembers(group).map(m => m.id);
         const groupImages = (group.images || []).filter(img => img?.url);
@@ -16330,18 +16350,14 @@ function ungroupNode(groupId){
             const pad = SMART_GROUP_LAYOUT.PADDING;
             const gap = SINGLE_IMAGE_LAYOUT.UNGROUP_GAP;
             const count = groupImages.length;
-            // 列数与批量网格规范一致（getBatchThumbGridSize 单一数据源）
             const cols = getBatchThumbGridSize(count).cols;
-            // 解组后每张图片恢复原比例，参考宽度 136px
             const sizes = groupImages.map(img => {
-                // 从图片数据解析比例（mediaLayoutSize 读 natural_w/width/w/layout_w/preview_w）
                 const layoutSize = mediaLayoutSize(img);
                 const aspect = layoutSize.width > 0 && layoutSize.height > 0
                     ? {w:Math.max(1, Math.round(layoutSize.width)), h:Math.max(1, Math.round(layoutSize.height))}
                     : BATCH_THUMB.ASPECT;
                 return getUngroupedImageSize(aspect);
             });
-            // 每列最大宽 / 每行最大高作为步长，混比例图片也能整齐对齐
             const colWidths = new Array(cols).fill(0);
             const rowsCount = Math.ceil(count / cols);
             const rowHeights = new Array(rowsCount).fill(0);
@@ -16374,8 +16390,10 @@ function ungroupNode(groupId){
         canvasState.selectedIds = [...created.map(n => n.id), ...memberIds].filter(id => canvasState.nodes.some(n => n.id === id));
         canvasState.selectedId = canvasState.selectedIds.length === 1 ? canvasState.selectedIds[0] : '';
         canvasState.selectedImage = {nodeId:'', index:-1};
-        render();
-        scheduleSave();
+        if(!deferCommit){
+            render();
+            scheduleSave();
+        }
         return true;
     }
     if(!Array.isArray(group.images) || group.images.length < 2) return false;
@@ -17666,32 +17684,8 @@ window.addEventListener('keydown', e => {
         if(e.target?.closest?.('[data-id] button, [data-id] .node-actions')){ return; }
         e.preventDefault();
         const ids = canvasState.selectedIds.length ? canvasState.selectedIds.slice() : [canvasState.selectedId];
-        const hasAgent = ids.some(id => { const n = canvasState.nodes.find(x => x.id === id); return n && isSmartAgentNode(n); });
-        // #65: 选中项里有生成中的节点时禁止删除（先取消任务）。
-        if(ids.map(id => canvasState.nodes.find(n => n.id === id)).some(node => node && smartNodeInFlight(node))){
-            toast(tr('smart.nodeDeleteBusy'));
-            return;
-        }
-        const doDelete = () => {
-            pushUndo();
-            ids.forEach(id => { undoSuppressed = true; deleteNode(id); undoSuppressed = false; });
-            render();
-            scheduleSave();
-        };
-        // #347: 选中项含 Agent 节点（单选/多选同路径）→ 先确认（ffDialog.ask，danger）。
-        // #353 合并后删节点会结束 Agent 进程，撤销只能恢复画布节点，不算可恢复 → 改回确认框。
-        // 对话框为模态（backdrop 拦截指针），期间选中集不会漂移。
-        if(hasAgent){
-            ffDialog.ask({
-                title: tr('common.confirmTitle'),
-                message: tr('smart.agentDeleteConfirm'),
-                confirmText: tr('common.confirm'),
-                cancelText: tr('common.cancel'),
-                danger: true,
-            }).then(ok => { if(ok) doDelete(); });
-            return;
-        }
-        doDelete();
+        void deleteCanvasNodeSelection(ids);
+        return;
     }
     if((e.ctrlKey || e.metaKey) && e.shiftKey && key === 'g' && !isEditableTarget(e.target)){
         e.preventDefault();
@@ -18775,11 +18769,15 @@ shell?.addEventListener('pointerdown', () => {
     if(smartEdgeReveal?.classList.contains('visible')) hideSmartEdgeReveal();
 }, true);
 window.addEventListener('beforeunload', event => {
-    const pending = newUnsavedProjectMedia();
-    if(!pending.length || (smartChatDockExitConsent?.projectId === canvasId
-        && pending.every(key => smartChatDockExitConsent.media.has(key)))) return;
-    event?.preventDefault();
-    if(event) event.returnValue = true;
+    if(!event || canvas?.format !== 'firefly-canvas-v1' || !canvasLoadReady || canvasProjectGone) return;
+    const {journal, conflicts} = smartCanvasPendingState();
+    // A newer edit can equal the old shadow but still need to undo an in-flight write.
+    if(!hasDurableCanvasChanges() && !(journal.hasPending() && (canvasSyncInFlight || conflicts?.length))) return;
+    if(smartChatDockExitConsent?.projectId === canvasId
+        && smartChatDockExitConsent.snapshot === JSON.stringify(durableSnapshotForCanvas(canvasForStorage()))) return;
+    // Unload cannot wait for import, an authoritative PATCH acknowledgement or a conflict merge.
+    event.preventDefault();
+    event.returnValue = true;
 });
 window.addEventListener('online', () => {
     if(canvas?.format !== 'firefly-canvas-v1' || !canvasLoadReady || canvasProjectGone) return;
@@ -18788,7 +18786,10 @@ window.addEventListener('online', () => {
     requestProjectMediaRetry(state);
     scheduleProjectMediaRetry(state);
 });
-window.addEventListener('pagehide', () => flushPendingCanvasSaveOnExit());
+window.addEventListener('pagehide', event => {
+    // Task recovery dispatches this event while the document is still live.
+    if(!event.isTrusted) flushPendingCanvasSaveOnExit();
+});
 document.addEventListener('visibilitychange', () => {
     if(document.visibilityState === 'hidden') flushPendingCanvasSaveOnExit();
 });
@@ -18851,10 +18852,12 @@ async function openSmartChatDock(){
             // The shell fetches the project afresh; do not replace a tab whose edits could not be saved.
             const projectId = canvasId;
             if(!await saveProjectCanvasUntilSettled({retryMedia:true, allowPartial:true}) || canvasId !== projectId) return;
-            const media = new Set(newUnsavedProjectMedia());
-            if(media.size && !await confirmSmartChatDockUnsaved(media.size)) return;
-            if(canvasId !== projectId || newUnsavedProjectMedia().some(key => !media.has(key))) return;
-            if(media.size) smartChatDockExitConsent = {projectId, media};
+            const pending = newUnsavedProjectMedia();
+            const snapshot = JSON.stringify(durableSnapshotForCanvas(canvasForStorage()));
+            if(pending.length && !await confirmSmartChatDockUnsaved(pending.length)) return;
+            if(canvasId !== projectId || (pending.length
+                && snapshot !== JSON.stringify(durableSnapshotForCanvas(canvasForStorage())))) return;
+            if(pending.length) smartChatDockExitConsent = {projectId, snapshot};
             try {
                 if(await client.openDirect()) return;
             } finally { smartChatDockExitConsent = null; }

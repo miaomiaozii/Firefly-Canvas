@@ -28,8 +28,10 @@ function createNode(x, y, images=[], options={}){
     inheritNodeMetaFromImage(node);
     canvasState.nodes.push(node);
     if(options.select !== false) canvasState.selectedId = node.id;
-    canvasCore.render();
-    canvasCore.scheduleSave();
+    if(!options.deferCommit){
+        canvasCore.render();
+        canvasCore.scheduleSave();
+    }
     return node;
 }
 
@@ -245,15 +247,14 @@ function updateNodeElementDuringResize(node){
     scheduleInteractionLayerRefresh();
 }
 
-function deleteNode(id){
-    // #147: 删除智能分组 = 解散分组（图片拆回画布、成员保留、只删容器），与"解散分组"入口行为一致，无数据丢失。
-    // ungroupNode 内部已 pushUndo，这里不再重复。
+function deleteNode(id, {deferCommit=false}={}){
+    // #147: 删除分组只删除容器，拆出的图片与原成员必须保留。
     const groupNode = canvasState.nodes.find(n => n.id === id);
     if(groupNode && isSmartGroupNode(groupNode)){
-        ungroupNode(id);
+        ungroupNode(id, {deferCommit});
         return;
     }
-    pushUndo();
+    if(!deferCommit) pushUndo();
     const deleteIds = new Set([id]);
     const incomingTargets = new Set();
     if(canvas && Array.isArray(canvas.connections)) canvas.connections.forEach(conn => {
@@ -274,15 +275,11 @@ function deleteNode(id){
     });
     canvasState.nodes.forEach(node => {
         if(isHistoryGroupNode(node) && node.historyFor === id){
-            // #188: 候选池是画布上的独立内容（归档历史图/扩图红底合成图），
-            // 删除源节点不再连带删池——解绑 history 关联、降级为普通图片节点，池内图片全部保留。
-            // 与用户手动断开 history 连线时的 demoteHistoryGroupNode 行为一致；
-            // 撤销由上方 pushUndo 的深快照恢复原关联（池重新成为候选池）。
+            // #188: 候选池内容独立于来源节点，删来源时只能解除关联。
             demoteHistoryGroupNode(node);
         }
     });
     const removedNodes = canvasState.nodes.filter(node => deleteIds.has(node.id));
-    // Clean up agent TUI state for deleted agent nodes
     removedNodes.forEach(node => {
         if (isSmartAgentNode(node)) {
             cleanupAgentTuiState(node.id);
@@ -298,10 +295,11 @@ function deleteNode(id){
     if(canvasState.selectedId === id) canvasState.selectedId = '';
     canvasState.selectedIds = canvasState.selectedIds.filter(selected => !deleteIds.has(selected));
     if(deleteIds.has(canvasState.selectedImage.nodeId)) canvasState.selectedImage = {nodeId:'', index:-1};
-    canvasCore.render();
-    canvasCore.scheduleSave();
-    // #74 (D1) + #146: 级联归档——被删节点中无其他引用的媒体移入回收区（可恢复），不再堆在资源库成孤儿。
-    // #146: 延迟到撤销窗口结束才归档，撤销时取消，避免撤销恢复的节点引用已归档资产 → 404。
+    if(!deferCommit){
+        canvasCore.render();
+        canvasCore.scheduleSave();
+    }
+    // #146: 归档延至撤销窗口结束，避免撤销后的媒体引用失效。
     scheduleMediaArchive(removedNodes.flatMap(node => node.images || []));
 }
 

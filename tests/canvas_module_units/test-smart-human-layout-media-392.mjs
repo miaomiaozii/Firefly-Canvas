@@ -19,6 +19,120 @@ function editor(nodes){
 
 const original=()=>({id:'original',type:'smart-prompt',...identity,userTouchedAt:700,promptEditedByUser:true,created_at:11,x:0,y:0,text:'keep'});
 
+function editGraph(e){
+    const graph=fromContext(evaluate(e.ctx, '({nodes:canvasState.nodes, connections:canvas.connections})'));
+    graph.nodes.sort((a,b)=>a.id.localeCompare(b.id));
+    graph.connections.sort((a,b)=>(a.id||'').localeCompare(b.id||''));
+    return graph;
+}
+
+test('#546: consecutive multi-deletes undo one whole selection at a time', async()=>{
+    const e=editor(['a','b','c','d'].map((id,index)=>({...original(),id,x:index*180,text:`text ${id}`})));
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    evaluate(e.ctx, "canvas.connections=[{id:'edge',from:'a',to:'d',kind:'input'}]; canvasState.nodes[3].inputNodeIds=['a'];");
+    const handler=source.match(/    if\(\(e\.key === 'Delete' \|\| e\.key === 'Backspace'\)[\s\S]+?\n    }/)[0];
+    evaluate(e.ctx,`globalThis.pressDelete = e => {${handler}\n};`);
+    const remove=ids=>{
+        evaluate(e.ctx,`canvasState.selectedIds=${JSON.stringify(ids)};canvasState.selectedId='';`);
+        e.ctx.pressDelete({key:'Delete',target:null,preventDefault(){}});
+    };
+    const before=editGraph(e);
+    remove(['a','b']);
+    const afterFirst=editGraph(e);
+    remove(['c','d']);
+    assert.equal(editGraph(e).nodes.length,0);
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),afterFirst);
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),before);
+    await e.ctx.performRedo();
+    assert.deepEqual(editGraph(e),afterFirst);
+    await e.ctx.performRedo();
+    assert.equal(editGraph(e).nodes.length,0);
+});
+
+test('#546: group dissolution and selection deletion share one undo', async()=>{
+    const e=editor([
+        original(),
+        {id:'group',type:'smart-group',x:200,y:10,items:['original'],images:[{url:'/kept.png',width:120,height:80}]},
+        {...original(),id:'other',x:400},
+    ]);
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    const before=editGraph(e);
+    await e.ctx.deleteCanvasNodeSelection(['group','other']);
+    const after=editGraph(e);
+    assert.equal(after.nodes.length,2);
+    assert.ok(after.nodes.some(node=>node.id==='original'));
+    assert.ok(after.nodes.some(node=>node.images?.[0].url==='/kept.png'));
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),before);
+    await e.ctx.performRedo();
+    assert.deepEqual(editGraph(e),after);
+});
+
+test('#546: pasting into a new image node keeps media and title through undo and redo', async()=>{
+    const e=editor([original()]);
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    const before=editGraph(e);
+    e.ctx.appendImagesToSmartNode([{url:'/input.png',name:'sample.png',width:160,height:80}], '', {forceNew:true,point:{x:320,y:240}});
+    const after=editGraph(e);
+    assert.equal(after.nodes.length,2);
+    assert.equal(after.nodes[1].images[0].url,'/input.png');
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),before);
+    await e.ctx.performRedo();
+    assert.deepEqual(editGraph(e),after);
+});
+
+test('#546: dropping a port onto blank canvas undoes and redoes the node and edge together', async()=>{
+    const e=editor([original()]);
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    e.ctx.document.elementFromPoint=()=>null;
+    e.ctx.shell={getBoundingClientRect:()=>({left:0,top:0})};
+    const before=editGraph(e);
+    e.ctx.capturePendingUndo();
+    e.ctx.handlePortDrop({fromId:'original',fromPort:'out',moved:true},{clientX:420,clientY:240});
+    const after=editGraph(e);
+    assert.equal(after.nodes.length,2);
+    assert.equal(after.connections.length,1);
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),before);
+    await e.ctx.performRedo();
+    assert.deepEqual(editGraph(e),after);
+});
+
+test('#546: beforeunload protects edited content but not saved content or viewport state',()=>{
+    const e=editor([original()]);
+    e.ctx.smartChatDockExitConsent=null;
+    e.ctx.refreshPersistedDurableSnapshot(e.ctx.canvasForStorage());
+    const listener=source.match(/^window\.addEventListener\('beforeunload',[\s\S]*?(?=^window\.addEventListener\('online',)/m)[0];
+    let beforeunload;
+    e.ctx.window.addEventListener=(type,handler)=>{ if(type==='beforeunload') beforeunload=handler; };
+    evaluate(e.ctx,listener);
+    const warn=()=>{
+        const result={defaultPrevented:false, preventDefault(){ this.defaultPrevented=true; }};
+        beforeunload(result);
+        return result.defaultPrevented;
+    };
+    assert.equal(warn(),false);
+    e.ctx.viewport={x:150,y:30,scale:2};
+    assert.equal(warn(),false);
+    e.node().text='first edit';
+    e.ctx.scheduleSave();
+    assert.equal(warn(),true,'debounced project edit');
+    evaluate(e.ctx,'smartChatDockExitConsent={projectId:canvasId,snapshot:JSON.stringify(durableSnapshotForCanvas(canvasForStorage()))}');
+    assert.equal(warn(),false,'explicit leave consent covers the acknowledged snapshot');
+    e.node().text='new edit after consent';
+    assert.equal(warn(),true,'consent cannot cover subsequent edits');
+    e.ctx.smartChatDockExitConsent=null;
+    e.ctx.canvasSyncInFlight=true;
+    e.node().text='keep';
+    e.ctx.scheduleSave();
+    assert.equal(warn(),true,'compensating edit may still need saving after an older acknowledgement');
+    e.ctx.canvasSyncInFlight=false;
+    assert.equal(warn(),false,'last edit equals committed data and there is no request in flight');
+});
+
 test('generic clone preserves source ownership for automatic callers',()=>{
     const e=editor([original()]);
     const cloned=fromContext(e.ctx.cloneSmartNode(e.node(),32,32));
