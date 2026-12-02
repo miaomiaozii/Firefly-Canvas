@@ -106,6 +106,47 @@ function canvasUndoDeltaTools(){
         ? {build:core.smartCanvasActionDelta, apply:core.applySmartCanvasDelta} : null;
 }
 
+function undoHasDuplicateAssets(images){
+    if(!Array.isArray(images)) return false;
+    const seen = new Set();
+    return images.some(image => {
+        const id = image?.asset_id;
+        if(!id) return false;
+        if(seen.has(id)) return true;
+        seen.add(id);
+        return false;
+    });
+}
+
+function mergeCanvasUndoValue(base, next, live, field){
+    const merge = window.FireflyProjectCanvasMutations.mergeCanvasValue;
+    if(field === 'images' && Array.isArray(base) && Array.isArray(next) && Array.isArray(live)
+        && (undoHasDuplicateAssets(base) || undoHasDuplicateAssets(next))){
+        const display = new Map();
+        const comparable = images => images.map(image => {
+            if(!image?.asset_id) return image;
+            const plain = {...image};
+            if(plain.url === projectMediaUrl(plain.asset_id)) delete plain.url;
+            if(plain.preview_url === projectMediaPreviewUrl(plain.asset_id)) delete plain.preview_url;
+            return plain;
+        });
+        // Compare the entire ordered list. Only generated project display URLs
+        // may differ; repeated assets have no reliable per-item merge identity.
+        if(window.canvasCore.smartCanvasDataEqual(comparable(base), comparable(live))){
+            for(const image of live){
+                if(image?.asset_id && image.url === projectMediaUrl(image.asset_id)) display.set(image.asset_id, image);
+            }
+            return next.map(image => {
+                const current = display.get(image?.asset_id);
+                if(!current || image.url) return image;
+                return {...image, url:current.url, ...(image.preview_url === undefined && current.preview_url === projectMediaPreviewUrl(image.asset_id)
+                    ? {preview_url:current.preview_url} : {})};
+            });
+        }
+    }
+    return merge(base, next, live, field);
+}
+
 // #392: 封口只针对本版本尚未封口的动作。调用方须在保存/远端接收前调用，
 // 否则之后到达的远端实体会被误当成本次动作；旧持久快照绝不猜测或迁移。
 // capture 尚未 commit 时，远端应用后还须传 {afterRemote:true}：将已记录的本地
@@ -129,7 +170,7 @@ function finalizePendingCanvasUndo({afterRemote=false, materializedMedia=null}={
             || tools.build(pendingUndoRemoteBaselines.get(pendingUndoSnapshot), after).changes.length)){
         try {
             const rebased = tools.apply(after, pendingUndoSnapshot.actionDelta || {version:1, changes:[]}, {
-                direction:'backward', mergeValue:window.FireflyProjectCanvasMutations?.mergeCanvasValue
+                direction:'backward', mergeValue:window.FireflyProjectCanvasMutations?.mergeCanvasValue ? mergeCanvasUndoValue : undefined
             });
             if(rebased.conflicts?.length){ toast(rebased.conflicts[0]?.message || tr('smart.toastSaveFail')); return; }
             Object.assign(pendingUndoSnapshot, canvasUndoContents(rebased.canvas));
@@ -195,9 +236,10 @@ function discardPendingUndo(){
 }
 
 function snapshotForUndo(){
+    const nodes = canvasCore.smartNodesWithoutDragPreview?.(canvasState.nodes) ?? canvasState.nodes;
     return {
         ...(canvasUndoDeltaTools() ? {actionDeltaVersion:1} : {}),
-        nodes: JSON.parse(JSON.stringify(canvasState.nodes)),
+        nodes: JSON.parse(JSON.stringify(nodes)),
         connections: JSON.parse(JSON.stringify(canvas?.connections || [])),
         selectedId: canvasState.selectedId,
         selectedIds: canvasState.selectedIds.slice(),
@@ -273,8 +315,36 @@ function canvasUndoRestoreIsCurrent(context, snap, direction){
         && undoHistoryEpoch === context.epoch && pendingUndoSnapshot === context.pending && stack[stack.length - 1] === snap;
 }
 
-// 差量恢复成功后才移动栈。歧义/异常留在原栈，允许用户处理后重试；
-// redo 复用同一 actionDelta，而不是把恢复过程再算成一个新动作。
+const duplicateUndoConflictDialogs = new WeakSet();
+async function handleCanvasUndoConflict(context, snap, direction, conflicts){
+    const cards = [];
+    for(const conflict of conflicts){
+        const path = conflict.path || [];
+        const node = canvasState.nodes.find(item => item.id === path[1]?.id);
+        const edit = snap.actionDelta.changes.find(change => JSON.stringify(change.path) === JSON.stringify(path));
+        if(conflict.name !== 'CanvasCollectionConflict' || path.length !== 3 || path[0] !== 'nodes' || path[2] !== 'images'
+            || !node || !(undoHasDuplicateAssets(edit?.before) || undoHasDuplicateAssets(edit?.after))){
+            toast(conflicts[0]?.message || tr('smart.toastSaveFail'));
+            return;
+        }
+        cards.push(node.title ? `${node.title} (${node.id})` : node.id);
+    }
+    const message = trf('smart.undoDuplicateConflict', {cards:[...new Set(cards)].join(', ')});
+    if(!window.ffDialog?.ask){ toast(message); return; }
+    if(duplicateUndoConflictDialogs.has(snap)) return;
+    duplicateUndoConflictDialogs.add(snap);
+    try {
+        const skip = await window.ffDialog.ask({title:tr('smart.undoDuplicateConflictTitle'), message, danger:true,
+            confirmText:tr('smart.undoDuplicateConflictSkip'), cancelText:tr('smart.undoDuplicateConflictKeep')});
+        // Explicitly discarding a history entry never applies any part of its delta.
+        if(!skip || !canvasUndoRestoreIsCurrent(context, snap, direction)) return;
+        (direction === 'backward' ? undoStack : redoStack).pop();
+        syncUndoRedoButtons();
+        scheduleUndoStackPersist();
+    } finally { duplicateUndoConflictDialogs.delete(snap); }
+}
+
+// 差量恢复成功后才移动栈。歧义留在原栈，除非用户明确跳过；redo 复用同一 actionDelta。
 async function restoreCanvasUndoDelta(snap, direction){
     const context = canvasUndoRestoreContext();
     const tools = canvasUndoDeltaTools();
@@ -284,15 +354,16 @@ async function restoreCanvasUndoDelta(snap, direction){
             const remoteCanvas = shadow && String(shadow.id || shadow.project_id || '') === String(canvas?.id || canvas?.project_id || '') ? shadow : null;
             const result = tools.apply(canvasUndoContents(snapshotForUndo()), snap.actionDelta, {
                 direction, remoteCanvas,
-                mergeValue:window.FireflyProjectCanvasMutations?.mergeCanvasValue
+                mergeValue:window.FireflyProjectCanvasMutations?.mergeCanvasValue ? mergeCanvasUndoValue : undefined
             });
-            if(!result.conflicts.length) return canvasUndoConversationIntentsAllowed(result.canvas.nodes) ? result : null;
-            toast(result.conflicts[0]?.message || tr('smart.toastSaveFail'));
+            if(result.conflicts.length) return result;
+            if(canvasUndoConversationIntentsAllowed(result.canvas.nodes)) return result;
         } catch(err){ toast(err?.message || tr('smart.toastSaveFail')); }
         return null;
     };
     let result = apply();
     if(!result) return;
+    if(result.conflicts.length) return handleCanvasUndoConflict(context, snap, direction, result.conflicts);
     let restoredNodes = filterDanglingProjectMediaImages(result.canvas.nodes);
     if(restoredNodes.dropped > 0){
         await refreshProjectMediaLibraryItems();
@@ -302,6 +373,7 @@ async function restoreCanvasUndoDelta(snap, direction){
         // 拉库期间也可能收到远端实体；基于最新 live 状态重新应用同一操作范围。
         result = apply();
         if(!result) return;
+        if(result.conflicts.length) return handleCanvasUndoConflict(context, snap, direction, result.conflicts);
         restoredNodes = filterDanglingProjectMediaImages(result.canvas.nodes);
     }
     const reverse = {...snapshotForUndo(), actionDeltaVersion:1, actionDelta:snap.actionDelta};

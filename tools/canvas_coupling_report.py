@@ -62,6 +62,7 @@ CATEGORY_BY_NAME = {
     "applyViewport": "hub",
     "scheduleSave": "hub",
     "saveProjectCanvasUntilSettled": "hub",
+    "smartNodesWithoutDragPreview": "hub",
     # 以下三个是 2026-10-19 修好 TOP_LEVEL_NAME_RE 漏 `async function` 后才浮现的：
     # 它们一直是跨模块共享的核心名字，只是之前对提取器隐形、从未被分类。
     # 实测引用数：saveCanvas 4 / acceptProjectGenerationRegistration 4 / importProjectMediaReference 3。

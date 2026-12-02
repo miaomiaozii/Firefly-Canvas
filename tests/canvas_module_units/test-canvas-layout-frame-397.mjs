@@ -78,7 +78,7 @@ test('Ctrl over an independent image chooses the same drop despite a following f
             const e = fixture(frameFirst ? [group, member, peer, target] : [target, group, member, peer]);
             const node = e.node('result');
             const box = e.rect('main');
-            e.ctx.dragState = {ctrlGroup:true,groupIds:['result'],imageMemberships:[{card:node,frame:e.node('main'),rect:box}]};
+            e.ctx.dragState = {ctrlGroup:true,groupIds:['result'],imageMemberships:[{cardId:node.id,frameId:'main',rect:box}]};
             node.x = 740;
             assert.ok(e.rect('main').x + e.rect('main').width > 810, 'the live frame overlaps the external card');
             const outside = e.ctx.ctrlMemberDrop(node, {x:810,y:180});

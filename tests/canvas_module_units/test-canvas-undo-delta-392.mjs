@@ -1,6 +1,7 @@
 // #392 2a: real core + collection merger + undo entry points. Only browser/IO seams
 // are substituted; no delta builder/applier or collection merger is mocked.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createCanvasContext, loadModules, evaluate, fromContext } from './harness.mjs';
 
@@ -142,6 +143,64 @@ test('#146 redo archives only removed assets while selection and annotations rou
     assert.deepEqual(h.effects.archives, [[{output_id:'o1',asset_id:'a'}]]);
     assert.deepEqual(fromContext(evaluate(h.ctx, '[canvasState.selectedId,canvasState.selectedIds,canvasState.selectedImage,canvasState.annotations]')),
         ['survivor',['survivor'],{nodeId:'survivor',index:0},[{id:'note',text:'after'},{id:'remote-note',text:'remote'}]]);
+});
+
+function duplicateMergeUndo() {
+    const a = {asset_id:'a',name:'A.png',kind:'image'}, b = {asset_id:'b',name:'B.png',kind:'image'};
+    const source = {id:'source',type:'smart-image',title:'Source card',prompt:'restore me',runSettings:{ratio:'4:3'},images:[a]};
+    const target = {id:'target',type:'smart-image',title:'Target card',images:[a,b]};
+    const h = loadUndo([source,target,{...prompt,x:0}]);
+    h.ctx.pushUndo();
+    evaluate(h.ctx, 'canvasState.nodes[2].x = 9;');
+    h.seal();
+    h.ctx.pushUndo();
+    evaluate(h.ctx, `const sourceImage = canvasState.nodes.shift().images[0]; canvasState.nodes[0].images.push(sourceImage);`);
+    h.seal();
+    evaluate(h.ctx, `canvasState.nodes[0].images = canvasState.nodes[0].images.map(image => ({...image,
+        url:projectMediaUrl(image.asset_id), preview_url:projectMediaPreviewUrl(image.asset_id)
+    }));`);
+    return {h,source,target,a,b};
+}
+
+test('#573: duplicate image occurrences round-trip after hydration without treating display URLs as concurrent edits', async () => {
+    const {h,source,target,a,b} = duplicateMergeUndo();
+    await h.ctx.performUndo();
+    assert.deepEqual(h.nodes().find(n => n.id === 'source'), source);
+    const restored = h.nodes().find(n => n.id === 'target');
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(restored)), target);
+    assert.ok(restored.images.every(item => item.url.startsWith('/api/project-library/proj/media/')));
+    await h.ctx.performRedo();
+    assert.equal(h.nodes().some(n => n.id === 'source'), false);
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes().find(n => n.id === 'target').images)), [a,b,a]);
+    assert.equal(h.effects.saves.length, 2);
+});
+
+test('#573: genuine duplicate-image conflict names the card and can be explicitly skipped without touching canvas', async () => {
+    const {h} = duplicateMergeUndo();
+    evaluate(h.ctx, `canvasState.nodes[0].images[2].name = 'remote occurrence change';`);
+    const live = h.nodes();
+    const dialogs = [];
+    evaluate(h.ctx, `window.StudioI18n = {entries:{}, register(entries){ Object.assign(this.entries, entries); },
+        t(key){ return this.entries[key]?.en || key; }};`);
+    evaluate(h.ctx, readFileSync(new URL('../../static/js/i18n/smart-canvas.js', import.meta.url), 'utf8'));
+    h.ctx.ffDialog = {ask: async options => { dialogs.push(fromContext(options)); return false; }};
+    await h.ctx.performUndo();
+    assert.deepEqual(h.nodes(), live);
+    assert.equal(evaluate(h.ctx, 'undoStack.length'), 2);
+    assert.equal(h.effects.saves.length, 0);
+    assert.match(dialogs[0].message, /Target card/);
+    assert.equal(dialogs[0].confirmText, 'Skip step');
+    assert.equal(dialogs[0].cancelText, 'Keep step');
+    assert.equal(dialogs[0].danger, true);
+    h.ctx.ffDialog.ask = async () => true;
+    await h.ctx.performUndo();
+    assert.deepEqual(h.nodes(), live, 'skipping consumes only the history entry');
+    assert.equal(evaluate(h.ctx, 'undoStack.length'), 1);
+    assert.equal(evaluate(h.ctx, 'redoStack.length'), 0);
+    assert.equal(h.effects.saves.length, 0);
+    await h.ctx.performUndo();
+    assert.equal(h.nodes().find(n => n.id === 'p').x, 0);
+    assert.deepEqual(h.nodes().find(n => n.id === 'target'), live.find(n => n.id === 'target'));
 });
 
 test('ambiguous media identity keeps both the live canvas and the undo/redo entry available', async () => {

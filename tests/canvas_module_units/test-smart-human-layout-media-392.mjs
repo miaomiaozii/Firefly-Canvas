@@ -583,6 +583,29 @@ test('pointer resize and drag touch geometry with same-action undo; click and re
     assert.equal(evaluate(e.ctx,'undoStack.length'),0);
 });
 
+test('#573: save acknowledgement during a drag leaves preview live but commits one undoable move', async()=>{
+    const e=pointerEditor([{id:'photo',type:'smart-image',...identity,images:[],x:0,y:0,w:200,h:200,scale:1}]);
+    e.el.onmousedown(e.pointer());
+    const end=e.pointer({clientX:50,clientY:30});
+    e.ctx.onmousemove(end);
+    assert.equal(e.node().x,50);
+    assert.equal(e.stored()[0].x,0,'save cannot publish intermediate coordinates');
+    const server=fromContext(e.ctx.canvasForStorage());
+    const batch=e.ctx.freezeSmartCanvasSave(server);
+    server.revision=1;
+    server.nodes.push({id:'remote',type:'smart-prompt',text:'saved independently'});
+    e.ctx.acceptSmartCanvasSave(batch,server,null);
+    assert.equal(e.node().x,50,'a save receipt must not replace the visible landing point');
+    assert.equal(e.stored()[0].x,0);
+    e.ctx.onmouseup(end);
+    assert.equal(e.stored()[0].x,50);
+    assert.equal(evaluate(e.ctx,'undoStack.length'),1);
+    await e.ctx.performUndo();
+    assert.equal(e.node().x,0);
+    assert.equal(e.node().y,0);
+    assert.equal(e.node('remote').text,'saved independently');
+});
+
 test('dropping into an existing group touches its changed media and moved members, never a removed source',()=>{
     const e=pointerEditor([{id:'photo',type:'smart-image',...identity,images:[{url:'/a.png'}],x:0,y:0,w:100,h:100,scale:1},{id:'g',type:'smart-group',...identity,items:[],images:[],x:500,y:0,w:400,h:400}]);
     e.el.onmousedown(e.pointer());

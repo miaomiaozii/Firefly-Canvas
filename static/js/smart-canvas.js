@@ -811,7 +811,8 @@ async function materializeProjectMediaReferences(value, importMedia=importProjec
     return clean;
 }
 function canvasForStorage({preserveLegacyDockCollapsed=false, source=canvas}={}){
-    const clean = JSON.parse(JSON.stringify(source || {}));
+    const nodes = smartNodesWithoutDragPreview(source?.nodes);
+    const clean = JSON.parse(JSON.stringify(nodes === source?.nodes ? (source || {}) : {...source, nodes}));
     if(isProjectCanvasData(clean)){
         // Composer defaults and viewport are application/global UI state. Core
         // project files contain only creative content and reopen metadata.
@@ -5494,7 +5495,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     const wantsAgentUndo = Boolean(options.agentUndo);
     // 注意：必须是字符串指纹，不能存数组引用——merge 会替换 canvasState.nodes 引用，
     // 合并后再 stringify 存下的引用就失真（structureChanged 恒 false）。
-    const preMergeFingerprint = wantsAgentUndo ? JSON.stringify({nodes: canvasState.nodes, connections: canvas.connections}) : '';
+    const preMergeFingerprint = wantsAgentUndo ? JSON.stringify({nodes: smartNodesWithoutDragPreview(canvasState.nodes), connections: canvas.connections}) : '';
     // 关键：快照必须在 merge 之前取——它才是「agent 写入前用户所见」的撤回目标。
     const preMergeSnapshot = wantsAgentUndo ? snapshotForUndo() : null;
     const remoteNodes = hydrateProjectMediaReferences((Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean));
@@ -5511,7 +5512,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
         isProjectCanvasData(serverCanvas) ? [] : (canvas.history || []), serverCanvas.history || []
     );
     const terminalTaskIds = terminalSmartGenerationTaskIds(canvas.history || []);
-    const locals = new Map(canvasState.nodes.map(node => [String(node.id), node]));
+    const locals = new Map(smartNodesWithoutDragPreview(canvasState.nodes).map(node => [String(node.id), node]));
     // A server deletion is authoritative. Local-only creations return through
     // the journal; a historical union must not resurrect deleted entities.
     const mergedNodes = remoteNodes.map(remote => {
@@ -5550,6 +5551,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     const serverRev = Number(serverCanvas.revision || 0);
     if(serverRev > 0) canvas.revision = Math.max(serverRev, Number(canvas.revision || 0));
     if(canvas.title !== previousTitle) setSmartTitleText(canvas.title);
+    reapplySmartNodeDragPreview();
     settleSmartCanvasPendingView();
     render();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
@@ -5561,7 +5563,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     settleSmartCanvasPendingView();
     finalizePendingCanvasUndo({afterRemote:true});
     if(wantsAgentUndo && preMergeSnapshot){
-        const postFingerprint = JSON.stringify({nodes: canvasState.nodes, connections: canvas.connections});
+        const postFingerprint = JSON.stringify({nodes: smartNodesWithoutDragPreview(canvasState.nodes), connections: canvas.connections});
         const structureChanged = postFingerprint !== preMergeFingerprint;
         // 去抖窗口内若用户自己也改过画布（实时指纹偏离合并前快照），栈顶已有用户自己的
         // 撤回步骤，再推一份陈旧快照会连带撤掉用户改动——只撤纯 agent 写入。
@@ -5705,7 +5707,7 @@ function handleCanvasUpdatedMessage(data={}){
     // self/timestamp/save guards suppress this particular authority fetch (#375).
     if(data.source === 'agent'){
         pendingAgentMergeUndo = true;
-        try { pendingAgentMergeFingerprint = JSON.stringify({nodes: canvasState.nodes, connections: canvas.connections}); } catch(e){ pendingAgentMergeFingerprint = ''; }
+        try { pendingAgentMergeFingerprint = JSON.stringify({nodes: smartNodesWithoutDragPreview(canvasState.nodes), connections: canvas.connections}); } catch(e){ pendingAgentMergeFingerprint = ''; }
     }
     if(data.client_id && data.client_id === smartClientId) return;
     const remoteUpdatedAt = Number(data.updated_at || 0);
@@ -12764,9 +12766,9 @@ function startSmartNodeDrag(node, startX, startY, {ctrlGroup=false, altDuplicate
         size:{w:n.w,h:n.h}, frameRect:hasIndependentSmartGroupImages(n) ? nodeRect(n) : null}));
     const imageMemberships = altDuplicated ? [] : nodes.filter(isSmartImageNode).flatMap(card =>
         canvasState.nodes.filter(frame => isSmartGroupNode(frame) && !isSmartLayoutFrame(frame) && frame.items?.includes(card.id))
-            .map(frame => ({card, frame, rect:nodeRect(frame)})));
+            .map(frame => ({cardId:card.id, frameId:frame.id, rect:nodeRect(frame)})));
     dragState = {id:node.id, startX, startY, ox:node.x || 0, oy:node.y || 0, group, groupIds:group.map(item => item.id), ctrlGroup,
-        imageMemberships, altDuplicated, createdIds:altDuplicated ? [node.id] : [], geometryEdited:false,
+        imageMemberships, preview:altDuplicated ? null : new Map(), altDuplicated, createdIds:altDuplicated ? [node.id] : [], geometryEdited:false,
         humanEdit:beginSmartNodeHumanEdit(nodes.filter(n => !altDuplicated || n.id !== node.id), ['x','y','w','h'])};
     if(composerDragSettleTimer){
         clearTimeout(composerDragSettleTimer);
@@ -12792,11 +12794,52 @@ function rectOverlapNode(draggedId, x, y, w, h, excludeIds=[]){
     }
     return null;
 }
+function smartNodeDragGeometry(node){
+    return Object.fromEntries(['x','y','w','h'].filter(key => Object.hasOwn(node, key)).map(key => [key, node[key]]));
+}
+function applySmartNodeDragGeometry(node, geometry){
+    for(const key of ['x','y','w','h']){
+        if(Object.hasOwn(geometry, key)) node[key] = geometry[key];
+        else delete node[key];
+    }
+    return node;
+}
+function smartNodesWithoutDragPreview(nodes){
+    // Pointer geometry is speculative until release. Save and undo must see
+    // the same committed view even when a receipt arrives while dragging.
+    const drag = typeof dragState === 'undefined' ? null : dragState;
+    if(!drag?.preview?.size || drag.committing || !Array.isArray(nodes)) return nodes;
+    return nodes.map(node => {
+        const entry = drag.preview.get(node.id);
+        return entry?.node === node ? applySmartNodeDragGeometry({...node}, entry.base) : node;
+    });
+}
+function reapplySmartNodeDragPreview(){
+    if(typeof dragState === 'undefined' || !dragState?.preview?.size || dragState.committing) return;
+    const nodes = new Map(canvasState.nodes.map(node => [node.id, node]));
+    for(const [id, entry] of dragState.preview){
+        const node = nodes.get(id);
+        if(!node){ dragState.preview.delete(id); continue; }
+        if(node === entry.node) continue;
+        const base = smartNodeDragGeometry(node);
+        applySmartNodeDragGeometry(node, smartNodeDragGeometry(entry.node));
+        dragState.preview.set(id, {node, base});
+    }
+}
+function smartNodeDragMemberships(){
+    return (dragState?.imageMemberships || []).flatMap(({cardId, frameId, rect}) => {
+        const card = canvasState.nodes.find(node => node.id === cardId);
+        const frame = canvasState.nodes.find(node => node.id === frameId);
+        return card && frame?.items?.includes(cardId) ? [{card, frame, rect}] : [];
+    });
+}
 function restoreDraggedNodePosition(){
     if(!dragState) return;
     (dragState.group || [{id:dragState.id, ox:dragState.ox, oy:dragState.oy}]).forEach(item => {
         const n = canvasState.nodes.find(x => x.id === item.id);
         if(n){
+            const entry = dragState.preview?.get(item.id);
+            if(entry?.node === n){ applySmartNodeDragGeometry(n, entry.base); return; }
             n.x = item.ox;
             n.y = item.oy;
             if(item.frameRect){
@@ -16522,7 +16565,7 @@ function pointInSmartFrame(point, rect){
 }
 function ctrlMemberDrop(node, point){
     if(!dragState.ctrlGroup || dragState.groupIds.length !== 1) return null;
-    const memberships = dragState.imageMemberships?.filter(({card}) => card.id === node?.id) || [];
+    const memberships = smartNodeDragMemberships().filter(({card}) => card.id === node?.id);
     if(!memberships.length) return null;
     // #547: use the starting frame; an unsized frame follows its card during the gesture.
     if(memberships.some(({rect}) => pointInSmartFrame(point, rect))) return {};
@@ -17187,6 +17230,9 @@ window.onmousemove = e => {
     (dragState.group || [{id:dragState.id, ox:dragState.ox, oy:dragState.oy}]).forEach(item => {
         const n = canvasState.nodes.find(x => x.id === item.id);
         if(!n) return;
+        if(dragState.preview && !dragState.preview.has(item.id)){
+            dragState.preview.set(item.id, {node:n, base:smartNodeDragGeometry(n)});
+        }
         if(item.frameRect) freezeIndependentSmartGroupGeometry(n, item.frameRect);
         n.x = (item.frameRect?.x ?? item.ox) + moveDx;
         n.y = (item.frameRect?.y ?? item.oy) + moveDy;
@@ -17326,6 +17372,7 @@ window.onmouseup = e => {
             dragState = null;
             return;
         }
+        dragState.committing = true;
         const draggedNode = canvasState.nodes.find(n => n.id === dragState.id);
         let stateChanged = Boolean(dragState.altDuplicated);
         let contentChanged = false;
@@ -17351,7 +17398,7 @@ window.onmouseup = e => {
         const point = screenToWorld(e);
         const memberDrop = ctrlMemberDrop(draggedNode, point);
         // #547: use start bounds even if this gesture expanded a derived frame.
-        const memberships = (dragState.imageMemberships || []).map(entry => {
+        const memberships = smartNodeDragMemberships().map(entry => {
             const {card, frame, rect} = entry;
             if(!originalFrames.has(card.id)) originalFrames.set(card.id, []);
             originalFrames.get(card.id).push(frame.id);

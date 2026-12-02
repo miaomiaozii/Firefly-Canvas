@@ -154,7 +154,7 @@ function loadNodeOpsModule({ nodes = [], connections = [] } = {}) {
 
     // #392 human actions require the real production storage projector, not an ownership stub.
     evaluate(ctx, declarations('smart-canvas.js').split(/(?=^(?:async )?function )/m)
-        .filter(source => /^(?:async )?function (?:canvasForStorage|isProjectCanvasData|projectCanvasMutationClient|mediaKindForItem|is(?:File|Text|Audio|Video)MediaItem)\(/.test(source)).join('\n'));
+        .filter(source => /^(?:async )?function (?:canvasForStorage|smartNodesWithoutDragPreview|isProjectCanvasData|projectCanvasMutationClient|mediaKindForItem|is(?:File|Text|Audio|Video)MediaItem)\(/.test(source)).join('\n'));
     ctx.SMART_LOG_PREVIEW_NODE_ID = '__preview__';
 
     // --- 3 个单行契约镜像（loadModules 之后定义：引用 context 内的真实常量/函数） ---

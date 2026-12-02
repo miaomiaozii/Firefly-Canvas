@@ -216,7 +216,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # pushUndo/undoStack，核心只调 renderAnnotationLayer/restorePersistedAnnotations 两处接线）。
     # 钉 3 是防未来出现真·smart-canvas.js 顶层名引用而漏计。
     "canvas-annotations.js": 3,
-    "canvas-undo.js": 8,  # 6 -> 7 -> 8 (#418 measured drift)
+    "canvas-undo.js": 9,  # #573 reads committed geometry through the drag projection.
     "canvas-agent-tui.js": 37,  # #535 dock clicks no longer invoke canvas selection rendering.
     "canvas-agent-navigation.js": 0,  # #421 新模块，核心总引用实测为 0。
     "canvas-agent-activity.js": 0,  # #410 callback-only activity painter.
