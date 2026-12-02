@@ -9,6 +9,7 @@ import json
 import re
 import hashlib
 import firefly_json_io
+from firefly_projects import ProjectDocumentUnavailable
 from typing import Any, Optional
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -343,6 +344,8 @@ async def restore_canvas_from_backup(canvas_id: str, payload: CanvasRecoveryRest
     def restore():
         try:
             return project_store_call('restore_from_backup', canvas_id, payload.file, payload.backup)
+        except ProjectDocumentUnavailable:
+            raise
         except ProjectNotFound:
             raise HTTPException(status_code=404, detail='项目不存在')
         except ProjectStoreError as exc:

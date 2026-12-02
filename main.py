@@ -45,6 +45,7 @@ from contextlib import asynccontextmanager
 from app.core import *  # noqa: F401,F403
 import app.core as _core_runtime
 from app.static_pages import FireflyStaticFiles
+from firefly_projects import ProjectDocumentUnavailable
 import firefly_json_io
 
 import sys as _sys_boot
@@ -107,6 +108,11 @@ app.add_exception_handler(RequestValidationError, request_validation_exception_h
 @app.exception_handler(firefly_json_io.CorruptJSONFile)
 async def corrupt_config_response(_request: Request, exc: firefly_json_io.CorruptJSONFile):
     return JSONResponse(status_code=503, content={"code": "config_recovery_required", "detail": str(exc)})
+
+@app.exception_handler(ProjectDocumentUnavailable)
+async def project_document_unavailable_response(_request: Request, exc: ProjectDocumentUnavailable):
+    return JSONResponse(status_code=503, content={"code": "project_document_unavailable", "detail": str(exc)})
+
 
 DIAGNOSTICS_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'canvas-diagnostics.log')
 

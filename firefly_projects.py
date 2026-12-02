@@ -45,6 +45,10 @@ class ProjectStoreError(RuntimeError):
     pass
 
 
+class ProjectDocumentUnavailable(ProjectStoreError):
+    """Reading failed without evidence that the document is damaged."""
+
+
 class ProjectNotFound(ProjectStoreError):
     pass
 
@@ -140,6 +144,45 @@ def _read_json(path: Path) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("JSON root must be an object")
     return value
+
+
+def _read_project_document(path: Path) -> Dict[str, Any]:
+    for delay in (0.01, 0.02, 0.04, None):
+        try:
+            return _read_json(path)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if delay is None:
+                raise ProjectDocumentUnavailable(f"{path.name} 暂不可用，请稍后重试") from exc
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _read_auxiliary_document(path: Path, field: str, kind: type, *, repair: bool = True) -> Any:
+    try:
+        value = _read_project_document(path).get(field)
+        if not isinstance(value, kind):
+            raise ValueError(f"invalid {field}")
+        return value
+    except FileNotFoundError:
+        return kind()
+    except ValueError as exc:
+        if not repair:
+            raise ProjectStoreError(f"{path.name} 损坏，请先恢复") from exc
+        if firefly_json_io.quarantine_corrupt_json(path) is None:
+            raise ProjectDocumentUnavailable(f"{path.name} 损坏且无法隔离，原文件未覆盖") from exc
+        return kind()
+
+
+def _write_auxiliary_document(path: Path, field: str, value: Any, kind: type) -> None:
+    existing = _read_auxiliary_document(path, field, kind)
+    # The flush contract still reports write failures for unchanged history.
+    # Only rotate backups when the incumbent contains a different nonempty value.
+    try:
+        _write_json_atomic(path, {field: value}, keep_backup=bool(existing) and existing != value, backup_count=3)
+    except PermissionError as exc:
+        raise ProjectDocumentUnavailable(f"{path.name} 暂不可用，请稍后重试") from exc
 
 
 def _write_json_atomic(
@@ -308,6 +351,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         persisted.pop("settings", None)
         persisted.pop("history", None)
         persisted.pop("_recovery", None)
+        persisted.pop("history_unavailable", None)
         return persisted
 
     @staticmethod
@@ -616,9 +660,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         metadata = state.get("project")
         if not all(isinstance(item, dict) for item in (media_index, trash_index, canvas, metadata)) or not isinstance(history, list):
             raise ProjectStoreError("项目原图事务 JSON 状态无效")
-        _write_json_atomic(media_index_path, media_index, keep_backup=False)
         if checkpoints:
+            _write_auxiliary_document(media_index_path, "items", media_index["items"], dict)
             self._original_transaction_checkpoint("after_media_index")
+        else:
+            # Journal replay and rollback restore authoritative state, not another backup generation.
+            _write_json_atomic(media_index_path, media_index, keep_backup=False)
         _write_json_atomic(trash_index_path, trash_index, keep_backup=False)
         if checkpoints:
             self._original_transaction_checkpoint("after_trash_index")
@@ -631,9 +678,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         )
         if checkpoints:
             self._original_transaction_checkpoint("after_canvas")
-        _write_json_atomic(history_path, {"records": history}, keep_backup=False)
         if checkpoints:
+            _write_auxiliary_document(history_path, "records", history, list)
             self._original_transaction_checkpoint("after_history")
+        else:
+            _write_json_atomic(history_path, {"records": history}, keep_backup=False)
         _write_json_atomic(metadata_path, metadata, keep_backup=True, backup_count=1)
         if checkpoints:
             self._original_transaction_checkpoint("after_project")
@@ -857,7 +906,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 source_name = str(source["project"].get("name") or "未命名项目")
                 canvas = copy.deepcopy(source["canvas"])
                 canvas.pop("_excel_import_receipts", None)
-                history = copy.deepcopy(self._histories.get(project_id) or self._load_history(project_id))
+                history = copy.deepcopy(self._history_for_update(project_id))
                 media_snapshot = []
                 for asset_id in self._load_media_index(project_id)["items"]:
                     record = self.media_record(project_id, asset_id)
@@ -960,19 +1009,27 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         operation_lock = self._project_operation_lock(project_id)
         with operation_lock:
             with self._lock:
-                self.flush(project_id)
+                indexed = self._load_media_index(project_id, repair=False)["items"]
+                self._history_for_update(project_id, repair=False)
+                saved = self.flush(project_id)
+                if saved.get("history_unavailable"):
+                    raise ProjectDocumentUnavailable("history.json 暂不可用，请稍后重试")
                 directory = self.root / project_id
                 project_payload = _read_json(directory / "project.json")
-                canvas_payload = _read_json(directory / "canvas.json")
+                canvas_payload = _read_project_document(directory / "canvas.json")
                 canvas_payload.pop("_excel_import_receipts", None)
-                history_payload = _read_json(directory / "history.json")
+                history_payload = {"records": self._load_history(project_id, repair=False)}
                 self._strip_paid_image_runtime(canvas_payload)
-                self._strip_portable_generation_history(history_payload.get("records") or [])
+                self._strip_portable_generation_history(history_payload["records"])
+                referenced = self._collect_asset_ids(canvas_payload.get("nodes") or []) | self._collect_asset_ids(history_payload["records"])
+                missing = sorted(referenced - indexed.keys())
+                if missing:
+                    raise ProjectStoreError("项目媒体索引缺少: " + ", ".join(missing))
                 media_index = {"items": {}}
                 media_files: List[tuple[str, Path]] = []
                 media_root = (directory / "media").resolve()
                 packaged_paths: set[str] = set()
-                for asset_id in self._load_media_index(project_id)["items"]:
+                for asset_id in indexed:
                     record = self.media_record(project_id, asset_id)
                     source_path = Path(record.pop("path"))
                     relative_name = source_path.relative_to(media_root).as_posix()
@@ -1514,16 +1571,20 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 canvas = self._load_canvas_with_recovery(project_id)
                 self._canvases[project_id] = canvas
                 self._saved_revisions[project_id] = int(canvas.get("revision") or 0)
-            history = self._histories.get(project_id)
-            if history is None:
-                history = self._load_history(project_id)
-                self._histories[project_id] = history
+            try:
+                history = self._history_for_update(project_id)
+            except ProjectDocumentUnavailable:
+                history = None
             # #236: 即梦已全量退役 —— 遗留 jimengPending 节点定格为失败终态（幂等，变更即持久化）。
             if self._migrate_retired_jimeng_nodes(canvas):
                 self.flush(project_id)
-            self._ensure_output_occurrence_ids(canvas, history)
+            if history is not None:
+                self._ensure_output_occurrence_ids(canvas, history)
             opened_canvas = copy.deepcopy(canvas)
-            opened_canvas["history"] = annotate_history(canvas, copy.deepcopy(history))
+            opened_canvas.pop("logs", None)
+            if history is None:
+                opened_canvas["history_unavailable"] = True
+            opened_canvas["history"] = annotate_history(canvas, copy.deepcopy(history or []))
             mark = self._recovery_marks.get(project_id)
             if mark:
                 opened_canvas["_recovery"] = dict(mark)
@@ -1547,9 +1608,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     raise ProjectStoreError('画布不可读；请先在浏览器中打开项目恢复') from exc
             if canvas.get('id') != project_id or canvas.get('project_id') != project_id:
                 raise ProjectStoreError('画布不属于请求的项目')
-            history = self._histories.get(project_id)
-            if history is None:
-                history = canvas.get('logs') or canvas.get('history') or self._load_history(project_id)
+            history = self._load_history(project_id, repair=False)
+            history = self._histories.get(project_id, history or canvas.get("logs") or canvas.get("history") or [])
             canvas, history = copy.deepcopy(canvas), copy.deepcopy(history)
             self._ensure_output_occurrence_ids(canvas, history)
             return canvas, history
@@ -1572,7 +1632,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if canvas.get('id') != project_id or canvas.get('project_id') != project_id:
                     raise ProjectStoreError('画布不属于请求的项目')
             catalog = {}
-            for asset_id, record in self._load_media_index(project_id)['items'].items():
+            for asset_id, record in self._load_media_index(project_id, repair=False)['items'].items():
                 if isinstance(record, dict):
                     catalog[asset_id] = {
                         'name': record.get('name'),
@@ -1640,6 +1700,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             existing = self._existing_media_record(project_id, index, digest, source_info)
             if existing is not None:
                 return existing
+            index_path = self.root / project_id / "media" / "index.json"
+            try:
+                previous_index_bytes = index_path.read_bytes()
+            except FileNotFoundError:
+                previous_index_bytes = None
+            except OSError as exc:
+                raise ProjectDocumentUnavailable("index.json 暂不可用，请稍后重试") from exc
             suffix = Path(str(filename or "")).suffix.lower()
             if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
                 suffix = mimetypes.guess_extension(str(mime_type or "").split(";", 1)[0].strip()) or ".bin"
@@ -1658,10 +1725,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     temporary.unlink(missing_ok=True)
             record = self._new_media_record(digest, stored_name, filename, mime_type, len(content), source_info)
             index["items"][digest] = record
-            index_path = media_root / "index.json"
-            previous_index_bytes = index_path.read_bytes() if index_path.is_file() else None
             try:
-                _write_json_atomic(index_path, index, keep_backup=False)
+                _write_auxiliary_document(index_path, "items", index["items"], dict)
             except Exception:
                 # Do not leave a content-addressed file behind when the index
                 # commit fails.  A pre-existing file belongs to another valid
@@ -1740,7 +1805,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     os.replace(temporary, media_path)
                 record = self._new_media_record(digest, stored_name, filename or source.name, mime_type, copied_size, source_info)
                 index["items"][digest] = record
-                _write_json_atomic(media_root / "index.json", index, keep_backup=False)
+                _write_auxiliary_document(media_root / "index.json", "items", index["items"], dict)
                 return copy.deepcopy(record)
         except ProjectStoreError:
             raise
@@ -1783,7 +1848,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if sources_changed:
                 record["sources"] = cleaned_sources
             if source_changed or sources_changed:
-                _write_json_atomic(media_root / "index.json", index, keep_backup=False)
+                _write_auxiliary_document(media_root / "index.json", "items", index["items"], dict)
             result = copy.deepcopy(record)
             result.setdefault("kind", self._media_kind(str(result.get("mime_type") or ""), str(result.get("filename") or "")))
             result["path"] = str(path)
@@ -2019,7 +2084,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     path.unlink(missing_ok=True)
             # 从索引中移除
             del index["items"][asset_id]
-            _write_json_atomic(media_root / "index.json", index, keep_backup=False)
+            _write_auxiliary_document(media_root / "index.json", "items", index["items"], dict)
             return {"deleted": asset_id}
 
     @classmethod
@@ -2313,7 +2378,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             except ProjectNotFound:
                 return None
         if source_info and self._merge_media_source(existing, source_info):
-            _write_json_atomic(self.root / project_id / "media" / "index.json", index, keep_backup=False)
+            _write_auxiliary_document(self.root / project_id / "media" / "index.json", "items", index["items"], dict)
         return copy.deepcopy(existing)
 
     @classmethod
@@ -2365,11 +2430,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             record["source"] = sources[0]
             changed = True
         if changed:
-            _write_json_atomic(
-                self.root / project_id / "media" / "index.json",
-                index,
-                keep_backup=False,
-            )
+            _write_auxiliary_document(self.root / project_id / "media" / "index.json", "items", index["items"], dict)
 
     @classmethod
     def _new_media_record(
@@ -2402,7 +2463,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             current_revision = int(opened.get("revision") or 0)
             if int(base_revision) != current_revision:
                 raise RevisionConflict(opened)
-            history = copy.deepcopy(self._histories.get(project_id, []))
+            history = copy.deepcopy(self._history_for_update(project_id))
             if not any(str(item.get("id") or "") == history_id for item in history):
                 raise ProjectNotFound("生成历史不存在")
             history = [item for item in history if str(item.get("id") or "") != history_id]
@@ -2437,7 +2498,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         with self._project_operation_lock(project_id):
             with self._lock:
                 opened, current_revision = self._open_project_at_revision(project_id, base_revision)
-                history = copy.deepcopy(self._histories.get(project_id, []))
+                history = copy.deepcopy(self._history_for_update(project_id))
                 target = next((item for item in history if str(item.get("id") or "") == history_id), None)
                 if not isinstance(target, dict):
                     raise ProjectNotFound("生成历史不存在")
@@ -3465,7 +3526,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             canvas = copy.deepcopy(opened)
             canvas.pop("history", None)
             node = next((item for item in canvas.get("nodes") or [] if str(item.get("id") or "") == node_id), None)
-            history = copy.deepcopy(self._histories.get(project_id, []))
+            history = copy.deepcopy(self._history_for_update(project_id))
             detached_key = (project_id, node_id, clean_task_id)
             if require_pending and detached_key in self._detached_browser_image_tasks:
                 detachment = self._image_result_detachment(*detached_key)
@@ -3639,11 +3700,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         生成任务在服务端完成/失败时即落盘，前端即使未保存、进程重启也不会丢成功记录。
         """
         project_id = _clean_project_id(project_id)
-        history = self._histories.get(project_id)
-        if history is None:
-            history = self._load_history(project_id)
-            self._histories[project_id] = history
-        _write_json_atomic(self.root / project_id / "history.json", {"records": history}, keep_backup=False)
+        history = self._history_for_update(project_id)
+        _write_auxiliary_document(self.root / project_id / "history.json", "records", history, list)
 
     def _readable_output_name(self, project_id: str, canvas: Dict[str, Any], asset_id: str) -> str:
         """给一个 asset_id 找可读名字：先媒体记录（生成时保存的文件名），再引用它的画布节点。
@@ -3779,6 +3837,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
         with self._lock:
             opened = self.open_project(project_id)["canvas"]
+            if opened.get("history_unavailable"):
+                raise ProjectDocumentUnavailable("history.json 暂不可用，请稍后重试")
             history_id = str(clean_history.get("id") or "")
             prior_record = next((
                 record for record in opened.get("history") or []
@@ -4212,6 +4272,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             # H39: a failed browser load must not silently wipe a nonempty canvas.
             original_node_count = len(canvas.get("nodes") or [])
             canvas.pop("history", None)
+            history_unavailable = canvas.pop("history_unavailable", False)
+            if history_unavailable and (legacy := self._canvases[project_id].get("logs")):
+                canvas["logs"] = copy.deepcopy(legacy)
             history = copy.deepcopy(self._histories.get(project_id, []))
             deleted_browser_tasks = set()
             for mutation in items:
@@ -4223,6 +4286,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     deleted_browser_tasks.update(self._browser_image_callback_keys(project_id, owner))
                 if normalized.get("op") == "set_canvas_meta" and "history" in normalized:
                     incoming_history = normalized.pop("history")
+                    if history_unavailable:
+                        raise ProjectDocumentUnavailable("history.json 暂不可用，未应用历史变更")
                     if not isinstance(incoming_history, list):
                         raise InvalidMutation("生成历史必须是数组")
                     if self._contains_external_media_reference(incoming_history):
@@ -4230,6 +4295,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     for asset_id in self._collect_asset_ids(incoming_history):
                         try:
                             self.media_record(project_id, asset_id)
+                        except ProjectDocumentUnavailable:
+                            raise
                         except ProjectStoreError as exc:
                             raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
                     # Top-level task_id records are server-owned generation terminal markers. A canvas save may
@@ -4316,7 +4383,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             canvas["revision"] = int(canvas.get("revision") or 0) + 1
             canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
             self._canvases[project_id] = canvas
-            self._histories[project_id] = history
+            if not history_unavailable:
+                self._histories[project_id] = history
             self._detached_browser_image_tasks.update(dict.fromkeys(deleted_browser_tasks, "node_deleted"))
             self._schedule_snapshot(project_id)
             synced = any(
@@ -4376,7 +4444,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 timer.cancel()
             canvas = self._canvases.get(project_id)
             if canvas is None:
-                canvas = self.open_project(project_id)["canvas"]
+                self.open_project(project_id)
+                canvas = self._canvases[project_id]
+            history_unavailable = False
+            if "logs" in canvas:
+                try:
+                    self._persist_history(project_id)
+                except ProjectDocumentUnavailable:
+                    # Keep the last durable inline records until their sidecar can be written.
+                    history_unavailable = True
             persisted_canvas = self._project_canvas_for_persistence(canvas)
             if self._persisted_canvas_listeners or _on_canvas_replaced is not None:
                 listeners = tuple(self._persisted_canvas_listeners)
@@ -4403,11 +4479,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 _write_json_atomic(self.root / project_id / "canvas.json", persisted_canvas, keep_backup=True, backup_count=3)
             if self._recovery_marks.get(project_id, {}).get("file") == "canvas.json":
                 self._recovery_marks.pop(project_id, None)
-            history = self._histories.get(project_id)
-            if history is None:
-                history = self._load_history(project_id)
-                self._histories[project_id] = history
-            _write_json_atomic(self.root / project_id / "history.json", {"records": history}, keep_backup=False)
+            if not history_unavailable:
+                try:
+                    self._persist_history(project_id)
+                except ProjectDocumentUnavailable:
+                    # A busy sidecar must not roll back creative content already saved.
+                    history_unavailable = True
             metadata_path = self.root / project_id / "project.json"
             metadata = _read_json(metadata_path)
             metadata["name"] = canvas.get("title") or metadata.get("name") or "未命名项目"
@@ -4416,16 +4493,16 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             self._saved_revisions[project_id] = int(canvas.get("revision") or 0)
             # issue #257 / ADR 0021：每次 flush 自动快照进 ops.db 版本树（non-strict，不阻塞保存）
             self._capture_version_snapshot_if_enabled(project_id, persisted_canvas)
-            return {"project_id": project_id, "revision": canvas["revision"], "saved_at": canvas["updated_at"]}
+            result = {"project_id": project_id, "revision": canvas["revision"], "saved_at": canvas["updated_at"]}
+            if history_unavailable:
+                result["history_unavailable"] = True
+            return result
 
     # ── 文档恢复（issue #94，ADR 0018）──────────────────────────────────────
 
     def _recovery_candidates(self, project_id: str, file: str) -> List[Tuple[str, Path, bool]]:
         """[(name, path, valid)] for the rotated backups of ``file``."""
-        names = {
-            "canvas.json": ["canvas.json.bak", "canvas.json.bak-2", "canvas.json.bak-3"],
-            "project.json": ["project.json.bak"],
-        }[file]
+        names = self._document_backups(file)
         project_dir = self.root / project_id
         result: List[Tuple[str, Path, bool]] = []
         for name in names:
@@ -4434,8 +4511,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 result.append((name, candidate, self._recovery_valid(file, candidate)))
         return result
 
+    @staticmethod
+    def _document_backups(file: str) -> list[str]:
+        suffixes = (".bak",) if file == "project.json" else (".bak", ".bak-2", ".bak-3")
+        return [file + suffix for suffix in suffixes]
+
     def _recovery_valid(self, file: str, path: Path) -> bool:
-        """A backup is usable when it parses as a JSON object with consistent ids."""
+        """Inspect a backup without quarantining it or substituting a default."""
         try:
             data = _read_json(path)
         except (OSError, ValueError, json.JSONDecodeError):
@@ -4446,6 +4528,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             return data.get("id") is not None and (
                 data.get("project_id") in (None, data.get("id"))
             )
+        if file == "history.json":
+            return isinstance(data.get("records"), list)
+        if file == "media/index.json":
+            return isinstance(data.get("items"), dict)
         return data.get("id") is not None and data.get("canvas_id") is not None
 
     def list_recovery_backups(self, project_id: str) -> List[Dict[str, Any]]:
@@ -4456,31 +4542,23 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if not (project_dir / "project.json").is_file() and not (project_dir / "canvas.json").is_file():
                 raise ProjectNotFound("项目不存在")
             entries: List[Dict[str, Any]] = []
-            for relative in (
-                "project.json",
-                "project.json.bak",
-                "canvas.json",
-                "canvas.json.bak",
-                "canvas.json.bak-2",
-                "canvas.json.bak-3",
-            ):
+            documents = ("project.json", "canvas.json", "history.json", "media/index.json")
+            candidates = [(file, relative) for file in documents for relative in (file, *self._document_backups(file))]
+            for file, relative in candidates:
                 path = self._safe_project_path(project_dir, relative)
                 info: Dict[str, Any] = {
                     "file": relative,
                     "primary": not relative.endswith((".bak", ".bak-2", ".bak-3")),
                     "exists": False,
                 }
-                if path.is_file():
+                try:
                     stat = path.stat()
-                    info.update({
-                        "exists": True,
-                        "size": stat.st_size,
-                        "mtime": int(stat.st_mtime * 1000),
-                        "sha256": _file_sha256(path),
-                        "valid": self._recovery_valid(
-                            "canvas.json" if relative.startswith("canvas") else "project.json", path
-                        ),
-                    })
+                    info.update(exists=True, size=stat.st_size, mtime=int(stat.st_mtime * 1000))
+                    info.update(sha256=_file_sha256(path), valid=self._recovery_valid(file, path))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    info.update(valid=False, unavailable=True)
                 entries.append(info)
             return entries
 
@@ -4496,13 +4574,16 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         overwritten) so a later investigation can still read it.
         """
         project_id = _clean_project_id(project_id)
-        if file not in ("canvas.json", "project.json"):
+        if file not in ("canvas.json", "project.json", "history.json", "media/index.json"):
             raise ProjectStoreError("不支持恢复该文件")
         with self._lock:
             self._ensure_original_media_transaction_recovered(project_id)
             project_dir = self.root / project_id
             primary = self._safe_project_path(project_dir, file)
             candidates = self._recovery_candidates(project_id, file)
+            if not candidates and file in ("history.json", "media/index.json"):
+                # Older projects did not rotate these sidecars, so there is nothing to restore.
+                raise ProjectStoreError("不支持恢复该文件：该项目尚无此文档的备份")
             if backup is not None:
                 matches = [item for item in candidates if item[0] == backup]
                 if not matches or not matches[0][2]:
@@ -4513,14 +4594,16 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if not valid:
                     raise ProjectStoreError("没有可读取的备份")
                 chosen = valid[0]
-            data = _read_json(chosen[1])
+            data = _read_project_document(chosen[1])
+            if file in ("canvas.json", "project.json") and data.get("id") != project_id:
+                raise ProjectStoreError("备份不属于请求的项目")
+            try:
+                current = _read_project_document(primary)
+            except (FileNotFoundError, ValueError):
+                current = None
             detached_callbacks = {}
             if file == "canvas.json" and data.get("id") == project_id:
                 self._drop_canvas_local_edit_markers(data)
-                try:
-                    current = _read_json(primary)
-                except (OSError, ValueError):
-                    current = None
                 if isinstance(current, dict) and current.get("id") == project_id:
                     preserve_withdrawals(data, current)
                 # The admitted worker owns the live canvas, which can be ahead of the primary.
@@ -4549,6 +4632,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             )
             if file == "canvas.json" and not detached_callbacks:
                 canvas_replaced()
+            if file == "history.json":
+                self._histories.pop(project_id, None)
             mark = self._recovery_marks.get(project_id)
             if mark and mark.get("file") == file:
                 self._recovery_marks.pop(project_id, None)
@@ -4679,15 +4764,18 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         project_dir = self._project_directory(project_id)
         primary = self._safe_project_path(project_dir, "canvas.json")
         try:
-            canvas = _read_json(primary)
-        except (OSError, ValueError, json.JSONDecodeError) as primary_error:
+            canvas = _read_project_document(primary)
+        except (FileNotFoundError, ValueError) as primary_error:
             # 回退链 .bak → .bak-2 → .bak-3（issue #94，ADR 0018 轮转备份）。
             canvas = None
             restored_name = None
             for name in ("canvas.json.bak", "canvas.json.bak-2", "canvas.json.bak-3"):
                 candidate = self._safe_project_path(project_dir, name)
                 try:
-                    canvas = _read_json(candidate)
+                    backup_canvas = _read_json(candidate)
+                    if backup_canvas.get("project_id") != project_id or backup_canvas.get("id") != project_id:
+                        continue
+                    canvas = backup_canvas
                     restored_name = name
                     break
                 except (OSError, ValueError, json.JSONDecodeError):
@@ -4697,7 +4785,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             # #345：用备份覆盖 canvas.json 之前先把坏文件改名 .corrupt-<UTC> 保住现场。
             # 以前这一步直接把坏内容用备份顶掉（keep_backup=False），现场从此不存在，
             # 而“第二次编辑的内容没了”这种事故只能靠那份现场定因。
-            corrupt_saved = firefly_json_io.quarantine_corrupt_json(primary)
+            corrupt_saved = None
+            if not isinstance(primary_error, FileNotFoundError):
+                corrupt_saved = firefly_json_io.quarantine_corrupt_json(primary)
+                if corrupt_saved is None:
+                    raise ProjectDocumentUnavailable("canvas.json 损坏且无法隔离，原文件未覆盖") from primary_error
             self._drop_canvas_local_edit_markers(canvas)
             _write_json_atomic(primary, self._project_canvas_for_persistence(canvas), keep_backup=False)
             # 记录自动回退（issue #94，ADR 0018）：前端据此打开恢复向导，
@@ -4710,9 +4802,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             }
         if canvas.get("project_id") != project_id or canvas.get("id") != project_id:
             raise ProjectStoreError("画布不属于请求的项目")
-        # Backward-compatible: older canvas.json files stored the generation
-        # history under the legacy "logs" key; accept both on load.
-        legacy_history = canvas.pop("logs", None) or canvas.pop("history", None)
+        # Keep inline history on disk until the separate history document is readable.
+        inline_history = canvas.pop("history", None)
+        legacy_history = canvas.get("logs") or inline_history
+        if isinstance(legacy_history, list) and legacy_history:
+            canvas["logs"] = legacy_history
+        else:
+            canvas.pop("logs", None)
         had_application_state = "viewport" in canvas or "settings" in canvas
         canvas.pop("viewport", None)
         canvas.pop("settings", None)
@@ -4726,27 +4822,29 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 canonical,
                 keep_backup=False,
             )
-        if isinstance(legacy_history, list) and project_id not in self._histories:
-            self._histories[project_id] = copy.deepcopy(legacy_history[-5000:])
         return canvas
 
-    def _load_history(self, project_id: str) -> List[Dict[str, Any]]:
-        try:
-            project_dir = self._project_directory(project_id)
-            payload = _read_json(self._safe_project_path(project_dir, "history.json"))
-            records = payload.get("records")
-            return copy.deepcopy(records) if isinstance(records, list) else []
-        except (OSError, ValueError, json.JSONDecodeError):
-            return []
+    def _load_history(self, project_id: str, *, repair: bool = True) -> List[Dict[str, Any]]:
+        project_dir = self._project_directory(project_id)
+        return _read_auxiliary_document(self._safe_project_path(project_dir, "history.json"), "records", list, repair=repair)
 
-    def _load_media_index(self, project_id: str) -> Dict[str, Any]:
-        try:
-            project_dir = self._project_directory(project_id)
-            payload = _read_json(self._safe_project_path(project_dir, "media/index.json"))
-            items = payload.get("items")
-            return {"items": copy.deepcopy(items) if isinstance(items, dict) else {}}
-        except (OSError, ValueError, json.JSONDecodeError):
-            return {"items": {}}
+    def _history_for_update(self, project_id: str, *, repair: bool = True) -> List[Dict[str, Any]]:
+        if _clean_project_id(project_id) != project_id:
+            raise ProjectNotFound("项目不存在")
+        disk = self._load_history(project_id, repair=repair)
+        canvas = self._canvases.get(project_id, {})
+        if repair and (legacy := canvas.get("logs")):
+            if not disk:
+                disk = copy.deepcopy(legacy[-5000:])
+                _write_auxiliary_document(self.root / project_id / "history.json", "records", disk, list)
+            canvas.pop("logs", None)
+        # A cache can contain pending local edits, but it is not proof the sidecar is readable.
+        return self._histories.setdefault(project_id, disk)
+
+    def _load_media_index(self, project_id: str, *, repair: bool = True) -> Dict[str, Any]:
+        project_dir = self._project_directory(project_id)
+        items = _read_auxiliary_document(self._safe_project_path(project_dir, "media/index.json"), "items", dict, repair=repair)
+        return {"items": items}
 
     def wait_for_snapshot(self, project_id: str, timeout: float = 30.0) -> bool:
         """等待项目快照线程静默，不把取消标志或 pending 表为空当作完成。

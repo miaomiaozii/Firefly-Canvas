@@ -20,6 +20,10 @@ from typing import Any, Dict, List
 import firefly_projects as _store
 
 
+# Match the UTC stamp and collision suffix from quarantine_corrupt_json, not arbitrary lookalikes.
+_MEDIA_INDEX_QUARANTINE = re.compile(r"index\.json\.corrupt-[0-9]{8}T[0-9]{6}Z(?:-[1-9][0-9]*)?")
+
+
 class ProjectCleanupMixin:
     def preview_project_cleanup(self, project_id: str) -> Dict[str, Any]:
         """Describe proven transient media orphans without changing project state."""
@@ -89,9 +93,8 @@ class ProjectCleanupMixin:
                     ownership_documents["runtime/history.json"] = {"records": runtime_history}
                 undo_dir = self._safe_project_path(project_dir, "trash/undo")
                 try:
-                    # ADR 0018 轮转备份：.bak/.bak-2/.bak-3 都可能被恢复链路读回，
-                    # 每个槽位引用的媒体都必须视为所有权方。
-                    for backup_name in ("canvas.json.bak", "canvas.json.bak-2", "canvas.json.bak-3"):
+                    # 任一可恢复的画布或历史副本都可能重新引入对原图的引用（ADR 0018、#553）。
+                    for backup_name in self._document_backups("canvas.json"):
                         backup_path = self._safe_project_path(project_dir, backup_name)
                         if backup_path.exists():
                             backup = _store._read_json(backup_path)
@@ -103,6 +106,15 @@ class ProjectCleanupMixin:
                             ):
                                 raise _store.ProjectStoreError("项目清理预览发现恢复数据所有权冲突")
                             ownership_documents[backup_name] = backup
+                    for backup_name in self._document_backups("history.json"):
+                        backup_path = self._safe_project_path(project_dir, backup_name)
+                        try:
+                            backup = _store._read_json(backup_path)
+                        except FileNotFoundError:
+                            continue
+                        if not isinstance(backup.get("records"), list):
+                            raise _store.ProjectStoreError("项目清理预览无法验证历史恢复数据")
+                        ownership_documents[backup_name] = backup
                     if undo_dir.exists():
                         if not undo_dir.is_dir():
                             raise _store.ProjectStoreError("项目清理预览无法验证撤销记录")
@@ -292,19 +304,30 @@ class ProjectCleanupMixin:
                     for record in media_items.values()
                     if isinstance(record, dict)
                 }
+                index_backup_names = set(self._document_backups("media/index.json"))
+                catalog_recovery_documents: Dict[str, Any] = {}
+                physical_filenames = set()
                 try:
-                    media_entries = list(media_root.iterdir())
-                    if any(
-                        path.name != "index.json" and not path.is_file()
-                        for path in media_entries
-                    ):
-                        raise _store.ProjectStoreError("项目清理预览发现无法验证的媒体目录条目")
-                    physical_filenames = {
-                        path.name
-                        for path in media_entries
-                        if path.name != "index.json"
-                    }
-                except OSError as exc:
+                    for path in media_root.iterdir():
+                        if path.name == "index.json":
+                            continue
+                        if not path.is_file():
+                            raise _store.ProjectStoreError("项目清理预览发现无法验证的媒体目录条目")
+                        relative_name = f"media/{path.name}"
+                        is_index_backup = relative_name in index_backup_names
+                        if is_index_backup or _MEDIA_INDEX_QUARANTINE.fullmatch(path.name):
+                            catalog_path = self._safe_project_path(project_dir, relative_name)
+                            # 历史索引只参与证明，不构成引用，也不能证明媒体仍存在。
+                            if is_index_backup:
+                                backup = _store._read_json(catalog_path)
+                                if not isinstance(backup.get("items"), dict):
+                                    raise _store.ProjectStoreError("项目清理预览无法验证媒体恢复索引")
+                                catalog_recovery_documents[relative_name] = backup
+                            else:
+                                catalog_recovery_documents[relative_name] = None
+                            continue
+                        physical_filenames.add(path.name)
+                except (OSError, ValueError) as exc:
                     raise _store.ProjectStoreError("项目清理预览无法读取媒体目录") from exc
                 if physical_filenames != indexed_filenames:
                     raise _store.ProjectStoreError("项目清理预览发现未索引媒体或缺失索引文件")
@@ -315,7 +338,7 @@ class ProjectCleanupMixin:
                     "format": "firefly-project-cleanup-preview-v1",
                     "project_id": project_id,
                     "revision": int(canvas.get("revision") or 0),
-                    "ownership": ownership_documents,
+                    "ownership": {**ownership_documents, **catalog_recovery_documents},
                     "candidates": proof_candidates,
                 }
                 ownership_proof = hashlib.sha256(json.dumps(
@@ -386,7 +409,7 @@ class ProjectCleanupMixin:
                     if isinstance(item, dict) and item.get("asset_id")
                 }
                 project_dir = self._project_directory(project_id)
-                index = self._load_media_index(project_id)
+                index = self._load_media_index(project_id, repair=False)
                 deleted: List[Dict[str, Any]] = []
                 failed: List[Dict[str, Any]] = []
                 for asset_id in sorted(set(submitted)):
@@ -423,6 +446,7 @@ class ProjectCleanupMixin:
                         "source_category": str(previewed.get("source_category") or ""),
                     })
                 if deleted:
+                    # #47 永久清理不能产生包含已删除媒体的恢复副本。
                     _store._write_json_atomic(
                         self._safe_project_path(project_dir, "media/index.json"),
                         index,
@@ -447,18 +471,24 @@ class ProjectCleanupMixin:
                     "complete": not failed,
                 }
 
+    def _open_for_media_cleanup(self, project_id: str) -> tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        # The display open may repair damaged history; a destructive path must not use its fallback.
+        self._load_history(project_id, repair=False)
+        canvas = self.open_project(project_id)["canvas"]
+        return canvas, self._history_for_update(project_id, repair=False)
+
     def delete_media_if_unreferenced(self, project_id: str, asset_id: str) -> bool:
         project_id = _store._clean_project_id(project_id)
         asset_id = str(asset_id or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", asset_id):
             return False
         with self._lock:
-            opened = self.open_project(project_id)["canvas"]
+            opened, history = self._open_for_media_cleanup(project_id)
             referenced = self._collect_asset_ids(opened.get("nodes") or [])
-            referenced.update(self._collect_asset_ids(self._histories.get(project_id, [])))
+            referenced.update(self._collect_asset_ids(history))
             if asset_id in referenced:
                 return False
-            index = self._load_media_index(project_id)
+            index = self._load_media_index(project_id, repair=False)
             record = index["items"].pop(asset_id, None)
             if not isinstance(record, dict):
                 return False
@@ -466,7 +496,7 @@ class ProjectCleanupMixin:
             path = (media_root / str(record.get("filename") or "")).resolve()
             if os.path.commonpath([str(media_root), str(path)]) == str(media_root):
                 path.unlink(missing_ok=True)
-            _store._write_json_atomic(media_root / "index.json", index, keep_backup=False)
+            _store._write_auxiliary_document(media_root / "index.json", "items", index["items"], dict)
             return True
 
     # 回收区条目中仅属于「删除时附加」的字段；恢复时剥离后剩余部分就是原媒体索引记录。
@@ -481,12 +511,12 @@ class ProjectCleanupMixin:
         调用方必须已持有 self._lock。仍被画布节点或历史记录引用时抛
         ProjectStoreError；媒体不存在时抛 ProjectNotFound；文件缺失时仅清索引（归档成功）。
         """
-        opened = self.open_project(project_id)["canvas"]
+        opened, history = self._open_for_media_cleanup(project_id)
         referenced = self._collect_asset_ids(opened.get("nodes") or [])
-        referenced.update(self._collect_asset_ids(self._histories.get(project_id, [])))
+        referenced.update(self._collect_asset_ids(history))
         if asset_id in referenced:
             raise _store.ProjectStoreError("媒体仍被画布节点或历史记录引用，无法归档")
-        index = self._load_media_index(project_id)
+        index = self._load_media_index(project_id, repair=False)
         record = index["items"].get(asset_id)
         if not isinstance(record, dict):
             raise _store.ProjectNotFound("项目媒体不存在")
@@ -528,7 +558,7 @@ class ProjectCleanupMixin:
             ]
             trash_index["items"].append(item)
             index["items"].pop(asset_id, None)
-            _store._write_json_atomic(media_root / "index.json", index, keep_backup=False)
+            _store._write_auxiliary_document(media_root / "index.json", "items", index["items"], dict)
             _store._write_json_atomic(
                 self._safe_project_path(project_dir, "trash/index.json"),
                 {"items": trash_index["items"]},
@@ -536,7 +566,7 @@ class ProjectCleanupMixin:
             )
         if file_missing:
             index["items"].pop(asset_id, None)
-            _store._write_json_atomic(media_root / "index.json", index, keep_backup=False)
+            _store._write_auxiliary_document(media_root / "index.json", "items", index["items"], dict)
         return {"archived": asset_id, "file_missing": file_missing}
 
     def trash_unreferenced_generation_media(self, project_id: str, asset_id: str, reason: str = "generation-orphan") -> bool:
@@ -582,10 +612,11 @@ class ProjectCleanupMixin:
             raise _store.ProjectStoreError("媒体资源标识无效")
         with self._project_operation_lock(project_id):
             with self._lock:
-                opened = self.open_project(project_id)["canvas"]
+                opened, history = self._open_for_media_cleanup(project_id)
                 current_revision = int(opened.get("revision") or 0)
                 if int(base_revision) != current_revision:
                     raise _store.RevisionConflict(opened)
+                index = self._load_media_index(project_id, repair=False)
                 self._cleanup_expired_deleted_media_locked(project_id)
                 trash_index = self._load_media_trash_index(project_id)
                 item = next(
@@ -602,10 +633,9 @@ class ProjectCleanupMixin:
                         project_id, [(asset_id, item.get("agent_deletion_id"))], canvas=opened)
                     return {**result, "restored": asset_id}
                 referenced = self._collect_asset_ids(opened.get("nodes") or [])
-                referenced.update(self._collect_asset_ids(self._histories.get(project_id, [])))
+                referenced.update(self._collect_asset_ids(history))
                 if asset_id in referenced:
                     raise _store.ProjectStoreError("该媒体已被画布引用，无需恢复")
-                index = self._load_media_index(project_id)
                 if asset_id in index["items"]:
                     raise _store.ProjectStoreError("该媒体已存在，无需恢复")
                 media_filename = str(item.get("media_filename") or "").strip()
@@ -642,7 +672,7 @@ class ProjectCleanupMixin:
                     candidate for candidate in trash_index.get("items", [])
                     if not (isinstance(candidate, dict) and str(candidate.get("asset_id") or "") == asset_id)
                 ]
-                _store._write_json_atomic(media_root / "index.json", index, keep_backup=False)
+                _store._write_auxiliary_document(media_root / "index.json", "items", index["items"], dict)
                 _store._write_json_atomic(
                     self._safe_project_path(project_dir, "trash/index.json"),
                     {"items": trash_index["items"]},
@@ -650,11 +680,12 @@ class ProjectCleanupMixin:
                 )
                 canvas = copy.deepcopy(opened)
                 canvas.pop("history", None)
+                canvas.pop("history_unavailable", None)
                 canvas["revision"] = current_revision + 1
                 canvas["updated_at"] = max(_store._now_ms(), int(canvas.get("updated_at") or 0) + 1)
                 self._canvases[project_id] = canvas
                 self._schedule_snapshot(project_id)
                 result = copy.deepcopy(canvas)
-                result["history"] = copy.deepcopy(self._histories.get(project_id, []))
+                result["history"] = copy.deepcopy(history)
                 return {"canvas": result, "restored": asset_id}
 

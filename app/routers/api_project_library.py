@@ -60,7 +60,7 @@ from app.project_activity import (
 from app.project_downloads import ProjectMediaFileResponse
 from app.services.result_downloads import downloads, provider_identity, result_metadata, ResultLinkExpired, ResultRecoveryPending, EXPIRED
 from app.project_sessions import project_has_open_session
-from firefly_projects import CleanupDrift, ProjectImageReferenceError, _read_json, image_result_detachment_reason
+from firefly_projects import CleanupDrift, ProjectDocumentUnavailable, ProjectImageReferenceError, _read_json, image_result_detachment_reason
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS, historical_image_retry_hint
 from app.routers import api_image_task_query as _api_image_task_query
 _from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
@@ -636,6 +636,8 @@ def reap_orphan_project_image_pending(project_id: str) -> Optional[Dict[str, Any
     """
     with project_lifecycle_lock(project_id):
         canvas = _app_main.project_store_call('open_project', project_id).get('canvas') or {}
+        if canvas.get('history_unavailable'):
+            return None
         history_ids = {str(item.get('task_id') or item.get('taskId') or '')
                        for item in canvas.get('history') or [] if isinstance(item, dict)}
         candidates = [
@@ -3969,6 +3971,8 @@ async def get_project_media_preview(project_id: str, asset_id: str, request: Req
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except VideoPreviewExtractionError as exc:
         raise HTTPException(status_code=415, detail=f'无法生成预览图：{exc}') from exc
+    except ProjectDocumentUnavailable:
+        raise
     except (ProjectStoreError, OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return FileResponse(path, media_type='image/webp')
@@ -4364,6 +4368,9 @@ async def export_firefly_project(project_id: str, request: Request):
     except ProjectNotFound as exc:
         _finish_project_export(project_id, path)
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProjectDocumentUnavailable:
+        _finish_project_export(project_id, path)
+        raise
     except (ProjectStoreError, OSError) as exc:
         _finish_project_export(project_id, path)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4644,6 +4651,8 @@ async def get_project_media(project_id: str, asset_id: str):
         return await asyncio.to_thread(build_response)
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProjectDocumentUnavailable:
+        raise
     except ProjectStoreError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ProjectCleanupActive as exc:
@@ -4728,6 +4737,8 @@ async def open_firefly_project(project_id: str):
         return opened
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProjectDocumentUnavailable:
+        raise
     except ProjectStoreError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -5488,6 +5499,8 @@ async def delete_project_history_with_media(project_id: str, payload: ProjectHis
         raise HTTPException(status_code=409, detail={'message': str(exc), 'canvas': exc.canvas}) from exc
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProjectDocumentUnavailable:
+        raise
     except ProjectStoreError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     canvas = result['canvas']

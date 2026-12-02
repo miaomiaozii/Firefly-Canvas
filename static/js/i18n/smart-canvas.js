@@ -246,6 +246,7 @@
         "smart.projectImporting": { zh: "正在归档项目媒体…", en: "Importing project media…" },
         "smart.projectSaving": { zh: "正在保存…", en: "Saving…" },
         "smart.projectSaved": { zh: "已保存", en: "Saved" },
+        "smart.historyUnavailable": { zh: "历史暂不可用", en: "History temporarily unavailable" },
         "smart.projectPartialSaveNotice": { zh: "已保存，{count} 项媒体未保存", en: "Saved; {count} media items were not saved" },
         "smart.projectPartiallySaved": { zh: "有 {count} 项媒体未保存到项目", en: "{count} media items not saved to the project" },
         "smart.mediaNotSaved": { zh: "未保存到项目", en: "Not saved to the project" },

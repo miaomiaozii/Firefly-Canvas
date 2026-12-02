@@ -5489,6 +5489,7 @@ let pendingAgentMergeUndo = false;
 let pendingAgentMergeFingerprint = '';
 function applyMergedServerCanvas(serverCanvas, options={}){
     if(!serverCanvas || !canvas || smartCanvasResponseIsStale(serverCanvas)) return false;
+    if(options.historyAvailabilityAuthoritative !== false) updateProjectHistoryAvailability(serverCanvas);
     const previousTitle = canvas.title;
     finalizePendingCanvasUndo();
     observeSmartCanvasPending();
@@ -7187,6 +7188,7 @@ async function loadCanvas(){
             return false;
         }
         canvas = data.canvas;
+        updateProjectHistoryAvailability(canvas);
         const loadedServerCanvas = smartCanvasDataClone(canvas);
         conversationCanvasLastAcceptedRevision = Number(canvas?.revision || 0);
         persistedCoreSnapshot = canvas.format === 'firefly-canvas-v1'
@@ -7533,6 +7535,24 @@ function scheduleSave(options={}){
     }
     markContentDirty();
 }
+function updateProjectHistoryAvailability(serverCanvas){
+    if(canvas?.format !== 'firefly-canvas-v1' || serverCanvas.id !== canvas.id || serverCanvas.project_id !== canvas.project_id) return;
+    const title = document.getElementById('smartTitle');
+    if(!title) return;
+    const existing = title.querySelector('#projectHistoryAvailability');
+    if(serverCanvas.history_unavailable !== true){
+        if(existing) title.removeChild(existing);
+        return;
+    }
+    if(existing) return;
+    const notice = document.createElement('div');
+    notice.id = 'projectHistoryAvailability';
+    notice.className = 'project-save-state';
+    notice.setAttribute('role', 'status');
+    notice.dataset.i18n = 'smart.historyUnavailable';
+    title.appendChild(notice);
+    notice.textContent = tr(notice.dataset.i18n);
+}
 function setProjectSaveState(state, text){
     const indicator = document.getElementById('projectSaveState');
     if(!indicator) return;
@@ -7745,7 +7765,10 @@ function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=fal
     // A newer response may already have arrived while this request was in
     // flight. Remove the acknowledged overlay against that pure shadow, not
     // against a stale ack which the revision guard would simply ignore.
-    applyMergedServerCanvas(smartCanvasResponseIsStale(serverCanvas) ? batch.state.server : serverCanvas);
+    applyMergedServerCanvas(smartCanvasResponseIsStale(serverCanvas) ? batch.state.server : serverCanvas, {
+        // A save acknowledgement does not report whether history.json was readable.
+        historyAvailabilityAuthoritative:false,
+    });
     return hasLateChanges || (!deferred?.changes.length && batch.state.journal.hasPending());
 }
 function reconcileSmartCanvasSaveMedia(batch, frozen, imported){
@@ -11733,7 +11756,7 @@ function receiveAgentSettingsCanvas(nextCanvas, edit=null){
     pushUndo({actionDeltaVersion:1, actionDelta:smartCanvasActionDelta({nodes:[before]}, {nodes:[after]})});
     return true;
 }
-function applyConversationCanvasResponse(nextCanvas){
+function applyConversationCanvasResponse(nextCanvas, options={}){
     if(!nextCanvas || typeof nextCanvas !== 'object') return false;
     const currentRevision = Number(canvas?.revision || 0);
     const responseRevision = Number(nextCanvas?.revision || 0);
@@ -11744,7 +11767,7 @@ function applyConversationCanvasResponse(nextCanvas){
     if(Number.isFinite(responseRevision) && responseRevision < acceptedRevision){
         return false;
     }
-    if(!applyMergedServerCanvas(nextCanvas)) return false;
+    if(!applyMergedServerCanvas(nextCanvas, options)) return false;
     conversationCanvasLastAcceptedRevision = Math.max(
         Number(conversationCanvasLastAcceptedRevision || 0),
         Number(canvas?.revision || 0),
@@ -11833,7 +11856,7 @@ function confirmConversationAction(entry){
     settleSmartCanvasPendingView();
     // The receipt can be older than another accepted response. Project the latest
     // pure shadow through the usual receiver, not the stale receipt's canvas.
-    applyConversationCanvasResponse(state.server);
+    applyConversationCanvasResponse(state.server, {historyAvailabilityAuthoritative:false});
 }
 function acceptConversationRegistration(data, entry){
     applyConversationCanvasResponse(data.canvas);
