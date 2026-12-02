@@ -260,6 +260,7 @@ let promptTemplateEditing = false;
 let promptTemplateGroupEditMode = false;
 let promptPresetDeleteArmed = false;
 let nodeClipboard = null;
+const NODE_CLIPBOARD_FALLBACK_MS = 5000;
 let imageClickTimer = null;
 let suppressImageClickUntil = 0;
 let lastConfigRefreshAt = 0;
@@ -273,8 +274,6 @@ let runTimerInterval = null;
 const smartCascadeRuns = new Map();
 let smartLoopContext = null;
 let smartRhRandomValues = {};
-let lastImagePasteAt = 0;
-let lastNodePasteAt = 0;
 let suppressNodeClickUntil = 0;
 let textSelectionGuard = null;
 let conversationSelection = null;
@@ -8207,25 +8206,33 @@ function rejectSmartHumanCopy(nodes){
     toast(tr('smart.conversationRetired'));
     return true;
 }
-function copySelectedNodes(){
+async function copySelectedNodes(){
     if(!canvas || isEditableTarget(document.activeElement)) return;
     const ids = selectedNodeIds();
     const copiedNodes = ids.map(id => canvasState.nodes.find(n => n.id === id)).filter(Boolean);
     if(!copiedNodes.length || rejectSmartHumanCopy(copiedNodes)) return;
     const idSet = new Set(copiedNodes.map(n => n.id));
-    // 复制所有与选中节点相关的连线（包括与外部节点的连线），粘贴时保持连线不断
+    // Keep external wiring too; copySmartConnection applies the Agent reference constraint.
     const copiedConnections = (canvas.connections || []).filter(c => idSet.has(c.from) || idSet.has(c.to));
-    nodeClipboard = {
+    // The system clipboard carries only a correlation token; the graph stays in this canvas tab.
+    const copy = nodeClipboard = {
+        token:uid('firefly-canvas-copy'), projectId:smartProjectId(), copiedAt:Date.now(), writeState:'pending',
         nodes:JSON.parse(JSON.stringify(copiedNodes)),
         connections:JSON.parse(JSON.stringify(copiedConnections))
     };
     toast(trf('smart.copiedNodes', {n: copiedNodes.length}));
+    try {
+        await navigator.clipboard.writeText(copy.token);
+        if(copy.writeState === 'pending') copy.writeState = 'written';
+    } catch {
+        // A denied or unavailable write can authorize only one recent paste with no competing data.
+        if(copy.writeState === 'pending') copy.writeState = 'failed';
+    }
 }
 function pasteNodes(){
     if(!canvas || !nodeClipboard?.nodes?.length || isEditableTarget(document.activeElement)) return;
     const sourceNodes = nodeClipboard.nodes;
     if(rejectSmartHumanCopy(sourceNodes)) return;
-    lastNodePasteAt = Date.now();
     pushUndo();
     const xs = sourceNodes.map(n => Number(n.x) || 0);
     const ys = sourceNodes.map(n => Number(n.y) || 0);
@@ -8240,7 +8247,6 @@ function pasteNodes(){
         idMap.set(n.id, copy.id);
         return copy;
     });
-    // inputNodeIds/sourceNodeId：选中集内的映射到新 ID，外部的保留原 ID（保持连线不断）
     copies.forEach(copy => {
         if(Array.isArray(copy.inputNodeIds)){
             copy.inputNodeIds = copy.inputNodeIds.map(id => idMap.get(id) || id).filter(Boolean);
@@ -8295,7 +8301,6 @@ function pasteAssetsFromInbox(){
     canvasState.selectedId = created.length === 1 ? created[0] : '';
     canvasState.selectedIds = created.length > 1 ? created : [];
     canvasState.selectedImage = {nodeId:'', index:-1};
-    lastNodePasteAt = Date.now();
     try { localStorage.removeItem(SMART_CANVAS_ASSET_INBOX_KEY); } catch(e) { /* #348: 粘贴收件箱清理是 best-effort；粘贴已成功（下方有 toast） */ }
     render();
     scheduleSave();
@@ -17611,23 +17616,42 @@ shell.ondrop = async e => {
     await handleSmartImageDropPayload(payload, '', {point:p, forceNew:true});
 };
 window.addEventListener('paste', e => {
-    // Ctrl+C 节点后，Ctrl+V 优先粘贴节点（不管剪贴板里有什么）
-    if(nodeClipboard?.nodes?.length && !isEditableTarget(e.target)){
+    const data = e.clipboardData;
+    if(e.defaultPrevented || !data) return;
+    const onCanvas = !isEditableTarget(e.target);
+    const copy = onCanvas && nodeClipboard?.projectId === smartProjectId() ? nodeClipboard : null;
+    const items = [...(data.items || [])];
+    const types = [...(data.types || [])];
+    const fileItems = items.filter(item => item.kind === 'file');
+    if(data.files?.length || fileItems.length || types.includes('Files')){
+        if(copy) copy.writeState = 'used';
+        const files = data.files?.length ? [...data.files] : fileItems.map(item => item.getAsFile()).filter(Boolean);
+        const supported = files.filter(isSupportedUploadFile);
+        if(supported.length){
+            e.preventDefault();
+            void handleFiles(supported, canvasState.selectedId);
+        }
+        return;
+    }
+    if(!onCanvas) return;
+    const text = data.getData('text/plain');
+    if(copy && text === copy.token){
         e.preventDefault();
         pasteNodes();
         return;
     }
-    const files = [...(e.clipboardData?.files || [])].filter(isSupportedUploadFile);
-    if(files.length){
-        lastImagePasteAt = Date.now();
-        handleFiles(files, canvasState.selectedId);
+    if(text || types.some(type => type !== 'text/plain')){
+        if(copy) copy.writeState = 'used';
         return;
     }
-    // 素材库管理页「复制到画布」过来的素材：Ctrl+V 批量粘贴成图片节点
-    if(!isEditableTarget(e.target) && pasteAssetsFromInbox()){
+    const age = copy ? Date.now() - copy.copiedAt : Infinity;
+    if(copy?.writeState === 'failed' && age >= 0 && age <= NODE_CLIPBOARD_FALLBACK_MS){
+        copy.writeState = 'used';
         e.preventDefault();
+        pasteNodes();
         return;
     }
+    if(pasteAssetsFromInbox()) e.preventDefault();
 });
 window.addEventListener('keydown', e => {
     const key = String(e.key || '').toLowerCase();
@@ -17715,7 +17739,7 @@ window.addEventListener('keydown', e => {
         const selectionText = window.getSelection?.().toString() || '';
         if(selectionText) return;
         e.preventDefault();
-        copySelectedNodes();
+        void copySelectedNodes();
         return;
     }
     // #253：Ctrl+A = 全选节点。
@@ -17748,14 +17772,6 @@ window.addEventListener('keydown', e => {
         e.preventDefault();
         fitAllNodesViewport();
         return;
-    }
-    if((e.ctrlKey || e.metaKey) && key === 'v' && !isEditableTarget(e.target) && nodeClipboard?.nodes?.length){
-        const requestedAt = Date.now();
-        setTimeout(() => {
-            if(lastImagePasteAt >= requestedAt) return;
-            if(lastNodePasteAt >= requestedAt) return;
-            pasteNodes();
-        }, 90);
     }
     // #249：图片编辑器的 Escape 已迁入 Escape 栈（canvas-image-editor.js openImageEditor/closeImageEditor），
     // 一次 Escape 只关最顶层，不再与下方画布快捷键同时触发。

@@ -89,7 +89,6 @@ test('#563: a batch pasted from the asset inbox is one undo and redo', async()=>
     loadModules(e.ctx,['canvas-placement.js','canvas-node-ops.js']);
     e.ctx.SMART_CANVAS_ASSET_INBOX_KEY='smart_canvas_asset_inbox';
     evaluate(e.ctx,'lastMouseWorld={x:320,y:240};');
-    e.ctx.lastNodePasteAt=0;
     e.ctx.localStorage.setItem(e.ctx.SMART_CANVAS_ASSET_INBOX_KEY, JSON.stringify({items:[
         {url:'/first.png',name:'first.png',width:160,height:80},
         {url:'/second.png',name:'second.png',width:80,height:160},
