@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -71,6 +72,16 @@ def video_stub(request):
                     return
                 elif mode == 'manual-failed':
                     self.respond(200, {'status': 'failed', 'message': 'original task refused'})
+                    return
+                elif mode.startswith('poll-diagnostic-'):
+                    failure = mode.removeprefix('poll-diagnostic-')
+                    if failure == 'reset':
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.close_connection = True
+                    elif failure == 'html':
+                        self.respond(200, b'<html>test-key</html>', 'text/html')
+                    else:
+                        self.respond(int(failure), {'message': 'Bearer test-key'})
                     return
                 self.respond(200, {'status': 'succeeded', 'video_url': base + ASSET})
             elif self.path == ASSET:

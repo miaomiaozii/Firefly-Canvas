@@ -476,7 +476,8 @@ async def shutdown_event():
     GLOBAL_LOOP = None
     _core_runtime.GLOBAL_LOOP = None
     if video_drained is False:
-        # The image executor is shared with video fallback workers: joining it here would defeat the deadline.
+        # Joining the shared executor here would defeat the drain deadline. Leave the Store open
+        # for remaining writes; on restart, any durable accepted receipt can resume querying.
         raise RuntimeError("Project generation workers did not drain; ProjectStore left open")
     await asyncio.to_thread(project_store_call, "close")
     _r_api_project_library._end_video_generation_shutdown()

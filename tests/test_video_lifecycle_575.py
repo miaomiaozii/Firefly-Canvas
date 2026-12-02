@@ -9,7 +9,8 @@ from app.routers import api_project_library as api
 from app.services import generation
 from firefly_projects import ProjectStore
 from tests.test_video_receipt_544 import (
-    ASSET, MODEL, POLL, PROVIDER_ID, SUBMIT, TASK_ID, _client, _reopen_store, _submit, project_env, video_stub,
+    ASSET, MODEL, POLL, PROVIDER_ID, SUBMIT, TASK_ID, _client, _reopen_store, _submit, _task_result,
+    project_env, video_stub,
 )
 
 
@@ -111,6 +112,53 @@ def test_accepted_cancel_moves_receipt_once_then_repolls_575(project_env, video_
                 await asyncio.wait_for(worker, 5)
                 assert (await client.get(url)).json()['status'] == 'succeeded'
                 assert _actions(calls) == [('POST', SUBMIT)] + [('GET', POLL)] * (polls + 1) + [('GET', ASSET)]
+            finally:
+                release.set()
+                await _cancel_worker(worker)
+                if store is not project_env[0]:
+                    store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('video_stub', 'manual'), [
+    ('poll-diagnostic-500', True), ('poll-diagnostic-429', True), ('poll-diagnostic-html', True),
+    ('poll-diagnostic-reset', True), ('poll-diagnostic-404', True), ('poll-diagnostic-401', True),
+    ('poll-diagnostic-401', False),
+], ids=['manual-500', 'manual-429', 'manual-html', 'manual-reset', 'manual-404', 'manual-401', 'restart-401'],
+   indirect=['video_stub'])
+def test_video_recovery_exposes_only_the_readable_poll_diagnostic_575(project_env, video_stub, monkeypatch, manual):
+    async def scenario():
+        store, project_id, *_ = project_env
+        _, calls, _, release, mode = video_stub
+        async with _client() as client:
+            url, task_id, worker, store, receipt = await _submit_and_resume(
+                client, project_id, store, monkeypatch, video_stub, 'live',
+            )
+            try:
+                if manual:
+                    stopped = await client.post(url + '/cancel')
+                    assert stopped.status_code == 200 and stopped.json()['can_recover'], stopped.text
+                await _cancel_worker(worker)
+                store = _reopen_store(store, project_id, task_id, monkeypatch)
+                started = await client.get(url, params={'recover': '1'} if manual else {})
+                assert started.status_code == 200 and started.json()['resuming'], started.text
+                worker = api._VIDEO_RESUME_WORKERS[task_id]
+                await asyncio.wait_for(worker, 5)
+                status = await _task_result(client, url)
+                assert status['status'] == 'failed' and status['submission_unknown'] and status['can_recover']
+                assert _actions(calls) == [
+                    ('POST', SUBMIT), ('GET', POLL), ('GET', POLL),
+                    ('GET', f'/v1/videos/generations/{TASK_ID}'), ('GET', f'/v1/tasks/{TASK_ID}'),
+                ]
+                assert _durable(store, project_id, task_id)['history_record']['video_poll']['provider_task'] == _poll_binding(receipt)
+                diagnostic = status['error']
+                assert not any(token in diagnostic for token in ('{', "'code'", '[redacted]', 'test-key')), diagnostic
+                assert diagnostic.count('可能已扣费') == 1, diagnostic
+                expected = '401' if mode.endswith('-401') else '本次查询未取回视频'
+                assert expected in diagnostic, diagnostic
+                if not manual:
+                    assert _durable(store, project_id, task_id)['error'] == diagnostic
             finally:
                 release.set()
                 await _cancel_worker(worker)

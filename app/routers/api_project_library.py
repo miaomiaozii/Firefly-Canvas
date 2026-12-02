@@ -1388,7 +1388,7 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
     accepted_provider_task = {}
 
     async def on_provider_task(info: Dict[str, Any]):
-        # A restart must be able to query the accepted task before the first provider GET (#575).
+        # #82：受理即保存原服务商任务 ID。首次 GET 前 flush，避免轮询期间重启却丢失可查询的编号。
         accepted_provider_task.update(copy.deepcopy(info))
         with CANVAS_TASK_LOCK:
             task = CANVAS_TASKS.get(task_id)
@@ -3245,7 +3245,10 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
             logger.warning('Could not broadcast recovered video for task %s', task_id, exc_info=True)
     except Exception as exc:
         finish_query_phase()
-        detail = redact_failure_detail(getattr(exc, 'detail', None) or str(exc), sensitive=sensitive)
+        diagnostic = getattr(exc, 'detail', None) or str(exc)
+        if isinstance(diagnostic, dict):
+            diagnostic = diagnostic.get('message') or '本次查询未取回视频。'
+        detail = redact_failure_detail(diagnostic, sensitive=sensitive)
         failure_time = _app_main.now_ms()
         route = _VideoRouteView({'provider_id': provider_id, 'provider_name': str(provider_task.get('provider_name') or ''), 'model': model, 'reason': 'restart-resume'})
         error = f'视频恢复失败：{detail}（task_id={public_provider_task_id or "未知"}）'
@@ -3254,7 +3257,7 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
         unknown = not explicit_failure
         receipt = _retained_video_poll(source, provider_task) if unknown else None
         fields = _video_poll_fields(receipt) if unknown else {}
-        if unknown:
+        if unknown and '可能已扣费' not in detail:
             error = f'{error}。可能已扣费，不会自动重新提交。'
         failure_record = _build_video_history_record(task_id, payload, request_snapshot, route, [], [], started_at, failure_time, 'failed', error=error)
         failure_record.update(fields)
@@ -3373,6 +3376,7 @@ async def get_project_video_task(request: Request, project_id: str, task_id: str
     should_resume = durable.get('status') == 'pending' and bool((durable.get('provider_task') or {}).get('task_id'))
     manual = recover and durable.get('status') in {'failed', 'timeout'} and bool((durable.get('history_record') or {}).get('video_poll'))
     with CANVAS_TASK_LOCK:
+        # A status request that read before another request reserved recovery must not replace that entry (#82).
         existing = CANVAS_TASKS.get(task_id)
         if existing is not None:
             if existing.get('type') != 'project-online-video' or existing.get('project_id') != project_id:
@@ -3403,6 +3407,10 @@ async def get_project_video_task(request: Request, project_id: str, task_id: str
 
 @router.post('/api/project-library/{project_id}/video-generation-tasks/{task_id}/cancel')
 async def cancel_project_video_task(project_id: str, task_id: str, request: Request):
+    """#80：已受理只停止本地取回，历史保留原收据；无编号的 dispatching 按 #544 保留未知，registered 仍取消。
+
+    取消和完成由 Store CAS 仲裁，不能覆盖先写入的终态。
+    """
     ensure_same_origin_request(request)
     with CANVAS_TASK_LOCK:
         entry = CANVAS_TASKS.get(task_id)
@@ -3424,6 +3432,7 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
                 raise HTTPException(status_code=409, detail='本次取回查询已结束，正在结算结果')
             task = copy.deepcopy(entry)
         elif not query.cancelling():
+            # 手动取回只取消查询，原终态收据仍可再次取回。
             query.cancel()
     if query is not None:
         await asyncio.wait({query})
