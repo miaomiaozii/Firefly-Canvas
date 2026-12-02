@@ -585,15 +585,15 @@ class ResultDownloads:
                 digest.update(chunk)
         return digest.hexdigest()
 
-    async def failed(self, history_id, error):
+    async def failed(self, history_id, error, *, generation_failure=None, archived=()):
         queue = self.load(history_id)
         opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', queue['project_id'])
         self.sync_saved(queue, opened['canvas'])
         if self.generation_pending(queue, opened['canvas']):
             return queue
-        if queue['items'] and all(i.get('output') for i in queue['items']):
-            # Every slot is archived: a later write error is not a retrieval failure, and marking
-            # download_failed would strand the task with nothing left to retrieve.
+        if not generation_failure and queue['items'] and all(i.get('output') for i in queue['items']):
+            # A later write error must not strand a fully archived result as download_failed.
+            # A proven provider failure is independent of retrieval and must still be recorded.
             try:
                 await self._complete(queue['project_id'], queue)
                 queue.update(status='succeeded', error='')
@@ -606,9 +606,28 @@ class ResultDownloads:
                 return queue
         queue.update(status='download_failed', error=EXPIRED if isinstance(error, ResultLinkExpired) else
                      '下载失败，可重新取回（不会重新生成、不扣费）')
-        self.save(queue)
-        await self._mutate('update_image_result_download', queue['project_id'], queue['node_id'], queue['task_id'],
-                           history_id, queue['generation'], self.public(queue))
+        if generation_failure:
+            # Inline siblings have no URL slot. Reserve separate occurrences so an unresolved URL cannot bind to them.
+            known = {item.get('output_id') for item in queue['items']}
+            next_index = max((item['index'] for item in queue['items']), default=-1) + 1
+            for output in archived:
+                if output.get('output_id') not in known:
+                    item_id = uuid.uuid4().hex
+                    queue['items'].append({'id': item_id, 'index': next_index, 'output_id': output['output_id'],
+                                           'output': {**output, 'output_order': next_index}})
+                    next_index += 1
+            outputs = [item['output'] for item in queue['items'] if item.get('output')]
+            await self._mutate('publish_image_result_download', queue['project_id'], queue['node_id'], queue['task_id'],
+                               history_id, queue['generation'], outputs, self.public(queue),
+                               generation_failure=generation_failure)
+            self.save(queue)
+            if all(item.get('output') for item in queue['items']):
+                await self._complete(queue['project_id'], queue)
+                queue.update(status='succeeded', error='')
+        else:
+            self.save(queue)
+            await self._mutate('update_image_result_download', queue['project_id'], queue['node_id'], queue['task_id'],
+                               history_id, queue['generation'], self.public(queue))
         return queue
 
     def discard(self, history_id):
@@ -628,7 +647,8 @@ class ResultDownloads:
             queue = self.load(history_id, project_id)
         except FileNotFoundError:
             opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', project_id)
-            if any(h.get('id') == history_id and h.get('status') == 'succeeded' for h in opened['canvas'].get('history', [])):
+            if any(h.get('id') == history_id and (h.get('status') == 'succeeded' or (h.get('partial_generation')
+                    and (h.get('download') or {}).get('status') == 'succeeded')) for h in opened['canvas'].get('history', [])):
                 return {'history_id': history_id, 'status': 'succeeded'}
             raise
         try:
@@ -695,11 +715,14 @@ class ResultDownloads:
         with CANVAS_TASK_LOCK:
             task = CANVAS_TASKS.get(queue['task_id'])
             if task and task.get('project_id') == project_id:
-                task.update(status='succeeded', error='', updated_at=time.time(),
-                    result=durable_project_image_result(project_id, canvas,
+                task.update(status=history['status'], error=history.get('error', ''), updated_at=time.time(),
+                    download=history['download'], result=durable_project_image_result(project_id, canvas,
                         {'history_record': history, 'result_node_id': queue['node_id']}))
         await self._mutate('flush', project_id)
         self.discard(history_id)
+        if history['status'] == 'failed' and history.get('partial_generation') and history.get('outputs'):
+            from app.services.agent_batch import settle_partial_retrieval
+            settle_partial_retrieval(self.store, project_id, history)
         await self.app.manager.broadcast_canvas_updated(project_id, int(canvas['updated_at']))
         return {'history_id': history_id, 'status': 'succeeded'}
 

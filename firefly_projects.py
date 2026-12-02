@@ -3070,7 +3070,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 {**history, "status": download["status"]}, generation, download) if download["status"] != "download_failed" else self._fail_image_result_download(
                     project_id, opened, history, task_id, download)
 
-    def _fail_image_result_download(self, project_id, opened, history, task_id, download):
+    def _fail_image_result_download(self, project_id, opened, history, task_id, download, *, generation_failure=None):
         canvas = copy.deepcopy(opened)
         canvas.pop("history", None)
         for node in canvas["nodes"]:
@@ -3080,6 +3080,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         records = copy.deepcopy(self._histories[project_id])
         for record in records:
             if record.get("id") == history["id"]:
+                record.update(copy.deepcopy(generation_failure or {}))
                 record.update(status="download_failed", download=copy.deepcopy(download), error=download.get("error", ""))
         self._histories[project_id] = records
         self._persist_history(project_id)
@@ -3127,18 +3128,23 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             return self.import_media_file(project_id, path, filename, mime,
                 {"type": "online_generation", "lifecycle": "transient", "sha256": digest})
 
-    def publish_image_result_download(self, project_id, node_id, task_id, history_id, generation, outputs, download):
+    def publish_image_result_download(self, project_id, node_id, task_id, history_id, generation, outputs, download,
+                                      *, generation_failure=None):
         with self._lock:
             opened, prior = self._image_result_download_owner(project_id, node_id, task_id, history_id, generation)
+            metadata = {**(generation_failure or {}), "download": download, "status": download["status"]}
             detached = self._is_detached_image_download(project_id, node_id, task_id, prior)
             if detached or not any(n.get("id") == node_id for n in opened["nodes"]):
-                return self._commit_history_only_result_download(project_id, opened, prior, outputs,
-                    {"download": download, "status": download["status"],
-                     **({"result_node_note": "原节点已删除"} if detached else {})})
+                if detached:
+                    metadata["result_node_note"] = "原节点已删除"
+                return self._commit_history_only_result_download(project_id, opened, prior, outputs, metadata)
             if outputs:
                 self.complete_image_generation(project_id, node_id, outputs,
-                    {**prior, "outputs": outputs, "download": download},
+                    {**prior, **metadata, "outputs": outputs},
                     task_id=task_id, require_pending=True, partial=True)
+            elif generation_failure:
+                return self._fail_image_result_download(project_id, opened, prior, task_id, download,
+                                                        generation_failure=generation_failure)
             canvas = self.update_image_result_download(project_id, node_id, task_id, history_id, generation, download)
             return self._order_image_result_download(project_id, node_id, history_id, canvas)
 
@@ -3185,20 +3191,20 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             merged = self._merge_generation_outputs(prior.get("outputs") or [], outputs)
             merged.sort(key=lambda item: item.get("output_order", 0))
             node = next((n for n in opened["nodes"] if n.get("id") == node_id), None)
+            # Retrieval can finish without making an explicitly rejected provider slot succeed.
+            failure = prior.get("failure") if prior.get("partial_generation") else None
+            terminal = {"status": "failed" if failure else "succeeded", "completed_at": history["completed_at"],
+                        "download": history.get("download"), "error": (failure or {}).get("message", "")}
             detached = self._is_detached_image_download(project_id, node_id, task_id, prior)
             if detached or node is None:
-                result = self._commit_history_only_result_download(project_id, opened, prior, outputs,
-                    {"status": "succeeded", "completed_at": history["completed_at"],
-                     "download": history.get("download"), "error": "",
-                     **({"result_node_note": "原节点已删除"} if detached else {})})
+                if detached:
+                    terminal["result_node_note"] = "原节点已删除"
+                result = self._commit_history_only_result_download(project_id, opened, prior, outputs, terminal)
                 self._deleted_browser_image_tasks.discard((project_id, node_id, task_id))
                 return result
-            # Completion media belongs only to this history; the Store preserves already-published sibling occurrences.
-            media = merged
-            # Queue metadata is not a replacement history: keep provenance, deletions and undo identities.
-            record = {**prior, "status": "succeeded", "outputs": merged,
-                      "completed_at": history["completed_at"], "download": history.get("download"), "error": ""}
-            canvas = self.complete_image_generation(project_id, node_id, media, record,
+            # Completion owns only this history's media; keep sibling occurrences, provenance and undo identities.
+            record = {**prior, **terminal, "outputs": merged}
+            canvas = self.complete_image_generation(project_id, node_id, merged, record,
                                                     task_id=task_id, require_pending=True)
             return self._order_image_result_download(project_id, node_id, history_id, canvas)
 
@@ -3432,8 +3438,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         history_record: Dict[str, Any],
         *,
         require_pending: bool = False,
+        images: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Backward-compatible image specialization of fail_media_generation."""
+        if images:
+            # A failed paid batch can still own valid outputs. Keep node and history
+            # linked by the same occurrence IDs in the terminal journal mutation.
+            return self.complete_image_generation(
+                project_id, result_node_id, images, history_record,
+                task_id=task_id, require_pending=require_pending,
+            )
         return self.fail_media_generation(
             project_id,
             result_node_id,
@@ -3864,14 +3877,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 generated_asset_ids,
                 "succeeded",
             )
+            failed = clean_history.get("partial_generation") is True
             _diag_emit(
-                "generation.succeeded",
+                "generation.failed" if failed else "generation.succeeded",
                 project_id=project_id,
                 task_id=completed_task_id,
                 node_id=node_id,
                 provider_id=str(clean_history.get("provider_id") or clean_history.get("providerId") or "") if isinstance(clean_history, dict) else "",
                 model=str(clean_history.get("model") or "") if isinstance(clean_history, dict) else "",
-                state="succeeded",
+                state=clean_history["status"] if failed else "succeeded",
             )
             return result
 

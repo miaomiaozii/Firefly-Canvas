@@ -584,7 +584,8 @@ def recover_project_image_task(
                 canvas = write('cancel_image_generation', project_id, durable['result_node_id'], task_id, failure_record)
             else:
                 canvas = write('fail_image_generation', project_id, durable['result_node_id'], task_id,
-                               terminal_record or failure_record, require_pending=True)
+                               terminal_record or failure_record, require_pending=True,
+                               **({'images': list(outputs)} if (terminal_record or {}).get('partial_generation') else {}))
             _app_main.project_store_call('flush', project_id)
             durable = durable_project_image_task(canvas, task_id)
             return {'canvas': canvas}, durable
@@ -616,6 +617,7 @@ def recover_project_image_task(
                     task_id,
                     history_record,
                     require_pending=True,
+                    **({'images': history_record['outputs']} if history_record.get('partial_generation') else {}),
                 )
             _app_main.project_store_call('flush', project_id)
             durable = durable_project_image_task(canvas, task_id)
@@ -821,9 +823,12 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     mutate = hooks.mutate if hooks else functools.partial(asyncio.to_thread, _app_main.project_store_call)
     metadata = hooks.metadata if hooks else {}
     classify = hooks and hooks.failure_policy
+    batch_item = bool(classify and metadata.get('retry_batch_id'))
     provider_errors = {}
     received_output = False
-    reference_reports = []  # #493 §4.4：每个候选自己的压缩报告；随生成记录落盘
+    retry_missing_count = 0
+    retry_download_slots = set()
+    reference_reports = []
     writing_outputs = False
 
     def browser_failure_description(failure):
@@ -1031,7 +1036,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise ProjectStoreError('原服务商配置不可用，已停止结果下载')
                     download_ids = await result_queue.checkpoint(project_id, checkpoint_history, candidates, raw,
                         provider, mutate=hooks.mutate if hooks else None,
-                        candidate_index=None if hooks else candidate_index)
+                        candidate_index=None if hooks and not classify else candidate_index)
                 published = True
                 for output_index, candidate in enumerate(candidates):
                     raise_if_project_image_task_cancelled(task_id)
@@ -1068,9 +1073,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         item['output_id'] = f'output-{uuid.uuid4().hex}' if hooks else output_id
                     generated_items.append(item)
                     update_project_image_task_progress(task_id, 'saving', current=len(generated_items), total=payload.n)
-                    # Browser partials retain pendingTasks so unfinished candidates keep their placeholders.
                     if hooks:
-                        continue  # Keep Agent result publication atomic for undo.
+                        continue  # The Agent journal publishes all owned outputs in one terminal write for undo.
+                    # Keep the pending slot placeholders until the other browser candidates settle.
                     partial_start = _app_main.now_ms()
                     partial_timestamp = partial_start
                     partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id}
@@ -1106,6 +1111,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         # If interrupted before terminal publication, recovery reconciles the same output IDs.
                         logger.warning('[gen-task %s] could not checkpoint settled slot', task_id[:8])
                 await set_candidate_phase(candidate_index, 'completed')
+                return len(candidates)
             try:
                 candidate_results = await asyncio.wait_for(
                     asyncio.gather(*(generate_one_candidate(i) for i in range(payload.n)), return_exceptions=True),
@@ -1120,9 +1126,23 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     return failure.cause if isinstance(failure, _CandidateWriteFailure) else failure
                 if classify:
                     causes = [_unwrap(failure) for _, failure in candidate_failures]
-                    # Quota exhaustion pauses later items even if a sibling candidate produced output.
-                    raise next((cause for cause in causes if provider_errors.get(cause, {}).get('failure', {}).get('code')
-                                == 'QUOTA_EXHAUSTED'), causes[0])
+                    rejections = [provider_errors.get(cause, {}) for cause in causes]
+                    # A missing-only retry must exclude every accepted slot and preserve the legacy 403 policy.
+                    rejected = [outcome for outcome in rejections if outcome]
+                    if (0 < len(rejected) < payload.n
+                            and all(result == 1 for result in candidate_results if not isinstance(result, BaseException))
+                            and all(outcome.get('replay_safe') and (outcome['failure']['code'] != 'QUOTA_EXHAUSTED'
+                                    or outcome.get('pause_batch')) for outcome in rejected)):
+                        retry_missing_count = len(rejected)
+                        retry_download_slots = {index for (index, _), outcome in zip(candidate_failures, rejections)
+                                                if not outcome}
+                    # A paid sibling's success must not let later rows start after quota exhaustion.
+                    for cause, outcome in zip(causes, rejections):
+                        if outcome.get('pause_batch'):
+                            raise cause
+                    raise next((cause for cause, outcome in zip(causes, rejections)
+                                if outcome.get('failure', {}).get('code') == 'QUOTA_EXHAUSTED'),
+                               next((cause for cause in causes if cause in provider_errors), causes[0]))
                 if not generated_items:
                     failure = candidate_failures[0][1]
                     raise _unwrap(failure) if hooks else failure
@@ -1225,17 +1245,32 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
             if result_queue.generation_pending(queued_result, opened['canvas']):
                 queued_result = None
-        if queued_result:
+        # A download queue only tracks outputs the provider returned, not rejected slots.
+        provider_failure_with_downloads = batch_item and queued_result and exc in provider_errors
+        archived_downloads = provider_failure_with_downloads and all(item.get('output') for item in queued_result['items'])
+        if queued_result and not archived_downloads:
             logger.warning('[gen-task %s] retrieval write failed (%s)', task_id[:8],
                            type(exc.cause if isinstance(exc, _CandidateWriteFailure) else exc).__name__)
-            queued_result = await downloads(_app_main).failed(queued_result['history_id'],
-                exc.cause if isinstance(exc, _CandidateWriteFailure) else exc)
-            # failed() completes the task itself when every slot is archived; never downgrade that terminal.
+            generation_failure = None
+            if provider_failure_with_downloads:
+                generation_failure = {**provider_errors[exc], 'partial_generation': True,
+                                      'replay_safe': False, 'automatic_retry': False}
+                pending = [item for item in queued_result['items'] if not item.get('output')]
+                # Each unfinished candidate must own exactly one recoverable output and no extra slots.
+                if (retry_missing_count and len(generated_items) + len(pending) == payload.n - retry_missing_count
+                        and len(pending) == len(retry_download_slots)
+                        and {item.get('candidate_index') for item in pending if item.get('url')} == retry_download_slots
+                        and not any(item.get('upstream_task_id') for item in queued_result['items'])):
+                    generation_failure['retry_missing_count'] = retry_missing_count
+            queued_result = await result_queue.failed(queued_result['history_id'],
+                exc.cause if isinstance(exc, _CandidateWriteFailure) else exc,
+                generation_failure=generation_failure, archived=hooks.archived if generation_failure else ())
+            # failed() may settle the task when it finds every queued output already archived.
             if queued_result.get('status') != 'succeeded':
                 with CANVAS_TASK_LOCK:
                     CANVAS_TASKS[task_id].update(status=queued_result.get('status') or 'download_failed',
                         error=queued_result.get('error', ''),
-                        download=downloads(_app_main).public(queued_result), updated_at=time.time())
+                        download=result_queue.public(queued_result), updated_at=time.time())
             await manager.broadcast_canvas_updated(project_id, _app_main.now_ms())
             return
         detail = getattr(exc, 'detail', None) or str(exc)
@@ -1274,10 +1309,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             failure_progress = copy.deepcopy((CANVAS_TASKS.get(task_id) or {}).get('progress') or {})
         failure_result = None
         resolved_status = 'timeout' if isinstance(exc, ImageGenerationTaskTimeout) else 'failed'
-        # 取回兑底：已归档成功的图写进失败记录 outputs，客户端可凭 task_id 重新取回。
-        # A shielded Agent archive can commit while a candidate is being cancelled at the deadline.
-        failed_outputs = _history_output_entries(hooks.archived if hooks else generated_items, 'image')
-        failure_record = {'id': f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
+        # Failure history keeps archived outputs retrievable by task ID, including Agent archives
+        # that committed while a candidate was being cancelled at the deadline.
+        archived = hooks.archived if hooks else generated_items
+        failed_outputs = _history_output_entries(archived, 'image')
+        # A deadline can still leave a retrievable archive; it must not publish it as a batch partial.
+        partial_generation = bool(batch_item and failed_outputs and resolved_status == 'failed')
+        failure_record = {'id': progress_history_id if partial_generation else f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
         if unknown or bound_poll:
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
@@ -1295,6 +1333,12 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                                     for outcome in provider_errors.values())
             detail = policy['failure']['message']
             failure_record.update(policy, error=detail)
+        if partial_generation:
+            failure_record['partial_generation'] = True
+            if retry_missing_count and not retry_download_slots and not upstream_task_id:
+                failure_record['retry_missing_count'] = retry_missing_count
+            if archived_downloads:
+                failure_record['download'] = {**result_queue.public(queued_result), 'status': 'succeeded'}
         try:
             failed_canvas = await mutate(
                 'fail_image_generation',
@@ -1303,8 +1347,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 task_id,
                 failure_record,
                 require_pending=True,
+                **({'images': archived} if partial_generation else {}),
             )
-            failure_result = {'history_recorded': True, 'history_record': failure_record, 'project_id': project_id, 'project_revision': failed_canvas['revision'], 'registered_revision': registered_revision, 'result_node_id': payload.result_node_id, 'final_node': next((item for item in failed_canvas.get('nodes') or [] if item.get('id') == payload.result_node_id), None)}
+            if partial_generation:
+                durable = durable_project_image_task(failed_canvas, task_id)
+                failure_result = durable_project_image_result(project_id, failed_canvas, durable)
+                failure_result['registered_revision'] = registered_revision
+            else:
+                failure_result = {'history_recorded': True, 'history_record': failure_record, 'project_id': project_id, 'project_revision': failed_canvas['revision'], 'registered_revision': registered_revision, 'result_node_id': payload.result_node_id, 'final_node': next((item for item in failed_canvas.get('nodes') or [] if item.get('id') == payload.result_node_id), None)}
             try:
                 await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
             except Exception:
@@ -1312,6 +1362,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             else:
                 await _retire_private_image_polls(project_id, receipt, set(accepted) - set(unresolved))
             try:
+                if archived_downloads:
+                    result_queue.discard(progress_history_id)
                 if not hooks:
                     await manager.broadcast_canvas_updated(project_id, int(failed_canvas.get('updated_at') or failure_time))
             except Exception:
@@ -2086,7 +2138,8 @@ async def get_project_image_result_download(project_id: str, history_id: str, re
     except FileNotFoundError as exc:
         opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
         record = next((h for h in opened['canvas'].get('history', []) if h.get('id') == history_id), None)
-        if record and record.get('status') == 'succeeded':
+        if record and (record.get('status') == 'succeeded' or (record.get('partial_generation')
+                       and (record.get('download') or {}).get('status') == 'succeeded')):
             return {**(record.get('download') or {'history_id': history_id, 'status': 'succeeded'}),
                     'node_exists': any(n.get('id') == record.get('result_node_id')
                                        for n in opened['canvas'].get('nodes', []))}

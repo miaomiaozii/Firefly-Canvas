@@ -456,7 +456,9 @@ def test_selected_uncertain_or_partial_effects_are_never_retried(fx, monkeypatch
     final = status_until(fx, receipt['batch_id'], lambda row: row['status'] == 'done')
     row = final['items'][1]
     assert final['spent'] == final['approved_count'] == count and final['items'][0]['status'] == 'skipped'
-    assert row['status'] == 'failed' and row['attempts'] == 1 and observed == ['Minimalist art'] * count
+    assert row['status'] == ('partial_failed' if failure == 'partial' else 'failed')
+    assert row.get('output_count') == ('1/2' if failure == 'partial' else None)
+    assert row['attempts'] == 1 and observed == ['Minimalist art'] * count
     task = fx.client.get(f'/api/projects/{fx.pid}/generate/tasks/{row["task_id"]}').json()
     record = task['result']['history_record']
     assert not record.get('automatic_retry')

@@ -291,6 +291,7 @@ def test_quota_continuation_requires_durable_rejection_and_independent_route(fx,
     if final == 'done':
         assert failed['status'] == 'failed' and remaining['status'] == 'succeeded' and submitted == ['offline', 'offline-b']
     else:
-        assert failed['status'] == 'paused' and remaining['status'] == 'queued' and 'offline-b' not in submitted
+        assert failed['status'] == ('partial_failed' if partial else 'paused')
+        assert remaining['status'] == 'queued' and 'offline-b' not in submitted
         if partial:
-            assert failed['can_retry'] is False
+            assert failed['output_count'] == '1/2' and failed['can_retry'] is False

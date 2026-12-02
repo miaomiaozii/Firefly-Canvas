@@ -41,8 +41,11 @@ def classify_generation_failure(error_text, http_status, provider, *, error_code
     def matches(pattern):
         return re.search(pattern, text) is not None
 
-    if http_status == 403 and matches(r'quota|insufficient (?:balance|funds)|saldo|余额不足|额度|配额'):
+    if (http_status == 402 or is_quota_429(http_status, error_code)
+            or http_status == 403 and matches(r'quota|insufficient (?:balance|funds)|saldo|余额不足|额度|配额')):
         return Failure('QUOTA_EXHAUSTED', '服务商额度用尽', '已暂停剩余生成；请充值或更换服务商。')
+    if http_status == 401:
+        return Failure('INVALID_API_KEY', '服务商密钥无效', '已暂停剩余生成；请检查服务商密钥。')
     if http_status == 429:
         return Failure('RATE_LIMITED', '服务商限流', '请等待服务商的限流窗口结束。', True)
     if matches(r'无可用渠道|no (?:available |eligible )?channels?|model (?:not (?:found|exist)|does not exist|unavailable)|模型(?:不存在|不可用)'):
@@ -58,6 +61,10 @@ def classify_generation_failure(error_text, http_status, provider, *, error_code
             r'connection (?:error|refused|reset|failed)|\btimeout\b|timed? out|超时|连接(?:错误|失败)'):
         return Failure('TRANSIENT', '服务商暂时无法完成请求', '稍后可按相同参数重试。', True)
     return _UNKNOWN
+
+
+def is_quota_429(status, code):
+    return status == 429 and code == 'insufficient_quota'
 
 
 def retry_after_seconds(value, *, now=None):
@@ -100,10 +107,12 @@ def response_failure(response, *, uncertain=False):
         error_status = info.get('status') or info.get('status_code') or code
         if re.fullmatch(r'[45][0-9]{2}', str(error_status)):
             status = int(error_status)
+    if isinstance(info, dict) and is_quota_429(status, info.get('type')):
+        code = info['type']
     # Only explicit admission/validation rejection is safe; generic 5xx/408 may be post-acceptance.
     rejection = classify_generation_failure(response.text, status, None, error_code=code)
     explicit = rejection.code in {'RATE_LIMITED', 'MODEL_UNAVAILABLE', 'INVALID_PARAMS',
-                                  'REF_UPLOAD_FAILED', 'CONTENT_REJECTED', 'QUOTA_EXHAUSTED'}
+                                  'REF_UPLOAD_FAILED', 'CONTENT_REJECTED', 'QUOTA_EXHAUSTED', 'INVALID_API_KEY'}
     uncertain |= not (explicit and status >= 400 and status != 408)
 
     def accepted(item):
@@ -196,6 +205,8 @@ def describe_failure(exc, provider, *, no_replay=False, sensitive=()):
     safe = not (no_replay or upstream.uncertain or result.code == 'UNKNOWN')
     fields = {'failure': result.public(), 'details': {'raw': raw}, 'replay_safe': safe,
               'automatic_retry': safe and result.retryable}
+    if upstream.upstream_status in (401, 402) or is_quota_429(upstream.upstream_status, upstream.error_code):
+        fields['pause_batch'] = True
     if result.code == 'RATE_LIMITED':
         fields['retry_after_seconds'] = retry_after_seconds(upstream.retry_after)
     if result.aspect:

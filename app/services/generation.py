@@ -11,7 +11,8 @@ from app.core import _local_upload_kind_ext, banana_model_family, clamp_size_to_
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
 from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import is_soon_openrouter_video_model, soon_gemini_native_model
-from .generation_failures import AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, mark_accepted, response_failure, provider_failure, redact_failure_detail, sensitive_provider_values
+from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, is_quota_429, mark_accepted,
+                                  provider_failure, redact_failure_detail, response_failure, sensitive_provider_values)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
@@ -2391,6 +2392,7 @@ async def run_provider_generation_with_backoff(provider_id: str, generate_callab
             except (httpx.HTTPStatusError, UpstreamImageFailure) as exc:
                 failure = provider_failure(exc)
                 if (single or failure.upstream_status != 429 or failure.uncertain
+                        or is_quota_429(failure.upstream_status, failure.error_code)
                         or getattr(exc, 'upstream_task_id', '') or attempt + 1 >= attempts):
                     raise
                 delay = _retry_after_seconds(exc.response) if isinstance(exc, httpx.HTTPStatusError) else None

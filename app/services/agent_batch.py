@@ -312,8 +312,37 @@ def _resume_items(batch):
 
 
 def _row_retryable(batch, row):
-    return (row['status'] in ('paused', 'failed') and not row.get('user_skipped') and not row.get('retry_result')
+    return (row['status'] in ('paused', 'failed', 'partial_failed')
+            and not row.get('user_skipped') and not row.get('retry_result')
             and row['item_id'] in batch.retry_safe_items)
+
+
+def settle_partial_retrieval(store, project, record):
+    from app.services.agent_generation_retry import missing_count
+
+    with _LOCK:
+        batch = _BATCHES.get(record.get('retry_batch_id'))
+        if not batch or batch.preview.store is not store or batch.preview.caller.project != project:
+            return
+
+        def update():
+            with _LOCK:
+                if _BATCHES.get(batch.id) is not batch:
+                    return
+                row = next((row for row in batch.rows if row['task_id'] == record['task_id']), None)
+                if row is None or 'retrieval' not in row:
+                    return
+                row.update(status='partial_failed', output_count=f"{len(record['outputs'])}/{record['request_payload']['n']}")
+                row.pop('retrieval')
+                row.pop('result', None)
+                if missing_count(record):
+                    batch.retry_safe_items.add(row['item_id'])
+                batch.signal()
+
+        if batch.loop is asyncio.get_running_loop():
+            update()
+        elif not batch.loop.is_closed():
+            batch.loop.call_soon_threadsafe(update)
 
 
 def is_running(project, batch_id):
@@ -1349,10 +1378,13 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
                 batch.signal()
                 return
             safe = _definite_rejection(status, record)
-            if safe:
+            if safe or retry.missing_count(record):
                 batch.retry_safe_items.add(item.id)
-            failure = status.get('failure')
+            failure = (record.get('failure') if record.get('partial_generation') else None) or status.get('failure')
             row.update(status=status['status'], failure=failure)
+            partial = record.get('partial_generation') and bool(record.get('outputs'))
+            if partial:
+                row.update(status='partial_failed', output_count=f"{len(record['outputs'])}/{plan.request.count}")
             if status['status'] == 'download_failed':
                 # An accepted paid result needs retrieval, never another generation attempt (#493).
                 row.update(result=status.get('result'), retrieval=status.get('retrieval'))
@@ -1360,14 +1392,18 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
             code = (failure or {}).get('code')
             if batch.cancelled.is_set():
                 return
-            if code == 'QUOTA_EXHAUSTED':
-                if (safe and pool is not None and remaining
+            if record.get('pause_batch') or code == 'QUOTA_EXHAUSTED':
+                # Only the legacy quota policy permits a proved-distinct remaining route.
+                if (not record.get('pause_batch') and safe and pool is not None and remaining
                         and all(_proven_separate(pools, exhausted | {pool}, candidate, batch, providers)
                                 for candidate in remaining)):
                     exhausted.add(pool)
-                    return  # Do not retry the rejected item in this worker.
+                    return
                 batch.status, batch.reason = 'paused', code
-                row.update(status='paused', failure={**failure, 'hint': '剩余项目已暂停；请检查服务商额度。'})
+                if not partial and status['status'] != 'download_failed':
+                    row['status'] = 'paused'
+                if code == 'QUOTA_EXHAUSTED':
+                    row['failure'] = {**failure, 'hint': '剩余项目已暂停；请检查服务商额度。'}
                 batch.signal()
                 return
         if (attempt >= min(batch.max_retries, 2) or status['status'] != 'failed'

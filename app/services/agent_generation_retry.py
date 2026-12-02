@@ -144,6 +144,17 @@ def arguments(args):
     return args
 
 
+def missing_count(record):
+    count = record.get('retry_missing_count')
+    total = (record.get('request_payload') or {}).get('n')
+    outputs = record.get('outputs') or []
+    if (record.get('status') == 'failed' and record.get('partial_generation') is True
+            and record.get('replay_safe') is False and not record.get('upstream_task_id')
+            and type(count) is int and type(total) is int and outputs and 0 < count == total - len(outputs)):
+        return count
+    return 0
+
+
 def prepare(caller, args):
     api = _api()
     project = caller.project
@@ -174,8 +185,10 @@ def prepare(caller, args):
                 guard_withdrawal(canvas, record['task_id'])
         if not record or not scope or record.get('retry_scope') != scope:
             raise agent_error(404, 'TASK_NOT_FOUND', 'No scoped Agent image task')
-        if record.get('status') != 'failed' or not record.get('replay_safe') or record.get('outputs') or record.get('upstream_task_id'):
-            raise agent_error(409, 'RETRY_UNSAFE', 'Only a settled failed attempt with no output or uncertain submission can be replayed')
+        missing = missing_count(record)
+        if not missing and (record.get('status') != 'failed' or not record.get('replay_safe')
+                            or record.get('outputs') or record.get('upstream_task_id')):
+            raise agent_error(409, 'RETRY_UNSAFE', 'A paid retry requires a settled attempt with proven unaccepted slots')
         if is_running(project, record.get('retry_batch_id')):
             raise agent_error(409, 'RETRY_BUSY', 'This item still belongs to an active batch')
         parent = (record['retry_root_id'], record['task_id'], record['retry_index'])
@@ -224,6 +237,10 @@ def prepare(caller, args):
             if isinstance(exc.detail, dict) and exc.detail.get('code') in ('MODEL_NOT_APPROVED', 'REF_REATTACH_REQUIRED'):
                 raise
             raise _stale() from exc
+        if missing:
+            # Approval and admission must use the same missing count even with a fresh source snapshot.
+            wire = plan.payload.model_copy(update={'n': missing})
+            plan = replace(plan, payload=wire, request=project_image_request(wire))
         stamp = _digest((scope, parent, node, attached, plan.reference_files,
                          plan.payload.model_dump(exclude={'base_revision'}), plan.route.to_dict(), plan.provider))
         return node['id'], parent, approved, stamp, deepcopy(plan)
