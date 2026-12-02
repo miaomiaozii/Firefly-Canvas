@@ -11,8 +11,9 @@ from app.core import _local_upload_kind_ext, banana_model_family, clamp_size_to_
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
 from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import is_soon_openrouter_video_model, soon_gemini_native_model
-from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, is_quota_429, mark_accepted,
-                                  provider_failure, redact_failure_detail, response_failure, sensitive_provider_values)
+from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
+                                  mark_accepted, provider_failure, redact_failure_detail, response_failure,
+                                  retry_after_seconds, sensitive_provider_values)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
@@ -1206,7 +1207,14 @@ async def generate_runninghub_provider_image(prompt, size, model, reference_imag
             if not task_id:
                 raise HTTPException(status_code=502, detail=f'RunningHub 未返回 taskId 或图片结果：{raw}')
         mark_accepted()
-        result = await wait_for_runninghub_image_task(client, provider, task_id)
+        try:
+            result = await wait_for_runninghub_image_task(client, provider, task_id)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429:
+                # RunningHub queries by POST; a throttled query is not a rejected generation.
+                exc.upstream_task_id = task_id
+                exc.submission_unknown = True
+            raise
         return (runninghub_extract_image(result), result)
 
 async def wait_for_runninghub_openapi_task(client, provider, task_id, output_kind=''):
@@ -2370,39 +2378,69 @@ def _provider_generation_no_retry(provider_id: str) -> bool:
         return False
     return bool(provider) and is_minimax_provider(provider)
 
-async def run_provider_generation_with_backoff(provider_id: str, generate_callable, *args, **kwargs):
-    """Retry explicit 429 rejection, never ambiguous submission or an exhausted upload (#493)."""
+
+class Image429RetryBudget:
+    """One actual image task owns four extra attempts; initial slot submissions are free."""
+
+    MAX_RETRIES = 4
+
+    def __init__(self, timeout_seconds: float):
+        self.deadline = time.monotonic() + timeout_seconds
+        self.remaining = self.MAX_RETRIES
+
+    def can_retry(self, delay: float = 0) -> bool:
+        return time.monotonic() + delay < self.deadline
+
+    def reserve_retry(self, delay: float) -> bool:
+        # Siblings share this on a single event loop; reserve before yielding to sleep.
+        if self.remaining <= 0 or not self.can_retry(delay):
+            return False
+        self.remaining -= 1
+        return True
+
+
+async def run_provider_generation_with_backoff(provider_id: str, generate_callable, *args,
+                                               retry_budget: Optional[Image429RetryBudget] = None, **kwargs):
+    """Retry explicit 429 admission rejection, never ambiguous or accepted submission."""
     semaphore = _provider_generation_semaphore(str(provider_id or 'default'))
     # Agent approval owns its business budget; MiniMax never authorizes automatic replay.
     single = (AGENT_IMAGE_ATTEMPT.get() or kwargs.get('approved_provider') is not None
               or _provider_generation_no_retry(str(provider_id or '')))
+    max_attempts = 1 + Image429RetryBudget.MAX_RETRIES
     try:
-        attempts = max(1, int(os.environ.get('FIREFLY_PROVIDER_429_RETRY_ATTEMPTS', '5') or '5'))
+        configured = int(os.environ.get('FIREFLY_PROVIDER_429_RETRY_ATTEMPTS') or max_attempts)
+        attempts = max(1, min(max_attempts, configured))
     except (TypeError, ValueError):
-        attempts = 5
+        attempts = max_attempts
     try:
         backoff = float(os.environ.get('FIREFLY_PROVIDER_429_BACKOFF_SECONDS', '0.5') or '0.5')
     except (TypeError, ValueError):
         backoff = 0.5
+    if retry_budget is None and not single and attempts > 1:
+        retry_budget = Image429RetryBudget(image_generation_task_timeout_seconds())
+    retry_error = None
     with _image_upload_retry_scope():
         for attempt in range(1 if single else attempts):
-            try:
-                async with semaphore:
+            async with semaphore:
+                if retry_error is not None and not retry_budget.can_retry():
+                    raise retry_error
+                try:
                     return await generate_callable(*args, **kwargs)
-            except (httpx.HTTPStatusError, UpstreamImageFailure) as exc:
-                failure = provider_failure(exc)
-                if (single or failure.upstream_status != 429 or failure.uncertain
-                        or is_quota_429(failure.upstream_status, failure.error_code)
-                        or getattr(exc, 'upstream_task_id', '') or attempt + 1 >= attempts):
-                    raise
-                delay = _retry_after_seconds(exc.response) if isinstance(exc, httpx.HTTPStatusError) else None
-                if delay is None and failure.retry_after is not None:
-                    from .generation_failures import retry_after_seconds
-                    delay = retry_after_seconds(failure.retry_after)
-                delay = (max(0.05, delay) if delay is not None else
-                         max(0.01, backoff * (attempt + 1) * random.uniform(0.8, 1.2)))
-                log_net_error(f'生图 429 限流，退避重试 attempt={attempt + 1} provider={provider_id}', exc)
-                await asyncio.sleep(delay)
+                except (httpx.HTTPStatusError, UpstreamImageFailure) as exc:
+                    failure = provider_failure(exc)
+                    if (attempt + 1 >= attempts or single or failure.upstream_status != 429 or failure.uncertain
+                            or getattr(exc, 'upstream_task_id', '') or classify_generation_failure(
+                                failure.detail, failure.upstream_status, provider_id, error_code=failure.error_code,
+                            ).code != 'RATE_LIMITED'):
+                        raise
+                    delay = (retry_after_seconds(failure.retry_after) if failure.retry_after is not None else
+                             backoff * (attempt + 1) * random.uniform(0.8, 1.2))
+                    delay = max(1.0, min(delay, 60.0))
+                    if not retry_budget.reserve_retry(delay):
+                        raise
+                    retry_error = exc
+            log_net_error(f'生图 429 限流，退避重试 attempt={attempt + 1} provider={provider_id}', retry_error)
+            await asyncio.sleep(delay)
 
 
 def fal_queue_paths(base_url, endpoint, request_id='', prefix='fal'):

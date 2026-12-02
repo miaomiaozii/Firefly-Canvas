@@ -29,7 +29,10 @@ from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 import pytest
 
-from app.services.generation_failures import UpstreamImageFailure, provider_failure, response_failure, mark_accepted
+from app.services.generation_failures import (
+    UpstreamImageFailure, classify_generation_failure, mark_accepted, provider_failure,
+    response_failure, retry_after_seconds,
+)
 
 BASE = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location('_pipeline_transport493', BASE / 'app/services/image_transport.py')
@@ -39,7 +42,7 @@ SPEC.loader.exec_module(transport)
 
 def bodies(path, names, ns):
     tree = ast.parse((BASE / path).read_text(encoding='utf-8'))
-    chosen = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
+    chosen = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in names]
     exec(compile(ast.Module(body=chosen, type_ignores=[]), path, 'exec'), ns)
     return ns
 
@@ -94,7 +97,7 @@ def pipeline(monkeypatch, tmp_path):
               # client; policy mount semantics are covered by tests/test_upstream_direct_493.py.
               load_upstream_direct=lambda: False,
               _provider_generation_semaphore=lambda p: asyncio.Semaphore(1),
-              _retry_after_seconds=lambda r: None, log_net_error=lambda *a: None,
+              image_generation_task_timeout_seconds=lambda: 10, log_net_error=lambda *a: None,
               rewrite_runninghub_file_url=lambda v: v,
               extract_image=lambda raw: raw['image'],
               _gemini_generation_reference_part=ns['gemini_generation_reference_part'],
@@ -121,7 +124,7 @@ def pipeline(monkeypatch, tmp_path):
            '_budgeted_prepared_references', '_reference_report', '_budgeted_json_send'}, ns)
     bodies('app/core.py', {'gemini_image_config', 'validate_generated_image'}, ns)
     bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider'}, ns)
-    bodies('app/services/generation.py', {'generate_gemini_provider_image', 'run_provider_generation_with_backoff',
+    bodies('app/services/generation.py', {'generate_gemini_provider_image', 'Image429RetryBudget', 'run_provider_generation_with_backoff',
            '_gemini_generation_reference_part', '_split_image_reference_roles', '_require_image_reference_limit', '_raise_unavailable_image_reference',
            '_extract_generation_image', '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)
     ns.update(_GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,
@@ -129,7 +132,8 @@ def pipeline(monkeypatch, tmp_path):
               _IMAGE_SUBMISSION_STARTED=ContextVar('submitted493', default=False),
               _image_upload_retry_scope=transport._image_upload_retry_scope,
               UpstreamImageFailure=UpstreamImageFailure, provider_failure=provider_failure,
-              response_failure=response_failure, mark_accepted=mark_accepted)
+              response_failure=response_failure, mark_accepted=mark_accepted,
+              classify_generation_failure=classify_generation_failure, retry_after_seconds=retry_after_seconds)
     return ns
 
 

@@ -1,7 +1,7 @@
 # misc domain — extracted from app/services.py (W1d)
 from ._base import *  # noqa: F401,F403
 import app.services as _svc  # noqa: E402
-from .generation import (open_reference_preparation as _open_reference_preparation,
+from .generation import (Image429RetryBudget, open_reference_preparation as _open_reference_preparation,
                          snapshot_reference_preparation as _snapshot_reference_preparation)
 from .image_request_budget import report_note as _report_note
 from .media import is_explicit_image_mask
@@ -179,11 +179,13 @@ async def build_online_image_result(payload: OnlineImageRequest, *, canvas_selec
             raise HTTPException(status_code=400, detail=f'第 {index} 个参考资源不是图片')
         refs.append(ref)
     count = max(1, min(8, int(payload.n or 1)))
+    retry_budget = Image429RetryBudget(image_generation_task_timeout_seconds())
 
     async def generate_one():
         image_data, raw_item = await _svc._main('run_provider_generation_with_backoff')(
             provider['id'], _svc._main('generate_ai_image'),
-            payload.prompt, request_size, payload.quality, model, refs, provider['id'], **dispatch_options,
+            payload.prompt, request_size, payload.quality, model, refs, provider['id'],
+            retry_budget=retry_budget, **dispatch_options,
         )
         try:
             image_items = extract_images(raw_item) if isinstance(raw_item, dict) else [image_data]

@@ -80,6 +80,7 @@ def auth(runtime, monkeypatch, tmp_path):
     modules['app.core'].extract_task_id = lambda raw: raw.get('task_id')
     modules['firefly_generation'].is_soon_provider = ns['is_soon_provider']
     modules['app.services.generation'].image_task_url_for_provider = ns['image_task_url_for_provider']
+    modules['app.services.generation'].Image429RetryBudget = ns['Image429RetryBudget']
     modules['app.services.providers']._soon_url_auto_provider = ns['_soon_url_auto_provider']
     modules['app.services.result_downloads']._PRIVATE_DOWNLOAD = ContextVar('auth493_private', default=False)
     requests, memory, checkpoint_providers, store_calls = [], {}, [], []

@@ -10,11 +10,8 @@
   build_online_image_result（app/services/misc.py）内部 asyncio.gather 8 个并发出站；
   或前端 8 个并发 POST 各 n=1（static/js/smart-canvas.js 的非 v1 分支）。
 
-BusyProviderFake 模拟并发敏感 provider：同一时刻只允许 1 个在飞请求，其余立即 429。
-用于确定性复现「provider 只收到一张、其余失败、任务不可用」。#41 修复（每 provider 受控
-并发信号量 + 429 有限退避重试，见 app/services/generation.py 的
-run_provider_generation_with_backoff）后转绿：v1 与 legacy 均连发（非串行）、429 退避后
-全部成功；重试预算/退避经 env 调大以保证忙 provider 下确定性收敛。
+BusyProviderFake 的第一波请求产生 4 次 429：验证并发与有限退避，同时恰好用完
+#560 的单任务重试预算。
 """
 import asyncio
 import base64
@@ -65,35 +62,25 @@ class PlainFakeProvider:
 
 
 class BusyProviderFake:
-    """并发敏感 fake：同一时刻只允许 1 个在飞请求，其余立即 429。
-
-    模拟用户观察到的 provider 行为（8 次并发只收到/生成 1 张）。
-    """
-
-    def __init__(self, hold=0.05):
-        self.hold = hold
+    def __init__(self):
         self.attempts = 0
         self.successes = 0
-        self.in_flight = 0
-        self.max_concurrent = 0
-        self._lock = asyncio.Lock()
+        self.first_wave = asyncio.Event()
 
     async def __call__(self, *args, **kwargs):
-        async with self._lock:
-            self.attempts += 1
-            if self.in_flight >= 1:
-                request = httpx.Request("POST", PROVIDER_INVALID_URL)
-                response = httpx.Response(429, request=request, text="rate limited: provider busy")
-                raise httpx.HTTPStatusError("provider busy", request=request, response=response)
-            self.in_flight += 1
-            self.max_concurrent = max(self.max_concurrent, self.in_flight)
-        try:
-            await asyncio.sleep(self.hold)
-            self.successes += 1
-            return fake_image_payload(tiny_png_base64())
-        finally:
-            async with self._lock:
-                self.in_flight -= 1
+        self.attempts += 1
+        attempt = self.attempts
+        if attempt == 8:
+            self.first_wave.set()
+        if 5 <= attempt <= 8:
+            request = httpx.Request("POST", PROVIDER_INVALID_URL)
+            response = httpx.Response(429, request=request, text="rate limited: provider busy",
+                                      headers={"Retry-After": "0"})
+            raise httpx.HTTPStatusError("provider busy", request=request, response=response)
+        if attempt <= 4:
+            await self.first_wave.wait()
+        self.successes += 1
+        return fake_image_payload(tiny_png_base64())
 
 
 FAKE_PROVIDER = {
@@ -110,7 +97,7 @@ FAKE_PROVIDER = {
 
 
 class V1PathCount8Tests(unittest.TestCase):
-    """v1 项目画布路径：单 POST n=8，服务端顺序循环。"""
+    """v1 项目画布路径：单 POST n=8。"""
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -162,17 +149,16 @@ class V1PathCount8Tests(unittest.TestCase):
         return project, request
 
     def test_v1_single_post_n8_concurrency_sensitive_provider_still_all_succeed(self):
-        """v1 路径受控并发 + 429 退避：即使 provider 只允许 1 个在飞请求，8 张也应全部成功。"""
         project, request = self._submit_n8()
-        fake = BusyProviderFake(hold=0.02)
-        env = {"FIREFLY_PROVIDER_429_RETRY_ATTEMPTS": "20", "FIREFLY_PROVIDER_429_BACKOFF_SECONDS": "0.02"}
+        fake = BusyProviderFake()
+        env = {"FIREFLY_PROVIDER_429_RETRY_ATTEMPTS": "20", "FIREFLY_PROVIDER_GENERATION_MAX_CONCURRENCY": "8"}
         with patch.dict(os.environ, env), patch.object(main, "load_api_providers", return_value=[FAKE_PROVIDER]), patch.object(main, "generate_ai_image", new=fake):
             response = self.client.post(f"/api/project-library/{project['id']}/image-generation-tasks", json=request)
             self.assertEqual(response.status_code, 202, response.text)
             task = self.wait_for_task(response.json()["task_id"])
         self.assertEqual(task["status"], "succeeded", task)
         self.assertEqual(fake.successes, 8, f"attempts={fake.attempts}")
-        self.assertGreaterEqual(fake.attempts, 8)
+        self.assertEqual(fake.attempts, 12)
         node = next(n for n in self.store.open_project(project["id"])["canvas"]["nodes"] if n["id"] == "result-node")
         self.assertEqual(len(node["images"]), 8)
 
@@ -246,16 +232,15 @@ class LegacyPathCount8Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(task["result"]["images"]), 8)
 
     async def test_legacy_single_post_n8_concurrency_sensitive_provider(self):
-        """红->绿：并发敏感 provider 下 n=8 连发，受控并发 + 429 退避后 8 次出站全部成功。"""
-        fake = BusyProviderFake(hold=0.05)
-        env = {"FIREFLY_PROVIDER_429_RETRY_ATTEMPTS": "20", "FIREFLY_PROVIDER_429_BACKOFF_SECONDS": "0.02"}
+        fake = BusyProviderFake()
+        env = {"FIREFLY_PROVIDER_429_RETRY_ATTEMPTS": "20", "FIREFLY_PROVIDER_GENERATION_MAX_CONCURRENCY": "8"}
         with patch.dict(os.environ, env), patch.object(main, "generate_ai_image", new=fake):
             response = await self.client.post("/api/canvas-image-tasks", json=self._payload(8))
             self.assertEqual(response.status_code, 200, response.text)
             task = await self.wait_task(response.json()["task_id"])
         self.assertEqual(task["status"], "succeeded", task)
         self.assertEqual(fake.successes, 8, task)
-        self.assertGreaterEqual(fake.attempts, 8, task)
+        self.assertEqual(fake.attempts, 12, task)
         self.assertEqual(len(task["result"]["images"]), 8)
 
     async def test_legacy_8_concurrent_posts_n1_plain_provider(self):
@@ -270,9 +255,8 @@ class LegacyPathCount8Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.successes, 8)
 
     async def test_legacy_8_concurrent_posts_concurrency_sensitive_provider(self):
-        """红->绿：8 个并发任务同时出站，并发敏感 provider 下 429 退避后 8 个任务全部 succeeded。"""
-        fake = BusyProviderFake(hold=0.05)
-        env = {"FIREFLY_PROVIDER_429_RETRY_ATTEMPTS": "20", "FIREFLY_PROVIDER_429_BACKOFF_SECONDS": "0.02"}
+        fake = BusyProviderFake()
+        env = {"FIREFLY_PROVIDER_429_RETRY_ATTEMPTS": "20", "FIREFLY_PROVIDER_GENERATION_MAX_CONCURRENCY": "8"}
         with patch.dict(os.environ, env), patch.object(main, "generate_ai_image", new=fake):
             responses = await asyncio.gather(*[self.client.post("/api/canvas-image-tasks", json=self._payload(1)) for _ in range(8)])
             task_ids = [r.json()["task_id"] for r in responses]
@@ -280,3 +264,4 @@ class LegacyPathCount8Tests(unittest.IsolatedAsyncioTestCase):
         statuses = [t["status"] for t in tasks]
         self.assertEqual(statuses, ["succeeded"] * 8, f"fake attempts={fake.attempts} successes={fake.successes} statuses={statuses}")
         self.assertEqual(fake.successes, 8)
+        self.assertEqual(fake.attempts, 12)

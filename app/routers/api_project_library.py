@@ -985,7 +985,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             await record_slot(candidate_index, {'dispatching': True})
                         image_data, raw = await run_routed_image_candidate(
                             route.provider_id, route.model, executed_prompt, payload.size, payload.quality,
-                            references, image_parameters, progress_callback=progress_callback,
+                            references, image_parameters, progress_callback=progress_callback, retry_budget=retry_budget,
                             **({'approved_provider': hooks.approved_provider}
                                if hooks and getattr(hooks, 'approved_provider', None) is not None else {}),
                         )
@@ -1112,6 +1112,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         logger.warning('[gen-task %s] could not checkpoint settled slot', task_id[:8])
                 await set_candidate_phase(candidate_index, 'completed')
                 return len(candidates)
+            retry_budget = _image_generation.Image429RetryBudget(timeout_seconds)
             try:
                 candidate_results = await asyncio.wait_for(
                     asyncio.gather(*(generate_one_candidate(i) for i in range(payload.n)), return_exceptions=True),

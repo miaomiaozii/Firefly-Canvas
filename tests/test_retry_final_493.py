@@ -96,7 +96,7 @@ def test_mixed_rejections_and_partial_uploads_share_two_retries(monkeypatch,mode
                         assert index==2
     asyncio.run(run())
     assert len(calls)==3 and backend.calls==5
-    assert [d for d in delays if d>=1]==[1,1]
+    assert [d for d in delays if d>=1]==([1,1,1,1] if mode=='legacy' else [1,1])
 
 @pytest.mark.parametrize('kind',['connect','unknown-transport'])
 def test_finalized_connect_failure_cannot_restart_agent_budget(monkeypatch,kind):
@@ -149,7 +149,7 @@ def test_real_adapter_explicit_429_retries_with_retry_after(monkeypatch,protocol
         image,raw=await g.run_provider_generation_with_backoff(fixture['id'],g.generate_ai_image,'exact','1024x1024','high','fixture-model',None,fixture['id'],preserve_model=True,image_parameters={'aspect_ratio':'1:1','resolution':'1k'})
         assert raw==payload and image['value']==payload['data'][0]['b64_json']
     asyncio.run(run())
-    assert backend.calls==2 and delays==[0.05]
+    assert backend.calls==2 and delays==[1]
 
 def test_actual_batch_inherits_one_upload_budget_across_business_attempts(fx,monkeypatch):
     backend=install_retry_memory_backend(monkeypatch,[partial(),rejection(),partial(),rejection(),partial()])
