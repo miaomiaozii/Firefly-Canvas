@@ -2891,6 +2891,24 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         return True
             return False
 
+    def end_accepted_video_poll(
+        self, project_id: str, result_node_id: str, task_id: str, history_record: Dict[str, Any],
+        *, build_receipt: Callable[[Dict[str, Any]], Dict[str, Any] | None],
+        when_unaccepted: Callable[[Dict[str, Any]], Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        with self._lock:
+            canvas = self.open_project(project_id)["canvas"]
+            node = next((item for item in canvas.get("nodes") or [] if item.get("id") == result_node_id), None)
+            pending = next((item for item in (node or {}).get("pendingTasks") or []
+                            if isinstance(item, dict) and item.get("taskId") == task_id
+                            and item.get("kind") == "video"), None)
+            if pending is None:
+                raise InvalidMutation("视频任务已结束，无法停止本地取回")
+            receipt = build_receipt(pending)
+            record = {**history_record, "video_poll": receipt} if receipt is not None else when_unaccepted(pending)
+            # Make the receipt decision and remove the active slot under the completion CAS.
+            return self._end_media_generation(project_id, result_node_id, task_id, record, require_pending=True)
+
     def settle_failed_video_poll(self, project_id: str, history_id: str, error: str) -> Dict[str, Any]:
         with self._lock:
             canvas = self.open_project(project_id)["canvas"]

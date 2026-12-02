@@ -3254,7 +3254,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
     await asyncio.to_thread(store.prewarm_project_cover, project_id, record['asset_id'])
     return {'asset_id': record['asset_id'], 'kind': 'image', 'name': record.get('name') or filename, 'natural_w': width, 'natural_h': height}
 
-async def archive_project_generated_video(project_id: str, video_data: Dict[str, Any], index: int) -> Dict[str, Any]:
+async def archive_project_generated_video(project_id: str, video_data: Dict[str, Any], index: int, *, store_io=asyncio.to_thread) -> Dict[str, Any]:
     """Verify and atomically archive one online-video result as project media."""
     kind = str(video_data.get('type') or 'url')
     declared_mime = str(video_data.get('mime_type') or 'video/mp4')
@@ -3273,7 +3273,7 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
         suffix = mimetypes.guess_extension(verified_mime) or '.mp4'
         filename = f'generated-{index + 1}{suffix}'
         source_info['name'] = filename
-        record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media', project_id, content, filename, verified_mime, source_info)
+        record = await store_io(_svc._main('project_store_call'), 'import_media', project_id, content, filename, verified_mime, source_info)
     else:
         value = str(video_data.get('value') or '').strip()
         local_path = _svc._main('output_file_from_url')(value)
@@ -3281,7 +3281,7 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
             _width, _height, verified_mime = validate_generated_video(local_path)
             suffix = mimetypes.guess_extension(verified_mime) or '.mp4'
             filename = f'generated-{index + 1}{suffix}'
-            record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': value})
+            record = await store_io(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': value})
         elif value.startswith(('http://', 'https://')):
             descriptor, temporary_name = tempfile.mkstemp(prefix='firefly-generated-video-', suffix='.tmp')
             os.close(descriptor)
@@ -3313,7 +3313,7 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
                 _width, _height, verified_mime = validate_generated_video(temporary_path)
                 suffix = mimetypes.guess_extension(verified_mime) or '.mp4'
                 filename = f'generated-{index + 1}{suffix}'
-                record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, temporary_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': value})
+                record = await store_io(_svc._main('project_store_call'), 'import_media_file', project_id, temporary_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': value})
             finally:
                 temporary_path.unlink(missing_ok=True)
         else:
@@ -3519,56 +3519,145 @@ class VideoTaskFailed(HTTPException):
     provider_task_failed = True
 
 
-async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_urls=None, headers=None):
+class VideoPollUnknown(HTTPException):
+    """Local polling stopped without confirming the accepted task's outcome."""
+
+    submission_unknown = True
+
+    def __init__(self, message, *, status_code=502):
+        super().__init__(status_code=status_code, detail={
+            'code': 'video_submission_unknown',
+            'message': f'{message} 视频任务结果未知，服务商可能已扣费，未自动重新提交。',
+        })
+
+
+def _video_poll_secrets(provider, headers):
+    yield from sensitive_provider_values(provider)
+    for name, value in httpx.Headers(headers).items():
+        if re.search(r'key|token|secret|auth|credential|password|cookie', name, re.I):
+            yield value
+            yield strip_auth_scheme(value)
+
+
+def _video_poll_failure_detail(raw, task_data, status, provider, headers):
+    def error_message(data):
+        error = data.get('error')
+        return error.get('message') if isinstance(error, dict) else error
+
+    candidates = (task_data.get('fail_reason'), task_data.get('message'), error_message(task_data),
+                  raw.get('fail_reason'), error_message(raw), raw.get('message'))
+    reason = next((value for value in candidates if isinstance(value, str) and value.strip()), status)
+    reason = re.sub(r'[\x00-\x1f\x7f-\x9f]+', ' ', reason)
+    return redact_failure_detail(humanize_video_task_failure(reason), sensitive=_video_poll_secrets(provider, headers))
+
+
+async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_urls=None, headers=None,
+                              single_round=False):
     if poll_urls is None:
         base_url = _svc.video_api_root(provider)
         if not base_url:
-            raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider['id']} 未配置 Base URL")
+            raise VideoPollUnknown('服务商未配置视频查询地址。')
         try:
             poll_urls = _video_poll_urls(provider, base_url, task_id, submit_url)
-        except ValueError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-    deadline = time.monotonic() + VIDEO_POLL_TIMEOUT
-    delay = max(2.0, IMAGE_POLL_INTERVAL)
-    last_payload = {}
-    while time.monotonic() < deadline:
-        await asyncio.sleep(delay)
-        raw = None
-        last_error = None
-        only_not_found = True
-        for task_url in poll_urls:
-            try:
-                request_headers = headers if headers is not None else _svc._main('api_headers')(provider=provider)
-                response = await client.get(task_url, headers=request_headers)
-                response.raise_for_status()
-                raw = response.json()
-                break
-            except Exception as exc:
-                last_error = exc
-                # #235：只有每个候选都明确返回 404，才能断言上游任务不存在。
-                # 有任何非 404 错误保持旧行为抛最后一个错误。
-                if not (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404):
-                    only_not_found = False
-                continue
-        if raw is None:
-            if last_error is not None and only_not_found:
-                raise HTTPException(status_code=502, detail=f'服务商侧视频任务不存在（task_id={task_id}），请确认任务 ID 后显式重试')
-            if last_error:
-                raise last_error
-            raise HTTPException(status_code=502, detail=f'视频任务查询失败：{task_id}')
-        last_payload = raw
-        task_data = raw.get('data') if isinstance(raw.get('data'), dict) else raw.get('detail') if isinstance(raw.get('detail'), dict) else raw
-        status = str(task_data.get('status') or task_data.get('task_status') or raw.get('status') or raw.get('task_status') or '').upper()
-        if status in VIDEO_TASK_SUCCESS_STATUSES:
-            return raw
-        if status not in VIDEO_TASK_FAILURE_STATUSES and video_output_urls(raw):
-            return raw
-        if status in VIDEO_TASK_FAILURE_STATUSES:
-            error = task_data.get('error') if isinstance(task_data.get('error'), dict) else {}
-            reason = task_data.get('fail_reason') or task_data.get('message') or error.get('message') or raw.get('error') or raw.get('message') or str(raw)
-            raise VideoTaskFailed(status_code=502, detail=humanize_video_task_failure(reason))
-        delay = min(delay * 1.6, 12)
-    raise HTTPException(status_code=504, detail=f'视频生成任务超时：{last_payload or task_id}')
+        except ValueError:
+            raise VideoPollUnknown('无法安全查询该服务商任务 ID。') from None
+    poll_urls = tuple(poll_urls)
+    if not poll_urls:
+        raise VideoPollUnknown('服务商未配置视频查询地址。')
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + VIDEO_POLL_TIMEOUT
+    budget = asyncio.timeout_at(deadline)
+    backoff = max(2.0, IMAGE_POLL_INTERVAL)
+    delay = 0.0 if single_round else backoff
+    unknown_streak = 0
+    # #575: All candidate GETs and waits share one deadline; only GETs are retried.
+    try:
+        async with budget:
+            while loop.time() < deadline:
+                if delay:
+                    await asyncio.sleep(min(delay, deadline - loop.time()))
+                absent = 0
+                usable = False
+                rejected_status = None
+                retry_after = 0.0
+                for task_url in poll_urls:
+                    if loop.time() >= deadline:
+                        break
+                    try:
+                        request_headers = headers if headers is not None else _svc._main('api_headers')(provider=provider)
+                    except HTTPException:
+                        raise VideoPollUnknown('无法读取视频查询凭据。') from None
+                    try:
+                        response = await client.get(task_url, headers=request_headers, follow_redirects=False)
+                    except httpx.RequestError:
+                        continue
+                    if loop.time() >= deadline:
+                        break
+                    code = response.status_code
+                    if code == 404:
+                        absent += 1
+                        continue
+                    if 500 <= code < 600 or code in (408, 425, 429):
+                        try:
+                            hint = _retry_after_seconds(response)
+                        except OSError:
+                            hint = None
+                        if hint is not None:
+                            retry_after = max(retry_after, min(30.0, max(1.0, hint)))
+                        continue
+                    if not response.is_success:
+                        if rejected_status is None or code in (401, 403):
+                            rejected_status = code
+                        continue
+                    try:
+                        raw = response.json()
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(raw, dict):
+                        continue
+                    task_data = next((raw[key] for key in ('data', 'detail') if isinstance(raw.get(key), dict)), raw)
+                    status = next((value.strip().upper() for data in (task_data, raw)
+                                   for key in ('status', 'task_status') if isinstance(value := data.get(key), str)
+                                   and value.strip()), '')
+                    if loop.time() >= deadline:
+                        break
+                    if status in IMAGE_TASK_UNKNOWN_STATUSES:
+                        absent += 1
+                        continue
+                    if status in VIDEO_TASK_FAILURE_STATUSES:
+                        detail = _video_poll_failure_detail(raw, task_data, status, provider, request_headers)
+                        raise VideoTaskFailed(status_code=502, detail=detail)
+                    if video_output_urls(raw):
+                        return raw
+                    if status:
+                        usable = True
+                        break
+
+                if loop.time() >= deadline:
+                    break
+                # #235/#575: Retries with no usable observation neither clear nor add to the streak.
+                if usable:
+                    unknown_streak = 0
+                elif rejected_status is not None:
+                    raise VideoPollUnknown(f'服务商拒绝视频任务查询（HTTP {rejected_status}）。')
+                elif absent == len(poll_urls):
+                    unknown_streak += 1
+                    if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
+                        safe_id = str(task_id)
+                        if (not re.fullmatch(r'[\w.-]{1,96}', safe_id, flags=re.ASCII)
+                                or redact_failure_detail(safe_id, sensitive=_video_poll_secrets(provider, request_headers)) != safe_id):
+                            safe_id = ''
+                        identity = f'（task_id={safe_id}）' if safe_id else ''
+                        raise VideoPollUnknown(f'服务商侧视频任务不存在或状态未知{identity}。')
+                if single_round:
+                    raise VideoPollUnknown('本次查询未取回视频。')
+                backoff = min(backoff * 1.6, 12.0)
+                delay = max(backoff, retry_after)
+    except TimeoutError:
+        if not budget.expired():
+            raise
+    raise VideoPollUnknown('查询视频生成任务超时。', status_code=504)
 
 async def wait_for_agnes_video_task(client, provider, video_id, model):
     base_url = _svc.video_api_root(provider)

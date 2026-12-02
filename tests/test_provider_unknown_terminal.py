@@ -2,7 +2,7 @@
 
 处方 1：轮询状态机「连续 2 次 provider 明确返回未知/不存在 → 终态 fail，错误文案显式带 task ID」。
 处方 2：上游 HTTP 404 → 结构化 not-found 载荷，不再裸抛 httpx 异常。
-处方 4：视频轮询全部候选 404 → 显式「服务商侧任务不存在」（带 task ID）。
+视频（#575）：连续两轮全候选明确不存在 → 停止本地查询，任务结果仍未知。
 
 注：RunningHub 专属段（原处方 3）经维护者裁定不接入，验收作废，此处不设测试。
 """
@@ -123,56 +123,49 @@ class ImageTaskQueryUnknownTerminalTests(unittest.TestCase):
 
 
 class VideoTaskNotFoundTests(unittest.TestCase):
-    """wait_for_video_task：全部候选 404 → 显式「服务商侧任务不存在」+ task_id（不再裸抛 httpx 异常）。"""
+    provider = {'id': 'fake-video', 'name': '假视频服务', 'protocol': 'openai', 'base_url': 'http://video.example/v1'}
+    urls = [f'http://video.example/{path}/{UNKNOWN_TASK_ID}' for path in
+            ('v1/videos/generations', 'v1/tasks', 'v2/videos/generations')]
+    success = {'data': {'status': 'SUCCESS', 'video_url': 'http://video.example/v.mp4'}}
 
-    def test_all_candidates_404_raises_explicit_not_found(self):
-        provider = {'id': 'fake-video', 'name': '假视频服务', 'protocol': 'openai', 'base_url': 'http://video.example/v1'}
-        calls = []
+    def setUp(self):
+        self.client = AsyncMock()
+        self.enterContext(patch.object(main, 'provider_env_key_value', return_value='test-key'))
+        self.enterContext(patch.object(generation.asyncio, 'sleep', new_callable=AsyncMock))
+        self.addCleanup(self.client.post.assert_not_awaited)
 
-        async def fake_get(url, headers=None):
-            calls.append(url)
-            return _http_response(404, 'GET', url, {'message': 'not found'})
+    def _poll(self, statuses):
+        sequence = iter(statuses)
 
-        client = AsyncMock()
-        client.get = fake_get
-        with patch.object(main, 'provider_env_key_value', return_value='test-key'), \
-             self.assertRaises(HTTPException) as ctx:
-            asyncio.run(generation.wait_for_video_task(client, provider, UNKNOWN_TASK_ID))
+        async def fake_get(url, **kwargs):
+            status = next(sequence)
+            return _http_response(status, 'GET', url, self.success if status == 200 else {})
+
+        self.client.get.side_effect = fake_get
+        return asyncio.run(generation.wait_for_video_task(self.client, self.provider, UNKNOWN_TASK_ID))
+
+    def _assert_gets(self, expected_urls):
+        urls = [call.args[0] for call in self.client.get.await_args_list]
+        print(f'video candidate GETs={urls}, POSTs={self.client.post.await_count}')
+        self.assertEqual(expected_urls, urls)
+
+    def test_two_all_404_rounds_raise_explicit_unknown(self):
+        with self.assertRaises(generation.VideoPollUnknown) as ctx:
+            self._poll([404] * 6)
         self.assertEqual(ctx.exception.status_code, 502)
-        detail = str(ctx.exception.detail)
-        self.assertIn(UNKNOWN_TASK_ID, detail)
-        self.assertIn('不存在', detail)
-        self.assertEqual(len(calls), 3)
+        self.assertTrue(ctx.exception.submission_unknown)
+        self.assertEqual(ctx.exception.detail['code'], 'video_submission_unknown')
+        self.assertIn(UNKNOWN_TASK_ID, ctx.exception.detail['message'])
+        self.assertIn('不存在', ctx.exception.detail['message'])
+        self._assert_gets(self.urls * 2)
 
     def test_success_payload_still_returns(self):
-        provider = {'id': 'fake-video', 'name': '假视频服务', 'protocol': 'openai', 'base_url': 'http://video.example/v1'}
+        self.assertEqual(self._poll([200]), self.success)
+        self._assert_gets(self.urls[:1])
 
-        async def fake_get(url, headers=None):
-            return _http_response(200, 'GET', url, {'data': {'status': 'SUCCESS', 'video_url': 'http://video.example/v.mp4'}})
-
-        client = AsyncMock()
-        client.get = fake_get
-        with patch.object(main, 'provider_env_key_value', return_value='test-key'):
-            raw = asyncio.run(generation.wait_for_video_task(client, provider, UNKNOWN_TASK_ID))
-        self.assertEqual(raw['data']['status'], 'SUCCESS')
-
-    def test_mixed_errors_still_raise_last_error(self):
-        provider = {'id': 'fake-video', 'name': '假视频服务', 'protocol': 'openai', 'base_url': 'http://video.example/v1'}
-        sequence = [
-            _http_response(404, 'GET', 'u1', {}),
-            _http_response(500, 'GET', 'u2', {}),
-            _http_response(500, 'GET', 'u3', {}),
-        ]
-
-        async def fake_get(url, headers=None):
-            return sequence.pop(0)
-
-        client = AsyncMock()
-        client.get = fake_get
-        with patch.object(main, 'provider_env_key_value', return_value='test-key'), \
-             self.assertRaises(httpx.HTTPStatusError) as ctx:
-            asyncio.run(generation.wait_for_video_task(client, provider, UNKNOWN_TASK_ID))
-        self.assertEqual(ctx.exception.response.status_code, 500)
+    def test_mixed_errors_do_not_count_as_all_404(self):
+        self.assertEqual(self._poll([404, 500, 404, 404, 404, 404, 200]), self.success)
+        self._assert_gets(self.urls * 2 + self.urls[:1])
 
 
 if __name__ == '__main__':

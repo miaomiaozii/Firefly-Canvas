@@ -420,6 +420,7 @@ async def startup_event():
 
 async def shutdown_event():
     global GLOBAL_LOOP, PROJECT_MEDIA_IMPORT_EXECUTOR, PROJECT_MEDIA_IMPORT_ACCEPTING, PROJECT_MEDIA_IMPORT_SHUTTING_DOWN, PROJECT_CONVERSATION_RUNNER
+    _r_api_project_library._begin_video_generation_shutdown()
     download_startup = getattr(app.state, 'result_download_startup', None)
     if download_startup is not None and not download_startup.done():
         download_startup.cancel()
@@ -449,27 +450,22 @@ async def shutdown_event():
             PROJECT_MEDIA_IMPORT_ACCEPTING = True
     # Agent cleanup can still use the store; drain it before any store closes.
     await _r_api_agent_tools.shutdown_agent_ops_lifetime()
-    # Persist an explicit terminal while the store is still open, then stop
-    # the actual shared runtime before allowing ProjectStore to close.
-    await _r_api_project_library.shutdown_project_generation_tasks()
-    with CANVAS_TASK_LOCK:
-        generation_executor = _core_runtime.PROJECT_IMAGE_GENERATION_EXECUTOR
-        _core_runtime.PROJECT_IMAGE_GENERATION_EXECUTOR = None
-        generation_futures = [
-            *PROJECT_IMAGE_GENERATION_FUTURES.values(),
-            *PROJECT_VIDEO_GENERATION_FUTURES.values(),
-        ]
-    async_generation_tasks = [future for future in generation_futures if isinstance(future, asyncio.Task)]
-    for future in generation_futures:
-        if not future.done():
-            future.cancel()
-    if async_generation_tasks:
-        await asyncio.gather(*async_generation_tasks, return_exceptions=True)
-    if generation_executor is not None:
-        await asyncio.to_thread(generation_executor.shutdown, wait=True, cancel_futures=True)
-    with CANVAS_TASK_LOCK:
-        PROJECT_IMAGE_GENERATION_FUTURES.clear()
-        PROJECT_VIDEO_GENERATION_FUTURES.clear()
+    video_drained = await _r_api_project_library.shutdown_project_generation_tasks()
+    if video_drained is not False:
+        with CANVAS_TASK_LOCK:
+            generation_executor = _core_runtime.PROJECT_IMAGE_GENERATION_EXECUTOR
+            _core_runtime.PROJECT_IMAGE_GENERATION_EXECUTOR = None
+            image_futures = list(PROJECT_IMAGE_GENERATION_FUTURES.values())
+        for future in image_futures:
+            if not future.done():
+                future.cancel()
+        async_image_tasks = [future for future in image_futures if isinstance(future, asyncio.Task)]
+        if async_image_tasks:
+            await asyncio.gather(*async_image_tasks, return_exceptions=True)
+        if generation_executor is not None:
+            await asyncio.to_thread(generation_executor.shutdown, wait=True, cancel_futures=True)
+        with CANVAS_TASK_LOCK:
+            PROJECT_IMAGE_GENERATION_FUTURES.clear()
     # Clean up agent host subprocesses before closing the project store
     try:
         from app.services.agent_host import agent_host_manager
@@ -479,7 +475,11 @@ async def shutdown_event():
 
     GLOBAL_LOOP = None
     _core_runtime.GLOBAL_LOOP = None
+    if video_drained is False:
+        # The image executor is shared with video fallback workers: joining it here would defeat the deadline.
+        raise RuntimeError("Project generation workers did not drain; ProjectStore left open")
     await asyncio.to_thread(project_store_call, "close")
+    _r_api_project_library._end_video_generation_shutdown()
 
 
 @asynccontextmanager

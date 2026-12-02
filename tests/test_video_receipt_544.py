@@ -511,11 +511,18 @@ def test_cancel_live_video_without_complete_request_snapshot(project_env, video_
                 async with httpx.AsyncClient(transport=transport, base_url=str(client.base_url), headers=client.headers) as browser:
                     cancelled = await browser.post(task_url + '/cancel')
                 assert cancelled.status_code == 200, cancelled.text
-                assert cancelled.json()['status'] == 'cancelled'
-                assert not (await client.get(task_url)).json().get('cancel_requested')
+                stopped = cancelled.json()
+                assert stopped['status'] == 'failed' and stopped['submission_unknown'] is True
+                assert stopped['can_recover'] is True
+                assert stopped['error'] == '仅停止本地取回，服务商可能已扣费'
+                ordinary = (await client.get(task_url)).json()
+                assert ordinary['status'] == 'failed' and ordinary['can_recover'] is True
+                assert not ordinary.get('cancel_requested')
                 canvas = store.open_project(project_id)['canvas']
                 saved, = [r for r in canvas['history'] if r['task_id'] == task_id]
-                assert saved['status'] == 'cancelled' and saved['result_node_id'] == 'video'
+                assert saved['status'] == 'failed' and saved['result_node_id'] == 'video'
+                assert saved['video_poll']['provider_task']['task_id'] == TASK_ID
+                assert saved['video_poll']['request_payload']['prompt']
                 assert not _receipt_video_node_544(canvas, 'video').get('pendingTasks')
                 assert calls == [('POST', SUBMIT, MODEL), ('GET', POLL, 'Bearer test-key')]
             finally:
