@@ -671,6 +671,8 @@ def project_image_idempotency_signature(payload: Any) -> str:
     data.pop('idempotency_key', None)
     data.pop('base_revision', None)
     # #396/#441：缺省的可选元数据不能改变旧持久请求的幂等签名。
+    if data.get('loop_intent') is None:
+        data.pop('loop_intent', None)
     if not data.get('reference_roles'):
         data.pop('reference_roles', None)
     if not data.get('run_id'):
@@ -2557,8 +2559,90 @@ async def resolve_project_image_references(project_id: str, request: Request):
                          cascade_fallback=body.get('cascade_fallback'))
 
 
+class LoopImageIntent(BaseModel, extra='forbid'):
+    run_settings: dict[str, Any] | None
+    prompt_html: str = Field(max_length=4 * ONLINE_IMAGE_PROMPT_MAX_LENGTH)
+    english: bool = Field(strict=True)
+
+
+class BrowserProjectImageGenerationRequest(ProjectImageGenerationRequest):
+    loop_intent: LoopImageIntent | None = None
+
+
+def matches_saved_loop_image_intent(project_id, payload, providers, canvas, catalog):
+    from app.constants import NODE_TYPE_LOOP
+    from app.services.agent_image_settings import image_settings
+    from app.services.canvas_image_refs import ReferenceGraph, outpaint_geometry, prompt_parts
+
+    graph = ReferenceGraph(canvas, project_id, catalog)
+    slot = graph.nodes.get(payload.result_node_id) or {}
+    source_id, loop_id = slot.get('loopRootId'), slot.get('loopSourceId')
+    if not (isinstance(source_id, str) and isinstance(loop_id, str)) or slot.get('sourceNodeId') != source_id:
+        return False
+    source, loop = graph.nodes.get(source_id) or {}, graph.nodes.get(loop_id) or {}
+    if (slot.get('type') != NODE_TYPE_IMAGE or source.get('type') != NODE_TYPE_IMAGE or
+            source_id == payload.result_node_id or loop.get('type') != NODE_TYPE_LOOP):
+        return False
+
+    # The persisted submission binds the proof and exact intent to this slot/key. Revision is transport metadata.
+    submissions = slot.get('generationSubmissions')
+    markers = [entry.get('requestPayload') for entry in submissions if isinstance(entry, dict)
+               and entry.get('idempotencyKey') == payload.idempotency_key] if isinstance(submissions, list) else []
+    if (not payload.idempotency_key or len(markers) != 1 or not isinstance(markers[0], dict)
+            or markers[0].get('idempotency_key') != payload.idempotency_key):
+        return False
+    try:
+        saved = BrowserProjectImageGenerationRequest.model_validate(markers[0])
+        if project_image_idempotency_signature(saved) != project_image_idempotency_signature(payload):
+            return False
+        proof = payload.loop_intent
+        if source.get('runSettings') != proof.run_settings or graph._saved_parts(source) != prompt_parts(proof.prompt_html):
+            return False
+
+        # Reconstruct the selected upstream loop and round rather than trusting client-supplied graph/context.
+        visited, stack, selected_loop = set(), [(source, False)], None
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                if node.get('type') == NODE_TYPE_LOOP:
+                    selected_loop = node['id']
+                continue
+            if node['id'] in visited:
+                continue
+            visited.add(node['id'])
+            stack.append((node, True))
+            stack.extend((upstream, False) for upstream in reversed(graph._inputs(node, workflow=True)))
+        if selected_loop != loop_id:
+            return False
+        start = max(1, int(float(loop.get('loopStart') or 1)))
+        count = max(1, min(100, int(float(loop.get('count') or 1))))
+        batch = max(1, min(100, int(float(loop.get('imageBatchSize') or 1)))) if loop.get('imageInput') else 1
+        index, slot_index = slot.get('loopRoundIndex'), slot.get('loopSlotIndex')
+        if (type(index) is not int or type(slot_index) is not int or not 0 <= slot_index < count
+                or index != start + slot_index * batch):
+            return False
+        resolved = graph.resolve(source_id, html=proof.prompt_html, override_source=loop_id, ctx={
+            'index': index, 'total': start + (count - 1) * batch, 'english': proof.english,
+        })
+        pairs = list(graph.owned_image_ids(resolved))
+        ids, roles = [asset for asset, _ in pairs], [role or None for _, role in pairs]
+        if (resolved['prompt'].strip() != payload.prompt or not all(ids) or ids != payload.reference_asset_ids
+                or (roles if any(roles) else []) != payload.reference_roles):
+            return False
+
+        if outpaint_geometry(source) or outpaint_geometry(slot):
+            return False
+        expected = image_settings(source, canvas, providers, _app_main.model_spec_for)
+        expected.update(n=1, provider_id=expected.get('provider_id', '').lower())
+        width, height = parse_size_pair(expected['size'])
+        expected.update(width=width or None, height=height or None)
+        return all(getattr(payload, field) == value for field, value in expected.items())
+    except (HTTPException, ValidationError, ValueError, TypeError, OverflowError, RecursionError):
+        return False
+
+
 @router.post('/api/project-library/{project_id}/image-generation-tasks')
-async def create_project_image_task(project_id: str, payload: ProjectImageGenerationRequest, request: Request):
+async def create_project_image_task(project_id: str, payload: BrowserProjectImageGenerationRequest, request: Request):
     ensure_same_origin_request(request)
     return await create_project_image_task_core(project_id, payload)
 
@@ -2603,6 +2687,7 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
             })
     if not hooks and idempotency_key.startswith('agent_img_'):
         raise HTTPException(status_code=409, detail='Agent 生图请求不能通过浏览器重新提交')
+    loop_intent = getattr(payload, 'loop_intent', None)
     try:
         request_snapshot = prepared[0] if prepared else project_image_request(payload)
         planned = {image.asset_id for image in hooks.legacy_images} if hooks else set()
@@ -2610,8 +2695,9 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
             if asset_id not in planned:
                 record = await asyncio.to_thread(_app_main.project_store_call, 'media_record', project_id, asset_id)
                 require_project_image_reference(record, asset_id)
+        providers = [] if prepared else _app_main.load_api_providers()
         route = prepared[1] if prepared else route_canvas_image(
-            request_snapshot, payload, _app_main.load_api_providers(), _app_main.route_image_generation,
+            request_snapshot, payload, providers, _app_main.route_image_generation,
         )
         project_image_executed_prompt(payload)
     except ModelRoutingError as exc:
@@ -2637,11 +2723,13 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         })
     stable_idempotency_key = idempotency_key or task_id
     durable_request_payload = payload.model_dump()
+    if loop_intent is None:
+        durable_request_payload.pop('loop_intent', None)
     durable_request_payload['idempotency_key'] = stable_idempotency_key
     with CANVAS_TASK_LOCK:
         CANVAS_TASKS[task_id]['idempotency_key'] = stable_idempotency_key
         CANVAS_TASKS[task_id]['request_payload'] = copy.deepcopy(durable_request_payload)
-    payload = ProjectImageGenerationRequest(**durable_request_payload)
+    payload = payload.model_copy(update={'idempotency_key': stable_idempotency_key})
 
     async def compensate_registration_failure(
         detail: str,
@@ -2684,14 +2772,11 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
             task_record.update(hooks.metadata)
             registered_canvas = await hooks.register(task_record)
         else:
-            try:
-                registered_canvas = await asyncio.to_thread(_app_main.project_store_call, 'begin_image_generation', project_id, payload.result_node_id, task_record, base_revision=payload.base_revision)
-            except RevisionConflict as conflict:
-                latest_canvas = conflict.canvas or {}
-                latest_revision = int(latest_canvas.get('revision') or 0)
-                if not latest_revision:
-                    raise
-                registered_canvas = await asyncio.to_thread(_app_main.project_store_call, 'begin_image_generation', project_id, payload.result_node_id, task_record, base_revision=latest_revision)
+            intent_check = functools.partial(matches_saved_loop_image_intent, project_id, payload, providers) if loop_intent else None
+            registered_canvas = await asyncio.to_thread(
+                _app_main.project_store_call, 'begin_image_generation', project_id, payload.result_node_id, task_record,
+                base_revision=payload.base_revision, matches_loop_intent=intent_check,
+            )
             await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
         logger.info(f'[gen-task {task_id[:8]}] register payload.size={payload.size!r} record_size={task_record.get("size")!r} rp_size={task_record.get("requestPayload", {}).get("size")!r}')
     except (Exception, asyncio.CancelledError) as exc:

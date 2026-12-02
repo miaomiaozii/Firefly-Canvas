@@ -2984,14 +2984,29 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         task_record: Dict[str, Any],
         *,
         base_revision: int,
+        matches_loop_intent: Callable[[Dict[str, Any], Dict[str, Any]], bool] | None = None,
     ) -> Dict[str, Any]:
-        """Backward-compatible image specialization of begin_media_generation."""
+        if matches_loop_intent is not None:
+            with self._lock:
+                opened = self.open_project(project_id)["canvas"]
+                revision = int(opened.get("revision") or 0)
+                if base_revision > revision:
+                    raise RevisionConflict(opened)
+                try:
+                    _, catalog = self.image_reference_snapshot(project_id, include_canvas=False)
+                    if not matches_loop_intent(opened, catalog):
+                        raise RevisionConflict(opened)
+                    self.check_image_reference_files(project_id, task_record["referenceAssetIds"])
+                except ProjectStoreError as exc:
+                    if isinstance(exc, RevisionConflict):
+                        raise
+                    raise RevisionConflict(opened) from exc
+                # #574: accepting proven intent and writing the task must share the CAS lock.
+                return self.begin_media_generation(
+                    project_id, result_node_id, task_record, base_revision=revision, media_kind="image",
+                )
         return self.begin_media_generation(
-            project_id,
-            result_node_id,
-            task_record,
-            base_revision=base_revision,
-            media_kind="image",
+            project_id, result_node_id, task_record, base_revision=base_revision, media_kind="image",
         )
 
     def _commit_detached_image_result(self, project_id, canvas, task_id, record, detachment):

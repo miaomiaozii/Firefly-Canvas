@@ -406,9 +406,13 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
                     json=payload("first", 1),
                 )
                 self.assertEqual(first.status_code, 202, first.text)
+                # The first adapter dispatch advances the canvas after its 202 receipt.
+                # This independent non-loop intent starts from a fresh canvas, not a stale retry.
+                self.assertTrue(reached['first'].wait(2))
+                opened = self.client.get(f"/api/project-library/{project['id']}").json()['canvas']
                 second = self.client.post(
                     f"/api/project-library/{project['id']}/image-generation-tasks",
-                    json=payload("second", first.json()["project_revision"]),
+                    json=payload("second", opened['revision']),
                 )
                 self.assertEqual(second.status_code, 202, second.text)
                 first_id = first.json()["task_id"]
@@ -757,6 +761,150 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
         self.assertEqual(conflict.status_code, 409, conflict.text)
         self.assertEqual(conflict.json()["detail"]["code"], "image_generation_idempotency_conflict")
         self.assertEqual(fake_generate.await_count, 1)
+
+    def setup_loop_image_submission(self, *, with_reference=False, request_changes=None):
+        project_id = self.store.create_project("并行循环登记")['id']
+        settings = {'engine': 'api', 'model': 'fake-square', 'provider_id': FAKE_PROVIDER_ID,
+                    'ratio': 'square', 'resolution': '1k', 'count': 1, 'routingMode': 'manual'}
+        source = {'id': 'source', 'type': 'smart-image', 'promptDraftHtml': 'original draft',
+                  'promptDraftText': 'original draft', 'runSettings': settings}
+        body = {
+            'prompt': 'original draft', 'provider_id': FAKE_PROVIDER_ID, 'model': 'fake-square',
+            'routing_mode': 'manual', 'n': 1, 'size': '1024x1024', 'width': 1024, 'height': 1024,
+            'aspect_ratio': '1:1', 'resolution': '1k', 'result_node_id': 'slot',
+            'base_revision': 1, 'idempotency_key': 'loop-round-1', 'run_id': 'test-round-1',
+            'loop_intent': {'run_settings': settings, 'prompt_html': 'original draft', 'english': False},
+        }
+        if with_reference:
+            asset = self.store.import_media(project_id, base64.b64decode(tiny_png_base64()), 'base.png', 'image/png')
+            source['manualInputRefs'] = [{'asset_id': asset['asset_id'], 'kind': 'image', 'agentRefRole': 'base_image'}]
+            settings.update(model='fake-wide-4k', ratio='ultrawide', resolution='4k')
+            body.update(model='fake-wide-4k', size='3840x1648', width=3840, height=1648,
+                        aspect_ratio='21:9', resolution='4k', reference_asset_ids=[asset['asset_id']],
+                        reference_roles=['base_image'])
+        body.update(request_changes or {})
+        canvas_url = f'/api/project-library/{project_id}/canvas'
+        task_url = f'/api/project-library/{project_id}/image-generation-tasks'
+        nodes = [source, {'id': 'loop', 'type': 'smart-loop'}, {'id': 'other', 'type': 'prompt', 'text': 'before'},
+                 {'id': 'slot', 'type': 'smart-image', 'sourceNodeId': 'source', 'loopSourceId': 'loop',
+                  'loopRootId': 'source', 'loopRoundIndex': 1, 'loopSlotIndex': 0,
+                  'generationSubmissions': [{'idempotencyKey': body['idempotency_key'], 'requestPayload': body}]}]
+        response = self.client.patch(canvas_url, json={
+            'base_revision': 0, 'mutations': [
+                *({'op': 'upsert_node', 'node': node} for node in nodes),
+                {'op': 'upsert_edge', 'edge': {'id': 'loop-source', 'from': 'loop', 'to': 'source', 'kind': 'input'}},
+            ],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['revision'], body['base_revision'])
+        return canvas_url, task_url, body, source
+
+    def loop_image_external_edit(self, url, revision, *mutations):
+        writer = TestClient(main.app, base_url='http://127.0.0.1', headers={'origin': 'http://127.0.0.1'})
+        try:
+            response = writer.patch(url, json={'base_revision': revision, 'mutations': list(mutations)})
+        finally:
+            writer.close()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertGreater(response.json()['revision'], revision)
+        return response.json()['revision']
+
+    def test_574_stale_loop_prompt_edit_conflicts_without_provider_work(self):
+        canvas_url, task_url, body, source = self.setup_loop_image_submission()
+        self.loop_image_external_edit(canvas_url, body['base_revision'], {'op': 'upsert_node',
+            'node': {**source, 'promptDraftHtml': 'external edit', 'promptDraftText': 'external edit'}})
+        adapter = AsyncMock(side_effect=AssertionError('must not submit stale prompt'))
+        with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', adapter):
+            response = self.client.post(task_url, json=body)
+            if response.status_code == 202:
+                self.wait_for_task(response.json()['task_id'])
+        self.assertEqual((response.status_code, adapter.await_count), (409, 0), response.text)
+
+    def test_574_stale_unrelated_edit_allows_registration_and_keeps_original_receipt(self):
+        canvas_url, task_url, body, source = self.setup_loop_image_submission()
+        self.loop_image_external_edit(canvas_url, body['base_revision'],
+            {'op': 'upsert_node', 'node': {'id': 'other', 'type': 'prompt', 'text': 'unrelated edit'}})
+        adapter = AsyncMock(return_value=(
+            {'type': 'b64', 'value': tiny_png_base64(), 'mime_type': 'image/png'},
+            {'data': [{'b64_json': tiny_png_base64()}]},
+        ))
+        with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', adapter):
+            first = self.client.post(task_url, json=body)
+            self.assertEqual(first.status_code, 202, first.text)
+            task_id = first.json()['task_id']
+            self.assertEqual(self.wait_for_task(task_id)['status'], 'succeeded')
+            latest = self.client.get(canvas_url.removesuffix('/canvas')).json()['canvas']['revision']
+            self.loop_image_external_edit(canvas_url, latest,
+                {'op': 'upsert_node', 'node': {**source, 'promptDraftHtml': 'later edit', 'promptDraftText': 'later edit'}})
+            with main.CANVAS_TASK_LOCK:
+                main.CANVAS_TASKS.pop(task_id, None)
+            replay = self.client.post(task_url, json=body)
+            conflict = self.client.post(task_url, json={**body, 'prompt': 'different request'})
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()['task_id'], task_id)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(conflict.json()['detail']['code'], 'image_generation_idempotency_conflict')
+        self.assertEqual(adapter.await_count, 1)
+
+    def test_574_stale_reference_assets_and_roles_must_match_current_canvas(self):
+        for change in ('asset', 'role', 'unrelated'):
+            with self.subTest(change=change):
+                canvas_url, task_url, body, source = self.setup_loop_image_submission(with_reference=True)
+                ref, = source['manualInputRefs']
+                changed_node = source
+                if change == 'asset':
+                    project_id = canvas_url.split('/')[-2]
+                    asset = self.store.import_media(project_id, base64.b64decode(tiny_png_base64((2, 3, 4))), 'new.png', 'image/png')
+                    changed_node = {**source, 'manualInputRefs': [{**ref, 'asset_id': asset['asset_id']}]}
+                elif change == 'role':
+                    changed_node = {**source, 'manualInputRefs': [{**ref, 'agentRefRole': 'mask'}]}
+                else:
+                    changed_node = {**source, 'x': 42}
+                self.loop_image_external_edit(canvas_url, body['base_revision'], {'op': 'upsert_node', 'node': changed_node})
+                adapter = AsyncMock(return_value=({
+                    'type': 'b64', 'value': tiny_png_base64(), 'mime_type': 'image/png',
+                }, {'data': [{'b64_json': tiny_png_base64()}]}))
+                with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', adapter):
+                    response = self.client.post(task_url, json=body)
+                    if response.status_code == 202:
+                        self.assertEqual(self.wait_for_task(response.json()['task_id'])['status'], 'succeeded')
+                self.assertEqual((response.status_code, adapter.await_count), (202, 1) if change == 'unrelated' else (409, 0), response.text)
+
+    def test_574_current_revision_does_not_bypass_loop_proof_after_rebase(self):
+        canvas_url, task_url, body, source = self.setup_loop_image_submission()
+        latest = self.loop_image_external_edit(canvas_url, body['base_revision'], {'op': 'upsert_node', 'node': {
+            **source, 'runSettings': {**source['runSettings'], 'count': 3},
+        }})
+        adapter = AsyncMock(side_effect=AssertionError('must not submit with stale source settings'))
+        with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', adapter):
+            response = self.client.post(task_url, json={**body, 'base_revision': latest})
+        self.assertEqual((response.status_code, adapter.await_count), (409, 0), response.text)
+
+    def test_574_fresh_non_loop_cas_remains_supported_without_proof(self):
+        canvas_url, task_url, body, _ = self.setup_loop_image_submission()
+        body.pop('loop_intent')
+        body['result_node_id'] = 'source'
+        latest = self.loop_image_external_edit(canvas_url, body['base_revision'],
+            {'op': 'upsert_node', 'node': {'id': 'other', 'type': 'prompt', 'text': 'unrelated edit'}})
+        adapter = AsyncMock(return_value=({
+            'type': 'b64', 'value': tiny_png_base64(), 'mime_type': 'image/png',
+        }, {'data': [{'b64_json': tiny_png_base64()}]}))
+        with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', adapter):
+            stale = self.client.post(task_url, json=body)
+            self.assertEqual((stale.status_code, adapter.await_count), (409, 0), stale.text)
+            fresh = self.client.post(task_url, json={**body, 'base_revision': latest})
+            self.assertEqual(fresh.status_code, 202, fresh.text)
+            self.assertEqual(self.wait_for_task(fresh.json()['task_id'])['status'], 'succeeded')
+        self.assertEqual(adapter.await_count, 1)
+
+    def test_574_loop_request_must_be_bound_and_match_execution_settings(self):
+        for changes in ({'n': 2}, {'base_revision': 99}, {'run_id': 'different-marker-binding'}):
+            with self.subTest(changes=changes):
+                _, task_url, body, _ = self.setup_loop_image_submission(request_changes=changes if 'n' in changes else None)
+                adapter = AsyncMock(side_effect=AssertionError('must not submit unproven request'))
+                with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', adapter):
+                    response = self.client.post(task_url, json={**body, **changes})
+                self.assertEqual((response.status_code, adapter.await_count), (409, 0), response.text)
 
     def test_concurrent_reservations_with_the_same_key_keep_one_task_identity(self):
         project = self.store.create_project("并发幂等预留")
