@@ -499,7 +499,8 @@ def durable_project_image_result(project_id: str, canvas: Mapping[str, Any], dur
         for item in history_record.get('outputs') or []
         if isinstance(item, dict) and item.get('asset_id')
     ]
-    final_node = next(
+    detached = history_record.get('result_node_note') == '原节点已删除'
+    final_node = None if detached else next(
         (item for item in canvas.get('nodes') or [] if item.get('id') == durable.get('result_node_id')),
         None,
     )
@@ -513,6 +514,8 @@ def durable_project_image_result(project_id: str, canvas: Mapping[str, Any], dur
         'project_revision': int(canvas.get('revision') or 0),
         'result_node_id': durable.get('result_node_id') or '',
         'final_node': final_node,
+        # The browser must not fall back to attaching the response to an undone node.
+        **({'project_node_applied': True} if detached else {}),
     }
 
 

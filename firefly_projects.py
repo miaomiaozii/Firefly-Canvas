@@ -270,6 +270,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._saved_revisions: Dict[str, int] = {}
         self._project_operations: Dict[str, threading.RLock] = {}
         self._generation_written_assets: Dict[str, set] = {}
+        self._deleted_browser_image_tasks: set[tuple[str, str, str]] = set()
         self._agent_generation_tasks: dict[tuple[str, str], set[str]] = {}
         self._agent_generation_unregistered: set[tuple[str, str]] = set()
         self._agent_ops_journals = []
@@ -1101,6 +1102,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._canvases.pop(project_id, None)
                 self._histories.pop(project_id, None)
                 self._saved_revisions.pop(project_id, None)
+                self._deleted_browser_image_tasks = {key for key in self._deleted_browser_image_tasks if key[0] != project_id}
                 return {"id": project_id, "deleted_at": deleted_at, "path": str(target)}
 
     def restore_project(self, project_id: str) -> Dict[str, Any]:
@@ -2979,6 +2981,21 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             media_kind="image",
         )
 
+    def _commit_detached_image_result(self, project_id, canvas, task_id, record):
+        history = copy.deepcopy(self._histories.get(project_id, []))
+        prior = next((item for item in reversed(history)
+                      if isinstance(item, dict) and item.get("task_id") == task_id), {})
+        if prior and prior.get("status") not in {"running", "generated_pending_download", "download_failed"}:
+            raise InvalidMutation("生成任务已结束，无法写入结果")
+        merged = {**prior, **record, "result_node_note": "原节点已删除"}
+        merged["outputs"] = self._merge_generation_outputs(prior.get("outputs") or [], record.get("outputs") or [])
+        history = [item for item in history if not isinstance(item, dict) or item.get("task_id") != task_id]
+        history.append(merged)
+        self._ensure_output_occurrence_ids(canvas, history)
+        self._histories[project_id] = history[-5000:]
+        self._persist_history(project_id)
+        return self._commit_generation_canvas(project_id, canvas)
+
     def _image_result_download_owner(self, project_id, node_id, task_id, history_id, generation):
         opened = self.open_project(project_id)["canvas"]
         node = next((n for n in opened.get("nodes", []) if n.get("id") == node_id), None)
@@ -2987,13 +3004,18 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         history = next((h for h in opened.get("history", [])
                         if h.get("id") == history_id and h.get("task_id") == task_id
                         and h.get("result_node_id") == node_id), None)
+        detached = self._is_detached_image_download(project_id, node_id, task_id, history)
         if (not history or history.get("status") not in {"running", "generated_pending_download", "download_failed", "original_deleted"}
-                or (node is not None and (pending is None
+                or (node is not None and not detached and (pending is None
                     or pending.get("download_generation", history.get("download_generation")) != generation))
-                or (node is None and history.get("download_generation") != generation)
+                or ((node is None or detached) and history.get("download_generation") != generation)
                 or history.get("download_generation", generation) != generation):
             raise InvalidMutation("原节点或生成记录已失效")
         return opened, history
+
+    def _is_detached_image_download(self, project_id, node_id, task_id, history):
+        return (project_id, node_id, task_id) in self._deleted_browser_image_tasks or bool(
+            (history or {}).get("result_node_note") == "原节点已删除")
 
     def checkpoint_image_result_download(self, project_id, node_id, task_id, history, generation, download):
         project_id = _clean_project_id(project_id)
@@ -3001,7 +3023,18 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             opened = self.open_project(project_id)["canvas"]
             node = next((n for n in opened.get("nodes", []) if n.get("id") == node_id), None)
             pending = next((p for p in (node or {}).get("pendingTasks", []) if p.get("taskId") == task_id), None)
-            if node is None:
+            prior = next((h for h in opened.get("history", []) if h.get("id") == history["id"]), None)
+            detached = self._is_detached_image_download(project_id, node_id, task_id, prior)
+            if detached:
+                # First remote result after deletion may have no prior download history to claim.
+                if prior and (prior.get("status") not in {"running", "generated_pending_download", "download_failed"}
+                              or prior.get("download_generation", generation) != generation):
+                    raise InvalidMutation("原生成任务已失效")
+                if any(isinstance(h, dict) and h.get("task_id") == task_id
+                       and h.get("status") in {"cancelled", "failed", "timeout", "succeeded"}
+                       for h in opened.get("history", [])):
+                    raise InvalidMutation("原生成任务已失效")
+            elif node is None:
                 self._image_result_download_owner(project_id, node_id, task_id, history["id"], generation)
             elif pending is None or pending.get("download_generation", generation) != generation:
                 raise InvalidMutation("原生成任务已失效")
@@ -3020,6 +3053,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 records.append(prior)
             prior.update(status="generated_pending_download", download=copy.deepcopy(download),
                          download_generation=generation)
+            if detached:
+                prior["result_node_note"] = "原节点已删除"
             slots = prior.setdefault("result_download_slots", [])
             known_slots = {item["id"] for item in slots}
             slots.extend({key: item.get(key) for key in ("id", "index", "output_id")}
@@ -3095,9 +3130,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
     def publish_image_result_download(self, project_id, node_id, task_id, history_id, generation, outputs, download):
         with self._lock:
             opened, prior = self._image_result_download_owner(project_id, node_id, task_id, history_id, generation)
-            if not any(n.get("id") == node_id for n in opened["nodes"]):
+            detached = self._is_detached_image_download(project_id, node_id, task_id, prior)
+            if detached or not any(n.get("id") == node_id for n in opened["nodes"]):
                 return self._commit_history_only_result_download(project_id, opened, prior, outputs,
-                    {"download": download, "status": download["status"]})
+                    {"download": download, "status": download["status"],
+                     **({"result_node_note": "原节点已删除"} if detached else {})})
             if outputs:
                 self.complete_image_generation(project_id, node_id, outputs,
                     {**prior, "outputs": outputs, "download": download},
@@ -3148,10 +3185,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             merged = self._merge_generation_outputs(prior.get("outputs") or [], outputs)
             merged.sort(key=lambda item: item.get("output_order", 0))
             node = next((n for n in opened["nodes"] if n.get("id") == node_id), None)
-            if node is None:
-                return self._commit_history_only_result_download(project_id, opened, prior, outputs,
+            detached = self._is_detached_image_download(project_id, node_id, task_id, prior)
+            if detached or node is None:
+                result = self._commit_history_only_result_download(project_id, opened, prior, outputs,
                     {"status": "succeeded", "completed_at": history["completed_at"],
-                     "download": history.get("download"), "error": ""})
+                     "download": history.get("download"), "error": "",
+                     **({"result_node_note": "原节点已删除"} if detached else {})})
+                self._deleted_browser_image_tasks.discard((project_id, node_id, task_id))
+                return result
             # Completion media belongs only to this history; the Store preserves already-published sibling occurrences.
             media = merged
             # Queue metadata is not a replacement history: keep provenance, deletions and undo identities.
@@ -3261,6 +3302,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             canvas.pop("history", None)
             node = next((item for item in canvas.get("nodes") or [] if str(item.get("id") or "") == node_id), None)
             history = copy.deepcopy(self._histories.get(project_id, []))
+            detached_key = (project_id, node_id, clean_task_id)
+            if require_pending and detached_key in self._deleted_browser_image_tasks:
+                result = self._commit_detached_image_result(project_id, canvas, clean_task_id, clean_history)
+                self._deleted_browser_image_tasks.discard(detached_key)
+                return result
             if run_id := _generation_history_run_id(clean_history, (node or {}).get("pendingTasks") or [], clean_task_id):
                 clean_history["run_id"] = history_record["run_id"] = run_id
             replaced_prior_id = ""
@@ -3613,6 +3659,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             canvas.pop("history", None)
             nodes = canvas.setdefault("nodes", [])
             node = next((item for item in nodes if str(item.get("id") or "") == node_id), None)
+            detached_key = (project_id, node_id, task_id)
+            if (media_kind == "image" and require_pending and not append_recovered
+                    and detached_key in self._deleted_browser_image_tasks):
+                clean_history["outputs"] = clean_history.get("outputs") or clean_media
+                result = self._commit_detached_image_result(project_id, canvas, task_id, clean_history)
+                self._set_generated_media_lifecycle(project_id, generated_asset_ids, "succeeded")
+                if not partial:
+                    self._deleted_browser_image_tasks.discard(detached_key)
+                return result
             if node is not None and str(node.get("type") or "") not in {"image", NODE_TYPE_IMAGE}:
                 raise InvalidMutation("生成结果只能写入图片节点")
             if node is None and append_recovered:
@@ -3984,8 +4039,20 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             original_node_count = len(canvas.get("nodes") or [])
             canvas.pop("history", None)
             history = copy.deepcopy(self._histories.get(project_id, []))
+            deleted_browser_tasks = set()
             for mutation in items:
                 normalized = copy.deepcopy(mutation)
+                if normalized.get("op") == "remove_node":
+                    node_id = str(normalized.get("node_id") or "")
+                    owner = next((node for node in canvas.get("nodes", []) if node.get("id") == node_id), {})
+                    if owner.get("type") in {"image", NODE_TYPE_IMAGE}:
+                        # Keep the admitted callback's identity, not permission to republish onto an undone node.
+                        deleted_browser_tasks.update(
+                            (project_id, node_id, task["taskId"])
+                            for task in owner.get("pendingTasks") or []
+                            if isinstance(task, dict) and task.get("kind") == "image"
+                            and re.fullmatch(r"project_img_[0-9a-f]{32}", str(task.get("taskId") or ""))
+                        )
                 if normalized.get("op") == "set_canvas_meta" and "history" in normalized:
                     incoming_history = normalized.pop("history")
                     if not isinstance(incoming_history, list):
@@ -4082,6 +4149,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
             self._canvases[project_id] = canvas
             self._histories[project_id] = history
+            self._deleted_browser_image_tasks.update(deleted_browser_tasks)
             self._schedule_snapshot(project_id)
             synced = any(
                 str(mutation.get("op") or "") == "set_canvas_meta" for mutation in items
