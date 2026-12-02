@@ -107,6 +107,7 @@
   }
 
   function open(opts, kind, resolve) {
+    // 后开的对话框抢占：前一个按「取消」语义 settle，避免悬挂 Promise
     if (current) current.finish(current.dismissed);
     var dismissed = kind === "ask" && !opts.distinguishDismissal ? false : null;
     var background = kind === "ask" && opts.activation === "background";
@@ -220,6 +221,7 @@
       if (kind === "input") finish(input.value.trim() ? input.value : null);
       else if (mayApprove()) finish(true);
     });
+    // 一次 Escape 只关最顶层（与 smart-canvas 快捷键层的口径一致）
     document.addEventListener("keydown", onKey, true);
     card.appendChild(actions);
     actions.appendChild(cancelBtn);
