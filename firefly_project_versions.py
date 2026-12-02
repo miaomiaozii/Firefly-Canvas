@@ -286,9 +286,9 @@ class ProjectVersionsMixin:
                 canvas["project_id"] = project_id
                 canvas["project"] = project_id
                 canvas["revision"] = int(canvas.get("revision") or 0) + 1
-                removed_callbacks = self._removed_browser_image_callbacks(project_id, current, canvas)
+                detached_callbacks = self._detached_image_callbacks_on_restore(project_id, current, canvas)
                 self._canvases[project_id] = canvas
-                if not removed_callbacks:
+                if not detached_callbacks:
                     result = self.flush(project_id)
                 else:
                     # Detach from the original node only once the replacement owns the durable canvas.
@@ -297,7 +297,7 @@ class ProjectVersionsMixin:
                     def canvas_replaced():
                         nonlocal replaced
                         replaced = True
-                        self._deleted_browser_image_tasks.update(removed_callbacks)
+                        self._detached_browser_image_tasks.update(detached_callbacks)
 
                     try:
                         result = self.flush(project_id, _on_canvas_replaced=canvas_replaced)

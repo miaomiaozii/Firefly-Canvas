@@ -8,6 +8,31 @@ from app.services import result_downloads
 from tests.test_project_paid_image_recovery_543 import PaidImageHarness, paid_stub_output
 
 
+def stub_detached_result_download(harness, monkeypatch, asset_url, png, before_download=None):
+    requests = []
+    harness.poll_responses = [{'status': 'completed', 'data': [{'url': asset_url}]}]
+    real_stream = result_downloads.stream_result
+
+    def serve_asset(request):
+        requests.append((request.method, str(request.url)))
+        assert requests == [('GET', asset_url)]
+        if before_download:
+            before_download()
+        return httpx.Response(200, stream=httpx.ByteStream(png),
+                              headers={'Content-Type': 'image/png', 'Content-Length': str(len(png))})
+
+    async def stream_asset(url, destination, state, save):
+        async def resolve(candidate):
+            assert candidate == asset_url
+            return candidate, {}, {}
+
+        return await real_stream(url, destination, state, save, resolve=resolve,
+            client_factory=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(serve_asset), **kw))
+
+    monkeypatch.setattr(result_downloads, 'stream_result', stream_asset)
+    return requests
+
+
 @pytest.mark.parametrize(('edit', 'image_transport'), [
     ('delete', 'inline'), ('undo-before-result', 'inline'), ('move', 'inline'),
     ('delete', 'url'), ('undo-before-result', 'url'), ('move', 'url'),
@@ -19,29 +44,15 @@ def test_paid_image_finishes_without_recreating_its_deleted_target(tmp_path, mon
     downloading, finish_download = Event(), Event()
     png = base64.b64decode(paid_stub_output()['data'][0]['b64_json'])
     asset_url = 'https://result-assets.invalid/retained.png'
+    def hold_download():
+        downloading.set()
+        assert finish_download.wait(8), 'test never released the asset GET'
+
     asset_requests = []
     if image_transport == 'url':
-        harness.poll_responses = [{'status': 'completed', 'data': [{'url': asset_url}]}]
-        real_stream = result_downloads.stream_result
-
-        def serve_asset(request):
-            asset_requests.append((request.method, str(request.url)))
-            assert asset_requests == [('GET', asset_url)]
-            if edit == 'undo-during-download':
-                downloading.set()
-                assert finish_download.wait(8), 'test never released the asset GET'
-            return httpx.Response(200, stream=httpx.ByteStream(png),
-                                  headers={'Content-Type': 'image/png', 'Content-Length': str(len(png))})
-
-        async def stream_asset(url, destination, state, save):
-            async def resolve(candidate):
-                assert candidate == asset_url
-                return candidate, {}, {}
-
-            return await real_stream(url, destination, state, save, resolve=resolve,
-                client_factory=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(serve_asset), **kw))
-
-        monkeypatch.setattr(result_downloads, 'stream_result', stream_asset)
+        asset_requests = stub_detached_result_download(
+            harness, monkeypatch, asset_url, png, hold_download if edit == 'undo-during-download' else None,
+        )
 
     def hold_paid_result():
         polled.set()
@@ -115,14 +126,19 @@ def test_paid_image_finishes_without_recreating_its_deleted_target(tmp_path, mon
         harness.close()
 
 
-@pytest.mark.parametrize(('restore_kind', 'target_survives'), [
-    ('version', False), ('version', True), ('backup', False), ('backup', True),
+@pytest.mark.parametrize('restore_kind', ['version', 'backup'])
+@pytest.mark.parametrize(('snapshot', 'transport'), [
+    ('removed', 'inline'), ('keeps-pending', 'inline'),
+    ('without-pending', 'inline'), ('without-pending', 'url'),
 ])
-def test_canvas_restore_preserves_paid_image_when_it_removes_the_target(
-    tmp_path, monkeypatch, restore_kind, target_survives,
+def test_canvas_restore_respects_the_original_paid_image_task(
+    tmp_path, monkeypatch, restore_kind, snapshot, transport,
 ):
     harness = PaidImageHarness(tmp_path, monkeypatch)
     polled, release = Event(), Event()
+    png = base64.b64decode(paid_stub_output()['data'][0]['b64_json'])
+    asset_url = 'https://result-assets.invalid/restore.png'
+    asset_requests = stub_detached_result_download(harness, monkeypatch, asset_url, png) if transport == 'url' else []
 
     def canvas():
         response = harness.client.get(harness.endpoint)
@@ -155,24 +171,30 @@ def test_canvas_restore_preserves_paid_image_when_it_removes_the_target(
         canvas_file = harness.root / harness.project / 'canvas.json'
         deleted_snapshot = canvas_file.read_bytes()
         patch({'op': 'upsert_node', 'node': original})
+        saved = {'removed': (deleted_version, deleted_snapshot)}
+        if snapshot == 'without-pending':
+            saved[snapshot] = (save_version(), canvas_file.read_bytes())
         task_id = harness.submit(base_revision=canvas()['revision'])
         assert polled.wait(8)
         assert [method for method, _ in harness.calls] == ['POST', 'GET']
-        version = save_version() if target_survives else deleted_version
-        assert target_survives == (version != deleted_version)
+        if snapshot == 'keeps-pending':
+            saved[snapshot] = (save_version(), canvas_file.read_bytes())
+        version, snapshot_bytes = saved[snapshot]
         if restore_kind == 'version':
             response = harness.client.post(harness.endpoint + f'/versions/{version}/restore')
         else:
             backup_name = 'canvas.json.bak-3'
             # Keep the chosen flushed snapshot independent of normal backup rotation during submission.
-            canvas_file.with_name(backup_name).write_bytes(
-                canvas_file.read_bytes() if target_survives else deleted_snapshot,
-            )
+            canvas_file.with_name(backup_name).write_bytes(snapshot_bytes)
             response = harness.client.post(f'/api/canvases/{harness.project}/recovery/restore', json={
                 'file': 'canvas.json', 'backup': backup_name,
             })
         assert response.status_code == 200, response.text
-        assert any(node['id'] == 'result-node' for node in canvas()['nodes']) == target_survives
+        restored = next((node for node in canvas()['nodes'] if node['id'] == 'result-node'), None)
+        assert (restored is None) == (snapshot == 'removed')
+        assert any(item['taskId'] == task_id for item in (restored or {}).get('pendingTasks', ())) == (
+            snapshot == 'keeps-pending'
+        )
 
         release.set()
         task = harness.wait_terminal(task_id)
@@ -181,7 +203,11 @@ def test_canvas_restore_preserves_paid_image_when_it_removes_the_target(
         image = task['result']['image_items'][0]
         asset = harness.client.get(image['url'])
         assert asset.status_code == 200
-        assert asset.content == base64.b64decode(paid_stub_output()['data'][0]['b64_json'])
+        assert asset.content == png
+        assert asset_requests == ([('GET', asset_url)] if transport == 'url' else [])
+        if snapshot != 'keeps-pending':
+            assert task['result']['final_node'] is None
+            assert task['result']['project_node_applied'] is True
         harness.restart(task_id)
         durable = canvas()
         media = harness.client.get(harness.endpoint + '/media')
@@ -191,12 +217,16 @@ def test_canvas_restore_preserves_paid_image_when_it_removes_the_target(
         assert len(records) == 1 and records[0]['status'] == 'succeeded'
         assert [item['output_id'] for item in records[0]['outputs']] == [image['output_id']]
         targets = [node for node in durable['nodes'] if node['id'] == 'result-node']
-        if target_survives:
+        if snapshot == 'keeps-pending':
             assert len(targets) == 1 and targets[0]['images'][0]['asset_id'] == image['asset_id']
             assert not records[0].get('result_node_note')
         else:
-            assert not targets
-            assert records[0]['result_node_note'] == '原节点已删除'
+            if snapshot == 'removed':
+                assert not targets
+                assert records[0]['result_node_note'] == '原节点已删除'
+            else:
+                assert len(targets) == 1 and not targets[0].get('images')
+                assert records[0]['result_node_note'] == '画布已恢复到未等待此结果的版本'
             replay = harness.client.get(harness.task_url(task_id) + '?recover=0').json()
             assert replay['result']['final_node'] is None
             assert replay['result']['project_node_applied'] is True
