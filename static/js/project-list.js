@@ -46,15 +46,12 @@
   const versionsConfirmArea = document.getElementById('versionsConfirmArea');
   const versionsRestoreButton = document.getElementById('versionsRestore');
   const versionsRestoreError = document.getElementById('versionsRestoreError');
-  let versionsProjectId = null;
-  let versionsDiffVersionId = null;
-  let cleanupConfirmProjectId = null;
-  let cleanupConfirmState = null;
+  let versionsSession = null;
+  let cleanupSession = null;
   let projects = null;
   let projectRequest = 0;
   let trashRequest = 0;
   let openMenu = null;
-  let cleanupInvoker = null;
   const tr = key => window.StudioI18n?.t?.(key) || key;
   function syncDockLabels(){
     document.getElementById('projectDock').setAttribute('aria-label', tr('projectList.tools'));
@@ -75,24 +72,32 @@
     location.href = `/static/smart-canvas.html?id=${canvasId}&project=${id}&project_mode=1`;
   }
   function showCreate(){ dialog.showModal(); nameInput.focus(); }
+  function isCurrentCleanup(session){
+    return cleanupDialog.open && cleanupSession === session && cleanupDialog.dataset.projectId === session.projectId;
+  }
   async function showCleanupPreview(project){
+    // Reopening the same project still starts a different preview and confirmation.
+    const session = {projectId: project.id, confirmation: null};
+    cleanupSession = session;
+    cleanupDialog.dataset.projectId = session.projectId;
     cleanupProject.textContent = project.name;
     cleanupCount.textContent = '…';
     cleanupTotalBytes.textContent = '';
     cleanupError.textContent = '';
     cleanupConfirmError.textContent = '';
     cleanupList.replaceChildren();
-    cleanupConfirmProjectId = null;
-    cleanupConfirmState = null;
     cleanupConfirmButton.hidden = true;
+    cleanupConfirmButton.disabled = false;
+    cleanupConfirmButton.textContent = tr('projectList.cleanupConfirm');
     cleanupConfirmArea.hidden = true;
     cleanupDialog.showModal();
     try {
       const response = await fetch(
-        `/api/project-library/${encodeURIComponent(project.id)}/cleanup-preview`,
+        `/api/project-library/${encodeURIComponent(session.projectId)}/cleanup-preview`,
         {method:'GET'},
       );
       const data = await response.json().catch(() => ({}));
+      if(!isCurrentCleanup(session)) return;
       if(!response.ok) throw new Error(data.detail || tr('projectList.cleanupFailed'));
       const preview = data.preview || {};
       const candidates = Array.isArray(preview.candidates) ? preview.candidates : [];
@@ -104,8 +109,7 @@
         empty.textContent = tr('projectList.cleanupEmpty');
         cleanupList.appendChild(empty);
       } else {
-        cleanupConfirmProjectId = project.id;
-        cleanupConfirmState = {
+        session.confirmation = {
           revision: Number(preview.revision || 0),
           ownership_proof: String(preview.ownership_proof || ''),
           candidate_asset_ids: candidates.map(item => String(item.asset_id || '')),
@@ -139,18 +143,18 @@
         cleanupList.appendChild(item);
       });
     } catch(error) {
+      if(!isCurrentCleanup(session)) return;
       cleanupCount.textContent = '0';
       cleanupError.textContent = error.message || tr('projectList.cleanupFailed');
-      cleanupConfirmProjectId = null;
-      cleanupConfirmState = null;
+      session.confirmation = null;
       cleanupConfirmButton.hidden = true;
       cleanupConfirmArea.hidden = true;
     }
   }
   cleanupConfirmButton.addEventListener('click', async () => {
-    const state = cleanupConfirmState;
-    const projectId = cleanupConfirmProjectId;
-    if(!state || !projectId){
+    if(!cleanupDialog.open || cleanupConfirmButton.hidden || cleanupConfirmButton.disabled) return;
+    const session = cleanupSession;
+    if(!session?.confirmation || !isCurrentCleanup(session)){
       cleanupConfirmError.textContent = tr('projectList.cleanupRepreview');
       return;
     }
@@ -159,14 +163,15 @@
     cleanupConfirmError.textContent = '';
     try {
       const response = await fetch(
-        `/api/project-library/${encodeURIComponent(projectId)}/cleanup-execute`,
+        `/api/project-library/${encodeURIComponent(session.projectId)}/cleanup-execute`,
         {
           method:'POST',
           headers:{'Content-Type':'application/json'},
-          body: JSON.stringify(state),
+          body: JSON.stringify(session.confirmation),
         },
       );
       const data = await response.json().catch(() => ({}));
+      if(!isCurrentCleanup(session)) return;
       if(!response.ok){
         const detail = String(data.detail || '');
         const expired = detail.includes('重新预览');
@@ -179,8 +184,7 @@
       }
       const result = data.result || {};
       if(result.complete){
-        cleanupConfirmProjectId = null;
-        cleanupConfirmState = null;
+        session.confirmation = null;
         cleanupConfirmButton.hidden = true;
         cleanupConfirmArea.hidden = true;
         cleanupCount.textContent = '0';
@@ -199,10 +203,11 @@
         .replace('{count}', String(result.deleted_count || 0));
       cleanupConfirmButton.disabled = false;
     } catch(error) {
+      if(!isCurrentCleanup(session)) return;
       cleanupConfirmError.textContent = error.message || tr('projectList.cleanupConfirmFailed');
       cleanupConfirmButton.disabled = false;
     } finally {
-      if(!cleanupConfirmButton.hidden) cleanupConfirmButton.textContent = tr('projectList.cleanupConfirm');
+      if(isCurrentCleanup(session) && !cleanupConfirmButton.hidden) cleanupConfirmButton.textContent = tr('projectList.cleanupConfirm');
     }
   });
   function addProjectCover(thumb, project, inTrash){
@@ -362,10 +367,7 @@
     const cleanupButton = card.querySelector('.project-cleanup-preview');
     if(project.cleanup_preview_available){
       cleanupButton.textContent = tr('projectList.cleanupPreview');
-      cleanupButton.addEventListener('click', () => {
-        cleanupInvoker = project.id;
-        showCleanupPreview(project);
-      });
+      cleanupButton.addEventListener('click', () => showCleanupPreview(project));
     } else {
       cleanupButton.remove();
     }
@@ -529,10 +531,14 @@
   document.getElementById('cancelCreate').addEventListener('click', () => dialog.close());
   document.getElementById('closeCleanupPreview').addEventListener('click', () => cleanupDialog.close());
   cleanupDialog.addEventListener('close', () => {
-    if(cleanupInvoker && !library.hidden && document.activeElement === document.body){
-      focusCard(grid, cleanupInvoker, '.project-more', gridCreate.hidden ? search : gridCreate);
+    // Native close events are queued; a newer dialog may already be open.
+    if(cleanupDialog.open) return;
+    const session = cleanupSession;
+    cleanupSession = null;
+    delete cleanupDialog.dataset.projectId;
+    if(session && !library.hidden && document.activeElement === document.body){
+      focusCard(grid, session.projectId, '.project-more', gridCreate.hidden ? search : gridCreate);
     }
-    cleanupInvoker = null;
   });
   document.getElementById('importProject').addEventListener('click', () => importFile.click());
   function closeTrashPanel(){
@@ -623,8 +629,10 @@
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString(window.StudioI18n?.lang?.() === 'en' ? 'en-US' : 'zh-CN');
   }
+  function isCurrentVersions(session){
+    return versionsDialog.open && versionsSession === session;
+  }
   function resetVersionsDialog(project){
-    versionsProjectId = project.id;
     versionsProject.textContent = project.name;
     versionsError.textContent = '';
     versionsList.replaceChildren();
@@ -637,27 +645,33 @@
     versionsRestoreButton.hidden = true;
     versionsRestoreButton.disabled = false;
     versionsRestoreButton.textContent = tr('projectList.versionsRestoreConfirm');
-    versionsDiffVersionId = null;
   }
   function showVersions(project){
+    const session = {projectId: project.id, diff: null, listRequest: null};
+    versionsSession = session;
     resetVersionsDialog(project);
     versionsDialog.showModal();
-    loadVersionsList();
+    loadVersionsList(session);
   }
-  async function loadVersionsList(){
-    if(!versionsProjectId) return;
+  async function loadVersionsList(session){
+    if(!isCurrentVersions(session)) return;
+    const request = {};
+    session.listRequest = request;
+    const isCurrent = () => isCurrentVersions(session) && session.listRequest === request;
     versionsError.textContent = '';
     try {
-      const response = await fetch(versionsApiUrl(versionsProjectId), {method:'GET'});
+      const response = await fetch(versionsApiUrl(session.projectId), {method:'GET'});
       const data = await response.json().catch(() => ({}));
+      if(!isCurrent()) return;
       if(!response.ok) throw new Error(String(data.detail || tr('projectList.versionsFailed')));
-      renderVersionsList(Array.isArray(data.versions) ? data.versions : []);
+      renderVersionsList(session, Array.isArray(data.versions) ? data.versions : []);
     } catch(error){
+      if(!isCurrent()) return;
       versionsList.replaceChildren();
       versionsError.textContent = error.message || tr('projectList.versionsFailed');
     }
   }
-  function renderVersionsList(versions){
+  function renderVersionsList(session, versions){
     versionsList.replaceChildren();
     if(!versions.length){
       const empty = document.createElement('p');
@@ -683,44 +697,52 @@
       diffButton.type = 'button';
       diffButton.className = 'button secondary';
       diffButton.textContent = tr('projectList.versionsCompare');
-      diffButton.addEventListener('click', () => showVersionDiff(version.id, {withConfirm: false}));
+      diffButton.addEventListener('click', () => showVersionDiff(session, version.id, false));
       const restoreButton = document.createElement('button');
       restoreButton.type = 'button';
       restoreButton.className = 'button primary';
       restoreButton.textContent = tr('projectList.versionsRestore');
-      restoreButton.addEventListener('click', () => showVersionDiff(version.id, {withConfirm: true}));
+      restoreButton.addEventListener('click', () => showVersionDiff(session, version.id, true));
       actions.append(diffButton, restoreButton);
       item.append(info, actions);
       versionsList.appendChild(item);
     });
   }
-  async function showVersionDiff(versionId, {withConfirm = false} = {}){
-    if(!versionsProjectId) return;
+  function isCurrentVersionDiff(session, diff){
+    return isCurrentVersions(session) && session.diff === diff;
+  }
+  async function showVersionDiff(session, versionId, withConfirm){
+    if(!isCurrentVersions(session)) return;
+    // Compare and restore preview share the display, but only the latest intent can authorize a restore.
+    const diff = {versionId, canRestore: false};
+    session.diff = diff;
     versionsError.textContent = '';
     versionsDiff.hidden = false;
     versionsDiffSummary.textContent = '…';
     versionsDiffList.replaceChildren();
     versionsDiffMore.hidden = true;
-    if(!withConfirm){
-      versionsConfirmArea.hidden = true;
-      versionsRestoreButton.hidden = true;
-    }
-    versionsDiffVersionId = null;
+    versionsConfirmArea.hidden = true;
+    versionsRestoreError.textContent = '';
+    versionsRestoreButton.hidden = true;
+    versionsRestoreButton.disabled = false;
+    versionsRestoreButton.textContent = tr('projectList.versionsRestoreConfirm');
     try {
-      const response = await fetch(versionsApiUrl(versionsProjectId, `/${encodeURIComponent(versionId)}/diff?base=current`), {method:'GET'});
+      const response = await fetch(versionsApiUrl(session.projectId, `/${encodeURIComponent(versionId)}/diff?base=current`), {method:'GET'});
       const data = await response.json().catch(() => ({}));
+      if(!isCurrentVersionDiff(session, diff)) return;
       if(!response.ok) throw new Error(String(data.detail || tr('projectList.versionsDiffFailed')));
-      renderVersionDiff(versionId, data, withConfirm);
-    } catch(error){
-      versionsDiffSummary.textContent = error.message || tr('projectList.versionsDiffFailed');
+      renderVersionDiff(data);
       if(withConfirm){
-        versionsConfirmArea.hidden = true;
-        versionsRestoreButton.hidden = true;
+        diff.canRestore = true;
+        versionsConfirmArea.hidden = false;
+        versionsRestoreButton.hidden = false;
       }
+    } catch(error){
+      if(!isCurrentVersionDiff(session, diff)) return;
+      versionsDiffSummary.textContent = error.message || tr('projectList.versionsDiffFailed');
     }
   }
-  function renderVersionDiff(versionId, data, withConfirm){
-    versionsDiffVersionId = versionId;
+  function renderVersionDiff(data){
     const added = Array.isArray(data.added) ? data.added : [];
     const removed = Array.isArray(data.removed) ? data.removed : [];
     const changed = Array.isArray(data.changed) ? data.changed : [];
@@ -755,23 +777,20 @@
     }
     versionsDiffMore.hidden = hiddenCount === 0;
     versionsDiffMore.textContent = tr('projectList.versionsMore').replace('{count}', String(hiddenCount));
-    if(withConfirm){
-      versionsConfirmArea.hidden = false;
-      versionsRestoreButton.hidden = false;
-      versionsRestoreButton.disabled = false;
-    }
   }
   versionsRestoreButton.addEventListener('click', async () => {
-    const projectId = versionsProjectId;
-    const versionId = versionsDiffVersionId;
-    if(!projectId || !versionId) return;
+    const session = versionsSession;
+    const diff = session?.diff;
+    if(!diff?.canRestore || !isCurrentVersionDiff(session, diff) || versionsRestoreButton.hidden || versionsRestoreButton.disabled) return;
     versionsRestoreButton.disabled = true;
     versionsRestoreButton.textContent = tr('projectList.versionsRestoring');
     versionsRestoreError.textContent = '';
     try {
-      const response = await fetch(versionsApiUrl(projectId, `/${encodeURIComponent(versionId)}/restore`), {method:'POST'});
+      const response = await fetch(versionsApiUrl(session.projectId, `/${encodeURIComponent(diff.versionId)}/restore`), {method:'POST'});
       const data = await response.json().catch(() => ({}));
+      if(!isCurrentVersionDiff(session, diff)) return;
       if(!response.ok) throw new Error(String(data.detail || tr('projectList.versionsRestoreFailed')));
+      diff.canRestore = false;
       const preId = data.pre_restore_version_id;
       versionsConfirmArea.hidden = true;
       versionsRestoreButton.hidden = true;
@@ -781,11 +800,12 @@
         ? tr('projectList.versionsRestoreDone').replace('{id}', String(preId))
         : tr('projectList.versionsRestoreDoneNoPre');
       versionsDiffList.replaceChildren(done);
-      await Promise.all([loadVersionsList(), load()]);
+      await Promise.all([loadVersionsList(session), load()]);
     } catch(error){
+      if(!isCurrentVersionDiff(session, diff)) return;
       versionsRestoreError.textContent = error.message || tr('projectList.versionsRestoreFailed');
     } finally {
-      if(!versionsRestoreButton.hidden){
+      if(isCurrentVersionDiff(session, diff) && !versionsRestoreButton.hidden){
         versionsRestoreButton.disabled = false;
         versionsRestoreButton.textContent = tr('projectList.versionsRestoreConfirm');
       }
@@ -793,8 +813,11 @@
   });
   document.getElementById('closeVersions').addEventListener('click', () => versionsDialog.close());
   versionsDialog.addEventListener('close', () => {
-    if(versionsProjectId && !library.hidden && document.activeElement === document.body){
-      focusCard(grid, versionsProjectId, '.project-more', gridCreate);
+    if(versionsDialog.open) return;
+    const session = versionsSession;
+    versionsSession = null;
+    if(session && !library.hidden && document.activeElement === document.body){
+      focusCard(grid, session.projectId, '.project-more', gridCreate);
     }
   });
   refreshLibrary();
