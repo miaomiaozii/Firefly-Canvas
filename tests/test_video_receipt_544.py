@@ -64,6 +64,8 @@ def video_stub(request):
                 if not polling.is_set():
                     polling.set()
                     release.wait(15)
+                elif mode == 'manual-cancel' and sum(call[:2] == ('GET', accepted_poll) for call in calls) == 2:
+                    release.wait(15)
                 elif mode == 'redirect':
                     self.respond(302, {}, location=base + '/unconfigured-task')
                     return
@@ -419,5 +421,107 @@ def test_video_receipt_restart_repolls_only_the_original_configured_task(
         print(f'restart {variant}/{receipt_kind} status={result["status"]} provider={calls}'
               + (f' error={result["error"]}' if will_fail else ''))
         assert calls == expected
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('video_stub', ['manual-cancel'], indirect=True)
+def test_cancel_manual_video_poll_preserves_receipt_and_can_query_again(project_env, video_stub, monkeypatch):
+    async def scenario():
+        store, project_id, config, provider = project_env
+        base, calls, polling, release, _ = video_stub
+        project_url = f'/api/project-library/{project_id}'
+        poll = ('GET', POLL, 'Bearer test-key')
+        accept = [('POST', SUBMIT, MODEL), poll]
+        asset_guard = generation.ensure_public_generation_target
+
+        async def allow_stub_video(locator, label):
+            if locator == base + ASSET:
+                return locator, {}, {}
+            return await asset_guard(locator, label)
+
+        monkeypatch.setattr(generation, 'ensure_public_generation_target', allow_stub_video)
+        async with _client() as client:
+            task_url, task_id, worker = await _submit(client, project_url, monkeypatch)
+            try:
+                assert await asyncio.to_thread(polling.wait, 10), calls
+            finally:
+                worker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
+                release.set()
+            reopened = _reopen_store(store, project_id, task_id, monkeypatch)
+            try:
+                config.write_text('[]', encoding='utf-8')
+                await client.get(task_url)
+                unknown = await _task_result(client, task_url)
+                assert unknown['submission_unknown'] is True and unknown['can_recover'] is True
+                assert calls == accept
+                before = reopened.open_project(project_id)['canvas']
+                record, = [r for r in before['history'] if r['task_id'] == task_id]
+                assert record['video_poll']['provider_task']['task_id'] == TASK_ID
+                config.write_text(json.dumps([provider]), encoding='utf-8')
+                release.clear()
+                request = await client.get(task_url, params={'recover': 1})
+                assert request.json()['status'] == 'running', request.text
+                try:
+                    async with asyncio.timeout(8):
+                        while calls == accept:
+                            await asyncio.sleep(0.01)
+                    assert calls == accept + [poll]
+                    transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+                    async with httpx.AsyncClient(transport=transport, base_url=str(client.base_url), headers=client.headers) as browser:
+                        cancelled = await browser.post(task_url + '/cancel')
+                    assert cancelled.status_code == 200, cancelled.text
+                    assert cancelled.json()['status'] == 'failed'
+                    current = (await client.get(task_url)).json()
+                    assert current['status'] == 'failed' and not current.get('resuming')
+                    assert current['submission_unknown'] is True and current['can_recover'] is True
+                    assert not current.get('cancel_requested') and not current.get('cancelled_by_user')
+                    assert reopened.open_project(project_id)['canvas'] == before
+                finally:
+                    release.set()
+                assert (await client.get(task_url, params={'recover': 1})).json()['status'] == 'running'
+                final = await _task_result(client, task_url)
+                assert final['status'] == 'succeeded', final
+                item, = final['result']['video_items']
+                assert (await client.get(item['url'])).content == VIDEO
+                after = reopened.open_project(project_id)['canvas']
+                saved, = [r for r in after['history'] if r['task_id'] == task_id]
+                assert saved['id'] == record['id'] and 'video_poll' not in saved
+                assert calls == accept + [poll, poll, ('GET', ASSET, None)]
+            finally:
+                reopened.close()
+
+    asyncio.run(scenario())
+
+
+def test_cancel_live_video_without_complete_request_snapshot(project_env, video_stub, monkeypatch):
+    async def scenario():
+        store, project_id, *_ = project_env
+        _, calls, polling, release, _ = video_stub
+        async with _client() as client:
+            task_url, task_id, worker = await _submit(client, f'/api/project-library/{project_id}', monkeypatch)
+            try:
+                assert await asyncio.to_thread(polling.wait, 10), calls
+                # Model a legacy runtime entry; this does not alter the persisted task or provider reply.
+                with main.CANVAS_TASK_LOCK:
+                    main.CANVAS_TASKS[task_id].pop('request_payload')
+                transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+                async with httpx.AsyncClient(transport=transport, base_url=str(client.base_url), headers=client.headers) as browser:
+                    cancelled = await browser.post(task_url + '/cancel')
+                assert cancelled.status_code == 200, cancelled.text
+                assert cancelled.json()['status'] == 'cancelled'
+                assert not (await client.get(task_url)).json().get('cancel_requested')
+                canvas = store.open_project(project_id)['canvas']
+                saved, = [r for r in canvas['history'] if r['task_id'] == task_id]
+                assert saved['status'] == 'cancelled' and saved['result_node_id'] == 'video'
+                assert not _receipt_video_node_544(canvas, 'video').get('pendingTasks')
+                assert calls == [('POST', SUBMIT, MODEL), ('GET', POLL, 'Bearer test-key')]
+            finally:
+                release.set()
+                worker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
 
     asyncio.run(scenario())
