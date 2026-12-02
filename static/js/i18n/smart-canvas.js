@@ -556,6 +556,7 @@
         "smart.loopRunDone": { zh: "一键运行完成", en: "Chain run complete" },
         "smart.loopRunRoundsDone": { zh: "循环运行完成：{n} 轮", en: "Loop complete: {n} rounds" },
         "smart.loopParallelRoundsDone": { zh: "并发运行完成：{n} 轮", en: "Concurrent run complete: {n} rounds" },
+        "smart.loopSomeRoundsFailed": { zh: "共 {total} 轮，{n} 轮失败。第 {index} 轮：{message}", en: "{n} of {total} rounds failed. Round {index}: {message}" },
         "smart.mentionInput": { zh: "输入图", en: "Inputs" },
         "smart.mentionAssets": { zh: "素材", en: "Materials" },
         "smart.mentionEmpty": { zh: "没有可引用的图片", en: "No images available" },

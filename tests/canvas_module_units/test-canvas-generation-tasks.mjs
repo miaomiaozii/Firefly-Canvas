@@ -1117,6 +1117,33 @@ for(const statuses of [['succeeded'], ['succeeded', 'succeeded'], ['failed', 'su
     assert.equal(node.images.length, statuses.filter(status=>status === 'succeeded').length);
 });
 
+test('#574 project loop reads only the original successful receipt from the current slot', async () => {
+    const loop={id:'loop'}, root={id:'root'}, slot={id:'slot',images:[]};
+    const {ctx} = loadGenerationTasksModule({nodes:[loop,root,slot], canvasPayload:{id:'proj-1', project_id:'proj-1', format:'firefly-canvas-v1', history:[]}});
+    loadModules(ctx, ['canvas-generation-cascade.js']);
+    Object.assign(ctx, {
+        cloneSmartSettings:s=>({...s}), liveSmartNode:n=>n,
+        smartRunNeedsPrompt:()=>true, smartRunSnapshot:()=>({}),
+        cleanHistoryImages:images=>images, scheduleConnectionLayerRefresh:()=>{},
+        clearSourceBusyStateIfDownstreamDone:()=>{}, attachRunMeta:()=>{}, markSmartNodeComplete:()=>{},
+        smartRecoverableImageTask:()=>false,
+        acceptProjectGenerationRegistration:async()=>true,
+        __registered:{id:'slot',images:[],pendingTasks:[{taskId:'project_img_own'}]},
+        __completed:{id:'slot',images:[{url:'/own.png',asset_id:'own'},{url:'/other.png',asset_id:'other'}]},
+    });
+    evaluate(ctx, `runApiGeneration = async () => {
+        canvasState.nodes.splice(2,1,__registered);
+        return {taskIds:['project_img_own'], projectRevision:5};
+    }; resumeSmartPendingNode = async () => {
+        canvasState.nodes.splice(2,1,__completed);
+        return {succeeded:true, completed:[{taskId:'project_img_own', result:{result_node_id:'slot', history_record:{task_id:'project_img_own',status:'succeeded', outputs:[{asset_id:'own'}]}}}]};
+    };`);
+    const value = await globalFunction(ctx, 'runLoopRoundIntoSlot')(loop, root, slot, 1, {}, null,
+        {request:{prompt:'loop',displayPrompt:'loop',refs:[]}, runSettings:{engine:'api',apiKind:'image'}});
+    assert.deepEqual(fromContext(value), [{url:'/own.png',asset_id:'own'}]);
+    assert.deepEqual(ctx.__completed.images.map(image=>image.asset_id), ['own','other']);
+});
+
 // The loop caller must propagate the original marked failure rather than fabricate
 // a new no-output error; cancellation remains a neutral empty round.
 for(const mode of ['failure', 'recoverable', 'cancelled', 'cancelled-partial']) test(`loop slot preserves ${mode}`, async () => {
@@ -1138,8 +1165,9 @@ for(const mode of ['failure', 'recoverable', 'cancelled', 'cancelled-partial']) 
     evaluate(ctx, "settings = {engine:'api', apiKind:'image', count:1}; runApiGeneration = async () => ({taskIds:['task-1'], count:1});");
     harness.fetchResponder = () => fakeResponse({data:{status:cancelled ? 'cancelled' : 'failed',
         cancelled_by_user:cancelled, upstream_task_id:mode === 'recoverable' ? 'upstream-1' : '', error:'provider failed', result:{history_recorded:true,
-            history_record:{id:'server-history', status:cancelled ? 'cancelled' : 'failed'},
-            result_node_id:'slot', final_node:{id:'slot', images:partial ? [{url:'/partial.png'}] : [], pending:0, pendingTasks:[]}}}});
+            history_record:{id:'server-history', task_id:'task-1', status:cancelled ? 'cancelled' : 'failed',
+                outputs:partial ? [{asset_id:'partial'}] : []},
+            result_node_id:'slot', final_node:{id:'slot', images:partial ? [{url:'/partial.png',asset_id:'partial'}] : [], pending:0, pendingTasks:[]}}}});
     let settled = false;
     const promise = globalFunction(ctx, 'runLoopRoundIntoSlot')(loop, root, node, 1, {})
         .then(value=>({value}), error=>({error})).finally(()=>{settled = true;});
@@ -1147,7 +1175,7 @@ for(const mode of ['failure', 'recoverable', 'cancelled', 'cancelled-partial']) 
     assert.ok(settled);
     const result = await promise;
     assert.equal(harness.fetchLog.length, 1);
-    if(cancelled || mode === 'recoverable') assert.deepEqual(fromContext(result.value), partial ? [{url:'/partial.png'}] : []);
+    if(cancelled || mode === 'recoverable') assert.deepEqual(fromContext(result.value), partial ? [{url:'/partial.png',asset_id:'partial'}] : []);
     else {
         assert.equal(result.error?.message, 'provider failed');
         assert.equal(result.error?.smartGenerationLogged, true);

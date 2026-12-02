@@ -158,10 +158,10 @@ function loadConnectionsModule({ nodes = [], connections = [], selectedId = '', 
         return el;
     };
 
-    loadModules(ctx, ['canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'canvas-connections.js']);
+    loadModules(ctx, ['project-canvas-mutations.js', 'canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'canvas-connections.js']);
     // #392: actual serializer/media projection; ownership helpers remain the real core functions.
     evaluate(ctx, declarations('smart-canvas.js').split(/(?=^(?:async )?function )/m)
-        .filter(source => /^(?:async )?function (?:canvasForStorage|isProjectCanvasData)\(/.test(source)).join('\n'));
+        .filter(source => /^(?:async )?function (?:canvasForStorage|isProjectCanvasData|projectCanvasMutationClient)\(/.test(source)).join('\n'));
     evaluate(ctx, declarations('canvas-media-history.js').split(/(?=^(?:async )?function )/m)
         .filter(source => /^(?:async )?function (?:mediaItemForStorage|mediaReferencesForStorage)\(/.test(source)).join('\n'));
     ctx.SMART_LOG_PREVIEW_NODE_ID = '__preview__';

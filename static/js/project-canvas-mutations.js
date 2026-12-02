@@ -189,9 +189,19 @@
         return {...edge, id: entityId(edge)};
     }
 
+    function nodeForPersistence(node){
+        if(!node?.pendingTasks?.some?.(task => task && Object.hasOwn(task, 'pendingHistoryId'))) return node;
+        // Pending history links belong to the local card, not the server's task list.
+        return {...node, pendingTasks:node.pendingTasks.map(task => {
+            if(!task || !Object.hasOwn(task, 'pendingHistoryId')) return task;
+            const {pendingHistoryId, ...receipt} = task;
+            return receipt;
+        })};
+    }
+
     function snapshotFromCanvas(canvas){
         return {
-            nodes:Object.fromEntries((canvas?.nodes || []).filter(node => node?.id).map(node => [String(node.id), JSON.stringify(node)])),
+            nodes:Object.fromEntries((canvas?.nodes || []).filter(node => node?.id).map(node => [String(node.id), JSON.stringify(nodeForPersistence(node))])),
             edges:Object.fromEntries((canvas?.connections || []).map(edge => [entityId(edge), JSON.stringify(normalizeEdge(edge))])),
             meta:JSON.stringify({
                 title:canvas?.title || '',
@@ -471,6 +481,7 @@
         rebaseProjectCanvasMutations,
         rebaseProjectCanvasResponse,
         mutationsFromCanvas,
+        nodeForPersistence,
         snapshotFromCanvas,
         durableSnapshotFromCanvas,
     };

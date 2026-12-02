@@ -835,7 +835,7 @@ function canvasForStorage({preserveLegacyDockCollapsed=false, source=canvas}={})
         if(node.type === NODE_TYPE_CONVERSATION) delete node.conversationSending;
         if(node.type === NODE_TYPE_LOCAL_EDIT) delete node._leBusy;
     });
-    clean.nodes = mediaReferencesForStorage(clean.nodes || []);
+    clean.nodes = mediaReferencesForStorage(clean.nodes || []).map(projectCanvasMutationClient().nodeForPersistence);
     clean.history = mediaReferencesForStorage((clean.history || []).filter(log => log?.status !== 'pending'));
     return clean;
 }
@@ -7633,7 +7633,7 @@ function smartCanvasPendingState(){
             connections:Object.values(snapshot.edges || {}).map(value => JSON.parse(value)),
             ...JSON.parse(snapshot.meta || '{}'),
         } : canvas;
-        state = {key, server:smartCanvasDataClone(mediaReferencesForStorage(server)), journal:createSmartCanvasPendingJournal({mergeValue:projectCanvasMutationClient().mergeCanvasValue}), observed:smartCanvasPendingData(server)};
+        state = {key, server:projectCanvasServerShadow(server), journal:createSmartCanvasPendingJournal({mergeValue:projectCanvasMutationClient().mergeCanvasValue}), observed:smartCanvasPendingData(server)};
         smartCanvasPendingState.current = state;
         smartCanvasServerShadow = state.server;
     }
@@ -7663,8 +7663,13 @@ function replaySmartCanvasPending(){
 function settleSmartCanvasPendingView(){
     smartCanvasPendingState().observed = smartCanvasPendingData(canvasForStorage());
 }
-function advanceSmartCanvasShadow(serverCanvas){
+function projectCanvasServerShadow(serverCanvas){
     const server = mediaReferencesForStorage(serverCanvas);
+    if(Array.isArray(server?.nodes)) server.nodes = server.nodes.map(projectCanvasMutationClient().nodeForPersistence);
+    return server;
+}
+function advanceSmartCanvasShadow(serverCanvas){
+    const server = projectCanvasServerShadow(serverCanvas);
     smartCanvasPendingState().server = smartCanvasDataClone(server);
     smartCanvasServerShadow = smartCanvasPendingState().server;
     if(isProjectCanvasData(server)){
@@ -14644,7 +14649,7 @@ async function acceptProjectGenerationRegistration(taskResult){
         if(preserved.generationBatchApplied !== undefined) currentNode._generationBatchApplied = preserved.generationBatchApplied;
         if(preserved.runStartedAt) currentNode.runStartedAt = preserved.runStartedAt;
     }
-    persistedCoreSnapshot.nodes[String(registeredNode.id)] = JSON.stringify(registeredNode);
+    persistedCoreSnapshot.nodes[String(registeredNode.id)] = projectCanvasSnapshot({nodes:[registeredNode]}).nodes[String(registeredNode.id)];
     setProjectSaveState('saved', tr('smart.projectSaved'));
     return true;
 }
@@ -15680,10 +15685,20 @@ async function resolveWorkflowImageRequest(node, options){
         const live = liveNode(node);
         return imageReferenceInput(live, {innerHTML:options.draftHtml(live)}, options.ctx, options);
     };
+    let loopIntent;
+    if(options.loopIntent){
+        const input = JSON.parse(currentInput());
+        const live = liveNode(node);
+        loopIntent = {run_settings:live.runSettings ? settingsForStorage(live.runSettings, hasApiImageRunSettings(live)) : null,
+            prompt_html:input.prompt_html, english:input.context.english};
+    }
     const settingsAtClick = JSON.stringify(smartSettingsForNode(liveNode(node)));
     const isCurrent = () => [node, options.resultNode, options.sourceNode].filter(Boolean).every(item => canvasState.nodes.some(n => n.id === item.id))
         && JSON.stringify(smartSettingsForNode(liveNode(node))) === settingsAtClick && !options.ctx?.runState?.stopRequested;
-    return prepareGenerationRequest(currentInput, options.runSettings, isCurrent, {server:true, hold:options.hold});
+    const prepared = await prepareGenerationRequest(currentInput, options.runSettings, isCurrent, {server:true, hold:options.hold});
+    if(!loopIntent) return prepared;
+    const request = options.hold ? prepared.request : prepared;
+    return options.hold ? {...prepared, request:{...request, loopIntent}} : {...request, loopIntent};
 }
 
 function selectedGenerationMedia(refs, runSettings){

@@ -184,6 +184,8 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
     runSettings = {...runSettings, provider_id:selection.providerId, model};
     canvasCore.alignRatioToModel(runSettings);
     if(projectCanvas){
+        const resolveResultNode = runOptions.resolveResultNode;
+        if(resolveResultNode) resultNode = resolveResultNode();
         if(!resultNode?.id) throw new Error(tr('smart.projectImageMissingResult'));
         const outpaintSize = validOutpaintSize(resultNode);
         const usesExplicitResolution = apiImageUsesExplicitResolution(runSettings);
@@ -194,6 +196,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
         if(size && !parsed) throw new Error(tr('smart.imageSizeInvalid'));
         const imageRefs = imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX);
         const ownedRefs = await Promise.all(imageRefs.map(ref => canvasCore.importProjectMediaReference(ref)));
+        if(resolveResultNode) resultNode = resolveResultNode();
         const reference_asset_ids = ownedRefs.filter(Boolean).map(item => item.asset_id).filter(Boolean);
         if(reference_asset_ids.length !== imageRefs.length) throw new Error(tr('smart.refsNotInProject'));
         // #396：角色位置必须对应实际上传顺序，Agent 和浏览器共用服务端提示词格式。
@@ -217,6 +220,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             reference_asset_ids,
             media_type:'image',
             result_node_id:resultNode.id,
+            ...(runOptions.loopIntent ? {loop_intent:runOptions.loopIntent} : {}),
             angle_preset:runSettings.anglePreset || 'none',
             run_id:String(runOptions.run_id || (canvas.history || []).find(log => log.id === pendingHistoryId)?.run_id || pendingHistoryId),
             base_revision:Number(canvas.revision || 0),
@@ -235,7 +239,21 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
                 createdAt:nowMs()
             });
             canvasCore.scheduleSave();
-            if(!await flushProjectCanvasBeforeGeneration()){
+            const saved = await flushProjectCanvasBeforeGeneration();
+            if(resolveResultNode){
+                try { resultNode = resolveResultNode(); }
+                catch(error) {
+                    // This intent never reached POST; do not leave a reloadable submission behind.
+                    const live = canvasState.nodes.find(item => item.id === resultNode.id);
+                    clearSmartGenerationSubmission(resultNode, payload.idempotency_key);
+                    if((canvas?.project_id || canvas?.project || canvasCore.canvasId) === projectId){
+                        clearSmartGenerationSubmission(live, payload.idempotency_key);
+                        canvasCore.scheduleSave();
+                    }
+                    throw error;
+                }
+            }
+            if(!saved){
                 // #189：保存未确认时保留提交标记，落盘后用同一幂等键重放，避免取消或重复注册。
                 // 等待键独立于节点，因为 409 rebase 会替换节点并丢掉尚未落盘的内存标记。
                 smartPendingPersistenceKeys.add(payload.idempotency_key);
@@ -247,11 +265,20 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             // 提交标记保存于前一 revision；首次注册要用最新版本，重复请求仍按幂等键返回原任务。
             payload.base_revision = Number(canvas.revision || payload.base_revision || 0);
             if(submission) submission.requestPayload = {...payload};
-            const task = await postProjectImageTaskWithReplay(projectId, payload);
+            let task;
+            try { task = await postProjectImageTaskWithReplay(projectId, payload); }
+            catch(error){
+                if(runOptions.loopIntent && error?.smartSubmissionRejected){
+                    clearSmartGenerationSubmission(resolveResultNode(), payload.idempotency_key);
+                    canvasCore.scheduleSave();
+                }
+                throw error;
+            }
             if(task.task_id) rememberRegisteredSmartSubmission(recoveryKey);
+            if(resolveResultNode) resolveResultNode();
             const taskResult = {taskIds:[task.task_id].filter(Boolean), count, providerId:task.route?.provider_id || '', model:task.route?.model || '', route:task.route, projectRevision:task.project_revision, registeredNode:task.registered_node, pendingHistoryId, idempotencyKey:task.idempotency_key || payload.idempotency_key};
             await canvasCore.acceptProjectGenerationRegistration(taskResult);
-            const refreshedNode = canvasState.nodes.find(item => item.id === resultNode.id) || resultNode;
+            const refreshedNode = resolveResultNode ? resolveResultNode() : (canvasState.nodes.find(item => item.id === resultNode.id) || resultNode);
             refreshedNode.runStartedAt = nowMs();
             delete refreshedNode.runFinishedAt;
             delete refreshedNode.runElapsedMs;
@@ -891,9 +918,11 @@ function smartTaskSettledByServer(taskId){
 async function pollSmartCanvasTask(taskId){
     if(!taskId) throw new Error(tr('smart.errRunFailed'));
     if(activeSmartTaskPolls.has(taskId)) return activeSmartTaskPolls.get(taskId);
+    const statusUrl = projectImageTaskUrl(taskId);
     const promise = (async () => {
         for(let i = 0; i < 900; i++){
             await new Promise(resolve => setTimeout(resolve, 2000));
+            if(projectImageTaskUrl(taskId) !== statusUrl) throw new Error(tr('smart.generationInputChanged'));
             // A canvas_updated merge may have dropped the card after the server reaped it as an orphan;
             // polling on would only replay that terminal as a failure toast.
             if(smartTaskSettledByServer(taskId)){
@@ -901,10 +930,11 @@ async function pollSmartCanvasTask(taskId){
                 settled.taskSettledByServer = true;
                 throw settled;
             }
-            const task = await fetch(projectImageTaskUrl(taskId)).then(async r => {
+            const task = await fetch(statusUrl).then(async r => {
                 if(!r.ok) throw new Error(await r.text());
                 return r.json();
             });
+            if(projectImageTaskUrl(taskId) !== statusUrl) throw new Error(tr('smart.generationInputChanged'));
             applySmartTaskProgress(taskId, task.progress);
             if(task.status === 'succeeded'){
                 const result = task.result || {};
@@ -918,6 +948,7 @@ async function pollSmartCanvasTask(taskId){
                 // #237：用户主动停止（stop≠error）——后端 /cancel 端点打的标记，
                 // 与 service_shutdown 的服务端终止区分；前端据此走中性终态而非失败/重试 UI。
                 error.cancelledByUser = task.cancelled_by_user === true;
+                error.cancelledResult = cancelledResult;
                 // 服务端终态：前端必须按服务商失败处理，不能当网络错误重试
                 error.providerFailure = true;
                 if(cancelledResult?.history_recorded) error.smartGenerationLogged = true;
@@ -1024,7 +1055,7 @@ function absorbProjectGenerationResult(result, taskId=''){
     ){
         canvas.revision = revision;
         if(result.final_node?.id && persistedCoreSnapshot?.nodes){
-            persistedCoreSnapshot.nodes[String(result.final_node.id)] = JSON.stringify(result.final_node);
+            persistedCoreSnapshot.nodes[String(result.final_node.id)] = JSON.stringify(window.FireflyProjectCanvasMutations.nodeForPersistence(result.final_node));
         }
     }
     if(resultNode && result.history_record?.status === 'succeeded') resultNode._serverGenerationHistoryRecorded = true;
@@ -1075,6 +1106,12 @@ function finalizeSmartPendingTask(node, taskId, images, kind='image', completedC
 async function resumeSmartPendingNode(node, logContext={}){
     const scopedTaskIds = new Set(Array.isArray(logContext.taskIds) ? logContext.taskIds.filter(Boolean) : []);
     const tasks = smartPendingTasks(node).filter(task => !scopedTaskIds.size || scopedTaskIds.has(task.taskId));
+    if(logContext.resolveNode){
+        // A terminal broadcast can remove the pending card before the owner starts polling.
+        for(const taskId of scopedTaskIds){
+            if(!tasks.some(task => task.taskId === taskId)) tasks.push({taskId, kind:'image'});
+        }
+    }
     if(!node || !tasks.length) return;
     const logTaskResult = (task, outputs=[], error='') => {
         const pending = (canvas?.history || []).find(log => log?.status === 'pending' && smartHistoryTaskId(log) === task.taskId);
@@ -1090,14 +1127,17 @@ async function resumeSmartPendingNode(node, logContext={}){
             error
         });
     };
-    node.pending = Math.max(tasks.length, Number(node.pending || 0) || tasks.length);
-    node.running = false;
-    canvasCore.render();
+    if(!logContext.resolveNode){
+        node.pending = Math.max(tasks.length, Number(node.pending || 0) || tasks.length);
+        node.running = false;
+        canvasCore.render();
+    }
     const failures = [];
     const outcomes = await Promise.all(tasks.map(async task => {
         if(task.failed && task.recoverTaskId) return;
         try {
             const result = await pollSmartCanvasTask(task.taskId);
+            if(logContext.resolveNode) node = logContext.resolveNode();
             const resultItems = task.kind === 'video'
                 ? (result?.video_items?.length ? result.video_items : (result?.videos?.length ? result.videos : result))
                 : (result?.image_items?.length ? result.image_items : (result?.images?.length ? result.images : result));
@@ -1110,8 +1150,9 @@ async function resumeSmartPendingNode(node, logContext={}){
             }
             canvasCore.render();
             canvasCore.scheduleSave();
-            return {succeeded:true};
+            return {succeeded:true, completed:[{taskId:task.taskId, result}]};
         } catch(e) {
+            if(logContext.resolveNode) node = logContext.resolveNode();
             // The server terminal is already merged into this node; no toast, retry or second history record.
             if(e?.taskSettledByServer) return {};
             if(e && e.imageTaskRecover && e.recoverTaskId){
@@ -1161,7 +1202,7 @@ async function resumeSmartPendingNode(node, logContext={}){
                 if(taskStillPending) toast(tr('smart.taskCancelled'));
                 canvasCore.render();
                 canvasCore.scheduleSave();
-                return {cancelled:true};
+                return {cancelled:true, completed:[{taskId:task.taskId, result:e.cancelledResult}]};
             }
             // 区分服务商失败和网络问题：服务端终态失败靠 providerFailure 直接进入失败清单，
             // 不依赖错误文案匹配，也不做网络重试。
@@ -1254,7 +1295,8 @@ async function resumeSmartPendingNode(node, logContext={}){
         failure:outcomes.find(outcome => outcome?.failure)?.failure,
         cancelled:outcomes.some(outcome => outcome?.cancelled),
         recoverable:outcomes.some(outcome => outcome?.recoverable),
-        succeeded:outcomes.some(outcome => outcome?.succeeded)
+        succeeded:outcomes.some(outcome => outcome?.succeeded),
+        ...(logContext.resolveNode ? {completed:outcomes.flatMap(outcome => outcome?.completed || [])} : {})
     };
 }
 

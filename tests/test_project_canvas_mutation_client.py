@@ -100,6 +100,26 @@ console.log(JSON.stringify({{snapshot, changes}}));
         self.assertEqual(meta["history"], [{"id": "history-1", "prompt": "keep history"}])
         self.assertEqual(payload["changes"]["mutations"], [])
 
+    def test_pending_history_links_are_not_mutations_or_snapshot_fields(self):
+        script = f"""
+const {{mutationsFromCanvas, snapshotFromCanvas}} = require({json.dumps(str(MUTATION_CLIENT))});
+const tasks = [{{taskId:'project_img_a', idempotencyKey:'key-a', count:1}},
+               {{taskId:'project_img_b', idempotencyKey:'key-b', count:2}}];
+const server = {{nodes:[{{id:'slot', x:10, pendingTasks:tasks}}]}};
+const baseline = snapshotFromCanvas(server);
+const withCards = {{nodes:[{{...server.nodes[0], pendingTasks:tasks.map(task => ({{...task, pendingHistoryId:'card-' + task.taskId}}))}}]}};
+const unchanged = mutationsFromCanvas(withCards, baseline);
+const moved = mutationsFromCanvas({{nodes:[{{...withCards.nodes[0], x:20}}]}}, baseline);
+console.log(JSON.stringify({{unchanged, moved, withCards, tasks}}));
+"""
+        payload = self.run_node(script)
+        self.assertEqual(payload["unchanged"]["mutations"], [])
+        mutation, = payload["moved"]["mutations"]
+        self.assertEqual(mutation["node"]["x"], 20)
+        self.assertEqual(mutation["node"]["pendingTasks"], payload["tasks"])
+        self.assertEqual(json.loads(payload["moved"]["next"]["nodes"]["slot"])["pendingTasks"], payload["tasks"])
+        self.assertEqual(payload["withCards"]["nodes"][0]["pendingTasks"][0]["pendingHistoryId"], "card-project_img_a")
+
     def test_rebase_combines_local_node_edit_with_concurrent_server_node_update(self):
         script = f"""
 const {{rebaseProjectCanvasMutations, snapshotFromCanvas}} = require({json.dumps(str(MUTATION_CLIENT))});

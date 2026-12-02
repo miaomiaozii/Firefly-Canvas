@@ -801,8 +801,10 @@ async function runCascadeStepIntoNode(sourceNode, targetNode, inputRefs, ctx=can
 async function prepareLoopRoundRequest(loopNode, rootNode, ctx, resolveImageRequest, outputSlot, hold=false){
     const runSettings = smartLoopRoundSettings({...cloneSmartSettings(settings), ...cloneSmartSettings(canvasCore.smartSettingsForNode(rootNode) || {})}, ctx);
     // The runtime round determines its references; a saved loop's defaults do not.
+    const loopIntent = canvas?.format === 'firefly-canvas-v1' && canvasCore.isApiLikeEngine(runSettings.engine)
+        && runSettings.apiKind !== 'video';
     let request = resolveImageRequest && await resolveImageRequest(rootNode, {ctx, runSettings, resultNode:outputSlot,
-        draftHtml:promptDraftHtmlForNode, loopSourceId:loopNode.id, sourceNode:loopNode, hold});
+        draftHtml:promptDraftHtmlForNode, loopSourceId:loopNode.id, sourceNode:loopNode, hold, loopIntent});
     if(!request){
         const project = canvas;
         const assemble = () => {
@@ -827,11 +829,24 @@ async function prepareLoopRoundRequest(loopNode, rootNode, ctx, resolveImageRequ
 
 async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, ctx, resolveImageRequest=null, prepared=null){
     if(!loopNode || !rootNode || !outputSlot) return [];
-    outputSlot = canvasCore.liveSmartNode(outputSlot);
-    const edgeKey = `${rootNode.id}->${outputSlot.id}`;
-    let generationOutcome;
-    let taskHistoryOwned = false;
+    const startedProject = canvas?.format === 'firefly-canvas-v1' ? canvasCore.canvasId : null;
     const {request, runSettings} = prepared || await prepareLoopRoundRequest(loopNode, rootNode, ctx, resolveImageRequest, outputSlot);
+    const projectId = canvasCore.isApiLikeEngine(runSettings.engine) && runSettings.apiKind !== 'video' ? startedProject : null;
+    const slotId = outputSlot.id;
+    const rootId = rootNode.id;
+    const loopId = loopNode.id;
+    const resolveSlot = () => {
+        throwIfSmartCascadeStopRequested(ctx?.runState);
+        const live = canvasState.nodes.find(node => node.id === slotId);
+        if(!live || canvasCore.canvasId !== projectId || ![rootId, loopId].every(id => canvasState.nodes.some(node => node.id === id))){
+            throw smartCascadeAbortError();
+        }
+        return live;
+    };
+    const refreshSlot = () => projectId !== null ? resolveSlot() : canvasCore.liveSmartNode(outputSlot);
+    const edgeKey = `${rootId}->${slotId}`;
+    outputSlot = refreshSlot();
+    let taskHistoryOwned = false;
     const previousSettings = cloneSmartSettings(settings);
     try {
         settings = runSettings;
@@ -899,9 +914,17 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
             }
             let taskResult;
             try {
-                taskResult = await runApiGeneration(prompt, request.refs || [], runSettings, outputSlot, {run_id:runLog.run_id});
+                taskResult = await runApiGeneration(prompt, request.refs || [], runSettings, outputSlot, {
+                    run_id:runLog.run_id,
+                    ...(projectId !== null ? {resolveResultNode:resolveSlot, loopIntent:request.loopIntent} : {})
+                });
+                outputSlot = refreshSlot();
                 if(!Array.isArray(taskResult?.taskIds) || !taskResult.taskIds.length) throw new Error(tr('smart.errRunFailed'));
             } catch(submitError) {
+                if(projectId !== null){
+                    resolveSlot();
+                    if(submitError?.smartSubmissionRejected) submitError.loopRoundFailed = true;
+                }
                 const restoreArchive = () => {
                     if(!archiveRollback) return true;
                     if(canvasId !== archiveRollback.projectId){
@@ -958,28 +981,56 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
                 }
                 throw submitError;
             }
-            const taskIds = Array.isArray(taskResult?.taskIds) ? taskResult.taskIds : [];
-            outputSlot.pendingTasks = taskIds.map(taskId => ({taskId, run_id:runLog.run_id, kind:'image', count:taskResult.count || 1, providerId:taskResult.providerId, model:taskResult.model}));
-            ensureSmartPendingHistoryLogs(outputSlot, outputSlot.pendingTasks, {prompt, kind:'image', runSettings, run_id:runLog.run_id});
-            outputSlot.pending = Math.max(taskIds.length, Number(outputSlot.pending || 0) || taskIds.length);
-            outputSlot.running = false;
-            canvasCore.render();
-            if(!await acceptProjectGenerationRegistration(taskResult)){
-                canvasCore.scheduleSave();
-                await saveCanvas();
+            const taskIds = taskResult.taskIds;
+            if(projectId !== null){
+                taskHistoryOwned = true;
+                const outcome = await resumeSmartPendingNode(outputSlot, {run:runLog, runLogStart, taskIds, resolveNode:resolveSlot});
+                outputSlot = resolveSlot();
+                if(outcome?.recoverable){
+                    outputSlot.queued = false;
+                    return [];
+                }
+                const cancelled = outcome?.cancelled && !outcome.succeeded && !outcome.failure;
+                if(!outcome?.succeeded && outcome?.failure){
+                    if(outcome.failure.providerFailure) outcome.failure.loopRoundFailed = true;
+                    throw outcome.failure;
+                }
+                // A merge can replace the slot while polling. Only this receipt's assets can complete this round.
+                const ownedReceipts = (outcome?.completed || []).filter(({taskId, result}) => taskIds.includes(taskId)
+                    && result?.result_node_id === slotId && result.history_record?.task_id === taskId
+                    && result.history_record.status === (cancelled ? 'cancelled' : 'succeeded'));
+                const assetIds = new Set(ownedReceipts.flatMap(({result}) => (result.history_record.outputs || [])
+                    .map(item => item.asset_id).filter(Boolean)));
+                const ownedImages = (outputSlot.images || []).filter(item => item?.url && assetIds.has(item.asset_id));
+                if(cancelled){
+                    outputSlot.queued = false;
+                    return rememberRoundOutputs(ctx, outputSlot, ownedImages);
+                }
+                result = {urls:ownedImages, kind:'image', serverApplied:true};
+                if(!result.urls.length) throw Object.assign(new Error(tr('smart.errNoOutImages')), {loopRoundFailed:true});
+            } else {
+                outputSlot.pendingTasks = taskIds.map(taskId => ({taskId, run_id:runLog.run_id, kind:'image', count:taskResult.count || 1, providerId:taskResult.providerId, model:taskResult.model}));
+                ensureSmartPendingHistoryLogs(outputSlot, outputSlot.pendingTasks, {prompt, kind:'image', runSettings, run_id:runLog.run_id});
+                outputSlot.pending = Math.max(taskIds.length, Number(outputSlot.pending || 0) || taskIds.length);
+                outputSlot.running = false;
+                canvasCore.render();
+                if(!await acceptProjectGenerationRegistration(taskResult)){
+                    canvasCore.scheduleSave();
+                    await saveCanvas();
+                }
+                taskHistoryOwned = true;
+                const generationOutcome = await resumeSmartPendingNode(outputSlot, {run:runLog, runLogStart});
+                if(generationOutcome?.cancelled && !generationOutcome.succeeded && !generationOutcome.failure){
+                    outputSlot.queued = false;
+                    return rememberRoundOutputs(ctx, outputSlot, (outputSlot.images || []).filter(img => img?.url));
+                }
+                if(!generationOutcome?.recoverable && !(outputSlot.images || []).length && generationOutcome?.failure) throw generationOutcome.failure;
+                if(generationOutcome?.recoverable || canvasCore.smartRecoverableImageTask(outputSlot)){
+                    outputSlot.queued = false;
+                    return [];
+                }
+                result = {urls:(outputSlot.images || []).map(img => img?.url ? img : null).filter(Boolean), kind:'image'};
             }
-            taskHistoryOwned = true;
-            generationOutcome = await resumeSmartPendingNode(outputSlot, {run:runLog, runLogStart});
-            if(generationOutcome?.cancelled && !generationOutcome.succeeded && !generationOutcome.failure){
-                outputSlot.queued = false;
-                return rememberRoundOutputs(ctx, outputSlot, (outputSlot.images || []).filter(img => img?.url));
-            }
-            if(!generationOutcome?.recoverable && !(outputSlot.images || []).length && generationOutcome?.failure) throw generationOutcome.failure;
-            if(generationOutcome?.recoverable || canvasCore.smartRecoverableImageTask(outputSlot)){
-                outputSlot.queued = false;
-                return [];
-            }
-            result = {urls:(outputSlot.images || []).map(img => img?.url ? img : null).filter(Boolean), kind:'image'};
         } else {
             result = await generateUrlsForCurrentSettings(outputSlot, prompt, request.refs || [], runSettings);
         }
@@ -1004,9 +1055,9 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
             outputSlot.images = nonPreviewOutputImages(outputSlot.images);
             replaceOutputsToNodeWithHistory(outputSlot, additions, result.kind, meta, {skipShift:Boolean(ctx?.nodeId)});
         }
-        outputSlot = canvasCore.liveSmartNode(outputSlot);
+        outputSlot = refreshSlot();
         if(!result.serverApplied) canvasCore.markSmartNodeComplete(outputSlot, meta, true);
-        canvasCore.clearSourceBusyStateIfDownstreamDone(rootNode);
+        canvasCore.clearSourceBusyStateIfDownstreamDone(canvasCore.liveSmartNode(rootNode));
         if(runPath?.states) {
             runPath.states[edgeKey] = 'done';
             scheduleConnectionLayerRefresh();
@@ -1016,12 +1067,15 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
         delete outputSlot._serverGenerationHistoryRecorded;
         return rememberRoundOutputs(ctx, outputSlot, additions);
     } catch(e) {
-        outputSlot.queued = false;
-        outputSlot.pending = 0;
-        outputSlot.running = false;
+        if(!e?.smartCascadeStopped){
+            outputSlot = refreshSlot();
+            outputSlot.queued = false;
+            outputSlot.pending = 0;
+            outputSlot.running = false;
+        }
         throw e;
     } finally {
-        settings = previousSettings;
+        if(projectId === null || canvasCore.canvasId === projectId) settings = previousSettings;
     }
 }
 
@@ -1128,6 +1182,14 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
     const loopMode = loop?.mode === 'parallel' ? 'parallel' : 'serial';
     const parallelLimit = loopMode === 'parallel' && totalRounds > 1 ? smartCascadeParallelLimit(chain) : 1;
     const projectCanvas = canvas?.format === 'firefly-canvas-v1';
+    const projectId = projectCanvas ? canvasCore.canvasId : null;
+    const roundFailures = [];
+    const requireLoopTarget = (existing=null) => {
+        throwIfSmartCascadeStopRequested(runState);
+        if(!projectCanvas || !singleNodeLoopRun) return;
+        if(canvasCore.canvasId !== projectId || [tail, loop.node, existing].filter(Boolean)
+            .some(node => !canvasState.nodes.some(live => live.id === node.id))) throw smartCascadeAbortError();
+    };
     const precreateSingleSlots = !projectCanvas && singleNodeLoopRun && loopMode === 'parallel' && totalRounds > 1 && parallelLimit > 1;
     let singleLoopSlots = [];
     if(singleNodeLoopRun){
@@ -1169,8 +1231,9 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
                 const slotIndex = Math.max(0, Math.floor((loopIndex - startIndex) / batchSize));
                 const existing = options.outputTarget || singleLoopSlots[slotIndex] || loopOutputSlotForRound(tail, loop.node, loopIndex, slotIndex);
                 // A rejected round must not create or tag a placeholder; earlier rounds stand.
+                requireLoopTarget(existing);
                 const prepared = options.prepared || (projectCanvas ? await prepareLoopRoundRequest(loop.node, tail, ctx, resolveImageRequest, existing) : null);
-                throwIfSmartCascadeStopRequested(runState);
+                requireLoopTarget(existing);
                 const root = canvasCore.liveSmartNode(tail);
                 const loopNode = canvasCore.liveSmartNode(loop.node);
                 const refs = refsForDirectLoopRound(loopNode, loopIndex, endIndex);
@@ -1178,7 +1241,14 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
                 const outputTarget = tagLoopOutputSlot(canvasCore.liveSmartNode(existing) || createLoopOutputSlot(root, loopIndex, slotIndex, {loopNode, slotIndex, runState}),
                     root, loopNode, loopIndex, slotIndex);
                 singleLoopSlots[slotIndex] = outputTarget;
-                await runLoopRoundIntoSlot(loopNode, root, outputTarget, loopIndex, ctx, resolveImageRequest, prepared);
+                try {
+                    await runLoopRoundIntoSlot(loopNode, root, outputTarget, loopIndex, ctx, resolveImageRequest, prepared);
+                } catch(error){
+                    if(!error?.loopRoundFailed) throw error;
+                    roundFailures.push({index:loopIndex, message:error.message || tr('smart.errRunFailed')});
+                    runState.runPath.states[`${root.id}->${outputTarget.id}`] = 'failed';
+                    scheduleConnectionLayerRefresh();
+                }
                 return;
             }
             const producedRefs = new Map();
@@ -1272,7 +1342,8 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
                 prepared = await Promise.all(roundIndexes.map((index, offset) => prepareLoopRoundRequest(loop.node, tail,
                     roundContexts[offset], resolveImageRequest, singleLoopSlots[offset], true)));
                 await Promise.all(prepared.map(round => round.verify()));
-                throwIfSmartCascadeStopRequested(runState);
+                requireLoopTarget();
+                singleLoopSlots.forEach(requireLoopTarget);
                 if(!prepared.every(round => round.isVerified())) throw new Error(tr('smart.generationInputChanged'));
                 const root = canvasCore.liveSmartNode(tail);
                 const loopNode = canvasCore.liveSmartNode(loop.node);
@@ -1283,9 +1354,18 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
                 });
                 canvasCore.render();
             }
-            await runSmartCascadeRoundsWithLimit(roundIndexes, parallelLimit, (loopIndex, roundOffset) => runRound(loopIndex, {
-                outputTarget:singleLoopSlots[roundOffset] || null, ctx:roundContexts[roundOffset], prepared:prepared[roundOffset]
-            }), runState);
+            let fatalError;
+            await runSmartCascadeRoundsWithLimit(roundIndexes, parallelLimit, async (loopIndex, roundOffset) => {
+                try {
+                    await runRound(loopIndex, {outputTarget:singleLoopSlots[roundOffset] || null,
+                        ctx:roundContexts[roundOffset], prepared:prepared[roundOffset]});
+                } catch(error){
+                    if(!projectCanvas || !singleNodeLoopRun) throw error;
+                    fatalError ??= error;
+                    runState.stopRequested = true;
+                }
+            }, runState);
+            if(fatalError) throw fatalError;
         } else {
             for(const loopIndex of roundIndexes){
                 throwIfSmartCascadeStopRequested(runState);
@@ -1303,22 +1383,29 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
         settings = originalSettings;
         canvasCore.promptInput.innerHTML = originalPromptHtml;
         canvasCore.scheduleSave();
-        toast(totalRounds > 1
+        toast(roundFailures.length
+            ? canvasCore.trf('smart.loopSomeRoundsFailed', {n:roundFailures.length, total:totalRounds,
+                index:roundFailures[0].index, message:roundFailures[0].message.slice(0, 100)})
+            : totalRounds > 1
             ? canvasCore.trf(loopMode === 'parallel' ? 'smart.loopParallelRoundsDone' : 'smart.loopRunRoundsDone', {n:totalRounds})
             : tr('smart.loopRunDone'));
     } catch(e) {
-        if(parallelLimit === 1) canvasCore.smartLoopContext = null;
-        canvasState.selectedId = originalSelected;
-        settings = originalSettings;
-        canvasCore.promptInput.innerHTML = originalPromptHtml;
-        toast(e?.smartCascadeStopped ? tr('smart.oneClickStopped') : (e.message || tr('smart.errRunFailed')).slice(0, 160));
+        if(parallelLimit === 1 && canvasCore.smartLoopContext?.runState === runState) canvasCore.smartLoopContext = null;
+        if(!projectCanvas || canvasCore.canvasId === projectId){
+            canvasState.selectedId = originalSelected;
+            settings = originalSettings;
+            canvasCore.promptInput.innerHTML = originalPromptHtml;
+            toast(e?.smartCascadeStopped ? tr('smart.oneClickStopped') : (e.message || tr('smart.errRunFailed')).slice(0, 160));
+        }
     } finally {
-        canvasCore.smartCascadeRuns.delete(runKey);
-        smartCascadeSilentSelection = false;
-        syncRunButtonState();
-        if(directLoopTargetRun) finishLoopTargetPreviewState(tail);
-        canvasCore.scheduleSave();
-        canvasCore.render();
+        if(canvasCore.smartCascadeRuns.get(runKey) === runState) canvasCore.smartCascadeRuns.delete(runKey);
+        if(!projectCanvas || canvasCore.canvasId === projectId){
+            smartCascadeSilentSelection = false;
+            syncRunButtonState();
+            if(directLoopTargetRun) finishLoopTargetPreviewState(tail);
+            canvasCore.scheduleSave();
+            canvasCore.render();
+        }
     }
 }
 
