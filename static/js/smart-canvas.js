@@ -5306,7 +5306,8 @@ function syncRunButtonState(node=selectedNode()){
     const runSettings = runnable ? smartSettingsForNode(node) : null;
     const selectionError = runnable ? imageGenerationSelectionError(runSettings) : '';
     const missingPrompt = runnable && !buildPromptRequestForNode(node, null).prompt.trim() && smartRunNeedsPrompt(runSettings);
-    const flightLocked = smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node);
+    const projectVideo = canvas?.format === 'firefly-canvas-v1' && runSettings?.apiKind === 'video' && isApiLikeEngine(runSettings.engine);
+    const flightLocked = !projectVideo && smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node);
     runBtn.disabled = !runnable || flightLocked || smartCascadeIsLoopRunning(node?.id) || missingPrompt || Boolean(selectionError);
     if(selectionError || missingPrompt) runBtn.title = selectionError || tr('smart.toastNeedPrompt');
     else runBtn.removeAttribute('title');
@@ -7358,16 +7359,6 @@ registerSmartPendingActionPersister(async (entry) => {
 registerSmartPendingActionRebuilder('conversation', () => () => {});
 registerSmartPendingActionRebuilder('photoshop', (entry, live) => (target) => psSendRoundTrip(target, (entry.payload || {}).assetId, (entry.payload || {}).projectId));
 registerSmartPendingActionRebuilder('local-edit', (entry, live) => (target) => submitLocalEditRequest(target, entry.payload?.originalAssetId));
-// #197: shared video-result apply, used by BOTH pending-action replay paths:
-// - in-session closure (canvas-generation-tasks.js, runApiVideoGeneration's gate branch)
-// - this reload-time rebuilder right below.
-// Mirrors the main video success path in the run handler below (the taskIds branch after
-// runApiVideoGeneration): a video request is only "landed" once its taskIds are on the
-// node, which is what lets resumeSmartPendingNode re-attach to the running task. The
-// in-session path called a bare `applyApiVideoGenerationResult` that was never defined
-// anywhere, so after a reload the video rebuilder (and the in-session closure) threw
-// "applyApiVideoGenerationResult is not defined" and the pending mark was never drained
-// (#197 video/refresh + video/refresh-sent red).
 function applyApiVideoGenerationResult(node, videoResult, prompt, pendingHistoryId=''){
     const taskIds = (Array.isArray(videoResult?.taskIds) ? videoResult.taskIds : []).filter(Boolean);
     if(!taskIds.length) throw new Error(tr('smart.errRunFailed'));
@@ -7380,20 +7371,45 @@ function applyApiVideoGenerationResult(node, videoResult, prompt, pendingHistory
     render();
     return taskIds;
 }
-registerSmartPendingActionRebuilder('video', (entry, live) => async (target) => {
-    const payload = entry.payload || {};
-    const freshNode = canvasState.nodes.find(n => n.id === target.id) || target;
-    const videoResult = await runApiVideoGeneration(payload.prompt, payload.refs, payload.runSettings, freshNode);
-    const taskIds = applyApiVideoGenerationResult(freshNode, videoResult, payload.prompt);
-    if(!await acceptProjectGenerationRegistration(videoResult)){
-        scheduleSave();
-        await saveCanvas();
+async function resumeSavedProjectVideo(node, payload, options={}){
+    const projectId = payload.projectId || canvasId;
+    const current = () => canvasId === projectId && canvasState.nodes.some(item => item.id === node.id);
+    if(!current()) return false;
+    const key = JSON.stringify([projectId, node.id]);
+    resumeSavedProjectVideo.inFlight ??= new Set();
+    if(resumeSavedProjectVideo.inFlight.has(key)) return false;
+    resumeSavedProjectVideo.inFlight.add(key);
+    const confirmCharge = async receipt => current() && await askProjectVideoCharge(node.id, receipt) && current();
+    try {
+        const result = await runApiVideoGeneration(payload.prompt, payload.refs, payload.runSettings, liveNode(node), {
+            run_id:payload.run_id, idempotency_key:payload.idempotency_key, confirmCharge, ...options
+        });
+        if(!current()) return false;
+        if(['succeeded', 'failed', 'cancelled'].includes(result.status)){
+            await mergeReloadCanvasNow(projectId);
+            return true;
+        }
+        const freshNode = liveNode(node);
+        const taskIds = applyApiVideoGenerationResult(freshNode, result, payload.prompt);
+        if(!await acceptProjectGenerationRegistration(result)) await mergeReloadCanvasNow(projectId);
+        if(current()) void resumeSmartPendingNode(liveNode(node), {taskIds}).catch(error => {
+            // #348: The registered task remains in history and can resume after reload.
+            console.warn('[smart-canvas] 视频状态查询失败', error);
+        });
+        return true;
+    } catch(error){
+        if(!error?.smartVideoNotSubmitted && !error?.smartSavePendingResume && options.replaying) throw error;
+        if(current() && !error?.smartSavePendingResume && error?.message) toast(error.message.slice(0, 160));
+        return false;
+    } finally {
+        resumeSavedProjectVideo.inFlight.delete(key);
     }
-    if(taskIds.length) void resumeSmartPendingNode(freshNode, {taskIds}).catch(error => {
-        // #348: fire-and-forget 完成跟踪；resumeSmartPendingNode 内部已按任务自行处理失败。
-        console.warn('[smart-canvas] 视频 pending 节点恢复失败', error);
-    });
-});
+}
+registerSmartPendingActionRebuilder('video', entry => target => resumeSavedProjectVideo(target, {
+    ...entry.payload,
+    idempotency_key:entry.payload?.idempotency_key || `video:${entry.actionId}`,
+    run_id:entry.payload?.run_id || entry.actionId
+}, {replaying:true}));
 // #377：项目在另一个标签页被删了，这个页面还在按防抖/周期往一个不存在的 project_id 打 PATCH——
 // 旧 access 日志里这样刷了 15,183 次 404（三个项目各约 5,000 次）。收到一次 404 就认了：
 // 项目没了，停掉自动保存（当前画布留在内存里不静默丢），并给用户导出与返回的出口。
@@ -9946,6 +9962,109 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
     const h = layout.batchThumbHeight || BATCH_THUMB.HEIGHT;
     return `<div class="pending-batch-stack"><div class="loading-skeleton generation-placeholder-grid" style="grid-template-columns:repeat(${cols}, ${w}px);grid-template-rows:repeat(${rows}, ${h}px);gap:${layout.batchGap ?? BATCH_THUMB.GAP}px;width:100%;box-sizing:border-box;justify-content:center;align-content:center">${cells}</div>${statusbar}</div>`;
 }
+const projectVideoQueries = new Map();
+
+function projectVideoFailure(nodeId, {ignoreUnsent=false}={}){
+    if(canvas?.format !== 'firefly-canvas-v1') return null;
+    let latest = null;
+    for(const row of canvas.history || []){
+        if(row?.type !== 'online-video' || row.result_node_id !== nodeId || (ignoreUnsent && row.code === 'video_registration_unsent')) continue;
+        const at = record => Number(record.completed_at || record.created_at || record.createdAt || 0);
+        if(!latest || at(row) > at(latest)) latest = row;
+    }
+    return latest;
+}
+
+async function askProjectVideoCharge(nodeId, receipt){
+    const dialog = document.getElementById('projectVideoChargeDialog');
+    if(!dialog || dialog.open) return false;
+    const projectId = canvasId;
+    const recover = dialog.querySelector('[value="recover"]');
+    recover.disabled = receipt.can_recover !== true || !String(receipt.task_id || '').startsWith('project_vid_');
+    recover.title = recover.disabled ? tr('smart.projectVideoNoReceipt') : '';
+    dialog.returnValue = 'stay';
+    const closed = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), {once:true}));
+    dialog.showModal();
+    const choice = await closed;
+    if(canvasId !== projectId || !canvasState.nodes.some(node => node.id === nodeId)) return false;
+    if(choice === 'recover' && !recover.disabled) void recoverProjectVideo(nodeId, receipt.task_id);
+    return choice === 'submit';
+}
+
+function projectVideoFailureHtml(node, receipt){
+    const query = projectVideoQueries.get(projectImageTaskUrl(receipt.task_id));
+    const label = receipt.code === 'video_registration_unsent' ? tr('smart.projectVideoUnsent')
+        : query ? tr('smart.projectVideoRetrieving') : receipt.error || tr('smart.generationFailed');
+    const action = query ? 'cancel' : 'retrieve';
+    const button = receipt.can_recover === true && String(receipt.task_id || '').startsWith('project_vid_')
+        ? `<button type="button" class="generation-failed-url" data-project-video-receipt="${escapeAttr(receipt.task_id)}" data-project-video-action="${action}" ${query && (!query.admitted || query.stopping) ? 'disabled' : ''}>${escapeHtml(tr(query ? 'smart.projectVideoCancelQuery' : 'smart.projectVideoRetrieve'))}</button>` : '';
+    const retry = receipt.code === 'video_registration_unsent'
+        ? `<button type="button" class="generation-failed-retry" data-project-video-retry="${escapeAttr(node.id)}">${escapeHtml(tr('smart.regenerate'))}</button>` : '';
+    const overlay = smartNodeHasDisplayResult(node) || node.pending;
+    return `<div class="project-video-receipt${overlay ? ' project-video-receipt-overlay' : ''}"><span role="status">${escapeHtml(label)}</span>${button}${retry}</div>`;
+}
+
+async function readProjectVideoQuery(url, method='GET'){
+    const response = await fetch(url, {method, signal:AbortSignal.timeout(15000)});
+    const task = await response.json();
+    if(!response.ok) throw new Error(apiErrorMessage(task, tr('smart.queryFailed')));
+    return task;
+}
+
+async function recoverProjectVideo(nodeId, taskId){
+    if(canvas?.format !== 'firefly-canvas-v1' || !String(taskId || '').startsWith('project_vid_')) return;
+    const projectId = canvasId;
+    const url = projectImageTaskUrl(taskId);
+    if(projectVideoQueries.has(url)) return;
+    const state = {admitted:false, stopping:false};
+    const current = () => canvasId === projectId && projectVideoQueries.get(url) === state
+        && canvasState.nodes.some(node => node.id === nodeId);
+    projectVideoQueries.set(url, state);
+    render();
+    try {
+        let task = await readProjectVideoQuery(`${url}?recover=1`);
+        while(current() && !state.stopping && task.task_id === taskId && task.status === 'running' && task.resuming === true){
+            // Only an admitted manual lookup may use /cancel; it must never stop a new paid task.
+            if(!state.admitted){ state.admitted = task.can_recover === true; render(); }
+            await sleep(1000);
+            if(!current() || state.stopping) return;
+            task = await readProjectVideoQuery(url);
+        }
+        if(current() && !state.stopping){
+            await mergeReloadCanvasNow(projectId);
+            if(current() && task.status === 'failed') toast((task.error || tr('smart.queryFailed')).slice(0, 160));
+        }
+    } catch(error){
+        if(current() && !state.stopping) toast(error?.message || tr('smart.queryFailed'));
+    } finally {
+        const visible = current();
+        if(!state.stopping && projectVideoQueries.get(url) === state){
+            projectVideoQueries.delete(url);
+            if(visible) render();
+        }
+    }
+}
+
+async function cancelProjectVideoRecovery(taskId){
+    const projectId = canvasId;
+    const url = projectImageTaskUrl(taskId);
+    const state = projectVideoQueries.get(url);
+    if(!state?.admitted || state.stopping) return;
+    state.stopping = true;
+    render();
+    try {
+        await readProjectVideoQuery(`${url}/cancel`, 'POST');
+    } catch(error){
+        if(canvasId === projectId) toast(error?.message || tr('smart.queryFailed'));
+    } finally {
+        projectVideoQueries.delete(url);
+        if(canvasId === projectId){
+            await mergeReloadCanvasNow(projectId);
+            if(canvasId === projectId) render();
+        }
+    }
+}
+
 function nodeBodyHtml(node, layout, recoveries=[]){
     if(isSmartAgentTaskNode(node)) return agentTaskNodeBodyHtml(node);
     if(node.type === NODE_TYPE_GROUP) return smartGroupBodyHtml(node);
@@ -9955,7 +10074,10 @@ function nodeBodyHtml(node, layout, recoveries=[]){
     if(node.type === NODE_TYPE_LOOP) return smartLoopBodyHtml(node);
     if(node.type === NODE_TYPE_LOCAL_EDIT) return localEditBodyHtml(node);
     const imgs = (node.images || []).map(imageForDisplay);
-    const recoveryOverlay = recoveries.length ? projectImageRecoveryActionsHtml(node, recoveries, true) : '';
+    const videoFailure = projectVideoFailure(node.id);
+    const videoCard = videoFailure?.status === 'failed' ? projectVideoFailureHtml(node, videoFailure) : '';
+    const recoveryOverlay = videoCard + (recoveries.length ? projectImageRecoveryActionsHtml(node, recoveries, true) : '');
+    if(videoCard && !imgs.length && !node.pending) return recoveryOverlay;
     const retrievalBody = window.canvasResultRetrieval?.nodeHtml(node, layout, (source, index, style) => {
         const img = imageForDisplay(source);
         return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
@@ -12245,6 +12367,20 @@ function bindNodeEvents(){
         el.querySelectorAll('[data-image-recovery-list]').forEach(list => {
             list.addEventListener('mousedown', event => event.stopPropagation());
             list.addEventListener('click', event => event.stopPropagation());
+        });
+        el.querySelector('[data-project-video-retry]')?.addEventListener('click', event => {
+            event.stopPropagation();
+            if(selectedNode()?.id !== id) focusAndSelectNode(id);
+            if(selectedNode()?.id === id) void runGeneration();
+        });
+        el.querySelectorAll('[data-project-video-receipt]').forEach(btn => {
+            btn.addEventListener('mousedown', event => event.stopPropagation());
+            btn.addEventListener('click', event => {
+                event.stopPropagation();
+                const taskId = btn.dataset.projectVideoReceipt;
+                if(btn.dataset.projectVideoAction === 'cancel') void cancelProjectVideoRecovery(taskId);
+                else void recoverProjectVideo(id, taskId);
+            });
         });
         el.querySelectorAll('[data-image-task-query]').forEach(btn => {
             btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
@@ -15688,13 +15824,24 @@ async function prepareGenerationRequest(read, runSettings, isCurrent, {server=fa
 
 async function runGeneration(){
     let node = selectedNode();
-    if(!node || isSmartLayoutFrame(node) || (smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node))) return;
+    if(!node || isSmartLayoutFrame(node)) return;
     const runSettings = smartSettingsForNode(node);
+    const projectVideo = canvas?.format === 'firefly-canvas-v1' && runSettings.apiKind === 'video' && isApiLikeEngine(runSettings.engine);
+    if((projectVideo && smartPendingTasks(node).some(task => task.kind === 'video'))
+        || (smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node))){
+        if(projectVideo) toast(tr('smart.projectVideoAlreadyRunning'));
+        return;
+    }
     const selectionError = imageGenerationSelectionError(runSettings);
     if(selectionError){ toast(selectionError); return; }
     runGeneration.preparing ??= new Set();
     const key = JSON.stringify([canvas.project_id || canvas.project || canvasId, node.id]);
-    if(runGeneration.preparing.has(key)) return;
+    if(runGeneration.preparing.has(key) || (projectVideo && (resumeSavedProjectVideo.inFlight?.has(key)
+        || hasSmartPendingActionResume('video', node.id)
+        || node.pendingActionResumes?.some(record => record?.kind === 'video')))){
+        if(projectVideo) toast(tr('smart.projectVideoAlreadyRunning'));
+        return;
+    }
     runGeneration.preparing.add(key);
     let request;
     const settingsAtClick = JSON.stringify(runSettings);
@@ -15702,9 +15849,37 @@ async function runGeneration(){
     const read = server ? () => imageReferenceInput(liveNode(node), promptInput, smartLoopContext)
         : () => buildPromptRequest(liveNode(node), null, true, smartLoopContext);
     // 异步读取期间图、编辑器或项目可能切换，不能把结果写入另一份状态。
-    const isCurrent = () => selectedNode()?.id === node.id && JSON.stringify(smartSettingsForNode(selectedNode())) === settingsAtClick;
+    const projectAtClick = canvas.project_id || canvas.project || canvasId;
+    const isCurrent = () => (canvas.project_id || canvas.project || canvasId) === projectAtClick
+        && selectedNode()?.id === node.id && JSON.stringify(smartSettingsForNode(selectedNode())) === settingsAtClick;
     try {
         request = await prepareGenerationRequest(read, runSettings, isCurrent, {server});
+        if(projectVideo && !isSmartGroupNode(node)){
+            const prompt = request.prompt.trim();
+            if(!prompt && smartRunNeedsPrompt(runSettings)){
+                toast(tr('smart.toastNeedPrompt'));
+                return;
+            }
+            const target = liveNode(node);
+            if(smartNodeInFlight(target) || smartPendingTasks(target).some(task => task.kind === 'video')){
+                toast(tr('smart.projectVideoAlreadyRunning'));
+                return;
+            }
+            const expected = generationRequestFingerprint(read());
+            const stillSame = () => isCurrent() && generationRequestFingerprint(read()) === expected;
+            const confirmCharge = async receipt => stillSame() && await askProjectVideoCharge(node.id, receipt) && stillSame();
+            const previous = projectVideoFailure(node.id, {ignoreUnsent:true});
+            const warned = previous?.submission_unknown === true;
+            if(warned && !await confirmCharge(previous)) return;
+            const registered = await resumeSavedProjectVideo(liveNode(node), {prompt, refs:request.refs, runSettings}, {
+                acknowledged:warned, confirmCharge, canSubmit:stillSame
+            });
+            if(registered && stillSame()){
+                rememberRecentSmartSettings(runSettings, liveNode(node));
+                clearPromptInput({preserveDraft:true});
+            }
+            return;
+        }
     } catch(error){
         toast(error?.message || tr('smart.errRunFailed'));
         return;
@@ -15828,7 +16003,10 @@ async function runGeneration(){
     render();
     try {
         if(isApiLikeEngine(settings.engine) && settings.apiKind === 'video'){
-            const videoResult = await runApiVideoGeneration(prompt, refs, settings, pendingNode, {run_id:runLog.run_id});
+            const videoResult = await runApiVideoGeneration(prompt, refs, settings, pendingNode, {
+                run_id:runLog.run_id,
+                confirmCharge:receipt => askProjectVideoCharge(pendingNode.id, receipt)
+            });
             if(Array.isArray(videoResult?.taskIds)){
                 const taskIds = videoResult.taskIds.filter(Boolean);
                 if(!taskIds.length) throw new Error(tr('smart.errRunFailed'));
@@ -18188,6 +18366,7 @@ document.addEventListener('click', event => {
     if(!event.target.closest('.prompt-template-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('#composerTemplateBtn')) closePromptTemplatePanel();
 });
 document.addEventListener('keydown', event => {
+    if(event.target.closest?.('#projectVideoChargeDialog')) return;
     if(document.querySelector('#smartHistoryLightbox.open') && !event.altKey && !event.ctrlKey && !event.metaKey){
         if(event.key === 'ArrowLeft'){
             event.preventDefault();

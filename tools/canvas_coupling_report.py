@@ -280,6 +280,7 @@ CATEGORY_BY_NAME = {
     "rememberRecentSmartSettings": "hub",  # settings 服务：记录最近智能设置
     "smartCascadeIsLoopRunning": "hub",  # 级联查询：loopId 是否在跑
     "applyApiVideoGenerationResult": "hub",  # run 服务：视频结果落到节点（调 render）
+    "resumeSavedProjectVideo": "hub",  # #544: resume the saved intent without persisting charge consent.
     "rhActiveFields": "hub",  # RunningHub 查询：激活字段（读 settings）
     "promptNodeUpstreamPromptText": "hub",  # 节点查询：上游 prompt 文本（读 smartLoopContext）
     "manualSmartVideoLink": "hub",  # settings 查询：手动 temp-sh 视频链接

@@ -748,6 +748,16 @@
         <div id="toast" class="toast" role="status"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
     </div>
+    <!-- Keep the charge dialog outside the canvas shell so its buttons cannot deselect the run target. -->
+    <dialog id="projectVideoChargeDialog" class="smart-chat-dock-help" aria-labelledby="projectVideoChargeTitle" aria-describedby="projectVideoChargeText">
+        <h2 id="projectVideoChargeTitle" data-i18n="smart.projectVideoChargeTitle">上一个视频的结果不明</h2>
+        <p id="projectVideoChargeText" data-i18n="smart.projectVideoChargeText">上一个视频可能已扣费。继续会再次提交，可能再次扣费。</p>
+        <form method="dialog">
+            <button type="submit" value="stay" autofocus data-i18n="common.cancel">取消</button>
+            <button type="submit" value="recover" data-i18n="smart.projectVideoRecoverFirst">先取回原任务</button>
+            <button type="submit" value="submit" data-i18n="smart.projectVideoChargeContinue">继续提交</button>
+        </form>
+    </dialog>
     <script src="/static/js/outpaint-ratios.js?v=20261119.001800"></script>
     <div id="smartRecoveryModal" class="smart-recovery-modal" role="dialog" aria-modal="true" aria-labelledby="smartRecoveryTitle" aria-hidden="true">
         <div class="smart-recovery-panel" role="document">

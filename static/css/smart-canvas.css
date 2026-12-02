@@ -665,6 +665,8 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .generation-failed-retry,.generation-failed-url { display:inline-flex; align-items:center; gap:6px; margin-top:4px; padding:6px 14px; border-radius:8px; border:1px solid var(--line); background:var(--accent); color:var(--accent-text); font-size:12px; cursor:pointer; }
 .generation-failed-retry:hover,.generation-failed-url:hover { filter:brightness(1.08); }
 .generation-failed-retry:disabled,.generation-failed-url:disabled { opacity:.55; cursor:default; }
+.project-video-receipt { display:grid; justify-items:start; gap:4px; max-width:100%; padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--text); font-size:12px; overflow-wrap:anywhere; }
+.project-video-receipt-overlay { position:absolute; top:8px; left:8px; z-index:8; max-width:calc(100% - 16px); }
 @keyframes shimmer { 0% { background-position:200% 0; } 100% { background-position:-200% 0; } }
 .generation-placeholder { position:relative; display:grid; place-items:center; overflow:hidden; isolation:isolate; box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent); }
 .generation-placeholder::after { content:""; position:absolute; inset:-35%; z-index:0; background:radial-gradient(circle, color-mix(in srgb, var(--accent) 18%, transparent) 0%, transparent 66%); animation:generation-placeholder-breathe 1.8s ease-in-out infinite; }

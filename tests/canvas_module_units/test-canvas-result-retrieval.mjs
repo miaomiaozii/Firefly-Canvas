@@ -86,7 +86,8 @@ test('partial success updates batch count without covering unavailable sibling',
 
 test('actual node body renderer prioritizes retrieval over failed generation actions and preserves 192×144 gap12',async()=>{
     const {ctx,api}=await setup(dto({items:dto().items.map(i=>({...i,status:'failed',can_retrieve:true,output_id:null}))}));
-    for(const name of ['nodeBodyHtml']) {const start=source.indexOf(`function ${name}(`); evaluate(ctx,source.slice(start,source.indexOf('\n}',start)+2));}
+    for(const name of ['projectVideoFailure','nodeBodyHtml']) {const start=source.indexOf(`function ${name}(`); evaluate(ctx,source.slice(start,source.indexOf('\n}',start)+2));}
+    evaluate(ctx,'canvas={history:[{type:"online-image",result_node_id:"n",status:"failed"}],format:"firefly-canvas-v1"}');
     Object.assign(ctx,{isSmartAgentTaskNode:()=>false,isSmartConversationNode:()=>false,isSmartAgentNode:()=>false,imageForDisplay:x=>x});
     const node={id:'n',type:'smart-image',images:[],pendingTasks:[{taskId:'t',download:{history_id:'h'}}],failedGenerationTasks:[{error:'failed'}]};
     const before=JSON.stringify(node);

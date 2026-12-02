@@ -105,6 +105,50 @@ function loadHostFunctions(ctx, source, names){
     }
 }
 
+test('#544 video transport replays the same unacknowledged intent after a lost response', async () => {
+    const {ctx, harness} = loadGenerationTasksModule();
+    ctx.sleep = async () => {};
+    const bodies = [];
+    harness.fetchResponder = (_url, options) => {
+        bodies.push(JSON.parse(options.body));
+        if(bodies.length === 1) throw new Error('response lost');
+        return fakeResponse({data:{task_id:'project_vid_existing', status:'running'}});
+    };
+    const result = await globalFunction(ctx, 'postProjectVideoTask')('proj-1', {idempotency_key:'same-intent'});
+    assert.equal(result.task_id, 'project_vid_existing');
+    assert.deepEqual(bodies, [{idempotency_key:'same-intent'}, {idempotency_key:'same-intent'}]);
+});
+
+for(const choice of [false, true]) test(`#544 unknown submission acknowledgement: ${choice}`, async () => {
+    const {ctx, harness} = loadGenerationTasksModule();
+    const bodies = [];
+    const confirms = [];
+    const detail = {code:'video_submission_unknown', task_id:'project_vid_original', can_recover:true};
+    harness.fetchResponder = (_url, options) => {
+        bodies.push(JSON.parse(options.body));
+        return bodies.length === 1 ? fakeResponse({ok:false,status:409,data:{detail}})
+            : fakeResponse({data:{task_id:'project_vid_new', status:'queued'}});
+    };
+    const run = globalFunction(ctx, 'postProjectVideoTask')('proj-1', {idempotency_key:'same-intent'}, {
+        confirmCharge:async receipt => { confirms.push(receipt); return choice; }
+    });
+    if(choice) assert.equal((await run).task_id, 'project_vid_new');
+    else await assert.rejects(run, error => error.smartVideoNotSubmitted === true);
+    assert.deepEqual(confirms, [detail]);
+    assert.deepEqual(bodies, choice ? [{idempotency_key:'same-intent'}, {idempotency_key:'same-intent', acknowledge_possible_charge:true}]
+        : [{idempotency_key:'same-intent'}]);
+});
+
+test('#544 active submission never enters the charge dialog', async () => {
+    const {ctx, harness} = loadGenerationTasksModule();
+    harness.fetchResponder = () => fakeResponse({ok:false,status:409,data:{detail:{code:'video_generation_node_active'}}});
+    const run = globalFunction(ctx, 'postProjectVideoTask')('proj-1', {idempotency_key:'busy'}, {
+        confirmCharge:() => assert.fail('must not prompt for an active node')
+    });
+    await assert.rejects(run, {message:'smart.projectVideoAlreadyRunning'});
+    assert.equal(harness.fetchLog.length, 1);
+});
+
 function loadImageSizing(ctx, source){
     for(const name of ['IMAGE_RATIO_PRESETS', 'SIZE_MAP', 'RES_LONG_SIDE', 'RES_PIXEL_LIMIT']){
         const declaration = source.match(new RegExp(`^const ${name} = [\\s\\S]*?;`, 'm'));
@@ -128,7 +172,8 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     loadHostFunctions(ctx, source, ['imageProviders', 'primaryProviderId', 'volcengineProvider', 'orderedProviderModels',
         'apiProviderById', 'imageProviderSelection', 'imageGenerationSelectionError', 'isApiLikeEngine',
         'selectedGenerationMedia', 'generationRequestFingerprint', 'generationMediaIdentity', 'assertSavedGenerationMedia',
-        'prepareGenerationRequest', 'liveNode']);
+        'prepareGenerationRequest', 'liveNode', 'projectVideoFailure', 'applyApiVideoGenerationResult', 'resumeSavedProjectVideo']);
+    ctx.AbortSignal = AbortSignal;
     loadHostFunctions(ctx, readFileSync('static/js/canvas-media-history.js', 'utf8'), ['mediaReferenceSource']);
     ctx.apiProviders = [{id:'p1', image_models:['m1']}];
     // --- 数据驱动注册表：测试显式喂数据，桩零逻辑（防「第二套假核心」） ---
@@ -373,6 +418,9 @@ for (const scenario of [
     for(let i=0; i<20 && !settled; i++){ harness.advanceTimers(); await tick(); }
     assert.ok(settled, 'foreground run settled');
     await promise;
+    if(scenario.kind === 'video' && !scenario.group){
+        for(let i=0; i<4; i++){ harness.advanceTimers(); await tick(); }
+    }
     if(scenario.align){
         assert.equal(node.runSettings.ratio, 'ultratall', 'real attachRunMeta persists the aligned run ratio');
         assert.equal(node.runSettings.provider_id, 'p1');
@@ -1627,6 +1675,28 @@ test('resumeSmartPendingActionResumes: clear-on-send fires exactly once (single-
     await tick();
     assert.equal(fired, 1, '标记清盘后绝不重放');
     assert.equal(harness.persisterCalls.length, 1);
+});
+
+test('#544 a declined video replay is consumed, not retried on another save', async () => {
+    const node = {id:'n1', type:'smart-video'};
+    const nodes = [node];
+    const {ctx} = loadGenerationTasksModule({nodes});
+    const queue = globalFunction(ctx, 'queueSmartPendingActionResume');
+    const resume = globalFunction(ctx, 'resumeSmartPendingActionResumes');
+    let calls = 0;
+    queue('video', node.id, async () => { calls++; return false; }, {idempotency_key:'original'});
+    globalFunction(ctx, 'registerSmartPendingActionPersister')(async () => {
+        node.pendingActionResumes = [];
+        return true;
+    });
+
+    await resume(nodes);
+    await tick();
+    await resume(nodes);
+    await tick();
+    assert.equal(calls, 1);
+    assert.equal(evaluate(ctx, 'smartPendingActionResumes.size'), 0);
+    assert.deepEqual(fromContext(ctx.__fcPendingActionResumeLog).map(entry => entry.event), ['queued','not-admitted']);
 });
 
 test('resumeSmartPendingActionResumes: persister not landed keeps entry AND node mark until the next settle (#197 window)', async () => {

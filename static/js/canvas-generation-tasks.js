@@ -375,35 +375,76 @@ function projectVideoSizeForRun(runSettings=settings){
     return {width, height, size:`${width}x${height}`};
 }
 
+function projectVideoNotSubmitted(message=''){
+    const error = new Error(message);
+    error.smartVideoNotSubmitted = true;
+    return error;
+}
+
+async function postProjectVideoTask(projectId, payload, {acknowledged=false, confirmCharge, isCurrent}={}){
+    const url = `/api/project-library/${encodeURIComponent(projectId)}/video-generation-tasks`;
+    let mayAsk = !acknowledged;
+    let deliveryRetry = false;
+    while(true){
+        if(isCurrent && !isCurrent()) throw projectVideoNotSubmitted();
+        const body = JSON.stringify(acknowledged ? {...payload, acknowledge_possible_charge:true} : payload);
+        let response;
+        let data;
+        try {
+            response = await fetch(url, {
+                method:'POST', headers:{'Content-Type':'application/json'}, body,
+                signal:AbortSignal.timeout(30000)
+            });
+            data = await response.json();
+            if(response.ok && data?.task_id) return data;
+        } catch(error){
+            if(!deliveryRetry) console.warn('[generation-tasks] 视频登记响应中断，按原键核对', error);
+        }
+        if(response && !response.ok && response.status < 500){
+            const detail = data?.detail;
+            if(response.status === 409 && detail?.code === 'video_generation_node_active'){
+                throw projectVideoNotSubmitted(tr('smart.projectVideoAlreadyRunning'));
+            }
+            if(response.status === 409 && detail?.code === 'video_submission_unknown' && mayAsk && confirmCharge){
+                mayAsk = false;
+                if(!await confirmCharge(detail)) throw projectVideoNotSubmitted();
+                acknowledged = true;
+                deliveryRetry = false;
+                continue;
+            }
+            throw projectVideoNotSubmitted(apiErrorMessage(data, tr('smart.errRunFailed')));
+        }
+        if(deliveryRetry) throw projectVideoNotSubmitted(tr('smart.projectVideoSubmissionUnverified'));
+        deliveryRetry = true;
+        // Recheck the same key, but never reuse consent to authorize a second POST.
+        acknowledged = false;
+        await sleep(250);
+    }
+}
+
 async function runApiVideoGeneration(prompt, refs, runSettings=settings, resultNode=null, runOptions={}){
     if(!runSettings.videoModel) throw new Error(tr('smart.errNoVideoModel'));
     if(canvas?.format === 'firefly-canvas-v1'){
         if(!resultNode?.id) throw new Error(tr('smart.projectVideoMissingResult'));
+        const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
+        const runId = runOptions.run_id || uid('run');
+        const idempotencyKey = runOptions.idempotency_key || `video:${runId}`;
+        const isCurrent = () => (canvas?.project_id || canvas?.project || canvasCore.canvasId) === projectId
+            && canvasState.nodes.some(node => node.id === resultNode.id);
         if(!await flushProjectCanvasBeforeGeneration()){
-            // #189：视频端点不去重；保存确认后只重放一次，避免重复计费。
-            queueSmartPendingActionResume('video', resultNode.id, live => (async () => {
-                const freshNode = canvasState.nodes.find(n => n.id === live.id) || live;
-                const videoResult = await runApiVideoGeneration(prompt, refs, runSettings, freshNode, runOptions);
-                // 重放以注册为界，不能等待长轮询才释放发送状态。
-                const taskIds = applyApiVideoGenerationResult(freshNode, videoResult, prompt);
-                if(!await canvasCore.acceptProjectGenerationRegistration(videoResult)){
-                    canvasCore.scheduleSave();
-                    await canvasCore.saveCanvas();
-                }
-                if(taskIds.length) void resumeSmartPendingNode(freshNode, {taskIds}).catch(error => {
-                    // #348：轮询按任务处理失败；保存恢复不等后台完成，避免重复错误提示。
-                    console.warn('[generation-tasks] 视频 pending 节点恢复失败', error);
-                });
-            })(), {prompt, refs, runSettings});
+            if(!isCurrent()) throw projectVideoNotSubmitted();
+            const replay = {prompt, refs, runSettings, projectId, run_id:runId, idempotency_key:idempotencyKey};
+            // #544: a delayed save preserves intent identity, never charge consent.
+            queueSmartPendingActionResume('video', resultNode.id, live => canvasCore.resumeSavedProjectVideo(live, replay, {replaying:true}), replay);
             const pendingError = new Error(tr('smart.canvasVideoPendingAfterSave'));
             pendingError.smartSavePendingResume = true;
             toast(pendingError.message);
             throw pendingError;
         }
         const projectRefs = (refs || []).filter(ref => ['image','video','audio'].includes(canvasCore.mediaKindForItem(ref)));
+        if(!isCurrent()) throw projectVideoNotSubmitted();
         const ownedRefs = await Promise.all(projectRefs.map(ref => canvasCore.importProjectMediaReference(ref)));
-        if(ownedRefs.some(item => !item?.asset_id) || ownedRefs.length !== projectRefs.length) throw new Error(tr('smart.videoRefsNotInProject'));
-        const projectId = canvas.project_id || canvas.project || canvasCore.canvasId;
+        if(ownedRefs.some(item => !item?.asset_id)) throw new Error(tr('smart.videoRefsNotInProject'));
         const size = projectVideoSizeForRun(runSettings);
         const payload = {
             prompt,
@@ -430,17 +471,15 @@ async function runApiVideoGeneration(prompt, refs, runSettings=settings, resultN
             audio_reference_asset_ids:ownedRefs.filter(item => canvasCore.mediaKindForItem(item) === 'audio').map(item => item.asset_id),
             media_type:'video',
             result_node_id:resultNode.id,
-            run_id:String(runOptions.run_id || ''),
+            run_id:runId,
+            idempotency_key:idempotencyKey,
             base_revision:Number(canvas.revision || 0)
         };
-        const task = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/video-generation-tasks`, {
-            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
-        }).then(async response => {
-            const data = await response.json().catch(() => ({}));
-            if(!response.ok) throw new Error(apiErrorMessage(data, tr('smart.errRunFailed')));
-            return data;
+        const task = await postProjectVideoTask(projectId, payload, {
+            ...runOptions, isCurrent:() => isCurrent() && (!runOptions.canSubmit || runOptions.canSubmit())
         });
-        return {taskIds:[task.task_id].filter(Boolean), count:1, providerId:task.route?.provider_id || '', model:task.route?.model || '', route:task.route, projectRevision:task.project_revision, registeredNode:task.registered_node, kind:'video'};
+        if(!isCurrent()) throw projectVideoNotSubmitted();
+        return {taskIds:[task.task_id].filter(Boolean), status:task.status, count:1, providerId:task.route?.provider_id || '', model:task.route?.model || '', route:task.route, projectRevision:task.project_revision, registeredNode:task.registered_node, kind:'video'};
     }
     try {
         const uploadedRefs = applyUploadedUrlsToSmartRefs(refs, runSettings);
@@ -590,6 +629,7 @@ function smartFailedGenerationTasks(node){
     const local = Array.isArray(node?.failedGenerationTasks) ? node.failedGenerationTasks : [];
     let latest;
     for(const task of [...local, ...(scope.byNode.get(node?.id)?.values() || [])]){
+        if(String(task.taskId || '').startsWith('project_vid_')) continue;
         if(!scope.dismissed.has(task.taskId) && (!latest || (task.at || 0) >= (latest.at || 0))) latest = task;
     }
     return latest ? [latest] : [];
@@ -886,8 +926,9 @@ async function pollSmartCanvasTask(taskId){
             if(task.status === 'failed'){
                 const failureResult = absorbProjectGenerationResult(task.result || {}, taskId);
                 const pendingHistoryRecorded = !failureResult?.history_recorded && failSmartPendingHistoryLog(taskId, task.error || tr('smart.errRunFailed'));
-                const paidRecovery = task.bound_image_poll || task.submission_unknown || task.can_recover === true;
-                const recoverTaskId = paidRecovery ? '' : (task.upstream_task_id || extractUpstreamTaskId(task.error || ''));
+                const projectVideo = String(taskId).startsWith('project_vid_');
+                const paidRecovery = !projectVideo && (task.bound_image_poll || task.submission_unknown || task.can_recover === true);
+                const recoverTaskId = projectVideo || paidRecovery ? '' : (task.upstream_task_id || extractUpstreamTaskId(task.error || ''));
                 const error = recoverTaskId
                     ? new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id, kind:task.kind || 'image', message:task.error || tr('smart.errRunFailed')})
                     : new Error(task.error || tr('smart.errRunFailed'));
@@ -1640,15 +1681,18 @@ async function resumeSmartPendingActionResumes(canvasNodes){
         // for minutes (video task polling) and must not block the markAutosaveSaved hook.
         void (async () => {
             let replayError = null;
+            let outcome;
             const beforeOutput = entry.kind === 'local-edit' ? String(live?.output_asset_id || '') : '';
             try {
-                await replay(live);
+                outcome = await replay(live);
             } catch(error){ replayError = error; }
             const fresh = (typeof canvasState !== 'undefined' && canvasState?.nodes || []).find(n => n && n.id === entry.nodeId) || live;
-            const succeeded = !replayError && smartPendingActionReplaySucceeded(entry.kind, beforeOutput, fresh);
+            // Video reports a definitive admission/decline; neither needs a second replay.
+            const videoSettled = entry.kind === 'video' && typeof outcome === 'boolean';
+            const succeeded = !replayError && (videoSettled || smartPendingActionReplaySucceeded(entry.kind, beforeOutput, fresh));
             if(succeeded){
                 if(entry.kind === 'conversation') smartPendingActionResumes.delete(entry.queueKey || entry.actionId);
-                smartPendingActionResumeLog.push({t:Date.now(), event:'replayed', kind:entry.kind, nodeId:entry.nodeId});
+                smartPendingActionResumeLog.push({t:Date.now(), event:videoSettled && !outcome ? 'not-admitted' : 'replayed', kind:entry.kind, nodeId:entry.nodeId});
             } else {
                 // Non-conversation needs #198 write-back. Conversation's failure
                 // handler retains only runtime state: its mark may be consumed.

@@ -178,7 +178,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # cascade 里即梦相关发图路径引用，净 -1 核心引用（2026-10-29 实测，棘轮随之收紧）。
     # #465：API 复用走模型策略接口，其他引擎刷新输入面板，不从历史模块读取选择器内部状态。
     "canvas-media-history.js": 102,
-    "canvas-generation-tasks.js": 100,  # #550: by-image runs share the selected-request guard.
+    "canvas-generation-tasks.js": 98,  # #544: the core owns foreground and replayed video registration.
     # jimeng 发图/发视频/轮询/取回整块（-15 核心引用，2026-10-29 实测），棘轮随之收紧。
     # 101 -> 103：#237 stop≠error 中性终态在本模块新增 scheduleStateSave/scheduleSave/
     # render/trf 引用 +17，#236 合入后净 -15，结算 103（origin/main 实测 2026-10-29，
@@ -251,7 +251,7 @@ FREE_GLOBAL_REFERENCE_CEILINGS = {
     "canvas-generation-cascade.js": 50,  # #550: use live canvasState membership after async verification.
     # #201 接口化 147->42；正则修正 42->50（+8 个之前隐形的 async 名字）
     "canvas-media-history.js": 51,  # #201 接口化 83->36；正则修正 36->51；2026-10-28 实测 51->54（#260 Upscale 菜单）
-    "canvas-generation-tasks.js": 35,  # #550: recheck canvasState after the by-image ownership lookup.
+    "canvas-generation-tasks.js": 34,  # #544: the project video route shares one scoped admission path.
     # 2026-10-28 实测：#254 新增 EACH_RUN_RESULT_GAP/expandEachRuns/runEachImageGeneration 顶层名（+3）
     # 与既有内联回收抵消后 34->35；#252 imeComposing 在 smart-canvas.js 自有作域。
     # #219：reducedAspectRatio 也改走 canvasCore 接口（35->34，接口 78->79）；源码契约按

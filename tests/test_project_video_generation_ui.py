@@ -13,7 +13,8 @@ class ProjectVideoGenerationUiContractTests(unittest.TestCase):
         cls.i18n_source = (ROOT / "static" / "js" / "i18n" / "smart-canvas.js").read_text(encoding="utf-8")
 
     def test_core_canvas_posts_project_owned_video_request_and_polls_video_task(self):
-        self.assertIn("/video-generation-tasks`,", self.source)
+        self.assertIn("`/api/project-library/${encodeURIComponent(projectId)}/video-generation-tasks`", self.source)
+        self.assertIn("idempotency_key:idempotencyKey", self.source)
         self.assertIn("runApiVideoGeneration(prompt, refs, activeSettings, node)", self.source)
         self.assertIn("routing_mode:(runSettings.engine === 'volcengine' || runSettings.videoRoutingMode === 'manual') ? 'manual' : 'auto'", self.source)
         self.assertIn("function renderVideoRoutingControl(){", self.source)
