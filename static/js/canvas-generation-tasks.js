@@ -1323,6 +1323,7 @@ async function retryFailedGenerationInner(node, expectedTaskId){
     if(readProjectId() !== projectId) return;
     if(unknownRetry){
         const confirmed = await window.ffDialog?.ask({
+            activation: 'background',
             title: tr('smart.retryUnknownTitle'),
             message: tr(unknownRetry.canRecover ? 'smart.retryUnknownChargeRecover' : 'smart.retryUnknownCharge'),
             confirmText: tr('smart.retryUnknownConfirm'),

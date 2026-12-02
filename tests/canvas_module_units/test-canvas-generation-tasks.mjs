@@ -2490,7 +2490,8 @@ for(const mode of ['decline', 'confirm', 'status-unavailable']) test(`#543: unkn
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
     const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
     let confirmations = 0;
-    ctx.ffDialog = {ask: async ({message, confirmText, cancelText, danger}) => {
+    ctx.ffDialog = {ask: async ({activation, message, confirmText, cancelText, danger}) => {
+        assert.equal(activation, 'background');
         assert.equal(message, 'smart.retryUnknownCharge');
         assert.equal(confirmText, 'smart.retryUnknownConfirm');
         assert.equal(cancelText, 'common.cancel');

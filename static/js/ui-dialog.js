@@ -21,7 +21,9 @@
   if (window.ffDialog) return; // 重复加载保护
 
   var STYLE_ID = "ff-dialog-styles";
-  var current = null; // 同时只允许一个对话框
+  var APPROVAL_DELAY_MS = 400;
+  var current = null;
+  var announcement = null;
 
   var CSS = [
     ".ff-dialog-backdrop{position:fixed;inset:0;z-index:9999;background:var(--modal-backdrop);",
@@ -38,6 +40,8 @@
     ".ff-dialog-btn{border:1px solid var(--line);background:transparent;color:var(--text);",
     "border-radius:9px;padding:7px 16px;cursor:pointer;font:600 13px/1.4 var(--font-sans,system-ui,sans-serif);}",
     ".ff-dialog-btn:hover{opacity:.85}",
+    ".ff-dialog-btn[aria-disabled=true]{opacity:.55;cursor:default}",
+    ".ff-dialog-announcement{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}",
     ".ff-dialog-btn-primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text);}",
     ".ff-dialog-btn-danger{background:var(--danger);border-color:var(--danger);color:var(--panel);}",
     ".ff-dialog-field-label{display:block;margin:0 0 6px;font:600 12px/1.4 var(--font-sans,system-ui,sans-serif);opacity:.8;}",
@@ -55,27 +59,57 @@
     document.head.appendChild(style);
   }
 
-  function dismiss() {
-    if (!current) return;
-    var node = current.backdrop;
-    document.removeEventListener("keydown", current.onKey, true);
-    node.remove();
-    current = null;
+  function ensureAnnouncement() {
+    if (announcement || !document.body) return;
+    ensureStyles();
+    announcement = document.createElement("div");
+    announcement.className = "ff-dialog-announcement";
+    announcement.setAttribute("role", "alert");
+    document.body.appendChild(announcement);
+  }
+  if (document.body) ensureAnnouncement();
+  else document.addEventListener("DOMContentLoaded", ensureAnnouncement, {once:true});
+
+  function composing(e) {
+    return e.isComposing || e.keyCode === 229;
   }
 
-  // 后开的对话框抢占：前一个按「取消」语义 settle，避免悬挂 Promise
-  function settleAsCancel() {
-    if (!current) return;
-    var prev = current;
-    current = null;
-    prev.resolve(prev.dismissed);
-    document.removeEventListener("keydown", prev.onKey, true);
-    prev.backdrop.remove();
+  function announce(text) {
+    ensureAnnouncement();
+    if (announcement) announcement.textContent = text;
+  }
+
+  function guardApproval(button, openedAt = performance.now()) {
+    var notBefore = openedAt + APPROVAL_DELAY_MS;
+    var spaceArmed = false;
+    var ready = () => performance.now() >= notBefore;
+    if (!ready()) {
+      button.setAttribute("aria-disabled", "true");
+      setTimeout(() => button.removeAttribute("aria-disabled"), Math.ceil(notBefore - performance.now()));
+    }
+    function block(e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    button.addEventListener("keydown", function (e) {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      spaceArmed = e.key === " " && !e.repeat && !composing(e) && ready();
+      if (e.repeat || composing(e) || !ready()) block(e);
+    });
+    // Space activates on keyup: a press begun elsewhere, during cooldown, or held through a repeat is not approval.
+    button.addEventListener("keyup", function (e) {
+      if (e.key !== " ") return;
+      if (!spaceArmed || composing(e)) block(e);
+      spaceArmed = false;
+    });
+    button.addEventListener("blur", () => { spaceArmed = false; });
+    return ready;
   }
 
   function open(opts, kind, resolve) {
-    settleAsCancel();
+    if (current) current.finish(current.dismissed);
     var dismissed = kind === "ask" && !opts.distinguishDismissal ? false : null;
+    var background = kind === "ask" && opts.activation === "background";
     if (!document.body) { resolve(dismissed); return; }
     ensureStyles();
     var previousFocus = document.activeElement;
@@ -83,28 +117,36 @@
     var backdrop = document.createElement("div");
     backdrop.className = "ff-dialog-backdrop";
     backdrop.addEventListener("mousedown", function (e) {
-      if (e.target === backdrop) finish(dismissed);
+      if (e.target !== backdrop) return;
+      e.preventDefault();
+      finish(dismissed);
     });
 
     var card = document.createElement("div");
     card.className = "ff-dialog-card";
     card.setAttribute("role", kind === "ask" ? "alertdialog" : "dialog");
-    card.setAttribute("aria-modal", "true");
+    if (!background) card.setAttribute("aria-modal", "true");
 
     var title = document.createElement("h3");
     title.className = "ff-dialog-title";
+    title.id = "ff-dialog-title";
     title.textContent = String(opts.title || "");
+    if (title.textContent) card.setAttribute("aria-labelledby", title.id);
     card.appendChild(title);
 
     var message = document.createElement("p");
     message.className = "ff-dialog-message";
+    message.id = "ff-dialog-message";
     message.textContent = String(opts.message || ""); // textContent：内容可能含用户输入/文件名
     if (opts.scrollMessage) {
       message.style.maxHeight = '55vh';
       message.style.overflowY = 'auto';
       message.tabIndex = 0;
     }
-    if (message.textContent) card.appendChild(message);
+    if (message.textContent) {
+      card.setAttribute("aria-describedby", message.id);
+      card.appendChild(message);
+    }
 
     var input = null;
     var actions = document.createElement("div");
@@ -139,21 +181,34 @@
     }
 
     var settled = false;
-    function finish(result) {
-      if (settled) return;
+    function close() {
+      if (settled) return false;
       settled = true;
+      var restore = !background || card.contains(document.activeElement) || document.activeElement === document.body;
       document.removeEventListener("keydown", onKey, true);
       if (current && current.backdrop === backdrop) current = null;
       backdrop.remove();
-      var target = previousFocus?.isConnected ? previousFocus : opts.restoreFocus?.();
-      target?.focus?.({preventScroll:true});
-      resolve(result);
+      if (background && announcement) announcement.textContent = "";
+      if (restore) {
+        var target = previousFocus?.isConnected ? previousFocus : opts.restoreFocus?.();
+        target?.focus?.({preventScroll:true});
+      }
+      return true;
+    }
+    function finish(result) {
+      if (close()) resolve(result);
     }
     function onKey(e) {
+      if (composing(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         finish(dismissed);
+      } else if (background && e.key === "Tab" && !card.contains(document.activeElement)) {
+        // The composer can be far from the prompt in DOM order; Tab provides a direct, deliberate entry.
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) cancelBtn.focus({preventScroll:true});
       } else if (kind === "input" && e.key === "Enter" && !e.shiftKey && !e.repeat) {
         e.preventDefault();
         finish(input.value.trim() ? input.value : null);
@@ -163,30 +218,32 @@
     cancelBtn.addEventListener("click", function () { finish(kind === "ask" ? false : null); });
     okBtn.addEventListener("click", function () {
       if (kind === "input") finish(input.value.trim() ? input.value : null);
-      else finish(true);
+      else if (mayApprove()) finish(true);
     });
-    // 一次 Escape 只关最顶层（与 smart-canvas 快捷键层的口径一致）
     document.addEventListener("keydown", onKey, true);
     card.appendChild(actions);
     actions.appendChild(cancelBtn);
     actions.appendChild(okBtn);
     backdrop.appendChild(card);
+    if (background) announce([title.textContent, message.textContent].filter(Boolean).join(" — "));
     document.body.appendChild(backdrop);
-
-    current = { backdrop: backdrop, onKey: onKey, resolve: finish, dismissed: dismissed };
-    (kind === "input" && input ? input : okBtn).focus({preventScroll:true});
+    var mayApprove = kind === "ask" ? guardApproval(okBtn) : null;
+    current = {backdrop, finish, dismissed, close};
+    if (!background) (input || (opts.danger ? cancelBtn : okBtn)).focus({preventScroll:true});
     if (input && input.select) input.select();
   }
 
   window.ffDialog = {
-    // {title, message, confirmText, cancelText, danger} → Promise<boolean>
+    // Use activation:"background" when the request arrives independently of the current interaction.
     ask: function (opts) {
       return new Promise(function (resolve) { open(opts || {}, "ask", resolve); });
     },
-    // Agent decisions distinguish hiding the dialog from pressing Reject.
+    // Agent decisions arrive asynchronously; hiding must not record a rejection (#534, #556).
     askDecision: function (opts) {
-      return new Promise(function (resolve) { open({...opts, distinguishDismissal: true}, "ask", resolve); });
+      return new Promise(function (resolve) { open({activation:"background", ...opts, distinguishDismissal:true}, "ask", resolve); });
     },
+    guardApproval: guardApproval,
+    announce: announce,
     // {title, message, label, value, placeholder, multiline, okText, cancelText} → Promise<string|null>
     input: function (opts) {
       return new Promise(function (resolve) { open(opts || {}, "input", resolve); });
@@ -194,11 +251,6 @@
     // #389：外部静默关闭当前对话框——故意不 settle promise（调用方必须保证其后续
     // 处理会被自身状态守卫短路，如 agent 确认卡的 state.confirm 守卫），否则
     // Promise 悬挂。用于服务端已把待决确认终结、模态不得再触发决议的场景。
-    close: function () {
-      if (!current) return;
-      document.removeEventListener("keydown", current.onKey, true);
-      current.backdrop.remove();
-      current = null;
-    }
+    close: function () { current?.close(); }
   };
 })();

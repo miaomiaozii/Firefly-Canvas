@@ -1591,6 +1591,9 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             if (!previous) {
                 state.pendingConfirms.set(event.confirm_id, event);
                 state.confirm = event;
+                if (!state._applyingReplay && agentBatchSnapshot(event)) {
+                    window.ffDialog?.announce?.(tr('smart.agentApprovalTitle'));
+                }
             }
             state.status = 'waiting_confirm';
             if (event.tool === 'generate.retry') agentObserveBatchRetry(nodeId, state, event);
@@ -2932,6 +2935,8 @@ function bindAgentBatchRecovery(el, nodeId, state) {
         }
     }
 }
+
+const agentApprovalTimes = new WeakMap();
 
 function agentIsLayoutConfirmId(id) {
     return typeof id === 'string' && id.startsWith('layout-confirm-');
@@ -4712,11 +4717,18 @@ function bindAgentNodeControls(el, node){
         if (!confirmation) return;
         bindAgentBatchControls(card, nodeId, projectId, initialState, confirmation);
         card.querySelectorAll('[data-agent-confirm-approve],[data-agent-confirm-reject]').forEach(button => {
+            const approved = button.hasAttribute('data-agent-confirm-approve');
+            let mayApprove;
+            if (approved && typeof window.ffDialog?.guardApproval === 'function') {
+                // Live updates remount cards; they must not restart the original approval cooldown (#556).
+                if (!agentApprovalTimes.has(confirmation)) agentApprovalTimes.set(confirmation, performance.now());
+                mayApprove = window.ffDialog.guardApproval(button, agentApprovalTimes.get(confirmation));
+            }
             button.addEventListener('mousedown', event => event.stopPropagation());
             button.addEventListener('click', event => {
                 event.stopPropagation();
-                if (button.isConnected && !button.disabled) {
-                    sendAgentConfirm(nodeId, projectId, button.hasAttribute('data-agent-confirm-approve'), confirmation);
+                if (button.isConnected && !button.disabled && (!mayApprove || mayApprove())) {
+                    sendAgentConfirm(nodeId, projectId, approved, confirmation);
                 }
             });
         });

@@ -134,6 +134,7 @@ function makeElement(tag = 'div') {
         },
         appendChild: (child) => { el.children.push(child); child.parentNode = el; return child; },
         append: (...children) => children.forEach(child => el.appendChild(child)),
+        contains: (node) => node === el || el.children.some(child => child.contains(node)),
         insertAdjacentHTML: () => {},
         removeChild: (child) => { el.children = el.children.filter((c) => c !== child); return child; },
         replaceChild: (newChild, oldChild) => {
