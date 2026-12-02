@@ -5501,6 +5501,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     const preMergeFingerprint = wantsAgentUndo ? JSON.stringify({nodes: smartNodesWithoutDragPreview(canvasState.nodes), connections: canvas.connections}) : '';
     // 关键：快照必须在 merge 之前取——它才是「agent 写入前用户所见」的撤回目标。
     const preMergeSnapshot = wantsAgentUndo ? snapshotForUndo() : null;
+    rememberLocalEditReceipts(serverCanvas);
     const remoteNodes = hydrateProjectMediaReferences((Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean));
     const serverRevision = Number(serverCanvas.revision || 0);
     const previousServer = smartCanvasPendingState().server;
@@ -7248,6 +7249,7 @@ async function loadCanvas(){
         // Classic canvases have no persistedCoreSnapshot. Establish their
         // untouched server anchor now, not lazily after the first local edit.
         smartCanvasPendingState.current = null;
+        rememberLocalEditReceipts(loadedServerCanvas);
         advanceSmartCanvasShadow(loadedServerCanvas);
         settleSmartCanvasPendingView();
         applyViewport();
@@ -7402,7 +7404,9 @@ registerSmartPendingActionPersister(async (entry) => {
 // Legacy outboxes may reconcile a server receipt, but may no longer submit a request.
 registerSmartPendingActionRebuilder('conversation', () => () => {});
 registerSmartPendingActionRebuilder('photoshop', (entry, live) => (target) => psSendRoundTrip(target, (entry.payload || {}).assetId, (entry.payload || {}).projectId));
-registerSmartPendingActionRebuilder('local-edit', (entry, live) => (target) => submitLocalEditRequest(target, entry.payload?.originalAssetId));
+registerSmartPendingActionRebuilder('local-edit', entry => target => submitLocalEditRequest(target, entry.payload?.originalAssetId, {
+    projectId:entry.payload?.projectId, idempotencyKey:entry.payload?.idempotencyKey, replay:true
+}));
 function applyApiVideoGenerationResult(node, videoResult, prompt, pendingHistoryId=''){
     const taskIds = (Array.isArray(videoResult?.taskIds) ? videoResult.taskIds : []).filter(Boolean);
     if(!taskIds.length) throw new Error(tr('smart.errRunFailed'));
@@ -9725,13 +9729,7 @@ function localEditBodyHtml(node){
     const connectedPrompt = promptNodeIds.map(id => canvasState.nodes.find(item => item.id === id))
         .map(item => String(item?.text || item?.prompt || '').trim()).filter(Boolean).join('\n\n');
     const promptValue = promptConnected ? connectedPrompt : (node.prompt || '');
-    const selState = !node.original_asset_id
-        ? 'needOriginal'
-        : !localEditHasSelection(node) ? 'needSelection'
-        : !String(node.prompt || '').trim() ? 'needPrompt'
-        : node._leBusy ? 'busy'
-        : node.output_asset_id ? 'done'
-        : 'ready';
+    const selState = localEditSubmissionState(node);
     const selStateText = {
         needOriginal: localEditOriginalUnavailableText(node),
         needSelection: tr('smart.localEditNeedSelection'),
@@ -9795,7 +9793,7 @@ function localEditBodyHtml(node){
         </div>
         <div class="local-edit-footer">
             <span class="local-edit-status ${selState === 'needOriginal' || selState === 'needSelection' || selState === 'needPrompt' ? 'is-blocked' : ''}" data-local-edit-status role="status">${escapeHtml(selStateText)}</span>
-            <button type="button" class="local-edit-submit" data-local-edit-submit="${escapeAttr(node.id)}" ${selState === 'needOriginal' || selState === 'needSelection' || selState === 'needPrompt' || node._leBusy ? 'disabled' : ''}>${escapeHtml(tr('smart.submitLocalEdit'))}</button>
+            <button type="button" class="local-edit-submit${selState === 'busy' ? ' is-busy' : ''}" data-local-edit-submit="${escapeAttr(node.id)}" ${selState === 'done' || selState === 'ready' ? '' : 'disabled'}>${escapeHtml(tr('smart.submitLocalEdit'))}</button>
         </div>
     </div>`;
 }
@@ -11964,39 +11962,112 @@ async function assertSavedLocalEditMedia(node){
     }
     return [...new Set(referenceIds)];
 }
-async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_id){
-    const projectId = canvas?.project_id || canvas?.project || canvasId;
+function localEditProjectId(){
+    return canvas?.project_id || canvas?.project || canvasId;
+}
+function localEditSubmissionKey(nodeId){
+    return JSON.stringify([canvasId, localEditProjectId(), nodeId]);
+}
+function rememberLocalEditReceipts(serverCanvas){
+    const state = smartCanvasPendingState();
+    // Capture before normalization strips the markers. The server bumps revision on admission and settlement.
+    const revision = Number(serverCanvas.revision || 0);
+    if(serverCanvas === state.server || (revision && state.localEditReceiptRevision === revision)) return;
+    state.localEditReceiptRevision = revision;
+    state.localEditReceiptNodes = new Set((Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : [])
+        .filter(node => node?.type === NODE_TYPE_LOCAL_EDIT && Array.isArray(node.pendingTasks)
+            && node.pendingTasks.some(task => task?.kind === 'local-edit'))
+        .map(node => node.id));
+}
+function localEditServerPending(nodeId){
+    return Boolean(smartCanvasPendingState().localEditReceiptNodes?.has(nodeId));
+}
+function localEditSubmissionBusy(node, {replay=false}={}){
+    return Boolean(submitLocalEditRequest.inFlight?.has(localEditSubmissionKey(node.id)) || localEditServerPending(node.id)
+        || (!replay && (node.pendingActionResumes?.some(entry => entry?.kind === 'local-edit')
+            || hasSmartPendingActionResume('local-edit', node.id, localEditProjectId()))));
+}
+function localEditSubmissionState(node, previewFailed=false){
+    if(localEditSubmissionBusy(node)) return 'busy';
+    if(!node.original_asset_id || previewFailed) return 'needOriginal';
+    if(!localEditHasSelection(node)) return 'needSelection';
+    if(!String(node.prompt || '').trim()) return 'needPrompt';
+    return node.output_asset_id ? 'done' : 'ready';
+}
+async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_id, options={}){
+    const projectId = localEditProjectId();
+    const key = localEditSubmissionKey(live.id);
+    const nodeId = live.id;
+    const isCurrent = () => !canvasProjectDeleted() && key === localEditSubmissionKey(nodeId);
+    const current = () => isCurrent() && canvasState.nodes.find(node => node.id === nodeId);
+    if((options.projectId && options.projectId !== projectId) || !current() || localEditSubmissionBusy(live, options)) return false;
+    submitLocalEditRequest.inFlight ??= new Set();
+    submitLocalEditRequest.inFlight.add(key);
+    let awaitingResponse = false;
     try {
-        syncLocalEditInputRoles(live);
-        if(!live.original_asset_id) throw new Error(localEditOriginalUnavailableText(live));
-        if(expectedAssetId && expectedAssetId !== live.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
-        if(!localEditHasSelection(live)) throw new Error(tr('smart.localEditNeedSelection'));
+        const idempotencyKey = options.idempotencyKey || `browser-local-edit:${globalThis.crypto?.randomUUID?.() || uid('local-edit')}`;
+        options.onLock?.();
+        const validate = node => {
+            syncLocalEditInputRoles(node);
+            if(!node.original_asset_id) throw new Error(localEditOriginalUnavailableText(node));
+            if(expectedAssetId && expectedAssetId !== node.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
+            if(!localEditHasSelection(node)) throw new Error(tr('smart.localEditNeedSelection'));
+            if(!String(node.prompt || '').trim()) throw new Error(tr('smart.localEditNeedPrompt'));
+        };
+        validate(live);
+        // #550: don't queue a paid intent whose selected media has not been verified.
+        if(options.flush) await assertSavedLocalEditMedia(live);
+        if(!current() || localEditServerPending(nodeId)) return false;
+        // #197: a save-gated replay stays pinned to the original image and intent key.
+        if(options.flush && !await flushProjectCanvasBeforeGeneration()){
+            if(!current()) return false;
+            queueSmartPendingActionResume('local-edit', nodeId, null, {projectId, originalAssetId:expectedAssetId, idempotencyKey});
+            toast(tr('smart.canvasLocalEditPendingAfterSave'));
+            return false;
+        }
+        live = current();
+        if(!live || localEditServerPending(nodeId)) return false;
+        validate(live);
         const references = await assertSavedLocalEditMedia(live);
-        live = canvasState.nodes.find(node => node.id === live.id) || live;
-        if(expectedAssetId && expectedAssetId !== live.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
-        if(!localEditHasSelection(live)) throw new Error(tr('smart.localEditNeedSelection'));
+        live = current();
+        if(!live || localEditServerPending(nodeId)) return false;
+        validate(live);
+        awaitingResponse = true;
         const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/local-edit`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
             original_asset_id:live.original_asset_id, reference_asset_ids:references, prompt:live.prompt,
-            mode:live.mode, aspect_ratio:live.aspect_ratio || '', size:live.generation_size || '1024x1024', resolution:live.generation_resolution || '1k', selection:live.mode === 'modify' ? live.selection : {type:live.selectionType || 'freehand', points:live.selection}, feather_radius:live.feather_radius, result_node_id:live.id, base_revision:Number(canvas?.revision || 0)
+            mode:live.mode, aspect_ratio:live.aspect_ratio || '', size:live.generation_size || '1024x1024', resolution:live.generation_resolution || '1k', selection:live.mode === 'modify' ? live.selection : {type:live.selectionType || 'freehand', points:live.selection}, feather_radius:live.feather_radius, result_node_id:nodeId, base_revision:Number(canvas?.revision || 0), idempotency_key:idempotencyKey
         })});
-        if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.localEditFailed')));
+        awaitingResponse = false;
+        if(!response.ok){
+            if(response.status === 409 && isCurrent()){
+                const conflict = await response.clone().json().catch(() => null);
+                if(isCurrent() && conflict?.detail?.canvas) applyConversationCanvasResponse(conflict.detail.canvas);
+            }
+            throw new Error(await responseErrorMessage(response, tr('smart.localEditFailed')));
+        }
         const data = await response.json();
-        live.output_asset_id = data.assets?.output?.asset_id || '';
-        live.model_result_asset_id = data.assets?.model_result?.asset_id || '';
-        live.images = live.output_asset_id ? [{asset_id:live.output_asset_id, url:`/api/project-library/${encodeURIComponent(projectId)}/media/${encodeURIComponent(live.output_asset_id)}`, kind:'image', name:'local-edit-output.png'}] : [];
-        // 先清 busy 再 rebase：applyConversationCanvasResponse 会把本地快照（canvasForStorage）
-        // 合入服务端响应，busy 是瞬态 UI 标志，绝不能泄漏进合并后的节点状态。
-        live._leBusy = false;
+        if(!isCurrent()) return false;
+        if(response.status === 202){
+            await mergeReloadCanvasNow();
+            return true;
+        }
         if(data.canvas?.canvas) applyConversationCanvasResponse(data.canvas.canvas);
-        const fresh = canvasState.nodes.find(n => n.id === live.id) || live;
-        fresh._leBusy = false;
-        if(!fresh.output_asset_id){ fresh.output_asset_id = live.output_asset_id; fresh.model_result_asset_id = live.model_result_asset_id; fresh.images = live.images; }
+        else if(current() && data.assets?.output?.asset_id){
+            const target = current();
+            target.output_asset_id = data.assets.output.asset_id;
+            target.model_result_asset_id = data.assets?.model_result?.asset_id || '';
+            target.images = [{asset_id:target.output_asset_id, url:projectMediaUrl(target.output_asset_id), kind:'image', name:'local-edit-output.png'}];
+        }
         toast(tr('smart.localEditDone'));
-        render();
+        return true;
     } catch(error){
-        live._leBusy = false;
-        toast(error.message || tr('smart.localEditFailed'));
-        render();
+        // A lost response does not cancel the provider request. Read the existing receipt, never re-POST.
+        if(awaitingResponse && isCurrent()) await mergeReloadCanvasNow();
+        if(isCurrent()) toast(error.message || tr('smart.localEditFailed'));
+        return false;
+    } finally {
+        submitLocalEditRequest.inFlight.delete(key);
+        if(isCurrent()) render();
     }
 }
 function bindLocalEditNodeControls(el, node){
@@ -12303,12 +12374,7 @@ function bindLocalEditNodeControls(el, node){
         scheduleSave();
     };
     const updateSubmitState = () => {
-        const state = !node.original_asset_id || previewFailed ? 'needOriginal'
-            : !localEditHasSelection(node) ? 'needSelection'
-            : !String(node.prompt || '').trim() ? 'needPrompt'
-            : node._leBusy ? 'busy'
-            : node.output_asset_id ? 'done'
-            : 'ready';
+        const state = localEditSubmissionState(node, previewFailed);
         const texts = {
             needOriginal: localEditOriginalUnavailableText(node),
             needSelection: tr('smart.localEditNeedSelection'),
@@ -12320,47 +12386,24 @@ function bindLocalEditNodeControls(el, node){
         const status = el.querySelector('[data-local-edit-status]');
         const submit = el.querySelector('[data-local-edit-submit]');
         if(status){ status.textContent = texts[state]; status.classList.toggle('is-blocked', ['needOriginal','needSelection','needPrompt'].includes(state)); }
-        if(submit){ submit.disabled = state === 'needOriginal' || state === 'needSelection' || state === 'needPrompt' || state === 'busy'; submit.classList.toggle('is-busy', state === 'busy'); }
+        const busy = state === 'busy';
+        if(submit){ submit.disabled = state !== 'done' && state !== 'ready'; submit.classList.toggle('is-busy', busy); }
+        for(const input of [prompt, ratio, shape, generationSize, generationResolution, feather]){
+            if(input) input.disabled = busy;
+        }
     };
     const syncHumanInput = (input, field) => {
-        if(input.disabled || input.readOnly || node._leBusy) return;
+        if(input.disabled || input.readOnly || localEditSubmissionBusy(node)) return;
         sync([field]);
     };
     [[prompt, 'prompt'], [feather, 'feather_radius']].forEach(([input, field]) => input?.addEventListener('input', () => syncHumanInput(input, field)));
     [[ratio, 'aspect_ratio'], [shape, 'selectionType'], [generationSize, 'generation_size'], [generationResolution, 'generation_resolution']].forEach(([input, field]) => input?.addEventListener('change', () => syncHumanInput(input, field)));
     el.querySelector('[data-local-edit-submit]')?.addEventListener('click', async e => {
-        e.preventDefault(); e.stopPropagation(); sync();
+        e.preventDefault(); e.stopPropagation();
+        if(canvasState.nodes.find(item => item.id === node.id) !== node || localEditSubmissionBusy(node)) return;
+        sync();
         if(!sourceImageSize() || previewFailed){ toast(localEditOriginalUnavailableText(node)); return; }
-        if(!localEditHasSelection(node)){ toast(tr('smart.localEditNeedSelection')); return; }
-        if(!String(node.prompt || '').trim()){ toast(tr('smart.localEditNeedPrompt')); return; }
-        const originalAssetId = node.original_asset_id;
-        const button = e.currentTarget;
-        bindLocalEditNodeControls.preparing ??= new Set();
-        const key = JSON.stringify([canvas?.project_id || canvas?.project || canvasId, node.id]);
-        if(bindLocalEditNodeControls.preparing.has(key) || node._leBusy) return;
-        bindLocalEditNodeControls.preparing.add(key);
-        try { await assertSavedLocalEditMedia(node); }
-        catch(error){ toast(error.message || tr('smart.localEditFailed')); return; }
-        finally { bindLocalEditNodeControls.preparing.delete(key); }
-        const active = canvasState.nodes.find(item => item.id === node.id);
-        if(!active || active._leBusy || originalAssetId !== active.original_asset_id || !localEditHasSelection(active)) return;
-        active._leBusy = true;
-        button.disabled = true;
-        const statusEl = el.querySelector('[data-local-edit-status]');
-        if(statusEl) statusEl.textContent = tr('smart.localEditGenerating');
-        try {
-            if(typeof flushProjectCanvasBeforeGeneration === 'function' && !await flushProjectCanvasBeforeGeneration()){
-                // #197: save the clicked original so an intervening rewire cannot change the replay.
-                queueSmartPendingActionResume('local-edit', node.id, live => submitLocalEditRequest(live, originalAssetId), {originalAssetId});
-                toast(tr('smart.canvasLocalEditPendingAfterSave'));
-                render();
-                const freshButton = document.querySelector(`.local-edit-node[data-id="${node.id}"] [data-local-edit-submit]`);
-                if(freshButton) freshButton.disabled = true;
-                return;
-            }
-            const live = canvasState.nodes.find(item => item.id === node.id);
-            if(live) await submitLocalEditRequest(live, originalAssetId);
-        } finally { button.disabled = false; }
+        await submitLocalEditRequest(node, node.original_asset_id, {flush:true, onLock:updateSubmitState});
     });
     sync();
     if(selectionPreview?.complete){

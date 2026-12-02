@@ -545,6 +545,85 @@ test('local-edit preview and request share the saved original, and a missing pin
     assert.equal(e.harness.toasts.at(-1),'smart.localEditPinnedOriginalUnavailable');
 });
 
+test('#545: a pending local edit outlives replacement of its rendered node', async()=>{
+    const e=editor([
+        {id:'source',type:'smart-image',images:[{asset_id:'picked'}]},
+        {id:'target',type:'local-edit',mode:'modify',source_media_id:'picked',original_asset_id:'picked',selection:[0,0,4,4],prompt:'edit'},
+    ]);
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    evaluate(e.ctx,"canvas.connections=[{from:'source',to:'target',kind:'input',role:'original'}]");
+    const requests=[];
+    let finish, started;
+    const startedRequest=new Promise(resolve=>{ started=resolve; });
+    const response=new Promise(resolve=>{ finish=resolve; });
+    e.ctx.fetch=async(url,opts)=>{
+        if(url.endsWith('/media')) return {ok:true,json:async()=>({items:[{asset_id:'picked'}]})};
+        assert.ok(url.endsWith('/local-edit'));
+        requests.push(JSON.parse(opts.body));
+        started();
+        return response;
+    };
+    const pending=e.ctx.submitLocalEditRequest(e.node('target'));
+    await startedRequest;
+    evaluate(e.ctx,"canvasState.nodes=canvasState.nodes.map(node=>({...node})); canvas.nodes=canvasState.nodes;");
+    const during=e.ctx.localEditBodyHtml(e.node('target'));
+    const duplicate=e.ctx.submitLocalEditRequest(e.node('target'));
+    finish({ok:true,json:async()=>({assets:{output:{asset_id:'result'}}})});
+    await Promise.all([pending,duplicate]);
+    assert.equal(requests.length,1);
+    assert.match(during,/data-local-edit-submit="target" disabled/);
+    assert.match(during,/smart\.localEditGenerating/);
+    assert.doesNotMatch(e.ctx.localEditBodyHtml(e.node('target')),/data-local-edit-submit="target" disabled/);
+    assert.equal(e.node('target').output_asset_id,'result');
+});
+
+test('#545: only a new server canvas can clear a different window’s local-edit receipt', async()=>{
+    const sourceNode={id:'source',type:'smart-image',images:[{asset_id:'picked'}]};
+    const target={id:'target',type:'local-edit',mode:'modify',source_media_id:'picked',selection:[0,0,4,4],prompt:'edit'};
+    const e=editor([sourceNode,target]);
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    const edges=[{from:'source',to:'target',kind:'input',role:'original'}];
+    const server=(revision, node)=>({id:'unit-392',project_id:'unit-392',format:'firefly-canvas-v1',
+        revision,nodes:[sourceNode,node],connections:edges,history:[]});
+    const busy=()=>/data-local-edit-submit="target" disabled/.test(e.ctx.localEditBodyHtml(e.node('target')));
+    const fetches=[];
+    e.ctx.fetch=async url=>{ fetches.push(url); throw new Error('Unexpected fetch'); };
+    assert.equal(e.ctx.applyMergedServerCanvas(server(2,{...target,pending:1,pendingTasks:[{kind:'local-edit',taskId:'local-edit-other'}]})),true);
+    assert.equal(busy(),true);
+    assert.deepEqual(e.stored().find(node=>node.id==='target').pendingTasks ?? [],[]);
+    assert.equal(e.ctx.applyMergedServerCanvas(e.ctx.smartCanvasPendingState().server),true);
+    assert.equal(busy(),true,'internal rebase is not a terminal server receipt');
+    assert.equal(await e.ctx.submitLocalEditRequest(e.node('target')),false);
+    assert.deepEqual(fetches,[],'do not POST or use image-task polling for this receipt');
+    assert.equal(e.ctx.applyMergedServerCanvas(server(3,target)),true);
+    assert.equal(busy(),false);
+});
+
+test('#545: local-edit acquires its lock before the media check and releases after a failed response', async()=>{
+    const e=editor([
+        {id:'source',type:'smart-image',images:[{asset_id:'picked'}]},
+        {id:'target',type:'local-edit',mode:'modify',source_media_id:'picked',selection:[0,0,4,4],prompt:'edit'},
+    ]);
+    evaluate(e.ctx,"canvas.connections=[{from:'source',to:'target',kind:'input',role:'original'}]");
+    let release;
+    const media=new Promise(resolve=>{ release=resolve; });
+    let checks=0, posts=0;
+    e.ctx.fetch=async url=>{
+        if(url.endsWith('/media')){ checks++; return media; }
+        posts++;
+        return new Response(JSON.stringify({detail:'provider rejected'}),{status:422});
+    };
+    const pending=e.ctx.submitLocalEditRequest(e.node('target'));
+    assert.match(e.ctx.localEditBodyHtml(e.node('target')),/data-local-edit-submit="target" disabled/);
+    assert.equal(await e.ctx.submitLocalEditRequest(e.node('target')),false);
+    assert.equal(checks,1);
+    release({ok:true,json:async()=>({items:[{asset_id:'picked'}]})});
+    assert.equal(await pending,false);
+    assert.equal(posts,1);
+    assert.equal(e.harness.toasts.at(-1),'provider rejected');
+    assert.doesNotMatch(e.ctx.localEditBodyHtml(e.node('target')),/data-local-edit-submit="target" disabled/);
+});
+
 test('local-edit pointer selection is measured in the pinned preview’s original pixels',async()=>{
     const e=editor([
         {id:'source',type:'smart-image',images:[{asset_id:'other',width:40,height:20},{asset_id:'picked'}]},

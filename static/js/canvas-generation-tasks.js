@@ -1716,13 +1716,9 @@ function clearPendingActionFromStorage(entry){
         node.pendingActionResumes = node.pendingActionResumes.filter(rec => rec?.actionId !== entry.actionId);
     } catch(error){ /* #348: 尽力而为——清不掉时下次保存会覆盖；内存队列已移除 */ }
 }
-// #198: per-kind replay success check. conversation / photoshop / video replay
-// closures THROW on a failed request, so a resolved replay means success. local-edit
-// is the exception: submitLocalEditRequest (smart-canvas.js) swallows its own fetch
-// error (toast + resolve), so the dispatcher verifies the observable effect — a
-// successful local edit always assigns a FRESH output_asset_id (the endpoint has no
-// server-side dedup, every accepted POST mints a new asset), so success means the
-// node's output_asset_id changed from the pre-replay value.
+// #198: older replay closures without an explicit outcome used a new output ID
+// as proof of completion. #545 closures instead return whether submission was handled;
+// an absent output cannot justify another possibly paid POST.
 function smartPendingActionReplaySucceeded(kind, beforeOutput, node){
     if(kind === 'local-edit'){
         const after = String(node?.output_asset_id || '');
@@ -1794,9 +1790,10 @@ function handlePendingActionReplayFailure(entry, freshNode){
     // name, and #201 track 1 will later interface-ify this module properly.
     try { window.dispatchEvent(new Event('pagehide')); } catch(error){ /* #348: 尽力而为——pagehide 监听器自身出错不影响退避重排已完成 */ }
 }
-function hasSmartPendingActionResume(kind, nodeId){
+function hasSmartPendingActionResume(kind, nodeId, projectId){
     for(const entry of smartPendingActionResumes.values()){
-        if(entry.kind === kind && entry.nodeId === nodeId) return true;
+        if(entry.kind === kind && entry.nodeId === nodeId
+            && (!projectId || !entry.payload?.projectId || entry.payload.projectId === projectId)) return true;
     }
     return false;
 }
@@ -1902,12 +1899,13 @@ async function resumeSmartPendingActionResumes(canvasNodes){
                 outcome = await replay(live);
             } catch(error){ replayError = error; }
             const fresh = (typeof canvasState !== 'undefined' && canvasState?.nodes || []).find(n => n && n.id === entry.nodeId) || live;
-            // Video reports a definitive admission/decline; neither needs a second replay.
-            const videoSettled = entry.kind === 'video' && typeof outcome === 'boolean';
-            const succeeded = !replayError && (videoSettled || smartPendingActionReplaySucceeded(entry.kind, beforeOutput, fresh));
+            // A handled local-edit failure can already have a paid receipt; never send it again.
+            const settled = (entry.kind === 'video' || entry.kind === 'local-edit') && typeof outcome === 'boolean';
+            const succeeded = !replayError && (settled || smartPendingActionReplaySucceeded(entry.kind, beforeOutput, fresh));
             if(succeeded){
                 if(entry.kind === 'conversation') smartPendingActionResumes.delete(entry.queueKey || entry.actionId);
-                smartPendingActionResumeLog.push({t:Date.now(), event:videoSettled && !outcome ? 'not-admitted' : 'replayed', kind:entry.kind, nodeId:entry.nodeId});
+                const event = settled && !outcome ? (entry.kind === 'local-edit' ? 'handled-local-edit' : 'not-admitted') : 'replayed';
+                smartPendingActionResumeLog.push({t:Date.now(), event, kind:entry.kind, nodeId:entry.nodeId});
             } else {
                 // Non-conversation needs #198 write-back. Conversation's failure
                 // handler retains only runtime state: its mark may be consumed.

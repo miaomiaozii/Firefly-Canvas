@@ -1982,6 +1982,28 @@ test('resumeSmartPendingActionResumes: clear-on-send fires exactly once (single-
     assert.equal(harness.persisterCalls.length, 1);
 });
 
+test('#545 a handled local-edit replay failure never sends another paid request', async () => {
+    const node = {id:'n1', type:'local-edit'};
+    const {ctx} = loadGenerationTasksModule({nodes:[node]});
+    const queue = globalFunction(ctx, 'queueSmartPendingActionResume');
+    const resume = globalFunction(ctx, 'resumeSmartPendingActionResumes');
+    let calls = 0;
+    queue('local-edit', node.id, async () => { calls++; return false; }, {projectId:'p',idempotencyKey:'intent'});
+    const has = globalFunction(ctx, 'hasSmartPendingActionResume');
+    assert.equal(has('local-edit', node.id,'p'),true);
+    assert.equal(has('local-edit', node.id,'other'),false);
+    globalFunction(ctx, 'registerSmartPendingActionPersister')(async () => {
+        node.pendingActionResumes = [];
+        return true;
+    });
+    await resume([node]);
+    await tick();
+    await resume([node]);
+    assert.equal(calls,1);
+    assert.equal(has('local-edit', node.id,'p'),false);
+    assert.deepEqual(node.pendingActionResumes,[]);
+});
+
 test('#544 a declined video replay is consumed, not retried on another save', async () => {
     const node = {id:'n1', type:'smart-video'};
     const nodes = [node];
