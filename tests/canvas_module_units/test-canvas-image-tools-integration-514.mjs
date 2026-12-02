@@ -105,6 +105,11 @@ test('success toast undoes the complete batch when its exact entry is still on t
     const h = boot([node('n1', [image('a'), mask('m', 'a')]), node('n2', [image('b')])]);
     assert.equal(await h.ctx.flipImageToolSelection('n1', 'horizontal'), true);
     const action = h.toasts.find(t => t.type === 'success').options.action;
+    h.transport(async (url, init) => {
+        assert.equal(url, `/api/project-library/${project}/media`);
+        assert.equal(init, undefined);
+        return json({items:['a','m','b'].map(asset_id => ({asset_id}))});
+    });
     await action.run();
     const restored = h.ctx.canvasState.nodes;
     assert.deepEqual(fromContext(restored.map(n => n.images.map(i => i.asset_id))), [['a','m'], ['b']]);

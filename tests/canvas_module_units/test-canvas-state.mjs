@@ -43,7 +43,7 @@ test('loads standalone and attaches canvasState to window with the 13 documented
     assert.equal(snap.selectedId, '');
     assert.deepEqual(snap.selectedIds, []);
     assert.deepEqual(snap.selectedImage, { nodeId: '', index: -1 });
-    assert.deepEqual(snap.projectMediaLibrary, { items: [] });
+    assert.deepEqual(snap.projectMediaLibrary, { projectId: '', loaded: false, items: [] });
     assert.equal(snap.createMenuGroupId, '');
     assert.equal(snap.connectionLayerRaf, 0);
     assert.equal(snap.lastComposerNodeId, '');

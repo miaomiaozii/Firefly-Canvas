@@ -9,7 +9,7 @@ window.canvasState = {
     selectedId: '',
     selectedIds: [],
     selectedImage: {nodeId:'', index:-1},
-    projectMediaLibrary: {items:[]},
+    projectMediaLibrary: {projectId:'', loaded:false, items:[]},
     createMenuGroupId: '',
     connectionLayerRaf: 0,
     lastComposerNodeId: '',

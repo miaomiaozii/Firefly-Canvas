@@ -5150,10 +5150,13 @@ async function loadAssetLibrary(){
         const [data, localData, projectData] = await Promise.all([
             fetch('/api/asset-library').then(r => r.json()),
             fetch('/api/local-assets').then(r => r.ok ? r.json() : {items:[], tree:null}).catch(() => ({items:[], tree:null})),
-            projectId ? fetch(`/api/project-library/${encodeURIComponent(projectId)}/media`).then(r => r.ok ? r.json() : {items:[]}).catch(() => ({items:[]})) : Promise.resolve({items:[]})
+            projectId ? fetch(`/api/project-library/${encodeURIComponent(projectId)}/media`).then(r => r.ok ? r.json() : null).catch(() => null) : Promise.resolve(null)
         ]);
         localAssetLibrary = {items:Array.isArray(localData.items) ? localData.items : [], tree:localData.tree || null};
-        canvasState.projectMediaLibrary = {items:Array.isArray(projectData.items) ? projectData.items : []};
+        if(projectId === (canvas?.project_id || canvas?.project || sourceProjectId || canvasId || '')){
+            if(Array.isArray(projectData?.items)) canvasState.projectMediaLibrary = {projectId, loaded:true, items:projectData.items};
+            else if(canvasState.projectMediaLibrary?.projectId !== projectId) canvasState.projectMediaLibrary = {projectId, loaded:false, items:[]};
+        }
         setAssetLibraryFromResponse(data, {render:false});
         if(!assetLibrarySelectionTouched) activeAssetLibraryId = PROJECT_ASSET_LIBRARY_ID;
         renderAssetLibrary();
@@ -7955,7 +7958,8 @@ async function saveCoreCanvasIncrementally(storageCanvas){
                 const errBody = await response.json().catch(() => ({}));
                 const detail = typeof errBody?.detail === 'string' ? errBody.detail : '';
                 if(/项目媒体不存在|project media not found/i.test(detail)){
-                    return {status:400, invalidMutation:true, invalidMutationMessage:detail};
+                    return {status:400, invalidMutation:true, invalidMutationMessage:detail,
+                        invalidMediaId:detail.match(/[:：]\s*([A-Za-z0-9._-]{1,200})\s*$/)?.[1] || ''};
                 }
             }
             if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.toastSaveFail')));
@@ -7971,31 +7975,35 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     // mutation is not an acknowledgement of unrelated body/ownership edits.
     if(flushResult.response?.invalidMutation){
         const projectId = canvas.project_id || canvas.project || canvasId;
+        const current = () => smartCanvasPendingState() === batch.state && !canvasProjectGone;
         try {
-            const res = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/canvas`);
-            if(res.ok){
-                const body = await res.json().catch(() => ({}));
-                const serverCanvas = body?.canvas || body;
-                if(serverCanvas && Array.isArray(serverCanvas.nodes)){
-                    applyMergedServerCanvas(serverCanvas);
-                    // A fresh library is required before pruning; a failed or
-                    // ambiguous lookup must not turn into a whole-node reset.
-                    if(await refreshProjectMediaLibraryItems()){
-                        const restoredNodes = filterDanglingProjectMediaImages(canvasState.nodes, {libraryKnownLoaded:true});
-                        if(restoredNodes.dropped > 0){
-                            canvasState.nodes = restoredNodes.nodes;
-                            canvas.nodes = canvasState.nodes;
-                            observeSmartCanvasPending();
-                            scheduleStateSave();
-                            render();
-                            toast(tr('smart.toastDanglingMediaDropped'));
-                        }
+            // Project open is the read route. /canvas accepts mutations only.
+            const res = await fetch(`/api/project-library/${encodeURIComponent(projectId)}`);
+            const serverCanvas = res.ok ? (await res.json()).canvas : null;
+            if(!current()) return {saved:false, hasLateChanges:false};
+            if(serverCanvas?.project_id === projectId && Array.isArray(serverCanvas.nodes)){
+                applyMergedServerCanvas(serverCanvas);
+                const mediaId = flushResult.response.invalidMediaId;
+                // A rejection only attests one ID. Never sanitize unrelated
+                // local media or acknowledge any of the rejected edit batch.
+                if(mediaId && await refreshProjectMediaLibraryItems() && current()){
+                    const restoredNodes = filterDanglingProjectMediaImages(canvasState.nodes, mediaId);
+                    if(restoredNodes.dropped > 0){
+                        canvasState.nodes = restoredNodes.nodes;
+                        canvas.nodes = canvasState.nodes;
+                        observeSmartCanvasPending();
+                        scheduleStateSave();
+                        render();
+                        toast(tr('smart.projectSaveMissingMedia'));
+                        return {saved:false, hasLateChanges:true};
                     }
-                    setProjectSaveState('error', tr('smart.projectConflict'));
-                    return {saved:false, hasLateChanges:true};
                 }
             }
-        } catch(_){ /* 自愈失败落入下方错误路径 */ }
+        } catch(error){
+            // #348: leave the rejected edit pending; the save error is shown below.
+            console.warn('[canvas] media repair unavailable', error);
+        }
+        if(!current()) return {saved:false, hasLateChanges:false};
         setProjectSaveState('error', tr('smart.projectConflict'));
         toast(flushResult.response?.invalidMutationMessage || tr('smart.toastSaveFail'));
         return {saved:false, hasLateChanges:false};
@@ -10756,6 +10764,7 @@ function render(){
             ${smartGroupToolbarHtml(node)}
             ${runTimePillHtml(node)}
             ${deletedInputMarker}
+            ${Array.isArray(node.unavailableUndoMedia) && node.unavailableUndoMedia.length ? `<div class="node-media-save-warning" role="status">${escapeHtml(tr('smart.undoMediaMissingLabel'))}：${escapeHtml(node.unavailableUndoMedia.join('、'))}</div>` : ''}
             ${archiveReasons?.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(archiveReasons.join('\n'))}">${escapeHtml(tr('smart.mediaNotSaved'))}：${escapeHtml(archiveReasons[0])}</div>` : ''}
             ${nodeReferenceNoteHtml(node)}
             <div class="node-body">${body}</div>

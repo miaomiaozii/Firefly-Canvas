@@ -987,8 +987,9 @@ test('R3b: invalid-media recovery drops only confirmed dangling references, neve
     e.ctx.fetch=async(url,options)=>{
         if(options?.method==='PATCH') return {ok:false,status:400,json:async()=>({detail:'项目媒体不存在：gone'})};
         if(url.endsWith('/media')) return {ok:true,status:200,json:async()=>({items:[{asset_id:'live'}]})};
+        assert.equal(url, `/api/project-library/${remote.project_id}`);
         e.edit('B',{userTouchedAt:2345,promptEditedByUser:true});
-        return {ok:true,status:200,json:async()=>remote};
+        return {ok:true,status:200,json:async()=>({canvas:remote})};
     };
     assert.equal(await e.call('saveCanvas'),false);
     assert.equal(e.node().text,'B');assert.equal(e.node().userTouchedAt,2345);assert.equal(e.node().promptEditedByUser,true);
@@ -1028,7 +1029,9 @@ test('R3c: confirmed empty media library removes the last dangling reference wit
     e.ctx.fetch=async(url,options)=>{
         if(options?.method==='PATCH') return {ok:false,status:400,json:async()=>({detail:'project media not found: gone'})};
         if(url.endsWith('/media')) return {ok:true,status:200,json:async()=>({items:[]})};
-        return {ok:true,status:200,json:async()=>seed()};
+        const remote=seed();
+        assert.equal(url, `/api/project-library/${remote.project_id}`);
+        return {ok:true,status:200,json:async()=>({canvas:remote})};
     };
     assert.equal(await e.call('saveCanvas'),false);assert.equal(e.node().text,'keep body');assert.equal(e.node().images.length,0);
     e.ctx.fetch=async()=>({ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})});

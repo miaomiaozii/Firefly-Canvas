@@ -13,18 +13,25 @@ function loadUndo(nodes) {
         canvasState.nodes = canvas.nodes; canvasState.annotations = [];`);
     ctx.sourceProjectId = 'proj';
     ctx.canvasId = 'cv';
+    // This fixture contains only images; rendering and media probes are host seams.
+    ctx.mediaKindForItem = () => 'image';
     const effects = { saves: [], archives: [], toasts: [] };
     ctx.render = () => {};
     ctx.toast = value => effects.toasts.push(value);
     ctx.cancelPendingMediaArchives = () => {};
     ctx.scheduleMediaArchive = images => effects.archives.push(fromContext(images));
     ctx.scheduleSave = () => effects.saves.push(fromContext(evaluate(ctx, 'canvas')));
-    ctx.fetch = async () => ({ok:true, json:async () => ({items:[]})});
+    const items = nodes.flatMap(node => (node.images || []).map(({asset_id}) => ({asset_id})));
+    const catalog = async url => {
+        assert.equal(url, '/api/project-library/proj/media');
+        return {ok:true, json:async () => ({items})};
+    };
+    ctx.fetch = catalog;
     harness.element('smartUndoButton');
     harness.element('smartRedoButton');
     loadModules(ctx, ['canvas-undo.js']);
     const seal = () => ctx.finalizePendingCanvasUndo();
-    return { ctx, harness, effects, seal,
+    return { ctx, harness, effects, seal, catalog,
         nodes: () => fromContext(evaluate(ctx, 'canvasState.nodes')) };
 }
 
@@ -49,7 +56,7 @@ test('undo during an in-flight save restores prompt and exact metadata without e
     evaluate(h.ctx, `canvasState.nodes.push({id:'remote', type:'smart-image', images:[{output_id:'remote-output', asset_id:'remote-asset'}]});`);
     const beforeUndo = fromContext(evaluate(h.ctx, 'canvas'));
     await h.ctx.performUndo();
-    assert.deepEqual(h.nodes(), [prompt, {id:'legacy', type:'smart-prompt', text:'old'},
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes())), [prompt, {id:'legacy', type:'smart-prompt', text:'old'},
         {id:'remote', type:'smart-image', images:[{output_id:'remote-output', asset_id:'remote-asset'}]}]);
     const journal = h.ctx.createSmartCanvasPendingJournal({mergeValue:mutations.mergeCanvasValue});
     journal.record(beforeUndo, evaluate(h.ctx, 'canvas'));
@@ -60,7 +67,7 @@ test('undo during an in-flight save restores prompt and exact metadata without e
     assert.deepEqual(fromContext(journal.replay(acknowledged.canvas).canvas.nodes),
         [prompt, {id:'legacy', type:'smart-prompt', text:'old'}], 'an old save ack cannot swallow the later compensating restore');
     await h.ctx.performRedo();
-    assert.deepEqual(h.nodes(), [...saving,
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes())), [...saving,
         {id:'remote', type:'smart-image', images:[{output_id:'remote-output', asset_id:'remote-asset'}]}]);
     assert.equal(h.nodes()[0].created_at, 17, 'redo restores identity/time, not a newly-created node');
 });
@@ -135,12 +142,12 @@ test('#146 redo archives only removed assets while selection and annotations rou
     h.seal();
     evaluate(h.ctx, `canvasState.annotations.push({id:'remote-note',text:'remote'});`);
     await h.ctx.performUndo();
-    assert.deepEqual(h.nodes().find(n => n.id === 'image'), original);
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes().find(n => n.id === 'image'))), original);
     assert.deepEqual(fromContext(evaluate(h.ctx, '[canvasState.selectedId,canvasState.selectedIds,canvasState.selectedImage,canvasState.annotations]')),
         ['image',['image'],{nodeId:'image',index:0},[{id:'note',text:'before'},{id:'remote-note',text:'remote'}]]);
     await h.ctx.performRedo();
-    assert.deepEqual(h.nodes(), [survivor]);
-    assert.deepEqual(h.effects.archives, [[{output_id:'o1',asset_id:'a'}]]);
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes())), [survivor]);
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.effects.archives)), [[{output_id:'o1',asset_id:'a'}]]);
     assert.deepEqual(fromContext(evaluate(h.ctx, '[canvasState.selectedId,canvasState.selectedIds,canvasState.selectedImage,canvasState.annotations]')),
         ['survivor',['survivor'],{nodeId:'survivor',index:0},[{id:'note',text:'after'},{id:'remote-note',text:'remote'}]]);
 });
@@ -165,7 +172,7 @@ function duplicateMergeUndo() {
 test('#573: duplicate image occurrences round-trip after hydration without treating display URLs as concurrent edits', async () => {
     const {h,source,target,a,b} = duplicateMergeUndo();
     await h.ctx.performUndo();
-    assert.deepEqual(h.nodes().find(n => n.id === 'source'), source);
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes().find(n => n.id === 'source'))), source);
     const restored = h.nodes().find(n => n.id === 'target');
     assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(restored)), target);
     assert.ok(restored.images.every(item => item.url.startsWith('/api/project-library/proj/media/')));
@@ -301,8 +308,9 @@ test('#62 media refresh during undo cannot discard a remote node received while 
     evaluate(h.ctx, `canvasState.nodes.push({id:'remote', type:'smart-prompt', text:'received while undo awaited'});`);
     finishRefresh({ok:true, json:async () => ({items:[{asset_id:'a'}]})});
     await undo;
-    assert.deepEqual(h.nodes(), [{id:'image', type:'smart-image', images:[{output_id:'o',asset_id:'a'}]},
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes())), [{id:'image', type:'smart-image', images:[{output_id:'o',asset_id:'a'}]},
         {id:'remote', type:'smart-prompt', text:'received while undo awaited'}]);
+    assert.equal(h.nodes()[0].images[0].url, '/api/project-library/proj/media/a');
 });
 
 test('undo waiting for media refresh aborts safely when a newer local action becomes undoable', async () => {
@@ -324,8 +332,10 @@ test('undo waiting for media refresh aborts safely when a newer local action bec
     assert.deepEqual(h.nodes(), [{...original, text:'newer local edit', images:[]}], 'outdated undo must not consume a different action');
     await h.ctx.performUndo();
     assert.deepEqual(h.nodes(), [{...original, images:[]}], 'newer edit is still the next undo step');
+    h.ctx.fetch = h.catalog;
     await h.ctx.performUndo();
-    assert.deepEqual(h.nodes(), [original], 'the deferred original action is still undoable');
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes())), [original], 'the deferred original action is still undoable');
+    assert.equal(h.nodes()[0].images[0].url, '/api/project-library/proj/media/a');
     await h.ctx.performRedo();
     await h.ctx.performRedo();
     assert.deepEqual(h.nodes(), [{...original, text:'newer local edit', images:[]}], 'both actions retain coherent redo order');
@@ -338,7 +348,7 @@ test('capture committed before thumbnail detachment seals after the actual mutat
     evaluate(h.ctx, `canvasState.nodes[0].images = []; canvasState.nodes.push({id:'detached', type:'smart-image', images:[{output_id:'o',asset_id:'a'}]});`);
     h.seal();
     await h.ctx.performUndo();
-    assert.deepEqual(h.nodes(), [{id:'image', type:'smart-image', images:[{output_id:'o',asset_id:'a'}]}]);
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes())), [{id:'image', type:'smart-image', images:[{output_id:'o',asset_id:'a'}]}]);
 });
 
 test('#62 hard deletion strips an undo whose media reference exists only in the action after-value', () => {
@@ -422,12 +432,12 @@ test('undo and redo preserve later remote output identities and group members', 
     evaluate(h.ctx, `canvasState.nodes[0].items.push('remote');
         canvasState.nodes[0].images.push({output_id:'o3', asset_id:'shared', name:'remote'});`);
     await h.ctx.performUndo();
-    assert.deepEqual(h.nodes()[0], {id:'g', type:'smart-group', items:['p','remote'], images:[
+    assert.deepEqual(fromContext(h.ctx.mediaReferencesForStorage(h.nodes()[0])), {id:'g', type:'smart-group', items:['p','remote'], images:[
         {output_id:'o1', asset_id:'shared', name:'before'}, {output_id:'o2', asset_id:'shared', name:'untouched'},
         {output_id:'o3', asset_id:'shared', name:'remote'}]});
     await h.ctx.performRedo();
     // Concurrent insertions have no required relative order; membership is the undo contract.
-    const redone = h.nodes()[0];
+    const redone = fromContext(h.ctx.mediaReferencesForStorage(h.nodes()[0]));
     assert.deepEqual({...redone, items:[...redone.items].sort()}, {id:'g', type:'smart-group', items:['local','p','remote'], images:[
         {output_id:'o1', asset_id:'shared', name:'edited'}, {output_id:'o2', asset_id:'shared', name:'untouched'},
         {output_id:'o3', asset_id:'shared', name:'remote'}]});

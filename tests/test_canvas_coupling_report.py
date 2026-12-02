@@ -224,8 +224,8 @@ class CanvasCouplingReportTests(unittest.TestCase):
         rev = _cached_reverse()
         self.assertEqual(rev["reverse_names"], 288)
         self.assertEqual(rev["reverse_core_refs"], 1057)
-        self.assertEqual(rev["core_dominant_names"], 189)
-        self.assertEqual(rev["core_dominant_core_refs"], 851)
+        self.assertEqual(rev["core_dominant_names"], 190)
+        self.assertEqual(rev["core_dominant_core_refs"], 852)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 36)
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)

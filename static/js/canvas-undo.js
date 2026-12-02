@@ -275,7 +275,6 @@ function applyCanvasUndoSnapshot(snap, restoredNodes){
         canvas.nodes = canvasState.nodes;
         canvasCore.rebuildMarkedAssetIdsFromNodeFlags();
     }
-    if(restoredNodes.dropped > 0) toast(tr('smart.toastDanglingMediaDropped'));
     if(canvas) canvas.connections = snap.connections;
     canvasState.selectedId = snap.selectedId;
     canvasState.selectedIds = snap.selectedIds;
@@ -365,18 +364,17 @@ async function restoreCanvasUndoDelta(snap, direction){
     let result = apply();
     if(!result) return;
     if(result.conflicts.length) return handleCanvasUndoConflict(context, snap, direction, result.conflicts);
-    let restoredNodes = filterDanglingProjectMediaImages(result.canvas.nodes);
-    if(restoredNodes.dropped > 0){
-        await refreshProjectMediaLibraryItems();
-        // A local action (or another undo) may have changed the stack during IO.
-        // Leave both entries untouched rather than popping an unrelated action.
-        if(!canvasUndoRestoreIsCurrent(context, snap, direction)) return;
-        // 拉库期间也可能收到远端实体；基于最新 live 状态重新应用同一操作范围。
+    const current = () => canvasUndoRestoreIsCurrent(context, snap, direction);
+    const check = prepareCanvasUndoMedia(result.canvas.nodes, context.projectId, current);
+    const media = check && await check;
+    if(!current() || (check && !media)) return;
+    if(check){
+        // A restore receipt or a second window can move the server base during I/O.
         result = apply();
         if(!result) return;
         if(result.conflicts.length) return handleCanvasUndoConflict(context, snap, direction, result.conflicts);
-        restoredNodes = filterDanglingProjectMediaImages(result.canvas.nodes);
     }
+    const restoredNodes = repairUndoMediaImages(result.canvas.nodes, media?.missing);
     const reverse = {...snapshotForUndo(), actionDeltaVersion:1, actionDelta:snap.actionDelta};
     if(snap.keepReplacedMedia) reverse.keepReplacedMedia = true;
     if(direction === 'backward'){
@@ -396,7 +394,7 @@ async function restoreCanvasUndoDelta(snap, direction){
         applyCanvasUndoSnapshot({...snap, ...result.canvas}, restoredNodes);
         if(direction === 'forward' && !snap.keepReplacedMedia && lostImages.length) scheduleMediaArchive(lostImages);
     } finally { undoSuppressed = false; }
-    toast(tr(direction === 'backward' ? 'smart.toastUndone' : 'smart.toastRedone'));
+    announceCanvasUndoMedia(restoredNodes, direction);
     syncUndoRedoButtons();
     scheduleUndoStackPersist();
 }
@@ -541,14 +539,11 @@ async function performUndo(){
         }
         if(!canvasUndoConversationIntentsAllowed(snap.nodes)) return;
         const context = canvasUndoRestoreContext();
-        // #62 B-5(L2): 兜底过滤——快照里引用的媒体若已被硬删（悬空 asset_id），
-        // 服务端 upsert 校验会 400「项目媒体不存在」，画布会进入持续保存失败死锁。
-        let restoredNodes = filterDanglingProjectMediaImages(snap.nodes);
-        if(restoredNodes.dropped > 0 && await refreshProjectMediaLibraryItems()){
-            // 内存库可能陈旧（本会话新生产的媒体尚未登记）→ 重新拉取后再验，避免误删存活图片
-            restoredNodes = filterDanglingProjectMediaImages(snap.nodes);
-        }
-        if(!canvasUndoRestoreIsCurrent(context, snap, 'backward') || !canvasUndoConversationIntentsAllowed(restoredNodes.nodes)) return;
+        const current = () => canvasUndoRestoreIsCurrent(context, snap, 'backward');
+        const check = prepareCanvasUndoMedia(snap.nodes, context.projectId, current);
+        const media = check && await check;
+        if(!current() || check && !media || !canvasUndoConversationIntentsAllowed(snap.nodes)) return;
+        const restoredNodes = repairUndoMediaImages(snap.nodes, media?.missing);
         const reverse = snapshotForUndo();
         delete reverse.actionDeltaVersion; // 旧条目的反向条目也保持旧快照语义，不隐式迁移。
         undoStack.pop();
@@ -557,7 +552,7 @@ async function performUndo(){
         undoSuppressed = true;
         try { applyCanvasUndoSnapshot(snap, restoredNodes); }
         finally { undoSuppressed = false; }
-        toast(tr('smart.toastUndone'));
+        announceCanvasUndoMedia(restoredNodes, 'backward');
         syncUndoRedoButtons();
         scheduleUndoStackPersist();
         return;
@@ -581,12 +576,11 @@ async function performRedo(){
         if(snap.projectOriginalDelete){ redoStack.pop(); continue; }
         if(!canvasUndoConversationIntentsAllowed(snap.nodes)) return;
         const context = canvasUndoRestoreContext();
-        // #62 B-5(L2): 同 performUndo——过滤已硬删媒体的悬空引用，避免保存死锁。
-        let restoredNodes = filterDanglingProjectMediaImages(snap.nodes);
-        if(restoredNodes.dropped > 0 && await refreshProjectMediaLibraryItems()){
-            restoredNodes = filterDanglingProjectMediaImages(snap.nodes);
-        }
-        if(!canvasUndoRestoreIsCurrent(context, snap, 'forward') || !canvasUndoConversationIntentsAllowed(restoredNodes.nodes)) return;
+        const current = () => canvasUndoRestoreIsCurrent(context, snap, 'forward');
+        const check = prepareCanvasUndoMedia(snap.nodes, context.projectId, current);
+        const media = check && await check;
+        if(!current() || check && !media || !canvasUndoConversationIntentsAllowed(snap.nodes)) return;
+        const restoredNodes = repairUndoMediaImages(snap.nodes, media?.missing);
         const reverse = snapshotForUndo();
         delete reverse.actionDeltaVersion;
         redoStack.pop();
@@ -610,7 +604,7 @@ async function performRedo(){
             // #146: 重做删除后，对丢失的图片重新调度归档。
             if(lostImages.length) scheduleMediaArchive(lostImages);
         } finally { undoSuppressed = false; }
-        toast(tr('smart.toastRedone'));
+        announceCanvasUndoMedia(restoredNodes, 'forward');
         syncUndoRedoButtons();
         scheduleUndoStackPersist();
         return;
@@ -619,28 +613,126 @@ async function performRedo(){
     syncUndoRedoButtons();
 }
 
-// #62 B-5(L2): 应用 undo/redo 快照前，剔除项目媒体已不存在（已硬删）的 image 引用。
-// 资源库未加载（空）时无法判定，跳过过滤——由保存 400 自愈（C-4）兜底。
-function filterDanglingProjectMediaImages(snapshotNodes, {libraryKnownLoaded=false}={}){
-    const libraryItems = canvasState.projectMediaLibrary?.items || [];
-    if(!Array.isArray(snapshotNodes) || (!libraryItems.length && !libraryKnownLoaded)) return {nodes: snapshotNodes, dropped: 0};
-    const liveAssets = new Set(libraryItems.map(item => String(item?.asset_id || '')).filter(Boolean));
+function canvasUndoImageAssetIds(nodes){
+    return new Set((nodes || []).flatMap(node => (node?.images || []).map(image => String(image?.asset_id || ''))).filter(Boolean));
+}
+
+function announceCanvasUndoMedia(restored, direction){
+    toast(tr(restored.dropped ? 'smart.undoMediaUnavailable' : direction === 'backward' ? 'smart.toastUndone' : 'smart.toastRedone'));
+}
+
+function repairUndoMediaImages(snapshotNodes, missing=new Set()){
     let dropped = 0;
-    const nodes = snapshotNodes.map(node => {
-        if(!node || !Array.isArray(node.images)) return node;
-        const images = node.images.filter(image => {
+    const nodes = (snapshotNodes || []).map(node => {
+        if(!Array.isArray(node?.images)) return node;
+        const names = [];
+        const images = node.images.flatMap(image => {
             const assetId = String(image?.asset_id || '');
-            return !assetId || liveAssets.has(assetId);
+            if(assetId && missing.has(assetId)){
+                names.push(String(image.name || assetId));
+                return [];
+            }
+            // Undo deltas are stored without computed URLs. Render from the
+            // project-owned file immediately, independently of the next PATCH.
+            return [assetId && !image.url ? hydrateProjectMediaReferences(image) : image];
         });
-        if(images.length === node.images.length) return node;
-        dropped += node.images.length - images.length;
-        return {...node, images};
+        dropped += names.length;
+        if(names.length){
+            return {...node, images, unavailableUndoMedia:[...new Set([...(node.unavailableUndoMedia || []), ...names])]};
+        }
+        return images.every((image, index) => image === node.images[index]) ? node : {...node, images};
     });
     return {nodes, dropped};
 }
 
-// 内存媒体库刷新（仅项目媒体列表）：页面加载后新生产的媒体未登记进
-// canvasState.projectMediaLibrary，悬空过滤会把存活媒体误判为悬空而剥离（复制→撤回丢光图片事故）。
+function prepareCanvasUndoMedia(nodes, projectId, current){
+    if(!projectId) return null;
+    const live = canvasUndoImageAssetIds(canvasState.nodes);
+    const core = window.canvasCore;
+    const shadow = core.smartCanvasServerShadow;
+    const catalog = canvasState.projectMediaLibrary;
+    // An unsaved deletion still has a durable reference protecting its file.
+    // Keep that undo synchronous only when no save or archive can remove it.
+    if(core.canvasSyncInFlight === false && shadow?.project_id === projectId && shadow.id === canvas.id
+        && catalog?.loaded && catalog.projectId === projectId){
+        const known = new Set(catalog.items.map(item => item.asset_id));
+        for(const id of canvasUndoImageAssetIds(shadow.nodes)){
+            if(known.has(id) && !pendingProjectMediaArchive(projectId, id)) live.add(id);
+        }
+    }
+    const additions = [...canvasUndoImageAssetIds(nodes)].filter(id => !live.has(id));
+    if(!additions.length) return null;
+    return resolveCanvasUndoMedia(additions, projectId, current).catch(() => {
+        if(current()) toast(tr('smart.undoMediaCheckFailed'));
+        return null;
+    });
+}
+
+async function resolveCanvasUndoMedia(assetIds, projectId, current){
+    // Wait for an already dispatched archive before asking the catalog. A
+    // catalog read before that receipt could attest a file about to disappear.
+    const archiving = assetIds.map(id => pendingProjectMediaArchive(projectId, id)).filter(Boolean);
+    if(archiving.length) await Promise.all(archiving);
+    if(!current()) return null;
+    const catalog = () => new Set(canvasState.projectMediaLibrary.items.map(item => String(item.asset_id || '')));
+    const refresh = async () => {
+        if(!await refreshProjectMediaLibraryItems() || !current()) throw new Error('project media catalog unavailable');
+        return catalog();
+    };
+    const active = await refresh();
+    const missing = new Set(assetIds.filter(id => !active.has(id)));
+    if(!missing.size) return {missing};
+    const base = `/api/project-library/${encodeURIComponent(projectId)}`;
+    const recoverableIds = async () => {
+        const trash = await fetch(`${base}/trash/media`);
+        const {items} = trash.ok ? await trash.json() : {};
+        if(!Array.isArray(items)) throw new Error('project media trash unavailable');
+        // Canvas undo must not reverse a different deletion operation.
+        return new Set(items.filter(item => item.reason === 'node-delete' && !item.deletion_id && !item.agent_deletion_id)
+            .map(item => String(item.asset_id)).filter(id => missing.has(id)));
+    };
+    const opened = await fetch(base);
+    let authority = opened.ok ? (await opened.json()).canvas : null;
+    const ownsRevision = server => server?.project_id === projectId && Number.isInteger(server.revision);
+    if(!current()) return null;
+    if(!ownsRevision(authority)) throw new Error('project revision unavailable');
+    const recoverable = await recoverableIds();
+    for(const assetId of recoverable){
+        for(let retry = 0; retry < 2; retry++){
+            if(!current()) return null;
+            const response = await fetch(`${base}/trash/media/restore`, {
+                method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({asset_id:assetId, base_revision:authority.revision}),
+            });
+            const data = await response.json();
+            if(!current()) return null;
+            if(response.ok && data.restored === assetId && ownsRevision(data.canvas)){
+                authority = data.canvas;
+                break;
+            }
+            if(response.status === 409 && ownsRevision(data.detail?.canvas)){
+                authority = data.detail.canvas;
+                if(retry === 0 && (await recoverableIds()).has(assetId)) continue;
+            }
+            if([404,409].includes(response.status)) break;
+            throw new Error('project media restore unconfirmed');
+        }
+    }
+    // A racing tab may have restored the same item first; a fresh catalog,
+    // not a 409 or an optimistic receipt, decides what can enter the graph.
+    const confirmed = await refresh();
+    applyMergedServerCanvas(authority);
+    return {missing:new Set([...missing].filter(id => !confirmed.has(id)))};
+}
+
+function filterDanglingProjectMediaImages(snapshotNodes, assetId){
+    const library = canvasState.projectMediaLibrary;
+    if(!assetId || !library?.loaded || library.projectId !== undoStackProjectId()
+        || library.items.some(item => item.asset_id === assetId)) return {nodes:snapshotNodes, dropped:0};
+    return repairUndoMediaImages(snapshotNodes, new Set([assetId]));
+}
+
+// An empty response is authoritative only after the current project's GET succeeds.
 async function refreshProjectMediaLibraryItems(){
     // Keep the pre-existing sourceProjectId/canvasId lookup for legacy documents;
     // the await guard must compare the same scope that selected the GET URL.
@@ -654,7 +746,7 @@ async function refreshProjectMediaLibraryItems(){
         if(!stillCurrent() || !res.ok) return false;
         const data = await res.json();
         if(!stillCurrent() || !Array.isArray(data?.items)) return false;
-        canvasState.projectMediaLibrary = {items: data.items};
+        canvasState.projectMediaLibrary = {projectId, loaded:true, items:data.items};
         return true;
     } catch { return false; }
 }

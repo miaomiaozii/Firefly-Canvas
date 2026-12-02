@@ -151,6 +151,9 @@ CATEGORY_BY_NAME = {
     "finalizePendingCanvasUndo": "hub",
     "reconcileCanvasDeltaMediaReferences": "util",
     "refreshProjectMediaLibraryItems": "hub",
+    "applyMergedServerCanvas": "hub",
+    "canvasSyncInFlight": "state",
+    "filterDanglingProjectMediaImages": "hub",
     "receiveAgentSettingsCanvas": "hub",
     "syncAgentInputNodeRefs": "hub",  # #409: TUI-owned draft/DOM synchronization, not a pure lower-layer utility.
     "canvasForStorage": "hub",  # #392: canonical storage service; also reads project/default/UI compatibility state.

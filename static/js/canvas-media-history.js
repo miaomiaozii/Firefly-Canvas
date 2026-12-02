@@ -36,7 +36,12 @@ const smartHistoryVirtualState = {
 // tests/test_orphan_media_archive_guard.py 钉住 ARCHIVE_DELAY_MS >= DEBOUNCED_SAVE_MS，
 // 若有人恢复计时器式归档，数值下界先变红。
 const ARCHIVE_DELAY_MS = 3000; // #217 哨兵常量：无任何计时器使用它，见 tests/test_orphan_media_archive_guard.py
-let pendingMediaArchives = []; // [{ images: [...] }]
+let pendingMediaArchives = [];
+const projectMediaArchiveRequests = new Map();
+
+function pendingProjectMediaArchive(projectId, assetId){
+    return projectMediaArchiveRequests.get(JSON.stringify([projectId, assetId]));
+}
 
 function scheduleMediaArchive(images){
     if(!images.length) return;
@@ -587,20 +592,30 @@ async function cascadeArchiveDeletedMedia(images){
     });
     const toArchive = [...assetIds].filter(id => !stillReferenced.has(id));
     if(!toArchive.length) return;
-    await Promise.all(toArchive.map(async assetId => {
-        try {
-            const result = await archiveProjectMediaAsset(assetId, 'node-delete');
-            if(result.ok){
-                removeProjectMediaFromCache(assetId);
-                if(assetLibraryIsProject()) renderAssetLibrary();
+    const projectId = canvas?.project_id || canvas?.project || canvasCore.canvasId;
+    const canvasScope = canvas?.id;
+    const stillCurrent = () => canvas?.id === canvasScope
+        && (canvas?.project_id || canvas?.project || canvasCore.canvasId) === projectId;
+    await Promise.all(toArchive.map(assetId => {
+        const existing = pendingProjectMediaArchive(projectId, assetId);
+        if(existing) return existing;
+        const key = JSON.stringify([projectId, assetId]);
+        const request = (async () => {
+            try {
+                const result = await archiveProjectMediaAsset(assetId, 'node-delete');
+                if(result.ok && stillCurrent()){
+                    removeProjectMediaFromCache(assetId);
+                    if(assetLibraryIsProject()) renderAssetLibrary();
+                }
+            } catch(err) {
+                // #348: a failed archival attempt must not undo an already committed deletion.
+                console.warn('[media-history] 媒体归档失败，保留在素材库', err);
             }
-        } catch(err) {
-            // #348: 归档是删除后的尽力清理（服务端判定仍被引用 409 等）：保留在库，
-            // 不阻断用户已发起的节点删除；删除本身已成功。
-            console.warn('[media-history] 媒体归档失败，保留在素材库', err);
-        }
+        })().finally(() => projectMediaArchiveRequests.delete(key));
+        projectMediaArchiveRequests.set(key, request);
+        return request;
     }));
-    refreshSmartProjectMediaTrashButton();
+    if(stillCurrent()) refreshSmartProjectMediaTrashButton();
 }
 
 function getMarkedAssetIds(){

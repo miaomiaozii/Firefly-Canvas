@@ -177,7 +177,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # 147 -> 155 -> 153 -> 152：#236 即梦退役删
     # cascade 里即梦相关发图路径引用，净 -1 核心引用（2026-10-29 实测，棘轮随之收紧）。
     # #465：API 复用走模型策略接口，其他引擎刷新输入面板，不从历史模块读取选择器内部状态。
-    "canvas-media-history.js": 102,
+    "canvas-media-history.js": 104,  # #551 binds archive completion to its original project.
     "canvas-generation-tasks.js": 102,  # #576: bounded submit ownership and authoritative marker removal.
     # jimeng 发图/发视频/轮询/取回整块（-15 核心引用，2026-10-29 实测），棘轮随之收紧。
     # 101 -> 103：#237 stop≠error 中性终态在本模块新增 scheduleStateSave/scheduleSave/
@@ -216,7 +216,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # pushUndo/undoStack，核心只调 renderAnnotationLayer/restorePersistedAnnotations 两处接线）。
     # 钉 3 是防未来出现真·smart-canvas.js 顶层名引用而漏计。
     "canvas-annotations.js": 3,
-    "canvas-undo.js": 9,  # #573 reads committed geometry through the drag projection.
+    "canvas-undo.js": 11,  # #551 waits for the original archive before validating restored media.
     "canvas-agent-tui.js": 37,  # #535 dock clicks no longer invoke canvas selection rendering.
     "canvas-agent-navigation.js": 0,  # #421 新模块，核心总引用实测为 0。
     "canvas-agent-activity.js": 0,  # #410 callback-only activity painter.
@@ -271,7 +271,7 @@ FREE_GLOBAL_REFERENCE_CEILINGS = {
     # #272 新建画布批注层：同 REVERSE_REFERENCE_CEILINGS 注释——3 处为字符串字面量误计，
     # 真实自由全局为 0；钉 3 防真·自由全局引用增长。
     "canvas-annotations.js": 3,
-    "canvas-undo.js": 7,  # 正则修正 6->7（+1）
+    "canvas-undo.js": 9,  # #551 checks in-flight archive and save ownership.
     "canvas-agent-tui.js": 33,
     "canvas-agent-navigation.js": 0,  # #421 新模块，自由全局引用实测为 0。
     "canvas-agent-activity.js": 0,  # #410 no free canvas globals.
