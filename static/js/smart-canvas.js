@@ -8247,6 +8247,7 @@ function pasteNodes(){
         idMap.set(n.id, copy.id);
         return copy;
     });
+    // inputNodeIds/sourceNodeId：选中集内的映射到新 ID，外部的保留原 ID（保持连线不断）
     copies.forEach(copy => {
         if(Array.isArray(copy.inputNodeIds)){
             copy.inputNodeIds = copy.inputNodeIds.map(id => idMap.get(id) || id).filter(Boolean);
