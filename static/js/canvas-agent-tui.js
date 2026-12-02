@@ -4175,7 +4175,7 @@ function bindAgentScroll(el, state) {
     const layout = () => { scheduleAgentScrollLayout(state); };
     on(body, 'load', layout, true);
     on(body, 'toggle', layout, true);
-    // Keep middle-button canvas panning available from the history (#314/#317).
+    // #314/#317：左键仍阻止冒泡（防误拖节点/选区）；中键放行——从消息区起手即可平移画布（shell pan 支持 button 0/1）
     on(body, 'mousedown', event => { if (event.button === 0) event.stopPropagation(); });
     on(window, 'resize', layout);
     on(binding.latest, 'mousedown', event => event.stopPropagation());
