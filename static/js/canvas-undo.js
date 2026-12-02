@@ -645,6 +645,8 @@ function repairUndoMediaImages(snapshotNodes, missing=new Set()){
     return {nodes, dropped};
 }
 
+// #62 B-5(L2): 快照里的媒体若已被硬删（悬空 asset_id），服务端 upsert 校验会 400「项目媒体不存在」，
+// 画布会进入持续保存失败死锁。所以恢复前必须确认媒体状态；确认不了就不撤销，不能把快照原样放回。
 function prepareCanvasUndoMedia(nodes, projectId, current){
     if(!projectId) return null;
     const live = canvasUndoImageAssetIds(canvasState.nodes);
@@ -732,6 +734,8 @@ function filterDanglingProjectMediaImages(snapshotNodes, assetId){
     return repairUndoMediaImages(snapshotNodes, new Set([assetId]));
 }
 
+// 页面加载后新生产的媒体不在内存库里；只按缓存判定会把存活媒体当成悬空剥离（复制→撤回丢光图片事故），
+// 所以判定前总是重新拉取。
 // An empty response is authoritative only after the current project's GET succeeds.
 async function refreshProjectMediaLibraryItems(){
     // Keep the pre-existing sourceProjectId/canvasId lookup for legacy documents;

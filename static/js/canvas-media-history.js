@@ -608,7 +608,7 @@ async function cascadeArchiveDeletedMedia(images){
                     if(assetLibraryIsProject()) renderAssetLibrary();
                 }
             } catch(err) {
-                // #348: a failed archival attempt must not undo an already committed deletion.
+                // #348: a failed archival attempt must not undo an already committed deletion; a 409 (still referenced) keeps the asset in the library.
                 console.warn('[media-history] 媒体归档失败，保留在素材库', err);
             }
         })().finally(() => projectMediaArchiveRequests.delete(key));
