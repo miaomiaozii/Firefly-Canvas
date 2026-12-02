@@ -8285,10 +8285,11 @@ function pasteAssetsFromInbox(){
     const spots = CanvasPlacement.rowSpots({ x: center.x, y: center.y }, sizes, boxes);
     pushUndo();
     const created = [];
-    items.forEach((it, i) => {
+    // First add the whole batch; the outer save seals a single undo entry.
+    items.forEach((_, i) => {
         // spot 是左边缘 → createImageNodeAt 取中心对齐同一落点。
         const p = { x: spots[i].x + Math.round(sizes[i].w / 2), y: spots[i].y + Math.round(sizes[i].h / 2) };
-        const node = createImageNodeAt(p, imagesPerItem[i], {skipUndo:true, select:false});
+        const node = createImageNodeAt(p, imagesPerItem[i], {skipUndo:true, select:false, deferCommit:true});
         if(node) created.push(node.id);
     });
     canvasState.selectedId = created.length === 1 ? created[0] : '';
@@ -18908,12 +18909,13 @@ window.FireflyChatCapture?.connect({
     formatDraft: promptHtmlWithMentionTokens, escapeText: escapeHtml,
     viewCenter: viewportCenter, occupied: () => canvasState.nodes.map(node => canvasCore.nodeRect(node)).filter(Boolean),
     findSpot: CanvasPlacement.findFreeSpot, uploadImage: file => uploadFiles([file]),
-    addTextNode: ({x, y}, text) => createPromptNode(x, y, {text, title:tr('smart.chatCaptureTitle')}),
+    // Capture owns the save boundary so its source attribution is included in redo.
+    addTextNode: ({x, y}, text) => createPromptNode(x, y, {text, title:tr('smart.chatCaptureTitle'), deferCommit:true}),
     measureImage: image => {
         const subject = {type:NODE_TYPE_IMAGE, images:[image]};
         return canvasCore.imageLayout(subject.images, canvasCore.mediaNodeDefaultScale(subject), subject);
     },
-    addImageNode: ({x, y}, image) => createNode(x, y, [image]),
+    addImageNode: ({x, y}, image) => createNode(x, y, [image], {deferCommit:true}),
     redraw: render, save: scheduleSave,
 });
 const smartChatDockButton = document.getElementById('smartChatDockOpen');

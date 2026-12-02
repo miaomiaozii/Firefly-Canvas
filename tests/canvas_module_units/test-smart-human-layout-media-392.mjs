@@ -84,6 +84,60 @@ test('#546: pasting into a new image node keeps media and title through undo and
     assert.deepEqual(editGraph(e),after);
 });
 
+test('#563: a batch pasted from the asset inbox is one undo and redo', async()=>{
+    const e=editor([original()]);
+    loadModules(e.ctx,['canvas-placement.js','canvas-node-ops.js']);
+    e.ctx.SMART_CANVAS_ASSET_INBOX_KEY='smart_canvas_asset_inbox';
+    evaluate(e.ctx,'lastMouseWorld={x:320,y:240};');
+    e.ctx.lastNodePasteAt=0;
+    e.ctx.localStorage.setItem(e.ctx.SMART_CANVAS_ASSET_INBOX_KEY, JSON.stringify({items:[
+        {url:'/first.png',name:'first.png',width:160,height:80},
+        {url:'/second.png',name:'second.png',width:80,height:160},
+    ]}));
+    const before=editGraph(e);
+    assert.equal(e.ctx.pasteAssetsFromInbox(),true);
+    const after=editGraph(e);
+    assert.deepEqual(after.nodes.flatMap(node=>(node.images||[]).map(item=>item.url)).sort(), ['/first.png','/second.png']);
+    assert.equal(e.ctx.localStorage.getItem(e.ctx.SMART_CANVAS_ASSET_INBOX_KEY),null);
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),before);
+    await e.ctx.performRedo();
+    assert.deepEqual(editGraph(e),after);
+});
+
+test('#563: a Dock capture seals the node only after it has its source', async t=>{
+    const captures = [
+        {action:'new-text',text:'captured text'},
+        {action:'new-image',mime:'image/gif',bytes:'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'},
+    ];
+    for(const capture of captures) await t.test(capture.action, async()=>{
+        const e=editor([original()]);
+        loadModules(e.ctx,['canvas-placement.js','canvas-node-ops.js','canvas-chat-capture.js']);
+        Object.assign(e.ctx,{atob,viewportCenter:()=>({x:320,y:240}),canvasProjectDeleted:()=>false,
+            uploadFiles:async()=>[{url:'/captured.gif',name:'captured.gif',width:1,height:1}]});
+        const wiring=source.match(/^window\.FireflyChatCapture\?\.connect\(\{[\s\S]*?^\}\);/m)[0];
+        evaluate(e.ctx,wiring);
+        const before=editGraph(e);
+        const receive=e.harness.windowListeners.get('message').at(-1);
+        const reply=await new Promise(resolve=>{
+            let result;
+            receive({isTrusted:true,source:evaluate(e.ctx,'window'),origin:e.ctx.location.origin,
+                data:{channel:'firefly.chat-capture.v1',site:'www.doubao.com',...capture},
+                ports:[{postMessage(value){result=fromContext(value);},close(){resolve(result);}}]});
+        });
+        assert.deepEqual(reply,{ok:true});
+        const after=editGraph(e);
+        const created=after.nodes.find(node=>node.id!=='original');
+        assert.equal(created.chatSourceDomain,'www.doubao.com');
+        if(capture.action==='new-text') assert.equal(created.text,'captured text');
+        else assert.equal(created.images[0].url,'/captured.gif');
+        await e.ctx.performUndo();
+        assert.deepEqual(editGraph(e),before);
+        await e.ctx.performRedo();
+        assert.deepEqual(editGraph(e),after);
+    });
+});
+
 test('#546: dropping a port onto blank canvas undoes and redoes the node and edge together', async()=>{
     const e=editor([original()]);
     loadModules(e.ctx,['canvas-node-ops.js']);

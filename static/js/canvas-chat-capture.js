@@ -150,6 +150,7 @@
             if (point.exhausted) return {ok:false, error:'NO_FREE_SPOT'};
             const node = host.addImageNode(point, image);
             node.chatSourceDomain = site;
+            host.redraw();
             host.save();
             return {ok:true};
         }

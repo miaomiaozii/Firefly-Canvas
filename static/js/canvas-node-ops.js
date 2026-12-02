@@ -63,8 +63,10 @@ function createPromptNode(x, y, options={}){
     if(options.sourceMessageId) node.source_message_id = String(options.sourceMessageId);
     canvasState.nodes.push(node);
     if(options.select !== false) canvasState.selectedId = node.id;
-    canvasCore.render();
-    canvasCore.scheduleSave();
+    if(!options.deferCommit){
+        canvasCore.render();
+        canvasCore.scheduleSave();
+    }
     return node;
 }
 
