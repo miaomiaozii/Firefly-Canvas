@@ -344,7 +344,8 @@ async function handleCanvasUndoConflict(context, snap, direction, conflicts){
     } finally { duplicateUndoConflictDialogs.delete(snap); }
 }
 
-// 差量恢复成功后才移动栈。歧义留在原栈，除非用户明确跳过；redo 复用同一 actionDelta。
+// 差量恢复成功后才移动栈。歧义/异常留在原栈，允许用户处理后重试，除非用户明确跳过（#573）；
+// redo 复用同一 actionDelta，而不是把恢复过程再算成一个新动作。
 async function restoreCanvasUndoDelta(snap, direction){
     const context = canvasUndoRestoreContext();
     const tools = canvasUndoDeltaTools();
