@@ -1520,6 +1520,52 @@ for (const status of [404, 503, 'network-error', 200]) test(`#576 saved marker o
     }
 });
 
+test('#576 a fresh cross-tab 404 waits and reads again after the submit window', async () => {
+    const key = 'peer-key';
+    const node = {id:'img', generationSubmissions:[{idempotencyKey:key, createdAt:1000, requestPayload:{prompt:'old'}}]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    ctx.nowMs = () => 2000;
+    harness.fetchResponder = () => fakeResponse({ok:false, status:404});
+    await globalFunction(ctx, 'lookupSavedImageSubmission')(node.id, key);
+    assert.equal(globalFunction(ctx, 'savedImageSubmissionState')(node.id, key), 'waiting');
+    await globalFunction(ctx, 'resolveSavedImageSubmission')(node.id, key, 'retry');
+    ctx.nowMs = () => 62000;
+    harness.advanceTimers();
+    await tick();
+    assert.equal(globalFunction(ctx, 'savedImageSubmissionState')(node.id, key), 'unverified');
+    assert.equal(harness.fetchLog.length, 2);
+    assert.ok(harness.fetchLog.every(entry => entry.options?.method !== 'POST'));
+});
+
+test('#576 a late lookup cannot forget a marker retired during rebase', async () => {
+    const key = 'peer-rejected';
+    const marker = {idempotencyKey:key, requestPayload:{prompt:'old'}};
+    const node = {id:'img', generationSubmissions:[marker]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    let respond;
+    harness.fetchResponder = () => new Promise(resolve => { respond = resolve; });
+    const lookup = globalFunction(ctx, 'lookupSavedImageSubmission')(node.id, key);
+    globalFunction(ctx, 'rememberRemovedImageSubmissions')({nodes:[{id:node.id,generationSubmissions:[marker]}]}, [{id:node.id}]);
+    delete node.generationSubmissions;
+    respond(fakeResponse({ok:false, status:404}));
+    await lookup;
+    assert.equal(globalFunction(ctx, 'savedImageSubmissionState')(node.id, key), 'retired');
+    assert.equal(harness.fetchLog.length, 1);
+});
+
+test('#576 a definitive foreground rejection retires the exact marker', async () => {
+    const node = {id:'img', type:'smart-image'};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    harness.flushResult = true;
+    harness.fetchResponder = () => fakeResponse({ok:false, status:409});
+    await assert.rejects(globalFunction(ctx, 'runApiGeneration')('test', [], {provider_id:'p1', model:'m1'}, node),
+        error => error.smartSubmissionRejected === true);
+    const key = JSON.parse(harness.fetchLog[0].options.body).idempotency_key;
+    assert.equal(globalFunction(ctx, 'savedImageSubmissionState')(node.id, key), 'retired');
+    assert.equal(node.generationSubmissions, undefined);
+    assert.equal(harness.fetchLog.length, 1);
+});
+
 test('#576 an original terminal receipt clears the saved marker’s busy state', async () => {
     const key = 'browser:proj-1:ph-old';
     const taskId = 'project_img_original';

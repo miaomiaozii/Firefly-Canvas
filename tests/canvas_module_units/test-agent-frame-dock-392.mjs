@@ -42,6 +42,7 @@ function editor(nodes){
         pendingRemoteUpdatedAt:0, pendingAgentMergeFingerprint:'', pendingAgentMergeUndo:false,
         conversationCanvasLastAcceptedRevision:0, smartGenerationNodeRevisions:new Map(), smartNodeRunTokens:new Map(), smartRunTokens:new Map(),
         projectMediaImportCache:new Map(), activeProjectMediaImports:0, projectMediaImportWaiters:[],
+        savedImageSubmissionScope:null,
         SMART_LOG_PREVIEW_NODE_ID:'__preview__', DEBOUNCED_SAVE_MS:3000, viewport:{x:0,y:0,scale:1}, canvasDefaultSmartSettings:{}, initialSmartSettings:{},
         smartSaveButton:null, smartHistoryModal:null, promptInput:null, assetLibraryOpen:false, actionTime:900,
         // Rendering records what the real serializer sees at the first publication boundary.

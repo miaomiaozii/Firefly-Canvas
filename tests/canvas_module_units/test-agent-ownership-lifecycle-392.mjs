@@ -101,6 +101,33 @@ test('#574/#576: a terminal receipt and a retired local intent suppress only the
     assert.deepEqual(merged('two'), ['receipt','abandoned','pending','keep']);
 });
 
+test('#576: a peer save cannot restore an acknowledged removal of a submission marker', async () => {
+    const marker = idempotencyKey => ({idempotencyKey, requestPayload:{prompt:idempotencyKey}});
+    const initial = seed();
+    initial.nodes.push({id:'image', type:'smart-image', images:[], generationSubmissions:[marker('rejected'), marker('keep')]},
+        {id:'peer', type:'smart-image', images:[], generationSubmissions:[marker('rejected')]});
+    const e = editor(initial);
+    e.ctx.smartSettingsForNode = () => ({});
+    e.live().nodes.find(node => node.id === 'image').x = 500;
+    e.call('observeSmartCanvasPending');
+    const remote = copy(initial);
+    remote.revision++;
+    remote.nodes.find(node => node.id === 'image').generationSubmissions = [marker('keep'), marker('new-remote')];
+    assert.equal(e.call('applyMergedServerCanvas', remote), true);
+    const image = e.state().nodes.find(node => node.id === 'image');
+    assert.equal(image.x, 500);
+    assert.deepEqual(image.generationSubmissions.map(item => item.idempotencyKey).sort(), ['keep', 'new-remote']);
+    assert.equal(e.state().nodes.find(node => node.id === 'peer').generationSubmissions[0].idempotencyKey, 'rejected');
+    const writes = [];
+    e.ctx.fetch = async (_url, options) => {
+        writes.push(JSON.parse(options.body));
+        return {ok:true, status:200, json:async()=>({saved:true, revision:6, updated_at:600})};
+    };
+    assert.equal(await e.call('saveCanvas'), true);
+    const saved = writes.flatMap(batch => batch.mutations).find(op => op.node?.id === 'image');
+    assert.deepEqual(saved.node.generationSubmissions.map(item => item.idempotencyKey).sort(), ['keep', 'new-remote']);
+});
+
 test('#413 completion GET is not branch activity, while new messages and completion turns still protect history', async t=>{
     for(const [handler,args,fields] of [
         ['forkAgentSession',['entry','Fork'],{branches:[{id:'old'},{id:'new'}],current_branch:'new'}],

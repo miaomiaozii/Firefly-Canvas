@@ -5500,6 +5500,10 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     const preMergeSnapshot = wantsAgentUndo ? snapshotForUndo() : null;
     const remoteNodes = hydrateProjectMediaReferences((Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean));
     const serverRevision = Number(serverCanvas.revision || 0);
+    const previousServer = smartCanvasPendingState().server;
+    if(isProjectCanvasData(serverCanvas) && serverRevision > Number(previousServer?.revision || 0)){
+        rememberRemovedImageSubmissions(previousServer, remoteNodes);
+    }
     if(serverRevision > 0){
         remoteNodes.forEach(node => {
             const nodeId = String(node?.id || '');
@@ -10117,8 +10121,10 @@ async function cancelProjectVideoRecovery(taskId){
 
 function unverifiedImageSubmissionsHtml(node, overlay){
     const markers = unverifiedImageSubmissions(node);
-    if(!markers.length) return '';
+    const waiting = hasWaitingSavedImageSubmission(node);
+    if(!waiting && !markers.length) return '';
     return `<div class="image-submission-review ${overlay ? 'image-submission-review-overlay' : ''}">
+        ${waiting ? `<span class="image-submission-waiting" role="status">${escapeHtml(tr('smart.savedSubmissionWaiting'))}</span>` : ''}
         ${markers.map(marker => `<div class="image-submission-review-card">
             <span role="status">${escapeHtml(tr('smart.savedSubmissionUnknown'))}</span>
             <div>

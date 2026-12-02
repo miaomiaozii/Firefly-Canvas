@@ -23,9 +23,16 @@ function rememberRegisteredSmartSubmission(key){
     registeredSmartSubmissions.add(key);
     if(registeredSmartSubmissions.size > 512) registeredSmartSubmissions.delete(registeredSmartSubmissions.values().next().value);
 }
-// #189: only this page owns the right to submit after its pre-generation save failed.
+// #189: idempotency keys of generation requests whose pre-generation flush failed.
+// They stay pending until the canvas save settles, when markAutosaveSaved() replays
+// them (the server dedupes by key). In-memory only: only this page owns the right to
+// submit; after a reload the persisted marker is looked up, never resubmitted (#576).
 const smartPendingPersistenceKeys = new Set();
 let savedImageSubmissionScope = null;
+// #576: allow 60s for pre-submit saves and same-key transport replay. The sender
+// stops at the same cutoff a peer uses before offering a new paid submission.
+const SMART_IMAGE_SUBMIT_WINDOW_MS = 60000;
+const SMART_IMAGE_SUBMIT_RECHECK_MS = 2000;
 // Pending action runtime claims; durable records live on the anchored node.
 // video/local-edit/photoshop retain clear-on-send. Conversation keeps its record
 // and claim until formal registration is confirmed under the original request key;
@@ -122,17 +129,25 @@ function clearSmartGenerationSubmission(node, idempotencyKey){
     else delete node.generationSubmissions;
 }
 
-async function postProjectImageTaskWithReplay(projectId, payload, maxAttempts=2){
+function smartImageSubmitDeadline(submission){
+    const created = Number(submission?.createdAt);
+    return Number.isFinite(created) && created > 0 ? created + SMART_IMAGE_SUBMIT_WINDOW_MS : 0;
+}
+
+async function postProjectImageTaskWithReplay(projectId, payload, maxAttempts=2, deadline=0){
     let lastError = null;
     for(let attempt = 0; attempt < maxAttempts; attempt += 1){
+        const remaining = deadline ? Math.ceil(deadline - nowMs()) : 0;
+        if(deadline && remaining <= 0) break;
         try {
             const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/image-generation-tasks`, {
-                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload),
+                signal:deadline ? globalThis.AbortSignal?.timeout?.(Math.min(SMART_IMAGE_SUBMIT_WINDOW_MS, remaining)) : undefined
             });
             const data = await response.json().catch(() => ({}));
             if(response.ok && (maxAttempts > 1 || data.task_id)) return data;
             const error = new Error(apiErrorMessage(data, tr('smart.errRunFailed')));
-            if(!response.ok && response.status < 500){
+            if(response.status >= 400 && response.status < 500){
                 error.smartSubmissionRejected = true;
                 throw error;
             }
@@ -225,6 +240,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             idempotency_key:runOptions.idempotencyKey || `browser:${projectId}:${pendingHistoryId || uid('generation')}`
         };
         // A save/rebase can expose the marker to recovery while the foreground still owns the submission.
+        const scope = savedImageSubmissions();
         const recoveryKey = JSON.stringify([projectId, resultNode.id, payload.idempotency_key]);
         activeSmartSubmissionRecoveries.add(recoveryKey);
         try {
@@ -243,11 +259,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
                 catch(error) {
                     // This intent never reached POST; do not leave a reloadable submission behind.
                     const live = canvasState.nodes.find(item => item.id === resultNode.id);
-                    clearSmartGenerationSubmission(resultNode, payload.idempotency_key);
-                    if((canvas?.project_id || canvas?.project || canvasCore.canvasId) === projectId){
-                        clearSmartGenerationSubmission(live, payload.idempotency_key);
-                        canvasCore.scheduleSave();
-                    }
+                    if(savedImageSubmissions() === scope) retireSavedImageSubmission(live || resultNode, payload.idempotency_key);
                     throw error;
                 }
             }
@@ -264,11 +276,11 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             payload.base_revision = Number(canvas.revision || payload.base_revision || 0);
             if(submission) submission.requestPayload = {...payload};
             let task;
-            try { task = await postProjectImageTaskWithReplay(projectId, payload); }
+            try { task = await postProjectImageTaskWithReplay(projectId, payload, 2, smartImageSubmitDeadline(submission)); }
             catch(error){
-                if(runOptions.loopIntent && error?.smartSubmissionRejected){
-                    clearSmartGenerationSubmission(resolveResultNode(), payload.idempotency_key);
-                    canvasCore.scheduleSave();
+                if(error?.smartSubmissionRejected && savedImageSubmissions() === scope){
+                    const live = canvasState.nodes.find(item => item.id === payload.result_node_id);
+                    retireSavedImageSubmission(live || resultNode, payload.idempotency_key);
                 }
                 throw error;
             }
@@ -1433,6 +1445,10 @@ function unverifiedImageSubmissions(node){
     return smartGenerationSubmissions(node).filter(item => savedImageSubmissionState(node.id, item.idempotencyKey) === 'unverified');
 }
 
+function hasWaitingSavedImageSubmission(node){
+    return smartGenerationSubmissions(node).some(item => savedImageSubmissionState(node.id, item.idempotencyKey) === 'waiting');
+}
+
 function currentSavedImageSubmission(scope, nodeId, key){
     if(savedImageSubmissions() !== scope) return null;
     const node = canvasState.nodes.find(item => item.id === nodeId);
@@ -1440,9 +1456,25 @@ function currentSavedImageSubmission(scope, nodeId, key){
     return node && marker ? {node, marker} : null;
 }
 
+function rememberRemovedImageSubmissions(previous, remoteNodes){
+    const remote = new Map(remoteNodes.map(node => [String(node?.id || ''), node]));
+    const scope = savedImageSubmissions();
+    // A marker removed from an acknowledged snapshot is not a new local intent.
+    // Remember its removal before union and journal replay can bring it back.
+    for(const node of previous?.nodes || []){
+        const id = String(node?.id || '');
+        if(!id || !remote.has(id)) continue;
+        const remaining = new Set(smartGenerationSubmissions(remote.get(id)).map(item => item.idempotencyKey));
+        for(const {idempotencyKey:key} of smartGenerationSubmissions(node)){
+            if(!remaining.has(key)) scope.states.set(savedImageSubmissionKey(id, key), 'retired');
+        }
+    }
+}
+
 function retireSavedImageSubmission(node, key){
     // A concurrent canvas rebase must not restore a marker this page already resolved.
     savedImageSubmissions().states.set(savedImageSubmissionKey(node.id, key), 'retired');
+    smartPendingPersistenceKeys.delete(key);
     clearSmartGenerationSubmission(node, key);
     node.pending = Math.max(smartGenerationSubmissions(node).length,
         smartPendingTasks(node).reduce((sum, task) => sum + Math.max(1, Number(task.count || 1)), 0));
@@ -1458,6 +1490,7 @@ async function lookupSavedImageSubmission(nodeId, key){
         || smartPendingPersistenceKeys.has(key)) return;
     scope.states.set(markerKey, 'looking');
     const query = new URLSearchParams({idempotency_key:key, result_node_id:nodeId});
+    const checkedAt = nowMs();
     let original;
     try {
         const response = await fetch(`/api/project-library/${encodeURIComponent(scope.projectId)}/image-generation-tasks/by-idempotency?${query}`, {
@@ -1465,16 +1498,27 @@ async function lookupSavedImageSubmission(nodeId, key){
         });
         if(response.ok) original = await response.json();
     } catch {
-        // #348: lookup failure goes to the unverified card, never to a paid submit.
+        // #348: lookup failure never triggers an automatic paid submit.
         console.warn('Saved image submission lookup unavailable');
     }
+    if(scope.states.get(markerKey) !== 'looking') return;
     const current = currentSavedImageSubmission(scope, nodeId, key);
     if(!current){
         scope.states.delete(markerKey);
         return;
     }
     if(typeof original?.task_id !== 'string' || !original.task_id || original.idempotency_key !== key){
-        scope.states.set(markerKey, 'unverified');
+        const deadline = smartImageSubmitDeadline(current.marker);
+        if(checkedAt < deadline){
+            scope.states.set(markerKey, 'waiting');
+            setTimeout(() => {
+                if(scope.states.get(markerKey) !== 'waiting') return;
+                scope.states.delete(markerKey);
+                if(currentSavedImageSubmission(scope, nodeId, key)) void lookupSavedImageSubmission(nodeId, key);
+            }, Math.max(1, Math.min(SMART_IMAGE_SUBMIT_RECHECK_MS, deadline - nowMs())));
+        }else{
+            scope.states.set(markerKey, 'unverified');
+        }
         canvasCore.render();
         return;
     }
@@ -1485,7 +1529,7 @@ async function resolveSavedImageSubmission(nodeId, key, action){
     const scope = savedImageSubmissions();
     const markerKey = savedImageSubmissionKey(nodeId, key);
     const current = currentSavedImageSubmission(scope, nodeId, key);
-    if(!current || scope.states.get(markerKey) !== 'unverified') return;
+    if(!current || scope.states.get(markerKey) !== 'unverified' || nowMs() < smartImageSubmitDeadline(current.marker)) return;
     if(action === 'abandon') {
         retireSavedImageSubmission(current.node, key);
         canvasCore.render();
@@ -1497,7 +1541,7 @@ async function resolveSavedImageSubmission(nodeId, key, action){
     const freshKey = `browser:${scope.projectId}:${globalThis.crypto?.randomUUID?.() || uid('generation')}`;
     const newMarkerKey = savedImageSubmissionKey(nodeId, freshKey);
     retireSavedImageSubmission(current.node, key);
-    upsertSmartGenerationSubmission(current.node, {...current.marker,
+    upsertSmartGenerationSubmission(current.node, {...current.marker, createdAt:nowMs(),
         idempotencyKey:freshKey, requestPayload:{...request, idempotency_key:freshKey}});
     scope.states.set(newMarkerKey, 'sending');
     canvasCore.render();
@@ -1530,7 +1574,7 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
     activeSmartSubmissionRecoveries.add(recoveryKey);
     try {
         const payload = {...(submission.requestPayload || {}), idempotency_key:idempotencyKey, result_node_id:nodeId, base_revision:Number(canvas.revision || 0)};
-        const task = registeredRetry?.task || await postProjectImageTaskWithReplay(projectId, payload, maxAttempts);
+        const task = registeredRetry?.task || await postProjectImageTaskWithReplay(projectId, payload, maxAttempts, smartImageSubmitDeadline(submission));
         if(task.task_id) rememberRegisteredSmartSubmission(recoveryKey);
         if(savedImageSubmissions() !== scope) return;
         const pendingHistoryId = String(submission.pendingHistoryId || smartPendingHistoryId(task.task_id));
@@ -1585,9 +1629,7 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
         if(savedImageSubmissions() !== scope) return;
         if(!registeredRetry && !error?.smartSubmissionUnknown){
             const currentNode = canvasState.nodes.find(item => String(item.id || '') === nodeId);
-            if(maxAttempts === 1 && currentNode) retireSavedImageSubmission(currentNode, idempotencyKey);
-            else clearSmartGenerationSubmission(currentNode, idempotencyKey);
-            canvasCore.scheduleSave();
+            if(error?.smartSubmissionRejected) retireSavedImageSubmission(currentNode || node, idempotencyKey);
         }
         if(registeredRetry?.reconnect) scope.states.delete(savedImageSubmissionKey(nodeId, idempotencyKey));
         if(maxAttempts !== 1 || !error?.smartSubmissionUnknown) toast((error?.message || tr('smart.recoverSubmitFailed')).slice(0, 160));
@@ -1620,7 +1662,13 @@ function resumeSmartPersistencePendingTasks(canvasNodes){
     if(!smartPendingPersistenceKeys.size) return;
     (canvasNodes || []).forEach(node => {
         smartGenerationSubmissions(node).filter(s => smartPendingPersistenceKeys.has(s.idempotencyKey)).forEach(submission => {
-            void resumeSmartGenerationSubmission(node, submission);
+            const deadline = smartImageSubmitDeadline(submission);
+            if(deadline && nowMs() >= deadline){
+                smartPendingPersistenceKeys.delete(submission.idempotencyKey);
+                void lookupSavedImageSubmission(node.id, submission.idempotencyKey);
+            }else{
+                void resumeSmartGenerationSubmission(node, submission);
+            }
         });
     });
     // Drop keys whose marker is gone (replayed and cleared, or node removed).

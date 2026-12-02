@@ -1201,6 +1201,7 @@
         "smart.writeFailedMaxRetries": { zh: "写入失败，已达最大重试次数", en: "Write failed — max retries reached" },
         "smart.recoveredResults": { zh: "已取回 {n} 张生成结果", en: "Recovered {n} generation result(s)" },
         "smart.noRetryableRequest": { zh: "没有可重试的请求，请重新发起生成", en: "No retryable request — please start a new generation" },
+        "smart.savedSubmissionWaiting": { zh: "正在确认原提交状态…", en: "Checking the original submission…" },
         "smart.savedSubmissionUnknown": { zh: "这次生成可能没有提交成功", en: "This generation may not have been submitted" },
         "smart.savedSubmissionRetry": { zh: "重新提交（可能扣费）", en: "Resubmit (may incur a charge)" },
         "smart.savedSubmissionAbandon": { zh: "放弃", en: "Discard" },
