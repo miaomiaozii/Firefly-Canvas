@@ -392,7 +392,14 @@
     deleteButton.addEventListener('click', async () => {
       deleteButton.disabled = true;
       try {
-        // #347：软删除可撤销；只有永久删除需要二次确认。
+        // #554: Even an unchanged card can outlive its project.json.
+        if(!(await window.ffDialog?.ask({
+          title: tr('common.confirmTitle'),
+          message: tr('projectList.deleteConfirm').replace('{name}', () => project.name),
+          confirmText: tr('projectList.delete'),
+          cancelText: tr('common.cancel'),
+          danger: true,
+        }))) return;
         await requestProjectMutation(`/api/project-library/${id}`, 'DELETE', 'projectList.deleteFailed');
         await refreshLibrary();
         window.ffToast?.info(tr('projectList.deletedToast').replace('{name}', () => project.name), {

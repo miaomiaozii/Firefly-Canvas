@@ -52,7 +52,7 @@
         "projectList.cleanupRepreview": { zh: "项目已变化，本次确认已失效，请关闭后重新预览。", en: "The project changed and this confirmation expired. Please close and run a fresh preview." },
         "projectList.cleanupConfirmFailed": { zh: "无法执行永久清理", en: "Could not run permanent cleanup" },
         "projectList.delete": { zh: "移到回收站", en: "Move to trash" },
-        "projectList.deleteConfirm": { zh: "将“{name}”整个移入项目回收站？", en: "Move the entire project “{name}” to project trash?" },
+        "projectList.deleteConfirm": { zh: "将“{name}”整个移入项目回收站？项目信息缺失时，可尝试恢复。", en: "Move the entire project “{name}” to project trash? If project information is missing, you can try to recover it." },
         "projectList.deleteFailed": { zh: "项目删除失败", en: "Failed to delete project" },
         "projectList.trash": { zh: "项目回收站", en: "Project trash" },
         "projectList.trashShort": { zh: "回收站", en: "Trash" },
@@ -63,7 +63,6 @@
         "projectList.trashedBadge": { zh: "完整项目", en: "Whole project" },
         "projectList.restore": { zh: "恢复项目", en: "Restore project" },
         "projectList.restoreFailed": { zh: "项目恢复失败", en: "Failed to restore project" },
-        // #347：删除项目=移入回收站，直接执行 + 撤销 toast；彻底删除（purge）仍走应用内确认
         "projectList.deletedToast": { zh: "“{name}”已移入回收站" },
         "projectList.restoredToast": { zh: "“{name}”已恢复" },
         "projectList.purge": { zh: "永久删除", en: "Delete permanently" },

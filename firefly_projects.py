@@ -1114,29 +1114,90 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
     def project_trash_root(self) -> Path:
         return self.root / ".project-trash"
 
+    def _lifecycle_directory(self, parent: Path, project_id: str) -> Path:
+        path = parent / _clean_project_id(project_id)
+        for component in (self.root, parent, path):
+            if self._is_path_redirect(component) or (component.exists() and not component.is_dir()):
+                raise ProjectStoreError("项目目录不是普通目录，未移动或删除")
+        return path
+
+    def project_metadata_missing(self, project_id: str) -> bool:
+        with self._lock:
+            directory = self._lifecycle_directory(self.root, project_id)
+            primary = directory / "project.json"
+            if self._is_path_redirect(primary) or (primary.exists() and not primary.is_file()):
+                raise ProjectStoreError("项目元数据不是普通文件，未移动或删除")
+            return directory.is_dir() and not primary.exists()
+
+    def reap_leftover_agent_events(self, project_id: str) -> bool:
+        with self._lock:
+            if not self.project_metadata_missing(project_id):
+                return False
+            directory = self.root / project_id
+            children = list(directory.iterdir())
+            events = directory / "agent-events"
+            if children and (children != [events] or self._is_path_redirect(events) or not events.is_dir()):
+                return False
+            logs = list(events.iterdir()) if children else []
+            # #387 only authorizes removing host event residue, not arbitrary files in its directory.
+            for log in logs:
+                if (not re.fullmatch(r"[a-zA-Z0-9_-]+\.jsonl", log.name)
+                        or self._is_path_redirect(log) or not log.is_file()):
+                    return False
+                try:
+                    with log.open(encoding="utf-8") as stream:
+                        for line in stream:
+                            record = json.loads(line)
+                            if not isinstance(record, dict) or type(record.get("seq")) is not int:
+                                return False
+                            if set(record) != {"seq"} and (
+                                record.get("project_id") != project_id or record.get("node_id") != log.stem
+                                or not isinstance(record.get("event"), dict)
+                            ):
+                                return False
+                except (OSError, ValueError):
+                    return False
+            for log in logs:
+                log.unlink()
+            if children:
+                events.rmdir()
+            directory.rmdir()
+            return True
+
+    def _trashed_project_record(self, directory: Path, *, include_cover: bool = False) -> tuple[Dict[str, Any], Path]:
+        project_id = directory.name
+        primary = self._safe_project_path(directory, "project.json")
+        if primary.exists():
+            metadata = _read_json(primary)
+            if metadata.get("id") != project_id or metadata.get("canvas_id") != project_id:
+                raise ProjectStoreError("项目回收站元数据与项目标识不一致")
+            item = self._project_record(metadata)
+            marker = self._safe_project_path(directory, "trash.json")
+        else:
+            # A damaged project is moved as-is; only the trash view gets a display record.
+            item = {"id": project_id, "canvas_id": project_id, "name": project_id, "metadata_missing": True}
+            marker = self._safe_project_path(directory, ".firefly-damaged-trash.json")
+        trash = _read_json(marker)
+        if trash.get("project_id") != project_id:
+            raise ProjectStoreError("项目回收站元数据与项目标识不一致")
+        item["deleted_at"] = int(trash.get("deleted_at") or 0)
+        if include_cover:
+            item['cover_thumbnail_url'] = (None if item.get("metadata_missing")
+                                           else self._cover_thumbnail_url(directory, trashed=True))
+        return item, marker
+
     def list_trashed_projects(self, *, include_cover: bool = False) -> List[Dict[str, Any]]:
         with self._lock:
-            if not self.project_trash_root.is_dir():
+            if (self._is_path_redirect(self.root) or self._is_path_redirect(self.project_trash_root)
+                    or not self.project_trash_root.is_dir()):
                 return []
             items = []
             for directory in self.project_trash_root.iterdir():
-                if not directory.is_dir():
-                    continue
                 try:
-                    metadata = _read_json(directory / "project.json")
-                    trash = _read_json(directory / "trash.json")
-                    if (
-                        metadata.get("id") != directory.name
-                        or metadata.get("canvas_id") != directory.name
-                        or trash.get("project_id") != directory.name
-                    ):
-                        continue
-                    item = self._project_record(metadata)
-                    item["deleted_at"] = int(trash.get("deleted_at") or 0)
-                    if include_cover:
-                        item['cover_thumbnail_url'] = self._cover_thumbnail_url(directory, trashed=True)
+                    self._lifecycle_directory(self.project_trash_root, directory.name)
+                    item, _ = self._trashed_project_record(directory, include_cover=include_cover)
                     items.append(item)
-                except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+                except (ProjectStoreError, KeyError, OSError, TypeError, ValueError):
                     continue
             return sorted(items, key=lambda item: (-int(item.get("deleted_at") or 0), item["id"]))
 
@@ -1144,23 +1205,25 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         project_id = _clean_project_id(project_id)
         with self._project_operation_lock(project_id):
             with self._lock:
-                directory = self.root / project_id
-                if not (directory / "project.json").is_file():
-                    # #387：live 目录只剩宿主写回的 agent-events/ 等残留（无
-                    # project.json）时顺手清掉，不留「怎么删都删不掉」的 409 死角。
-                    if directory.is_dir():
-                        shutil.rmtree(directory)
+                directory = self._lifecycle_directory(self.root, project_id)
+                target = self._lifecycle_directory(self.project_trash_root, project_id)
+                if not directory.is_dir():
                     raise ProjectNotFound("项目不存在")
-                self.flush(project_id)
-                timer = self._timers.pop(project_id, None)
-                if timer is not None and timer is not threading.current_thread():
-                    timer.cancel()
-                self.project_trash_root.mkdir(parents=True, exist_ok=True)
-                target = self.project_trash_root / project_id
                 if target.exists():
+                    # A matching trash receipt is required before treating a live tree as #387 residue.
+                    self._trashed_project_record(target)
+                    if self.reap_leftover_agent_events(project_id):
+                        raise ProjectNotFound("项目不存在")
                     raise ProjectStoreError("项目回收站中已存在同名项目")
+                damaged = self.project_metadata_missing(project_id)
+                marker = ".firefly-damaged-trash.json" if damaged else "trash.json"
+                trash_metadata = self._safe_project_path(directory, marker)
+                if trash_metadata.exists():
+                    raise ProjectStoreError("项目中已有同名回收元数据，原目录未移动")
+                if not damaged:
+                    self.flush(project_id)
+                self.project_trash_root.mkdir(parents=True, exist_ok=True)
                 deleted_at = _now_ms()
-                trash_metadata = directory / "trash.json"
                 _write_json_atomic(
                     trash_metadata,
                     {"project_id": project_id, "deleted_at": deleted_at},
@@ -1171,60 +1234,57 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 except Exception:
                     trash_metadata.unlink(missing_ok=True)
                     raise
+                timer = self._timers.pop(project_id, None)
+                if timer is not None and timer is not threading.current_thread():
+                    timer.cancel()
                 self._canvases.pop(project_id, None)
                 self._histories.pop(project_id, None)
                 self._saved_revisions.pop(project_id, None)
                 self._detached_browser_image_tasks = {
                     key: reason for key, reason in self._detached_browser_image_tasks.items() if key[0] != project_id
                 }
-                return {"id": project_id, "deleted_at": deleted_at, "path": str(target)}
+                result = {"id": project_id, "deleted_at": deleted_at, "path": str(target)}
+                if damaged:
+                    result["metadata_missing"] = True
+                return result
 
     def restore_project(self, project_id: str) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         with self._project_operation_lock(project_id):
             with self._lock:
-                source = self.project_trash_root / project_id
-                target = self.root / project_id
-                if not (source / "project.json").is_file():
+                source = self._lifecycle_directory(self.project_trash_root, project_id)
+                target = self._lifecycle_directory(self.root, project_id)
+                if not source.is_dir():
                     raise ProjectStoreError("项目回收站中不存在该项目")
-                if target.exists():
-                    # #387：目标处只有残留垃圾（无 project.json）→ 清掉继续恢复，
-                    # 不再永久报「已存在同名项目」（旧行为=删除后无法恢复/反复 409）。
-                    if not (target / "project.json").is_file():
-                        shutil.rmtree(target)
-                    else:
-                        raise ProjectStoreError("项目库中已存在同名项目，无法恢复")
-                metadata = _read_json(source / "project.json")
-                trash_metadata = _read_json(source / "trash.json")
-                if (
-                    metadata.get("id") != project_id
-                    or metadata.get("canvas_id") != project_id
-                    or trash_metadata.get("project_id") != project_id
-                ):
-                    raise ProjectStoreError("项目回收站元数据与项目标识不一致")
-                canvas_path = self._safe_project_path(source, "canvas.json")
                 try:
-                    canvas = _read_json(canvas_path)
-                except (FileNotFoundError, ValueError):
-                    canvas = None  # Opening the project will recover the canvas without local-edit markers.
-                if canvas is not None and self._drop_canvas_local_edit_markers(canvas):
-                    _write_json_atomic(canvas_path, self._project_canvas_for_persistence(canvas), keep_backup=False)
+                    item, marker = self._trashed_project_record(source)
+                except FileNotFoundError as exc:
+                    raise ProjectStoreError("项目回收站中不存在该项目") from exc
+                if target.exists() and not self.reap_leftover_agent_events(project_id):
+                    raise ProjectStoreError("项目库中已存在同名目录，保留原内容，无法恢复")
+                if not item.get("metadata_missing"):
+                    canvas_path = self._safe_project_path(source, "canvas.json")
+                    try:
+                        canvas = _read_json(canvas_path)
+                    except (FileNotFoundError, ValueError):
+                        canvas = None  # Opening can recover the original canvas without stale ownership.
+                    if canvas is not None and self._drop_canvas_local_edit_markers(canvas):
+                        _write_json_atomic(canvas_path, self._project_canvas_for_persistence(canvas), keep_backup=False)
                 os.replace(source, target)
                 try:
-                    (target / "trash.json").unlink()
+                    (target / marker.name).unlink()
                 except Exception:
                     os.replace(target, source)
-                    if not (source / "trash.json").is_file():
-                        _write_json_atomic(source / "trash.json", trash_metadata, keep_backup=False)
                     raise
-                return self._project_record(metadata)
+                item.pop("deleted_at", None)
+                return item
 
     def purge_trashed_project(self, project_id: str) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         with self._project_operation_lock(project_id):
             with self._lock:
-                target = self.project_trash_root / project_id
-                if not (target / "project.json").is_file():
+                target = self._lifecycle_directory(self.project_trash_root, project_id)
+                if not target.is_dir() or not self._safe_project_path(target, "project.json").is_file():
                     raise ProjectStoreError("项目回收站中不存在该项目")
                 shutil.rmtree(target)
                 try:
@@ -4552,9 +4612,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         """Enumerate the primary + rotated backup copies for each recoverable file."""
         project_id = _clean_project_id(project_id)
         with self._lock:
-            project_dir = self.root / project_id
-            if not (project_dir / "project.json").is_file() and not (project_dir / "canvas.json").is_file():
-                raise ProjectNotFound("项目不存在")
+            project_dir = self._project_directory(project_id)
             entries: List[Dict[str, Any]] = []
             documents = ("project.json", "canvas.json", "history.json", "media/index.json")
             candidates = [(file, relative) for file in documents for relative in (file, *self._document_backups(file))]

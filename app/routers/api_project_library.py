@@ -4179,26 +4179,42 @@ def duplicate_project_snapshot(project_id: str):
             store = _app_main.FIREFLY_PROJECT_STORE
         return store.duplicate_project(project_id)
 
-def _clean_leftover_live_dir(project_id: str) -> None:
-    """#387：live 目录存在但无 project.json = 宿主写回的残留垃圾（agent-events/ 等），
-    不是活动项目——在所有生命周期守卫之前清掉，消除「有残留→保守判定→永久 409」链。
-    永不抛；正常项目（有 project.json）绝不会被碰。"""
-    try:
-        with PROJECT_LIBRARY_SWITCH_LOCK:
-            store = _app_main.FIREFLY_PROJECT_STORE
-        if store is None:
-            return
-        directory = Path(store.root) / str(project_id)
-        if directory.is_dir() and not (directory / "project.json").is_file():
-            shutil.rmtree(directory, ignore_errors=True)
-    except Exception:
-        pass
+def _damaged_project_has_active_work(store: ProjectStore, project_id: str) -> bool:
+    # A soft move must not repair the damaged directory or prune recoverable sidecars to inspect it.
+    with PROJECT_CONVERSATION_TASKS_LOCK:
+        if any(key[0] == project_id and not handle.done() for key, handle in PROJECT_CONVERSATION_TASKS.items()):
+            return True
+    with PROJECT_AGENT_TASKS_LOCK:
+        if any(task.get('project_id') == project_id and task.get('status') in {'queued', 'running'}
+               for task in PROJECT_AGENT_TASKS.values()):
+            return True
+    with store._lock:
+        directory = store.root / project_id
+        sidecars = store._safe_project_path(directory, '.conversation-tasks')
+        if sidecars.exists() and (not sidecars.is_dir() or any(sidecars.iterdir())):
+            return True
+        snapshots = [store._canvases.get(project_id)]
+        canvas_path = store._safe_project_path(directory, 'canvas.json')
+        try:
+            snapshots.append(json.loads(canvas_path.read_text(encoding='utf-8')))
+        except (FileNotFoundError, ValueError):
+            pass  # Only recoverable bytes remain; the whole directory is preserved in trash.
+        for snapshot in snapshots:
+            if not isinstance(snapshot, dict):
+                continue
+            if canvas_has_pending_conversation(snapshot):
+                return True
+            if any(isinstance(node, dict) and node.get('type') == NODE_TYPE_TASK
+                   and node.get('status') in {'queued', 'running'} for node in snapshot.get('nodes') or []):
+                return True
+    return False
 
 
 def project_lifecycle_store_call(method_name: str, project_id: str, *, block_active_import: bool=False, capture_store: bool=False):
     with project_lifecycle_lock(project_id):
-        # #387：无 project.json 的宿主残留不能被活动任务守卫误判为真实项目。
-        _clean_leftover_live_dir(project_id)
+        with PROJECT_LIBRARY_SWITCH_LOCK:
+            store = _app_main.FIREFLY_PROJECT_STORE
+        damaged = block_active_import and store.project_metadata_missing(project_id)
         if block_active_import and project_has_active_media_import(project_id):
             raise ProjectMediaImportActive('项目仍有媒体正在导入，请等待完成后再删除')
         if block_active_import and project_has_active_image_generation(project_id):
@@ -4207,16 +4223,20 @@ def project_lifecycle_store_call(method_name: str, project_id: str, *, block_act
             raise ProjectMediaImportActive('项目仍有视频正在生成，请等待完成后再删除')
         if block_active_import and project_has_active_local_edit(project_id):
             raise ProjectMediaImportActive('项目仍有局部编辑正在执行，请等待完成后再删除')
-        if block_active_import and project_has_active_conversation(project_id, trashed=method_name == 'purge_trashed_project'):
-            raise ProjectMediaImportActive('项目仍有对话任务待完成或待恢复，不能删除')
-        if block_active_import and project_has_active_agent_task(project_id):
+        if block_active_import and damaged:
+            if _damaged_project_has_active_work(store, project_id):
+                raise ProjectMediaImportActive('缺失元数据的项目仍有任务待完成或待恢复，未移动项目')
+        if block_active_import and (not damaged or method_name == 'purge_trashed_project'):
+            if project_has_active_conversation(project_id, trashed=method_name == 'purge_trashed_project'):
+                raise ProjectMediaImportActive('项目仍有对话任务待完成或待恢复，不能删除')
+        if block_active_import and not damaged and project_has_active_agent_task(project_id):
             raise ProjectMediaImportActive('项目仍有 Agent 任务正在执行，请等待完成后再删除')
-        if capture_store:
-            # #485: Retire the store performing the move, not a later library selection.
-            with PROJECT_LIBRARY_SWITCH_LOCK:
-                store = _app_main.FIREFLY_PROJECT_STORE
-                return store, getattr(store, method_name)(project_id)
-        return _app_main.project_store_call(method_name, project_id)
+        with PROJECT_LIBRARY_SWITCH_LOCK:
+            if _app_main.FIREFLY_PROJECT_STORE is not store:
+                raise ProjectStoreError('项目库已切换，未移动或删除项目')
+            result = getattr(store, method_name)(project_id)
+        # #485: Retire the store performing the move, not a later library selection.
+        return (store, result) if capture_store else result
 
 def project_has_active_photoshop_round_trip(project_id: str) -> bool:
     now = _app_main.now_ms()
@@ -4453,6 +4473,8 @@ async def restore_trashed_project(project_id: str, request: Request):
         project = await asyncio.to_thread(project_lifecycle_store_call, 'restore_project', project_id)
     except ProjectStoreError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail='无法恢复项目，未覆盖现有目录') from exc
     return {'project': project}
 
 @router.delete('/api/project-library/trash/{project_id}')
@@ -4482,6 +4504,8 @@ async def trash_firefly_project(project_id: str, request: Request):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ProjectStoreError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail='无法将项目移入回收站') from exc
     await invalidate_project(store, project_id)
     return result
 
