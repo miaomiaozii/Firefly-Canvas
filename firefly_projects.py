@@ -49,6 +49,10 @@ class ProjectDocumentUnavailable(ProjectStoreError):
     """Reading failed without evidence that the document is damaged."""
 
 
+class ProjectHistoryUnavailable(ProjectDocumentUnavailable):
+    """A generation settlement cannot write its history sidecar yet."""
+
+
 class ProjectNotFound(ProjectStoreError):
     pass
 
@@ -2884,9 +2888,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._drop_local_edit_markers(node, record["task_id"])
             canvas.update(revision=int(canvas.get("revision") or 0) + 1,
                           updated_at=max(_now_ms(), int(canvas.get("updated_at") or 0) + 1))
+        self._history_for_update(project_id)
+        self._persist_settlement_history(project_id, self._local_edit_terminal_history(project_id, receipt["history"]))
         self._canvases[project_id] = canvas
-        self._histories[project_id] = self._local_edit_terminal_history(project_id, receipt["history"])
-        self._persist_history(project_id)
         self.flush(project_id)
         # Order terminal receipts by settlement, not admission or replay. Keep all unfinished intents.
         del receipts[key]
@@ -3181,12 +3185,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         history = [item for item in history if not isinstance(item, dict) or item.get("task_id") != task_id]
         history.append(merged)
         self._ensure_output_occurrence_ids(canvas, history)
-        self._histories[project_id] = history[-5000:]
-        self._persist_history(project_id)
+        self._persist_settlement_history(project_id, history[-5000:])
         return self._commit_generation_canvas(project_id, canvas)
 
     def _image_result_download_owner(self, project_id, node_id, task_id, history_id, generation):
         opened = self.open_project(project_id)["canvas"]
+        if opened.get("history_unavailable"):
+            raise ProjectHistoryUnavailable("history.json 暂不可用，请稍后重试")
         node = next((n for n in opened.get("nodes", []) if n.get("id") == node_id), None)
         pending = next((p for p in (node or {}).get("pendingTasks", [])
                         if p.get("taskId") == task_id), None)
@@ -3279,8 +3284,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             known_slots = {item["id"] for item in slots}
             slots.extend({key: item.get(key) for key in ("id", "index", "output_id")}
                          for item in download.get("items", []) if item["id"] not in known_slots)
-            self._histories[project_id] = records[-5000:]
-            self._persist_history(project_id)
+            self._persist_settlement_history(project_id, records[-5000:])
             return self._commit_generation_canvas(project_id, canvas)
 
     def update_image_result_download(self, project_id, node_id, task_id, history_id, generation, download):
@@ -3305,8 +3309,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 record.update(copy.deepcopy(generation_failure or {}))
                 record.update(detached, status="download_failed", download=copy.deepcopy(download),
                               error=download.get("error", ""))
-        self._histories[project_id] = records
-        self._persist_history(project_id)
+        self._persist_settlement_history(project_id, records)
         return self._commit_generation_canvas(project_id, canvas)
 
     def prepare_image_result_download(self, project_id, node_id, task_id, history_id, generation, download):
@@ -3370,7 +3373,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             return self._order_image_result_download(project_id, node_id, history_id, canvas)
 
     def _order_image_result_download(self, project_id, node_id, history_id, opened):
-        records = self._histories[project_id]
+        records = copy.deepcopy(self._histories[project_id])
         record = next(h for h in records if h.get("id") == history_id)
         record["outputs"] = sorted(record.get("outputs") or [], key=lambda o: o.get("output_order", 0))
         ids = {o.get("output_id") for o in record["outputs"]}
@@ -3378,13 +3381,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         canvas.pop("history", None)
         node = next((n for n in canvas["nodes"] if n.get("id") == node_id), None)
         if node is None:
-            self._persist_history(project_id)
+            self._persist_settlement_history(project_id, records)
             return self._commit_generation_canvas(project_id, canvas)
         # Reorder only this history's occurrences; unrelated images and their positions stay intact.
         images = node.get("images") or []
         ordered = iter(sorted((o for o in images if o.get("output_id") in ids), key=lambda o: o.get("output_order", 0)))
         node["images"] = [next(ordered) if o.get("output_id") in ids else o for o in images]
-        self._persist_history(project_id)
+        self._persist_settlement_history(project_id, records)
         return self._commit_generation_canvas(project_id, canvas)
 
     def _commit_history_only_result_download(self, project_id, opened, prior, outputs, metadata):
@@ -3400,8 +3403,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         record.update(copy.deepcopy(metadata))
         record["outputs"] = self._merge_generation_outputs(record.get("outputs") or [], outputs)
         record["outputs"].sort(key=lambda o: o.get("output_order", 0))
-        self._histories[project_id] = records
-        self._persist_history(project_id)
+        self._persist_settlement_history(project_id, records)
         canvas = copy.deepcopy(opened)
         canvas.pop("history", None)
         return self._commit_generation_canvas(project_id, canvas)
@@ -3497,14 +3499,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
     def settle_failed_video_poll(self, project_id: str, history_id: str, error: str) -> Dict[str, Any]:
         with self._lock:
             canvas = self.open_project(project_id)["canvas"]
+            if canvas.get("history_unavailable"):
+                raise ProjectHistoryUnavailable("history.json 暂不可用，请稍后重试")
             history = copy.deepcopy(canvas.pop("history", []))
             for record in history:
                 if record.get("id") == history_id and record.get("video_poll"):
                     for key in ("video_poll", "bound_video_poll", "submission_unknown", "can_recover", "code", "status_code"):
                         record.pop(key, None)
                     record["error"] = error
-                    self._histories[project_id] = history
-                    self._persist_history(project_id)
+                    self._persist_settlement_history(project_id, history)
                     return self._commit_generation_canvas(project_id, canvas)
             raise InvalidMutation("原视频收据已结清")
 
@@ -3592,10 +3595,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if replace_ids:
                 history = [item for item in history if str(item.get("id") or "") not in replace_ids]
             history.append(clean_history)
-            self._histories[project_id] = history[-5000:]
             # 取回的输出也必须有稳定身份，才能在历史抽屉独立删除。
             self._ensure_output_occurrence_ids(canvas, history)
-            self._persist_history(project_id)
+            self._persist_settlement_history(project_id, history[-5000:])
             result = self._commit_generation_canvas(project_id, canvas)
             status = str(clean_history.get("status") or "") if isinstance(clean_history, dict) else ""
             if status == "succeeded":
@@ -3701,7 +3703,20 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         """
         project_id = _clean_project_id(project_id)
         history = self._history_for_update(project_id)
-        _write_auxiliary_document(self.root / project_id / "history.json", "records", history, list)
+        try:
+            _write_auxiliary_document(self.root / project_id / "history.json", "records", history, list)
+        except ProjectDocumentUnavailable as exc:
+            raise ProjectHistoryUnavailable(str(exc)) from exc
+
+    def _persist_settlement_history(self, project_id: str, history: List[Dict[str, Any]]) -> None:
+        previous = self._history_for_update(project_id)
+        self._histories[project_id] = history
+        try:
+            self._persist_history(project_id)
+        except ProjectHistoryUnavailable:
+            # A lock after validation must not publish an uncommitted terminal in memory.
+            self._histories[project_id] = previous
+            raise
 
     def _readable_output_name(self, project_id: str, canvas: Dict[str, Any], asset_id: str) -> str:
         """给一个 asset_id 找可读名字：先媒体记录（生成时保存的文件名），再引用它的画布节点。
@@ -3838,7 +3853,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         with self._lock:
             opened = self.open_project(project_id)["canvas"]
             if opened.get("history_unavailable"):
-                raise ProjectDocumentUnavailable("history.json 暂不可用，请稍后重试")
+                raise ProjectHistoryUnavailable("history.json 暂不可用，请稍后重试")
             history_id = str(clean_history.get("id") or "")
             prior_record = next((
                 record for record in opened.get("history") or []
@@ -3928,7 +3943,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise InvalidMutation("生成任务已结束，无法写入结果")
             batch_active = bool(pending_tasks) or "_generationBatchApplied" in node
             batch_applied = bool(node.get("_generationBatchApplied"))
-            merge_ledger = self._generation_written_assets.setdefault(history_id, set()) if history_id else None
+            merge_ledger = set(self._generation_written_assets.get(history_id, ())) if history_id else None
 
             def remember_output(item: Dict[str, Any]) -> None:
                 if merge_ledger is None:
@@ -4041,15 +4056,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             else:
                 history.append(clean_history)
             history = history[-5000:]
-            self._histories[project_id] = history
+            self._ensure_output_occurrence_ids(canvas, history)
+            self._persist_settlement_history(project_id, history)
             # 去重账本不能随已删除的历史无限增长。
             live_ids = {str(item.get("id") or "") for item in history}
+            if merge_ledger is not None:
+                self._generation_written_assets[history_id] = merge_ledger
             self._generation_written_assets = {
-                key: value
-                for key, value in self._generation_written_assets.items()
-                if key in live_ids
+                key: value for key, value in self._generation_written_assets.items() if key in live_ids
             }
-            self._ensure_output_occurrence_ids(canvas, history)
             # #83：响应必须带稳定输出身份；partial 合并可能改变顺序，不能按索引回填。
             if history_id and isinstance(history_record, dict):
                 # Task responses reuse this record; they must not publish the
@@ -4090,7 +4105,6 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             caller_output["output_id"] = canonical_item["output_id"]
                         if caller_output.get("output_order") is None and canonical_item.get("output_order") is not None:
                             caller_output["output_order"] = canonical_item["output_order"]
-            self._persist_history(project_id)
             result = self._commit_generation_canvas(project_id, canvas)
             self._set_generated_media_lifecycle(
                 project_id,
@@ -4802,6 +4816,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             }
         if canvas.get("project_id") != project_id or canvas.get("id") != project_id:
             raise ProjectStoreError("画布不属于请求的项目")
+        # Backward-compatible: older canvas.json files stored the generation history under the legacy "logs" key; accept both on load.
         # Keep inline history on disk until the separate history document is readable.
         inline_history = canvas.pop("history", None)
         legacy_history = canvas.get("logs") or inline_history
@@ -4826,7 +4841,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
     def _load_history(self, project_id: str, *, repair: bool = True) -> List[Dict[str, Any]]:
         project_dir = self._project_directory(project_id)
-        return _read_auxiliary_document(self._safe_project_path(project_dir, "history.json"), "records", list, repair=repair)
+        try:
+            return _read_auxiliary_document(self._safe_project_path(project_dir, "history.json"), "records", list, repair=repair)
+        except ProjectDocumentUnavailable as exc:
+            raise ProjectHistoryUnavailable(str(exc)) from exc
 
     def _history_for_update(self, project_id: str, *, repair: bool = True) -> List[Dict[str, Any]]:
         if _clean_project_id(project_id) != project_id:
@@ -4836,7 +4854,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         if repair and (legacy := canvas.get("logs")):
             if not disk:
                 disk = copy.deepcopy(legacy[-5000:])
-                _write_auxiliary_document(self.root / project_id / "history.json", "records", disk, list)
+                try:
+                    _write_auxiliary_document(self.root / project_id / "history.json", "records", disk, list)
+                except ProjectDocumentUnavailable as exc:
+                    raise ProjectHistoryUnavailable(str(exc)) from exc
             canvas.pop("logs", None)
         # A cache can contain pending local edits, but it is not proof the sidecar is readable.
         return self._histories.setdefault(project_id, disk)

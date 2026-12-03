@@ -19,7 +19,8 @@ from pathlib import Path
 import httpx
 
 from firefly_json_io import write_json_atomic
-from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStoreError
+from firefly_projects import InvalidMutation, ProjectHistoryUnavailable, ProjectNotFound, ProjectStoreError
+from app.services.project_history_settlement import settle_with_readable_history
 
 MAX_BYTES = 1024 * 1024 * 1024
 BACKOFF = (1, 3, 10)
@@ -456,8 +457,8 @@ class ResultDownloads:
             # URL/expiry checkpoint precedes every GET; only the server-private queue contains URLs.
             self.save(queue)
         write = mutate or self._mutate
-        await write('checkpoint_image_result_download', project_id, queue['node_id'], queue['task_id'],
-                    history, queue['generation'], self.public(queue))
+        await settle_with_readable_history(write, 'checkpoint_image_result_download', project_id,
+                    queue['node_id'], queue['task_id'], history, queue['generation'], self.public(queue))
         await self._mutate('flush', project_id)
         return ids
 
@@ -472,12 +473,17 @@ class ResultDownloads:
             self.save(queue)
 
     async def _mutate(self, *args, **kwargs):
+        return await settle_with_readable_history(self._owned_write, *args, **kwargs)
+
+    async def _owned_write(self, *args, **kwargs):
         from app.services.agent_ops_async import run_blocking_to_completion
         write = self.app.project_store_call
         if len(args) > 3 and str(args[3]).startswith('agent_img_'):
             from app.routers.api_project_library import durable_project_image_task
             from app.routers.api_agent_tools import recovered_generation_writer
             opened = await asyncio.to_thread(write, 'open_project', args[1])
+            if opened['canvas'].get('history_unavailable'):
+                raise ProjectHistoryUnavailable('history.json 暂不可用，请稍后重试')
             durable = durable_project_image_task(opened['canvas'], args[3])
             write = recovered_generation_writer(args[1], durable) if durable else None
             if write is None:
@@ -493,7 +499,7 @@ class ResultDownloads:
         lock = self.locks.setdefault(history_id, _AsyncClaim())
         async with lock:
             queue = self.load(history_id)
-            self.validate(queue, queue['project_id'])
+            await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'])
             item = next(i for i in queue['items'] if i['id'] == item_id)
             if item.get('output'):
                 return item['output']
@@ -511,7 +517,7 @@ class ResultDownloads:
                 item['transport_metrics'] = item['transport_metrics'][-128:]
                 self.save(queue)
             for attempt in range(4):
-                self.validate(queue, queue['project_id'])
+                await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'])
                 item.update(status='downloading' if attempt == 0 else 'retrying', error='')
                 self.save(queue)
                 try:
@@ -653,6 +659,9 @@ class ResultDownloads:
             raise
         try:
             self.validate(queue, project_id)
+        except ProjectHistoryUnavailable:
+            # Startup must not wait indefinitely on a sidecar or discard a paid receipt.
+            return self.public(queue)
         except ProjectStoreError:
             return self.public({**queue, 'status': 'unavailable', 'error': '原节点或生成记录已失效'})
         opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', project_id)

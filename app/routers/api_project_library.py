@@ -61,6 +61,8 @@ from app.project_downloads import ProjectMediaFileResponse
 from app.services.result_downloads import downloads, provider_identity, result_metadata, ResultLinkExpired, ResultRecoveryPending, EXPIRED
 from app.project_sessions import project_has_open_session
 from firefly_projects import CleanupDrift, ProjectDocumentUnavailable, ProjectImageReferenceError, _read_json, image_result_detachment_reason
+from app.services.agent_ops_async import run_blocking_to_completion
+from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS, historical_image_retry_hint
 from app.routers import api_image_task_query as _api_image_task_query
 _from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
@@ -823,8 +825,26 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
     return extract_image(raw), raw
 
 
+_EXECUTOR_IMAGE_WORKERS: set[asyncio.Task] = set()
+
+
+async def _run_executor_image_task(*args, **kwargs):
+    # Future.cancel() cannot stop asyncio.run once the executor thread owns it.
+    worker = asyncio.current_task()
+    with CANVAS_TASK_LOCK:
+        if _VIDEO_SHUTDOWN_ACTIVE:
+            return
+        _EXECUTOR_IMAGE_WORKERS.add(worker)
+    try:
+        await run_project_image_task(*args, **kwargs)
+    finally:
+        with CANVAS_TASK_LOCK:
+            _EXECUTOR_IMAGE_WORKERS.discard(worker)
+
+
 async def run_project_image_task(task_id: str, project_id: str, payload: ProjectImageGenerationRequest, request_snapshot: ImageGenerationRequest, route, registered_revision: int, *, hooks=None, restart=None):
     mutate = hooks.mutate if hooks else functools.partial(asyncio.to_thread, _app_main.project_store_call)
+    settle = hooks.mutate if hooks else functools.partial(run_blocking_to_completion, _app_main.project_store_call)
     metadata = hooks.metadata if hooks else {}
     classify = hooks and hooks.failure_policy
     batch_item = bool(classify and metadata.get('retry_batch_id'))
@@ -1117,13 +1137,27 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 await set_candidate_phase(candidate_index, 'completed')
                 return len(candidates)
             retry_budget = _image_generation.Image429RetryBudget(timeout_seconds)
-            try:
-                candidate_results = await asyncio.wait_for(
-                    asyncio.gather(*(generate_one_candidate(i) for i in range(payload.n)), return_exceptions=True),
-                    timeout=timeout_seconds,
-                )
-            except (TimeoutError, asyncio.TimeoutError):
-                raise ImageGenerationTaskTimeout(f'生成任务执行超时（{timeout_seconds:g}s），已终止') from None
+            candidate_deadline = asyncio.get_running_loop().time() + timeout_seconds
+
+            async def bounded_candidate(index):
+                # Share the initial deadline, but a history lock on one accepted
+                # result cannot extend the provider budget of a sibling.
+                timer = asyncio.timeout_at(candidate_deadline)
+                token = image_candidate_timeout.set(timer)
+                try:
+                    async with timer:
+                        return await generate_one_candidate(index)
+                finally:
+                    image_candidate_timeout.reset(token)
+                    if timer.expired():
+                        raise ImageGenerationTaskTimeout(f'生成任务执行超时（{timeout_seconds:g}s），已终止') from None
+
+            candidate_results = await asyncio.gather(
+                *(bounded_candidate(index) for index in range(payload.n)), return_exceptions=True,
+            )
+            for result in candidate_results:
+                if isinstance(result, ImageGenerationTaskTimeout):
+                    raise result
             # #490 (review-batch-ui:3721,3732): archive failure never authorizes another paid POST.
             candidate_failures = [(index, result) for index, result in enumerate(candidate_results) if isinstance(result, BaseException)]
             if candidate_failures and (classify or not hooks or not generated_items):
@@ -1175,7 +1209,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         # Final completion replays all outputs; the Store deduplicates by this history's identity.
         for complete_attempt in range(3):
             try:
-                canvas = await mutate('complete_image_generation', project_id, payload.result_node_id, generated_items, history_record, task_id=task_id, require_pending=True)
+                canvas = await settle_with_readable_history(settle, 'complete_image_generation', project_id, payload.result_node_id, generated_items, history_record, task_id=task_id, require_pending=True)
                 break
             except Exception as exc:
                 last_complete_error = exc
@@ -1345,8 +1379,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             if archived_downloads:
                 failure_record['download'] = {**result_queue.public(queued_result), 'status': 'succeeded'}
         try:
-            failed_canvas = await mutate(
-                'fail_image_generation',
+            failed_canvas = await settle_with_readable_history(
+                settle, 'fail_image_generation',
                 project_id,
                 payload.result_node_id,
                 task_id,
@@ -1479,7 +1513,7 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
             raise ProjectStoreError('在线模型没有返回视频')
         completed_at = _app_main.now_ms()
         history_record = _build_video_history_record(task_id, payload, request_snapshot, route, references_seen, generated_items, started_at, completed_at, 'succeeded')
-        canvas = await _video_store_io(_app_main.project_store_call, 'complete_media_generation', project_id, payload.result_node_id, generated_items, history_record, media_kind='video', task_id=task_id, require_pending=True)
+        canvas = await settle_with_readable_history(_video_store_io, _app_main.project_store_call, 'complete_media_generation', project_id, payload.result_node_id, generated_items, history_record, media_kind='video', task_id=task_id, require_pending=True)
         await _video_store_io(_app_main.project_store_call, 'flush', project_id)
         base = f"/api/project-library/{urllib.parse.quote(project_id, safe='')}/media/"
         video_items = [{**item, 'url': base + urllib.parse.quote(item['asset_id'], safe='')} for item in generated_items]
@@ -1519,8 +1553,8 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
         # A lost reservation owns only its history entry, not a replacement node with the same ID.
         failed_node_id = '' if dispatch_missing else payload.result_node_id
         try:
-            failed_canvas = await _video_store_io(
-                _app_main.project_store_call, 'fail_media_generation', project_id, failed_node_id, task_id,
+            failed_canvas = await settle_with_readable_history(
+                _video_store_io, _app_main.project_store_call, 'fail_media_generation', project_id, failed_node_id, task_id,
                 failure_record, require_pending=bool(accepted_provider_task.get('task_id')),
             )
             await _video_store_io(_app_main.project_store_call, 'flush', project_id)
@@ -1559,11 +1593,12 @@ async def shutdown_project_generation_tasks() -> bool:
     with CANVAS_TASK_LOCK:
         video_workers = set(PROJECT_VIDEO_GENERATION_FUTURES.values()) | set(_VIDEO_RESUME_WORKERS.values())
         video_workers.update(worker for workers in _VIDEO_LIVE_WORKERS.values() for worker in workers)
-    for worker in video_workers:
+        workers_to_drain = video_workers | _EXECUTOR_IMAGE_WORKERS
+    for worker in workers_to_drain:
         _cancel_generation_worker(worker)
     with CANVAS_TASK_LOCK:
-        video_workers.update(_VIDEO_STORE_WRITES)
-    if not await _wait_generation_workers(video_workers):
+        workers_to_drain.update(_VIDEO_STORE_WRITES)
+    if not await _wait_generation_workers(workers_to_drain):
         return False
     with CANVAS_TASK_LOCK:
         active_tasks = []
@@ -2335,7 +2370,7 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
             CANVAS_TASKS[str(task_id)] = running
             try:
                 future = executor.submit(
-                    lambda: asyncio.run(run_project_image_task(
+                    lambda: asyncio.run(_run_executor_image_task(
                         str(task_id), project_id, payload, snapshot, route, canvas['revision'], restart=restart)))
             except Exception:
                 CANVAS_TASKS.pop(str(task_id), None)
@@ -2951,7 +2986,7 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
             future = current_loop.create_task(run_project_image_task(task_id, project_id, payload, request_snapshot, route, registered_canvas['revision']))
         else:
             executor = ensure_project_image_generation_executor()
-            future = executor.submit(lambda: asyncio.run(run_project_image_task(task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'])))
+            future = executor.submit(lambda: asyncio.run(_run_executor_image_task(task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'])))
         with CANVAS_TASK_LOCK:
             PROJECT_IMAGE_GENERATION_FUTURES[task_id] = future
 
@@ -3455,7 +3490,7 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
         failed_at = _app_main.now_ms()
         stored_request = request_payload if isinstance(request_payload, Mapping) else {}
         try:
-            await _video_store_io(_app_main.project_store_call, 'fail_media_generation', project_id, result_node_id, task_id, {'id': f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'type': 'online-video', 'status': 'failed', 'prompt': str(stored_request.get('prompt') or ''), 'created_at': failed_at, 'completed_at': failed_at, 'outputs': [], 'result_node_id': result_node_id, 'error': error, **_video_history_admission(stored_request)}, require_pending=True)
+            await settle_with_readable_history(_video_store_io, _app_main.project_store_call, 'fail_media_generation', project_id, result_node_id, task_id, {'id': f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'type': 'online-video', 'status': 'failed', 'prompt': str(stored_request.get('prompt') or ''), 'created_at': failed_at, 'completed_at': failed_at, 'outputs': [], 'result_node_id': result_node_id, 'error': error, **_video_history_admission(stored_request)}, require_pending=True)
             await _video_store_io(_app_main.project_store_call, 'flush', project_id)
         except Exception:
             logger.exception('Could not persist invalid video recovery for task %s', task_id)
@@ -3501,7 +3536,7 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
         history_record = _build_video_history_record(task_id, payload, request_snapshot, route, [], generated_items, started_at, completed_at, 'succeeded')
         if manual:
             history_record.update(id=prior_history['id'], video_poll=None, error='')
-        canvas = await _video_store_io(_app_main.project_store_call, 'complete_media_generation', project_id, payload.result_node_id, generated_items, history_record, media_kind='video', task_id=task_id, require_pending=not manual, append_recovered=manual)
+        canvas = await settle_with_readable_history(_video_store_io, _app_main.project_store_call, 'complete_media_generation', project_id, payload.result_node_id, generated_items, history_record, media_kind='video', task_id=task_id, require_pending=not manual, append_recovered=manual)
         history_record.pop('video_poll', None)
         await _video_store_io(_app_main.project_store_call, 'flush', project_id)
         base = f"/api/project-library/{urllib.parse.quote(project_id, safe='')}/media/"
@@ -3542,10 +3577,10 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
                 failed_canvas = (await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id))['canvas']
                 failure_record = prior_history
             elif manual:
-                failed_canvas = await _video_store_io(_app_main.project_store_call, 'settle_failed_video_poll', project_id, prior_history['id'], error)
+                failed_canvas = await settle_with_readable_history(_video_store_io, _app_main.project_store_call, 'settle_failed_video_poll', project_id, prior_history['id'], error)
                 failure_record = next(record for record in failed_canvas['history'] if record['id'] == prior_history['id'])
             else:
-                failed_canvas = await _video_store_io(_app_main.project_store_call, 'fail_media_generation', project_id, result_node_id, task_id, failure_record, require_pending=True)
+                failed_canvas = await settle_with_readable_history(_video_store_io, _app_main.project_store_call, 'fail_media_generation', project_id, result_node_id, task_id, failure_record, require_pending=True)
             if not manual or not unknown:
                 await _video_store_io(_app_main.project_store_call, 'flush', project_id)
                 await manager.broadcast_canvas_updated(project_id, int(failed_canvas.get('updated_at') or failure_time))
@@ -5425,8 +5460,10 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
         detail = failure['detail']
         history.update(error=detail['message'], code=detail['code'], submission_unknown=detail['submission_unknown'])
     try:
-        receipt = await asyncio.to_thread(store.finish_local_edit, project_id, key, history=history, node_fields=node_fields,
-                                          assets=assets, failure=failure, compatible=compatible)
+        receipt = await settle_with_readable_history(
+            run_blocking_to_completion, store.finish_local_edit, project_id, key, history=history, node_fields=node_fields,
+            assets=assets, failure=failure, compatible=compatible,
+        )
     except (ProjectStoreError, OSError):
         logger.warning('Cannot settle local edit %s in ProjectStore', task_id)
         raise HTTPException(status_code=503, detail={
