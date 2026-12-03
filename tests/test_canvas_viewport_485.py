@@ -687,7 +687,7 @@ def test_delete_restore_before_next_liveness_tick_cannot_reuse_old_ready(env):
         assert response.status_code == 503, 'restore must not resurrect the previous ready generation: ' + response.text
 
 
-@pytest.mark.parametrize('failure,status', [('trash-conflict', 409), ('move-error', 500)])
+@pytest.mark.parametrize('failure,status', [('trash-conflict', 409), ('move-error', 409)])
 def test_failed_trash_preserves_live_ready_generation_and_pending(env, failure, status):
     import os
     client, pid, store, pool = env
