@@ -107,6 +107,62 @@ test('#588: task rows with missing/duplicate task identity and unknown arrays st
     }
 });
 
+test('#588: concurrent submissions use the exact idempotency key', () => {
+    const left = {idempotencyKey:' key ', requestPayload:{prompt:'A'}};
+    const right = {idempotencyKey:'key', requestPayload:{prompt:'B'}};
+    expectThreeWay('generationSubmissions', [], [left], [right], [right,left]);
+});
+
+test('#588: omitted submission field retires the old marker in the 409 retry', async () => {
+    const old = {idempotencyKey:'K1'};
+    const pending = {idempotencyKey:'K2'};
+    const {base,local,remote} = collectionFixture('generationSubmissions',[old],[old,pending],[]);
+    delete remote.nodes[0].generationSubmissions;
+    const baseline = mutations.snapshotFromCanvas(base);
+    const requests = [];
+    const saved = await mutations.flushProjectCanvasMutations({canvas:local, baseline,
+        mutations:mutations.mutationsFromCanvas(local,baseline).mutations,
+        send(revision, patch){
+            requests.push([revision, patch[0].node.generationSubmissions]);
+            return revision === 1 ? {status:409, canvas:remote} : {status:200, revision:3};
+        },
+    });
+    assert.deepEqual(requests, [[1,[old,pending]], [2,[pending]]]);
+    assert.equal(saved.saved, true);
+    assert.deepEqual(saved.canvas.nodes[0].generationSubmissions, [pending]);
+});
+
+test('#588: missing, blank, numeric and duplicate submission keys stay ambiguous', () => {
+    const left = {idempotencyKey:'left'};
+    const right = {idempotencyKey:'right'};
+    for(const invalid of [[{id:'fallback'}],[{idempotencyKey:' \t'}],[{idempotencyKey:7}],[left,{...left,note:'duplicate'}]]){
+        for(const [before, local, remote] of [[[],invalid,[right]], [[],[right],invalid],
+            [invalid,[left],[right]]]){
+            assert.throws(collectionFixture('generationSubmissions',before,local,remote).rebase, {
+                name:'CanvasCollectionConflict', nodeId:'node-588', field:'generationSubmissions',
+            });
+        }
+    }
+});
+
+test('#588: the actual save surface names unresolved duplicate submission keys', () => {
+    const marker = {idempotencyKey:'duplicate'};
+    const field = 'generationSubmissions';
+    const {base,local,remote} = collectionFixture(field,[],[marker,{...marker,note:'duplicate'}],[{idempotencyKey:'remote'}]);
+    const {ctx,harness} = editor(base.nodes);
+    ctx.window.StudioI18n = {t:key => ({
+        'smart.nodeCollectionConflict':'{node}: {field} needs review',
+        'smart.conflictGenerationSubmissions':'generation submission records',
+    })[key] || key};
+    ctx.smartCanvasPendingState().journal.record(base,local);
+    ctx.latest = remote;
+    evaluate(ctx,'canvas = {...canvas, ...latest}; canvasState.nodes = canvas.nodes');
+    const replayed = ctx.replaySmartCanvasPending();
+    assert.deepEqual(plain(replayed.conflicts[0].path), ['nodes',{id:'node-588'},field]);
+    assert.equal(ctx.smartCanvasPendingState().journal.hasPending(), true);
+    assert.deepEqual(harness.toasts, ['Synthetic subject: generation submission records needs review']);
+});
+
 test('#588: a real mutation-client 409 retry retains both failed task entries', async () => {
     const left = { taskId:'left', error:'A' };
     const right = { taskId:'right', error:'B' };

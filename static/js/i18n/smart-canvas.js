@@ -940,6 +940,7 @@
         "smart.canvasConflictDetailed": { zh: "画布持续发生并发更新，本次修改仍保留在当前窗口，请稍后重试", en: "Concurrent updates keep happening; your change is kept in this window — retry later" },
         "smart.nodeCollectionConflict": { zh: "「{node}」的{field}无法安全合并。当前窗口的更改已保留，请核对该节点后重试保存。", en: "Could not safely merge {field} on “{node}”. Your changes are kept in this window. Check that node and retry saving." },
         "smart.conflictFailedGenerationTasks": { zh: "生成失败记录", en: "failed generation records" },
+        "smart.conflictGenerationSubmissions": { zh: "生成提交记录", en: "generation submission records" },
         "smart.conflictDeletedOutputs": { zh: "输出删除记录", en: "output deletion records" },
         "smart.conflictDeletedInputs": { zh: "输入删除记录", en: "input deletion records" },
         "smart.canvasConflict": { zh: "画布增量保存冲突", en: "Canvas incremental save conflict" }

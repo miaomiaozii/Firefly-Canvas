@@ -7708,6 +7708,7 @@ function smartCanvasSaveConflictMessage(conflict){
     const field = conflict?.field || path?.[2];
     const label = {
         failedGenerationTasks:'smart.conflictFailedGenerationTasks',
+        generationSubmissions:'smart.conflictGenerationSubmissions',
         deletedOutputTombstones:'smart.conflictDeletedOutputs',
         deletedInputTombstones:'smart.conflictDeletedInputs',
     };

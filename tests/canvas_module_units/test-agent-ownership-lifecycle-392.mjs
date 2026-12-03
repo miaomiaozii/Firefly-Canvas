@@ -128,6 +128,38 @@ test('#576: a peer save cannot restore an acknowledged removal of a submission m
     assert.deepEqual(saved.node.generationSubmissions.map(item => item.idempotencyKey).sort(), ['keep', 'new-remote']);
 });
 
+test('#588: retiring K1 during a local K2 append never restores K1 and clears busy state when K2 settles', () => {
+    const marker = idempotencyKey => ({idempotencyKey, requestPayload:{prompt:idempotencyKey}});
+    const initial = seed();
+    initial.nodes.push({id:'image', type:'smart-image', images:[], pending:1, generationSubmissions:[marker('K1')]});
+    const e = editor(initial);
+    e.ctx.smartSettingsForNode = () => ({});
+    e.call('settleSmartCanvasPendingView');
+    e.live().nodes[1].generationSubmissions.push(marker('K2'));
+    e.live().nodes[1].pending = 2;
+    e.call('observeSmartCanvasPending');
+    const authoritative = copy(initial);
+    delete authoritative.nodes[1].generationSubmissions;
+    authoritative.history = [{id:'first', type:'online-image', status:'failed', result_node_id:'image', task_id:'task-1', idempotency_key:'K1'}];
+    authoritative.revision++;
+    assert.equal(e.call('applyMergedServerCanvas', authoritative), true);
+    assert.deepEqual(e.state().nodes[1].generationSubmissions, [marker('K2')]);
+    assert.equal(e.state().nodes[1].pending, 1);
+    assert.equal(e.call('savedImageSubmissionState', 'image', 'K1'), 'retired');
+    assert.deepEqual(e.harness.toasts, []);
+
+    authoritative.history.push({id:'second', type:'online-image', status:'failed', result_node_id:'image', task_id:'task-2', idempotency_key:'K2'});
+    authoritative.revision++;
+    assert.equal(e.call('applyMergedServerCanvas', authoritative), true);
+    const settled = e.state().nodes[1];
+    assert.equal(settled.generationSubmissions, undefined);
+    assert.equal(settled.pending, 0);
+    assert.equal(settled.running, false);
+    assert.equal(settled.queued, false);
+    assert.deepEqual(e.state().history.map(row => row.task_id).sort(), ['task-1','task-2']);
+    assert.deepEqual(e.harness.toasts, []);
+});
+
 test('#413 completion GET is not branch activity, while new messages and completion turns still protect history', async t=>{
     for(const [handler,args,fields] of [
         ['forkAgentSession',['entry','Fork'],{branches:[{id:'old'},{id:'new'}],current_branch:'new'}],

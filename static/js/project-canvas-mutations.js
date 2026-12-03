@@ -68,13 +68,15 @@
     }
 
     function hasNodeCollectionIdentity(field){
-        return field === 'failedGenerationTasks' || field === 'deletedOutputTombstones' || field === 'deletedInputTombstones';
+        return field === 'failedGenerationTasks' || field === 'generationSubmissions'
+            || field === 'deletedOutputTombstones' || field === 'deletedInputTombstones';
     }
 
     function nodeCollectionKey(item, collections, field){
         const hasId = key => typeof item?.[key] === 'string' && item[key].trim() !== '';
         if(!isObject(item)) return '';
         if(field === 'failedGenerationTasks') return hasId('taskId') ? `taskId:${item.taskId}` : '';
+        if(field === 'generationSubmissions') return hasId('idempotencyKey') ? `idempotencyKey:${item.idempotencyKey}` : '';
         if(hasId('deletion_id')) return `deletion_id:${item.deletion_id}`;
         if(hasId('deleted_output_id')) return `deleted_output_id:${item.deleted_output_id}`;
         // #588: a legacy asset ID identifies a deletion only when each version has at most one occurrence.
@@ -164,7 +166,7 @@
         if(equal(local, base)) return clone(remote);
         if(equal(remote, base)) return clone(local);
         if(hasNodeCollectionIdentity(field)){
-            // Restore removes the last tombstone field; absence is an empty collection, not a wholesale replacement.
+            // Restore and receipt admission remove the field when retiring its last entry (#588).
             if(![base, local, remote].every(value => value === undefined || Array.isArray(value))) throw collectionConflict(field);
             return mergeKeyedArray(base, local, remote, field);
         }
