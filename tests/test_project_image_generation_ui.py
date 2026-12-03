@@ -326,10 +326,7 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
     def test_generation_has_persistent_pending_feedback_and_result_entry_effect(self):
         # #236：即梦已退役，pending 判定只剩 node.pending / 排队态。
         self.assertIn("const isPending = Boolean(node.pending || isQueued);", self.source)
-        # generationPlaceholderHtml was extended with completedImgs (progressive
-        # completion: show finished thumbs in placeholder slots) and
-        # candidatePhases (per-cell stage from backend progress.candidate_phases).
-        self.assertIn("function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId=''){", self.source)
+        self.assertIn("function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId='', activeBatch=null){", self.source)
         self.assertIn("if(node.pending){", self.source)
         self.assertNotIn("if(node.pending && imgs.length === 0){", self.source)
         self.assertIn("generation-placeholder", self.source)

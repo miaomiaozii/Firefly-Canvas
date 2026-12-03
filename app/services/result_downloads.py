@@ -360,6 +360,9 @@ class ResultDownloads:
                 'can_retrieve': bool(item.get('url')) and status in {'pending', 'failed', 'expired'},
                 'downloaded_bytes': item.get('downloaded_bytes'), 'total_bytes': item.get('total_bytes', item.get('expected_bytes')),
                 'transport_metrics': copy.deepcopy(item.get('transport_metrics'))})
+            # #581: index orders the settled list; it does not identify the generating candidate.
+            if 'candidate_index' in item:
+                items[-1]['candidate_index'] = item['candidate_index']
         active = [i for i in queue['items'] if not i.get('output') and i.get('expires_at')]
         expiry = min((i['expires_at'] for i in active), default=None)
         return {'history_id': queue['history_id'], 'project_id': queue['project_id'],

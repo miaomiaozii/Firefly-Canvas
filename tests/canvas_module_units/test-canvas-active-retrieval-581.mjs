@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {readFileSync} from 'node:fs';
+import {evaluate, loadModules} from './harness.mjs';
+import {editor} from './smart-human-handlers-harness-392.mjs';
+
+const taskId = 'project_img_current', nodeId = 'result';
+const download = {id:'download', index:0, candidate_index:2, status:'downloading', can_retrieve:false,
+    downloaded_bytes:524288, total_bytes:10485760, remaining_seconds:120};
+const saved = {url:'/offline/inline.png', output_id:'inline', output_order:0};
+const unrelated = {url:'/offline/unrelated.png', output_id:'unrelated', output_order:0};
+const phases = ['provider_generating', 'provider_generating', 'downloading', 'completed'];
+
+async function fixture({total=4, pending=total, items=[download], images=[], outputs=[], other=null, generationActive}={}) {
+    const group = {history_id:'current', project_id:'unit-392', task_id:taskId, node_id:nodeId, items,
+        status:'generated_pending_download', generation_active:generationActive};
+    const history = {id:'current', type:'online-image', task_id:taskId, result_node_id:nodeId, outputs};
+    const tasks = pending ? [{taskId, progress:{candidate_phases:phases}, download:{history_id:'current'}}] : [];
+    const logs = [history];
+    if(other){
+        logs.unshift({id:other.history_id, type:'online-image', task_id:other.task_id, result_node_id:nodeId});
+        tasks.push({taskId:other.task_id, download:{history_id:other.history_id}});
+    }
+    const e = editor([{id:nodeId,type:'smart-image',pending,_batchTotal:total,_generationAspect:{w:16,h:9},images,pendingTasks:tasks}]);
+    loadModules(e.ctx,['canvas-node-ops.js','canvas-agent-tui.js','canvas-result-retrieval.js']);
+    const source = readFileSync(new URL('../../static/js/smart-canvas.js',import.meta.url),'utf8');
+    evaluate(e.ctx,source.split(/\r?\n/).filter(line => /^const MEDIA_(NODE_DEFAULT_SCALE|GROUP_THUMB_BASE|GROUP_MAX_VISIBLE_ROWS) =/.test(line)).join('\n'));
+    evaluate(e.ctx,`canvas.history=${JSON.stringify(logs)}`);
+    const api = e.ctx.canvasResultRetrieval;
+    const listing = other ? [other,group] : [group];
+    api.configure({getProjectId:()=>group.project_id,getHistory:()=>evaluate(e.ctx,'canvas.history'),fetch:async ()=>({ok:true,json:async()=>({groups:listing})})});
+    await api.refresh();
+    const node = e.node();
+    const layout = e.ctx.imageLayout(node.images,1,node);
+    return {html:e.ctx.nodeBodyHtml(node,layout),layout};
+}
+
+const count = (html, text) => html.split(text).length - 1;
+const geometry = ({width,height,rows,cols,thumb}) => [width,height,rows,cols,thumb];
+
+test('#581: a checkpoint occupies its candidate cell without replacing batch geometry or sibling controls', async () => {
+    const before = await fixture({items:[]});
+    const during = await fixture();
+    assert.deepEqual(geometry(during.layout),geometry(before.layout));
+    assert.equal(count(during.html,' generation-placeholder '),3);
+    assert.equal(count(during.html,'data-retrieval-slot="'),1);
+    assert.match(during.html,/data-batch-cell-index="1"[\s\S]*data-retrieval-slot="download"[\s\S]*data-batch-cell-index="3"/);
+    assert.match(during.html,/data-node-cancel-task="project_img_current"/);
+    assert.match(during.html,/0\.5 MB \/ 10\.0 MB/);
+    assert.match(during.html,/data-retrieval-item="download"/);
+});
+
+test('#581: inline and download use their owning occurrence and candidate, not arrival order or another run', async () => {
+    const older = {history_id:'older', project_id:'unit-392', task_id:'project_img_older', node_id:nodeId,
+        items:[{...download, id:'older-download', candidate_index:0}]};
+    const {html} = await fixture({images:[unrelated,saved], outputs:[{output_id:'inline', output_order:0, candidate_index:3}], other:older});
+    assert.match(html,/data-batch-cell-index="0"[\s\S]*data-batch-cell-index="1"[\s\S]*data-retrieval-slot="download"[\s\S]*generation-filled-cell[^>]*data-image-index="1"[^>]*>[\s\S]*inline\.png/);
+    assert.equal(count(html,' generation-placeholder '),2);
+    assert.doesNotMatch(html,/unrelated\.png|older-download/);
+});
+
+test('#581: a settled manual retrieval keeps its existing view even with a pending marker', async () => {
+    const {html} = await fixture({generationActive:false});
+    assert.match(html,/class="retrieval-summary batch-statusbar"/);
+    assert.doesNotMatch(html,/generation-placeholder|data-node-cancel-task/);
+});
+
+test('#581: an arrival-only duplicate in the listing cannot steal a verified inline slot', async () => {
+    const fromListing = {id:'inline-arrival', index:1, output_id:'inline', status:'succeeded', can_retrieve:false};
+    const {html} = await fixture({items:[{...download,candidate_index:1},fromListing], images:[saved],
+        outputs:[{output_id:'inline',output_order:1,candidate_index:3}]});
+    assert.match(html,/data-batch-cell-index="0"[\s\S]*data-retrieval-slot="download"[\s\S]*data-batch-cell-index="2"[\s\S]*inline\.png/);
+    assert.equal(count(html,'generation-filled-cell'),1);
+});
+
+test('#581: active singleton becomes only a viewport-sized download; settled retrieval is unchanged', async () => {
+    const before = await fixture({total:1,items:[]});
+    const item = {...download,candidate_index:0};
+    const single = await fixture({total:1,items:[item]});
+    assert.deepEqual(geometry(single.layout),geometry(before.layout));
+    assert.match(before.html,/data-node-cancel-task=/);
+    assert.match(single.html,/retrieval-slot" style="width:100%;height:100%"/);
+    assert.doesNotMatch(single.html,/data-node-cancel-task|retrieval-summary|generation-placeholder-panel/);
+    const {html} = await fixture({pending:0,items:[item]});
+    assert.match(html,/class="retrieval-summary batch-statusbar"/);
+    assert.equal(count(html,'data-retrieval-slot="'),1);
+    assert.doesNotMatch(html,/data-node-cancel-task/);
+});

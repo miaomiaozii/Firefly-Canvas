@@ -32,11 +32,12 @@ var canvasResultRetrieval = (function () {
             return log ? historyGroup(log) : group;
         }).filter(Boolean);
     }
-    function nodeGroup(node) {
+    function nodeGroup(node, taskId = '') {
         const tasks = node?.pendingTasks || [];
         // Canonical reloads drop pendingTasks; the trusted listing and canonical history own the result.
         // A still-present task list must agree, so an in-flight replacement cannot inherit old actions.
         return (services.getHistory?.() || []).map(historyGroup).find(group => group && group.node_exists !== false && group.node_id === node?.id
+            && (!taskId || group.task_id === taskId)
             && (!tasks.length || tasks.some(item => item.taskId === group.task_id && item.download?.history_id === group.history_id))) || null;
     }
     const actionable = group => group.items.filter(item => item.status !== 'succeeded' && item.can_retrieve && !working.has(item.status) && !pending.has(key(group.history_id, item.id)));
@@ -63,10 +64,10 @@ var canvasResultRetrieval = (function () {
     function button(group, item) {
         return actionHtml(`<button type="button" data-retrieval-history="${esc(group.history_id)}" data-retrieval-item="${esc(item.id)}" ${actionable(group).includes(item) ? '' : 'disabled'} title="${text('只取回原结果，不会重新生成、不扣费','Retrieve original only; no generation or charge')}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>${text('重新取回','Retrieve again')}</button>`);
     }
-    function slotHtml(group, item, style = '') {
+    function slotHtml(group, item, style = '', index = item.index) {
         const mb = value => `${(Number(value) / (1024 * 1024)).toFixed(1)} MB`;
         const bytes = Number.isFinite(item.downloaded_bytes) ? `${mb(item.downloaded_bytes)}${Number.isFinite(item.total_bytes) ? ` / ${mb(item.total_bytes)}` : ''}` : '';
-        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" role="group" aria-label="${esc(text('原结果 ', 'Original result ') + (item.index + 1))}"><span role="status">${esc(phase(group,item))}</span>${terminal(item) || item.status === 'succeeded' ? '' : button(group,item)}<small>${esc(ttl(item))}</small>${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
+        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" role="group" aria-label="${esc(text('原结果 ', 'Original result ') + (index + 1))}"><span role="status">${esc(phase(group,item))}</span>${terminal(item) || item.status === 'succeeded' ? '' : button(group,item)}<small>${esc(ttl(item))}</small>${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
     }
     function batchHtml(group) {
         const n = remaining(group).length;
@@ -91,8 +92,46 @@ var canvasResultRetrieval = (function () {
         outputs.forEach((output, index) => { if (!used.has(index)) result.push({index:Number.isInteger(output.output_order) ? output.output_order : result.length, output, outputIndex:index}); });
         return result.sort((a,b) => a.index - b.index);
     }
+    function activeSlots(node, taskId, total) {
+        const group = nodeGroup(node, taskId);
+        const history = (services.getHistory?.() || []).find(log => task(log) === taskId && owner(log) === node.id);
+        const images = node.images || [];
+        const rows = new Map();
+        const inGrid = index => Number.isInteger(index) && index >= 0 && index < total;
+        const savedRow = id => {
+            const outputIndex = id ? images.findIndex(output => output.output_id === id) : -1;
+            return outputIndex < 0 ? null : {output:images[outputIndex], outputIndex};
+        };
+        // #581: a provable candidate index takes priority over arrival order and legacy aliases.
+        const items = [...(group?.items || []).map(item => ({record:item, fallback:item.index, item})),
+            ...(history?.outputs || []).map(output => ({record:output, fallback:output.output_order}))];
+        const displayed = new Set();
+        for(const explicit of [true, false]){
+            for(const {record, fallback, item} of items){
+                const index = explicit ? record.candidate_index : fallback;
+                if((record.candidate_index != null) !== explicit || !inGrid(index)) continue;
+                const saved = savedRow(record.output_id);
+                if(saved && !displayed.has(saved.outputIndex) && (!rows.has(index) || (explicit && !rows.get(index).output))){
+                    rows.set(index, saved);
+                    displayed.add(saved.outputIndex);
+                } else if(!rows.has(index) && item && item.status !== 'succeeded'){
+                    rows.set(index, {item});
+                }
+            }
+        }
+        return {group, rows};
+    }
+    function settledNodeGroup(node) {
+        if(!node.pending && !node.queued) return nodeGroup(node);
+        const running = (node.pendingTasks || []).filter(item => String(item?.taskId || '').startsWith('project_img_'));
+        if(!running.length) return nodeGroup(node);
+        if(running.length > 1) return null;
+        const group = nodeGroup(node, running[0].taskId);
+        // Manual retrieval can keep the original task marker without a live generation.
+        return group && (group.generation_active === false || ['download_failed', 'unavailable'].includes(group.status)) ? group : null;
+    }
     function nodeHtml(node, layout, renderSaved) {
-        const group = nodeGroup(node);
+        const group = settledNodeGroup(node);
         if (!group || !missing(group).length) return '';
         const rows = slots(group, node.images || []);
         // A singleton shares the image's inner viewport, not the padded outer node box (#493).
@@ -102,8 +141,8 @@ var canvasResultRetrieval = (function () {
         return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map(row => row.output ? renderSaved(row.output,row.outputIndex,style) : slotHtml(group,row.item,style)).join('')}</div></div>`;
     }
     function batchHeight(node, grid) {
-        const group = nodeGroup(node);
-        // Retrieval replaces generation's status area; cached generation height must not reserve it twice.
+        const group = settledNodeGroup(node);
+        // The settled retrieval footer replaces the generation status area, not the active grid.
         return group && missing(group).length && group.items.length > 1
             ? grid.gridH + SMART_GROUP_LAYOUT.PADDING * 2 + BATCH_STATUSBAR_H : 0;
     }
@@ -249,5 +288,5 @@ var canvasResultRetrieval = (function () {
             };
         });
     }
-    return {configure(next) {services={...services,...next};}, sync, refresh, retrieve, bind, historyGroup, nodeGroup, nodeHtml, batchHeight, slotHtml, slots, summaryHtml, generatedText};
+    return {configure(next) {services={...services,...next};}, sync, refresh, retrieve, bind, historyGroup, nodeGroup, activeSlots, nodeHtml, batchHeight, slotHtml, slots, summaryHtml, generatedText};
 })();

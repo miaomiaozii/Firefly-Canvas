@@ -9990,59 +9990,52 @@ setInterval(() => {
         el.textContent = sec < 60 ? tr('canvas.taskElapsedSec').replace('{n}', String(sec)) : sec < 3600 ? tr('canvas.taskElapsedMin').replace('{n}', String(Math.floor(sec / 60))) : tr('canvas.taskElapsedHour').replace('{n}', String(Math.floor(sec / 3600)));
     });
 }, 1000);
-function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId=''){
-    // #90：待出图格子可点击 → 任务详情弹窗（nodeId 空时不挂点击属性）。
-    // 占位数量按真实并发数渲染（上限 8），与 pendingBoxSize 的网格公式保持一致，
-    // 避免「8 张并发只显示 4 个占位」以及框尺寸与网格不一致。
+function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId='', activeBatch=null){
+    // #581: a retrieval card replaces one cell, never the active grid or its sizing.
     const total = Math.max(1, Math.min(8, Number(count) || 1));
     const label = queued ? tr('smart.queuedWaiting') : tr('canvas.generating');
     const normalizedProgress = Object.keys(progress || {}).length ? progress : {phase:queued ? 'queued' : 'provider_generating', label:queued ? tr('smart.phaseQueued') : tr('smart.phaseProviderGenerating'), phase_index:queued ? 0 : 3, phase_count:6};
-    // #81：项目级任务（图片/视频）在占位面板上直接提供取消按钮 + 已等待时长，
-    // 不必进生图历史抽屉找按钮；长视频渲染时不再「无限干等无任何反馈」。
-    let cancelBtnHtml = '';
-    let elapsedHtml = '';
-    if(taskInfo?.taskId){
-        cancelBtnHtml = `<button type="button" class="generation-cancel-btn" data-node-cancel-task="${escapeAttr(taskInfo.taskId)}" title="${escapeAttr(tr('smart.nodeCancelTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-square"/></svg><span>${escapeHtml(tr('smart.nodeCancelTask'))}</span></button>`;
-        if(Number(taskInfo.startedAt) > 0) elapsedHtml = `<span class="generation-placeholder-elapsed" data-elapsed-since="${Number(taskInfo.startedAt)}"></span>`;
-    }
+    // #81/#581: keep Cancel for running generation, not when all originals have already returned.
+    const cancelBtnHtml = taskInfo?.taskId && (!activeBatch || activeBatch.rows.size < total)
+        ? `<button type="button" class="generation-cancel-btn" data-node-cancel-task="${escapeAttr(taskInfo.taskId)}" title="${escapeAttr(tr('smart.nodeCancelTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-square"/></svg><span>${escapeHtml(tr('smart.nodeCancelTask'))}</span></button>` : '';
+    const elapsedHtml = Number(taskInfo?.startedAt) > 0
+        ? `<span class="generation-placeholder-elapsed" data-elapsed-since="${Number(taskInfo.startedAt)}"></span>` : '';
     const copy = `<div class="generation-placeholder-panel"><span class="generation-placeholder-copy"><span class="generation-placeholder-spinner" aria-hidden="true"></span><span>${escapeHtml(label)}</span>${elapsedHtml}</span>${generationStageProgressHtml(normalizedProgress)}${cancelBtnHtml}</div>`;
+    const slot = index => activeBatch ? activeBatch.rows.get(index) : {output:completedImgs[index], outputIndex:index};
+    const downloadCell = (row, index, style) => window.canvasResultRetrieval.slotHtml(activeBatch.group, row.item, style, index);
     if(total === 1){
-        if(completedImgs[0]){
-            const first = imageForDisplay(completedImgs[0]);
-            if(first?.url) return `<div class="loading-cell single filled generation-filled-cell" style="width:100%;height:100%" data-image-index="0">${thumbMediaHtml(first)}</div>`;
-        }
+        const row = slot(0);
+        if(row?.item) return downloadCell(row, 0, 'width:100%;height:100%');
+        const first = row?.output ? imageForDisplay(row.output) : null;
+        if(first?.url) return `<div class="loading-cell single filled generation-filled-cell" style="width:100%;height:100%" data-image-index="${row.outputIndex}">${thumbMediaHtml(first)}</div>`;
         // node-body 已包含外边距；不能再用节点外框尺寸，否则占位框越界。
         return `<div class="loading-cell single generation-placeholder${queued ? ' queued' : ''}${nodeId ? ' batch-cell-clickable' : ''}" style="width:100%;height:100%" role="status" aria-label="${escapeAttr(label)}"${nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="0" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : ''}>${copy}</div>`;
     }
-    // 占位与结果共用固定格子尺寸，不能用 1fr 拉伸。
-    const grid = getBatchThumbGridSize(total);
-    const cols = grid.cols;
-    const rows = grid.rows;
-    // 每张候选的真实阶段（后端 progress.candidate_phases）：按格显示各自进度。
-    const phases = Array.isArray(candidatePhases) ? candidatePhases.map(phase => String(phase || '')) : [];
+    const {cols, rows} = getBatchThumbGridSize(total);
+    // Frame members must use the same smaller cells before and after writeback.
+    const w = layout.batchThumbHeight ? layout.thumb : BATCH_THUMB.WIDTH;
+    const h = layout.batchThumbHeight || BATCH_THUMB.HEIGHT;
+    const phases = Array.isArray(candidatePhases) ? candidatePhases : [];
     const cells = Array.from({length:total}).map((_, index) => {
-        const done = completedImgs[index];
-        const doneImg = done ? imageForDisplay(done) : null;
+        const row = slot(index);
+        if(row?.item) return downloadCell(row, index, `width:${w}px;height:${h}px`);
+        const doneImg = row?.output ? imageForDisplay(row.output) : null;
         if(doneImg?.url){
-            return `<div class="loading-cell filled generation-filled-cell" data-image-index="${index}" role="img" aria-label="${escapeAttr(`${index + 1}/${total}`)}">${thumbMediaHtml(doneImg)}</div>`;
+            return `<div class="loading-cell filled generation-filled-cell" data-image-index="${row.outputIndex}" role="img" aria-label="${escapeAttr(`${index + 1}/${total}`)}">${thumbMediaHtml(doneImg)}</div>`;
         }
-        // #90：待出图格子（未写回）挂点击属性 → 打开任务详情弹窗。
+        // #90: unopened generation cells retain access to task details.
         const cellDetail = nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="${index}" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : '';
-        const cellPhase = phases[index] || '';
+        const cellPhase = String(phases[index] || '');
         if(cellPhase && cellPhase !== 'completed'){
             const stageIndex = Math.max(0, GENERATION_PROGRESS_PHASES.findIndex(item => item[0] === cellPhase));
             const stageLabel = GENERATION_PROGRESS_PHASES[stageIndex]?.[1] || cellPhase;
             const stageSegments = GENERATION_PROGRESS_PHASES.map(([key, title], stageIdx) => `<span class="cell-stage-seg${stageIdx < stageIndex ? ' done' : stageIdx === stageIndex ? ' active' : ''}" title="${escapeAttr(title)}"></span>`).join('');
             return `<div class="loading-cell generation-placeholder cell-with-stage${nodeId ? ' batch-cell-clickable' : ''}"${cellDetail} role="status" aria-label="${escapeAttr(stageLabel)}"><div class="generation-placeholder-panel cell-stage-panel"><span class="cell-stage-label">${escapeHtml(stageLabel)}</span><span class="cell-stage-track" aria-hidden="true">${stageSegments}</span></div></div>`;
         }
-        // 状态面板只放底部整宽状态条，避免在每个格子里重复挤占图片区。
         return `<div class="loading-cell generation-placeholder${nodeId ? ' batch-cell-clickable' : ''}"${cellDetail} role="status" aria-label="${escapeAttr(label)}"><span class="generation-placeholder-idx">${index + 1}/${total}</span></div>`;
     }).join('');
     // 计时仅由节点右上角徽标显示；状态条重复计时会挤掉阶段名。
     const statusbar = `<div class="batch-statusbar" role="status" aria-label="${escapeAttr(label)}"><span class="generation-placeholder-spinner" aria-hidden="true"></span><span class="batch-statusbar-label">${escapeHtml(label)}</span><span class="batch-statusbar-stage">${generationStageProgressHtml(normalizedProgress)}</span>${cancelBtnHtml}</div>`;
-    // A frame member may use smaller cells; reuse the same geometry as the completed grid.
-    const w = layout.batchThumbHeight ? layout.thumb : BATCH_THUMB.WIDTH;
-    const h = layout.batchThumbHeight || BATCH_THUMB.HEIGHT;
     return `<div class="pending-batch-stack"><div class="loading-skeleton generation-placeholder-grid" style="grid-template-columns:repeat(${cols}, ${w}px);grid-template-rows:repeat(${rows}, ${h}px);gap:${layout.batchGap ?? BATCH_THUMB.GAP}px;width:100%;box-sizing:border-box;justify-content:center;align-content:center">${cells}</div>${statusbar}</div>`;
 }
 const projectVideoQueries = new Map();
@@ -10195,12 +10188,12 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, queuedProgress, [], [], smartProjectTaskInfo(node), node.id);
     }
     if(node.pending){
-        // 按提交时固化的 _batchTotal 渲染占位格，写回期间格子数和几何不变，已写回的图按序填入。
         const count = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node.pending) || 1));
-        const progress = smartPendingTasks(node).find(task => task?.progress)?.progress || {};
-        const completed = (imgs || []).slice(0, count);
-        const candidatePhases = Array.isArray(progress?.candidate_phases) ? progress.candidate_phases : [];
-        return recoveryOverlay + generationPlaceholderHtml(layout, count, false, progress, completed, candidatePhases, smartProjectTaskInfo(node), node.id);
+        const taskInfo = smartProjectTaskInfo(node);
+        const tasks = smartPendingTasks(node);
+        const progress = (taskInfo ? tasks.find(task => task.taskId === taskInfo.taskId) : tasks.find(task => task?.progress))?.progress || {};
+        const activeBatch = taskInfo?.kind === 'image' ? window.canvasResultRetrieval?.activeSlots(node, taskInfo.taskId, count) : null;
+        return recoveryOverlay + generationPlaceholderHtml(layout, count, false, progress, imgs, progress.candidate_phases, taskInfo, node.id, activeBatch);
     }
     if(imgs.length > 1 || (imgs.length === 1 && Number(node?._batchTotal) > 1)){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));

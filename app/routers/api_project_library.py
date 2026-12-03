@@ -1103,6 +1103,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     partial_start = _app_main.now_ms()
                     partial_timestamp = partial_start
                     partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id}
+                    # A later candidate can write back first; arrival order doesn't identify a batch slot.
+                    if payload.n > 1:
+                        for output in partial_record['outputs']:
+                            output['candidate_index'] = candidate_index
                     partial_canvas = None
                     try:
                         partial_canvas = await asyncio.to_thread(
@@ -2150,6 +2154,11 @@ async def list_project_image_result_downloads(project_id: str, request: Request)
     try:
         opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
         service = downloads(_app_main)
+        # A manual retrieval keeps the old task marker but does not restart generation.
+        with CANVAS_TASK_LOCK:
+            generating = {task_id for task_id, record in CANVAS_TASKS.items()
+                          if record.get('type') == 'project-online-image' and record.get('project_id') == project_id
+                          and record.get('status') in {'registering', 'queued', 'running'}}
         groups = []
         for queue in service.project_queues(project_id):
             try:
@@ -2158,7 +2167,7 @@ async def list_project_image_result_downloads(project_id: str, request: Request)
                 service.sync_saved(queue, opened['canvas'])
             except (ProjectNotFound, InvalidMutation):
                 continue
-            groups.append(service.public(queue))
+            groups.append({**service.public(queue), 'generation_active': queue['task_id'] in generating})
         return {'groups': groups}
     except (ProjectNotFound, InvalidMutation) as exc:
         raise HTTPException(status_code=404, detail='项目不存在或已失效') from exc
