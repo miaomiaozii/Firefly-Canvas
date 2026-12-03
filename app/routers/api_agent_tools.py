@@ -591,7 +591,10 @@ def _read_agent_project_snapshot(project_id: str) -> dict:
 
 
 async def list_nodes_core(project_id: str, group_id=None, fields=None, created_by=None, **read_options) -> dict:
-    """Keep the legacy read path for callers that do not opt in to filtering or paging."""
+    """Request-free read shared by REST and MCP; never backfill legacy data.
+
+    Keep the legacy read path for callers that do not opt in to filtering or paging.
+    """
     canvas = await asyncio.to_thread(_read_agent_project_snapshot, project_id) if read_options else _open_canvas(project_id)
     return project_nodes(canvas, group_id=group_id, fields=fields, created_by=created_by,
                          project_id=project_id, read_options=read_options)

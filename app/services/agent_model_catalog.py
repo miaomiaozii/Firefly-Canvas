@@ -19,6 +19,7 @@ from firefly_generation import (
     checked_image_models,
     normalize_image_model_capabilities,
     route_image_generation,
+    soon_gemini_native_model,
 )
 
 
@@ -79,7 +80,7 @@ def _agent_model_catalog_dispatch(main, provider, model: str, caps: dict, accoun
     if not account_key:
         return False
     if core.effective_protocol(provider, model) == 'gemini':
-        return _agent_model_catalog_http_target(providers.gemini_endpoint_url(provider, core.soon_gemini_native_model(provider, model)))
+        return _agent_model_catalog_http_target(providers.gemini_endpoint_url(provider, soon_gemini_native_model(provider, model)))
     if core.is_volcengine_provider(provider):
         return _agent_model_catalog_http_target(providers.volcengine_endpoint_url(provider))
     base = (provider.get('base_url') or main.AI_BASE_URL or '').rstrip('/')

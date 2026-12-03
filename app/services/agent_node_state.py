@@ -375,8 +375,9 @@ def project_nodes(
     """Project saved nodes without modifying the canvas or changing legacy rows.
 
     ``fields=None`` returns all blocks, [] only summary; summary is always
-    present. Legacy filters use immutable normalized ownership and the first
-    valid containing group in canvas order, never geometry or recursion.
+    present. Optional None values mean omitted (explicit null is a transport
+    validation concern). Legacy filters use immutable normalized ownership and
+    the first valid containing group in canvas order, never geometry or recursion.
     With no read options, preserve the pre-pagination response. New options
     return the total match count even when only a page is projected. Canonical
     status filters are running (active work), result (present output or explicit
