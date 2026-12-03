@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import main
+from app.routers import api_project_library
 from app.routers.api_project_library import shutdown_project_generation_tasks
 from app.services import generation, result_downloads
 from firefly_projects import ProjectStore
@@ -273,6 +274,17 @@ def test_543_download_sidecar_does_not_hide_interrupted_paid_sibling(tmp_path, m
     asset_calls = []
     post_count = 0
     second_polls = 0
+    original_worker = None
+    run_worker = api_project_library.run_project_image_task
+
+    async def capture_original_worker(*args, **kwargs):
+        nonlocal original_worker
+        # The executor may wrap the worker; capture its actual task at entry.
+        if original_worker is None:
+            original_worker = asyncio.current_task()
+        return await run_worker(*args, **kwargs)
+
+    monkeypatch.setattr(api_project_library, 'run_project_image_task', capture_original_worker)
 
     def generation_transport(*_args, **_kwargs):
         async def serve(request):
@@ -291,14 +303,15 @@ def test_543_download_sidecar_does_not_hide_interrupted_paid_sibling(tmp_path, m
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     canvas = h.store.canvas(h.project)
-                    if any(record.get('outputs') for record in canvas['history']):
+                    node = next(node for node in canvas['nodes'] if node['id'] == 'result-node')
+                    if node['images'] and any(record.get('outputs') for record in canvas['history']):
+                        h.store.flush(h.project)
                         break
                     await asyncio.sleep(0.01)
                 else:
                     pytest.fail('first sibling was not published')
-                worker = next(task for task in asyncio.all_tasks()
-                              if task.get_coro().__name__ == 'run_project_image_task')
-                worker.cancel()
+                assert original_worker is not None
+                original_worker.cancel()
                 await asyncio.sleep(0)
             return httpx.Response(200, json=paid_stub_output())
 
@@ -325,6 +338,13 @@ def test_543_download_sidecar_does_not_hide_interrupted_paid_sibling(tmp_path, m
     try:
         task_id = h.submit(count=2)
         h.restart(task_id)
+        assert original_worker is not None and original_worker.cancelled()
+        canvas = h.store.canvas(h.project)
+        node = next(node for node in canvas['nodes'] if node['id'] == 'result-node')
+        receipt = next(p['provider_task'] for p in node['pendingTasks'] if p['taskId'] == task_id)
+        assert any(slot.get('task_id') == '2' for slot in receipt['slots'].values())
+        assert len(node['images']) == 1
+        first_output_id = node['images'][0]['output_id']
         assert second_polls == 1, h.calls
         assert asset_calls == [('GET', asset_url)]
         if startup:
@@ -332,6 +352,14 @@ def test_543_download_sidecar_does_not_hide_interrupted_paid_sibling(tmp_path, m
         task = h.wait_terminal(task_id)
         assert task['status'] == 'succeeded', task
         assert len(task['result']['image_items']) == 2, task
+        canvas = h.store.canvas(h.project)
+        node = next(node for node in canvas['nodes'] if node['id'] == 'result-node')
+        assert len(node['images']) == 2
+        history = [row for row in canvas['history'] if row.get('task_id') == task_id]
+        assert len(history) == 1 and history[0]['status'] == 'succeeded'
+        assert len(history[0]['outputs']) == 2
+        assert {item['output_id'] for item in history[0]['outputs']} == {item['output_id'] for item in node['images']}
+        assert first_output_id in {item['output_id'] for item in node['images']}
         assert second_polls == 2, h.calls
     finally:
         h.close()

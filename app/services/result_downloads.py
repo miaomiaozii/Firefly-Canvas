@@ -637,8 +637,10 @@ class ResultDownloads:
         return queue
 
     def discard(self, history_id):
-        for path in self._paths(history_id):
-            path.unlink(missing_ok=True)
+        # Windows can deny a status read while completion deletes its sidecar (#577).
+        with self.guard:
+            for path in self._paths(history_id):
+                path.unlink(missing_ok=True)
 
     async def resume(self, project_id, history_id, *, refresh=None, item_ids=None):
         # Serialize selections, not requests: the second caller must eventually run its own subset.

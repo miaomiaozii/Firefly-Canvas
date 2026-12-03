@@ -14,6 +14,7 @@ import time
 import threading
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,6 +91,56 @@ def fixture(tmp_path, monkeypatch, isolated_app):
     yield SimpleNamespace(main=main, store=store, project=project, history=history, queue=queue, requests=requests,
                           monkeypatch=monkeypatch, delays=delays, tmp=tmp_path)
     store.close()
+
+
+def test_sidecar_retirement_serializes_with_in_progress_status_lookup(fixture):
+    f = fixture
+    history_id = f.history['id']
+    sidecar = Path(f.store.image_result_download_queue_path(f.project, history_id))
+    receipt = {'history_id': history_id, 'project_id': f.project, 'task_id': 'task-local'}
+    f.queue.save(receipt)
+    reading = threading.Event()
+    retirement_at_io = threading.Event()
+    real_guard, real_read, real_unlink = f.queue.guard, Path.read_text, Path.unlink
+
+    class ObservedGuard:
+        def __enter__(self):
+            if retire_thread == threading.get_ident():
+                retirement_at_io.set()
+            real_guard.acquire()
+
+        def __exit__(self, *_):
+            real_guard.release()
+
+    def read_sidecar(path, *args, **kwargs):
+        if path == sidecar:
+            reading.set()
+            assert retirement_at_io.wait(5)
+        return real_read(path, *args, **kwargs)
+
+    def unlink_sidecar(path, *args, **kwargs):
+        result = real_unlink(path, *args, **kwargs)
+        if path == sidecar:
+            retirement_at_io.set()
+        return result
+
+    def retire_sidecar():
+        nonlocal retire_thread
+        retire_thread = threading.get_ident()
+        f.queue.discard(history_id)
+
+    retire_thread = None
+    f.monkeypatch.setattr(f.queue, 'guard', ObservedGuard())
+    f.monkeypatch.setattr(Path, 'read_text', read_sidecar)
+    f.monkeypatch.setattr(Path, 'unlink', unlink_sidecar)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lookup = pool.submit(f.queue.find_task, f.project, 'task-local')
+        assert reading.wait(5)
+        retirement = pool.submit(retire_sidecar)
+        assert lookup.result(timeout=5) == receipt
+        retirement.result(timeout=5)
+    assert not sidecar.exists()
+    assert f.queue.find_task(f.project, 'task-local') is None
 
 
 def network(f, handler):
