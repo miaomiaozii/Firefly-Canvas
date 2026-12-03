@@ -3221,7 +3221,10 @@ function agentStatusPresentation(state) {
     return AGENT_STATUS_PRESENTATION[state && state.status] || AGENT_STATUS_IDLE;
 }
 
-// #284 的旧生成图地址仍可点击，但全局 output 路径不能证明项目归属（#564）。
+// #284：Agent 回复里的 MEDIA: 行。旧写法「MEDIA:/media/generated_image_*.png」会 404：
+// StaticFiles 实际挂载 /output 与 /assets（main.py:1180-1182），生成目录
+// OUTPUT_OUTPUT_DIR=ASSETS_DIR/output（main.py:1090）→ 可服务前缀 /assets/output/。
+// #564：全局 output 路径不能证明项目归属，只渲染成可点击链接，不自动加载。
 function normalizeAgentMediaUrl(raw){
     const file = String(raw || '').trim();
     if (/^\/media\//i.test(file)) return '/assets/output/' + file.slice(7);
