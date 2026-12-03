@@ -183,6 +183,7 @@ function loadAgentTuiModule({
     // 另一个对象上，vm 全局里就拿不到 canvasState。
     ctx.location.protocol = location.protocol;
     ctx.location.host = location.host;
+    ctx.location.origin = `${location.protocol}//${location.host}`;
     // 不设 StudioI18n：走 canvas-core.js:64 的真实回退分支（tr 返回 key 本身）。
     const ws = makeWebSocketHarness(ctx, { open });
     const fetchCalls = makeFetchHarness(ctx, fetchResponse);
@@ -2157,7 +2158,40 @@ test('#284 normalizeAgentMediaUrl：/media/<f> 与裸文件名归一到 /assets/
     assert.equal(fromContext(norm('')), '');
 });
 
-test('#284 splitAgentMediaLines + renderAgentAssistantHtml：MEDIA 行拆出并渲染缩略图，正文仍走 markdown', () => {
+test('#564 MEDIA only embeds exact same-origin project media and preview routes', () => {
+    const { ctx } = loadAgentTuiModule();
+    const render = fn(ctx, 'renderAgentAssistantHtml');
+    const id = 'a'.repeat(64);
+    const scope = `/api/project-library/proj-9/media/${id}`;
+    const media = [scope, `http://example.test${scope}/preview?w=320`];
+    const linkOnly = [
+        `https://outside.example${scope}`, `http://example.test:8080${scope}`,
+        `https://example.test${scope}`, `/api/project-library/proj-90/media/${id}`,
+        `${scope}/references`, `/api/project-library/proj-9/media/unused`,
+        '/api/download-output?inline=1&url=https://outside.example/image.png',
+        '/assets/output/generated_image_a.png', '//outside.example/photo.png',
+    ];
+    const html = render(`MEDIA: ${[...media, ...linkOnly].join(' ')}`);
+    assert.deepEqual(Array.from(html.matchAll(/<img src="([^"]+)/g), match => match[1]),
+        [scope, `${scope}/preview?w=320`]);
+    for (const label of linkOnly) {
+        const link = Array.from(html.matchAll(/<a\b([^>]*)>([^<]+)<\/a>/g)).find(match => match[2] === label.replaceAll('&', '&amp;'));
+        assert.ok(link, `missing click-only link: ${label}`);
+        assert.match(link[1], /target="_blank" rel="noopener noreferrer"/);
+    }
+});
+
+test('#564 invalid and unsupported MEDIA addresses remain visible as escaped text', () => {
+    const { ctx } = loadAgentTuiModule();
+    const render = fn(ctx, 'renderAgentAssistantHtml');
+    const html = render('MEDIA: mailto:media@example.test data:image/png,bytes file:///tmp/media.png https://[bad]/a <photo>');
+    assert.doesNotMatch(html, /<(?:a\b|img\b)/);
+    assert.match(html, /mailto:media@example.test/);
+    assert.match(html, /data:image\/png,bytes/);
+    assert.match(html, /&lt;photo&gt;/);
+});
+
+test('#284 splitAgentMediaLines preserves text and #564 renders legacy output as a click-only link', () => {
     const { ctx } = loadAgentTuiModule();
     const split = fn(ctx, 'splitAgentMediaLines');
     const segs = fromContext(split('已生成。\nMEDIA:/media/gen_a.png MEDIA:/media/gen_b.png\n完成'));
@@ -2166,25 +2200,26 @@ test('#284 splitAgentMediaLines + renderAgentAssistantHtml：MEDIA 行拆出并�
     assert.equal(segs[0].text, '已生成。');
     const render = fn(ctx, 'renderAgentAssistantHtml');
     const html = String(fromContext(render('看图\nMEDIA:/media/gen_a.png')));
-    assert.ok(html.includes('<img src="/assets/output/gen_a.png"'), `缩略图缺归一化 src：${html}`);
-    assert.ok(html.includes('agent-tui-media-thumb'), '缩略图容器缺失');
-    assert.ok(!html.includes('MEDIA:'), '原始 MEDIA: 文本不应再出现');
+    assert.match(html, /<a href="http:\/\/example\.test\/assets\/output\/gen_a\.png"[^>]*>\/media\/gen_a\.png<\/a>/);
+    assert.doesNotMatch(html, /<img\b|MEDIA:/);
+    assert.match(html, /<p>看图<\/p>/);
 });
 
 test('#421 assistant fences preserve multiline content, omit empty fences and do not expand literal MEDIA:', () => {
     const { ctx } = loadAgentTuiModule();
     const render = fn(ctx, 'renderAgentAssistantHtml');
     const fence = '```';
+    const media = `MEDIA:/api/project-library/proj-9/media/${'a'.repeat(64)}`;
     const html = render(['before', '', fence + 'text', 'QA row: preserve canvas coordinates', 'MEDIA:/media/literal.png', fence,
-        '', fence, '   ', fence, '', 'MEDIA:/media/actual.png', 'after'].join('\n'));
+        '', fence, '   ', fence, '', media, 'after'].join('\n'));
     assert.match(html, /<p>before<\/p><div class="agent-md-fence"><button[^>]*data-agent-copy-code[^>]*>[^<]*<\/button><pre class="agent-md-code-block" data-lang="text"><code>QA row: preserve canvas coordinates\nMEDIA:\/media\/literal.png<\/code><\/pre>/);
     assert.equal((html.match(/<pre /g) || []).length, 1);
-    assert.match(html, /<img src="\/assets\/output\/actual\.png"/);
+    assert.ok(html.includes(`<img src="${media.slice(6)}"`));
     assert.doesNotMatch(html, /src="[^"]*literal\.png"/);
     assert.match(html, /<p>after<\/p>$/);
     assert.doesNotMatch(render(fence + 'text\n'), /<pre /, 'empty live fence never draws a gray block');
     assert.match(render(fence + 'text\n&<tag>'), /<code>&amp;&lt;tag&gt;<\/code>/, 'nonempty live fence remains readable and escaped');
-    const longer = render([fence + '`text', fence, 'MEDIA:/media/literal.png', fence + '`', 'MEDIA:/media/actual.png'].join('\n'));
+    const longer = render([fence + '`text', fence, 'MEDIA:/media/literal.png', fence + '`', media].join('\n'));
     assert.match(longer, /<code>```\nMEDIA:\/media\/literal\.png<\/code>/);
     assert.equal((longer.match(/<img /g) || []).length, 1);
 });

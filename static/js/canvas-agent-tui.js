@@ -3221,26 +3221,17 @@ function agentStatusPresentation(state) {
     return AGENT_STATUS_PRESENTATION[state && state.status] || AGENT_STATUS_IDLE;
 }
 
-// #284：Agent 回复里的 MEDIA: 行渲染为图片缩略。
-// 此前显示原始文本「MEDIA:/media/generated_image_*.png」且该 URL 404：
-// StaticFiles 实际挂载 /output 与 /assets（main.py:1180-1182），生成目录
-// OUTPUT_OUTPUT_DIR=ASSETS_DIR/output（main.py:1090）→ 可服务前缀 /assets/output/。
+// #284 的旧生成图地址仍可点击，但全局 output 路径不能证明项目归属（#564）。
 function normalizeAgentMediaUrl(raw){
     const file = String(raw || '').trim();
-    if (!file) return '';
-    if (/^(https?:|\/assets\/output\/|\/output\/)/i.test(file)) return file;
-    if (/^\/media\//i.test(file)) return '/assets/output/' + file.replace(/^\/media\//i, '');
+    if (/^\/media\//i.test(file)) return '/assets/output/' + file.slice(7);
+    if (/^\//.test(file) || /^https?:/i.test(file)) return file;
     const served = /[\\/](?:assets[\\/])?output[\\/]([^\\/]+)$/.exec(file);
-    if (served && (/^([A-Za-z]:[\\/]|\/|\.)/.test(file) || /assets[\\/]output/i.test(file))) {
-        // 绝对/磁盘路径里的 output/<file>（含 Windows D:\...\output\x.png）→ 可服务前缀。
+    if (served && (/^[A-Za-z]:[\\/]/.test(file) || !/^[A-Za-z][\w+.-]*:/.test(file))) {
         return '/assets/output/' + served[1];
     }
-    if (/\//.test(file)) {
-        const name = file.split(/[\\/]/).filter(Boolean).pop();
-        return /^generated_image|^generated_video|^generated_audio|^frame_|^thumbnail_/.test(name)
-            ? '/assets/output/' + name : file;
-    }
-    return '/assets/output/' + file;
+    if (/^[A-Za-z][\w+.-]*:/.test(file) || file.includes('/')) return file;
+    return /^[\w.-]+\.[\w-]+$/.test(file) ? '/assets/output/' + file : '';
 }
 
 const AGENT_MARKDOWN_FENCE = /^(`{3,})[ \t]*([A-Za-z0-9+#._-]*)[ \t]*$/;
@@ -3270,12 +3261,25 @@ function splitAgentMediaLines(text){
 }
 
 function agentMediaThumbsHtml(urls){
+    if (!urls.length) return '';
+    const projectId = agentProjectId();
+    const prefix = `/api/project-library/${encodeURIComponent(projectId)}/media/`;
     return urls.map((raw) => {
+        const label = escapeHtml(raw);
         const src = normalizeAgentMediaUrl(raw);
-        if (!src) return '';
-        const safe = escapeAttr(src);
-        return `<span class="agent-tui-media-thumb"><a href="${safe}" target="_blank" rel="noopener"><img src="${safe}" loading="lazy" alt="agent media" onerror="this.closest('.agent-tui-media-thumb').style.display='none'"></a></span>`;
-    }).join('');
+        if (!src) return label;
+        let url;
+        try { url = new URL(src, location.origin); }
+        catch (_error) { return label; }
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return label;
+        const link = html => `<a href="${escapeAttr(url.href)}" target="_blank" rel="noopener noreferrer">${html}</a>`;
+        // #564: only the current project's file and preview routes can initiate a request on render.
+        const mediaPath = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : '';
+        if (!projectId || url.origin !== location.origin || mediaPath === 'unused'
+            || !/^[A-Za-z0-9._-]{1,200}(?:\/preview)?$/.test(mediaPath)) return link(label);
+        const srcAttr = escapeAttr(url.pathname + url.search);
+        return `<span class="agent-tui-media-thumb">${link(`<img src="${srcAttr}" loading="lazy" alt="agent media" onerror="this.closest('.agent-tui-media-thumb').style.display='none'">`)}</span>`;
+    }).join(' ');
 }
 
 function renderAgentAssistantHtml(text){
