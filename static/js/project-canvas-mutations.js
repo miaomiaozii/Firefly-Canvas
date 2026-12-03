@@ -166,7 +166,8 @@
         if(equal(local, base)) return clone(remote);
         if(equal(remote, base)) return clone(local);
         if(hasNodeCollectionIdentity(field)){
-            // Restore and receipt admission remove the field when retiring its last entry (#588).
+            // Restore and receipt admission remove the field when retiring its last entry (#588);
+            // absence is an empty collection, not a wholesale replacement.
             if(![base, local, remote].every(value => value === undefined || Array.isArray(value))) throw collectionConflict(field);
             return mergeKeyedArray(base, local, remote, field);
         }
