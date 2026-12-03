@@ -4179,8 +4179,8 @@ def duplicate_project_snapshot(project_id: str):
             store = _app_main.FIREFLY_PROJECT_STORE
         return store.duplicate_project(project_id)
 
-def _damaged_project_has_active_work(store: ProjectStore, project_id: str) -> bool:
-    # A soft move must not repair the damaged directory or prune recoverable sidecars to inspect it.
+def _damaged_project_has_active_work(store: ProjectStore, project_id: str, *, trashed: bool = False) -> bool:
+    # Inspect recoverable sidecars without repairing or pruning the damaged directory.
     with PROJECT_CONVERSATION_TASKS_LOCK:
         if any(key[0] == project_id and not handle.done() for key, handle in PROJECT_CONVERSATION_TASKS.items()):
             return True
@@ -4189,16 +4189,17 @@ def _damaged_project_has_active_work(store: ProjectStore, project_id: str) -> bo
                for task in PROJECT_AGENT_TASKS.values()):
             return True
     with store._lock:
-        directory = store.root / project_id
+        parent = store.project_trash_root if trashed else store.root
+        directory = store._lifecycle_directory(parent, project_id)
         sidecars = store._safe_project_path(directory, '.conversation-tasks')
         if sidecars.exists() and (not sidecars.is_dir() or any(sidecars.iterdir())):
             return True
-        snapshots = [store._canvases.get(project_id)]
+        snapshots = [] if trashed else [store._canvases.get(project_id)]
         canvas_path = store._safe_project_path(directory, 'canvas.json')
         try:
             snapshots.append(json.loads(canvas_path.read_text(encoding='utf-8')))
         except (FileNotFoundError, ValueError):
-            pass  # Only recoverable bytes remain; the whole directory is preserved in trash.
+            pass  # Without a readable canvas, a recoverable sidecar still blocks the lifecycle action.
         for snapshot in snapshots:
             if not isinstance(snapshot, dict):
                 continue
@@ -4214,7 +4215,8 @@ def project_lifecycle_store_call(method_name: str, project_id: str, *, block_act
     with project_lifecycle_lock(project_id):
         with PROJECT_LIBRARY_SWITCH_LOCK:
             store = _app_main.FIREFLY_PROJECT_STORE
-        damaged = block_active_import and store.project_metadata_missing(project_id)
+        trashed = method_name == 'purge_trashed_project'
+        damaged = block_active_import and store.project_metadata_missing(project_id, trashed=trashed)
         if block_active_import and project_has_active_media_import(project_id):
             raise ProjectMediaImportActive('项目仍有媒体正在导入，请等待完成后再删除')
         if block_active_import and project_has_active_image_generation(project_id):
@@ -4224,10 +4226,10 @@ def project_lifecycle_store_call(method_name: str, project_id: str, *, block_act
         if block_active_import and project_has_active_local_edit(project_id):
             raise ProjectMediaImportActive('项目仍有局部编辑正在执行，请等待完成后再删除')
         if block_active_import and damaged:
-            if _damaged_project_has_active_work(store, project_id):
-                raise ProjectMediaImportActive('缺失元数据的项目仍有任务待完成或待恢复，未移动项目')
-        if block_active_import and (not damaged or method_name == 'purge_trashed_project'):
-            if project_has_active_conversation(project_id, trashed=method_name == 'purge_trashed_project'):
+            if _damaged_project_has_active_work(store, project_id, trashed=trashed):
+                raise ProjectMediaImportActive('缺失元数据的项目仍有任务待完成或待恢复，未移动或删除项目')
+        if block_active_import and not damaged:
+            if project_has_active_conversation(project_id, trashed=trashed):
                 raise ProjectMediaImportActive('项目仍有对话任务待完成或待恢复，不能删除')
         if block_active_import and not damaged and project_has_active_agent_task(project_id):
             raise ProjectMediaImportActive('项目仍有 Agent 任务正在执行，请等待完成后再删除')
@@ -4489,6 +4491,8 @@ async def purge_trashed_project(project_id: str, request: Request):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProjectStoreError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail='无法完成永久删除，请检查回收站后重试') from exc
     return result
 
 @router.delete('/api/project-library/{project_id}')

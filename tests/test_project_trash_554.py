@@ -85,7 +85,10 @@ def test_metadata_backup_can_be_recovered_after_trash_restore(trash_library):
     trashed = store.project_trash_root / project
     assert {name: data for name, data in trash_snapshot(trashed).items()
             if name != '.firefly-damaged-trash.json'} == before
-    assert client.post(f'/api/project-library/trash/{project}/restore').status_code == 200
+    restored = client.post(f'/api/project-library/trash/{project}/restore')
+    assert restored.status_code == 200, restored.text
+    assert restored.json()['project']['metadata_missing'] is True
+    assert restored.json()['project']['canvas_id'] == project
     assert trash_snapshot(live) == before
     recovered = client.post(f'/api/canvases/{project}/recovery/restore', json={
         'file': 'project.json', 'backup': 'project.json.bak',
@@ -100,6 +103,51 @@ def create_trash_link(link, target):
                        check=True, capture_output=True)
     else:
         link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize('with_redirect', [False, True])
+def test_permanent_delete_of_confirmed_damaged_project(trash_library, tmp_path, with_redirect):
+    store, client = trash_library
+    project = store.create_project('待永久删除的项目')['id']
+    neighbor = store.create_project('旁观项目')['id']
+    neighbor_before = trash_snapshot(store.root / neighbor)
+    live = store.root / project
+    (live / 'project.json').rename(live / 'project.json.bak')
+    assert client.delete(f'/api/project-library/{project}').status_code == 200
+    trashed = store.project_trash_root / project
+    assert client.get('/api/project-library/trash').json()['projects'][0]['metadata_missing'] is True
+    outside = tmp_path / 'outside-purge'
+    outside.mkdir()
+    sentinel = outside / 'original.bin'
+    sentinel.write_bytes(b'do not follow')
+    link = trashed / 'nested-redirect'
+    if with_redirect:
+        create_trash_link(link, outside)
+    try:
+        response = client.delete(f'/api/project-library/trash/{project}')
+        assert sentinel.read_bytes() == b'do not follow'
+        assert set(outside.iterdir()) == {sentinel}
+        assert trash_snapshot(store.root / neighbor) == neighbor_before
+        assert response.status_code == 200, response.text
+        assert response.json() == {'id': project, 'permanently_deleted': True}
+        assert not trashed.exists()
+        assert client.get('/api/project-library/trash').json()['projects'] == []
+    finally:
+        if sys.platform == 'win32' and link.exists():
+            os.rmdir(link)
+        elif link.is_symlink():
+            link.unlink()
+
+
+def test_permanent_delete_rejects_unconfirmed_damaged_directory(trash_library):
+    store, client = trash_library
+    project = 'no-damaged-trash-receipt'
+    trashed = store.project_trash_root / project
+    seed_recoverable_bytes(trashed, 'canvas.json')
+    before = trash_snapshot(trashed)
+    response = client.delete(f'/api/project-library/trash/{project}')
+    assert response.status_code == 404, response.text
+    assert trash_snapshot(trashed) == before
 
 
 @pytest.mark.parametrize('position', ['live-delete', 'live-restore', 'trashed-source', 'trash-root'])

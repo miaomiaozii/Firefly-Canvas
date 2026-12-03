@@ -1121,9 +1121,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise ProjectStoreError("项目目录不是普通目录，未移动或删除")
         return path
 
-    def project_metadata_missing(self, project_id: str) -> bool:
+    def project_metadata_missing(self, project_id: str, *, trashed: bool = False) -> bool:
         with self._lock:
-            directory = self._lifecycle_directory(self.root, project_id)
+            parent = self.project_trash_root if trashed else self.root
+            directory = self._lifecycle_directory(parent, project_id)
             primary = directory / "project.json"
             if self._is_path_redirect(primary) or (primary.exists() and not primary.is_file()):
                 raise ProjectStoreError("项目元数据不是普通文件，未移动或删除")
@@ -1279,14 +1280,43 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 item.pop("deleted_at", None)
                 return item
 
+    def _remove_confirmed_trash_tree(self, target: Path) -> None:
+        def validate_directory(directory: Path) -> None:
+            self._lifecycle_directory(self.project_trash_root, target.name)
+            self._safe_project_path(self.project_trash_root, directory.relative_to(self.project_trash_root).as_posix())
+
+        def remove_directory(directory: Path) -> None:
+            validate_directory(directory)
+            for entry in directory.iterdir():
+                validate_directory(directory)
+                if self._is_path_redirect(entry):
+                    # Windows removes directory junctions with rmdir; neither call traverses the target.
+                    info = entry.lstat()
+                    if os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+                        entry.rmdir()
+                    else:
+                        entry.unlink()
+                elif stat.S_ISDIR(entry.lstat().st_mode):
+                    remove_directory(entry)
+                else:
+                    entry.unlink()
+            validate_directory(directory)
+            directory.rmdir()
+
+        remove_directory(target)
+
     def purge_trashed_project(self, project_id: str) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         with self._project_operation_lock(project_id):
             with self._lock:
                 target = self._lifecycle_directory(self.project_trash_root, project_id)
-                if not target.is_dir() or not self._safe_project_path(target, "project.json").is_file():
+                if not target.is_dir():
                     raise ProjectStoreError("项目回收站中不存在该项目")
-                shutil.rmtree(target)
+                try:
+                    self._trashed_project_record(target)
+                except (FileNotFoundError, TypeError, ValueError) as exc:
+                    raise ProjectStoreError("无法确认回收站条目，未删除项目") from exc
+                self._remove_confirmed_trash_tree(target)
                 try:
                     self.project_trash_root.rmdir()
                 except OSError:

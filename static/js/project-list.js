@@ -392,17 +392,11 @@
     deleteButton.addEventListener('click', async () => {
       deleteButton.disabled = true;
       try {
-        // #554: Even an unchanged card can outlive its project.json.
-        if(!(await window.ffDialog?.ask({
-          title: tr('common.confirmTitle'),
-          message: tr('projectList.deleteConfirm').replace('{name}', () => project.name),
-          confirmText: tr('projectList.delete'),
-          cancelText: tr('common.cancel'),
-          danger: true,
-        }))) return;
-        await requestProjectMutation(`/api/project-library/${id}`, 'DELETE', 'projectList.deleteFailed');
+        // #347：软删除可撤销；只有永久删除需要二次确认。
+        const result = await requestProjectMutation(`/api/project-library/${id}`, 'DELETE', 'projectList.deleteFailed');
         await refreshLibrary();
-        window.ffToast?.info(tr('projectList.deletedToast').replace('{name}', () => project.name), {
+        const toastKey = result.metadata_missing ? 'projectList.deletedMetadataMissingToast' : 'projectList.deletedToast';
+        window.ffToast?.info(tr(toastKey).replace('{name}', () => project.name), {
           timeoutMs: 8000,
           action: {
             label: tr('common.undo'),
@@ -450,14 +444,25 @@
     const response = await fetch(url, {method}).catch(() => { throw new Error(tr(failureKey)); });
     const data = await response.json().catch(() => ({}));
     if(!response.ok) throw new Error(data.detail || tr(failureKey));
+    return data;
   }
   async function restoreProject(project){
-    await requestProjectMutation(`/api/project-library/trash/${encodeURIComponent(project.id)}/restore`, 'POST', 'projectList.restoreFailed');
+    const {project: restored} = await requestProjectMutation(`/api/project-library/trash/${encodeURIComponent(project.id)}/restore`, 'POST', 'projectList.restoreFailed');
+    // #554：缺 project.json 的项目不会出现在首页，交给画布恢复向导。
+    if(restored?.metadata_missing){
+      openProject(restored);
+      return;
+    }
     await refreshLibrary();
   }
   function trashCard(project){
     const card = cardBase(project, true);
     card.classList.add('trash-card');
+    const badge = document.createElement('small');
+    badge.className = 'trash-badge project-note';
+    badge.dataset.i18n = project.metadata_missing ? 'projectList.metadataMissingBadge' : 'projectList.trashedBadge';
+    badge.textContent = tr(badge.dataset.i18n);
+    card.querySelector('.project-meta').append(badge);
     card.insertAdjacentHTML('beforeend', `<div class="trash-actions"><button class="project-action restore" type="button"></button><button class="project-action danger purge" type="button"></button></div>`);
     const restore = card.querySelector('.restore');
     const purge = card.querySelector('.purge');
@@ -478,9 +483,11 @@
     };
     restore.addEventListener('click', act(() => restoreProject(project)));
     purge.addEventListener('click', act(async () => {
+      // #347：永久删除无法撤销，必须先确认。
+      const confirmKey = project.metadata_missing ? 'projectList.purgeMetadataMissingConfirm' : 'projectList.purgeConfirm';
       if(!(await window.ffDialog?.ask({
         title: tr('common.confirmTitle'),
-        message: tr('projectList.purgeConfirm').replace('{name}', () => project.name),
+        message: tr(confirmKey).replace('{name}', () => project.name),
         confirmText: tr('projectList.purge'),
         cancelText: tr('common.cancel'),
         danger: true,

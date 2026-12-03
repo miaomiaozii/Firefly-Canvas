@@ -220,32 +220,23 @@
     const trashCard = () => cardForId(seedId, '#trashGrid');
     const trashCount = () => document.querySelector('#trashCount').textContent;
     const activeConfirmation = () => document.querySelector('.ff-dialog-card[role="alertdialog"]');
-    const confirmDeletion = async () => {
-      const action = await waitFor('enabled confirmation action', () =>
-        activeConfirmation()?.querySelector('.ff-dialog-btn-danger:not([aria-disabled="true"])'));
-      action.click();
-    };
     clickAction(seedId, '.project-trash');
-    const moveConfirmation = await waitFor('move to trash confirmation', activeConfirmation);
-    const moveCopy = moveConfirmation.querySelector('.ff-dialog-message').textContent;
-    check('move to trash offers recovery if project information is missing', moveCopy.includes(seed.name) &&
-      /项目信息缺失时，可尝试恢复|if project information is missing, you can try to recover/i.test(moveCopy), moveCopy);
-    moveConfirmation.querySelector('.ff-dialog-btn:not(.ff-dialog-btn-danger)').click();
-    check('cancel keeps the active project and closes the confirmation', !!cardForId(seedId) && trashCount() === '0' && !activeConfirmation());
-    await sleep(0);
-    clickAction(seedId, '.project-trash');
-    await confirmDeletion();
+    check('move to trash does not ask for confirmation', !activeConfirmation());
     const undo = await waitFor('move to trash shows undo and updates the count', () =>
       !cardForId(seedId) && trashCount() === '1' && document.querySelector('.ff-toast-action'));
+    const toast = undo.closest('.ff-toast').querySelector('.ff-toast-text').textContent;
+    check('normal project uses the original move-to-trash copy', toast ===
+      window.StudioI18n.t('projectList.deletedToast').replace('{name}', () => seed.name), toast);
     undo.click();
     await waitFor('undo restores the project and count', () => cardForId(seedId) && trashCount() === '0');
 
     clickAction(seedId, '.project-trash');
-    await confirmDeletion();
     await waitFor('move to trash refreshes the grid and count', () => !cardForId(seedId) && trashCount() === '1');
     document.querySelector('#showTrash').click();
     await waitFor('trash card', trashCard);
     check('deleted project has the same card treatment', trashCard().querySelector('h2').textContent === seed.name && trashCard().querySelector('.project-thumb') && !trashCard().querySelector('.project-open'));
+    check('normal trash entry shows the whole-project badge', trashCard().querySelector('.trash-badge')?.textContent ===
+      window.StudioI18n.t('projectList.trashedBadge'));
     check('trash is a separate view with safety copy and active count', document.querySelector('#projectLibrary').hidden &&
       !document.querySelector('.trash-note').hidden && document.querySelector('#showTrash').getAttribute('aria-expanded') === 'true' &&
       document.querySelector('#projectTrashLabel').textContent.includes('1') && document.querySelector('#trashSummary').textContent.includes('1'));
@@ -256,7 +247,6 @@
     check('close returns to the grid and restores focus', !document.querySelector('#projectLibrary').hidden && document.activeElement.id === 'showTrash');
 
     clickAction(seedId, '.project-trash');
-    await confirmDeletion();
     await waitFor('second move to trash', () => !cardForId(seedId) && trashCount() === '1');
     document.querySelector('#showTrash').click();
     await waitFor('second trash card', trashCard);
@@ -267,7 +257,9 @@
     check('cancel keeps the trash entry', !!trashCard());
     await sleep(0);
     trashCard().querySelector('.purge').click();
-    await confirmDeletion();
+    const purgeAction = await waitFor('enabled permanent delete confirmation action', () =>
+      activeConfirmation()?.querySelector('.ff-dialog-btn-danger:not([aria-disabled="true"])'));
+    purgeAction.click();
     await waitFor('confirmed purge empties trash', () => !trashCard() && trashCount() === '0');
     check('purge permanently removes project from trash', true);
     check('imported project remains after lifecycle actions', (await projectList()).some(item => item.id === importedId));
