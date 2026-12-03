@@ -135,6 +135,15 @@ async function readChat(tool: string, params: any) {
     return textResult(await callApi(`/api/projects/${PROJECT_ID}/chat/${tool}?${query}`, "GET"));
 }
 
+function readToolQuery(path: string, params: any, fields: string[]) {
+    const query = new URLSearchParams();
+    for (const field of fields) {
+        if (params[field] !== undefined) query.append(field, String(params[field]));
+    }
+    const suffix = query.toString();
+    return callApi(`/api/projects/${PROJECT_ID}${path}${suffix ? `?${suffix}` : ""}`, "GET");
+}
+
 // Use the public schema as the patch allowlist even when callers bypass tool validation.
 const UPDATE_NODE_FIELDS = Object.keys(CANVAS_TOOL_DEFS.find(def => def.name === "canvas.update_node")!.parameters.properties)
     .filter(key => key !== "node_id");
@@ -173,9 +182,16 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
                 query.append("fields", JSON.stringify(params.fields));
             }
         }
+        for (const field of ["query", "type", "status", "starred", "limit", "cursor"]) {
+            if (params[field] !== undefined) query.append(field, String(params[field]));
+        }
         const suffix = query.toString();
         return textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes${suffix ? `?${suffix}` : ""}`, "GET"));
     },
+
+    "models.list": async () => textResult(await readToolQuery("/agent/models", {}, [])),
+    "prompts.search": async (_toolCallId, params) =>
+        textResult(await readToolQuery("/agent/prompts/search", params, ["query", "category", "library_id", "limit", "cursor", "id"])),
 
     "canvas.get_node": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes/${params.node_id}`, "GET")),

@@ -818,6 +818,8 @@ class DualPathEquivalenceTests(unittest.TestCase):
             "ops.list": ops_list_run,
             "ops.undo": ops_undo_run,
             "canvas.list_nodes": pair("canvas.list_nodes", {}, "GET", "/canvas/nodes"),
+            "models.list": pair("models.list", {}, "GET", "/agent/models"),
+            "prompts.search": pair("prompts.search", {'limit': 1}, "GET", "/agent/prompts/search?limit=1"),
             "canvas.get_node": pair("canvas.get_node", {"node_id": "prompt-1"}, "GET", "/canvas/nodes/prompt-1"),
             "canvas.create_node": pair("canvas.create_node", {"type": "smart-prompt", "title": "New"}, "POST", "/canvas/nodes", {"node": {"type": "smart-prompt", "title": "New"}}),
             "canvas.update_node": gated("canvas.update_node", {"node_id": "prompt-1", "title": "NT", "text": "NX", "x": -32.5, "y": 48, "w": 360, "h": 260}, "PATCH", "/canvas/nodes/prompt-1", {"title": "NT", "text": "NX", "x": -32.5, "y": 48, "w": 360, "h": 260}),

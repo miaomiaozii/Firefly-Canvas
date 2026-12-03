@@ -122,7 +122,11 @@ def test_create_item_50_bad_is_indexed_and_does_not_write(batch):
     assert batch.canvas() == before and batch.ops() == []
 
 
-def test_create_single_uses_saved_setting_merge_and_keeps_old_receipt(batch):
+def test_create_single_uses_saved_setting_merge_and_keeps_old_receipt(batch, monkeypatch):
+    monkeypatch.setattr(main, 'load_api_providers', lambda *, read_only: [{
+        'id': 'fixture-image', 'image_models': ['offline-model'], 'base_url': 'https://fixture-566.invalid',
+    }])
+    monkeypatch.setattr(main, 'provider_env_key_value', lambda provider_id: 'synthetic-key' if provider_id == 'fixture-image' else '')
     result = batch.call('canvas.create_node', {
         'type': 'smart-image', 'x': 100, 'y': 120, 'w': 360, 'h': 300,
         'runSettings': {'model': 'offline-model', 'count': 2},
@@ -131,6 +135,37 @@ def test_create_single_uses_saved_setting_merge_and_keeps_old_receipt(batch):
     node = batch.store.find_canvas_node(batch.project, result['node_id'])
     assert node['runSettings'] == {'model': 'offline-model', 'count': 2, 'routingMode': 'manual'}
     assert result['success'] and len(batch.ops()) == 1
+
+
+@pytest.mark.parametrize('carrier', ['external', 'hosted', 'pi'])
+def test_567_model_selection_is_validated_before_any_node_tool_write(batch, carrier, monkeypatch):
+    monkeypatch.setattr(main, 'load_api_providers', lambda *, read_only: [{
+        'id': 'fixture-image', 'image_models': ['offline-model'], 'base_url': 'https://fixture-567.invalid',
+    }])
+    monkeypatch.setattr(main, 'provider_env_key_value', lambda provider_id: 'synthetic-key' if provider_id == 'fixture-image' else '')
+    run_settings = {'provider_id': 'fixture-image', 'model': 'offline-model'}
+    valid = batch.call('canvas.create_node', {'type': 'smart-image', 'runSettings': run_settings}, transport=carrier)
+    assert valid['success'], valid
+    node_id = valid['node_id']
+    before = batch.canvas()
+    before_ops = batch.ops()
+    invalid = {**run_settings, 'model': 'offline-modell'}
+    errors = [
+        batch.call('canvas.create_node', {'type': 'smart-image', 'runSettings': invalid}, transport=carrier),
+        batch.call('canvas.update_nodes', {'updates': [
+            {'node_id': node_id, 'title': 'not committed', 'runSettings': invalid},
+        ]}, transport=carrier),
+    ]
+    if carrier == 'pi':
+        response = batch.client.patch(f'/api/projects/{batch.project}/canvas/nodes/{node_id}',
+                                      headers={'X-Agent-Project': batch.project}, params={'agent_node_id': 'actor'},
+                                      json={'runSettings': invalid})
+        assert response.status_code == 400, response.text
+        errors.append(response.json()['detail'])
+    for conflict in errors:
+        assert conflict['code'] == 'INVALID_ARGUMENT', conflict
+        assert conflict['details']['near_matches'] == [run_settings], conflict
+    assert batch.canvas() == before and batch.ops() == before_ops
 
 
 @pytest.mark.parametrize('carrier', ['external', 'hosted', 'pi'])

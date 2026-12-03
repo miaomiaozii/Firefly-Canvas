@@ -545,6 +545,24 @@ def _find_node(project_id: str, node_id: str) -> dict:
                       "先调用 canvas.list_nodes 查看画布上的真实节点 ID。")
 
 
+NODE_READ_FILTERS = frozenset({'query', 'type', 'status', 'starred', 'limit', 'cursor'})
+_PROMPT_READ_FILTERS = frozenset({'query', 'category', 'library_id', 'limit', 'cursor', 'id'})
+
+
+def _read_tool_query(query, keys):
+    options = {key: query[key] for key in keys if key in query}
+    if 'limit' in options:
+        raw = options['limit']
+        if not raw.isascii() or not raw.isdecimal() or len(raw) > 3:
+            raise agent_error(400, 'INVALID_ARGUMENT', 'limit must be a positive integer')
+        options['limit'] = int(raw)
+    if 'starred' in options:
+        if options['starred'] not in ('true', 'false'):
+            raise agent_error(400, 'INVALID_ARGUMENT', 'starred must be true or false')
+        options['starred'] = options['starred'] == 'true'
+    return options
+
+
 @router.get("/nodes")
 async def list_nodes(project_id: str, request: Request = None, x_agent_project: str = Header(default="")):
     """Read v2 projections; repeated fields query keys select optional blocks."""
@@ -552,12 +570,59 @@ async def list_nodes(project_id: str, request: Request = None, x_agent_project: 
     return await list_nodes_core(
         project_id, group_id=query.get("group_id"), created_by=query.get("created_by"),
         fields=query.getlist("fields") if "fields" in query else None,
+        **_read_tool_query(query, NODE_READ_FILTERS),
     )
 
 
-async def list_nodes_core(project_id: str, group_id=None, fields=None, created_by=None) -> dict:
-    """Request-free read shared by REST and MCP; never backfill legacy data."""
-    return project_nodes(_open_canvas(project_id), group_id=group_id, fields=fields, created_by=created_by)
+def _read_agent_project_snapshot(project_id: str) -> dict:
+    store = _app_main.FIREFLY_PROJECT_STORE
+    if store is None:
+        raise agent_error(503, 'SERVER_NOT_READY', 'Project store is not initialized')
+    try:
+        # The legacy open path can repair canvas/history and migrate nodes. New reads must not.
+        canvas, history = store.agent_inverse_snapshot(project_id)
+    except ProjectNotFound:
+        raise agent_error(404, 'PROJECT_NOT_FOUND', 'Project not found') from None
+    except (ProjectStoreError, ValueError, OSError):
+        raise agent_error(409, 'PROJECT_READ_UNAVAILABLE', 'The project snapshot is not readable',
+                          '先在浏览器中打开项目并检查恢复提示。', retryable=False) from None
+    canvas['history'] = history
+    return canvas
+
+
+async def list_nodes_core(project_id: str, group_id=None, fields=None, created_by=None, **read_options) -> dict:
+    """Keep the legacy read path for callers that do not opt in to filtering or paging."""
+    canvas = await asyncio.to_thread(_read_agent_project_snapshot, project_id) if read_options else _open_canvas(project_id)
+    return project_nodes(canvas, group_id=group_id, fields=fields, created_by=created_by,
+                         project_id=project_id, read_options=read_options)
+
+
+async def agent_models_read_core(project_id: str, args: dict) -> dict:
+    from app.services.agent_model_catalog import list_agent_image_models
+
+    if args:
+        raise agent_error(400, 'INVALID_ARGUMENT', 'models.list accepts no arguments')
+    await asyncio.to_thread(_read_agent_project_snapshot, project_id)
+    return {'models': await asyncio.to_thread(list_agent_image_models)}
+
+
+async def agent_prompts_read_core(project_id: str, args: dict) -> dict:
+    from app.services.agent_prompt_search import search_agent_prompts
+
+    if args.keys() - _PROMPT_READ_FILTERS:
+        raise agent_error(400, 'INVALID_ARGUMENT', 'Unsupported prompts.search argument')
+    await asyncio.to_thread(_read_agent_project_snapshot, project_id)
+    return await asyncio.to_thread(search_agent_prompts, _app_main.PROMPT_LIBRARY_PATH, **args)
+
+
+@confirm_router.get('/models')
+async def list_agent_models_route(project_id: str, request: Request):
+    return await agent_models_read_core(project_id, dict(request.query_params))
+
+
+@confirm_router.get('/prompts/search')
+async def search_agent_prompts_route(project_id: str, request: Request):
+    return await agent_prompts_read_core(project_id, _read_tool_query(request.query_params, request.query_params.keys()))
 
 
 def _snapshot_node(canvas: dict, node_id: str) -> dict:

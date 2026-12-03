@@ -61,7 +61,10 @@ def _parse_node_creation_item(row, index):
     card = {key: value for key, value in row.items() if key in _CARD_FIELDS}
     if "runSettings" in card:
         with at_node_creation_item(index, "runSettings"):
+            from app.services.agent_model_catalog import validate_agent_image_model_selection
+
             patch = agent_image_settings.validate_patch(card["runSettings"])
+            validate_agent_image_model_selection(patch)
             card["runSettings"], _ = agent_image_settings.merge_patch({}, patch)
     refs = row.get("refs", [])
     if not isinstance(refs, list):

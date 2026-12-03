@@ -61,6 +61,19 @@ wire('canvas.list_nodes', 'repeated fields and filters', {
 }, 'GET', '/canvas/nodes', { query: [
     ['group_id', GROUP], ['created_by', 'user'], ['fields', 'prompt'], ['fields', 'run'],
 ] });
+wire('canvas.list_nodes', 'query, type, status, false star and page cursor', {
+    query: 'a+b & 中文', type: 'smart-image', status: 'result', starred: false, limit: 6, cursor: 'next/+/=',
+}, 'GET', '/canvas/nodes', { query: [
+    ['query', 'a+b & 中文'], ['type', 'smart-image'], ['status', 'result'], ['starred', 'false'], ['limit', '6'], ['cursor', 'next/+/='],
+] });
+wire('models.list', 'read image capabilities without mutations', {}, 'GET', '/agent/models');
+wire('prompts.search', 'search library with cursor', {
+    query: 'product & 中文', category: 'product', library_id: 'studio', limit: 2, cursor: 'next/+/=',
+}, 'GET', '/agent/prompts/search', { query: [
+    ['query', 'product & 中文'], ['category', 'product'], ['library_id', 'studio'], ['limit', '2'], ['cursor', 'next/+/='],
+] });
+wire('prompts.search', 'retrieve a whole prompt by id', { id: 'prompt-567', library_id: 'studio' },
+    'GET', '/agent/prompts/search', { query: [['library_id', 'studio'], ['id', 'prompt-567']] });
 wire('canvas.get_node', 'selector in path', { node_id: NODE }, 'GET', `/canvas/nodes/${NODE}`);
 const newNode = {
     type: 'smart-image', title: 'Draft', x: 0, y: -40, w: 480, h: 320, text: 'Text', prompt: 'Draw',

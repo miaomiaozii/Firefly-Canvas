@@ -206,7 +206,7 @@ class McpProtocolTests(McpTestBase):
             "canvas.disconnect", "canvas.view", "canvas.view_media", "canvas.edit_crop", "canvas.batch_edit", "canvas.edit_rotate", "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase",
             "generate.trigger", "generate.status", "generate.wait", "generate.preflight",
             "generate.request_batch", "generate.batch_status", "generate.stop_batch", "media.upload", "media.list", "media.delete",
-            "viewport.focus", "viewport.zoom", "viewport.state", "ops.list", "ops.undo",
+            "models.list", "prompts.search", "viewport.focus", "viewport.zoom", "viewport.state", "ops.list", "ops.undo",
         ):
             self.assertIn(expected, names)
         # destructive tools must document the confirmation gate

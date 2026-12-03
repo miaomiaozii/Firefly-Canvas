@@ -53,6 +53,8 @@ from app.routers.api_agent_tools import (
     _create_node_with_confirmation,
     _find_node,
     _validate_project,
+    agent_models_read_core,
+    agent_prompts_read_core,
     canvas_view_core,
     create_edge_core,
     create_node_core,
@@ -72,6 +74,7 @@ from app.routers.api_agent_tools import (
     get_viewport_state_core,
     list_media,
     list_nodes_core,
+    NODE_READ_FILTERS,
     request_confirmation_core,
     set_zoom_core,
     trigger_generation_core,
@@ -347,8 +350,9 @@ TOOL_NAMES = {t["name"] for t in TOOLS}
 # Mixed-mode previews issue capabilities; even generate.status/wait can settle durable tasks.
 _HOSTED_STORE_READ_TOOLS = frozenset({
     "canvas.list_nodes", "canvas.get_node", "canvas.search_projects", "canvas.view", "canvas.view_media",
-    "media.list", "chat.history", "chat.search", "ops.list",
+    "media.list", "chat.history", "chat.search", "ops.list", "models.list", "prompts.search",
 })
+_NEW_READ_TOOLS = frozenset({'models.list', 'prompts.search'})
 
 
 async def _impl_list_nodes(project_id, agent_node_id, args):
@@ -359,7 +363,16 @@ async def _impl_list_nodes(project_id, agent_node_id, args):
     return await list_nodes_core(
         project_id, group_id=args.get("group_id"), fields=args.get("fields"),
         created_by=args.get("created_by"),
+        **{key: args[key] for key in NODE_READ_FILTERS if key in args},
     )
+
+
+async def _impl_models_read(project_id, agent_node_id, args):
+    return await agent_models_read_core(project_id, args)
+
+
+async def _impl_prompts_read(project_id, agent_node_id, args):
+    return await agent_prompts_read_core(project_id, args)
 
 
 async def _impl_get_node(project_id, agent_node_id, args):
@@ -653,6 +666,8 @@ TOOL_IMPLS = {
     "ops.list": _impl_ops_list,
     "ops.undo": _impl_ops_undo,
     "canvas.list_nodes": _impl_list_nodes,
+    "models.list": _impl_models_read,
+    "prompts.search": _impl_prompts_read,
     "canvas.get_node": _impl_get_node,
     "canvas.create_node": _impl_create_node,
     "canvas.update_node": _impl_update_node,
@@ -744,7 +759,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         params = {}
     name = str(params.get("name") or "")
     args = params.get("arguments", params.get("args", {}))
-    if name not in LAYOUT_TOOLS | PLAN_TOOLS | agent_batch.TOOLS | {"agent.present", "canvas.batch_prompt_edit", "chat.history", "chat.search", "viewport.focus", "viewport.zoom", "viewport.state"} and not isinstance(args, dict):
+    if name not in LAYOUT_TOOLS | PLAN_TOOLS | agent_batch.TOOLS | _NEW_READ_TOOLS | {"agent.present", "canvas.batch_prompt_edit", "chat.history", "chat.search", "viewport.focus", "viewport.zoom", "viewport.state"} and not isinstance(args, dict):
         args = params.get("args")
         if not isinstance(args, dict):
             args = {}
@@ -766,7 +781,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
     # caller is attribution, not authentication; the app guards and bindings still apply.
     hosted_store_read = caller == "hosted" and bool(explicit_project) and name in _HOSTED_STORE_READ_TOOLS
     try:
-        if name in ('chat.history', 'chat.search', 'viewport.focus', 'viewport.zoom', 'viewport.state') and not isinstance(args, dict):
+        if (name in _NEW_READ_TOOLS or name in ('chat.history', 'chat.search', 'viewport.focus', 'viewport.zoom', 'viewport.state')) and not isinstance(args, dict):
             raise agent_error(400, 'INVALID_ARGUMENT', 'Tool arguments must be a JSON object')
         writes = name in WRITE_TOOLS
         if name == "canvas.batch_prompt_edit":
@@ -797,7 +812,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
             project_id = explicit_project
         else:
             project_id = resolve_project(explicit_project)
-        if name in ('agent.present', 'chat.history', 'chat.search', 'viewport.focus', 'viewport.zoom', 'viewport.state'):
+        if name in _NEW_READ_TOOLS or name in ('agent.present', 'chat.history', 'chat.search', 'viewport.focus', 'viewport.zoom', 'viewport.state'):
             declared = request.headers.get('X-Agent-Project')
             if declared is not None and declared != project_id:
                 raise agent_error(403, 'PROJECT_MISMATCH', 'X-Agent-Project does not match the requested project',

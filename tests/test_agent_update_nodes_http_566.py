@@ -25,7 +25,14 @@ def test_update_multiple_owned_in_one_revision_and_returns_prev(batch, transport
 
 
 @pytest.mark.parametrize('decision', ['approve', 'reject', 'membership-change'])
-def test_group_prompt_update_is_one_bound_decision(batch, decision):
+def test_group_prompt_update_is_one_bound_decision(batch, decision, monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, 'load_api_providers', lambda *, read_only: [{
+        'id': 'fixture-image', 'image_models': ['offline'], 'base_url': 'https://fixture-566.invalid',
+    }])
+    monkeypatch.setattr(main, 'provider_env_key_value',
+                        lambda provider_id: 'synthetic-key' if provider_id == 'fixture-image' else '')
     batch.add(owned('frame', type='smart-group', items=['second', 'first'], layoutFrame=True),
               owned('first', type='smart-image', prompt='saved one', promptDraftText='draft one',
                     promptDraftHtml='draft one', runSettings={'count': 1}),

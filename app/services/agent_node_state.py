@@ -11,12 +11,29 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from app.constants import NODE_TYPE_GROUP, NODE_TYPE_LOOP, NODE_TYPE_PROMPT
+from app.constants import (
+    NODE_TYPE_AGENT, NODE_TYPE_CONVERSATION, NODE_TYPE_GROUP, NODE_TYPE_IMAGE,
+    NODE_TYPE_LOCAL_EDIT, NODE_TYPE_LOOP, NODE_TYPE_PROMPT, NODE_TYPE_TASK,
+)
 from app.services.agent_errors import agent_error
+from app.services.agent_read_cursor import encode_read_cursor, read_cursor_offset
 from app.services.agent_refs import ROLES, managed_edge, managed_order, numbered_refs
 
 
 _FIELDS = frozenset({"summary", "prompt", "refs", "run"})
+_READ_SCOPE = "canvas.list_nodes"
+_RESTART_READ = "Call canvas.list_nodes without cursor to start over."
+_READ_TYPES = frozenset({
+    NODE_TYPE_AGENT, NODE_TYPE_CONVERSATION, NODE_TYPE_GROUP, NODE_TYPE_IMAGE,
+    NODE_TYPE_LOCAL_EDIT, NODE_TYPE_LOOP, NODE_TYPE_PROMPT, NODE_TYPE_TASK,
+})
+_READ_STATUSES = frozenset({"empty", "running", "failed", "result"})
+_READ_KEYS = frozenset({"query", "type", "status", "starred", "limit", "cursor"})
+_LEGACY_READ_TYPES = {
+    "": NODE_TYPE_IMAGE, "image": NODE_TYPE_IMAGE, "smart-container": NODE_TYPE_IMAGE,
+    "agent": NODE_TYPE_AGENT, "conversation": NODE_TYPE_CONVERSATION,
+}
+_FAILURE_STATES = frozenset({"failed", "timeout", "download_failed"})
 # Same project-media ID syntax as ProjectStore._invalid_project_media_value.
 _ASSET_ID = re.compile(r"[A-Za-z0-9._-]{1,200}")
 _RATIO = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*:\s*([0-9]+(?:\.[0-9]+)?)")
@@ -225,13 +242,145 @@ def _project_run(node: dict) -> dict:
     }
 
 
-def project_nodes(canvas: dict, *, group_id=None, fields=None, created_by=None) -> dict:
-    """Project node summaries plus requested blocks, without modifying ``canvas``.
+def _read_options(value: Any) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or value.keys() - _READ_KEYS:
+        raise agent_error(
+            400, "INVALID_ARGUMENT", "Unrecognized canvas node read options.",
+            "Pass only query, type, status, starred, limit, or cursor as read options.",
+        )
+    options = dict(value)
+    rules = {
+        "query": (lambda v: isinstance(v, str) and len(v) <= 200, "a literal string up to 200 characters"),
+        "type": (lambda v: isinstance(v, str) and v in _READ_TYPES, ", ".join(sorted(_READ_TYPES))),
+        "status": (lambda v: isinstance(v, str) and v in _READ_STATUSES, ", ".join(sorted(_READ_STATUSES))),
+        "starred": (lambda v: type(v) is bool, "true or false"),
+        "limit": (lambda v: type(v) is int and 1 <= v <= 200, "an integer from 1 through 200"),
+    }
+    for key, (valid, expected) in rules.items():
+        if key in options and not valid(options[key]):
+            raise agent_error(400, "INVALID_ARGUMENT", f"Invalid {key}.", f"Pass {expected}, or omit {key}.")
+    if "query" in options:
+        options["query"] = options["query"].casefold()
+    return options
+
+
+def _read_type(node: dict) -> str:
+    stored = _text(node.get("type"))
+    return _LEGACY_READ_TYPES.get(stored, stored)
+
+
+def _matches_query(node: dict, query: str, kind: str) -> bool:
+    # Do not search previews, expand prompts, or concatenate unrelated fields.
+    if any(query in _text(node.get(key)).casefold() for key in (
+        "title", "text", "body", "prompt", "promptDraftText", "runPrompt", "variablePrompt",
+    )):
+        return True
+    if any(query in _text(value).casefold() for value in _list(node.get("variablePrompts"))):
+        return True
+    return kind == NODE_TYPE_CONVERSATION and any(
+        query in _text(message.get(key)).casefold()
+        for message in _list(node.get("messages")) if isinstance(message, dict)
+        for key in ("text", "content")
+    )
+
+
+def _latest_result_history(canvas: dict) -> dict[str, str]:
+    # Project settlements can clear the pending markers without storing a node
+    # failure; only the latest receipt for the result owner may supply that state.
+    latest = {}
+    for record in _list(canvas.get("history")):
+        if not isinstance(record, dict):
+            continue
+        node_id = _nonempty_string(record.get("result_node_id"))
+        status = _nonempty_string(record.get("status"))
+        if node_id is None or status is None:
+            continue
+        at = (_finite_number(record.get("completed_at")) or _finite_number(record.get("created_at"))
+              or _finite_number(record.get("createdAt")) or 0)
+        if node_id not in latest or at >= latest[node_id][0]:
+            latest[node_id] = (at, status)
+    return {node_id: status for node_id, (_, status) in latest.items()}
+
+
+def _read_status(node: dict, images: list[dict], history_status: str) -> str:
+    states = {_text(node.get(key)) for key in ("status", "generationState", "agentStatus")}
+    tasks = [task for task in _list(node.get("pendingTasks")) if isinstance(task, dict) and task.get("taskId")]
+    # Failed retrieval keeps the original marker/count for retry, not for live generation.
+    failed_downloads = sum(
+        isinstance(task.get("download"), dict) and task["download"].get("status") == "download_failed"
+        for task in tasks
+    )
+    pending = len(tasks) > failed_downloads if tasks else node.get("pending")
+    if (states & {"running", "pending", "queued", "generating"} or pending
+            or node.get("running") or node.get("queued")
+            or any(isinstance(item, dict) and item.get("idempotencyKey")
+                   for item in _list(node.get("generationSubmissions")))):
+        return "running"
+    # Available results win over a stale failure or a partially failed batch.
+    if any(not image.get("loopInputPreview") and (
+        _nonempty_string(image.get("url")) or _nonempty_string(image.get("asset_id"))
+    ) for image in images):
+        return "result"
+    old_input = node.get("inputImage")
+    if (node.get("type") == "smart-container" and not images and isinstance(old_input, dict)
+            and _nonempty_string(old_input.get("url"))):
+        return "result"
+    if states & {"succeeded", "complete", "result"} and node.get("resultDeleted") is not True:
+        return "result"
+    saved_failure = any(
+        isinstance(task, dict) and task.get("taskId") for task in _list(node.get("failedGenerationTasks"))
+    ) or any(
+        isinstance(task, dict) and task.get("failed") and task.get("recoverTaskId")
+        for task in _list(node.get("recoveredGenerationTasks"))
+    )
+    if (states & _FAILURE_STATES or failed_downloads or saved_failure
+            or (history_status in _FAILURE_STATES and node.get("resultDeleted") is not True)):
+        return "failed"
+    return "empty"
+
+
+def _matches_read(node: dict, options: dict, history_status: str) -> bool:
+    kind = _read_type(node)
+    if "type" in options and options["type"] != kind:
+        return False
+    if "query" in options and not _matches_query(node, options["query"], kind):
+        return False
+    if "starred" in options or "status" in options:
+        images = [image for image in _list(node.get("images")) if isinstance(image, dict)]
+        # #89: top-level markedAssetIds and curated are derived, not mark sources.
+        if "starred" in options and options["starred"] != any(image.get("marked") for image in images):
+            return False
+        if "status" in options and options["status"] != _read_status(node, images, history_status):
+            return False
+    return True
+
+
+def _cursor_context(canvas: dict, project_id: Any, binding: dict) -> tuple[dict, int]:
+    project = (_nonempty_string(project_id) if project_id is not None
+               else _nonempty_string(canvas.get("project_id")) or _nonempty_string(canvas.get("id")))
+    revision = canvas.get("revision")
+    if project is None or type(revision) is not int or revision < 0:
+        raise agent_error(
+            400, "INVALID_ARGUMENT", "Pagination requires a project and a canvas revision.",
+            "Open the project canvas and call canvas.list_nodes again without cursor.",
+        )
+    return {**binding, "project_id": project}, revision
+
+
+def project_nodes(
+    canvas: dict, *, group_id=None, fields=None, created_by=None, read_options=None, project_id=None,
+) -> dict:
+    """Project saved nodes without modifying the canvas or changing legacy rows.
 
     ``fields=None`` returns all blocks, [] only summary; summary is always
-    present. Optional None values mean omitted (explicit null is a transport
-    validation concern). Filters use immutable normalized creation source and
-    the first valid containing group in canvas order, never geometry/recursion.
+    present. Legacy filters use immutable normalized ownership and the first
+    valid containing group in canvas order, never geometry or recursion.
+    With no read options, preserve the pre-pagination response. New options
+    return the total match count even when only a page is projected. Canonical
+    status filters are running (active work), result (present output or explicit
+    success), failed (saved failure), then empty; first applicable wins.
     """
     selected = _validate_fields(fields)
     if group_id is not None and _nonempty_string(group_id) is None:
@@ -248,6 +397,18 @@ def project_nodes(canvas: dict, *, group_id=None, fields=None, created_by=None) 
         )
 
     canvas = canvas if isinstance(canvas, dict) else {}
+    options = _read_options(read_options)
+    limit = options.get("limit")
+    offset = 0
+    binding = {
+        "group_id": group_id, "created_by": created_by, "fields": sorted(selected),
+        **{key: value for key, value in options.items() if key != "cursor"},
+    } if limit is not None or "cursor" in options else {}
+    if "cursor" in options:
+        cursor_binding, revision = _cursor_context(canvas, project_id, binding)
+        offset = read_cursor_offset(options["cursor"], scope=_READ_SCOPE, binding=cursor_binding,
+                                    revision=revision, restart_hint=_RESTART_READ)
+    history_status = _latest_result_history(canvas) if "status" in options else {}
     nodes = []
     by_id = {}
     group_nodes = {}
@@ -308,6 +469,7 @@ def project_nodes(canvas: dict, *, group_id=None, fields=None, created_by=None) 
                 reference_edges[target].append(edge)
 
     summaries = []
+    total_matched = 0
     for node in nodes:
         node_id = _text(node.get("id"))
         parent_id = parent.get(node_id)
@@ -315,6 +477,11 @@ def project_nodes(canvas: dict, *, group_id=None, fields=None, created_by=None) 
             continue
         ownership = _ownership(node)
         if created_by is not None and ownership["createdBy"] != created_by:
+            continue
+        if options and not _matches_read(node, options, history_status.get(node_id, "")):
+            continue
+        total_matched += 1
+        if total_matched <= offset or (limit is not None and len(summaries) >= limit):
             continue
         summary = {
             "id": node_id,
@@ -355,4 +522,13 @@ def project_nodes(canvas: dict, *, group_id=None, fields=None, created_by=None) 
             **({"layoutFrame": True} if group.get("layoutFrame") is True
                and not group.get("chatFrame") and not group.get("refFrame") else {}),
         })
-    return {"nodes": summaries, "count": len(summaries), "groups": groups}
+    result = {"nodes": summaries, "count": len(summaries), "groups": groups}
+    if options:
+        next_cursor = None
+        next_offset = offset + len(summaries)
+        if next_offset < total_matched:
+            cursor_binding, revision = _cursor_context(canvas, project_id, binding)
+            next_cursor = encode_read_cursor(scope=_READ_SCOPE, binding=cursor_binding,
+                                             revision=revision, offset=next_offset)
+        result.update(total_matched=total_matched, next_cursor=next_cursor)
+    return result

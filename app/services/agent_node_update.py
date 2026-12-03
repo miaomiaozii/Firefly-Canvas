@@ -51,9 +51,12 @@ def materialize_update_patch(before, updates, run_patch):
     fields = {key: value for key, value in updates.items() if key != "runSettings"}
     prev = {key: before.get(key) for key in fields}
     if run_patch is not None:
+        from app.services.agent_model_catalog import validate_agent_image_model_selection
+
         stored = before.get("runSettings")
         if stored is not None and not isinstance(stored, dict):
             raise agent_image_settings.invalid("Saved runSettings is not an object")
+        validate_agent_image_model_selection(run_patch, saved=stored)
         merged, prev["runSettings"] = agent_image_settings.merge_patch(stored or {}, run_patch)
         if not _equal(stored or {}, merged):
             fields["runSettings"] = merged

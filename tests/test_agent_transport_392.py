@@ -35,7 +35,9 @@ class ListSchema392Tests(unittest.TestCase):
         self.assertEqual(schema["required"], [])
         self.assertIs(schema["additionalProperties"], False)
         props = schema["properties"]
-        self.assertEqual(set(props), {"group_id", "created_by", "fields"})
+        self.assertEqual(set(props), {"group_id", "created_by", "fields", "query", "type", "status", "starred", "limit", "cursor"})
+        self.assertEqual(props["status"]["enum"], ["empty", "running", "failed", "result"])
+        self.assertEqual((props["limit"]["minimum"], props["limit"]["maximum"]), (1, 200))
         self.assertEqual(props["group_id"]["type"], "string")
         self.assertEqual(props["created_by"]["enum"], ["agent", "user"])
         self.assertEqual(props["fields"]["type"], "array")
