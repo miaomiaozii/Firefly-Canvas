@@ -77,7 +77,7 @@ class SourceSameOriginTests(unittest.TestCase):
         for name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.delete_node', 'canvas.disconnect', 'canvas.edit_crop',
                      'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
                      'canvas.edit_erase', 'canvas.batch_edit', 'generate.trigger',
-                     'generate.retry', 'generate.request_batch', 'media.delete'):
+                     'generate.retry', 'generate.request_batch', 'media.delete', 'media.star'):
             with self.subTest(tool=name):
                 self.assertNotIn('阻塞最长 90s', descriptions[name])
                 self.assertNotIn('90 秒有效', descriptions[name])
@@ -125,6 +125,19 @@ class SourceSameOriginTests(unittest.TestCase):
         self.assertEqual((updates["minItems"], updates["maxItems"]), (1, 200))
         self.assertEqual({tuple(choice["required"]) for choice in schema["oneOf"]},
                          {("updates",), ("group_id", "patch")})
+
+    def test_star_and_duplicate_publish_only_supported_selectors(self):
+        schemas = {tool["name"]: tool["inputSchema"] for tool in agent_tools_manifest.TOOLS}
+        star = schemas["media.star"]["properties"]["items"]
+        self.assertEqual((star["minItems"], star["maxItems"]), (1, 200))
+        self.assertEqual(set(star["items"]["required"]), {"node_id", "asset_id", "starred"})
+        self.assertEqual(star["items"]["properties"]["starred"], {"type": "boolean"})
+        duplicate = schemas["canvas.duplicate"]
+        node_ids = duplicate["properties"]["node_ids"]
+        self.assertEqual((node_ids["minItems"], node_ids["maxItems"]), (1, 100))
+        self.assertEqual({tuple(choice["required"]) for choice in duplicate["oneOf"]},
+                         {("node_ids",), ("group_id",)})
+        self.assertIs(duplicate["properties"]["with_results"]["default"], False)
 
     def test_media_ref_schemas(self):
         schemas = {tool["name"]: tool["inputSchema"] for tool in agent_tools_manifest.TOOLS}
@@ -827,6 +840,8 @@ class DualPathEquivalenceTests(unittest.TestCase):
                 {"node_id": "prompt-1", "title": "NT", "text": "NX"},
                 {"node_id": "image-1", "x": -32.5, "y": 48},
             ]}, "POST", "/canvas/update_nodes"),
+            "canvas.duplicate": pair("canvas.duplicate", {}, "POST", "/canvas/duplicate", {},
+                                     expected_error="INVALID_ARGUMENT"),
             "canvas.delete_node": gated("canvas.delete_node", {"node_id": "image-1"}, "DELETE", "/canvas/nodes/image-1"),
             "canvas.connect": pair("canvas.connect", {"from_node": "prompt-1", "to_node": "image-1", "kind": "input"}, "POST", "/canvas/edges", {"edge": {"from": "prompt-1", "to": "image-1", "kind": "input"}}),
             "canvas.disconnect": gated("canvas.disconnect", {"from_node": "prompt-1", "to_node": "image-1"}, "DELETE", "/canvas/edges/prompt-1/image-1"),
@@ -868,6 +883,8 @@ class DualPathEquivalenceTests(unittest.TestCase):
                for name in ("preflight", "request_batch", "batch_status", "stop_batch")},
             "media.upload": tmp_upload_run,
             "media.list": pair("media.list", {}, "GET", "/media/list"),
+            "media.star": pair("media.star", {"items": []}, "POST", "/media/star", {"items": []},
+                               expected_error="INVALID_ARGUMENT"),
             "media.delete": media_delete_run,
             "viewport.focus": pair("viewport.focus", {"node_id": "prompt-1"}, "POST", "/viewport/focus", {"node_id": "prompt-1"}),
             "viewport.zoom": pair("viewport.zoom", {"level": 2}, "POST", "/viewport/zoom", {"level": 2}),

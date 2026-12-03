@@ -5562,6 +5562,8 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     if(canvas.title !== previousTitle) setSmartTitleText(canvas.title);
     reapplySmartNodeDragPreview();
     settleSmartCanvasPendingView();
+    // #568: replayed flags own star UI; the asset index is not part of the receipt.
+    if(isProjectCanvasData(serverCanvas)) syncProjectMarkedMediaView();
     render();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
     if(recoveredLoopOutputs || createdRemoteTaskCards) scheduleSave();

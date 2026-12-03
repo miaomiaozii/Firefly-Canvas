@@ -181,6 +181,28 @@ _UPDATE_BATCH_SCHEMA = {
     ],
 }
 
+_DUPLICATE_SCHEMA = {
+    "type": "object", "properties": {
+        "node_ids": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True, "items": _UPDATE_NODE_ID},
+        "group_id": _UPDATE_NODE_ID,
+        "dx": {"type": "number"},
+        "dy": {"type": "number"},
+        "replace_refs": {"type": "object", "additionalProperties": _UPDATE_NODE_ID},
+        "prompt_replace": {"type": "array", "items": _layout_schema(
+            ["from", "to"], **{"from": {"type": "string", "minLength": 1}, "to": {"type": "string"}})},
+        "with_results": {"type": "boolean", "default": False},
+    }, "required": [], "additionalProperties": False,
+    "oneOf": [
+        {"required": ["node_ids"], "not": {"required": ["group_id"]}},
+        {"required": ["group_id"], "not": {"required": ["node_ids"]}},
+    ],
+}
+_STAR_SCHEMA = _layout_schema(["items"], items={
+    "type": "array", "minItems": 1, "maxItems": 200,
+    "items": _layout_schema(["node_id", "asset_id", "starred"], node_id=_UPDATE_NODE_ID,
+                            asset_id=_UPDATE_NODE_ID, starred={"type": "boolean"}),
+})
+
 TOOLS = [
     PRESENT_TOOL,
     {"name": "chat.history", "description": "只读当前项目 Agent 对话：node 返回最近用户/助手纯文本消息（seq 升序），canvas 返回按最近消息倒序的会话摘要，包含 retired 节点；不启动/切换宿主，不读工具内部。范围、截断与 IDs 见 ADR 0022。", "inputSchema": {
@@ -228,6 +250,7 @@ TOOLS = [
         "required": ["node_id"], "additionalProperties": False,
     }},
     {"name": "canvas.update_nodes", "description": "一次修改 1–200 个节点，提供 updates 或 group_id + patch（二选一，仅组框直接成员）。不得重复节点或传空补丁；全部校验后一次提交，逐项返回 prev，可一次撤销。只要涉及受保护节点或正文/提示词实际改动，整批只确认一次，所有档位均不豁免；任一目标变化时旧批准失效。不触发生成。", "inputSchema": _UPDATE_BATCH_SCHEMA},
+    {"name": "canvas.duplicate", "description": "复制 1–100 个指定节点或一个组框（二选一）。默认放在右侧，只新建，整批可一次撤销；保留组内和外部输入连线，不复制到外部目标的连线。可替换当前项目参考资源或字面量提示词；仅 with_results:true 带图，不带星标。不会复制生成收据或触发生成。", "inputSchema": _DUPLICATE_SCHEMA},
     {"name": "canvas.delete_node", "description": "删除节点（按档位确认；本轮自建且未被用户改动的节点可直接清理）", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     # #356 D12：connect 统一平铺 from_node/to_node/kind；旧 edge 对象 handler 兼容一版。
     {"name": "canvas.connect", "description": "创建节点连线（平铺 from_node/to_node，kind 可选缺省 flow；连线 id 服务端铸造。旧 edge 对象参数已弃用，下个版本移除）", "inputSchema": {"type": "object", "properties": {
@@ -305,6 +328,7 @@ TOOLS = [
     {"name": "generate.wait", "description": "等待生成任务完成。可阻塞数分钟：timeout_seconds 1..600（默认 120）；客户端请求超时必须设为 >= 600s（ADR 0022 超时契约）", "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}, "timeout_seconds": {"type": "number", "description": "1..600，默认 120", "minimum": 1, "maximum": 600}}, "required": ["task_id"], "additionalProperties": False}},
     {"name": "media.upload", "description": "单独导入项目媒体：file_path 为服务器本机路径；或使用 attachment_id 将已发送的会话图片在浏览器批准后明确归档。仅传其中一项。", "inputSchema": {"type": "object", "properties": {"file_path": {"type": "string"}, "attachment_id": _ATTACHMENT_ID}, "required": [], "oneOf": [{"required": ["file_path"]}, {"required": ["attachment_id"]}], "additionalProperties": False}},
     {"name": "media.list", "description": "列出项目媒体资源", "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}},
+    {"name": "media.star", "description": "按节点内的 asset_id 一次设置或取消 1–200 个星标。同一资源的画布输出按界面规则同步，涉及受保护节点时只确认一次，整批可一次撤销。不生成或删除媒体。", "inputSchema": _STAR_SCHEMA},
     {"name": "media.delete", "description": "删除媒体资源（需画布确认门批准）", "inputSchema": {"type": "object", "properties": {"asset_id": {"type": "string"}}, "required": ["asset_id"], "additionalProperties": False}},
     {"name": "viewport.focus", "description": "将唯一就绪画布窗口中的浮动节点对齐 shell 中心，保留缩放；等待实际应用回执，停靠 Agent 拒绝聚焦，超时结果不明勿自动重试", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     {"name": "viewport.zoom", "description": "将唯一就绪画布窗口设置为绝对缩放级别（0.1..8），保持 shell 中心世界点；等待实际应用回执，超时结果不明勿自动重试", "inputSchema": {"type": "object", "properties": {"level": {"type": "number", "minimum": 0.1, "maximum": 8.0, "description": "缩放倍率 0.1..8.0"}}, "required": ["level"], "additionalProperties": False}},
@@ -317,11 +341,11 @@ TOOL_NAMES = {t["name"] for t in TOOLS}
 # 其余只读工具绝不写画布（票面：「MCP 只读工具也 upsert 节点」）。
 WRITE_TOOLS = frozenset({
     *LAYOUT_TOOLS,
-    "canvas.attach_refs", "canvas.batch_edit", "canvas.batch_prompt_edit", "canvas.connect", "canvas.create_node",
+    "canvas.attach_refs", "canvas.batch_edit", "canvas.batch_prompt_edit", "canvas.connect", "canvas.create_node", "canvas.duplicate",
     "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_erase",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_rotate", "canvas.place_media",
     "canvas.set_ref_order", "canvas.update_node", "canvas.update_nodes",
-    "generate.trigger", "generate.retry", "media.delete", "media.upload", "plan.apply",
+    "generate.trigger", "generate.retry", "media.delete", "media.star", "media.upload", "plan.apply",
 })
 
 # #393：共享描述须明确限定在外部 MCP；turn_id 不进写工具的 JSON schema，Pi 由服务端归属轮次。
@@ -332,7 +356,7 @@ _EXTERNAL_MCP_TURN_NOTE = (
 _CONFIRMATION_RECEIPT_TOOLS = frozenset({
     "canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.batch_edit",
-    "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "plan.apply",
+    "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "media.star", "plan.apply",
 })
 _CONFIRMATION_RECEIPT_NOTE = (
     "确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，"

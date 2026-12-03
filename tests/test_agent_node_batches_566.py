@@ -47,7 +47,8 @@ class NodeBatchClient:
                                              headers=headers, params={'agent_node_id': 'actor'},
                                              json={key: value for key, value in args.items() if key != 'node_id'})
             else:
-                response = self.client.post(f'/api/projects/{self.project}/canvas/update_nodes',
+                path = {'canvas.duplicate': '/canvas/duplicate', 'media.star': '/media/star'}.get(tool, '/canvas/update_nodes')
+                response = self.client.post(f'/api/projects/{self.project}{path}',
                                             headers=headers, params={'agent_node_id': 'actor'}, json=args)
             return response.json().get('detail', response.json())
         params = {'project': self.project, 'caller': transport}

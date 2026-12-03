@@ -121,7 +121,7 @@ def render() -> str:
         out.write("    {\n")
         out.write(f"        name: {ts_str(tool['name'])},\n")
         out.write(f"        description: {ts_str(tool['description'])},\n")
-        if tool['name'] in {'agent.present', 'canvas.create_node', 'canvas.update_nodes'}:
+        if tool['name'] in {'agent.present', 'canvas.create_node', 'canvas.update_nodes', 'canvas.duplicate', 'media.star'}:
             # Keep disjoint forms and nested bounds intact without a second Pi schema.
             schema = json.dumps(tool['inputSchema'], ensure_ascii=False, separators=(',', ':'))
             out.write(f"        parameters: Type.Unsafe({schema}),\n")

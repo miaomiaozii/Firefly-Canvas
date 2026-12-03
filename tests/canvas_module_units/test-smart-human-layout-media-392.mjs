@@ -26,6 +26,20 @@ function editGraph(e){
     return graph;
 }
 
+test('#568: accepted project mark changes paint cards before the next draw', ()=>{
+    const e=editor([{id:'card',type:'smart-image',images:[{asset_id:'old',marked:true},{asset_id:'new'}]}]);
+    evaluate(e.ctx,'rebuildMarkedAssetIdsFromNodeFlags()');
+    const paints=[];
+    e.ctx.render=()=>paints.push(e.node().images.map((item,index)=>
+        e.ctx.imageMarkButtonHtml(item,index).includes(' image-marked')));
+    const remote={...fromContext(evaluate(e.ctx,'canvas')),revision:2,updated_at:1300,
+        nodes:[{id:'card',type:'smart-image',images:[{asset_id:'old'},{asset_id:'new',marked:true}]}]};
+    assert.equal(e.ctx.applyMergedServerCanvas(remote),true);
+    assert.deepEqual(fromContext(e.node().images.map(item=>!!item.marked)),[false,true]);
+    assert.deepEqual(paints.map(row=>Array.from(row)),[[false,true]]);
+    assert.deepEqual(fromContext(e.ctx.getMarkedAssetIds()),['new']);
+});
+
 test('#546: consecutive multi-deletes undo one whole selection at a time', async()=>{
     const e=editor(['a','b','c','d'].map((id,index)=>({...original(),id,x:index*180,text:`text ${id}`})));
     loadModules(e.ctx,['canvas-node-ops.js']);

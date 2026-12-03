@@ -673,6 +673,14 @@ function rebuildMarkedAssetIdsFromNodeFlags(){
     }));
     canvas.markedAssetIds = [...found];
 }
+function syncProjectMarkedMediaView(){
+    const previous = getMarkedAssetIds();
+    rebuildMarkedAssetIdsFromNodeFlags();
+    const current = getMarkedAssetIds();
+    if(previous.length === current.length && previous.every((id, index) => id === current[index])) return;
+    renderSmartMarkedPanel();
+    syncMarkedImageButtons();
+}
 function rebuildMarkedAssetIdsFromNodes(){
     if(!canvas) return;
     rebuildMarkedAssetIdsFromNodeFlags();

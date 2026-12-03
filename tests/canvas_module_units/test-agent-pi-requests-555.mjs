@@ -109,6 +109,15 @@ post('canvas.update_nodes', '/canvas/update_nodes', {
 post('canvas.update_nodes', '/canvas/update_nodes', {
     group_id: GROUP, patch: { title: 'Group item', runSettings: { count: 3 } },
 }, ACTOR_QUERY, 'group patch');
+post('canvas.duplicate', '/canvas/duplicate', {
+    node_ids: [NODE, PEER], dx: 0, dy: -40, replace_refs: { [ASSET]: 'new-asset' },
+    prompt_replace: [{ from: '[draft]+', to: '$final' }], with_results: false,
+}, ACTOR_QUERY, 'selection and literal replacements');
+post('canvas.duplicate', '/canvas/duplicate', { group_id: GROUP, with_results: true }, ACTOR_QUERY, 'group');
+post('media.star', '/media/star', { items: [
+    { node_id: NODE, asset_id: ASSET, starred: false },
+    { node_id: PEER, asset_id: 'another-asset', starred: true },
+] }, ACTOR_QUERY, 'asset selector and exact boolean');
 wire('canvas.delete_node', 'selector in path and actor in query', { node_id: NODE }, 'DELETE', updatePath, { query: ACTOR_QUERY });
 wire('canvas.connect', 'selectors renamed inside edge envelope', { from_node: NODE, to_node: PEER, kind: 'input' },
     'POST', '/canvas/edges', { query: ACTOR_QUERY, body: { edge: { from: NODE, to: PEER, kind: 'input' } } });

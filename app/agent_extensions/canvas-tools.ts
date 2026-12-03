@@ -220,6 +220,9 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
     "canvas.update_nodes": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/update_nodes${gateQuery()}`, "POST", params)),
 
+    "canvas.duplicate": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/duplicate${gateQuery()}`, "POST", params)),
+
     "canvas.delete_node": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes/${params.node_id}${gateQuery()}`, "DELETE")),
 
@@ -373,6 +376,9 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
 
     "media.list": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/media/list`, "GET"), true),
+
+    "media.star": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/media/star${gateQuery()}`, "POST", params)),
 
     "media.delete": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/media/${params.asset_id}${gateQuery()}`, "DELETE")),

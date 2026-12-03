@@ -90,7 +90,8 @@ _LIFETIME_STOPPING = weakref.WeakSet()
 _LIFETIME_LOCK = threading.RLock()
 _JOURNALED_TOOLS = frozenset({"canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node",
                               "canvas.connect", "canvas.disconnect", "canvas.place_media",
-                              "canvas.attach_refs", "canvas.set_ref_order", "canvas.batch_prompt_edit", "plan.apply", *LAYOUT_TOOLS})
+                              "canvas.attach_refs", "canvas.set_ref_order", "canvas.batch_prompt_edit",
+                              "canvas.duplicate", "media.star", "plan.apply", *LAYOUT_TOOLS})
 
 
 def _track_lifetime_task(task):
@@ -739,6 +740,16 @@ async def update_nodes_http(project_id: str, request: Request):
     args = await request.json()
     return await _rest_agent_call(request, project_id, "canvas.update_nodes", args,
                                   lambda: update_nodes_core(project_id, args))
+
+
+@router.post("/duplicate", dependencies=_AGENT_WRITE)
+@resumable
+async def duplicate_canvas_http(project_id: str, request: Request):
+    from app.services.agent_canvas_duplicate import duplicate_canvas_core
+
+    args = await request.json()
+    return await _rest_agent_call(request, project_id, "canvas.duplicate", args,
+                                  lambda: duplicate_canvas_core(project_id, args))
 
 
 @router.delete("/nodes/{node_id}", dependencies=_AGENT_WRITE)
@@ -2767,6 +2778,16 @@ async def list_media(project_id: str, x_agent_project: str = Header(default=""))
 
     response = await list_project_media(project_id)
     return response
+
+
+@media_router.post("/star", dependencies=_AGENT_WRITE)
+@resumable
+async def media_star_http(project_id: str, request: Request):
+    from app.services.agent_media_star import media_star_core
+
+    args = await request.json()
+    return await _rest_agent_call(request, project_id, "media.star", args,
+                                  lambda: media_star_core(project_id, args))
 
 
 @media_router.delete("/{asset_id}", dependencies=_AGENT_WRITE)

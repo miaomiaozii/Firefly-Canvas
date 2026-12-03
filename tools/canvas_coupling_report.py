@@ -172,6 +172,7 @@ CATEGORY_BY_NAME = {
     "normalizeAgentDockNodes": "hub",
     "syncAgentDock": "hub",
     "rebuildMarkedAssetIdsFromNodeFlags": "hub",
+    "syncProjectMarkedMediaView": "hub",  # #568: project receipt replay refreshes the media module’s star view.
     "toggleGroupRefFrame": "hub",
     "canvasUndoConversationIntentsAllowed": "hub",
     "pushAgentHostSettingsUndo": "hub",

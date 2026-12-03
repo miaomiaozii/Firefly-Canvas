@@ -92,6 +92,11 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         parameters: Type.Unsafe({"type":"object","properties":{"updates":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"object","properties":{"node_id":{"type":"string","minLength":1},"title":{"type":"string","description":"新标题"},"text":{"type":"string","description":"新正文"},"prompt":{"type":"string","description":"新提示词"},"x":{"type":"number","description":"画布 X 坐标"},"y":{"type":"number","description":"画布 Y 坐标"},"w":{"type":"number","description":"节点宽度"},"h":{"type":"number","description":"节点高度"},"runSettings":{"type":"object","properties":{"model":{"type":"string"},"provider_id":{"type":"string"},"aspect_ratio":{"type":"string","description":"宽高比，例如 16:9"},"count":{"type":"integer","minimum":1,"maximum":8},"routingMode":{"type":"string","enum":["auto","manual"]}},"additionalProperties":false}},"required":["node_id"],"minProperties":2,"additionalProperties":false}},"group_id":{"type":"string","minLength":1},"patch":{"type":"object","properties":{"title":{"type":"string","description":"新标题"},"text":{"type":"string","description":"新正文"},"prompt":{"type":"string","description":"新提示词"},"x":{"type":"number","description":"画布 X 坐标"},"y":{"type":"number","description":"画布 Y 坐标"},"w":{"type":"number","description":"节点宽度"},"h":{"type":"number","description":"节点高度"},"runSettings":{"type":"object","properties":{"model":{"type":"string"},"provider_id":{"type":"string"},"aspect_ratio":{"type":"string","description":"宽高比，例如 16:9"},"count":{"type":"integer","minimum":1,"maximum":8},"routingMode":{"type":"string","enum":["auto","manual"]}},"additionalProperties":false}},"minProperties":1,"additionalProperties":false}},"required":[],"additionalProperties":false,"oneOf":[{"required":["updates"],"not":{"anyOf":[{"required":["group_id"]},{"required":["patch"]}]}},{"required":["group_id","patch"],"not":{"required":["updates"]}}]}),
     },
     {
+        name: "canvas.duplicate",
+        description: "复制 1–100 个指定节点或一个组框（二选一）。默认放在右侧，只新建，整批可一次撤销；保留组内和外部输入连线，不复制到外部目标的连线。可替换当前项目参考资源或字面量提示词；仅 with_results:true 带图，不带星标。不会复制生成收据或触发生成。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Unsafe({"type":"object","properties":{"node_ids":{"type":"array","minItems":1,"maxItems":100,"uniqueItems":true,"items":{"type":"string","minLength":1}},"group_id":{"type":"string","minLength":1},"dx":{"type":"number"},"dy":{"type":"number"},"replace_refs":{"type":"object","additionalProperties":{"type":"string","minLength":1}},"prompt_replace":{"type":"array","items":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string","minLength":1},"to":{"type":"string"}},"additionalProperties":false}},"with_results":{"type":"boolean","default":false}},"required":[],"additionalProperties":false,"oneOf":[{"required":["node_ids"],"not":{"required":["group_id"]}},{"required":["group_id"],"not":{"required":["node_ids"]}}]}),
+    },
+    {
         name: "canvas.delete_node",
         description: "删除节点（按档位确认；本轮自建且未被用户改动的节点可直接清理）。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ node_id: Type.String() }),
@@ -245,6 +250,11 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         name: "media.list",
         description: "列出项目媒体资源",
         parameters: Type.Object({}),
+    },
+    {
+        name: "media.star",
+        description: "按节点内的 asset_id 一次设置或取消 1–200 个星标。同一资源的画布输出按界面规则同步，涉及受保护节点时只确认一次，整批可一次撤销。不生成或删除媒体。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Unsafe({"type":"object","required":["items"],"properties":{"items":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"object","required":["node_id","asset_id","starred"],"properties":{"node_id":{"type":"string","minLength":1},"asset_id":{"type":"string","minLength":1},"starred":{"type":"boolean"}},"additionalProperties":false}}},"additionalProperties":false}),
     },
     {
         name: "media.delete",
