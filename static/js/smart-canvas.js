@@ -9991,11 +9991,15 @@ setInterval(() => {
     });
 }, 1000);
 function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId='', activeBatch=null){
+    // #90：待出图格子可点击 → 任务详情弹窗（nodeId 空时不挂点击属性）。
+    // 占位数量按真实并发数渲染（上限 8），与 pendingBoxSize 的网格公式保持一致，
+    // 避免「8 张并发只显示 4 个占位」以及框尺寸与网格不一致。
     // #581: a retrieval card replaces one cell, never the active grid or its sizing.
     const total = Math.max(1, Math.min(8, Number(count) || 1));
     const label = queued ? tr('smart.queuedWaiting') : tr('canvas.generating');
     const normalizedProgress = Object.keys(progress || {}).length ? progress : {phase:queued ? 'queued' : 'provider_generating', label:queued ? tr('smart.phaseQueued') : tr('smart.phaseProviderGenerating'), phase_index:queued ? 0 : 3, phase_count:6};
-    // #81/#581: keep Cancel for running generation, not when all originals have already returned.
+    // #81：项目级任务在占位面板上直接提供取消按钮 + 已等待时长，不必进生图历史抽屉找按钮。
+    // #581: keep Cancel for running generation, not when all originals have already returned.
     const cancelBtnHtml = taskInfo?.taskId && (!activeBatch || activeBatch.rows.size < total)
         ? `<button type="button" class="generation-cancel-btn" data-node-cancel-task="${escapeAttr(taskInfo.taskId)}" title="${escapeAttr(tr('smart.nodeCancelTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-square"/></svg><span>${escapeHtml(tr('smart.nodeCancelTask'))}</span></button>` : '';
     const elapsedHtml = Number(taskInfo?.startedAt) > 0
@@ -10011,6 +10015,7 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
         // node-body 已包含外边距；不能再用节点外框尺寸，否则占位框越界。
         return `<div class="loading-cell single generation-placeholder${queued ? ' queued' : ''}${nodeId ? ' batch-cell-clickable' : ''}" style="width:100%;height:100%" role="status" aria-label="${escapeAttr(label)}"${nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="0" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : ''}>${copy}</div>`;
     }
+    // 占位与结果共用固定格子尺寸，不能用 1fr 拉伸。
     const {cols, rows} = getBatchThumbGridSize(total);
     // Frame members must use the same smaller cells before and after writeback.
     const w = layout.batchThumbHeight ? layout.thumb : BATCH_THUMB.WIDTH;
@@ -10032,6 +10037,7 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
             const stageSegments = GENERATION_PROGRESS_PHASES.map(([key, title], stageIdx) => `<span class="cell-stage-seg${stageIdx < stageIndex ? ' done' : stageIdx === stageIndex ? ' active' : ''}" title="${escapeAttr(title)}"></span>`).join('');
             return `<div class="loading-cell generation-placeholder cell-with-stage${nodeId ? ' batch-cell-clickable' : ''}"${cellDetail} role="status" aria-label="${escapeAttr(stageLabel)}"><div class="generation-placeholder-panel cell-stage-panel"><span class="cell-stage-label">${escapeHtml(stageLabel)}</span><span class="cell-stage-track" aria-hidden="true">${stageSegments}</span></div></div>`;
         }
+        // 状态面板只放底部整宽状态条，避免在每个格子里重复挤占图片区。
         return `<div class="loading-cell generation-placeholder${nodeId ? ' batch-cell-clickable' : ''}"${cellDetail} role="status" aria-label="${escapeAttr(label)}"><span class="generation-placeholder-idx">${index + 1}/${total}</span></div>`;
     }).join('');
     // 计时仅由节点右上角徽标显示；状态条重复计时会挤掉阶段名。
@@ -10188,6 +10194,7 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, queuedProgress, [], [], smartProjectTaskInfo(node), node.id);
     }
     if(node.pending){
+        // 按提交时固化的 _batchTotal 渲染占位格，写回期间格子数和几何不变，已写回的图按候选位置填入。
         const count = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node.pending) || 1));
         const taskInfo = smartProjectTaskInfo(node);
         const tasks = smartPendingTasks(node);
