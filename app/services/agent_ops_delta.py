@@ -44,6 +44,9 @@ def _equal(left, right) -> bool:
         return left is right
     if isinstance(left, bool) or isinstance(right, bool):
         return type(left) is type(right) and left == right
+    if type(left) in (int, float) and type(right) in (int, float):
+        # A browser can round-trip 5588.0 as 5588. Do not coerce either side to float.
+        return left == right
     if isinstance(left, dict) and isinstance(right, dict):
         return left.keys() == right.keys() and all(_equal(left[k], right[k]) for k in left)
     if isinstance(left, list) and isinstance(right, list):
@@ -169,7 +172,12 @@ def apply_inverse(canvas: dict, delta: list[dict]) -> tuple[dict, list[dict], bo
         if _equal(current, _value(change["before"])):
             continue
         if not _equal(current, _value(change["after"])):
-            conflicts.append(_conflict(change, "current value differs from before and after"))
+            conflict = _conflict(change, "current value differs from before and after")
+            expected = _value(change["after"])
+            if not path and change["entity"] == "node" and isinstance(expected, dict) and isinstance(current, dict):
+                # A created node has an entity-level delta; show which fields actually differ.
+                conflict["changed_fields"] = [".".join(keys) for keys, _, _ in _fields(expected, current, [])]
+            conflicts.append(conflict)
         else:
             pending.append(change)
     if conflicts:

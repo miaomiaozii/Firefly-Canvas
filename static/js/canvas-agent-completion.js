@@ -3,7 +3,7 @@
 /** @typedef {{present: boolean, value?: any}} AgentDiffState */
 /** @typedef {{entity: string, id: string, path: string[], before: AgentDiffState, after: AgentDiffState}} AgentDiff */
 /** @typedef {{op_id: string, turn_id: string | null, agent_node_id: string, tool: string, before: any[], after: any[], touched_node_ids: string[], irreversible_effects: any[], undone: boolean}} AgentDiffOperation */
-/** @typedef {{turnId: string | null, operations: AgentDiffOperation[], phase: string, notice: string, capped: boolean, foreign: boolean, request: number, expanded: Set<string>, busy: boolean}} AgentCompletionCard */
+/** @typedef {{turnId: string | null, operations: AgentDiffOperation[], phase: string, notice: string, conflictDetails?: string, capped: boolean, foreign: boolean, request: number, expanded: Set<string>, busy: boolean}} AgentCompletionCard */
 /** @typedef {{getProjectId: () => string, getView: (id: string) => any, getViews: () => [string, any][], hasNode: (id: string) => boolean, refreshView: (id: string) => void, append: (state: any, message: any) => void, locked: (state: any) => boolean, ask: (text: string) => Promise<boolean>, reload: (project: string) => Promise<boolean>, revealRow: (state: any, body: HTMLElement, row: Element) => void, marks: (project: string, marks: any[]) => void}} AgentCompletionDependencies */
 
 var canvasAgentCompletion = (function () {
@@ -177,6 +177,28 @@ var canvasAgentCompletion = (function () {
             && !deps.locked?.(state) && !writing.has(state.projectId) && card.phase === 'ready' && !card.busy;
     }
 
+    /** @param {any[]} conflicts */
+    function describeUndoConflicts(conflicts) {
+        const fieldLabels = new Map([['x', 'Position'], ['y', 'Position'], ['w', 'Size'], ['h', 'Size'],
+            ['label', 'Title'], ['title', 'Title'], ['text', 'Prompt'], ['runSettings.prompt', 'Prompt'], ['images', 'Images']]);
+        const lines = [];
+        for (const conflict of conflicts.slice(0, 5)) {
+            const id = identity(conflict?.node_id) || identity(conflict?.id);
+            if (!id) continue;
+            const path = Array.isArray(conflict.path) ? conflict.path.filter(identity).join('.') : '';
+            const fields = (path ? [path] : Array.isArray(conflict.changed_fields) ? conflict.changed_fields : [])
+                .filter(identity).map((/** @type {string} */ field) => {
+                    const label = fieldLabels.get(field);
+                    return label ? t(`ConflictField${label}`) : field;
+                });
+            lines.push(t(conflict.entity === 'connection' ? 'ConflictConnection' : 'ConflictNode', {
+                id, fields: [...new Set(fields)].join(t('ConflictFieldSeparator')) || t('ConflictWholeEntity'),
+            }));
+        }
+        if (conflicts.length > 5) lines.push(t('ConflictMore', {count: conflicts.length - 5}));
+        return lines;
+    }
+
     /** @param {string} nodeId @param {any} state @param {AgentCompletionCard} card @param {string | null} opId */
     async function undo(nodeId, state, card, opId) {
         const context = capture(nodeId, state, card);
@@ -190,6 +212,7 @@ var canvasAgentCompletion = (function () {
         try {
             const approved = await deps.ask?.(text);
             if (!approved || !context.current() || state.viewHost !== state.activeHost || state.composing || deps.locked?.(state)) return;
+            card.conflictDetails = '';
             const payload = opId ? {op_id: opId} : {turn_id: card.turnId};
             const response = await fetch(`/api/projects/${encodeURIComponent(context.project)}/ops/undo`, {method: 'POST',
                 headers: {'Content-Type': 'application/json', 'X-Agent-Project': context.project}, body: JSON.stringify(payload)});
@@ -198,9 +221,11 @@ var canvasAgentCompletion = (function () {
             if (!response.ok) {
                 const detail = result.detail || result;
                 const conflicts = detail.details?.conflicts;
-                card.notice = t(response.status === 409 ? 'UndoConflict' : response.status === 404 ? 'UndoUnavailable' : 'UndoUnconfirmed',
-                    {reason: display(detail.message || detail.code || `HTTP ${response.status}`)})
-                    + (Array.isArray(conflicts) && conflicts.length ? `\n${t('Conflicts', {details: display(conflicts)})}` : '');
+                const summary = t(response.status === 409 ? 'UndoConflict' : response.status === 404 ? 'UndoUnavailable' : 'UndoUnconfirmed',
+                    {reason: display(detail.message || detail.code || `HTTP ${response.status}`)});
+                const rows = Array.isArray(conflicts) ? conflicts : [];
+                card.notice = [summary, ...describeUndoConflicts(rows)].join('\n');
+                if (rows.length) card.conflictDetails = JSON.stringify(rows, null, 2);
                 return;
             }
             if (!['reverted', 'already_reverted'].includes(result.status) || result.error !== null
@@ -264,9 +289,10 @@ var canvasAgentCompletion = (function () {
         const disclosure = hasDetails ? `<button type="button" data-completion-disclosure aria-expanded="${expanded}">${safe(t(expanded ? 'Collapse' : 'Expand'))}</button>` : '';
         const refresh = card.turnId ? `<button type="button" data-completion-refresh title="${safe(t('Refresh'))}" aria-label="${safe(t('Refresh'))}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg></button>` : '';
         const status = card.notice && card.phase !== 'error' ? `<p role="status">${safe(card.notice)}</p>` : '';
+        const conflicts = status && card.conflictDetails ? `<details data-completion-conflicts><summary>${safe(t('ConflictDetails'))}</summary><pre>${safe(card.conflictDetails)}</pre></details>` : '';
         return `<section class="agent-completion" data-agent-completion="${safe(card.turnId || '')}" aria-label="${safe(t('Label'))}">`
             + `<div class="agent-completion-row"><span class="agent-completion-summary" title="${safe(summary)}">${safe(summary)}</span>${undoTurn}${disclosure}${refresh}</div>`
-            + (hasDetails ? `<div data-completion-body${expanded ? '' : ' hidden'}>${renderChanges(card, disabled)}</div>` : '') + status + '</section>';
+            + (hasDetails ? `<div data-completion-body${expanded ? '' : ' hidden'}>${renderChanges(card, disabled)}</div>` : '') + status + conflicts + '</section>';
     }
 
     /** @param {HTMLElement} root @param {string} nodeId @param {any} state */

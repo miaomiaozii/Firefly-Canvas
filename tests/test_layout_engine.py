@@ -101,8 +101,10 @@ class TestEmptyCanvasLayout(unittest.TestCase):
         self.assertEqual(run_settings["model"], DEFAULT_IMAGE_MODEL)
         self.assertEqual(run_settings["aspect_ratio"], "16:9")
         self.assertEqual(run_settings["prompt"], "prompt for excel_1")
-        # pending 标记
-        self.assertEqual(img["extra_data"]["pending"], 1)
+        self.assertEqual(img["extra_data"]["pending"], 0)
+        self.assertIs(img["extra_data"]["queued"], False)
+        self.assertIs(img["extra_data"]["running"], False)
+        self.assertEqual(img["extra_data"]["images"], [])
 
     def test_edge_connectivity(self):
         tasks = [_task(f"excel_{i}", "主图方案") for i in range(1, 4)]

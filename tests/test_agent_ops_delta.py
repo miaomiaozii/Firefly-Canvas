@@ -73,6 +73,27 @@ class AgentOpsDeltaTests(unittest.TestCase):
         self.assertTrue(conflicts)
         self.assertFalse(already)
 
+    def test_browser_integer_roundtrip_in_atomic_lists_is_not_a_conflict(self):
+        before = canvas([{"id": "a", "items": [{"point": [1.0, 2.0]}]}])
+        after = canvas([{"id": "a", "items": [{"point": [5588.0, 2.5]}]}])
+        current = canvas([{"id": "a", "items": [{"point": [5588, 2.5]}]}])
+        restored, delta = self.assert_inverse(before, after, current)
+        self.assertEqual(restored, before)
+        self.assertEqual([d["path"] for d in delta], [["items"]])
+
+    def test_bool_large_integer_and_nan_still_conflict(self):
+        for saved, current in ((True, 1), (False, 0), (2**53 + 1, float(2**53)),
+                               (float("nan"), float("nan"))):
+            with self.subTest(saved=saved, current=current):
+                before = canvas()
+                after = canvas([{"id": "a", "items": [saved]}])
+                live = canvas([{"id": "a", "items": [current]}])
+                result, conflicts, already = apply_inverse(live, build_delta(before, after))
+                self.assertFalse(already)
+                self.assertEqual(result, live)
+                self.assertEqual(conflicts[0]["node_id"], "a")
+                self.assertEqual(conflicts[0]["changed_fields"], ["items"])
+
     def test_absence_is_distinct_from_null_and_false_from_zero(self):
         before = canvas([{"id": "a", "null_to_missing": None, "flag": False}])
         after = canvas([{"id": "a", "missing_to_null": None, "flag": 0}])

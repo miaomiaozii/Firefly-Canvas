@@ -164,8 +164,11 @@ class DeterministicLayout:
                             "aspect_ratio": aspect_ratio,
                             "prompt": task.get('base_prompt') or task.get('requirements', ''),
                         },
-                        "pending": 1,
+                        # Applying a plan creates a slot, not a pending generation (#559).
+                        "pending": 0,
+                        "queued": False,
                         "running": False,
+                        "images": [],
                         "outputKind": "image",
                         "excel_task_data": task,
                     },

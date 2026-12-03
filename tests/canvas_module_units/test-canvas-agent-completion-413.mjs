@@ -407,6 +407,23 @@ for (const status of [409,404,500]) test(`HTTP ${status} never reports undo succ
     assert.doesNotMatch(f.api.html(f.card(),f.state), /<conflict>|· 已撤销/);
 });
 
+test('#559: undo conflict names the node and changed fields, with escaped JSON behind a disclosure', async () => {
+    const f = setup(); f.end(); await flush();
+    const conflicts = [{entity:'node', id:'prompt1', node_id:'prompt1', path:[], changed_fields:['x','text'], reason:'<changed>'},
+        {entity:'node', id:'other', node_id:'other', path:['runSettings','model'], reason:'changed'}];
+    f.result(response({detail:{code:'UNDO_CONFLICT', message:'画布在操作后已发生变更，撤销未执行。', details:{conflicts}}},409));
+    await f.api.undo('agent1',f.state,f.card(),'op1');
+    assert.match(f.card().notice, /节点.*prompt1.*位置.*提示词/);
+    assert.match(f.card().notice, /节点.*other.*runSettings\.model/);
+    assert.doesNotMatch(f.card().notice, /changed_fields|<changed>/);
+    const html = f.api.html(f.card(), f.state);
+    assert.match(html, /<details data-completion-conflicts><summary>查看冲突详情<\/summary><pre>/);
+    assert.match(html, /&quot;changed_fields&quot;.*&lt;changed&gt;/s);
+    assert.doesNotMatch(html, /<changed>/);
+    assert.equal(f.reloads.length,0);
+    assert.equal(f.card().operations[0].undone,false);
+});
+
 test('already_reverted and unconfirmed merge are honest; body-level conflicts are not success', async () => {
     const f = setup(); f.end(); await flush(); f.ctx.waitForCanvasRefresh = async () => false;
     f.result(response({status:'already_reverted',reverted:[],already_reverted:['op1'],conflicts:[],irreversible_effects:[],error:null}));
