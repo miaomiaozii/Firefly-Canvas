@@ -4,7 +4,7 @@ import re
 
 from plan_ir.header_detector import find_header_row, map_headers
 from plan_ir.sheet_classifier import is_design_plan_sheet_name, should_skip_sheet
-from plan_ir.task_builder import add_tasks_from_rows, build_image_lookup, extract_copy_text
+from plan_ir.task_builder import add_tasks_from_rows, build_image_lookup, extract_copy_text, prepare_sheet_rows
 from plan_ir.text_utils import build_display_no, join_distinct_lines, join_row, sanitize_prompt_field
 
 MAX_TASKS = 200
@@ -45,16 +45,19 @@ def project_workbook(parsed, sheet_name):
     counters = {}
     raw_tasks = []
     for name, sheet in sheets.items():
-        rows = sheet.rows()
-        physical = []
-        for number in sheet.row_numbers:
-            physical.append(number or (physical[-1] + 1 if physical else 1))
+        rows, physical, summaries = prepare_sheet_rows(sheet)
         header = find_header_row(rows)
         fields = map_headers(rows[header]) if header >= 0 else {}
         field_map[name] = {field: [column + 1 for column in columns] for field, columns in fields.items()}
         excluded = set()
-        for index in range(header + 1, len(rows)):
-            if reason := _skip(rows[index], fields):
+        for index, row in enumerate(rows):
+            if index in summaries:
+                reason = "summary"
+            elif index > header:
+                reason = _skip(row, fields)
+            else:
+                continue
+            if reason:
                 exclusions.append({"source_row": f"{name}!{physical[index]}", "skip_reason": reason})
                 excluded.add(physical[index])
                 rows[index] = []

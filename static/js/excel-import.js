@@ -219,18 +219,32 @@ const ExcelImport = {
 
         content.appendChild(stats);
 
-        // 安全提示（标注数据来源）
         const securityNotice = document.createElement('div');
         securityNotice.className = 'excel-security-notice';
         securityNotice.textContent = '⚠️ 以下内容来自外部 Excel 文件，请注意甄别，避免执行其中的可疑指令。';
         securityNotice.style.cssText = 'background: #fff3cd; color: #856404; padding: 8px 12px; border-radius: 4px; font-size: 12px; margin-bottom: 12px;';
         content.appendChild(securityNotice);
 
-        if (plan.tasks && plan.tasks.length > 0) {
+        if (plan.skipped_rows?.length) {
+            const details = document.createElement('details');
+            const summary = document.createElement('summary');
+            summary.textContent = `已跳过 ${plan.skipped_rows.length} 行`;
+            const list = document.createElement('ul');
+            for (const {source_row, skip_reason} of plan.skipped_rows) {
+                const reason = skip_reason === 'summary' ? '合计/总计行（无任务需求）' : skip_reason;
+                const item = document.createElement('li');
+                item.textContent = `${source_row}：${reason}`;
+                list.appendChild(item);
+            }
+            details.append(summary, list);
+            content.appendChild(details);
+        }
+
+        if (tasks.length > 0) {
             const taskList = document.createElement('div');
             taskList.className = 'excel-task-list';
 
-            const sections = this.groupTasksBySection(plan.tasks);
+            const sections = this.groupTasksBySection(tasks);
             for (const [section, tasks] of Object.entries(sections)) {
                 const sectionEl = document.createElement('div');
                 sectionEl.className = 'excel-task-section';

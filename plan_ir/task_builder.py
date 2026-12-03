@@ -27,7 +27,9 @@ from plan_ir.text_utils import (
 )
 from plan_ir.sheet_classifier import is_design_plan_sheet_name, should_skip_sheet
 from plan_ir.header_detector import find_header_row, map_headers, looks_like_repeated_header_row
-from plan_ir.row_classifier import looks_like_task_row, try_get_section_marker, looks_like_aplus_task
+from plan_ir.row_classifier import (
+    looks_like_aplus_task, looks_like_summary_row, looks_like_task_row, try_get_section_marker,
+)
 from plan_ir.reference_resolver import (
     add_operation_references_from_mapped_cells, join_reference_text_notes,
 )
@@ -423,6 +425,21 @@ def add_tasks_from_plan_blocks(
     return sort_index
 
 
+def prepare_sheet_rows(sheet) -> Tuple[List[List[str]], List[int], set[int]]:
+    """Mask totals before header/block inference without shifting row or image references (#559)."""
+    rows = list(sheet.rows())
+    recorded = getattr(sheet, "row_numbers", ())
+    physical = []
+    summaries = set()
+    for index, row in enumerate(rows):
+        recorded_row = recorded[index] if index < len(recorded) else None
+        physical.append(recorded_row or (physical[-1] + 1 if physical else 1))
+        if looks_like_summary_row(row):
+            summaries.add(index)
+            rows[index] = []
+    return rows, physical, summaries
+
+
 # ─── 任务构建主循环（C# AddTasksFromRows:1615 / AddTasksFromUnmappedRows:1707）
 
 
@@ -602,6 +619,7 @@ def build_plan_ir(source_file: str, parse_result: Dict[str, Any]) -> PlanIR:
     """
     tasks: List[PlanTask] = []
     notes: List[str] = []
+    skipped_rows: List[Dict[str, str]] = []
     counters: Dict[str, int] = {}
     sort_index = 0
     scanned_rows = 0
@@ -614,7 +632,9 @@ def build_plan_ir(source_file: str, parse_result: Dict[str, Any]) -> PlanIR:
     for sheet_name, sheet_data in sheets.items():
         if should_skip_sheet(sheet_name, has_design):
             continue
-        rows = sheet_data.rows()
+        rows, physical, summaries = prepare_sheet_rows(sheet_data)
+        skipped_rows.extend({"source_row": f"{sheet_name}!{physical[i]}", "skip_reason": "summary"}
+                            for i in sorted(summaries))
         scanned_rows += len(rows)
         sort_index = add_tasks_from_rows(
             tasks, rows, sheet_name, counters, sort_index, image_lookup
@@ -629,9 +649,9 @@ def build_plan_ir(source_file: str, parse_result: Dict[str, Any]) -> PlanIR:
         sheet_count=len(sheets),
         scanned_rows=scanned_rows,
         notes=notes,
+        skipped_rows=skipped_rows,
     )
-    # C# :1207-1210 — 有任务时追加 OpenXML 兜底注记
-    if len(plan.tasks) > 0:
+    if plan.tasks:
         plan.notes.append("已用 OpenXML 兜底读取 .xlsx，并自动识别任务字段。")
     return plan
 

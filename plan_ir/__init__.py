@@ -83,6 +83,7 @@ class PlanIR:
     scanned_rows: int = 0
     tasks: List[PlanTask] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    skipped_rows: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为字典（用于 API 响应 / 持久化）。"""
@@ -135,6 +136,7 @@ class PlanIR:
                 for t in self.tasks
             ],
             "notes": self.notes,
+            "skipped_rows": self.skipped_rows,
         }
 
     def summary(self) -> Dict[str, Any]:

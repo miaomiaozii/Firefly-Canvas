@@ -3,6 +3,7 @@
 
 提供：
 - looks_like_note_row: 判断是否为备注行
+- looks_like_summary_row: 判断是否为合计行
 - try_get_section_marker: 获取区块标记
 - looks_like_task_row: 判断是否为任务行
 - starts_with_aplus_task_label: 判断是否以 A+ 任务标签开头
@@ -88,14 +89,34 @@ def try_get_section_marker(row: List[str], row_text: Optional[str]) -> str:
     return ""
 
 
+_SUMMARY_LABELS = ("合计", "总计")
+_SUMMARY_UNIT = r"张(?:图片|图)?|幅|个|件|套|款|页"
+_SUMMARY_COUNT = re.compile(
+    rf"(?:\d+(?:[,，]\d{{3}})*(?:[.．]\d+)?\s*(?:{_SUMMARY_UNIT})?|"
+    rf"[零〇一二两三四五六七八九十百千万]+\s*(?:{_SUMMARY_UNIT}))"
+)
+
+
+def looks_like_summary_row(row: List[str]) -> bool:
+    """#559: unlike C# LooksLikeTaskRow, ambiguous titles or briefs must not be silently dropped."""
+    cells = (cell.strip() for cell in row if cell and cell.strip())
+    first = next(cells, "")
+    if not first.startswith(_SUMMARY_LABELS):
+        return False
+    suffix = first[2:].strip().removeprefix(":").removeprefix("：").strip()
+    return (not suffix or bool(_SUMMARY_COUNT.fullmatch(suffix))) and all(
+        _SUMMARY_COUNT.fullmatch(cell) for cell in cells
+    )
+
+
 def looks_like_task_row(row: List[str], row_text: Optional[str], has_header: bool) -> bool:
-    """C# LooksLikeTaskRow:2246。"""
+    """C# LooksLikeTaskRow:2246, except the summary rule (#559)."""
     if not row_text or not row_text.strip() or len(row_text) < 4:
         return False
     non_empty = sum(1 for c in (row or []) if c and c.strip())
     if looks_like_note_row(row):
         return False
-    if contains_any(row_text, "合计", "总计"):
+    if looks_like_summary_row(row):
         return False
     if non_empty <= 1 and contains_any(row_text, "说明：", "注意事项"):
         return False
