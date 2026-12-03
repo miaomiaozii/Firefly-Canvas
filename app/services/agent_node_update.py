@@ -19,6 +19,7 @@ def prepare_update_patch(updates, *, allowed_fields=UPDATABLE_NODE_FIELDS, stric
     if not isinstance(updates, dict):
         raise agent_error(400, "INVALID_ARGUMENT", "updates must be an object",
                           "canvas.update_node 的 updates 需是 {字段: 值} 对象。")
+    # Manifest is the authority; neither transport may grant hidden-field writes.
     illegal = sorted(str(key) for key in updates if key not in allowed_fields)
     if illegal:
         writable = "/".join(sorted(allowed_fields)) if strict else "title/text/prompt/x/y/w/h/status/runSettings"

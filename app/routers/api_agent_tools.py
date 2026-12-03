@@ -590,6 +590,8 @@ async def _create_node_with_confirmation(project_id, agent_node_id, node):
 
 @router.post("/nodes", dependencies=_AGENT_WRITE)
 async def create_node(project_id: str, request: Request, x_agent_project: str = Header(default="")):
+    """Create a new node on the canvas. 可选 `agent_node_id`（#356 D11）：传了则
+    未显式给 x/y 时自动落位；Agent 缺少会话框时自动建立（与 MCP 同行为）。"""
     body = await request.json()
     if not isinstance(body, dict):
         raise agent_refs.invalid("Expected a JSON object")

@@ -367,6 +367,7 @@ async def _impl_get_node(project_id, agent_node_id, args):
 
 
 def _mcp_create_node_arguments(args):
+    # #356 D11：平铺参数为主；旧 `node` 自由对象兼容一版（已弃用）。
     # Preserve mixed new forms for the core to reject, not silently reinterpret as legacy.
     if "nodes" in args:
         return args
