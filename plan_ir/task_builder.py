@@ -651,6 +651,7 @@ def build_plan_ir(source_file: str, parse_result: Dict[str, Any]) -> PlanIR:
         notes=notes,
         skipped_rows=skipped_rows,
     )
+    # C# :1207-1210 — 有任务时追加 OpenXML 兜底注记
     if plan.tasks:
         plan.notes.append("已用 OpenXML 兜底读取 .xlsx，并自动识别任务字段。")
     return plan
