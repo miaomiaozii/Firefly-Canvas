@@ -145,6 +145,42 @@ def _duplicate_568_legacy_snapshot(store, project, node_id, fields):
         store._canvases.pop(project)
 
 
+@pytest.mark.parametrize('saved_inputs', [['outer', None, 'words', ''], [None, '']])
+def test_duplicate_568_skips_empty_legacy_input_slots(duplicate_568_store, saved_inputs):
+    store, project = duplicate_568_store
+    _duplicate_568_seed(store, project, nodes=[
+        {'id': 'outer', 'type': 'smart-prompt'},
+        {'id': 'words', 'type': 'smart-prompt'},
+        {'id': 'image', 'type': 'smart-image'},
+    ])
+    _duplicate_568_legacy_snapshot(store, project, 'image', {'inputNodeIds': saved_inputs})
+    before = store.canvas(project)
+    assert next(n for n in before['nodes'] if n['id'] == 'image')['inputNodeIds'] == saved_inputs
+
+    receipt = asyncio.run(_duplicate_568_call(project, {'node_ids': ['image', 'words']}))
+    store.flush(project)
+    saved = json.loads((store.root / project / 'canvas.json').read_bytes())
+    node_map = receipt['node_id_map']
+    new_image = next(n for n in saved['nodes'] if n['id'] == node_map['image'])
+    assert new_image['inputNodeIds'] == (['outer', node_map['words']] if 'outer' in saved_inputs else [])
+    assert [n for n in saved['nodes'] if n['id'] not in node_map.values()] == before['nodes']
+
+
+@pytest.mark.parametrize('saved_inputs', [[None, 'outer', '', 'outer'], ['', 'image', None], [None, False], 'outer'])
+def test_duplicate_568_preserves_input_identity_validation(duplicate_568_store, saved_inputs):
+    store, project = duplicate_568_store
+    _duplicate_568_seed(store, project, nodes=[
+        {'id': 'outer', 'type': 'smart-prompt'}, {'id': 'image', 'type': 'smart-image'},
+    ])
+    _duplicate_568_legacy_snapshot(store, project, 'image', {'inputNodeIds': saved_inputs})
+    before = store.canvas(project)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(_duplicate_568_call(project, {'node_ids': ['image']}))
+    assert exc.value.status_code == 400
+    assert exc.value.detail['code'] == 'INVALID_ARGUMENT'
+    assert store.canvas(project) == before
+
+
 @pytest.mark.parametrize('with_results', [False, True])
 def test_duplicate_568_preserves_refs_not_receipts_or_marks(duplicate_568_store, with_results):
     store, project = duplicate_568_store

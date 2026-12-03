@@ -406,9 +406,13 @@ class _DuplicatePlan:
         if "runSettings" in node:
             result["runSettings"] = _duplicate_safe_settings(node["runSettings"])
         if "inputNodeIds" in node:
-            if not _duplicate_ids(node["inputNodeIds"]) or identity in node["inputNodeIds"]:
+            sources = node["inputNodeIds"]
+            # Match Ctrl+D for legacy empty slots without masking malformed or repeated IDs (#568).
+            if isinstance(sources, list):
+                sources = [source for source in sources if source not in (None, "")]
+            if not _duplicate_ids(sources) or identity in sources:
                 raise _duplicate_invalid("Saved inputNodeIds must contain distinct node IDs")
-            result["inputNodeIds"] = [self.map_node(source) for source in node["inputNodeIds"]]
+            result["inputNodeIds"] = [self.map_node(source) for source in sources]
         if node.get("sourceNodeId") not in (None, ""):
             result["sourceNodeId"] = self.map_node(node["sourceNodeId"])
         if kind == NODE_TYPE_GROUP:
