@@ -81,13 +81,14 @@ def paid(tmp_path, monkeypatch):
     tab = object()
     try:
         with TestClient(main.app, base_url='http://localhost', headers={'Origin': 'http://localhost'}) as client:
-            provider = client.put('/api/providers', json=[{
+            revision = client.get('/api/providers').json()['revision']
+            provider = client.put('/api/providers', json={'revision': revision, 'providers': [{
                 'id': 'd560', 'base_url': 'https://fixture-560.invalid/v1', 'enabled': True, 'primary': True,
                 'protocol': 'openai', 'image_request_mode': 'openai-json', 'image_models': ['synthetic-model-560'],
                 'image_model_capabilities': {'synthetic-model-560': {
                     'arbitrary_size': True, 'resolutions': ['1k'], 'aspect_ratios': ['1:1'],
                 }},
-            }])
+            }]})
             assert provider.status_code == 200, provider.text
             project = client.post('/api/project-library', json={'name': 'D560 synthetic project'})
             assert project.status_code == 200, project.text

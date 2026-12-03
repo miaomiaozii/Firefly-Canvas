@@ -293,11 +293,12 @@ class GlobalSettingsApiTests(unittest.TestCase):
         self.assertIn("probe failed", payload["cli"]["codex"]["message"])
 
     def test_provider_key_is_written_to_global_env_and_only_masked_on_response(self):
-        response = self.client.put("/api/providers", json=[{
+        revision = self.client.get("/api/providers").json()["revision"]
+        response = self.client.put("/api/providers", json={"revision": revision, "providers": [{
             "id": "secret-test", "name": "Secret Test", "base_url": "https://example.test/v1",
             "protocol": "openai", "image_models": ["image-two"], "chat_models": ["chat-two"],
             "video_models": [], "enabled": True, "api_key": "replacement-secret",
-        }])
+        }]})
 
         self.assertEqual(response.status_code, 200, response.text)
         serialized = json.dumps(response.json(), ensure_ascii=False)

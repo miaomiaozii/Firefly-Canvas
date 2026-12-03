@@ -75,7 +75,12 @@
           </div>
         </div>
         <p class="section-note" data-i18n="globalSettings.keyNote">Key 写入本机全局 API/.env；页面只显示脱敏尾号，留空不会覆盖已有 Key。</p>
+        <div id="providerConflict" class="settings-issues" hidden>
+          <p class="settings-issues-copy" role="alert" data-i18n="globalSettings.providerConflict">另一个窗口改过设置。请重新载入已保存的设置；当前内容会保留为草稿，不会自动合并。</p>
+          <button id="reloadProviders" class="quiet-button" type="button" data-i18n="globalSettings.reloadProviders">重新载入</button>
+        </div>
         <div id="providerList" class="settings-card provider-list"></div>
+        <div id="providerDrafts" hidden></div>
       </section>
 
       <section id="libraryPanel" class="settings-section" data-settings-panel aria-labelledby="libraryTitle" hidden>

@@ -15,12 +15,17 @@
   const upstreamDirect = document.getElementById('upstreamDirect');
   const addProvider = document.getElementById('addProvider');
   const saveProviders = document.getElementById('saveProviders');
+  const providerConflict = document.getElementById('providerConflict');
+  const reloadProviders = document.getElementById('reloadProviders');
+  const providerDrafts = document.getElementById('providerDrafts');
   const savePreferences = document.getElementById('savePreferences');
   const libraryForm = document.getElementById('libraryForm');
   const switchLibrary = libraryForm.querySelector('button');
-  const writeButtons = [saveProviders, savePreferences, switchLibrary];
+  const writeButtons = [saveProviders, reloadProviders, savePreferences, switchLibrary];
   const pendingWrites = new Map();
   let state = null;
+  let providerRevision = null;
+  let providerDraftCount = 0;
   let providerBaseline = '';
   let lockSettings = false;
   let lockedControls = [];
@@ -517,7 +522,7 @@
   async function runProviderAction(card, action, url){
     const status = card.querySelector('.provider-fetch-status');
     const button = card.querySelector(`[data-provider-action="${action}"]`);
-    if(lockSettings || !state || pendingWrites.has(saveProviders)) return;
+    if(lockSettings || !state || !providerList.contains(card) || pendingWrites.has(saveProviders) || pendingWrites.has(reloadProviders)) return;
     if(action === 'test') invalidateProviderTest(card);
     const revision = card._testRevision;
     const payload = providerRequestPayload(card);
@@ -545,8 +550,10 @@
       status.textContent = hideKey(error.message || tr('globalSettings.fetchFailed'));
       status.dataset.kind = 'error';
     } finally {
-      if(lockSettings) lockedControls.push(button);
-      else button.disabled = false;
+      if(providerList.contains(card)){
+        if(lockSettings) lockedControls.push(button);
+        else button.disabled = false;
+      }
       card._pendingActions -= 1;
     }
   }
@@ -585,12 +592,47 @@
   const savedDirect = preferences => preferences?.upstream_direct !== false;
   const savedLibraryPath = library => library?.path || '';
 
-  function applySettings(data){
+  function applyProviderSnapshot(snapshot){
+    providerRevision = snapshot.revision;
+    state.providers = snapshot.providers;
+    renderProviders(snapshot.providers);
+  }
+
+  function preserveProviderDraft(){
+    const cards = [...providerList.querySelectorAll('.provider-card')];
+    if(!cards.length) return;
+    const draft = document.createElement('details');
+    draft.className = 'settings-card provider-draft';
+    draft.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = tr('globalSettings.providerDraft');
+    draft.append(summary);
+    const draftId = ++providerDraftCount;
+    for(const [index, card] of cards.entries()){
+      invalidateProviderTest(card, false);
+      const editor = card.querySelector('.provider-editor');
+      const toggle = card.querySelector('.provider-toggle');
+      editor.id = `provider-draft-${draftId}-${index}`;
+      toggle.setAttribute('aria-controls', editor.id);
+      for(const field of card.querySelectorAll('input, select, textarea, button')){
+        if(field === toggle) continue;
+        const tag = field.tagName.toLowerCase();
+        if(tag === 'textarea' || (tag === 'input' && field.type !== 'checkbox')) field.readOnly = true;
+        else field.disabled = true;
+      }
+      draft.append(card);
+    }
+    // #557: keep unsaved values in this page only, outside the list that is serialized on Save.
+    providerDrafts.append(draft);
+    providerDrafts.hidden = false;
+  }
+
+  function applySettings(data, providers){
     const previous = state;
     state = data;
     const cards = [...providerList.querySelectorAll('.provider-card')];
-    if(!previous || (!cards.some(card => card._pendingActions) && providerDraft() === providerBaseline)){
-      renderProviders(data.providers || []);
+    if(!previous || (providerConflict.hidden && !cards.some(card => card._pendingActions) && providerDraft() === providerBaseline)){
+      applyProviderSnapshot(providers);
     } else if(savedDirect(previous.preferences) !== savedDirect(data.preferences)){
       cards.forEach(card => invalidateProviderTest(card, false));
     }
@@ -615,7 +657,17 @@
   async function requestJson(url, options){
     const response = await fetch(url, options);
     const data = await response.json().catch(() => ({}));
-    if(!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `请求失败 (${response.status})`);
+    if(!response.ok){
+      throw Object.assign(new Error(typeof data.detail === 'string' ? data.detail : `请求失败 (${response.status})`), {status:response.status});
+    }
+    return data;
+  }
+
+  async function requestProviderSnapshot(options = {cache:'no-store'}){
+    const data = await requestJson('/api/providers', options);
+    if(typeof data?.revision !== 'string' || !data.revision || !Array.isArray(data.providers)){
+      throw new Error(tr('globalSettings.providerReadFailed'));
+    }
     return data;
   }
 
@@ -733,7 +785,9 @@
     refreshAll.disabled = loading || pendingWrites.size > 0;
     const blocked = lockSettings || !state || loading;
     for(const button of writeButtons) button.disabled = blocked || pendingWrites.has(button);
-    addProvider.disabled = lockSettings || !state || pendingWrites.has(saveProviders);
+    saveProviders.disabled ||= !providerRevision || !providerConflict.hidden || pendingWrites.has(reloadProviders);
+    reloadProviders.disabled ||= providerConflict.hidden || pendingWrites.has(saveProviders);
+    addProvider.disabled = blocked || pendingWrites.has(saveProviders) || pendingWrites.has(reloadProviders);
     updateChatDockControls();
   }
 
@@ -776,10 +830,11 @@
         setStatus(data.storage_recovery.message, 'error');
         return;
       }
+      const providers = await requestProviderSnapshot();
       lockSettings = false;
       lockedControls.forEach(control => { control.disabled = false; });
       lockedControls = [];
-      applySettings(data);
+      applySettings(data, providers);
       const faults = await dataFaultText().catch(() => '');
       if(faults){ setStatus(faults, 'error'); return; }
       setStatus(localText('设置已就绪', 'Settings ready'), 'success', true);
@@ -829,13 +884,38 @@
     renderIssues();
     setStatus(localText('正在保存在线服务商…', 'Saving online providers…'));
     try {
-      const data = await requestJson('/api/providers', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(providers)});
-      state.providers = data.providers || [];
-      renderProviders(state.providers);
+      const data = await requestProviderSnapshot({method:'PUT', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({providers, revision:providerRevision})});
+      applyProviderSnapshot(data);
       notifyCanvas('providers-changed');
       setStatus(localText('在线服务商与模型已保存；Key 已写入 API/.env', 'Providers and models saved; keys were written to API/.env'), 'success');
-    } catch(error) { setStatus(error.message || localText('服务商保存失败', 'Failed to save providers'), 'error'); }
-    finally { providerList.inert = false; finishWrite(saveProviders); }
+    } catch(error) {
+      if(error.status === 409){
+        providerConflict.hidden = false;
+        setStatus(tr('globalSettings.providerConflict'), 'error');
+        if(document.activeElement === saveProviders || document.activeElement === document.body){
+          reloadProviders.disabled = false;
+          reloadProviders.focus({preventScroll:true});
+        }
+      } else setStatus(error.message || localText('服务商保存失败', 'Failed to save providers'), 'error');
+    } finally { providerList.inert = false; finishWrite(saveProviders); }
+  });
+  reloadProviders.addEventListener('click', async () => {
+    if(providerConflict.hidden || !startWrite(reloadProviders)) return;
+    providerList.inert = true;
+    setStatus(tr('globalSettings.loading'));
+    try {
+      const snapshot = await requestProviderSnapshot();
+      preserveProviderDraft();
+      applyProviderSnapshot(snapshot);
+      providerConflict.hidden = true;
+      renderIssues();
+      setStatus(tr('globalSettings.providerReloaded'), 'success');
+      if(document.activeElement === reloadProviders || document.activeElement === document.body){
+        document.getElementById('providersTitle').focus({preventScroll:true});
+      }
+    } catch(error) { setStatus(error.message || tr('globalSettings.providerReadFailed'), 'error'); }
+    finally { providerList.inert = false; finishWrite(reloadProviders); }
   });
   savePreferences.addEventListener('click', async () => {
     if(!startWrite(savePreferences)) return;

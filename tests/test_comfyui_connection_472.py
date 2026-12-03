@@ -112,9 +112,11 @@ def route_worker():
         try:
             replies = []
             for action in scenario['actions']:
-                response = client.request(action['method'], action['path'], **{
-                    key: value for key, value in action.items() if key == 'json'
-                })
+                options = {'json': action['json']} if 'json' in action else {}
+                if action['method'] == 'PUT' and action['path'] == '/api/providers':
+                    revision = client.get('/api/providers').json()['revision']
+                    options['json'] = {'revision': revision, 'providers': options['json']}
+                response = client.request(action['method'], action['path'], **options)
                 replies.append({'http_status': response.status_code, 'body': response.json()})
         finally:
             client.close()

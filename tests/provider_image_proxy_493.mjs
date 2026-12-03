@@ -45,7 +45,7 @@ class Element {
             if (!['input', 'br', 'hr', 'img', 'meta', 'link'].includes(tag)) stack.push(node);
         }
     }
-    appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
+    appendChild(child) { if (child.parentNode) child.remove(); this.children.push(child); child.parentNode = this; return child; }
     append(...children) { children.forEach(child => this.appendChild(child)); }
     replaceChildren(...children) { for (const child of [...this.children]) child.remove(); this.append(...children); }
     get options() { return this.children; }
@@ -116,6 +116,7 @@ async function boot(language = 'zh', receipts = {}) {
         {id: 'cli-gemini', protocol: 'gemini-cli'},
     ].map(item => ({name: item.id, base_url: 'https://private-fake.invalid/v1', image_models: ['image-one'],
         chat_models: ['chat-one'], video_models: ['video-one'], key_preview: '****6789', has_key: true, ...item}));
+    let revision = 1;
     const dictionary = {};
     const messages = [];
     const dockCalls = [], clipboard = [], preferenceReads = [], timers = new Map();
@@ -189,8 +190,14 @@ async function boot(language = 'zh', receipts = {}) {
                 data = {project_library: library, migration: {file_count: 2}};
             }
             else if (url === '/api/providers' && options.method === 'PUT') {
-                providers = body.map(({api_key, ...item}) => api_key ? {...item, has_key: true, key_preview: '••••••••0000'} : item);
-                data = {providers: structuredClone(providers)};
+                if (receipts.requireRevision && body.revision !== `rev-${revision}`) {
+                    return {ok: false, status: 409, json: async () => ({detail: '另一个窗口改过设置'})};
+                }
+                providers = (body.providers || body).map(({api_key, ...item}) => api_key ? {...item, has_key: true, key_preview: '••••••••0000'} : item);
+                data = {providers: structuredClone(providers), revision: `rev-${++revision}`};
+            } else if (url === '/api/providers') {
+                if (receipts.providerReadError) return {ok: false, status: 503, json: async () => ({detail: 'fake read failure'})};
+                data = {providers: structuredClone(providers), revision: `rev-${revision}`};
             } else if (url === '/api/providers/test-connection') data = receipts.testResult || {ok: true, image_models: ['image-one']};
             else if (url === '/api/providers/fetch-models') data = {ok: true, image_models: ['image-one']};
             else throw new Error(`Unexpected fake-backend endpoint: ${url}`);
@@ -221,8 +228,55 @@ async function boot(language = 'zh', receipts = {}) {
         now = until;
     };
     return {document, elements, calls, messages, nav, tick, dockCalls, clipboard, preferenceReads,
+        addRemoteProvider() { providers.push({...providers[0], id: 'remote', name: 'Remote provider'}); revision++; },
         card: id => elements.providerList.children.find(card => card.dataset.providerId === id)};
 }
+
+test('#557 reloads the saved list after a conflict without merging or losing the local draft', async () => {
+    const receipts = {requireRevision: true};
+    const {card, elements, calls, addRemoteProvider} = await boot('zh', receipts);
+    const oldCard = card('old');
+    await oldCard.querySelector('.provider-toggle').fire('click');
+    oldCard.querySelector('[data-field="name"]').value = 'Local name';
+    oldCard.querySelector('[data-field="api_key"]').value = 'synthetic-draft-key';
+    oldCard.querySelector('[data-models="image_models"]').value = 'local-model';
+    addRemoteProvider();
+    await elements.refreshAll.fire('click');
+    await elements.saveProviders.fire('click');
+    const puts = () => calls.filter(call => call.method === 'PUT');
+    assert.match(elements.pageStatus.textContent, /另一个窗口改过设置/);
+    assert.equal(puts().length, 1);
+    assert.equal(puts()[0].body.revision, 'rev-1');
+    assert.equal(elements.saveProviders.disabled, true);
+    assert.equal(elements.providerConflict.hidden, false);
+    assert.equal(card('old'), oldCard);
+    assert.equal(oldCard.querySelector('[data-field="api_key"]').value, 'synthetic-draft-key');
+    assert.equal(card('remote'), undefined);
+
+    receipts.providerReadError = true;
+    await elements.reloadProviders.fire('click');
+    assert.equal(card('old'), oldCard);
+    assert.equal(elements.providerConflict.hidden, false);
+    receipts.providerReadError = false;
+    await elements.reloadProviders.fire('click');
+    assert.equal(puts().length, 1);
+    assert.equal(elements.providerConflict.hidden, true);
+    assert.equal(card('remote').querySelector('[data-field="name"]').value, 'Remote provider');
+    assert.equal(card('old').querySelector('[data-field="name"]').value, 'old');
+    assert.equal(card('old').querySelector('[data-field="api_key"]').value, '');
+    assert.ok(elements.providerDrafts.contains(oldCard));
+    assert.equal(oldCard.querySelector('[data-field="name"]').value, 'Local name');
+    assert.equal(oldCard.querySelector('[data-field="api_key"]').value, 'synthetic-draft-key');
+    assert.equal(oldCard.querySelector('[data-models="image_models"]').value, 'local-model');
+
+    card('old').querySelector('[data-field="name"]').value = 'New edit on saved list';
+    await elements.saveProviders.fire('click');
+    assert.equal(puts().length, 2);
+    assert.equal(puts()[1].body.revision, 'rev-2');
+    assert.ok(puts()[1].body.providers.some(item => item.id === 'remote'));
+    assert.ok(puts()[1].body.providers.every(item => !Object.hasOwn(item, 'api_key')));
+    assert.ok(elements.providerDrafts.contains(oldCard));
+});
 
 for (const language of ['zh', 'en']) {
     test(`${language}: deferred switch has no control or translation, even for stale true/false values`, async () => {
@@ -248,7 +302,7 @@ test('stale experimental booleans cannot reach save/test/fetch serialization or 
     assert.ok(!Object.hasOwn(fetch.body, 'image_bypass_system_proxy'));
     card('old').querySelector('[data-models="image_models"]').value = 'manual-image';
     await elements.saveProviders.fire('click');
-    const saved = calls.find(call => call.method === 'PUT').body;
+    const saved = calls.find(call => call.method === 'PUT').body.providers;
     assert.ok(saved.every(item => !Object.hasOwn(item, 'image_bypass_system_proxy')));
     assert.equal(saved.find(item => item.id === 'old').name, 'Renamed');
     assert.deepEqual(saved.find(item => item.id === 'old').image_models, ['manual-image']);
@@ -266,7 +320,7 @@ test('protocol changes and new providers never acquire the deferred switch', asy
     await protocol.fire('change');
     assert.equal(card('direct').querySelector(bypass), null);
     await elements.saveProviders.fire('click');
-    assert.ok(!Object.hasOwn(calls.find(call => call.method === 'PUT').body[0], 'image_bypass_system_proxy'));
+    assert.ok(!Object.hasOwn(calls.find(call => call.method === 'PUT').body.providers[0], 'image_bypass_system_proxy'));
     const restored = card('direct').querySelector('[data-field="protocol"]');
     restored.value = 'openai';
     await restored.fire('change');
@@ -274,7 +328,7 @@ test('protocol changes and new providers never acquire the deferred switch', asy
     await elements.addProvider.fire('click');
     assert.equal(elements.providerList.children.at(-1).querySelector(bypass), null);
     await elements.saveProviders.fire('click');
-    assert.ok(calls.filter(call => call.method === 'PUT').every(call => call.body.every(item => !Object.hasOwn(item, 'image_bypass_system_proxy'))));
+    assert.ok(calls.filter(call => call.method === 'PUT').every(call => call.body.providers.every(item => !Object.hasOwn(item, 'image_bypass_system_proxy'))));
 });
 
 test('#504: grouped navigation shows exactly one panel and keeps drafts across sections, save and refresh', async () => {
@@ -323,7 +377,7 @@ test('#504: grouped navigation shows exactly one panel and keeps drafts across s
     assert.equal(key.value, 'test-draft-key');
     assert.equal(editor.hidden, false);
     await elements.saveProviders.fire('click');
-    const savedCard = calls.find(call => call.method === 'PUT').body.find(provider => provider.id === 'old');
+    const savedCard = calls.find(call => call.method === 'PUT').body.providers.find(provider => provider.id === 'old');
     assert.deepEqual(savedCard.image_models, ['draft-model']);
     assert.equal(savedCard.api_key, 'test-draft-key');
     assert.equal(card('old').querySelector('[data-field="api_key"]').value, '');

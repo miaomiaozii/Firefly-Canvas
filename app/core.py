@@ -141,7 +141,8 @@ from app.constants import *
 QUEUE = []
 QUEUE_LOCK = Lock()
 HISTORY_LOCK = Lock()
-GLOBAL_CONFIG_LOCK = Lock()
+# #557 B：设置 CAS 持锁调用同样受全局锁保护的平台写入。
+GLOBAL_CONFIG_LOCK = RLock()
 API_ENV_LOCK = RLock()
 PROJECT_LIBRARY_SWITCH_LOCK = Lock()
 PROJECT_LIBRARY_MIGRATION_ACTIVE = False

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys as _sys
 import os as _os
 import logging
+from hashlib import sha256
 
 logger = logging.getLogger(__name__)
 _app_main = _sys.modules.get(_os.environ.get('FIREFLY_MAIN_MODULE', '')) or _sys.modules.get('main') or _sys.modules['__main__']
@@ -11,8 +12,8 @@ import json
 import re
 import firefly_json_io
 from typing import Any, Optional
-from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, BackgroundTasks, Body, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from app.core import (AGNES_DEFAULT_VIDEO_MODELS, COMFYUI_DEFAULT_BASE_URL, Any, ApiProviderPayload, BaseModel, CHAT_MODEL, CODEX_DEFAULT_CHAT_MODELS, CODEX_DEFAULT_IMAGE_MODELS, Dict, Field, GEMINI_CLI_DEFAULT_CHAT_MODELS, GEMINI_CLI_DEFAULT_IMAGE_MODELS, GLOBAL_CONFIG_LOCK, HTTPException, IMAGE_MODEL, List, MODELSCOPE_DEFAULT_CHAT_MODELS, Optional, REMOVED_PROVIDER_IDS, RUNNINGHUB_DEFAULT_BASE_URL, RUNNINGHUB_DEFAULT_IMAGE_MODELS, RUNNINGHUB_DEFAULT_VIDEO_MODELS, RUNNINGHUB_FALLBACK_CHAT_MODELS, RUNNINGHUB_THUMBNAIL_EXTS, STATIC_DIR, STATIC_RUNNINGHUB_API_PROVIDERS_FILE, STATIC_RUNNINGHUB_DIR, STATIC_RUNNINGHUB_THUMBNAIL_DIR, SUPPORTED_PROVIDER_PROTOCOLS, TestConnectionPayload, VOLCENGINE_DEFAULT_PROJECT_NAME, VOLCENGINE_DEFAULT_REGION, _os, _sys, apply_agnes_model_defaults, apply_locked_recommended_model_rules, apply_runninghub_system_thumbnails, bearer_auth_value, codex_models_payload, detect_image_request_mode, ensure_same_origin_request, gemini_cli_models_payload, httpx, is_codex_provider, is_gemini_cli_provider, json, load_static_runninghub_provider, locked_recommended_provider_rule, looks_like_html_response, model_list, model_list_from_values, normalize_available_models, normalize_image_request_mode, normalize_provider, normalize_runninghub_entries, normalize_runninghub_entry, openai_compat_root_for_probe, os, parse_upstream_models, preserve_runninghub_hidden_overrides, probe_openai_compat_bearer_endpoint, probe_openai_models_endpoint, probe_volcengine_auto_detect, probe_volcengine_task_endpoint, protocol_from_payload, provider_key_env, provider_protocol, re, recommend_upstream_models, reload_env_globals, runninghub_entry_id, runninghub_model_display_name, runninghub_model_id, runninghub_openapi_url, runninghub_registry_payload, runninghub_wallet_key_env, static_runninghub_thumbnail_url, upstream_model_headers, upstream_models_url, urllib, volcengine_access_key_env, volcengine_default_model_payload, volcengine_secret_key_env, volcengine_task_probe_url)
 _from_main_names = ['API_PROVIDERS_FILE', 'DATA_DIR', 'fetch_models_from_upstream', 'fetch_runninghub_model_registry', 'get_api_provider_exact', 'provider_env_key_value', 'public_api_providers', 'public_provider', 'save_api_providers', 'update_env_values']
 import app.services as _svc
@@ -94,15 +95,46 @@ def _encrypt_provider_secrets(provider):
     return provider
 
 
+_PROVIDER_SETTINGS_ITEMS = TypeAdapter(list[ApiProviderPayload])
+
+
+def _provider_settings_revision() -> str:
+    path = _app_main.API_PROVIDERS_FILE
+    # #557 B：即使只改密钥或配置相同，保存也会原子替换平台文件；版本只取文件标识和时间，不读密钥。
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        state = (os.path.normcase(os.path.abspath(path)),)
+    else:
+        state = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+    return sha256(repr(state).encode()).hexdigest()
+
+
 @router.get('/api/providers')
-async def api_providers():
-    return {'providers': public_api_providers()}
+def api_providers():
+    with GLOBAL_CONFIG_LOCK:
+        return {'providers': public_api_providers(), 'revision': _provider_settings_revision()}
+
 
 @router.put('/api/providers')
-async def save_providers(payload: List[ApiProviderPayload]):
+def save_providers(payload: Any = Body(None)):
+    with GLOBAL_CONFIG_LOCK:
+        revision = payload.get('revision') if isinstance(payload, dict) else None
+        if not isinstance(revision, str) or not revision or revision != _provider_settings_revision():
+            raise HTTPException(status_code=409, detail='另一个窗口改过设置')
+        try:
+            items = _PROVIDER_SETTINGS_ITEMS.validate_python(payload.get('providers'))
+        except ValidationError:
+            # FastAPI 的默认校验错误可能回显含密钥的输入。
+            raise HTTPException(status_code=422, detail='API 平台设置格式无效') from None
+        _apply_provider_settings(items)
+        return {'providers': public_api_providers(), 'revision': _provider_settings_revision()}
+
+
+def _apply_provider_settings(items: list[ApiProviderPayload]):
     providers = []
     env_updates = {}
-    for item in payload:
+    for item in items:
         if str(getattr(item, 'id', '') or '').strip().lower() in REMOVED_PROVIDER_IDS:
             continue
         provider_data = item.model_dump(exclude={'api_key'}) if hasattr(item, 'model_dump') else item.dict(exclude={'api_key'})
@@ -152,7 +184,6 @@ async def save_providers(payload: List[ApiProviderPayload]):
     if env_updates:
         _app_main.update_env_values(env_updates)
         reload_env_globals()
-    return {'providers': [public_provider(p) for p in providers]}
 
 
 async def comfyui_test_connection(payload):

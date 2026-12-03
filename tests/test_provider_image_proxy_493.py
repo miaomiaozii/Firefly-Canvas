@@ -72,7 +72,8 @@ def test_deferred_setting_absent_in_dtos_normalization_and_new_install(isolated_
     assert defaults and not path.exists()
     assert all(FLAG not in item for item in defaults)
     assert providers.load_api_providers(read_only=True) == defaults
-    response = client.put('/api/providers', json=[deferred_proxy_provider()])
+    revision = client.get('/api/providers').json()['revision']
+    response = client.put('/api/providers', json={'revision': revision, 'providers': [deferred_proxy_provider()]})
     assert response.status_code == 200
     assert FLAG not in response.json()['providers'][0]
     assert FLAG not in json.loads(path.read_text(encoding='utf-8'))[0]
@@ -92,7 +93,8 @@ def test_removed_boolean_and_non_boolean_values_cannot_roundtrip_or_persist(isol
     for read_only in (False, True):
         assert FLAG not in providers.load_api_providers(read_only=read_only)[0]
         assert path.read_bytes() == before
-    response = client.put('/api/providers', json=[raw])
+    revision = client.get('/api/providers').json()['revision']
+    response = client.put('/api/providers', json={'revision': revision, 'providers': [raw]})
     assert response.status_code == 200, response.text
     stored = json.loads(path.read_text(encoding='utf-8'))[0]
     loaded = providers.load_api_providers(read_only=True)[0]
@@ -120,7 +122,8 @@ def test_mixed_providers_and_legacy_merge_never_reintroduce_setting(isolated_pro
              deferred_proxy_provider('explicit-off', **{FLAG: False}),
              deferred_proxy_provider('native-cli', protocol='codex', **{FLAG: True}),
              deferred_proxy_provider('native-gemini', protocol='gemini-cli', **{FLAG: True})]
-    response = client.put('/api/providers', json=items)
+    revision = client.get('/api/providers').json()['revision']
+    response = client.put('/api/providers', json={'revision': revision, 'providers': items})
     assert response.status_code == 200, response.text
     for entries in (response.json()['providers'], providers.load_api_providers(),
                     json.loads(path.read_text(encoding='utf-8'))):

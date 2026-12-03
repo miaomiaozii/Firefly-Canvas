@@ -135,10 +135,13 @@ SETTINGS_SEED_PROVIDERS_JS = """(async () => {
       video_models: []
     }
   };
+  const current = await fetch('/api/providers');
+  if (!current.ok) throw new Error('read /api/providers failed: ' + current.status);
+  const {revision} = await current.json();
   const res = await fetch('/api/providers', {
     method: 'PUT',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify([provider])
+    body: JSON.stringify({providers: [provider], revision})
   });
   if (!res.ok) throw new Error('seed /api/providers failed: ' + res.status);
 })()"""
