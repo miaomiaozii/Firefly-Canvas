@@ -2244,7 +2244,8 @@ class _AgentImageLifecycle:
                         if durable['status'] == 'download_failed' else record.get('failure') or describe_failure(None, '')['failure'])
                 if update != source:
                     mutations.append({'op': 'upsert_node', 'node': update})
-            if failed and not record.get('outputs'):
+            # A bound result still needs its original card for a GET-only recovery.
+            if failed and not (record.get('outputs') or record.get('image_poll')):
                 mutations.extend(self.empty_result_cleanup(current, by_id))
             if mutations:
                 store.apply_mutations(project, mutations, base_revision=current['revision'])
@@ -2545,11 +2546,15 @@ async def get_task_status(project_id: str, task_id: str, x_agent_project: str = 
     if shared and task and task.get('project_id') != project_id:
         task = {}
     elif shared and not task:
-        from app.routers.api_project_library import recover_project_image_task, durable_project_image_result
-        opened, durable = await asyncio.to_thread(recover_project_image_task, project_id, task_id)
-        if durable and 'source_node_id' in durable:
-            task = {**durable, 'agent_settled': True,
-                    'result': durable_project_image_result(project_id, opened['canvas'], durable)}
+        from app.routers.api_project_library import (
+            durable_project_image_result, recover_agent_image_slots, recover_project_image_task,
+        )
+        task = await recover_agent_image_slots(project_id, task_id)
+        if not task:
+            opened, durable = await asyncio.to_thread(recover_project_image_task, project_id, task_id, for_poll=True)
+            if durable and 'source_node_id' in durable:
+                task = {**durable, 'agent_settled': True,
+                        'result': durable_project_image_result(project_id, opened['canvas'], durable)}
     if task:
         status = task.get('status', 'unknown')
         result = task.get('result')
@@ -2587,11 +2592,19 @@ async def get_task_status(project_id: str, task_id: str, x_agent_project: str = 
                             'message': '图片已生成，待取回（不会重新生成、不扣费）'}
             except (ProjectStoreError, OSError, ValueError):
                 pass
-        if shared and 'details' in record:
-            result = {**result, 'history_record': {k: v for k, v in record.items() if k != 'details'}}
+        recovery = {}
+        if shared:
+            from app.routers.api_project_library import _agent_image_public_snapshot, _public_image_task
+            if task.get('submission_unknown') or record.get('submission_unknown'):
+                recovery = {'submission_unknown': True, 'can_recover': _public_image_task(task)['can_recover']}
+            if result is not None:
+                result = _agent_image_public_snapshot(result)
+            if 'details' in record:
+                result['history_record'].pop('details', None)
         return {
             "task_id": task_id,
             "status": status,
+            **recovery,
             **({'failure': failure} if failure else {}),
             **({'retrieval': retrieval} if retrieval else {}),
             "type": 'agent-image' if shared else task.get("type", ""),

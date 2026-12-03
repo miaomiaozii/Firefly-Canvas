@@ -286,13 +286,14 @@ class ResultDownloads:
     def _projects_identity(self):
         return hashlib.sha256(str(self.app.FIREFLY_PROJECT_STORE.root.resolve()).casefold().encode()).hexdigest()
 
-    def validate(self, queue, project_id):
+    def validate(self, queue, project_id, *, agent_recovery=False):
         if queue['project_id'] != project_id or queue.get('projects_identity') != self._projects_identity():
             raise InvalidMutation('原项目库或生成记录已失效')
         store = self.app.FIREFLY_PROJECT_STORE
         with store._lock:
             canvas, history = store._image_result_download_owner(project_id, queue['node_id'],
-                queue['task_id'], queue['history_id'], queue['generation'])
+                queue['task_id'], queue['history_id'], queue['generation'],
+                **({'agent_recovery': True} if agent_recovery else {}))
             queue['node_exists'] = any(n.get('id') == queue['node_id'] for n in canvas.get('nodes', []))
             slots = {i['id']: i for i in history.get('result_download_slots', (history.get('download') or {}).get('items', []))}
             for item in queue['items']:
@@ -388,12 +389,27 @@ class ResultDownloads:
 
     @staticmethod
     def generation_pending(queue, canvas):
-        from app.routers.api_project_library import _image_poll_receipt
-        receipt = _image_poll_receipt(canvas, queue['task_id'])
+        from app.routers.api_project_library import _agent_image_receipt, _image_poll_receipt, _image_slot_unresolved, durable_project_image_task
+        task_id = queue['task_id']
+        covered = {item.get('candidate_index') for item in queue['items']}
+        if task_id.startswith('agent_img_'):
+            task = durable_project_image_task(canvas, task_id, for_poll=True)
+            receipt = _agent_image_receipt(task, canvas) if task else None
+            if not receipt:
+                return False
+            # Cold settlement owns the original journal. While live, only an accepted
+            # sibling outside this sidecar blocks the existing Agent download workflow.
+            from app.core import CANVAS_TASK_LOCK, CANVAS_TASKS
+            with CANVAS_TASK_LOCK:
+                live = task_id in CANVAS_TASKS
+            return task['status'] != 'pending' or not live or any(
+                int(index) not in covered and slot.get('task_id') and _image_slot_unresolved(slot)
+                for index, slot in receipt['slots'].items()
+            )
+        receipt = _image_poll_receipt(canvas, task_id)
         if not receipt:
             return False
         # The sidecar owns downloads, not a sibling's accepted provider request.
-        covered = {item.get('candidate_index') for item in queue['items']}
         slots = receipt['slots']
         count = (queue['history'].get('request_payload') or {}).get('n', 1)
         return any(i not in covered and not slots.get(str(i), {}).get('settled') for i in range(count))
@@ -494,20 +510,22 @@ class ResultDownloads:
         # Cancellation must not let Store.close race a still-running retrieval write (#493).
         return await run_blocking_to_completion(write, *args, **kwargs)
 
-    async def archive(self, history_id, item_id, *, refresh=None):
+    async def archive(self, history_id, item_id, *, refresh=None, agent_recovery=False):
         with self._worker():
-            return await self._archive(history_id, item_id, refresh=refresh)
+            return await self._archive(history_id, item_id, refresh=refresh,
+                                       **({'agent_recovery': True} if agent_recovery else {}))
 
-    async def _archive(self, history_id, item_id, *, refresh=None):
+    async def _archive(self, history_id, item_id, *, refresh=None, agent_recovery=False):
+        scope = {'agent_recovery': True} if agent_recovery else {}
         lock = self.locks.setdefault(history_id, _AsyncClaim())
         async with lock:
             queue = self.load(history_id)
-            await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'])
+            await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'], **scope)
             item = next(i for i in queue['items'] if i['id'] == item_id)
             if item.get('output'):
                 return item['output']
             path = Path(await self._mutate('image_result_download_path', queue['project_id'], queue['node_id'],
-                                          queue['task_id'], history_id, queue['generation'], item_id))
+                                          queue['task_id'], history_id, queue['generation'], item_id, **scope))
             from app.services.image_transport import _capture_image_transport, record_image_decode, _IMAGE_OBSERVATION_SINK
             outer_sink = _IMAGE_OBSERVATION_SINK.get()
             def observe(record):
@@ -520,7 +538,7 @@ class ResultDownloads:
                 item['transport_metrics'] = item['transport_metrics'][-128:]
                 self.save(queue)
             for attempt in range(4):
-                await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'])
+                await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'], **scope)
                 item.update(status='downloading' if attempt == 0 else 'retrying', error='')
                 self.save(queue)
                 try:
@@ -549,7 +567,7 @@ class ResultDownloads:
                         raise
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
-                        generated_image_filename(item.get('index', queue['items'].index(item)), mime), mime, digest)
+                        generated_image_filename(item.get('index', queue['items'].index(item)), mime), mime, digest, **scope)
                     item['output'] = {'asset_id': record['asset_id'], 'kind': 'image', 'name': record['name'],
                                       'natural_w': width, 'natural_h': height,
                                       'output_id': item.get('output_id', 'output-' + item_id),

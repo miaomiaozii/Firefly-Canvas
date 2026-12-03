@@ -3278,7 +3278,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._persist_settlement_history(project_id, history[-5000:])
         return self._commit_generation_canvas(project_id, canvas)
 
-    def _image_result_download_owner(self, project_id, node_id, task_id, history_id, generation):
+    def _image_result_download_owner(self, project_id, node_id, task_id, history_id, generation, *, agent_recovery=False):
         opened = self.open_project(project_id)["canvas"]
         if opened.get("history_unavailable"):
             raise ProjectHistoryUnavailable("history.json 暂不可用，请稍后重试")
@@ -3289,6 +3289,16 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         if h.get("id") == history_id and h.get("task_id") == task_id
                         and h.get("result_node_id") == node_id), None)
         detached = self._image_result_detachment(project_id, node_id, task_id, history)
+        # Only the original Agent's recovery reader may retrieve a sidecar after terminal uncertainty.
+        receipt = (history or {}).get("image_poll") or {}
+        bound_agent = (agent_recovery and node is not None and not detached and history
+                       and history.get("status") in {"failed", "timeout"} and history.get("submission_unknown")
+                       and receipt.get("history_id") == history_id and history.get("download_generation") == generation
+                       and str(task_id).startswith("agent_img_")
+                       and all(history.get(key) and (receipt.get("agent_owner") or {}).get(key) == history[key]
+                               for key in ("op_id", "source_node_id")))
+        if bound_agent:
+            return opened, history
         if (not history or history.get("status") not in {"running", "generated_pending_download", "download_failed", "original_deleted"}
                 or (node is not None and not detached and (pending is None
                     or pending.get("download_generation", history.get("download_generation")) != generation))
@@ -3423,18 +3433,21 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         return str(self._safe_project_path(self._project_directory(project_id),
                    f"private-result-downloads/{history_id}.json"))
 
-    def image_result_download_path(self, project_id, node_id, task_id, history_id, generation, item_id):
+    def image_result_download_path(self, project_id, node_id, task_id, history_id, generation, item_id, *, agent_recovery=False):
         with self._lock:
-            self._image_result_download_owner(project_id, node_id, task_id, history_id, generation)
+            self._image_result_download_owner(project_id, node_id, task_id, history_id, generation,
+                                             agent_recovery=agent_recovery)
             history = next(h for h in self._histories[project_id] if h.get("id") == history_id)
             if (not re.fullmatch(r"[a-f0-9]{32}", item_id)
                     or item_id not in {i.get("id") for i in history.get("result_download_slots", (history.get("download") or {}).get("items", []))}):
                 raise InvalidMutation("结果标识无效")
             return str(self._safe_project_path(self._project_directory(project_id), f"media/.result-{item_id}.part"))
 
-    def import_image_result_download(self, project_id, node_id, task_id, history_id, generation, item_id, filename, mime, digest):
+    def import_image_result_download(self, project_id, node_id, task_id, history_id, generation, item_id, filename, mime, digest,
+                                     *, agent_recovery=False):
         with self._lock:
-            path = Path(self.image_result_download_path(project_id, node_id, task_id, history_id, generation, item_id))
+            path = Path(self.image_result_download_path(project_id, node_id, task_id, history_id, generation, item_id,
+                                                        agent_recovery=agent_recovery))
             actual = hashlib.sha256()
             with path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):

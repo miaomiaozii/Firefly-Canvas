@@ -360,9 +360,12 @@ def _image_slot_output_key(task_id, index, ordinal):
 
 def _public_image_task(task):
     slots = _bound_image_receipt(task).get('slots') or {}
+    if str(task.get('task_id') or task.get('id') or '').startswith('agent_img_'):
+        task = _agent_image_public_snapshot(task)
     return {**task, 'can_recover': bool(task.get('submission_unknown')
         and task.get('status') in {'failed', 'timeout'}
-        and any(slot.get('task_id') and _image_slot_unresolved(slot) for slot in slots.values()))}
+        and any((slot.get('task_id') or slot.get('download_pending')) and _image_slot_unresolved(slot)
+                for slot in slots.values()))}
 
 
 def _image_poll_receipt(canvas, task_id):
@@ -375,6 +378,31 @@ def _image_poll_receipt(canvas, task_id):
             receipt = pending.get('provider_task')
             if pending.get('taskId') == task_id and isinstance(receipt, dict) and receipt.get('kind') == _IMAGE_RECEIPT_KIND:
                 return receipt
+    return None
+
+
+def _agent_image_public_snapshot(task):
+    public = {key: value for key, value in task.items() if key != 'image_poll'}
+    for key in ('history_record', 'result'):
+        if isinstance(public.get(key), dict):
+            public[key] = _agent_image_public_snapshot(public[key])
+    node = public.get('final_node')
+    if isinstance(node, dict) and isinstance(node.get('pendingTasks'), list):
+        public['final_node'] = {**node, 'pendingTasks': [
+            {key: value for key, value in pending.items() if key != 'provider_task'}
+            if isinstance(pending, dict) else pending for pending in node['pendingTasks']
+        ]}
+    return public
+
+
+def _agent_image_receipt(task, canvas):
+    receipt = (_image_poll_receipt(canvas, task['id']) if task.get('status') == 'pending'
+               else _bound_image_receipt(task))
+    if not receipt or receipt.get('kind') != _IMAGE_RECEIPT_KIND:
+        return None
+    owner = receipt.get('agent_owner')
+    if isinstance(owner, dict) and all(task.get(key) and task[key] == owner.get(key) for key in ('op_id', 'source_node_id')):
+        return receipt
     return None
 
 
@@ -554,7 +582,7 @@ def recover_project_image_task(
         if durable.get('status') == 'pending':
             uncertain_cancel = receipt and termination_reason == 'cancel_persistence_failed'
             if receipt and termination_reason == 'service_restart_unknown':
-                if any(slot.get('task_id') or slot.get('settled') for slot in receipt['slots'].values()):
+                if _agent_image_receipt(durable, canvas) or any(slot.get('task_id') or slot.get('settled') for slot in receipt['slots'].values()):
                     return opened, durable
                 termination_error = _IMAGE_UNKNOWN
             request_payload = copy.deepcopy(durable.get('request_payload') or {})
@@ -759,6 +787,10 @@ async def _retire_private_image_polls(project_id, receipt, indexes):
             logger.warning('已结束的图片查询地址暂未清理')
 
 
+def _image_poll_route_digest(provider, task_id, model):
+    return hashlib.sha256(image_task_url_for_provider(provider, task_id, model=model).encode()).hexdigest()
+
+
 async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt, *, manual=False):
     model = receipt['model']
     task_id = receipt['task_id']
@@ -795,6 +827,8 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
     except HTTPException as exc:
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED) from exc
     if provider_identity(provider, headers, model=model) != receipt['identity']:
+        raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
+    if 'route_digest' in receipt and receipt['route_digest'] != _image_poll_route_digest(provider, task_id, model):
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
     urls = (fal['status'], fal['result']) if fal is not None else image_task_url_for_provider(provider, task_id, model=model)
     async with _image_generation._create_image_transport_client(
@@ -848,6 +882,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     metadata = hooks.metadata if hooks else {}
     classify = hooks and hooks.failure_policy
     batch_item = bool(classify and metadata.get('retry_batch_id'))
+    agent_poll = batch_item and bool(metadata.get('op_id') and metadata.get('source_node_id'))
     provider_errors = {}
     received_output = False
     retry_missing_count = 0
@@ -885,6 +920,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     receipt = copy.deepcopy((restart or {}).get('receipt')) or {
         'kind': _IMAGE_RECEIPT_KIND, 'history_id': f'generation-{uuid.uuid4().hex}', 'slots': {},
     }
+    if agent_poll:
+        receipt['agent_owner'] = {key: metadata[key] for key in ('op_id', 'source_node_id')}
     receipt_lock = asyncio.Lock()
     uncertain_dispatches = set()
 
@@ -914,6 +951,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise
                     if attempt:
                         logger.warning('[gen-task %s] provider receipt persistence unavailable', task_id[:8])
+                        if agent_poll:
+                            raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
             raise_if_project_image_task_cancelled(task_id)
     with CANVAS_TASK_LOCK:
         task = CANVAS_TASKS.get(task_id)
@@ -983,10 +1022,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             model=model,
                         ),
                         'deadline': min(deadline, time.time() + poll_timeout),
-                        **({'fal': True} if fal is not None else {}),
+                        **({'fal': True} if fal is not None else
+                           {'route_digest': _image_poll_route_digest(provider, upstream_id, model)} if agent_poll else {}),
                     }, fal=fal, observed=True)
 
-                receipt_token = IMAGE_POLL_RECEIPT.set(None if hooks or restart else checkpoint)
+                receipt_token = IMAGE_POLL_RECEIPT.set(checkpoint if not restart and (not hooks or agent_poll) else None)
                 try:
                     if restart:
                         if slot.get('settled'):
@@ -1019,7 +1059,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         reference_reports.append(_prep_report)
                 except Exception as exc:
                     # Only a terminal provider status confirms failure; HTTP and transport errors leave the outcome unknown.
-                    if not hooks and getattr(exc, 'provider_confirmed_failure', False):
+                    if (not hooks or (agent_poll and receipt['slots'].get(str(candidate_index), {}).get('task_id'))) and getattr(exc, 'provider_confirmed_failure', False):
                         _, reason = browser_failure_description(exc)
                         await record_slot(candidate_index, {**receipt['slots'].get(str(candidate_index), {}),
                                                           'failure': reason or '服务商明确返回任务失败。'}, observed=True)
@@ -1062,6 +1102,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         provider, mutate=hooks.mutate if hooks else None,
                         candidate_index=None if hooks and not classify else candidate_index)
                 published = True
+                slot_outputs = []
                 for output_index, candidate in enumerate(candidates):
                     raise_if_project_image_task_cancelled(task_id)
                     checkpoint_id = download_ids.get(id(candidate))
@@ -1094,8 +1135,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     if checkpoint_id:
                         result_queue.remember_saved(progress_history_id, item, checkpoint_id)
                     elif not item.get('output_id'):
-                        item['output_id'] = f'output-{uuid.uuid4().hex}' if hooks else output_id
+                        item['output_id'] = f'output-{uuid.uuid4().hex}' if hooks and not agent_poll else output_id
                     generated_items.append(item)
+                    slot_outputs.append(item)
                     update_project_image_task_progress(task_id, 'saving', current=len(generated_items), total=payload.n)
                     if hooks:
                         continue  # The Agent journal publishes all owned outputs in one terminal write for undo.
@@ -1131,9 +1173,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             logger.info(f'[gen-task {task_id[:8]}] flush+broadcast={_app_main.now_ms() - flush_start}ms')
                         except Exception:
                             pass
-                if not hooks and published:
+                if (not hooks and published) or agent_poll:
                     try:
-                        await record_slot(candidate_index, {**receipt['slots'].get(str(candidate_index), {}), 'settled': True})
+                        await record_slot(candidate_index, {**receipt['slots'].get(str(candidate_index), {}), 'settled': True,
+                            **({'outputs': _history_output_entries(slot_outputs, 'image')} if agent_poll else {})})
                     except (ProjectStoreError, OSError):
                         # The Store can commit outputs even when its follow-on snapshot fails.
                         # If interrupted before terminal publication, recovery reconciles the same output IDs.
@@ -1291,7 +1334,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         # A download queue only tracks outputs the provider returned, not rejected slots.
         provider_failure_with_downloads = batch_item and queued_result and exc in provider_errors
         archived_downloads = provider_failure_with_downloads and all(item.get('output') for item in queued_result['items'])
-        if queued_result and not archived_downloads:
+        if queued_result and not archived_downloads and not (agent_poll and any(
+                slot.get('task_id') and _image_slot_unresolved(slot)
+                for slot in receipt['slots'].values())):
             logger.warning('[gen-task %s] retrieval write failed (%s)', task_id[:8],
                            type(exc.cause if isinstance(exc, _CandidateWriteFailure) else exc).__name__)
             generation_failure = None
@@ -1337,10 +1382,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         unresolved = {index: slot for index, slot in receipt['slots'].items()
                       if _image_slot_unresolved(slot) and (slot.get('task_id') or index in uncertain_dispatches
                           or isinstance(exc, ImageGenerationTaskTimeout))}
-        unknown = not hooks and (bool(unresolved) or getattr(cause, 'submission_unknown', False))
+        unknown = (not hooks or agent_poll) and (bool(unresolved) or getattr(cause, 'submission_unknown', False))
         if unknown:
             detail = _IMAGE_UNKNOWN
-        bound_poll = not hooks and (restart is not None or bool(accepted))
+        bound_poll = (not hooks or agent_poll) and (restart is not None or bool(accepted))
         upstream_task_id = str(getattr(cause, 'upstream_task_id', '') or
                                next((slot['task_id'] for slot in unresolved.values() if slot.get('task_id')),
                                     next((slot['task_id'] for slot in accepted.values()), '')))
@@ -1358,7 +1403,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         failed_outputs = _history_output_entries(archived, 'image')
         # A deadline can still leave a retrievable archive; it must not publish it as a batch partial.
         partial_generation = bool(batch_item and failed_outputs and resolved_status == 'failed')
-        failure_record = {'id': progress_history_id if partial_generation else f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
+        failure_record = {'id': receipt['history_id'] if partial_generation or (agent_poll and bound_poll) else f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
         if unknown or bound_poll:
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
@@ -1374,6 +1419,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             if policy['failure']['code'] == 'RATE_LIMITED':
                 policy['retry_after_seconds'] = max(outcome.get('retry_after_seconds', 0)
                                                     for outcome in provider_errors.values())
+            if unknown and agent_poll:
+                policy = {**policy, 'failure': {'code': 'IMAGE_SUBMISSION_UNKNOWN', 'message': _IMAGE_UNKNOWN},
+                          'replay_safe': False, 'automatic_retry': False}
             detail = policy['failure']['message']
             failure_record.update(policy, error=detail)
         if partial_generation:
@@ -1948,6 +1996,184 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
     }
 
 
+async def recover_agent_image_slots(project_id, task_id, *, manual=False):
+    """Settle cold Agent candidates from original receipts, never from a new submission."""
+    from app.routers.api_agent_tools import recovered_generation_writer
+
+    key = (project_id, task_id)
+    with CANVAS_TASK_LOCK:
+        current = CANVAS_TASKS.get(task_id)
+        if key in _MANUAL_IMAGE_POLLS or (current and (
+                current.get('project_id') != project_id or not manual or current.get('agent_settled') is False
+                or current.get('status') not in {'failed', 'timeout'})):
+            return None
+        _MANUAL_IMAGE_POLLS.add(key)
+    try:
+        canvas = (await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id))['canvas']
+        task = durable_project_image_task(canvas, task_id, for_poll=True)
+        if not task or task['status'] not in ({'pending', 'failed', 'timeout'} if manual else {'pending'}):
+            return None
+        pending = task['status'] == 'pending'
+        receipt = _agent_image_receipt(task, canvas)
+        node = next((node for node in canvas['nodes'] if node.get('id') == task['result_node_id']), None)
+        if not receipt or node is None or not await asyncio.to_thread(recovered_generation_writer, project_id, task):
+            return None
+        history_id = receipt['history_id']
+        total = int(task['request_payload'].get('n') or 1)
+        slots = copy.deepcopy(receipt['slots'])
+        prior = next((row for row in canvas.get('history') or [] if row.get('id') == history_id
+                      and row.get('task_id') == task_id), {})
+        if not pending and not prior:
+            return None
+        result_queue = downloads(_app_main)
+        sidecar_items = {}
+        try:
+            queue = result_queue.load(history_id, project_id)
+            await asyncio.to_thread(result_queue.validate, queue, project_id, agent_recovery=True)
+            for item in queue['items']:
+                if item.get('candidate_index') is not None and item.get('upstream_output_index') is not None:
+                    sidecar_items.setdefault(str(item['candidate_index']), {})[item['upstream_output_index']] = item
+        except (OSError, ProjectStoreError, ValueError):
+            pass  # A broken checkpoint cannot authorize a different retrieval or a new submission.
+
+        retained = []
+        published = {item.get('output_id'): item for item in prior.get('outputs') or []}
+        for index in map(str, range(total)):
+            slot = slots.setdefault(index, {'dispatching': True})
+            items = sidecar_items.get(index, {})
+            recovered = {ordinal: item['output'] for ordinal, item in items.items() if item.get('output')}
+            if slot.get('settled'):
+                if pending:
+                    retained.extend(slot.get('outputs') or recovered.values())
+                continue
+            if slot.get('failure'):
+                continue
+            # Try the original, privately checkpointed result link before asking the provider again.
+            for ordinal, item in items.items():
+                if ordinal in recovered or not item.get('url'):
+                    continue
+                try:
+                    async with asyncio.timeout(min(10, _app_main.AI_REQUEST_TIMEOUT)):
+                        recovered[ordinal] = await result_queue.archive(history_id, item['id'], agent_recovery=True)
+                except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
+                    pass
+            expected = set(items)
+            if not (expected and expected <= recovered.keys()) and slot.get('task_id') and (manual or time.time() < slot['deadline']):
+                try:
+                    async with asyncio.timeout(min(10, _app_main.AI_REQUEST_TIMEOUT)):
+                        outcome, raw = await _reopen_image_poll(
+                            project_id, task['provider_id'], history_id, index, slot, manual=True)
+                        if outcome == 'failed':
+                            slots[index] = {'failure': '服务商明确返回任务失败。'}
+                        elif outcome == 'completed':
+                            for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
+                                expected.add(ordinal)
+                                if ordinal in recovered:
+                                    continue
+                                item = items.get(ordinal) or {}
+                                output_id = item.get('output_id') or 'output-' + _image_slot_output_key(task_id, index, ordinal)
+                                existing = published.get(output_id)
+                                if existing:
+                                    recovered[ordinal] = existing
+                                    continue
+                                archived = await archive_project_generated_image(project_id, candidate, ordinal)
+                                recovered[ordinal] = {**archived, 'output_id': output_id,
+                                                      **({'output_order': item['index']} if 'index' in item else {})}
+                except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
+                    pass
+            retained.extend(recovered[ordinal] for ordinal in sorted(recovered))
+            if expected and expected <= recovered.keys() and not slots[index].get('failure'):
+                slots[index] = {'settled': True}
+            elif not slots[index].get('failure') and any(item.get('url') for item in items.values()):
+                slots[index] = {**slot, 'download_pending': True}
+
+        outstanding = {index: slot for index, slot in slots.items() if _image_slot_unresolved(slot)}
+        written = sum(bool(slot.get('settled')) for slot in slots.values())
+        succeeded = not outstanding and written == total
+        error = (_IMAGE_UNKNOWN if outstanding else '' if succeeded
+                 else f'图片未全部写回画布（{written}/{total} 已写回画布）')
+        outputs = _history_output_entries(retained, 'image')
+        record = {**prior, **receipt['agent_owner'], 'id': history_id, 'task_id': task_id,
+                  'result_node_id': task['result_node_id'], 'type': 'online-image',
+                  'status': 'succeeded' if succeeded else 'failed', 'error': error,
+                  'request_payload': task['request_payload'], 'route': task['route'],
+                  'idempotency_key': task['idempotency_key'], 'actual_provider_id': task['provider_id'],
+                  'actual_model': task['model'], 'completed_at': _app_main.now_ms(),
+                  'created_at': prior.get('created_at') or round((task.get('created_at') or time.time()) * 1000),
+                  'prompt': task['request_payload'].get('prompt') or '', 'download': None,
+                  'outputs': outputs,
+                  'submission_unknown': bool(outstanding), 'bound_image_poll': bool(outstanding),
+                  'failure': {'code': 'IMAGE_SUBMISSION_UNKNOWN' if outstanding else 'GENERATION_FAILED',
+                              'message': error} if error else None,
+                  'partial_generation': bool(error and (outputs or prior.get('outputs'))),
+                  'replay_safe': False, 'automatic_retry': False,
+                  'image_poll': {**receipt, 'slots': {**_image_slot_outcomes(slots), **outstanding}} if outstanding else None}
+
+        def commit_recovery():
+            store = _app_main.FIREFLY_PROJECT_STORE
+            with store._lock:
+                latest = store.open_project(project_id)['canvas']
+                durable = durable_project_image_task(latest, task_id, for_poll=True)
+                if (not durable or durable['status'] != task['status']
+                        or _agent_image_receipt(durable, latest) != receipt
+                        or not any(node.get('id') == task['result_node_id'] for node in latest['nodes'])):
+                    return latest, False
+                write = recovered_generation_writer(project_id, durable)
+                if write is None:
+                    return latest, False
+                live_row = next((row for row in latest.get('history') or []
+                                 if row.get('id') == history_id and row.get('task_id') == task_id), {})
+                if prior and not live_row:
+                    return latest, False
+                # A provider GET cannot grant permission to restore a deleted occurrence.
+                live_outputs = live_row.get('outputs') or []
+                existing_ids = {item.get('output_id') for item in live_outputs}
+                deleted_ids = {item.get('deleted_output_id') for item in live_row.get('deletedOutputTombstones') or []}
+                seen = existing_ids | (deleted_ids - {None})
+                fresh = [item for item in retained if item.get('output_id') not in seen]
+                final = {**record, 'outputs': [*live_outputs, *_history_output_entries(fresh, 'image')],
+                         'partial_generation': bool(error and (live_outputs or fresh))}
+                for field in ('deletedOutputTombstones', 'result_download_slots', 'download_generation'):
+                    if field in live_row:
+                        final[field] = live_row[field]
+                    else:
+                        final.pop(field, None)
+                if fresh:
+                    if pending and not outstanding:
+                        final.pop('image_poll')
+                    committed = write('complete_image_generation', project_id, task['result_node_id'], fresh,
+                                      final, task_id=task_id, require_pending=pending, append_recovered=not pending)
+                else:
+                    if not outstanding:
+                        final.pop('image_poll')
+                    committed = write('fail_image_generation', project_id, task['result_node_id'], task_id,
+                                      final, require_pending=pending)
+                store.flush(project_id)
+                return committed, True
+
+        if pending or retained or slots != receipt['slots']:
+            canvas, committed = await settle_with_readable_history(run_blocking_to_completion, commit_recovery)
+            if not committed:
+                return None
+            task = durable_project_image_task(canvas, task_id, for_poll=True)
+            await _retire_private_image_polls(project_id, receipt, set(receipt['slots']) - set(outstanding))
+            if not outstanding:
+                result_queue.discard(history_id)
+            await manager.broadcast_canvas_updated(project_id, int(canvas.get('updated_at') or _app_main.now_ms()))
+        snapshot = {**task, 'agent_settled': True, 'project_id': project_id,
+                    'result': durable_project_image_result(project_id, canvas, task)}
+        with CANVAS_TASK_LOCK:
+            if current and CANVAS_TASKS.get(task_id) is current:
+                current.pop('image_poll', None)
+                current.update(snapshot)
+        return snapshot
+    except ProjectNotFound:
+        return None
+    finally:
+        with CANVAS_TASK_LOCK:
+            _MANUAL_IMAGE_POLLS.discard(key)
+
+
 async def _recover_bound_image_once(project_id, task_id, task):
     if task.get('status') not in {'failed', 'timeout'}:
         return None
@@ -2326,6 +2552,10 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
     # #342：重查/恢复会下载上游成品、写入项目媒体并 complete/fail 任务（GET 改状态），
     # 属副作用 GET，要求显式同源头（Origin/Referer）。
     ensure_same_origin_request(request)
+    if task_id.startswith('agent_img_') and recover == 1:
+        snapshot = await recover_agent_image_slots(project_id, task_id, manual=True)
+        if snapshot is not None:
+            return _public_image_task(snapshot)
     result_queue = downloads(_app_main)
     queued_result = result_queue.find_task(project_id, task_id)
     poll_before_download = False
@@ -2339,9 +2569,10 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
                 snapshot = {**durable, 'result': durable_project_image_result(project_id, opened['canvas'], durable)}
                 recovered = await _maybe_recover_project_image_task(project_id, str(task_id), snapshot, recover)
                 return _public_image_task(recovered if recovered is not None else snapshot)
-            return {**durable, 'task_id': task_id, 'project_id': project_id,
-                    'status': queued_result.get('status'), 'download': result_queue.public(queued_result),
-                    'result': durable_project_image_result(project_id, opened['canvas'], durable)}
+            snapshot = {**durable, 'task_id': task_id, 'project_id': project_id,
+                        'status': queued_result.get('status'), 'download': result_queue.public(queued_result),
+                        'result': durable_project_image_result(project_id, opened['canvas'], durable)}
+            return _agent_image_public_snapshot(snapshot) if task_id.startswith('agent_img_') else snapshot
     with CANVAS_TASK_LOCK:
         current = copy.deepcopy(CANVAS_TASKS.get(str(task_id)) or {})
     if current:
@@ -2350,7 +2581,7 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
         current['task_id'] = str(task_id)
         if current.get('agent_settled') is False and current.get('status') in {'succeeded', 'failed', 'timeout', 'cancelled'}:
             # #454: the Agent journal still owns the final write and blocks undo.
-            return {**current, 'status': 'cleanup_pending', 'result': None}
+            return _agent_image_public_snapshot({**current, 'status': 'cleanup_pending', 'result': None})
         recovered = await _maybe_recover_project_image_task(project_id, str(task_id), current, recover)
         return _public_image_task(recovered if recovered is not None else current)
 
@@ -2362,6 +2593,10 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
         raise HTTPException(status_code=404, detail='项目生图任务不存在')
     canvas = opened.get('canvas') or {}
     receipt = _image_poll_receipt(canvas, str(task_id))
+    if durable['status'] == 'pending' and receipt and task_id.startswith('agent_img_'):
+        # This status read is passive; never start the browser worker for an Agent task.
+        return _public_image_task({**durable, 'project_id': project_id,
+                                   'result': durable_project_image_result(project_id, canvas, durable)})
     if durable['status'] == 'pending' and receipt:
         payload = ProjectImageGenerationRequest(**durable['request_payload'])
         snapshot = project_image_request(payload)
@@ -2390,7 +2625,8 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
     result = durable_project_image_result(project_id, canvas, durable)
     if durable.get('status') == 'cleanup_pending':
         # Do not cache a recovery that could not prove provenance; the sidecar may become readable again.
-        return {**durable, 'project_id': project_id, 'result': result}
+        snapshot = {**durable, 'project_id': project_id, 'result': result}
+        return _agent_image_public_snapshot(snapshot) if task_id.startswith('agent_img_') else snapshot
     with CANVAS_TASK_LOCK:
         CANVAS_TASKS[str(task_id)] = {
             **copy.deepcopy(durable),
