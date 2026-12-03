@@ -154,6 +154,33 @@ CHAT_PROPERTIES = {
 
 from app.services.agent_present import TOOL as PRESENT_TOOL
 
+_UPDATE_PROPERTIES = {
+    "title": {"type": "string", "description": "新标题"},
+    "text": {"type": "string", "description": "新正文"},
+    "prompt": {"type": "string", "description": "新提示词"},
+    "x": {"type": "number", "description": "画布 X 坐标"},
+    "y": {"type": "number", "description": "画布 Y 坐标"},
+    "w": {"type": "number", "description": "节点宽度"},
+    "h": {"type": "number", "description": "节点高度"},
+    "runSettings": {"type": "object", "properties": RUN_SETTINGS_PROPERTIES, "additionalProperties": False},
+}
+_UPDATE_NODE_ID = {"type": "string", "minLength": 1}
+_UPDATE_BATCH_SCHEMA = {
+    "type": "object", "properties": {
+        "updates": {"type": "array", "minItems": 1, "maxItems": 200, "items": {
+            "type": "object", "properties": {"node_id": _UPDATE_NODE_ID, **_UPDATE_PROPERTIES},
+            "required": ["node_id"], "minProperties": 2, "additionalProperties": False,
+        }},
+        "group_id": _UPDATE_NODE_ID,
+        "patch": {"type": "object", "properties": _UPDATE_PROPERTIES,
+                  "minProperties": 1, "additionalProperties": False},
+    }, "required": [], "additionalProperties": False,
+    "oneOf": [
+        {"required": ["updates"], "not": {"anyOf": [{"required": ["group_id"]}, {"required": ["patch"]}]}},
+        {"required": ["group_id", "patch"], "not": {"required": ["updates"]}},
+    ],
+}
+
 TOOLS = [
     PRESENT_TOOL,
     {"name": "chat.history", "description": "只读当前项目 Agent 对话：node 返回最近用户/助手纯文本消息（seq 升序），canvas 返回按最近消息倒序的会话摘要，包含 retired 节点；不启动/切换宿主，不读工具内部。范围、截断与 IDs 见 ADR 0022。", "inputSchema": {
@@ -183,17 +210,11 @@ TOOLS = [
     {"name": "canvas.get_node", "description": "获取单个节点详情", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     {"name": "canvas.create_node", "description": "建立单个节点，或用 nodes 一次建立 1–50 个节点（与顶层 type 二选一）。可设尺寸、生图设置、参考图和组框；组内按服务端布局放置，其他节点沿用 x/y 或自动落位。节点 ID 由服务端分配。批内 key 只用于本次引用尚无媒体的节点，建立普通输入连线；真实参考图可指定角色和启用状态。一次提交、一次撤销，不触发生成；写入受保护组框须确认。", "inputSchema": _CREATE_SCHEMA},
     # Public schema stays flat; legacy MCP `updates` compatibility must still use the same whitelist.
-    {"name": "canvas.update_node", "description": "更新节点属性并返回 prev；未被人工接管或锁定的自有节点可直接修改，其他节点须逐次确认，autonomous 也不豁免；批准绑定当时内容和本次 patch，runSettings 只合并指定的生图字段", "inputSchema": {"type": "object", "properties": {
-        "node_id": {"type": "string"},
-        "title": {"type": "string", "description": "新标题"},
-        "text": {"type": "string", "description": "新正文"},
-        "prompt": {"type": "string", "description": "新提示词"},
-        "x": {"type": "number", "description": "画布 X 坐标"},
-        "y": {"type": "number", "description": "画布 Y 坐标"},
-        "w": {"type": "number", "description": "节点宽度"},
-        "h": {"type": "number", "description": "节点高度"},
-        "runSettings": {"type": "object", "properties": RUN_SETTINGS_PROPERTIES, "additionalProperties": False},
-    }, "required": ["node_id"], "additionalProperties": False}},
+    {"name": "canvas.update_node", "description": "更新单个节点属性并返回 prev；多个节点用 canvas.update_nodes。未被人工接管或锁定的自有节点可直接修改，其他节点须逐次确认，autonomous 也不豁免；批准绑定当时内容和本次 patch，runSettings 只合并指定的生图字段", "inputSchema": {
+        "type": "object", "properties": {"node_id": {"type": "string"}, **_UPDATE_PROPERTIES},
+        "required": ["node_id"], "additionalProperties": False,
+    }},
+    {"name": "canvas.update_nodes", "description": "一次修改 1–200 个节点，提供 updates 或 group_id + patch（二选一，仅组框直接成员）。不得重复节点或传空补丁；全部校验后一次提交，逐项返回 prev，可一次撤销。只要涉及受保护节点或正文/提示词实际改动，整批只确认一次，所有档位均不豁免；任一目标变化时旧批准失效。不触发生成。", "inputSchema": _UPDATE_BATCH_SCHEMA},
     {"name": "canvas.delete_node", "description": "删除节点（按档位确认；本轮自建且未被用户改动的节点可直接清理）", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     # #356 D12：connect 统一平铺 from_node/to_node/kind；旧 edge 对象 handler 兼容一版。
     {"name": "canvas.connect", "description": "创建节点连线（平铺 from_node/to_node，kind 可选缺省 flow；连线 id 服务端铸造。旧 edge 对象参数已弃用，下个版本移除）", "inputSchema": {"type": "object", "properties": {
@@ -286,7 +307,7 @@ WRITE_TOOLS = frozenset({
     "canvas.attach_refs", "canvas.batch_edit", "canvas.batch_prompt_edit", "canvas.connect", "canvas.create_node",
     "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_erase",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_rotate", "canvas.place_media",
-    "canvas.set_ref_order", "canvas.update_node",
+    "canvas.set_ref_order", "canvas.update_node", "canvas.update_nodes",
     "generate.trigger", "generate.retry", "media.delete", "media.upload", "plan.apply",
 })
 
@@ -296,7 +317,7 @@ _EXTERNAL_MCP_TURN_NOTE = (
     "同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。"
 )
 _CONFIRMATION_RECEIPT_TOOLS = frozenset({
-    "canvas.create_node", "canvas.update_node", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
+    "canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.batch_edit",
     "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "plan.apply",
 })

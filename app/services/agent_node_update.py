@@ -1,14 +1,63 @@
-"""Immutable request binding for generic Agent node updates (#486)."""
+"""Patch semantics and immutable binding for Agent node updates."""
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 
 from app.constants import NODE_TYPE_AGENT
-from app.services import agent_layout
+from app.services import agent_image_settings, agent_layout
 from app.services.agent_errors import agent_error
 from app.services.agent_confirmation import Origin, validate_pending
 from app.services.agent_ops_context import AgentOpsContext, current_agent_ops_context
 from app.services.agent_ops_delta import _equal
+from app.services.agent_tools_manifest import UPDATABLE_NODE_FIELDS
+
+
+def prepare_update_patch(updates, *, allowed_fields=UPDATABLE_NODE_FIELDS, strict=False):
+    updates = deepcopy(updates)
+    if not isinstance(updates, dict):
+        raise agent_error(400, "INVALID_ARGUMENT", "updates must be an object",
+                          "canvas.update_node 的 updates 需是 {字段: 值} 对象。")
+    illegal = sorted(str(key) for key in updates if key not in allowed_fields)
+    if illegal:
+        writable = "/".join(sorted(allowed_fields)) if strict else "title/text/prompt/x/y/w/h/status/runSettings"
+        raise agent_error(
+            400, "INVALID_ARGUMENT",
+            "update_node 字段白名单外的键被拒: " + ",".join(illegal),
+            f"只可改 {writable}；先调用 canvas.get_node 查看当前字段。",
+            details={"rejected_keys": illegal})
+    for key in ("x", "y", "w", "h"):
+        if key in updates and (isinstance(updates[key], bool) or not isinstance(updates[key], (int, float))):
+            raise agent_error(400, "INVALID_ARGUMENT", f"{key} must be a number",
+                              f"{key} 需是数字；重新传入。")
+    if strict:
+        # Legacy callers keep their original type tolerance; new batches follow the typed schema.
+        for key in ("x", "y", "w", "h"):
+            value = updates.get(key)
+            if isinstance(value, float) and not math.isfinite(value):
+                raise agent_error(400, "INVALID_ARGUMENT", f"{key} must be a finite number")
+        for key in ("title", "text", "prompt", "status"):
+            if key in updates and not isinstance(updates[key], str):
+                raise agent_error(400, "INVALID_ARGUMENT", f"{key} must be a string")
+    run_patch = agent_image_settings.validate_patch(updates["runSettings"]) if "runSettings" in updates else None
+    if strict and (not updates or (updates.keys() == {"runSettings"} and not run_patch)):
+        raise agent_error(400, "INVALID_ARGUMENT", "Node patch cannot be empty")
+    return updates, run_patch
+
+
+def materialize_update_patch(before, updates, run_patch):
+    fields = {key: value for key, value in updates.items() if key != "runSettings"}
+    prev = {key: before.get(key) for key in fields}
+    if run_patch is not None:
+        stored = before.get("runSettings")
+        if stored is not None and not isinstance(stored, dict):
+            raise agent_image_settings.invalid("Saved runSettings is not an object")
+        merged, prev["runSettings"] = agent_image_settings.merge_patch(stored or {}, run_patch)
+        if not _equal(stored or {}, merged):
+            fields["runSettings"] = merged
+    return {key: value for key, value in fields.items()
+            if key not in before or not _equal(before[key], value)}, prev
 
 
 def _update_json(value):
@@ -17,6 +66,23 @@ def _update_json(value):
 
 def _update_sha(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def has_update_actor(canvas, actor):
+    return any(isinstance(node, dict) and node.get("id") == actor and node.get("type") == NODE_TYPE_AGENT
+               for node in canvas.get("nodes", []))
+
+
+def bind_update_context(project_id, tool, canvas):
+    context = current_agent_ops_context()
+    if not (context and context.project_id == project_id and context.agent_node_id and context.tool == tool):
+        raise agent_error(400, "INVALID_ARGUMENT", "Matching Agent context is required to update a node")
+    if not has_update_actor(canvas, context.agent_node_id):
+        raise agent_error(404, "NODE_NOT_FOUND", "Updating Agent node does not exist",
+                          details={"node_id": context.agent_node_id})
+    from app.services.agent_host import agent_host_manager as host
+    session = host.conversation_session(project_id, context.agent_node_id)
+    return context, Origin.capture(session, context.turn_id) if session else None
 
 
 @dataclass(frozen=True)
@@ -30,20 +96,8 @@ class BoundNodeUpdate:
 
     @classmethod
     def capture(cls, project_id, node_id, before, patch, canvas):
-        context = current_agent_ops_context()
-        if not (context and context.project_id == project_id and context.agent_node_id
-                and context.tool == "canvas.update_node"):
-            raise agent_error(400, "INVALID_ARGUMENT", "Matching Agent context is required to update a node")
-        if not any(node.get("id") == context.agent_node_id and node.get("type") == NODE_TYPE_AGENT
-                   for node in canvas.get("nodes", [])):
-            raise agent_error(404, "NODE_NOT_FOUND", "Updating Agent node does not exist",
-                              details={"node_id": context.agent_node_id})
-        changed = {key: value for key, value in patch.items()
-                   if key not in before or not _equal(before[key], value)}
-        from app.services.agent_host import agent_host_manager as host
-        session = host.conversation_session(project_id, context.agent_node_id)
-        origin = Origin.capture(session, context.turn_id) if session else None
-        return cls(project_id, node_id, context, _update_json(before), _update_json(changed), origin)
+        context, origin = bind_update_context(project_id, "canvas.update_node", canvas)
+        return cls(project_id, node_id, context, _update_json(before), _update_json(patch), origin)
 
     @property
     def patch(self):
@@ -56,9 +110,8 @@ class BoundNodeUpdate:
 
     def verify(self, canvas):
         target = next((node for node in canvas.get("nodes", []) if node.get("id") == self.node_id), None)
-        actor_exists = any(node.get("id") == self.context.agent_node_id and node.get("type") == NODE_TYPE_AGENT
-                           for node in canvas.get("nodes", []))
-        if (current_agent_ops_context() is not self.context or not actor_exists or target is None
+        if (current_agent_ops_context() is not self.context or not has_update_actor(canvas, self.context.agent_node_id)
+                or target is None
                 or _update_sha(_update_json(target)) != _update_sha(self._before_json)
                 or (self._origin is not None and not self._origin.valid())):
             raise agent_error(409, "CONFIRM_STALE", "Bound node update inputs changed",

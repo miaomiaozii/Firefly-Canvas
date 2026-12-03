@@ -202,7 +202,7 @@ class McpProtocolTests(McpTestBase):
         self.assertNotIn("canvas.get_selection", names)
         for expected in (
             "canvas.list_nodes", "canvas.get_node", "canvas.create_node",
-            "canvas.update_node", "canvas.delete_node", "canvas.connect", "canvas.search_projects",
+            "canvas.update_node", "canvas.update_nodes", "canvas.delete_node", "canvas.connect", "canvas.search_projects",
             "canvas.disconnect", "canvas.view", "canvas.view_media", "canvas.edit_crop", "canvas.batch_edit", "canvas.edit_rotate", "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase",
             "generate.trigger", "generate.status", "generate.wait", "generate.preflight",
             "generate.request_batch", "generate.batch_status", "generate.stop_batch", "media.upload", "media.list", "media.delete",

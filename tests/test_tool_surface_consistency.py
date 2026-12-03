@@ -74,7 +74,7 @@ class SourceSameOriginTests(unittest.TestCase):
 
     def test_confirmation_descriptions_do_not_expire_approvals(self):
         descriptions = {tool['name']: tool['description'] for tool in agent_tools_manifest.TOOLS}
-        for name in ('canvas.update_node', 'canvas.delete_node', 'canvas.disconnect', 'canvas.edit_crop',
+        for name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.delete_node', 'canvas.disconnect', 'canvas.edit_crop',
                      'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
                      'canvas.edit_erase', 'canvas.batch_edit', 'generate.trigger',
                      'generate.retry', 'generate.request_batch', 'media.delete'):
@@ -113,6 +113,18 @@ class SourceSameOriginTests(unittest.TestCase):
         # #450: publish all supported updates except status, which stays off the tool surface.
         public_fields = agent_tools_manifest.UPDATABLE_NODE_FIELDS - {"status"}
         self.assertEqual(set(schema["properties"]), public_fields | {"node_id"})
+
+    def test_batch_update_schema_matches_public_update_fields(self):
+        schema = next(tool["inputSchema"] for tool in agent_tools_manifest.TOOLS
+                      if tool["name"] == "canvas.update_nodes")
+        fields = agent_tools_manifest.UPDATABLE_NODE_FIELDS - {"status"}
+        updates = schema["properties"]["updates"]
+        patch = schema["properties"]["patch"]
+        self.assertEqual(set(updates["items"]["properties"]), fields | {"node_id"})
+        self.assertEqual(set(patch["properties"]), fields)
+        self.assertEqual((updates["minItems"], updates["maxItems"]), (1, 200))
+        self.assertEqual({tuple(choice["required"]) for choice in schema["oneOf"]},
+                         {("updates",), ("group_id", "patch")})
 
     def test_media_ref_schemas(self):
         schemas = {tool["name"]: tool["inputSchema"] for tool in agent_tools_manifest.TOOLS}
@@ -809,6 +821,10 @@ class DualPathEquivalenceTests(unittest.TestCase):
             "canvas.get_node": pair("canvas.get_node", {"node_id": "prompt-1"}, "GET", "/canvas/nodes/prompt-1"),
             "canvas.create_node": pair("canvas.create_node", {"type": "smart-prompt", "title": "New"}, "POST", "/canvas/nodes", {"node": {"type": "smart-prompt", "title": "New"}}),
             "canvas.update_node": gated("canvas.update_node", {"node_id": "prompt-1", "title": "NT", "text": "NX", "x": -32.5, "y": 48, "w": 360, "h": 260}, "PATCH", "/canvas/nodes/prompt-1", {"title": "NT", "text": "NX", "x": -32.5, "y": 48, "w": 360, "h": 260}),
+            "canvas.update_nodes": gated("canvas.update_nodes", {"updates": [
+                {"node_id": "prompt-1", "title": "NT", "text": "NX"},
+                {"node_id": "image-1", "x": -32.5, "y": 48},
+            ]}, "POST", "/canvas/update_nodes"),
             "canvas.delete_node": gated("canvas.delete_node", {"node_id": "image-1"}, "DELETE", "/canvas/nodes/image-1"),
             "canvas.connect": pair("canvas.connect", {"from_node": "prompt-1", "to_node": "image-1", "kind": "input"}, "POST", "/canvas/edges", {"edge": {"from": "prompt-1", "to": "image-1", "kind": "input"}}),
             "canvas.disconnect": gated("canvas.disconnect", {"from_node": "prompt-1", "to_node": "image-1"}, "DELETE", "/canvas/edges/prompt-1/image-1"),

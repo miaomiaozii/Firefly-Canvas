@@ -90,6 +90,12 @@ wire('canvas.update_node', 'sparse geometry patch ignores undeclared and undefin
     node_id: NODE, x: 0, title: undefined, status: 'hidden-field', type: 'smart-agent',
     agent_node_id: 'spoofed-actor', updates: { prompt: 'legacy wrapper' }, items: [PEER],
 }, 'PATCH', updatePath, { query: ACTOR_QUERY, body: { x: 0 } });
+post('canvas.update_nodes', '/canvas/update_nodes', {
+    updates: [{ node_id: NODE, ...patch }, { node_id: PEER, title: 'Another card' }],
+}, ACTOR_QUERY, 'ordered patches');
+post('canvas.update_nodes', '/canvas/update_nodes', {
+    group_id: GROUP, patch: { title: 'Group item', runSettings: { count: 3 } },
+}, ACTOR_QUERY, 'group patch');
 wire('canvas.delete_node', 'selector in path and actor in query', { node_id: NODE }, 'DELETE', updatePath, { query: ACTOR_QUERY });
 wire('canvas.connect', 'selectors renamed inside edge envelope', { from_node: NODE, to_node: PEER, kind: 'input' },
     'POST', '/canvas/edges', { query: ACTOR_QUERY, body: { edge: { from: NODE, to: PEER, kind: 'input' } } });

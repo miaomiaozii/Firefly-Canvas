@@ -201,6 +201,9 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
         return textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes/${params.node_id}${gateQuery()}`, "PATCH", updates));
     },
 
+    "canvas.update_nodes": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/update_nodes${gateQuery()}`, "POST", params)),
+
     "canvas.delete_node": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes/${params.node_id}${gateQuery()}`, "DELETE")),
 

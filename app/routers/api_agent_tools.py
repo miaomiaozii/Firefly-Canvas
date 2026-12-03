@@ -88,7 +88,7 @@ _MEDIA_LIFECYCLE = contextvars.ContextVar("media_lifecycle", default=None)
 _LIFETIME_TASKS = set()
 _LIFETIME_STOPPING = weakref.WeakSet()
 _LIFETIME_LOCK = threading.RLock()
-_JOURNALED_TOOLS = frozenset({"canvas.create_node", "canvas.update_node", "canvas.delete_node",
+_JOURNALED_TOOLS = frozenset({"canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node",
                               "canvas.connect", "canvas.disconnect", "canvas.place_media",
                               "canvas.attach_refs", "canvas.set_ref_order", "canvas.batch_prompt_edit", "plan.apply", *LAYOUT_TOOLS})
 
@@ -659,6 +659,16 @@ async def update_node(project_id: str, node_id: str, request: Request, x_agent_p
     body = await request.json()
     return await _rest_agent_call(request, project_id, "canvas.update_node", {"node_id": node_id, "updates": body},
                                   lambda: update_node_core(project_id, node_id, body))
+
+
+@router.post("/update_nodes", dependencies=_AGENT_WRITE)
+@resumable
+async def update_nodes_http(project_id: str, request: Request):
+    from app.services.agent_node_batches import update_nodes_core
+
+    args = await request.json()
+    return await _rest_agent_call(request, project_id, "canvas.update_nodes", args,
+                                  lambda: update_nodes_core(project_id, args))
 
 
 @router.delete("/nodes/{node_id}", dependencies=_AGENT_WRITE)
@@ -1459,57 +1469,15 @@ async def _edit_agent_references(project_id, target, edit):
 
 async def update_node_core(project_id: str, node_id: str, updates: dict) -> dict:
     """Update an existing node's properties (`updates` is a flat field dict)."""
-    from copy import deepcopy
-    from app.services.agent_node_update import BoundNodeUpdate
+    from app.services.agent_node_update import BoundNodeUpdate, materialize_update_patch, prepare_update_patch
 
-    updates = deepcopy(updates)
-    if not isinstance(updates, dict):
-        raise agent_error(400, "INVALID_ARGUMENT", "updates must be an object",
-                          "canvas.update_node 的 updates 需是 {字段: 值} 对象。")
-    # Manifest is the authority; neither transport may grant hidden-field writes.
-    illegal = sorted(k for k in updates if k not in _UPDATABLE_NODE_FIELDS)
-    if illegal:
-        raise agent_error(
-            400, "INVALID_ARGUMENT",
-            "update_node 字段白名单外的键被拒: " + ",".join(illegal),
-            "只可改 title/text/prompt/x/y/w/h/status/runSettings；先调用 canvas.get_node 查看当前字段。",
-            details={"rejected_keys": illegal})
-    for key in ("x", "y", "w", "h"):
-        if key in updates and (isinstance(updates[key], bool) or not isinstance(updates[key], (int, float))):
-            raise agent_error(400, "INVALID_ARGUMENT", f"{key} must be a number",
-                              f"{key} 需是数字；重新传入。")
-    run_patch = agent_image_settings.validate_patch(updates["runSettings"]) if "runSettings" in updates else None
+    updates, run_patch = prepare_update_patch(updates, allowed_fields=_UPDATABLE_NODE_FIELDS)
     _validate_project(project_id)
     updated_at = _app_main.now_ms()
-    result = {"success": True, "node_id": node_id}
-
-    def build(canvas):
-        target_node = _snapshot_node(canvas, node_id)
-        # Session-frame membership is maintained only by the placement chain.
-        if "items" in updates and target_node.get("type") == "smart-group" and target_node.get("chatFrame") is True:
-            raise agent_error(400, "INVALID_ARGUMENT",
-                              "会话框 items 由服务端落位链维护，canvas.update_node 不可覆写",
-                              "会话框成员由服务端维护；不要改 items，用 canvas.create_node 在会话框内建节点。")
-        from app.services.agent_ops_delta import _equal
-        fields = {key: value for key, value in updates.items() if key != "runSettings"}
-        prev = {key: target_node.get(key) for key in fields}
-        if run_patch is not None:
-            stored = target_node.get("runSettings")
-            if stored is not None and not isinstance(stored, dict):
-                raise agent_image_settings.invalid("Saved runSettings is not an object")
-            merged, prev["runSettings"] = agent_image_settings.merge_patch(stored or {}, run_patch)
-            if not _equal(stored or {}, merged):
-                fields["runSettings"] = merged
-        result["prev"] = prev
-        if all(key in target_node and _equal(target_node[key], value) for key, value in fields.items()):
-            return []
-        return [{"op": "upsert_node", "node": {**target_node, **fields, "updated_at": updated_at}}]
-
     snapshot = _app_main.FIREFLY_PROJECT_STORE.canvas(project_id)
-    mutations = build(snapshot)
     target = _snapshot_node(snapshot, node_id)
-    patch = {key: mutations[0]["node"][key] for key in updates
-             if key in mutations[0]["node"]} if mutations else {}
+    patch, prev = materialize_update_patch(target, updates, run_patch)
+    result = {"success": True, "node_id": node_id, "prev": prev}
     bound = BoundNodeUpdate.capture(project_id, node_id, target, patch, snapshot)
     if not bound.patch:
         return _op_result(result)
