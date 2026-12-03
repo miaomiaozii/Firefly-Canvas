@@ -60,18 +60,36 @@
         return '';
     }
 
-    function collectionConflict(){
+    function collectionConflict(field=''){
         const error = new Error('媒体或成员集合身份不明确，合并冲突；已保留本地更改，请确认冲突后重试保存');
         error.name = 'CanvasCollectionConflict';
+        if(field) error.field = field;
         return error;
     }
 
-    function mergeKeyedArray(base, local, remote){
+    function hasNodeCollectionIdentity(field){
+        return field === 'failedGenerationTasks' || field === 'deletedOutputTombstones' || field === 'deletedInputTombstones';
+    }
+
+    function nodeCollectionKey(item, collections, field){
+        const hasId = key => typeof item?.[key] === 'string' && item[key].trim() !== '';
+        if(!isObject(item)) return '';
+        if(field === 'failedGenerationTasks') return hasId('taskId') ? `taskId:${item.taskId}` : '';
+        if(hasId('deletion_id')) return `deletion_id:${item.deletion_id}`;
+        if(hasId('deleted_output_id')) return `deleted_output_id:${item.deleted_output_id}`;
+        // #588: a legacy asset ID identifies a deletion only when each version has at most one occurrence.
+        if(hasId('deleted_asset_id') && collections.every(items => items.filter(row => row?.deleted_asset_id === item.deleted_asset_id).length <= 1)){
+            return `deleted_asset_id:${item.deleted_asset_id}`;
+        }
+        return '';
+    }
+
+    function mergeKeyedArray(base, local, remote, identityField=''){
         const collections = [base || [], local || [], remote || []];
-        const keyFor = item => itemKey(item, collections);
+        const keyFor = identityField ? item => nodeCollectionKey(item, collections, identityField) : item => itemKey(item, collections);
         for(const items of collections){
             const keys = items.map(keyFor);
-            if(keys.includes('') || new Set(keys).size !== keys.length) throw collectionConflict();
+            if(keys.includes('') || new Set(keys).size !== keys.length) throw collectionConflict(identityField);
         }
         const baseItems = new Map((base || []).map(item => [keyFor(item), item]));
         const localItems = new Map((local || []).map(item => [keyFor(item), item]));
@@ -144,7 +162,13 @@
         // followed by a 409/no-op on an old anonymous media collection).
         if(equal(local, remote)) return clone(local);
         if(equal(local, base)) return clone(remote);
-        if(equal(remote, base) || remote === undefined) return clone(local);
+        if(equal(remote, base)) return clone(local);
+        if(hasNodeCollectionIdentity(field)){
+            // Restore removes the last tombstone field; absence is an empty collection, not a wholesale replacement.
+            if(![base, local, remote].every(value => value === undefined || Array.isArray(value))) throw collectionConflict(field);
+            return mergeKeyedArray(base, local, remote, field);
+        }
+        if(remote === undefined) return clone(local);
         if(Array.isArray(local)){
             if((keyedArray(local) && keyedArray(remote || []) && keyedArray(base || []))
                 || (['items','inputNodeIds'].includes(field) && scalarArray(local) && scalarArray(remote || []) && scalarArray(base || []))){
@@ -162,7 +186,15 @@
         const keys = new Set([...Object.keys(baseObject), ...Object.keys(local)]);
         keys.forEach(key => {
             if(!Object.prototype.hasOwnProperty.call(local, key)){
-                if(Object.prototype.hasOwnProperty.call(baseObject, key)) delete result[key];
+                if(!Object.prototype.hasOwnProperty.call(baseObject, key)) return;
+                if(hasNodeCollectionIdentity(key)){
+                    const remaining = mergeThreeWay(baseObject[key], undefined, remote[key], key);
+                    if(remaining?.length){
+                        result[key] = remaining;
+                        return;
+                    }
+                }
+                delete result[key];
                 return;
             }
             result[key] = mergeThreeWay(baseObject[key], local[key], remote[key], key);
@@ -316,7 +348,13 @@
                 const base = parse(baseline?.nodes?.[id], undefined);
                 const remote = working.nodes.find(node => String(node.id) === id);
                 if(base !== undefined && remote === undefined) continue;
-                const node = mergeThreeWay(base, mutation.node, remote);
+                let node;
+                try {
+                    node = mergeThreeWay(base, mutation.node, remote);
+                } catch(error){
+                    if(error?.name === 'CanvasCollectionConflict' && error.field) error.nodeId = id;
+                    throw error;
+                }
                 if(equal(node, remote)) continue;
                 nextMutation = {op:'upsert_node', node};
             } else if(mutation.op === 'remove_node'){

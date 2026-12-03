@@ -7702,6 +7702,21 @@ function observeSmartCanvasPending(){
     state.journal.record(state.observed, current);
     state.observed = current;
 }
+function smartCanvasSaveConflictMessage(conflict){
+    const path = conflict?.path;
+    const nodeId = conflict?.nodeId || (path?.length === 3 && path[0] === 'nodes' ? path[1]?.id : '');
+    const field = conflict?.field || path?.[2];
+    const label = {
+        failedGenerationTasks:'smart.conflictFailedGenerationTasks',
+        deletedOutputTombstones:'smart.conflictDeletedOutputs',
+        deletedInputTombstones:'smart.conflictDeletedInputs',
+    };
+    if(conflict?.name === 'CanvasCollectionConflict' && nodeId && Object.hasOwn(label, field)){
+        const node = canvasState.nodes.find(item => item.id === nodeId);
+        return trf('smart.nodeCollectionConflict', {node:node?.title || nodeId, field:tr(label[field])});
+    }
+    return conflict?.message;
+}
 function replaySmartCanvasPending(){
     const state = smartCanvasPendingState();
     const result = state.journal.replay(canvas);
@@ -7712,7 +7727,7 @@ function replaySmartCanvasPending(){
     const {connections, ...content} = result.canvas;
     canvas = {...hydrateProjectMediaReferences(content), connections:(connections || []).map(edge => isManagedAgentReference(edge) ? edge : hydrateProjectMediaReferences(edge))};
     canvasState.nodes = canvas.nodes;
-    if(result.conflicts.length) toast(result.conflicts[0].message);
+    if(result.conflicts.length) toast(smartCanvasSaveConflictMessage(result.conflicts[0]));
     return result;
 }
 function settleSmartCanvasPendingView(){
@@ -7750,6 +7765,7 @@ function freezeSmartCanvasSave(storageCanvas){
     if(state.conflicts?.length){
         const error = new Error(state.conflicts[0].message);
         error.name = 'CanvasCollectionConflict';
+        error.path = state.conflicts[0].path;
         throw error;
     }
     return {state, checkpoint:state.journal.checkpoint(), baseline:smartCanvasDataClone(persistedCoreSnapshot),
@@ -8100,7 +8116,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
             }
         } catch(e) {
             setProjectSaveState('error', tr('smart.projectSaveFailed'));
-            toast(e?.message || tr('smart.toastSaveFail'));
+            toast(smartCanvasSaveConflictMessage(e) || tr('smart.toastSaveFail'));
             markContentDirty();
         } finally {
             canvasSyncInFlight = false;
