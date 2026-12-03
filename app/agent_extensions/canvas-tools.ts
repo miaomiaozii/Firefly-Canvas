@@ -138,6 +138,8 @@ async function readChat(tool: string, params: any) {
 // Use the public schema as the patch allowlist even when callers bypass tool validation.
 const UPDATE_NODE_FIELDS = Object.keys(CANVAS_TOOL_DEFS.find(def => def.name === "canvas.update_node")!.parameters.properties)
     .filter(key => key !== "node_id");
+const CREATE_NODE_FIELDS = Object.keys(CANVAS_TOOL_DEFS.find(def => def.name === "canvas.create_node")!.parameters.properties)
+    .filter(key => key !== "nodes");
 
 const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any>> = {
     "agent.present": async (_toolCallId, params) =>
@@ -179,14 +181,12 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes/${params.node_id}`, "GET")),
 
     "canvas.create_node": async (_toolCallId, params) => {
-        // #356 D11：只发显式字段；id 与缺位落位归服务端（agent_node_id 透传启用 frame 网格）。
-        const node: any = { type: params.type };
-        if (params.title !== undefined) node.title = params.title;
-        if (params.x !== undefined) node.x = params.x;
-        if (params.y !== undefined) node.y = params.y;
-        if (params.text !== undefined) node.text = params.text;
-        if (params.prompt !== undefined) node.prompt = params.prompt;
-        const body: any = { node };
+        // Keep the legacy envelope for one node; send batch arguments intact for server validation.
+        const body: any = Object.hasOwn(params, "nodes") ? { ...params } : {
+            node: Object.fromEntries(CREATE_NODE_FIELDS
+                .filter(key => Object.hasOwn(params, key) && params[key] !== undefined)
+                .map(key => [key, params[key]])),
+        };
         if (NODE_ID) body.agent_node_id = NODE_ID;
         return textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/nodes`, "POST", body));
     },

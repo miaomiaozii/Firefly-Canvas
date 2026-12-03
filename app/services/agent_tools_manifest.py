@@ -92,6 +92,42 @@ LAYOUT_SCHEMAS = {
 }
 LAYOUT_TOOLS = frozenset(LAYOUT_SCHEMAS)
 
+NODE_CREATE_EXTRAS = frozenset({"w", "h", "runSettings", "refs", "group_id", "nodes", "key"})
+
+
+def _reference_items(source):
+    return {"type": "array", "items": _layout_schema(
+        ["source"], source=source,
+        role={**PARAM_REF_ROLE, "default": "general", "description": "参考图角色，省略时为 general"},
+        enabled={"type": "boolean", "description": "是否启用该参考图（可选）"},
+    )}
+
+
+def _exclusive_schemas(*branches):
+    # Keep root properties visible to tool clients; each closed branch enforces its own shape.
+    return {"type": "object", "properties": {
+        key: value for branch in branches for key, value in branch["properties"].items()
+    }, "required": [], "additionalProperties": False, "oneOf": list(branches)}
+
+
+_BATCH_KEY_SOURCE = _layout_schema(["key"], key=_LAYOUT_ID)
+_BATCH_REF = {
+    "oneOf": [_reference_items(PARAM_REF_SOURCE)["items"], _layout_schema(["source"], source=_BATCH_KEY_SOURCE)]
+}
+_CREATE_FIELDS = {
+    "type": {"type": "string", "description": "节点类型：smart-prompt/smart-image/smart-video/smart-agent"},
+    "title": {"type": "string"}, "text": {"type": "string"}, "prompt": {"type": "string"},
+    "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
+    "runSettings": {"type": "object", "properties": RUN_SETTINGS_PROPERTIES, "additionalProperties": False},
+    "refs": _reference_items(PARAM_REF_SOURCE),
+    "group_id": _LAYOUT_ID,
+}
+_CREATE_SCHEMA = _exclusive_schemas(
+    _layout_schema(["type"], **_CREATE_FIELDS),
+    _layout_schema(["nodes"], nodes={"type": "array", "minItems": 1, "maxItems": 50, "items":
+        _layout_schema(["type"], **{**_CREATE_FIELDS, "refs": {"type": "array", "items": _BATCH_REF}, "key": _LAYOUT_ID})}),
+)
+
 _LAYOUT_DESCRIPTIONS = {
     "canvas.group_create": "新建显式排版框；组员及其连线保持独立。同标题、同 Agent 的排版框复用（不增加成员）；不转换旧分组，不收已入组节点，不允许嵌套。anchor 默认 auto（画布右侧）；也可指定 right_of_selection 或 {x,y}。默认跳过受保护节点。",
     "canvas.group_arrange": "按 grid（最多三列）、row 或 column 排列新建排版框的自有组员。sort_by 默认 current（先上后下、先左后右）；受保护组员原地保留，旧分组和会话框不支持。",
@@ -145,16 +181,7 @@ TOOLS = [
         "fields": {"type": "array", "items": {"type": "string", "enum": ["summary", "prompt", "refs", "run"]}, "description": "返回块：省略=全部；[]=仅 summary；summary 始终返回"},
     }, "required": [], "additionalProperties": False}},
     {"name": "canvas.get_node", "description": "获取单个节点详情", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
-    # #356 D11：平铺形状；x/y 缺省=服务端 frame 自动布局；id 服务端铸造。#355 将在
-    # 此条目收紧 properties（字段白名单）。
-    {"name": "canvas.create_node", "description": "创建节点：type 必填（smart-prompt/smart-image/smart-video/smart-agent）；title/text/prompt 可选；x/y 省略时由服务端按发起 agent 的会话 frame 网格自动落位，显式给值则尊重；节点 id 一律服务端铸造。", "inputSchema": {"type": "object", "properties": {
-        "type": {"type": "string", "description": "节点类型：smart-prompt/smart-image/smart-video/smart-agent"},
-        "title": {"type": "string", "description": "节点标题"},
-        "x": {"type": "number", "description": "X 位置（省略=服务端自动落位）"},
-        "y": {"type": "number", "description": "Y 位置（省略=服务端自动落位）"},
-        "text": {"type": "string", "description": "正文（prompt 类节点）"},
-        "prompt": {"type": "string", "description": "提示词（image/video 节点）"},
-    }, "required": ["type"], "additionalProperties": False}},
+    {"name": "canvas.create_node", "description": "建立单个节点，或用 nodes 一次建立 1–50 个节点（与顶层 type 二选一）。可设尺寸、生图设置、参考图和组框；组内按服务端布局放置，其他节点沿用 x/y 或自动落位。节点 ID 由服务端分配。批内 key 只用于本次引用尚无媒体的节点，建立普通输入连线；真实参考图可指定角色和启用状态。一次提交、一次撤销，不触发生成；写入受保护组框须确认。", "inputSchema": _CREATE_SCHEMA},
     # Public schema stays flat; legacy MCP `updates` compatibility must still use the same whitelist.
     {"name": "canvas.update_node", "description": "更新节点属性并返回 prev；未被人工接管或锁定的自有节点可直接修改，其他节点须逐次确认，autonomous 也不豁免；批准绑定当时内容和本次 patch，runSettings 只合并指定的生图字段", "inputSchema": {"type": "object", "properties": {
         "node_id": {"type": "string"},
@@ -186,13 +213,7 @@ TOOLS = [
     {"name": "canvas.attach_refs", "description": "为目标节点挂参考图。replace 只替换 Agent 标记的参考图，绝不替换用户的参考图。", "inputSchema": {
         "type": "object", "properties": {
             "node_id": {"type": "string", "minLength": 1, "description": "目标节点 ID"},
-            "refs": {"type": "array", "items": {
-                "type": "object", "properties": {
-                    "source": PARAM_REF_SOURCE,
-                    "role": {**PARAM_REF_ROLE, "default": "general", "description": "参考图角色，省略时为 general"},
-                    "enabled": {"type": "boolean", "description": "是否启用该参考图（可选）"},
-                }, "required": ["source"], "additionalProperties": False,
-            }},
+            "refs": _reference_items(PARAM_REF_SOURCE),
             "mode": {"type": "string", "enum": ["append", "replace"], "default": "append",
                      "description": "append 追加（默认）；replace 只替换 Agent 标记的参考图"},
         }, "required": ["node_id", "refs"], "additionalProperties": False,
@@ -275,7 +296,7 @@ _EXTERNAL_MCP_TURN_NOTE = (
     "同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。"
 )
 _CONFIRMATION_RECEIPT_TOOLS = frozenset({
-    "canvas.update_node", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
+    "canvas.create_node", "canvas.update_node", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.batch_edit",
     "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "plan.apply",
 })

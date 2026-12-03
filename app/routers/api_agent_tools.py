@@ -34,7 +34,7 @@ from app.services import agent_batch_prompt, agent_frame, agent_image_settings, 
 from app.services.agent_legacy_image_refs import LegacyImage, archive_legacy_images, inspect_legacy_images, unavailable
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS
 from app.services.agent_errors import agent_error
-from app.services.agent_tools_manifest import LAYOUT_TOOLS, UPDATABLE_NODE_FIELDS as _UPDATABLE_NODE_FIELDS
+from app.services.agent_tools_manifest import LAYOUT_TOOLS, NODE_CREATE_EXTRAS, UPDATABLE_NODE_FIELDS as _UPDATABLE_NODE_FIELDS
 from app.core import ONLINE_IMAGE_REFERENCE_MAX, PROJECT_IMAGE_GENERATION_FUTURES, ProjectImageGenerationRequest
 from firefly_generation import ImageGenerationRequest, ModelRoutingError
 from firefly_projects import ProjectNotFound, ProjectStoreError, InvalidMutation
@@ -583,14 +583,29 @@ async def get_node(project_id: str, node_id: str, x_agent_project: str = Header(
     return _find_node(project_id, node_id)
 
 
+@resumable
+async def _create_node_with_confirmation(project_id, agent_node_id, node):
+    return await create_node_core(project_id, node, agent_node_id=agent_node_id)
+
+
 @router.post("/nodes", dependencies=_AGENT_WRITE)
 async def create_node(project_id: str, request: Request, x_agent_project: str = Header(default="")):
-    """Create a new node on the canvas. 可选 `agent_node_id`（#356 D11）：传了则
-    未显式给 x/y 时自动落位；Agent 缺少会话框时自动建立（与 MCP 同行为）。"""
     body = await request.json()
+    if not isinstance(body, dict):
+        raise agent_refs.invalid("Expected a JSON object")
     agent = _creation_context(request, body.get("agent_node_id", ""))
-    return await _rest_agent_call(request, project_id, "canvas.create_node", body,
-                                  lambda: create_node_core(project_id, body.get("node", {}), agent_node_id=agent), agent)
+    if "nodes" in body:
+        node = {key: value for key, value in body.items() if key != "agent_node_id"}
+    else:
+        node = body.get("node", {})
+    # Resolve the legacy body actor before opening a resumable confirmation.
+    extended = isinstance(node, dict) and NODE_CREATE_EXTRAS.intersection(node)
+    if extended:
+        actor = agent or request.query_params.get("agent_node_id", "")
+        create = lambda: _create_node_with_confirmation(project_id, actor, node)
+    else:
+        create = lambda: create_node_core(project_id, node, agent_node_id=agent)
+    return await _rest_agent_call(request, project_id, "canvas.create_node", body, create, agent)
 
 
 async def _rest_reference_tool(project_id, request, tool, core):
@@ -953,6 +968,10 @@ async def create_node_core(project_id: str, node: dict, agent_node_id: str = "")
         raise agent_error(400, "INVALID_ARGUMENT", "node must be an object",
                           "canvas.create_node 的 node 参数需是对象。")
 
+    from app.services import agent_node_create
+
+    if agent_node_create.is_extended_node_creation(node):
+        return await _create_extended_nodes(project_id, node, agent_node_id)
     if node.get("type") in ("smart-conversation", "conversation"):
         raise agent_error(410, "CONVERSATION_NODE_RETIRED", "对话节点已停用",
                           "请使用画布的对话面板；已有对话节点仍可读取。")
@@ -964,9 +983,7 @@ async def create_node_core(project_id: str, node: dict, agent_node_id: str = "")
                           "不要传归属或人工编辑保护字段；服务端按本次调用上下文写入。",
                           details={"rejected_keys": reserved})
     node = {**node, **ownership_fields(agent_node_id)}
-    # #355 W2：caller 传了已存在于画布的 id → 报错，不再静默 upsert 覆盖。
-    # #343 升位：MCP/pi 工具建节点一律不接受调用方指定 id（服务端生成）——
-    # 任意 id 会流入宿主 argv（--name/--session-dir），传任何非空 id 直接 400。
+    # Caller-chosen IDs could overwrite existing cards or reach the host argv (#343, #355).
     if str(node.get("id") or ""):
         raise agent_error(
             400, "INVALID_ARGUMENT",
@@ -990,6 +1007,201 @@ async def create_node_core(project_id: str, node: dict, agent_node_id: str = "")
     created = None
     await _apply_mutations_from_snapshot(project_id, build)
     return _op_result({"success": True, "node_id": node["id"], **_geometry(created)})
+
+
+async def _create_extended_nodes(project_id, args, owner):
+    from app.services import agent_node_create
+    from app.services.agent_confirmation import LayoutApproval, Origin, _transport_hosted
+    from app.services.agent_host import agent_host_manager
+    from app.services.agent_ops_context import agent_ops_scope, current_agent_ops_context
+
+    tool = "canvas.create_node"
+    batch, rows = agent_node_create.parse_node_creation(args)
+    metadata = {**ownership_fields(owner), "created_at": _app_main.now_ms()}
+    cards = [{**card, **metadata, "id": f"node-{uuid.uuid4().hex[:12]}"} for card, _, _, _ in rows]
+    scoped_context = current_agent_ops_context()
+    if scoped_context is not None and (scoped_context.project_id, scoped_context.agent_node_id,
+                                       scoped_context.tool) != (project_id, owner or None, tool):
+        raise agent_layout.invalid("Create operation context does not match its project, agent and tool")
+
+    async def execute():
+        store = _app_main.FIREFLY_PROJECT_STORE
+        snapshot = store.canvas(project_id)
+
+        def require_actor(canvas):
+            if not owner or not any(node.get("id") == owner and node.get("type") == NODE_TYPE_AGENT
+                                    for node in canvas.get("nodes", [])):
+                raise agent_error(400, "INVALID_ARGUMENT", "Extended creation requires an existing Agent of this canvas",
+                                  "先选择当前画布上已有的 Agent 节点。",
+                                  details={"field": "agent_node_id"})
+
+        def plan(canvas):
+            require_actor(canvas)
+            return _plan_created_nodes(project_id, canvas, owner, batch, rows, cards)
+
+        mutations, result, protected, targets = plan(snapshot)
+        active_turn = current_agent_ops_context().turn_id if _transport_hosted.get() else None
+        session = agent_host_manager.conversation_session(project_id, owner) if active_turn else None
+        approval = (LayoutApproval(Origin.capture(session, active_turn), store, snapshot.get("revision"))
+                    if session and session.process is not None and protected else None)
+
+        def build(canvas):
+            nonlocal mutations, result
+            if protected:
+                # Approval binds the preflight's edges, group deltas and card positions, not a replan.
+                if approval is not None and approval.publish_result is not None:
+                    approval.require_valid(canvas)
+                elif (canvas.get("revision") != snapshot.get("revision") or
+                      (active_turn and agent_host_manager.get_current_turn_id(project_id, owner) != active_turn)):
+                    raise agent_error(409, "CANVAS_CONFLICT", "Canvas or active turn changed while layout confirmation was pending",
+                                      "重新查看画布并发起新的确认，不复用旧批准。")
+            else:
+                mutations, result, newly_protected, _ = plan(canvas)
+                if newly_protected:
+                    raise agent_error(409, "CANVAS_CONFLICT", "Creation now requires layout confirmation",
+                                      "重新查看画布并发起新的确认。")
+            return mutations
+
+        try:
+            if protected:
+                summaries = []
+                for entry in protected:
+                    added = '、'.join(f"{card['title']} ({card['type']})" for card in entry['added_cards'])
+                    summaries.append(f"{entry['title']} ({entry['id']})："
+                                     f"{entry['before']['count']} → {entry['after']['count']} 张，新增 {added}")
+                named_nodes = agent_host_manager.layout_named_nodes(project_id, owner, active_turn)
+                decision = await request_confirmation_core(project_id, owner, tool, {"nodes": protected},
+                    "是否将新建卡片加入以下受保护组框？" + "；".join(summaries), AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS,
+                    allow_automatic={entry["id"] for entry in protected}.issubset(named_nodes),
+                    prepared_target_node_ids=targets, layout_approval=approval)
+                if decision.get("approved") is not True:
+                    if decision.get("reason") == "rejected":
+                        raise agent_error(409, "CONFIRM_REJECTED", "User rejected the layout operation",
+                                          "不要重试相同操作；先询问用户。", retryable=False)
+                    if approval is not None:
+                        approval.require_valid()
+                    raise agent_error(409, "CONFIRM_PENDING", "Layout confirmation was not received",
+                                      "确认画布标签页已打开，再查看最新画布状态。")
+            scoped = approval if approval is not None and approval.publish_result is not None else None
+
+            def recheck(canvas):
+                if scoped is not None:
+                    scoped.require_valid(canvas)
+                require_actor(canvas)
+
+            await _apply_mutations_from_snapshot(project_id, build, recheck_before_cas=recheck,
+                                                 on_committed=scoped.mark_committed if scoped else None)
+            return _op_result(result)
+        finally:
+            if approval is not None:
+                await approval.finish()
+
+    if scoped_context is None:
+        with agent_ops_scope(project_id=project_id, agent_node_id=owner or None, tool=tool, args=args):
+            return await execute()
+    return await execute()
+
+
+def _plan_created_nodes(project_id, canvas, owner, batch, rows, cards):
+    from app.services import agent_node_create
+
+    policy = agent_layout.LayoutPlanner(canvas, owner)
+    nodes = _placement_nodes(canvas)
+    changed = {}
+    edge_mutations = []
+    groups = {}
+    protected_ids = set()
+    keys = {key: card["id"] for (_, key, _, _), card in zip(rows, cards) if key is not None}
+
+    def remember(mutations):
+        for mutation in mutations:
+            node = mutation["node"]
+            changed[node["id"]] = nodes[node["id"]] = node
+
+    def place(card, group=None):
+        explicit = "x" in card or "y" in card
+        if group is None and not explicit:
+            frame = nodes.get(str(nodes.get(owner, {}).get("chatFrameId") or ""))
+            # Automatic placement must not grant authority to expand a protected frame.
+            original = policy.nodes.get(frame["id"]) if frame else None
+            if (frame and frame.get("type") == NODE_TYPE_GROUP and
+                    (not agent_layout.owned(frame, owner) or frame.get("chatFrameFor") not in (None, "", owner)
+                     or (original is not None and policy.members(original) is None))):
+                card = {**card, "x": agent_frame.right_of_canvas(nodes.values())}
+                explicit = True
+        created, mutations = _build_placement(nodes, card, owner, group=group, explicit_position=explicit,
+                                              frame_id=f"node-{uuid.uuid4().hex[:12]}")
+        remember(mutations)
+        return created
+
+    def place_media(image):
+        return place(_media_card(image, owner))["id"]
+
+    for i, ((_, _, group_id, _), card) in enumerate(zip(rows, cards)):
+        group = None
+        if group_id is not None:
+            with agent_node_create.at_node_creation_item(i if batch else None, "group_id"):
+                original = policy.node(group_id, group=True)
+                if card["type"] == NODE_TYPE_GROUP:
+                    raise agent_node_create.invalid_node_creation("Nested layout groups are not supported", field="group_id")
+                if (not policy.eligible(original, named=True) or
+                        (original.get("chatFrameFor") and original["chatFrameFor"] != owner)):
+                    raise agent_error(403, "NOT_ALLOWED_ON_USER_NODE", "The requested group cannot be modified",
+                                      "请选择未锁定的自有组框或用户组框。", details={"group_id": group_id})
+                if group_id not in groups:
+                    if policy.members(original) is None:
+                        raise agent_node_create.invalid_node_creation(
+                            "The requested group has invalid bounds or ambiguous membership", field="group_id")
+                    groups[group_id] = original
+                    if not agent_layout.owned(original, owner):
+                        protected_ids.add(group_id)
+                group = nodes[group_id]
+        place(card, group)
+
+    for i, ((_, _, _, refs), card) in enumerate(zip(rows, cards)):
+        target = card["id"]
+        ordinary = []
+        live = {}
+        for j, ref in enumerate(refs):
+            if "key" in ref["source"]:
+                source = keys[ref["source"]["key"]]
+                if source not in live:
+                    live[source] = {"id": f"edge-{uuid.uuid4().hex[:12]}", "from": source, "to": target, "kind": "input"}
+            else:
+                ordinary.append((j, ref))
+        edge_mutations.extend({"op": "upsert_edge", "edge": edge} for edge in live.values())
+        if ordinary:
+            positions = iter(j for j, _ in ordinary)
+
+            def resolve(source, existing):
+                with agent_node_create.at_node_creation_item(i if batch else None, f"refs[{next(positions)}].source"):
+                    return _resolve_ref_attachment(project_id, source, target, nodes, existing, place_media)
+
+            after = agent_refs.attach([], [ref for _, ref in ordinary], "append", target, resolve)
+            changed[target] = nodes[target] = {**nodes[target], "reference_asset_ids": [edge["asset_id"] for edge in after if edge["enabled"]]}
+            edge_mutations.extend(agent_refs.edge_changes([], after))
+
+    def group_change(group):
+        return {**_geometry(group), "count": len(group["items"])}
+
+    protected = []
+    for identity, original in groups.items():
+        if identity in protected_ids:
+            group = nodes[identity]
+            added = [nodes[card_id] for card_id in group["items"][len(original["items"]):]]
+            protected.append({"id": identity, "title": original.get("title") or identity,
+                              "before": group_change(original), "after": group_change(group),
+                              "added_cards": [{"id": card["id"], "type": card["type"],
+                                               "title": card.get("title") or card["id"], **_geometry(card)}
+                                              for card in added]})
+    result = {"success": True}
+    if batch:
+        result["nodes"] = [{"key": key, "node_id": card["id"]} for (_, key, _, _), card in zip(rows, cards)]
+    else:
+        identity = cards[0]["id"]
+        result.update(node_id=identity, **_geometry(nodes[identity]))
+    return ([{"op": "upsert_node", "node": node} for node in changed.values()] + edge_mutations,
+            result, protected, list(groups))
 
 
 def _build_placement(nodes, node, agent_node_id, *, frame_id=None, explicit_position=False, group=None):
@@ -1174,39 +1386,44 @@ async def attach_refs_core(project_id: str, args: dict, agent_node_id: str = "")
         nodes = _placement_nodes(canvas)
         additions = []
 
+        def place_media(image):
+            card = _media_card(image, agent_node_id)
+            placed, mutations = _build_placement(nodes, card, agent_node_id,
+                                                  frame_id=f"node-{uuid.uuid4().hex[:12]}")
+            for mutation in mutations:
+                changed = mutation["node"]
+                nodes[changed["id"]] = changed
+            additions.extend(mutations)
+            return placed["id"]
+
         def resolve(source, existing):
-            if "node_id" in source:
-                source_id = source["node_id"]
-                images = nodes.get(source_id, {}).get("images") or []
-                index = source.get("image_index", 0)
-                selected = images[index] if isinstance(images, list) and index < len(images) else None
-                asset = selected.get("asset_id") if isinstance(selected, dict) else None
-                if not asset or source_id == target:
-                    raise agent_error(400, "REF_NOT_IN_PROJECT", "Source does not name a usable project image",
-                                      "先用 media.upload / canvas.place_media，或选择另一个来源节点。")
-            else:
-                asset = source["asset_id"]
-                source_id = (existing.get(asset) or {}).get("from")
-                if source_id == target or source_id not in nodes:
-                    source_id = next((key for key, candidate in nodes.items() if key != target
-                                      and any(isinstance(image, dict) and image.get("asset_id") == asset
-                                              for image in candidate.get("images") or [])), None)
-            image = agent_refs.media_image(_app_main.FIREFLY_PROJECT_STORE, project_id,
-                                           agent_refs.validate_asset_id(asset), reference=True)
-            if not source_id:
-                card = _media_card(image, agent_node_id)
-                placed, mutations = _build_placement(nodes, card, agent_node_id,
-                                                      frame_id=f"node-{uuid.uuid4().hex[:12]}")
-                for mutation in mutations:
-                    changed = mutation["node"]
-                    nodes[changed["id"]] = changed
-                additions.extend(mutations)
-                source_id = placed["id"]
-            return asset, source_id
+            return _resolve_ref_attachment(project_id, source, target, nodes, existing, place_media)
 
         return agent_refs.attach(before, refs, mode, target, resolve), additions
 
     return await _edit_agent_references(project_id, args["node_id"], edit)
+
+
+def _resolve_ref_attachment(project_id, source, target, nodes, existing, place_media):
+    if "node_id" in source:
+        source_id = source["node_id"]
+        images = nodes.get(source_id, {}).get("images") or []
+        index = source.get("image_index", 0)
+        selected = images[index] if isinstance(images, list) and index < len(images) else None
+        asset = selected.get("asset_id") if isinstance(selected, dict) else None
+        if not asset or source_id == target:
+            raise agent_error(400, "REF_NOT_IN_PROJECT", "Source does not name a usable project image",
+                              "先用 media.upload / canvas.place_media，或选择另一个来源节点。")
+    else:
+        asset = source["asset_id"]
+        source_id = (existing.get(asset) or {}).get("from")
+        if source_id == target or source_id not in nodes:
+            source_id = next((key for key, candidate in nodes.items() if key != target
+                              and any(isinstance(image, dict) and image.get("asset_id") == asset
+                                      for image in candidate.get("images") or [])), None)
+    image = agent_refs.media_image(_app_main.FIREFLY_PROJECT_STORE, project_id,
+                                   agent_refs.validate_asset_id(asset), reference=True)
+    return asset, source_id or place_media(image)
 
 
 async def set_ref_order_core(project_id: str, args: dict, agent_node_id: str = "") -> dict:

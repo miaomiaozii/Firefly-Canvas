@@ -50,6 +50,7 @@ from app.project_sessions import open_project_ids
 from app.routers.api_agent_plan import plan_core
 from app.routers.api_agent_tools import (
     _app_main,
+    _create_node_with_confirmation,
     _find_node,
     _validate_project,
     canvas_view_core,
@@ -338,7 +339,7 @@ mcp_event_recorder = McpEventRecorder()
 # ---------------------------------------------------------------------------
 
 from app.services import agent_layout  # noqa: E402
-from app.services.agent_tools_manifest import LAYOUT_TOOLS, PLAN_TOOLS, TOOLS, WRITE_TOOLS  # noqa: E402
+from app.services.agent_tools_manifest import LAYOUT_TOOLS, NODE_CREATE_EXTRAS, PLAN_TOOLS, TOOLS, WRITE_TOOLS  # noqa: E402
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -365,16 +366,26 @@ async def _impl_get_node(project_id, agent_node_id, args):
     return await get_node(project_id, str(args.get("node_id") or ""))
 
 
-async def _impl_create_node(project_id, agent_node_id, args):
-    # #356 D11：平铺参数为主；旧 `node` 自由对象兼容一版（已弃用）。
+def _mcp_create_node_arguments(args):
+    # Preserve mixed new forms for the core to reject, not silently reinterpret as legacy.
+    if "nodes" in args:
+        return args
     node = args.get("node")
     if not isinstance(node, dict) or not node:
-        node = {k: v for k, v in args.items() if v is not None}
+        node = args if NODE_CREATE_EXTRAS.intersection(args) else {k: v for k, v in args.items() if v is not None}
+    elif NODE_CREATE_EXTRAS.intersection(args):
+        raise agent_error(400, "INVALID_ARGUMENT", "Do not mix the legacy node envelope with flat creation fields")
     if "layoutFrame" in args:
         node = {**node, "layoutFrame": args["layoutFrame"]}
     # Presence is rejected by the core, even for null or mixed legacy/flat args.
     # Do not erase evidence of a reserved-field override while adapting shapes.
-    node = {**node, **{key: args[key] for key in ownership_fields() if key in args}}
+    return {**node, **{key: args[key] for key in ownership_fields() if key in args}}
+
+
+async def _impl_create_node(project_id, agent_node_id, args):
+    node = _mcp_create_node_arguments(args)
+    if NODE_CREATE_EXTRAS.intersection(node):
+        return await _create_node_with_confirmation(project_id, agent_node_id, node)
     return await create_node_core(project_id, node, agent_node_id=agent_node_id or "")
 
 
@@ -835,6 +846,15 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         # #350: explicit node binds attribution; reads must not materialize external nodes.
         if node_param:
             node_id = node_param
+        elif name == "canvas.create_node" and NODE_CREATE_EXTRAS.intersection(_mcp_create_node_arguments(args)):
+            # The new form has a single-CAS contract, including rejection. Never create or rebind a carrier first.
+            canvas = await asyncio.to_thread(_app_main.FIREFLY_PROJECT_STORE.canvas, project_id)
+            bound = [node["id"] for node in canvas.get("nodes", [])
+                     if node.get("type") == EXTERNAL_AGENT_NODE_TYPE and node.get("mcp_session") == sid]
+            if len(bound) != 1:
+                raise agent_error(400, "INVALID_ARGUMENT", "An existing Agent binding is required for this tool",
+                                  "在 MCP 端点指定本项目现有的 Agent 节点 ?node=，或使用已绑定该 Agent 的会话。")
+            node_id = bound[0]
         elif writes:
             node_id = await ensure_external_agent_node(project_id, sid)
         else:

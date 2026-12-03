@@ -62,13 +62,23 @@ wire('canvas.list_nodes', 'repeated fields and filters', {
     ['group_id', GROUP], ['created_by', 'user'], ['fields', 'prompt'], ['fields', 'run'],
 ] });
 wire('canvas.get_node', 'selector in path', { node_id: NODE }, 'GET', `/canvas/nodes/${NODE}`);
-const newNode = { type: 'smart-image', title: 'Draft', x: 0, y: -40, text: 'Text', prompt: 'Draw' };
+const newNode = {
+    type: 'smart-image', title: 'Draft', x: 0, y: -40, w: 480, h: 320, text: 'Text', prompt: 'Draw',
+    group_id: GROUP, runSettings: { model: 'fixture-model', count: 2 },
+    refs: [{ source: { node_id: PEER, image_index: 0 }, role: 'detail', enabled: false }],
+};
 wire('canvas.create_node', 'node envelope and actor in body', newNode, 'POST', '/canvas/nodes', {
     body: { node: newNode, agent_node_id: AGENT },
 });
 wire('canvas.create_node', 'server owns id and omitted placement', { type: 'smart-prompt' }, 'POST', '/canvas/nodes', {
     body: { node: { type: 'smart-prompt' }, agent_node_id: AGENT },
 });
+const newNodes = { nodes: [
+    { ...newNode, key: 'image', refs: [{ source: { key: 'prompt' } }, ...newNode.refs] },
+    { type: 'smart-prompt', key: 'prompt', text: 'Shared prompt' },
+] };
+wire('canvas.create_node', 'batch keys, nested settings, and references are forwarded unchanged', newNodes,
+    'POST', '/canvas/nodes', { body: { ...newNodes, agent_node_id: AGENT } });
 const patch = {
     title: '', text: 'New text', prompt: 'New prompt', x: 0, y: -12.5, w: 360, h: 480,
     runSettings: { model: 'fixture-model', provider_id: 'fixture-provider', aspect_ratio: '16:9', count: 2, routingMode: 'manual' },
