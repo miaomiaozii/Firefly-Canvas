@@ -89,6 +89,17 @@ class Origin:
 
 
 LAYOUT_CONFIRM_PREFIX = 'layout-confirm-'
+_LAYOUT_ACTION_NAMES = {
+    'canvas.align': '对齐节点',
+    'canvas.distribute': '分布节点',
+    'canvas.group_arrange': '组内排版',
+    'canvas.arrange_groups': '排列组框',
+    'canvas.group_create': '创建排版框',
+    'canvas.group_add': '加入排版框',
+    'canvas.group_remove': '移出排版框',
+    'canvas.ungroup': '解组',
+    'canvas.create_node': '创建卡片并加入组框',
+}
 
 
 def _stale_layout_approval():
@@ -530,6 +541,25 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
         raise
     if completed:
         return waiter.result()
+    if layout_approval is not None:
+        operation = _LAYOUT_ACTION_NAMES.get(tool, '排版')
+        error = agent_error(409, 'LAYOUT_CONFIRM_WINDOW_ELAPSED',
+                            '排版确认未在同步窗口内收到答复，本轮结束后这次确认就会作废。',
+                            '不要请用户批准旧确认；如仍需要排版，请等用户回复后基于最新画布重新发起。',
+                            retryable=False, details={'confirm_id': confirm_id, 'operation': operation})
+
+        def expired_layout_fact():
+            if (not decision.done() and layout_approval.reason is None and origin.valid()
+                    and session._current_turn_id == layout_approval.origin.turn
+                    and session._layout_response_epoch == layout_approval.epoch):
+                return f'确认 {confirm_id}：{operation}，未执行。'
+
+        response.expired_layout_fact = expired_layout_fact
+        if state and not state.pending.done():
+            state.pending.set_exception(error)
+            return await waiter
+        raise error
+
     pending = {'approved': False, 'reason': 'pending', 'code': 'CONFIRM_PENDING',
                'status': 'awaiting_confirmation', 'confirm_id': confirm_id}
     if state:

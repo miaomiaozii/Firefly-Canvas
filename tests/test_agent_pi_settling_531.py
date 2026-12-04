@@ -60,8 +60,8 @@ def test_pi_settling_preserves_exactly_one_native_delivery(binding_http, settlin
     if delivery == 'approval':
         ok, receipt = http.call('canvas.align', {'node_ids': ['owned', 'protected'], 'edge': 'left',
                                                'include_user_nodes': True}, transport='hosted')
-        assert ok and receipt['code'] == 'CONFIRM_PENDING', receipt
-        node_request(http, 'confirm', {'confirm_id': receipt['confirm_id'], 'approved': True})
+        assert not ok and receipt['code'] == 'LAYOUT_CONFIRM_WINDOW_ELAPSED', receipt
+        node_request(http, 'confirm', {'confirm_id': receipt['details']['confirm_id'], 'approved': True})
         assert http.wait_event('actor', 'system_continuation')['event']['delivery'] == 'queued'
     elif delivery == 'follow_up':
         node_request(http, 'follow_up', {'message': 'Queued ordinary user input', 'request_id': 'next'})

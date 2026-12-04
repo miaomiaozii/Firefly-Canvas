@@ -76,14 +76,15 @@ def test_ended_layout_gate_rejects_late_decisions_without_native_input(binding_h
                                base_revision=before['revision'])
     session = http.prime()
     http.wait_event('actor', 'agent_start')
-    pending, receipt = http.call('canvas.align', {'node_ids': ['owned', 'protected'], 'edge': 'left',
+    ok, receipt = http.call('canvas.align', {'node_ids': ['owned', 'protected'], 'edge': 'left',
                                'include_user_nodes': True}, transport=transport)
-    assert pending and receipt['code'] == 'CONFIRM_PENDING', receipt
+    assert not ok and receipt['code'] == 'LAYOUT_CONFIRM_WINDOW_ELAPSED', receipt
+    confirm_id = receipt['details']['confirm_id']
     canvas = http.store.canvas(http.project)
     finish_pi_response(session.process)
     ended = http.wait_event('actor', 'agent_end')['event']
     eventually_status(http, 'running')
-    decision = {'confirm_id': receipt['confirm_id'], 'approved': approved}
+    decision = {'confirm_id': confirm_id, 'approved': approved}
     for _ in range(2):
         response = http.client.post(f'/api/projects/{http.project}/agent-nodes/actor/confirm', json=decision,
             headers={'X-Agent-Project': http.project, 'Origin': ORIGIN})
@@ -93,7 +94,7 @@ def test_ended_layout_gate_rejects_late_decisions_without_native_input(binding_h
     assert http.store.canvas(http.project) == canvas
     events = [row['event'] for row in http.records(http.project, 'actor')]
     resolutions = [event for event in events if event['type'] == 'confirm_resolved'
-                   and event['confirm_id'] == receipt['confirm_id']]
+                   and event['confirm_id'] == confirm_id]
     assert [(event['approved'], event['reason']) for event in resolutions] == [(False, 'turn_ended')]
     assert not [event for event in events if event['type'] == 'system_continuation']
     assert [command['type'] for command in commands] == ['prompt']

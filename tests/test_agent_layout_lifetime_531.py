@@ -123,6 +123,11 @@ def decide(http, event, approved, via, *, actor='actor', stale=False):
         assert {key: receipt[key] for key in ('ok', 'confirm_id', 'approved')} == {'ok': True, **body}
 
 
+def assert_layout_window_elapsed_565(ok, receipt, event):
+    assert not ok and receipt['code'] == 'LAYOUT_CONFIRM_WINDOW_ELAPSED', receipt
+    assert receipt['details']['confirm_id'] == event['confirm_id']
+
+
 def layout_operations(http):
     response = http.client.get(f'/api/projects/{http.project}/ops', headers=layout_headers(http))
     assert response.status_code == 200, response.text
@@ -188,7 +193,7 @@ def test_active_response_layout_decisions(binding_http, pi_rpc, monkeypatch, tra
         assert event['turn_id'] == turn
         if mode == 'pending':
             ok, pending = request.result(timeout=5)
-            assert ok and (pending['code'], pending['confirm_id']) == ('CONFIRM_PENDING', event['confirm_id'])
+            assert_layout_window_elapsed_565(ok, pending, event)
         else:
             assert not request.done()
         assert layout_canvas(http) == before and layout_operations(http) == []
@@ -226,7 +231,7 @@ def test_layout_admission_on_either_side_of_cas(binding_http, pi_rpc, monkeypatc
         event = gate(http)
         if pending:
             ok, receipt = request.result(timeout=5)
-            assert ok and (receipt['code'], receipt['confirm_id']) == ('CONFIRM_PENDING', event['confirm_id'])
+            assert_layout_window_elapsed_565(ok, receipt, event)
         decide(http, event, True, 'http')
         assert reached.wait(5), 'Real layout broadcast was not reached'
         if phase == 'start':
@@ -336,7 +341,7 @@ def test_parallel_layout_after_pending_window(binding_http, pi_rpc, monkeypatch,
     for name, transport in [('align', 'rest'), ('distribute', 'hosted')]:
         ok, receipt = layout(http, transport, name)
         event = gate(http, name)
-        assert ok and (receipt['code'], receipt['confirm_id']) == ('CONFIRM_PENDING', event['confirm_id'])
+        assert_layout_window_elapsed_565(ok, receipt, event)
         gates.append(event)
     one, two = gates
     assert one['confirm_id'] != two['confirm_id'] and one['turn_id'] == two['turn_id'] == turn
@@ -375,7 +380,7 @@ def test_plan_continuation_does_not_revive_layout_in_the_same_turn(binding_http,
     assert ok and pending['confirm_id'] == plan_gate['confirm_id']
     ok, pending = layout(http, 'rest')
     layout_gate = gate(http)
-    assert ok and pending['confirm_id'] == layout_gate['confirm_id']
+    assert_layout_window_elapsed_565(ok, pending, layout_gate)
     assert layout_gate['turn_id'] == plan_gate['turn_id']
     before = layout_canvas(http)
     finish_pi_response(session.process)
@@ -434,8 +439,8 @@ def test_layout_expiry_does_not_revoke_admitted_batch(binding_http, pi_rpc, monk
         assert submit.status_code == 200, submit.text
         assert entered.wait(5), 'batch did not submit to the stub provider'
         ok, pending = layout(http, 'hosted')
-        assert ok and pending['code'] == 'CONFIRM_PENDING', pending
         layout_gate = gate(http)
+        assert_layout_window_elapsed_565(ok, pending, layout_gate)
         finish_pi_response(session.process)
         wait_record(http, 'actor', lambda e: e['type'] == 'confirm_resolved'
                     and e['confirm_id'] == layout_gate['confirm_id'])
@@ -467,7 +472,7 @@ def test_codex_completed_closes_pending_layout_before_reader_eof(binding_http, m
     monkeypatch.setattr(tools, 'AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS', .01)
     ok, pending = layout(http, 'hosted', actor=actor)
     event = gate(http, actor=actor)
-    assert ok and (pending['code'], pending['confirm_id']) == ('CONFIRM_PENDING', event['confirm_id'])
+    assert_layout_window_elapsed_565(ok, pending, event)
     process.emit({'type': 'turn.completed'})
     assert http.wait_event(actor, 'agent_end')['event']['turn_id'] == turn
     assert process.poll() is None

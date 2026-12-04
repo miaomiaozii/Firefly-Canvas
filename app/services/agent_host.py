@@ -536,6 +536,7 @@ DEFAULT_SYSTEM_PROMPT = """你是本项目的画布自动化 Agent，使用获�
 - CONTENT_REJECTED / QUOTA_EXHAUSTED / UNKNOWN：一句话说明并暂停，交人处理。已接收、执行中或结算不明时先 generate.status / generate.wait 查询，不重新付费提交。不盲目重复失败工具，不绕过限额或改写用户提示词。
 
 确认与等待：
+- 排版确认收到 LAYOUT_CONFIRM_WINDOW_ELAPSED 时，本轮结束后原确认即作废。只说排版尚未执行，不要说「请在画布上批准」，也不在本轮重发；如果仍需要排版，等用户回复后按最新画布重新发起。
 - 确认由系统处理。收到 CONFIRM_PENDING / awaiting_confirmation（含 confirm_id 或 batch_id）后结束当前响应并等待原操作；原执行仍由服务端保留（包括 plan.apply），不在聊天里再问批准，不重复调用同一操作，不换入口重发，不要 abort/stop 或取消服务器待决执行。90 秒只是同步回包窗口，不是批准有效期。
 - 只有已接入服务端续接的工具会在批准后继续原执行；系统续接属于原用户逻辑轮，不是新用户消息。只依据真实回执继续，拒绝、陈旧或失效不能当成功。
 - 待决不等于拒绝或成功；真正拒绝或失效（如 PLAN_NOT_CONFIRMED、PLAN_STALE / CONFIRM_STALE）时，一句话说明真实未执行或失败并暂停，先核对真实预览与用户决定。不承诺无条件自动续跑，也不盲重试 plan.apply。
@@ -593,6 +594,7 @@ class AgentSession:
     _current_request_id: Optional[str] = None
     _turn_layout_refs: set[str] = field(default_factory=set, repr=False)
     _layout_response_epoch: int = 0
+    _layout_expiry_facts: tuple[str, str, list[str]] | None = field(default=None, repr=False)
     _codex_cleanup: bool = False
     _codex_abort_requested: bool = False
     _codex_completed_model: Optional[tuple[str, str]] = None
@@ -1126,10 +1128,18 @@ class AgentHostManager:
                     event['message'] = {k: v for k, v in message.items() if k != 'errorMessage'}
                     event['message']['stopReason'] = 'aborted'
                     session.result = normalize_result(RESULT_ABORTED, ERROR_KIND_STOPPED)
-        # Capture before persistence or subscribers can drain FIFO into a later user turn.
+        # Capture before persistence or FIFO delivery can start the next user turn.
         if _etype == 'agent_end':
             event['turn_id'] = session._current_turn_id
             if event.get('willRetry') is not True:
+                for handler in session.confirm_handlers:
+                    expired_fact = getattr(handler, 'expired_layout_fact', None)
+                    if expired_fact and (fact := expired_fact()):
+                        owner = (host, session.input_epoch)
+                        notice = session._layout_expiry_facts
+                        if notice is None or notice[:2] != owner:
+                            notice = session._layout_expiry_facts = (*owner, [])
+                        notice[2].append(fact)
                 session._layout_response_epoch += 1
         if _etype == "tool_execution_start":
             session._tool_ts = getattr(session, "_tool_ts", {})
@@ -1439,12 +1449,21 @@ class AgentHostManager:
             if ref_skipped:
                 user_payload["refs_skipped"] = ref_skipped
         inject_text = self._input_text(user_payload)
+        # Only a real user prompt receives these facts; the user/replay record stays literal.
+        expiry_facts = session._layout_expiry_facts
+        if expiry_facts and expiry_facts[:2] == (session.agent_cli, session.input_epoch):
+            inject_text = '【上轮排版确认结果】\n' + '\n'.join(expiry_facts[2]) + '\n\n' + inject_text
+
+        def consume_layout_facts():
+            if session._layout_expiry_facts is expiry_facts:
+                session._layout_expiry_facts = None
         if ref_images or ref_skipped:
             names = [r["name"] for r in ref_images] + [s["name"] for s in ref_skipped]
             inject_text += f"\n\n【参考框素材清单】{'、'.join(names)}（图片已随本消息注入；视频/超限项见跳过原因）"
         if session.agent_cli == "codex":
             await self._codex_turn(session, inject_text,
                                    ref_paths=[r["path"] for r in ref_images])
+            consume_layout_facts()
             self._persist_event(session, user_payload, accepted_input=True)
             return user_payload
         command = {"type": "prompt", "message": inject_text}
@@ -1458,6 +1477,7 @@ class AgentHostManager:
         if rpc_images:
             command["images"] = rpc_images
         await self._write_pi_prompt(session, command, request_id)
+        consume_layout_facts()
         # Record acceptance only after a successful host send (no false history on
         # broken stdin/spawn). No await between pi send and persist, so the reader
         # cannot overtake this user_prompt round boundary on the event loop.

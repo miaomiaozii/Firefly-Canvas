@@ -3309,7 +3309,8 @@ function agentAppendConfirmOutcome(state, confirmation, event, batch) {
     const known = Object.hasOwn(reasons, reason);
     const key = event.approved === true ? approvedKey : known ? reasons[reason]
         : !reason && event.approved === false ? 'smart.agentApprovalRejected' : 'smart.agentApprovalEnded';
-    agentAppendMessage(state, { role: 'system', text: [tr(key), agentConfirmLabel(confirmation)].filter(Boolean).join(' · '),
+    const label = agentConfirmLabel(confirmation, { expiredLayout: key === AGENT_LAYOUT_APPROVAL_END.turn_ended });
+    agentAppendMessage(state, { role: 'system', text: [tr(key), label].filter(Boolean).join(' · '),
         confirmReason: event.approved !== true && !known ? reason : '',
         ...(scopedLayout ? { layoutConfirmId: event.confirm_id } : {}) });
 }
@@ -3464,10 +3465,19 @@ const AGENT_APPROVAL_ACTIONS = new Map([
     ['media.delete', 'DeleteMedia'], ['media.upload', 'UploadMedia'], ['media.export', 'ExportMedia'],
     ['plan.apply', 'Plan'], ['ops.undo', 'Undo'],
 ]);
-function agentConfirmLabel(confirmation) {
+function agentExpiredLayoutAction(name) {
+    const approvalKey = `smart.agentApprovalLayoutAction.${name}`;
+    const approvalLabel = tr(approvalKey);
+    if (approvalLabel !== approvalKey) return approvalLabel;
+    const toolKey = `smart.agentToolLabel.${name}`;
+    const toolLabel = tr(toolKey);
+    return toolLabel === toolKey ? tr('smart.agentApprovalLayoutOperation') : toolLabel;
+}
+function agentConfirmLabel(confirmation, { expiredLayout = false } = {}) {
     const name = String(confirmation.tool || '');
     const known = AGENT_APPROVAL_ACTIONS.get(name);
-    const action = known ? tr('smart.agentApprovalAction' + known) : name || tr('smart.agentApprovalTitle');
+    const action = expiredLayout ? agentExpiredLayoutAction(name)
+        : known ? tr('smart.agentApprovalAction' + known) : name || tr('smart.agentApprovalTitle');
     const ids = Array.isArray(confirmation.target_node_ids) ? confirmation.target_node_ids : [];
     const targets = [...new Set(ids.filter(id => typeof id === 'string' && id))].map(id =>
         canvasState.nodes.find(node => node.id === id)?.title || id);
