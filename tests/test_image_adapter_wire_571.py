@@ -5,6 +5,7 @@ import asyncio
 from base64 import b64decode
 from dataclasses import dataclass, field
 import errno
+import importlib
 import json
 import os
 from pathlib import Path
@@ -270,6 +271,13 @@ def _child_571(source):
     import httpx
     import main
     from app.services import agent_image_settings, generation
+    multipart_edit_budget = importlib.import_module('app.services.multipart_edit_budget')
+
+    async def inline_blocking(func, /, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    # #589 prepares multipart references off-loop; this socketless single-thread loop proves bytes only.
+    multipart_edit_budget.run_blocking_to_completion = inline_blocking
 
     importing = False
     assert Path(main.__file__).resolve() == source / 'main.py'
@@ -366,7 +374,8 @@ def _child_571(source):
          patch.object(httpx._multipart.MultipartStream, '__init__', fixed_multipart), \
          asyncio.Runner(loop_factory=SocketlessLoop) as runner:
         runner.run(_exercise_571(backend, by_host, generation, agent_image_settings))
-    assert boundary_calls == [WIRE_HOST] * 4
+    # #589 also builds an unsent request per edit to measure Content-Length; the byte checks above cover the sends.
+    assert len(boundary_calls) >= 4 and set(boundary_calls) == {WIRE_HOST}, boundary_calls
     assert not violations, violations
 
 

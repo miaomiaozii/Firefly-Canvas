@@ -3072,6 +3072,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                              for field, (name, content, mime) in uploads]
                     if callable(progress_callback):
                         files = _tracked_edit_uploads(files, report_progress)
+                    # multipart 已由 _ProgressUpload 按文件字节报进度，关掉传输层那份，免得两套分母交替跳动。
                     with _image_upload_progress(None):
                         return await post_openai_edits(files)
 

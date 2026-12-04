@@ -888,13 +888,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     received_output = False
     retry_missing_count = 0
     retry_download_slots = set()
-    reference_reports = {}
+    reference_reports = {}  # #493 §4.4：每个候选自己的压缩报告（按候选序号）；随生成记录落盘
     writing_outputs = False
 
     def store_reference_reports(record):
         if reference_reports:
             reports = [reference_reports[index] for index in sorted(reference_reports)]
-            # The Store reserves 'references' for actual project asset IDs.
+            # The Store rejects any history 'references' that are not project asset ids; these rows are
+            # scalar budget projections, so they travel under a non-media key.
             record['reference_preparation'] = [
                 {**{key: value for key, value in report.items() if key != 'references'},
                  'reference_rows': report.get('references') or []}
