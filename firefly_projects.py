@@ -348,7 +348,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         Viewport/pan/zoom and the composer defaults are local application state,
         not creative content.  Strip them at the storage seam as a second line
         of defence so an older client or a recovery transaction cannot put them
-        back into ``canvas.json``.
+        back into ``canvas.json``. Read-side status belongs in neither the
+        cached canvas nor the snapshot; a later read must recompute it.
         """
         persisted = copy.deepcopy(canvas or {})
         persisted.pop("viewport", None)
@@ -908,7 +909,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self.flush(project_id)
                 source = self.open_project(project_id)
                 source_name = str(source["project"].get("name") or "未命名项目")
-                canvas = copy.deepcopy(source["canvas"])
+                canvas = self._project_canvas_for_persistence(source["canvas"])
                 canvas.pop("_excel_import_receipts", None)
                 history = copy.deepcopy(self._history_for_update(project_id))
                 media_snapshot = []
@@ -2085,8 +2086,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 for path in durable_paths
             }
             try:
-                next_canvas = copy.deepcopy(canvas)
-                next_canvas.pop("history", None)
+                next_canvas = self._project_canvas_for_persistence(canvas)
                 next_canvas.setdefault("nodes", []).append(node)
                 next_canvas.setdefault("connections", []).append(edge)
                 next_canvas["revision"] = int(next_canvas.get("revision") or 0) + 1
@@ -2561,8 +2561,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if not any(str(item.get("id") or "") == history_id for item in history):
                 raise ProjectNotFound("生成历史不存在")
             history = [item for item in history if str(item.get("id") or "") != history_id]
-            canvas = copy.deepcopy(opened)
-            canvas.pop("history", None)
+            canvas = self._project_canvas_for_persistence(opened)
             canvas["revision"] = current_revision + 1
             canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
             self._canvases[project_id] = canvas
@@ -2604,8 +2603,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 })
                 if not output_asset_ids:
                     history = [item for item in history if str(item.get("id") or "") != history_id]
-                    canvas = copy.deepcopy(opened["canvas"])
-                    canvas.pop("history", None)
+                    canvas = self._project_canvas_for_persistence(opened["canvas"])
                     canvas["revision"] = current_revision + 1
                     canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
                     self._canvases[project_id] = canvas
@@ -2727,14 +2725,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                                 reset_node_ids.append(str(node.get("id") or ""))
                     nodes.append(cleaned_node)
 
-                canvas = copy.deepcopy(opened["canvas"])
-                canvas.pop("history", None)
+                canvas = self._project_canvas_for_persistence(opened["canvas"])
                 canvas["nodes"] = nodes
                 canvas["revision"] = current_revision + 1
                 canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
                 metadata = _read_json(self._safe_project_path(project_dir, "project.json"))
-                before_canvas = copy.deepcopy(opened["canvas"])
-                before_canvas.pop("history", None)
+                before_canvas = self._project_canvas_for_persistence(opened["canvas"])
                 before_metadata = self._metadata_for_canvas(metadata, before_canvas)
                 after_metadata = self._metadata_for_canvas(metadata, canvas)
                 files = [
@@ -3151,8 +3147,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if not self._drop_receipted_image_submissions(node, {key}):
                 return canvas
             self._settle_retired_image_submissions(node)
-            canvas.pop("history", None)
-            canvas.pop("_recovery", None)
+            canvas = self._project_canvas_for_persistence(canvas)
             previous = self._canvases[project_id]
             replaced = False
 
@@ -3192,8 +3187,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             opened = self.open_project(project_id)["canvas"]
             if int(base_revision) != int(opened.get("revision") or 0):
                 raise RevisionConflict(opened)
-            canvas = copy.deepcopy(opened)
-            canvas.pop("history", None)
+            canvas = self._project_canvas_for_persistence(opened)
             node = next((item for item in canvas.get("nodes") or [] if str(item.get("id") or "") == node_id), None)
             if node is None or str(node.get("type") or "") not in {"image", NODE_TYPE_IMAGE}:
                 raise InvalidMutation("媒体生成任务必须绑定已保存的媒体节点")
@@ -3363,8 +3357,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._image_result_download_owner(project_id, node_id, task_id, history["id"], generation)
             elif pending is None or pending.get("download_generation", generation) != generation:
                 raise InvalidMutation("原生成任务已失效")
-            canvas = copy.deepcopy(opened)
-            canvas.pop("history", None)
+            canvas = self._project_canvas_for_persistence(opened)
             if not detached and pending is not None:
                 for n in canvas["nodes"]:
                     if n.get("id") == node_id:
@@ -3395,8 +3388,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     project_id, opened, history, task_id, download)
 
     def _fail_image_result_download(self, project_id, opened, history, task_id, download, *, generation_failure=None):
-        canvas = copy.deepcopy(opened)
-        canvas.pop("history", None)
+        canvas = self._project_canvas_for_persistence(opened)
         detached = self._image_result_detachment(project_id, history.get("result_node_id"), task_id, history)
         if not detached:
             for node in canvas["nodes"]:
@@ -3480,8 +3472,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         record = next(h for h in records if h.get("id") == history_id)
         record["outputs"] = sorted(record.get("outputs") or [], key=lambda o: o.get("output_order", 0))
         ids = {o.get("output_id") for o in record["outputs"]}
-        canvas = copy.deepcopy(opened)
-        canvas.pop("history", None)
+        canvas = self._project_canvas_for_persistence(opened)
         node = next((n for n in canvas["nodes"] if n.get("id") == node_id), None)
         if node is None:
             self._persist_settlement_history(project_id, records)
@@ -3507,9 +3498,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         record["outputs"] = self._merge_generation_outputs(record.get("outputs") or [], outputs)
         record["outputs"].sort(key=lambda o: o.get("output_order", 0))
         self._persist_settlement_history(project_id, records)
-        canvas = copy.deepcopy(opened)
-        canvas.pop("history", None)
-        return self._commit_generation_canvas(project_id, canvas)
+        return self._commit_generation_canvas(project_id, self._project_canvas_for_persistence(opened))
 
     def complete_image_result_download(self, project_id, node_id, task_id, history_id, generation, outputs, history):
         with self._lock:
@@ -3569,8 +3558,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
     def mark_video_generation_dispatching(self, project_id: str, task_id: str) -> bool:
         with self._lock:
-            canvas = copy.deepcopy(self.open_project(project_id)["canvas"])
-            canvas.pop("history", None)
+            canvas = self._project_canvas_for_persistence(self.open_project(project_id)["canvas"])
             for node in canvas.get("nodes") or []:
                 for entry in node.get("pendingTasks") or []:
                     if isinstance(entry, dict) and entry.get("taskId") == task_id and entry.get("kind") == "video":
@@ -3602,17 +3590,17 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
     def settle_failed_video_poll(self, project_id: str, history_id: str, error: str) -> Dict[str, Any]:
         with self._lock:
-            canvas = self.open_project(project_id)["canvas"]
-            if canvas.get("history_unavailable"):
+            opened = self.open_project(project_id)["canvas"]
+            if opened.get("history_unavailable"):
                 raise ProjectHistoryUnavailable("history.json 暂不可用，请稍后重试")
-            history = copy.deepcopy(canvas.pop("history", []))
+            history = copy.deepcopy(opened.get("history", []))
             for record in history:
                 if record.get("id") == history_id and record.get("video_poll"):
                     for key in ("video_poll", "bound_video_poll", "submission_unknown", "can_recover", "code", "status_code"):
                         record.pop(key, None)
                     record["error"] = error
                     self._persist_settlement_history(project_id, history)
-                    return self._commit_generation_canvas(project_id, canvas)
+                    return self._commit_generation_canvas(project_id, self._project_canvas_for_persistence(opened))
             raise InvalidMutation("原视频收据已结清")
 
     def _end_media_generation(
@@ -3630,8 +3618,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         clean_history = copy.deepcopy(history_record)
         with self._lock:
             opened = self.open_project(project_id)["canvas"]
-            canvas = copy.deepcopy(opened)
-            canvas.pop("history", None)
+            canvas = self._project_canvas_for_persistence(opened)
             node = next((item for item in canvas.get("nodes") or [] if str(item.get("id") or "") == node_id), None)
             history = copy.deepcopy(self._history_for_update(project_id))
             detached_key = (project_id, node_id, clean_task_id)
@@ -3852,8 +3839,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
         改动前写入的 outputs 只有 {asset_id, kind}，名字其实在媒体记录里存着。
         只补没有 name 的项，已有名字一律不动，所以第二次跑是空操作（幂等）。
-        历史归 store 管（apply_mutations 会 canvas.pop("history")），因此必须在
-        store 内部改 _histories 再走 _persist_history，不能直接编辑 data 下的 JSON。
+        持久化画布不包含 history；回填必须在 store 内部改 _histories，
+        再走 _persist_history，不能直接编辑 data 下的 JSON。
         """
         summary = {
             "projects_scanned": 0,
@@ -4006,8 +3993,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     self.media_record(project_id, asset_id)
                 except ProjectStoreError as exc:
                     raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
-            canvas = copy.deepcopy(opened)
-            canvas.pop("history", None)
+            canvas = self._project_canvas_for_persistence(opened)
             nodes = canvas.setdefault("nodes", [])
             node = next((item for item in nodes if str(item.get("id") or "") == node_id), None)
             detached_key = (project_id, node_id, task_id)
@@ -4323,8 +4309,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 added.append(identity)
                 self._apply_mutation(canvas, mutation, trusted_agent_bindings=False)
 
-            canvas.pop("history", None)
-            canvas.pop("_recovery", None)
+            canvas = self._project_canvas_for_persistence(canvas)
             revision = int(previous.get("revision") or 0) + 1
             canvas.update(revision=revision, updated_at=max(_now_ms(), int(previous.get("updated_at") or 0) + 1))
             receipt = {"revision": revision, "node_ids": node_ids, "edge_ids": edge_ids, "bounds": bounds}
@@ -4389,8 +4374,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise RevisionConflict(canvas)
             # H39: a failed browser load must not silently wipe a nonempty canvas.
             original_node_count = len(canvas.get("nodes") or [])
-            canvas.pop("history", None)
-            history_unavailable = canvas.pop("history_unavailable", False)
+            history_unavailable = canvas.get("history_unavailable", False)
+            canvas = self._project_canvas_for_persistence(canvas)
             if history_unavailable and (legacy := self._canvases[project_id].get("logs")):
                 canvas["logs"] = copy.deepcopy(legacy)
             history = copy.deepcopy(self._histories.get(project_id, []))
