@@ -58,7 +58,7 @@ def ns():
     scope['Mapping'] = typing.Mapping
     bind_poll_download_ast('app/services/media.py', {'_generation_reference_value', 'is_explicit_image_mask'}, scope)
     bind_poll_download_ast('app/services/generation.py', {'_download_generation_asset', '_parallel_range_download', 'image_task_url_for_provider',
-          'fetch_image_task_payload', 'wait_for_image_task', '_generate_soon_url_candidate', '_generate_ai_image_impl',
+          'fetch_image_task_payload', 'wait_for_image_task', '_generate_soon_url_candidate', 'image_request_wire_spec', '_generate_ai_image_impl',
           '_extract_generation_image', '_split_image_reference_roles', '_require_image_reference_limit',
           '_raise_unavailable_image_reference',
           # #493：发送副本阶梯接缝在 _generate_ai_image_impl 内被调用；助手与预算模块必须同步进 scope。

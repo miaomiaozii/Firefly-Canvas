@@ -2112,9 +2112,7 @@ async def generate_minimax_provider_image(prompt, size, model, reference_images=
         'model': model,
         'prompt': str(prompt or '').strip(),
         'n': 1,
-        'size': 'auto',
-        'area': _minimax_area(params.get('resolution')),
-        'output_format': _minimax_output_format(params.get('output_format')),
+        **image_request_wire_spec(provider, model, size, '', params, minimax=True)['fields'],
         'response_format': 'url',
     }
     aspect_ratio = _minimax_aspect_ratio(params.get('aspect_ratio'))
@@ -2732,6 +2730,80 @@ async def _generate_soon_url_candidate(prompt, size, quality, model, reference_i
         progress_callback=progress_callback, lock_model=True, approved_provider=provider)
 
 
+def image_request_wire_spec(provider, model, size, quality, image_parameters=None, *, preserve_model=False,
+                            lock_model=False, default_base_url='', has_images=False, has_masks=False, minimax=False):
+    """Compute provider fields without serializing a request or opening references."""
+    params = image_parameters or {}
+    if minimax:
+        return {'model': model, 'mode': 'minimax', 'fields': {'size': 'auto',
+                'area': _minimax_area(params.get('resolution')),
+                'output_format': _minimax_output_format(params.get('output_format'))}}
+
+    comfly = ('comfly' in str(provider.get('base_url') or default_base_url or '').strip().lower()
+              or 'comfly' in str(provider.get('id') or '').strip().lower())
+    route = route_openai_image_request(provider, model, size, lock_model=lock_model)
+    routed = dict(route['params'])
+    if preserve_model:
+        routed.update({key: value for key, value in params.items()
+                       if key in {'aspect_ratio', 'resolution'} and value not in (None, '')})
+    model = route['model']
+    if preserve_model and routed.get('resolution') and (banana_model_family(model) or looks_like_gemini_image_model(model)):
+        routed['image_size'] = str(routed['resolution']).upper()
+    omit = set(route.get('omit') or ())
+    # #274：模型声明不吃的参数不能随画布选项透传，否则严格服务商直接 400（MOSS 实测 aspect_ratio/resolution/quality）。
+    for key in omit:
+        routed.pop(key, None)
+    gpt2 = is_gpt_image_2_model(model)
+    if gpt2:
+        # gpt-image 家族（含 gpt-image-2.5-flare/-sunburst）只接受 size，
+        # 必须把画布的 比例+档位 换算成合规像素，不能透传 aspect_ratio/resolution。
+        if routed.get('aspect_ratio') or routed.get('resolution'):
+            size = gpt_image_2_request_size(size, routed.pop('aspect_ratio', None), routed.pop('resolution', None))
+        else:
+            # 没有比例/档位参数时，也不能把超出服务商硬约束的像素直接发出去（如 4K 正方形 4096）。
+            size = gpt_image_2_request_size(size)
+    else:
+        # #274：非 gpt2 家族的区间型像素约束也需要在构造请求时压实（只缩分辨率，不改比例）。
+        limits = (model_spec_for(model) or {}).get('limits') or {}
+        if limits.get('max_edge') or limits.get('max_pixels'):
+            size = clamp_size_to_spec(size, limits)
+    if comfly:
+        routed.pop('resolution', None)
+    apimart = is_apimart_provider(provider)
+    mode = effective_image_request_mode(provider, model)
+    quality = str(quality or '').strip().lower()
+    quality = quality if quality in {'low', 'medium', 'high'} else ''
+    size_fields = {} if routed.get('aspect_ratio') else {'size': size}
+    quality_fields = {}
+    if mode == 'openai-responses':
+        size_fields = ({'size': size if preserve_model else responses_proxy_tool_size(size)}
+                       if size and str(size).strip().lower() != 'auto' else {})
+        fields = dict(size_fields)
+        if quality:
+            fields['quality'] = quality
+    elif mode == 'openai-video-proxy':
+        fields = {'aspect_ratio': routed.get('aspect_ratio') or runninghub_aspect_from_size(size, '1:1')}
+        if routed.get('resolution'):
+            fields['resolution'] = routed['resolution']
+    elif mode == 'fal':
+        fields = {}
+    elif mode == 'openai-json':
+        fields = {**size_fields, **routed}
+    elif apimart:
+        apimart_size, resolution = ((size, str(params.get('resolution') or ''))
+                                    if preserve_model else apimart_size_resolution(size))
+        fields = {'size': apimart_size, 'resolution': resolution}
+        if preserve_model and routed.get('aspect_ratio'):
+            fields['aspect_ratio'] = routed['aspect_ratio']
+    else:
+        if quality and (gpt2 and not has_images and not has_masks
+                        or not comfly and (has_images or 'quality' not in omit)):
+            quality_fields['quality'] = quality
+        fields = {**size_fields, **routed, **quality_fields}
+    return {'model': model, 'mode': mode, 'fields': fields, 'size': size, 'size_fields': size_fields,
+            'params': routed, 'quality_fields': quality_fields, 'gpt2': gpt2, 'comfly': comfly, 'apimart': apimart}
+
+
 async def _generate_ai_image_impl(prompt, size, quality, model, reference_images=None, provider_id='', *, preserve_model=False, image_parameters=None, progress_callback=None, lock_model=False, approved_provider=None):
     def report_progress(phase, **details):
         if not callable(progress_callback):
@@ -2777,52 +2849,20 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     if is_minimax_provider(provider):
         # #330: MiniMax H3（国内站）——非幂等计费，严禁自动重试；按是否连接参考图自动切换 edits/generations 端点。
         return await generate_minimax_provider_image(prompt, size, model, reference_images, provider, image_parameters=image_parameters, progress_callback=progress_callback)
-    is_comfly_provider = 'comfly' in str((provider.get('base_url') or _svc._main('AI_BASE_URL') or '')).strip().lower() or 'comfly' in str(provider.get('id') or '').strip().lower()
-    inline_base64 = is_comfly_provider
-    image_route = route_openai_image_request(provider, model, size, lock_model=lock_model)
-    if preserve_model:
-        route_params = {key: value for key, value in (image_parameters or {}).items() if key in {'aspect_ratio', 'resolution'} and value not in (None, '')}
-        image_route['params'].update(route_params)
-    if preserve_model and image_route['params'].get('resolution') and (banana_model_family(image_route['model']) or looks_like_gemini_image_model(image_route['model'])):
-        image_route['params']['image_size'] = str(image_route['params']['resolution']).upper()
-    model = image_route['model']
-    routed_image_params = image_route['params']
-    routed_omit = set(image_route.get('omit') or ())
-    # #274：模型声明不吃的参数（model_specs.limits.unsupported_params → route['omit']）
-    # 不能随画布选项透传，否则严格服务商直接 400（MOSS 实测 aspect_ratio/resolution/quality）。
-    for _omit_key in routed_omit:
-        routed_image_params.pop(_omit_key, None)
-    is_gpt2 = is_gpt_image_2_model(model)
-    if is_gpt2:
-        if routed_image_params.get('aspect_ratio') or routed_image_params.get('resolution'):
-            # gpt-image 家族（含 gpt-image-2.5-flare/-sunburst）只接受 size，
-            # 必须把画布的 比例+档位 换算成合规像素，不能透传 aspect_ratio/resolution。
-            size = gpt_image_2_request_size(size, routed_image_params.get('aspect_ratio'), routed_image_params.get('resolution'))
-            routed_image_params.pop('aspect_ratio', None)
-            routed_image_params.pop('resolution', None)
-        else:
-            # 没有比例/档位参数时，也不能把超出服务商硬约束的像素直接发出去（如 4K 正方形 4096）。
-            size = gpt_image_2_request_size(size)
-    else:
-        # #274：非 gpt2 家族也可能有区间型像素约束（max_edge/max_pixels/size_multiple），
-        # 预检门表达不了区间，发请求前在这里压实（只缩分辨率，不改比例）。
-        _spec_limits = ((model_spec_for(model) or {}).get('limits') or {})
-        if _spec_limits.get('max_edge') or _spec_limits.get('max_pixels'):
-            size = clamp_size_to_spec(size, _spec_limits)
-    if is_comfly_provider:
-        image_route['params'].pop('resolution', None)
-    is_apimart = is_apimart_provider(provider)
-    quality = str(quality or '').strip().lower()
-    if quality not in {'low', 'medium', 'high'}:
-        quality = ''
-    base_url = (provider.get('base_url') or _svc._main('AI_BASE_URL')).rstrip('/')
+    image_refs, mask_refs = _split_image_reference_roles(reference_images)
+    default_base_url = '' if provider.get('base_url') else _svc._main('AI_BASE_URL')
+    wire = image_request_wire_spec(provider, model, size, quality, image_parameters, preserve_model=preserve_model,
+                                   lock_model=lock_model, default_base_url=default_base_url,
+                                   has_images=bool(image_refs), has_masks=bool(mask_refs))
+    model, size, image_request_mode = wire['model'], wire['size'], wire['mode']
+    is_gpt2, is_apimart = wire['gpt2'], wire['apimart']
+    is_comfly_provider = inline_base64 = wire['comfly']
+    base_url = (provider.get('base_url') or default_base_url).rstrip('/')
     if not base_url:
         raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider['id']} 未配置 Base URL")
     gen_url = _svc.provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/images/generations')
     edit_url = _svc.provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits')
-    image_refs, mask_refs = _split_image_reference_roles(reference_images)
     # #493：预算判定移入分支内用 client.build_request 实测实际序列化；不再预扫参考图求和（旧 8M 求和策略已被用户裁定替换）。
-    image_request_mode = effective_image_request_mode(provider, model)
     _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, 6) if image_request_mode == 'openai-video-proxy' else ONLINE_IMAGE_REFERENCE_MAX)
     # #249: Long-running image modes share the configured read timeout; other phases are engineering limits.
     request_timeout = httpx.Timeout(connect=20.0, read=AI_REQUEST_TIMEOUT, write=120.0, pool=20.0) if is_gpt2 or is_apimart or image_request_mode in {'openai-json', 'openai-video-proxy', 'openai-responses', 'fal'} else AI_REQUEST_TIMEOUT
@@ -2833,12 +2873,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             data = {'model': model, 'prompt': prompt}
             if is_comfly_provider:
                 data['response_format'] = 'url'
-            if not routed_image_params.get('aspect_ratio'):
-                data['size'] = size
-            if routed_image_params:
-                data.update(routed_image_params)
-            if quality and not is_comfly_provider:
-                data['quality'] = quality
+            data.update(wire['fields'])
             if not callable(progress_callback):
                 return await client.post(
                     edit_url,
@@ -2864,9 +2899,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 binding_model=model,
             )
         elif image_request_mode == 'openai-video-proxy':
-            body = {'model': model, 'prompt': prompt, 'aspect_ratio': routed_image_params.get('aspect_ratio') or runninghub_aspect_from_size(size, '1:1')}
-            if routed_image_params.get('resolution'):
-                body['resolution'] = routed_image_params['resolution']
+            body = {'model': model, 'prompt': prompt, **wire['fields']}
             video_url = f'{base_url}/videos' if base_url.endswith('/v1') else f'{base_url}/v1/videos'
             local_image_paths = [_svc.openai_video_proxy_local_image_path(ref) for ref in image_refs]
             has_local_images = any(local_image_paths)
@@ -2911,10 +2944,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         elif image_request_mode == 'openai-responses':
             tool = {'type': 'image_generation'}
             tool['action'] = 'edit' if image_refs else 'generate'
-            if size and str(size).strip().lower() != 'auto':
-                tool['size'] = size if preserve_model else responses_proxy_tool_size(size)
-            if quality:
-                tool['quality'] = quality
+            tool.update(wire['fields'])
             size_instruction = responses_image_size_instruction(size)
             input_text = f'{size_instruction}\n\n{prompt}' if size_instruction else prompt
             content = [{'type': 'input_text', 'text': input_text}]
@@ -2933,16 +2963,13 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             # top-level fields. Other openai-json providers (Agnes) keep their existing contract.
             top_level_fields = urllib.parse.urlsplit(str(provider.get('base_url') or '')).netloc.lower() == 'api.soonstudio.ai'
             extra_body = {'response_format': 'url'}
-            body = {'model': model, 'prompt': prompt}
-            if not routed_image_params.get('aspect_ratio'):
-                body['size'] = size
+            body = {'model': model, 'prompt': prompt, **wire['size_fields']}
             if top_level_fields:
                 body.update(extra_body)
                 body['n'] = 1
             else:
                 body['extra_body'] = extra_body
-            if routed_image_params:
-                body.update(routed_image_params)
+            body.update(wire['params'])
             headers_json = _svc._main('api_headers')(provider=provider, model=model)
             json_url = gen_url
             if top_level_fields:
@@ -2967,10 +2994,11 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
 
             response, _sent_request = await _budgeted_json_send(client, build_json_request, prepared_refs, _lookup_known_body_limit(gen_url))
         elif is_apimart:
-            apimart_size, resolution = (size, str((image_parameters or {}).get('resolution') or '')) if preserve_model else apimart_size_resolution(size)
-            body = {'model': model, 'prompt': prompt, 'n': 1, 'size': apimart_size, 'resolution': resolution, 'official_fallback': False}
-            if preserve_model and routed_image_params.get('aspect_ratio'):
-                body['aspect_ratio'] = routed_image_params['aspect_ratio']
+            fields = wire['fields']
+            body = {'model': model, 'prompt': prompt, 'n': 1, 'size': fields['size'],
+                    'resolution': fields['resolution'], 'official_fallback': False}
+            if 'aspect_ratio' in fields:
+                body['aspect_ratio'] = fields['aspect_ratio']
             # #500：基线保留原图字节，未登记的体积上限由真实 413 决定；远程参考图不能压缩。
             headers_json = _svc._main('api_headers')(provider=provider, model=model)
             prepared_refs = _budgeted_prepared_references(image_refs)
@@ -2983,13 +3011,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
 
             response, _sent_request = await _budgeted_json_send(client, build_apimart_request, prepared_refs, _lookup_known_body_limit(gen_url))
         elif is_gpt2 and (not image_refs) and (not mask_refs):
-            body = {'model': model, 'prompt': prompt}
-            if not routed_image_params.get('aspect_ratio'):
-                body['size'] = size
-            if routed_image_params:
-                body.update(routed_image_params)
-            if quality:
-                body['quality'] = quality
+            body = {'model': model, 'prompt': prompt, **wire['fields']}
             response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         elif image_refs:
             files = []
@@ -3071,15 +3093,9 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 # A failed edit may already be charged; changing endpoint is still a resubmission.
                 raise HTTPException(status_code=502, detail=f'图片编辑接口调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重发，请先核对服务商任务与用量。')
         else:
-            body = {'model': model, 'prompt': prompt}
-            if not routed_image_params.get('aspect_ratio'):
-                body['size'] = size
-            body['response_format'] = 'url'
-            body['n'] = 1
-            if routed_image_params:
-                body.update(routed_image_params)
-            if quality and not is_comfly_provider and 'quality' not in routed_omit:
-                body['quality'] = quality
+            body = {'model': model, 'prompt': prompt, **wire['size_fields'], 'response_format': 'url', 'n': 1}
+            body.update(wire['params'])
+            body.update(wire['quality_fields'])
             response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         try:
             response.raise_for_status()
