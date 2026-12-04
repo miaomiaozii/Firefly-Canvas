@@ -13,6 +13,11 @@ from app.services.agent_host import AgentHostManager
 from tests.agent_loop_fixtures import isolated_event_loop_policy  # noqa: F401
 
 
+_TURN_PNG_548 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+_TURN_IMAGE_URL_548 = 'data:image/png;base64,' + _TURN_PNG_548
+_TURN_PI_IMAGE_548 = {'type': 'image', 'data': _TURN_PNG_548, 'mimeType': 'image/png'}
+
+
 @pytest.fixture(autouse=True)
 def isolated_host(monkeypatch, tmp_path):
     # No application bootstrap (or journal) is needed for queue unit tests.
@@ -62,13 +67,13 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.send_prompt(self.session, 'first')
         first = self.session._current_turn_id
         refs = [{'node_id': 'ref', 'name': 'original'}]
-        images = [{'data': 'original'}]
+        images = [_TURN_IMAGE_URL_548]
         await self.manager.send_follow_up(self.session, 'second', images=images, node_refs=refs,
                                           node_ref_context='snapshot', request_id='req')
         await self.manager.send_follow_up(self.session, 'second', request_id='req')
         await self.manager.send_follow_up(self.session, 'third', request_id='req2')
         refs[0]['name'] = 'changed'
-        images[0]['data'] = 'changed'
+        images[0] = 'changed'
         self.assertEqual(len(self.sent), 1)
         self.assertEqual([e['type'] for e in live], ['queued_input', 'queued_input'])
         self.assertEqual(live[0]['node_refs'][0]['name'], 'original')
@@ -78,8 +83,13 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
                                                     'input_delivery_attempt', 'user_prompt'])
         self.assertEqual(live[-1]['request_id'], 'req')
         self.assertNotEqual(first, second)
-        self.assertEqual(self.sent[1], {'type': 'prompt', 'message': 'second\n\nsnapshot',
-                                        'images': [{'data': 'original'}], 'streamingBehavior': 'followUp'})
+        command = dict(self.sent[1])
+        rpc_id = command.pop('id')
+        self.assertTrue(rpc_id.startswith('prompt-'))
+        self.assertEqual(UUID(hex=rpc_id[7:]).hex, rpc_id[7:])
+        self.assertNotEqual(rpc_id, self.sent[0]['id'])
+        self.assertEqual(command, {'type': 'prompt', 'message': 'second\n\nsnapshot',
+                                   'images': [_TURN_PI_IMAGE_548], 'streamingBehavior': 'followUp'})
         prompt = [e for e in self.events if e['type'] == 'user_prompt'][-1]
         self.assertEqual(prompt['request_id'], 'req')
         self.assertEqual(prompt['node_refs'][0]['name'], 'original')
@@ -92,6 +102,42 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.session._current_turn_id)
         await self.manager.send_follow_up(self.session, 'duplicate', request_id='req')
         self.assertEqual(len(self.sent), 3)
+
+    async def test_pi_prompt_rejection_retires_exact_queued_or_continuation_turn_548(self):
+        for path in ('queued', 'idle-steer', 'continuation'):
+            with self.subTest(path=path):
+                session = await self.manager.get_or_create_session('project', f'pi-{path}')
+                session.status = 'running'
+                sent = len(self.sent)
+                if path == 'idle-steer':
+                    await self.manager.send_steer(session, 'retryable', request_id=f'{path}-input')
+                else:
+                    await self.manager.send_prompt(session, 'first')
+                    if path == 'queued':
+                        await self.manager.send_follow_up(session, 'retryable', request_id=f'{path}-input')
+                    else:
+                        await self.manager.send_system_continuation(
+                            session, 'continue', turn_id=session._current_turn_id,
+                            host='pi', generation=session.generation, epoch=session.input_epoch)
+                    await self.end(session)
+                wire = self.sent[-1]
+                self.assertEqual(len(self.sent) - sent, 1 if path == 'idle-steer' else 2)
+                self.assertEqual(wire['type'], 'prompt')
+                self.assertEqual(wire['streamingBehavior'], 'steer' if path == 'idle-steer' else 'followUp')
+                await self.manager.send_follow_up(session, 'do not dispatch', request_id=f'{path}-next')
+                before_failure = len(self.events)
+                await self.manager._dispatch_event(session, {'type': 'response', 'command': 'prompt',
+                    'id': wire['id'], 'success': False, 'error': 'offline failure'}, native_pi=True)
+                outcomes = self.events[before_failure:]
+                self.assertEqual([event['type'] for event in outcomes], ['input_delivery_terminal', 'error'])
+                self.assertEqual(outcomes[0]['delivery'], 'unsent')
+                self.assertEqual(outcomes[0]['request_id'], f'{path}-next')
+                self.assertEqual(outcomes[1]['code'], 'PI_PROMPT_REJECTED')
+                self.assertEqual(outcomes[1]['request_id'], None if path == 'continuation' else f'{path}-input')
+                self.assertFalse(session.is_busy)
+                self.assertFalse(session._follow_ups)
+                self.assertIsNone(session._current_turn_id)
+                self.assertIs(wire, self.sent[-1])
 
     async def test_retry_keeps_turn_and_queue_until_terminal_end(self):
         await self.manager.send_prompt(self.session, 'first')
@@ -226,7 +272,7 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
                 session.status = 'running'
                 await self.manager.send_prompt(session, 'first')
                 refs = [{'node_id': 'ref', 'name': 'saved'}]
-                await self.manager.send_follow_up(session, 'repeat', images=[{'data': 'image'}],
+                await self.manager.send_follow_up(session, 'repeat', images=[_TURN_IMAGE_URL_548],
                                                   node_refs=refs, node_ref_context='context', request_id='old')
                 send = self.manager.send_command
                 self.manager.send_command = AsyncMock(side_effect=RuntimeError('broken'))
@@ -237,11 +283,11 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(queued['node_ref_context'], 'context')
                 self.assertEqual(queued['attachments_missing_on_restart'], 1)
                 self.assertEqual([e['delivery'] for e in self.events if e['type'] == 'input_delivery_terminal' and e.get('request_id') == 'old'][-1], 'uncertain')
-                await getattr(self.manager, method)(session, 'repeat', images=[{'data': 'image'}],
+                await getattr(self.manager, method)(session, 'repeat', images=[_TURN_IMAGE_URL_548],
                                                     node_refs=refs, node_ref_context='context', request_id='new')
                 self.assertFalse(session._follow_ups)
                 self.assertEqual(self.sent[-1]['message'], 'repeat\n\ncontext')
-                self.assertEqual(self.sent[-1]['images'], [{'data': 'image'}])
+                self.assertEqual(self.sent[-1]['images'], [_TURN_PI_IMAGE_548])
                 delivered = [e for e in self.events if e['type'] == 'user_prompt' and e.get('request_id') == 'new']
                 self.assertEqual(delivered[-1]['node_refs'], refs)
                 await self.end(session)
@@ -509,7 +555,7 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
             self.manager._persist_event = AgentHostManager._persist_event.__get__(self.manager)
             await self.manager.send_prompt(self.session, 'first')
             refs = [{'node_id': 'ref', 'name': 'snapshot'}]
-            await self.manager.send_follow_up(self.session, 'second', images=[{'data': 'bytes'}],
+            await self.manager.send_follow_up(self.session, 'second', images=[_TURN_IMAGE_URL_548],
                                               node_refs=refs, node_ref_context='context', request_id='second')
             await self.manager.send_follow_up(self.session, 'third', request_id='third')
             self.manager._persist_event(self.session, {'type': 'input_delivery_attempt', 'request_id': 'second'})

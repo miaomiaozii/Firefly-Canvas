@@ -35,6 +35,15 @@ from firefly_projects import ProjectStore
 from tests.agent_loop_fixtures import isolated_event_loop_policy  # noqa: F401
 
 
+def _assert_pi_command_548(command, expected):
+    if expected['type'] == 'prompt':
+        command = dict(command)
+        rpc_id = command.pop('id')
+        from uuid import UUID
+        assert rpc_id.startswith('prompt-') and UUID(hex=rpc_id[7:]).hex == rpc_id[7:]
+    assert command == expected
+
+
 class StdinWorker:
     """A real child process echoes the exact JSONL it received, without a model."""
 
@@ -175,16 +184,16 @@ def test_actual_worker_receives_snapshot_and_correlated_acceptance(backend, tran
     resolved = resolve_node_refs(b.store.canvas(b.pid), refs)
     status, reply = b.send(transport, input_type, {
         "message": "Original user input", "refs": refs, "request_id": "req-" + input_type,
-        **({"images": ["legacy-image"]} if input_type == "prompt" else {}),
+        **({"images": [f"data:image/png;base64,{_INLINE_PNG_548}"]} if input_type == "prompt" else {}),
     })
     assert status == 200, reply
     expected = {"success": True, "node_id": "agent", "input_type": input_type,
                 "request_id": "req-" + input_type, "node_refs": resolved["node_refs"]}
     assert reply == ({"type": "input_accepted", **expected} if transport == "ws" else expected)
     command = b.workers[-1].command()
-    assert command == {"type": "prompt" if input_type == "follow_up" else input_type,
-                       "message": "Original user input\n\n" + resolved["context"],
-                       **({"images": ["legacy-image"]} if input_type == "prompt" else {})}
+    _assert_pi_command_548(command, {"type": "prompt" if input_type == "follow_up" else input_type,
+        "message": "Original user input\n\n" + resolved["context"],
+        **({"images": [{"type": "image", "mimeType": "image/png", "data": _INLINE_PNG_548}]} if input_type == "prompt" else {})})
     context = json.loads(command["message"].split("\n", 3)[3])
     assert [node["node_id"] for node in context["summaries"]] == ["group", "p", "nested"]
     assert "FORGED" not in command["message"] and "Not recursively expanded" not in command["message"]
@@ -215,7 +224,7 @@ def test_missing_and_empty_refs_never_inherit(backend, transport, input_type):
             assert "Canvas node references" in command["message"]
         else:
             assert reply["node_refs"] == []
-            assert command == {"type": "prompt" if input_type == "follow_up" else input_type, "message": "next"}
+            _assert_pi_command_548(command, {"type": "prompt" if input_type == "follow_up" else input_type, "message": "next"})
             assert "node_refs" not in b.events()[-1]
             assert "node_ref_context" not in b.events()[-1]
             assert "request_id" not in b.events()[-1]
@@ -242,7 +251,7 @@ def test_delayed_prompt_preserves_per_message_refs_images_and_retries_failed_del
     worker.command()
     snapshot = resolve_node_refs(b.store.canvas(b.pid), [{"node_id": "p"}])
     status, reply = b.send(transport, "prompt", {"message": "queued", "refs": [{"node_id": "p"}],
-                                                  "images": ["old-image"], "request_id": "queued-id"})
+                                                  "images": [f"data:image/png;base64,{_INLINE_PNG_548}"], "request_id": "queued-id"})
     assert status == 200 and reply["node_refs"] == snapshot["node_refs"]
     queued = b.events()[-1]
     assert queued["type"] == "queued_input" and queued["request_id"] == "queued-id"
@@ -279,9 +288,12 @@ def test_delayed_prompt_preserves_per_message_refs_images_and_retries_failed_del
     asyncio.run(b.manager.send_follow_up(b.session, "ignored duplicate", request_id="queued-id"))
     assert len(attempted) == 1
     command = attempted[0]
-    assert command == {"type": "prompt", "message": "queued\n\n" + snapshot["context"] +
-                       "\n\n【参考框素材清单】Material（图片已随本消息注入；视频/超限项见跳过原因）",
-                       "streamingBehavior": "followUp", "images": ["old-image", {"type": "image", "data": base64.b64encode(content).decode("ascii"), "mimeType": "image/png"}]}
+    _assert_pi_command_548(command, {"type": "prompt", "message": "queued\n\n" + snapshot["context"] +
+        "\n\n【参考框素材清单】Material（图片已随本消息注入；视频/超限项见跳过原因）",
+        "streamingBehavior": "followUp", "images": [
+            {"type": "image", "data": _INLINE_PNG_548, "mimeType": "image/png"},
+            {"type": "image", "data": base64.b64encode(content).decode("ascii"), "mimeType": "image/png"},
+        ]})
     assert queued["text"] == "queued" and queued["node_refs"] == snapshot["node_refs"]
     assert queued["node_ref_context"] == snapshot["context"]
     assert not any(e.get("type") == "user_prompt" and e.get("request_id") == "queued-id" for e in live)
@@ -332,7 +344,7 @@ def test_rest_ws_validation_parity_before_spawn_or_send(backend, input_type, ext
         ws.send_json({"type": "prompt", "message": "recovered", "request_id": "recovery"})
         assert ws.receive_json()["type"] == "input_accepted"
     assert b.spawns == ["agent"]  # only the recovery prompt may start a worker
-    assert b.workers[-1].command() == {"type": "prompt", "message": "recovered"}
+    _assert_pi_command_548(b.workers[-1].command(), {"type": "prompt", "message": "recovered"})
     assert len(b.events()) == 1 and b.events()[0]["request_id"] == "recovery"
 
 
@@ -435,6 +447,91 @@ def test_hostile_node_text_is_json_data_without_source_io(backend, monkeypatch, 
     assert reads == []
 
 
+_INLINE_PNG_548 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+
+@pytest.mark.parametrize("transport", ["rest", "ws"])
+@pytest.mark.parametrize("with_image,with_file", [(False, False), (True, False), (False, True), (True, True)])
+def test_pi_prompt_uses_typed_inline_media_and_keeps_attachment_records_548(backend, transport, with_image, with_file):
+    b = backend
+    body = {"message": "literal text", "request_id": "typed-548"}
+    if with_image:
+        body["images"] = [f"data:image/png;base64,{_INLINE_PNG_548}"]
+    if with_file:
+        uploaded = b.client.post(b.base + "/attachments", content=b"offline file", headers={
+            "content-type": "text/plain", "x-attachment-name": "note.txt"})
+        assert uploaded.status_code == 200, uploaded.text
+        body["attachments"] = [uploaded.json()["id"]]
+    status, receipt = b.send(transport, "prompt", body)
+    assert status == 200, receipt
+    command = b.workers[-1].command()
+    assert command["message"].startswith("literal text")
+    assert ("note.txt" in command["message"]) is with_file
+    expected = [{"type": "image", "data": _INLINE_PNG_548, "mimeType": "image/png"}] if with_image else []
+    assert command.get("images", []) == expected
+    assert _INLINE_PNG_548 not in json.dumps(b.events())
+    assert bool(b.events()[-1].get("attachments")) is with_file
+
+
+@pytest.mark.parametrize("image", ["data:video/mp4;base64,AAAA", "data:audio/wav;base64,AAAA",
+                                  "data:image/svg+xml;base64,AAAA", "data:image/png;base64,!!!", "old-client-image"])
+def test_pi_invalid_inline_media_never_reaches_worker_548(backend, image):
+    b = backend
+    worker = b.start()
+    for transport in ("rest", "ws"):
+        status, rejected = b.send(transport, "prompt", {
+            "message": "reject", "images": [image], "request_id": "bad-inline-548",
+        })
+        detail = rejected["detail"] if transport == "rest" else rejected
+        assert status != 200 and detail["code"] == "INVALID_ARGUMENT", rejected
+        assert "图片" in detail["message"]
+        assert worker.received.empty() and b.events() == [] and not b.session.is_busy
+
+
+def test_pi_inline_declared_mime_and_byte_limits_548(backend, monkeypatch):
+    import base64
+    b = backend
+    worker = b.start()
+    png = f"data:image/png;base64,{_INLINE_PNG_548}"
+    size = len(base64.b64decode(_INLINE_PNG_548))
+    monkeypatch.setattr(agent_host, "PI_PROMPT_IMAGE_BYTES", size)
+    monkeypatch.setattr(agent_host, "PI_PROMPT_IMAGE_TOTAL_BYTES", size * 2)
+    for images, reason in [([png] * 3, "合计"), ([png.replace("image/png", "image/jpeg")], "申报格式"),
+                           ([png + "AAAA"], "单张")]:
+        status, reply = b.send("rest", "prompt", {"message": "bounded", "images": images})
+        assert status == 400 and reason in reply["detail"]["message"], reply
+        assert worker.received.empty() and b.events() == [] and not b.session.is_busy
+    status, reply = b.send("rest", "prompt", {"message": "bounded", "images": [png, png]})
+    assert status == 200, reply
+    _assert_pi_command_548(worker.command(), {"type": "prompt", "message": "bounded", "images": [
+        {"type": "image", "data": _INLINE_PNG_548, "mimeType": "image/png"},
+        {"type": "image", "data": _INLINE_PNG_548, "mimeType": "image/png"},
+    ]})
+
+
+def test_pi_prompt_failure_is_correlated_terminal_and_next_turn_can_start_548(backend):
+    b = backend
+    assert b.send("rest", "prompt", {"message": "first", "request_id": "first-548"})[0] == 200
+    sent = b.workers[-1].command()
+    command_id = sent.get("id", "missing-before-fix")
+    async def reply_to_pi(reply_id, generation=None):
+        await b.manager._dispatch_event(b.session, {"type": "response", "command": "prompt", "id": reply_id,
+                                                     "success": False, "error": "offline refusal"},
+                                        host="pi", generation=generation, native_pi=True)
+    asyncio.run(reply_to_pi("wrong-id"))
+    asyncio.run(reply_to_pi(command_id, b.session.generation - 1))
+    assert b.session.is_busy and not any(e["type"] == "error" for e in b.events())
+    asyncio.run(reply_to_pi(command_id))
+    assert not b.session.is_busy and b.session.last_error
+    failure = [e for e in b.events() if e["type"] == "error"][-1]
+    assert failure["level"] == "error" and failure["request_id"] == "first-548"
+    assert b.send("rest", "prompt", {"message": "second", "request_id": "second-548"})[0] == 200
+    second = b.workers[-1].command()
+    assert second["id"] != command_id
+    asyncio.run(reply_to_pi(command_id))
+    assert b.session.is_busy
+
+
 @pytest.mark.parametrize("transport", ["rest", "ws"])
 def test_legacy_material_refs_and_images_are_not_overwritten(backend, transport):
     import base64
@@ -450,10 +547,11 @@ def test_legacy_material_refs_and_images_are_not_overwritten(backend, transport)
     skipped = [{"name": "Material video", "reason": "视频本轮不注入"}]
     encoded = base64.b64encode(content).decode("ascii")
     status, reply = b.send(transport, "prompt", {"message": "original", "refs": [{"node_id": "p"}],
-                                                "images": ["old-client-image"], "request_id": "materials"})
+                                                "images": [f"data:image/png;base64,{_INLINE_PNG_548}"], "request_id": "materials"})
     assert status == 200, reply
     command = b.workers[-1].command()
-    assert command["images"] == ["old-client-image", {"type": "image", "data": encoded, "mimeType": "image/png"}]
+    assert command["images"] == [{"type": "image", "data": _INLINE_PNG_548, "mimeType": "image/png"},
+                                 {"type": "image", "data": encoded, "mimeType": "image/png"}]
     event = b.events()[-1]
     assert event["text"] == "original"
     assert event["refs"] == [{"node_id": "material-image", "name": "Material A"}]
@@ -490,7 +588,9 @@ def _save_and_check_snapshot_chronology(b, monkeypatch, transport):
     if selected_host == "pi":
         asyncio.run(b.manager._dispatch_event(b.session, {"type": "agent_settled"}))
         expected["streamingBehavior"] = "followUp"
-    assert worker.command() == expected
+        _assert_pi_command_548(worker.command(), expected)
+    else:
+        assert worker.command() == expected
     accepted = [e for e in b.events() if e["type"] in ("user_prompt", "queued_input")]
     assert [e["type"] for e in accepted] == ["user_prompt", "queued_input", "queued_input", "user_prompt", "queued_input", "user_prompt"]
     assert accepted[2]["request_id"] == accepted[3]["request_id"] == "f1"
@@ -653,8 +753,8 @@ def test_legacy_rest_json_string_body_still_supported(backend, input_type):
     worker = b.start()
     status, reply = b.send("rest", input_type, "legacy string")
     assert status == 200, reply
-    assert worker.command() == {"type": "prompt", "message": "legacy string",
-                                **({"streamingBehavior": "steer"} if input_type == "steer" else {})}
+    _assert_pi_command_548(worker.command(), {"type": "prompt", "message": "legacy string",
+        **({"streamingBehavior": "steer"} if input_type == "steer" else {})})
 
 
 @pytest.mark.parametrize("images", [None, "not-an-array", [12]])
@@ -697,8 +797,8 @@ def test_request_id_without_refs_is_saved_without_context(backend, transport, in
     worker = b.start()
     status, reply = b.send(transport, input_type, {"message": "plain", "request_id": "plain-id"})
     assert status == 200 and reply["request_id"] == "plain-id" and reply["node_refs"] == []
-    assert worker.command() == {"type": "prompt", "message": "plain",
-                                **({"streamingBehavior": "steer"} if input_type == "steer" else {})}
+    _assert_pi_command_548(worker.command(), {"type": "prompt", "message": "plain",
+        **({"streamingBehavior": "steer"} if input_type == "steer" else {})})
     event = b.events()[-1]
     assert event["request_id"] == "plain-id" and "node_refs" not in event and "node_ref_context" not in event
 
@@ -768,8 +868,8 @@ def test_connected_ws_reloads_refs_and_recovers_from_actual_send_failure(backend
             assert ws.receive_json()["type"] == "input_accepted"
     finally:
         worker.process.stdin = original_stdin
-    assert worker.command() == {"type": "prompt", "message": "repaired",
-                                **({"streamingBehavior": "steer"} if input_type == "steer" else {})}
+    _assert_pi_command_548(worker.command(), {"type": "prompt", "message": "repaired",
+        **({"streamingBehavior": "steer"} if input_type == "steer" else {})})
     assert len(b.events()) == 1 and b.events()[0]["request_id"] == "repaired"
 
 
@@ -835,7 +935,7 @@ def test_busy_input_keeps_attachment_snapshot_through_delivery_and_restart(backe
     status, reply = b.send(transport, "prompt", {"message": "start", "request_id": "start"})
     assert status == 200, reply
     worker = b.workers[0]
-    assert worker.command() == {"type": "prompt", "message": "start"}
+    _assert_pi_command_548(worker.command(), {"type": "prompt", "message": "start"})
     for request_id, record in (("first", first), ("pending", pending)):
         status, reply = b.send(transport, input_type, {
             "message": request_id, "attachments": [record["id"]], "request_id": request_id,

@@ -53,6 +53,47 @@ _EVENTS_PAGE_KEY = os.urandom(32)
 _EVENTS_PAGE_CHUNK = 65536
 
 
+PI_PROMPT_IMAGE_BYTES = 5_000_000
+PI_PROMPT_IMAGE_TOTAL_BYTES = 20_000_000
+_PI_PROMPT_IMAGE_HEADERS = {
+    'data:image/png;base64': ('image/png', (b'\x89PNG\r\n\x1a\n',)),
+    'data:image/jpeg;base64': ('image/jpeg', (b'\xff\xd8\xff',)),
+    'data:image/gif;base64': ('image/gif', (b'GIF87a', b'GIF89a')),
+    'data:image/webp;base64': ('image/webp', (b'RIFF',)),
+}
+
+
+class PiPromptImageError(ValueError):
+    """The inline attachment cannot be represented as Pi ImageContent."""
+
+
+def _decode_pi_prompt_images(images: list | None) -> list:
+    result = []
+    total = 0
+    for image in images or []:
+        header, sep, encoded = image.partition(',') if isinstance(image, str) else ('', '', '')
+        accepted = _PI_PROMPT_IMAGE_HEADERS.get(header.lower())
+        if not sep or accepted is None:
+            raise PiPromptImageError('Pi 的内嵌附件只接受 PNG、JPEG、GIF 或 WebP 图片。')
+        # Bound decoding before allocating bytes; check the exact byte length below.
+        if len(encoded) > 4 * ((PI_PROMPT_IMAGE_BYTES + 2) // 3):
+            raise PiPromptImageError('Pi 的单张内嵌图片不能超过 5 MB。')
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            raise PiPromptImageError('Pi 的内嵌图片 Base64 无效。') from None
+        mime, signatures = accepted
+        if not content.startswith(signatures) or (mime == 'image/webp' and content[8:12] != b'WEBP'):
+            raise PiPromptImageError('Pi 的内嵌图片内容与申报格式不符。')
+        if len(content) > PI_PROMPT_IMAGE_BYTES:
+            raise PiPromptImageError('Pi 的单张内嵌图片不能超过 5 MB。')
+        total += len(content)
+        if total > PI_PROMPT_IMAGE_TOTAL_BYTES:
+            raise PiPromptImageError('Pi 的本轮内嵌图片合计不能超过 20 MB。')
+        result.append({'type': 'image', 'data': encoded, 'mimeType': mime})
+    return result
+
+
 class InvalidEventsCursor(ValueError):
     """Malformed event identifier or paging cursor."""
 
@@ -557,6 +598,7 @@ class AgentSession:
     _codex_completed_model: Optional[tuple[str, str]] = None
     _codex_usage_baseline: Optional[CodexUsageBaseline] = field(default=None, repr=False)
     _pi_abort_watchdog: Optional[asyncio.Task] = field(default=None, repr=False)
+    _pi_prompt_send: Optional[tuple] = field(default=None, repr=False)
     _input_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _follow_ups: deque = field(default_factory=deque, repr=False)
     _follow_up_ids: set = field(default_factory=set, repr=False)
@@ -774,6 +816,7 @@ class AgentHostManager:
         if host != 'codex' or session.agent_cli != host or session.ext_session_id != ext_session_id:
             session._codex_usage_baseline = None
         session._generation += 1
+        session._pi_prompt_send = None
         session.agent_cli = host
         session.model = model
         session.reasoning_effort = reasoning_effort
@@ -1017,6 +1060,7 @@ class AgentHostManager:
             if not self._runtime_matches(session, host, generation):
                 return
             self._cancel_pi_abort_watchdog(session)
+            session._pi_prompt_send = None
             session._turn_open = session._pi_settling = False
             session._pi_settlement_deadline = None
             session._native_state = {}
@@ -1068,6 +1112,9 @@ class AgentHostManager:
         if not self._runtime_matches(session, host, generation):
             return
         _etype = event.get("type", "")
+        if native_pi and _etype == 'response' and event.get('command') == 'prompt':
+            if await self._settle_pi_prompt_response(session, event, host, generation):
+                return
         if native_pi and session._pi_abort_watchdog is not None:
             if _etype in ('error', 'llm_error') or (_etype == 'auto_retry_end' and event.get('success') is False):
                 # The abort can end the transport before a terminal model frame is written.
@@ -1107,6 +1154,7 @@ class AgentHostManager:
             session._turn_has_output = False
         elif event_type == "agent_end":
             session._turn_open = False
+            session._pi_prompt_send = None
             session.status = "running"
             session._retrying = event.get("willRetry") is True
             # Pi can ACK without consuming input after its last queue check.
@@ -1155,6 +1203,43 @@ class AgentHostManager:
                             session._current_request_id = None
                             if not session._pi_settling:
                                 await self._deliver_follow_up(session)
+
+    async def _settle_pi_prompt_response(self, session: AgentSession, event: dict, host: str, generation: int) -> bool:
+        pending = session._pi_prompt_send
+        if (host != 'pi' or not pending or type(event.get('success')) is not bool
+                or event.get('id') != pending[0] or session.process is not pending[1]
+                or (generation, session._current_turn_id) != pending[2:4]):
+            return False
+        request_id = pending[4]
+        if event['success']:
+            session._pi_prompt_send = None
+            if request_id is not None:
+                event['prompt_request_id'] = request_id
+            return False
+        async with session._input_lock:
+            if (session._pi_prompt_send is not pending or not self._runtime_matches(session, host, generation)
+                    or session._stopping or session._pi_abort_watchdog is not None):
+                return False
+            session._pi_prompt_send = None
+            # A rejected RPC never started this turn. Don't synthesize agent_end or
+            # send queued input from the reader on a failed command (#531, #548).
+            message = 'Pi 未接受本轮输入。请检查附件和模型设置后重试。'
+            session.last_error = message
+            session.status = 'running'
+            session._turn_open = False
+            session._pi_settling = False
+            session._pi_settlement_deadline = None
+            session._retrying = False
+            session._native_state = {}
+            session._current_turn_id = None
+            session._current_request_id = None
+            session._layout_response_epoch += 1
+            await self._classify_follow_ups(session)
+            await self._dispatch_event(session, {
+                'type': 'error', 'level': 'error', 'code': 'PI_PROMPT_REJECTED',
+                'message': message, 'request_id': request_id,
+            }, host=host, generation=generation)
+        return True
 
     async def _broadcast_event(self, session: AgentSession, event: dict, *, host: str, generation: int) -> None:
         for handler in list(session.event_handlers):
@@ -1289,6 +1374,8 @@ class AgentHostManager:
                           node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None,
                           streaming_behavior=None) -> None:
         """Admit an input atomically with end-of-turn queue delivery."""
+        if session.agent_cli == 'pi':
+            images = _decode_pi_prompt_images(images)
         async with session._input_lock:
             if request_id is not None and request_id in session._recovered_input_ids:
                 raise ValueError("Request ID exists in recovered history; use a new ID to confirm")
@@ -1370,13 +1457,26 @@ class AgentHostManager:
                 rpc_images.append(payload)
         if rpc_images:
             command["images"] = rpc_images
-        await self.send_command(session, command)
+        await self._write_pi_prompt(session, command, request_id)
         # Record acceptance only after a successful host send (no false history on
         # broken stdin/spawn). No await between pi send and persist, so the reader
         # cannot overtake this user_prompt round boundary on the event loop.
         self._persist_event(session, user_payload, accepted_input=True)
         session.status = "busy"
         return user_payload
+
+    async def _write_pi_prompt(self, session: AgentSession, command: dict, request_id: str | None) -> None:
+        command['id'] = f'prompt-{uuid.uuid4().hex}'
+        # Reader-mediated FIFO delivery cannot wait for the response on the same pipe.
+        pending = (command['id'], session.process, session.generation, session._current_turn_id, request_id)
+        session._pi_prompt_send = pending
+        try:
+            await self.send_command(session, command)
+        except BaseException:
+            if session._pi_prompt_send is pending:
+                session._pi_prompt_send = None
+            raise
+        session.last_error = ''
 
     def _collect_reference_images(self, session: AgentSession) -> tuple[list, list]:
         """agent.refFrameId → smart-group 成员 → 可注入图片清单（纯读，失败全降级）。
@@ -1575,8 +1675,8 @@ class AgentHostManager:
                         queued['generation'] = session.generation
             else:
                 # Pi's follow_up cannot start a run. Keep the original Firefly turn above.
-                await self.send_command(session, {'type': 'prompt', 'message': item['message'],
-                                                  'streamingBehavior': 'followUp'})
+                await self._write_pi_prompt(session, {'type': 'prompt', 'message': item['message'],
+                                                      'streamingBehavior': 'followUp'}, None)
                 session.status = 'busy'
         except BaseException:
             session._current_turn_id = None
@@ -1589,6 +1689,8 @@ class AgentHostManager:
     async def send_follow_up(self, session: AgentSession, message: str, *, images=None,
                              node_refs=None, node_ref_context: str = "", request_id=None, attachment_refs=None) -> None:
         """Queue locally while busy, otherwise start a new logical turn."""
+        if session.agent_cli == 'pi':
+            images = _decode_pi_prompt_images(images)
         # Normal in-flight starts reserve their turn before awaiting delivery.
         if session._input_lock.locked() and session._current_turn_id is not None and not session._codex_cleanup:
             await self._enqueue_follow_up(session, message, images=images, node_refs=node_refs,
@@ -2537,6 +2639,7 @@ class AgentHostManager:
         session._turn_open = session._response_finishing = session._pi_settling = session._retrying = False
         session._pi_settlement_deadline = None
         session._current_turn_id = None
+        session._pi_prompt_send = None
         session._codex_cleanup = False
         async with session._input_lock:
             await self._classify_follow_ups(session)

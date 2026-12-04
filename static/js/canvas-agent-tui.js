@@ -261,6 +261,9 @@ function agentNodeRefsPrepare(nodeId, kind, message, images = [], options = {}) 
     if (kind === 'prompt') state.status = 'busy';
     else state.queuedInputs.add(snapshot.id);
     refs.pending.set(snapshot.id, snapshot);
+    // A Firefly receipt only acknowledges dispatch. Keep the latest Pi draft
+    // until the matching native response, without retaining older inline bytes (#548).
+    if (!control && snapshot.host === 'pi') refs.latestPiInput = snapshot;
     options.onPrepared?.(snapshot);
     snapshot.timer = setTimeout(() => agentNodeRefsSettle(nodeId, state, snapshot, null, tr('smart.agentRefUnconfirmed'), true), 30000);
     return snapshot;
@@ -285,7 +288,10 @@ function agentNodeRefsSettle(nodeId, state, snapshot, receipt, error = '', uncer
     if (!refs.pending.has(snapshot.id)) return;
     // A timeout is not a rejection: retain correlation for late REST/WS receipts.
     if (!uncertain) refs.pending.delete(snapshot.id);
-    if (!receipt && !uncertain) state.queuedInputs.delete(snapshot.id);
+    if (!receipt && !uncertain) {
+        state.queuedInputs.delete(snapshot.id);
+        if (refs.latestPiInput === snapshot) delete refs.latestPiInput;
+    }
     clearTimeout(snapshot.timer);
     if (receipt) {
         if (refs.error === snapshot.row.delivery_error) refs.error = '';
@@ -354,6 +360,28 @@ function agentNodeRefsTransport(nodeId, projectId, snapshot) {
 }
 function agentNodeRefsApplyEvent(nodeId, event, recordedAt) {
     const state = getAgentTuiState(nodeId), refs = agentNodeRefsInit(state);
+    if (event.type === 'response' && event.command === 'prompt' && event.success === true
+        && event.prompt_request_id && refs.latestPiInput?.id === event.prompt_request_id) {
+        delete refs.latestPiInput;
+    }
+    if (event.type === 'error' && event.code === 'PI_PROMPT_REJECTED') {
+        const id = event.request_id;
+        if (id) {
+            const pending = refs.pending.get(id) || (refs.latestPiInput?.id === id ? refs.latestPiInput : null);
+            if (pending) {
+                refs.pending.set(id, pending);
+                agentNodeRefsSettle(nodeId, state, pending, null, event.message);
+            }
+            const row = state.messages.find(message => message.request_id === id);
+            if (row) {
+                row.delivery = 'unconfirmed';
+                row.delivery_error = event.message;
+                row.piRejected = true;
+            }
+        }
+        // The runtime error is still rendered and replayed by the normal error path.
+        return false;
+    }
     if (event.type === 'input_accepted' || event.type === 'input_rejected') {
         const pending = refs.pending.get(event.request_id);
         if (pending && event.input_type === pending.kind) {
@@ -366,6 +394,7 @@ function agentNodeRefsApplyEvent(nodeId, event, recordedAt) {
     else if (event.type === 'agent_start') state.queueStopped = false;
     if (event.type === 'input_delivery_terminal') {
         state.queuedInputs.delete(event.request_id);
+        if (refs.latestPiInput?.id === event.request_id) delete refs.latestPiInput;
         const row = state.messages.find(msg => msg.request_id === event.request_id);
         if (row) {
             row.delivery = event.delivery;
@@ -392,7 +421,7 @@ function agentNodeRefsApplyEvent(nodeId, event, recordedAt) {
             existing.node_refs = canonical;
             existing.attachments_missing_on_restart = event.attachments_missing_on_restart || 0;
             if (event.attachments) existing.attachments = attachments;
-            existing.delivery = 'accepted';
+            if (!existing.piRejected) existing.delivery = 'accepted';
             if (event.type === 'user_prompt') {
                 existing.role = 'user';
                 existing.text = String(event.text || '');
@@ -419,6 +448,7 @@ function agentNodeRefsForget(nodeId) {
     if (state && state.nodeRefsDraft) {
         for (const pending of state.nodeRefsDraft.pending.values()) clearTimeout(pending.timer);
         state.nodeRefsDraft.pending.clear();
+        delete state.nodeRefsDraft.latestPiInput;
     }
     if (agentNodeRefsRuntime.activeId === nodeId) agentNodeRefsRuntime.activeId = '';
 }
@@ -1300,6 +1330,16 @@ function loadOlderAgentEvents(nodeId, state) {
         });
 }
 
+function agentSettlePiPromptRuntime(state, detail) {
+    // A failed prompt RPC never started a turn. A generic runtime error still offers Stop.
+    state.hostRunning = true;
+    state.hostBusy = false;
+    state.status = 'idle';
+    state._aborted = false;
+    state._turnFailed = true;
+    agentRecordRuntimeIssue(state, 'Error', detail);
+}
+
 function handleAgentEvent(nodeId, event) {
     const state = getAgentTuiState(nodeId);
     if (agentIsReadonly(state) || (event.host || 'pi') !== state.viewHost) return;
@@ -1307,13 +1347,25 @@ function handleAgentEvent(nodeId, event) {
     // #318 票 C：seq 去重（live/回放共用一条链）；回放在途先缓冲防丢缺口。
     const seq = Number(event.seq);
     if (Number.isFinite(seq)) {
-        if (state._replayInFlight || state.historyBlocked) {
+        const lastSeq = state.lastSeq || 0;
+        const replaying = state._replayInFlight || state.historyBlocked;
+        const gap = state.historyLoaded && state.projectId && seq > lastSeq + 1;
+        // user_prompt persists without a live frame. A fresh live rejection may
+        // arrive across that gap, but historical replay must not change runtime.
+        if ((replaying || gap) && event.type === 'error' && event.code === 'PI_PROMPT_REJECTED'
+            && seq > Math.max(lastSeq, state._piPromptRuntimeSeq || 0) && !state.stopPending) {
+            state._piPromptRuntimeSeq = seq;
+            agentSettlePiPromptRuntime(state, agentRuntimeEventDetail(event));
+            agentNodeRefsApplyEvent(nodeId, event);
+            renderAgentNode(nodeId);
+        }
+        if (replaying) {
             state._replayBuffer = state._replayBuffer || [];
             state._replayBuffer.push(event);
             return;
         }
-        if (seq <= (state.lastSeq || 0)) return;
-        if (state.historyLoaded && state.projectId && seq > (state.lastSeq || 0) + 1) {
+        if (seq <= lastSeq) return;
+        if (gap) {
             state._replayBuffer.push(event);
             replayAgentEvents(nodeId, state);
             return;
@@ -1710,12 +1762,17 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
                 if (!state._applyingReplay) state.runtimeNotice = { level, detail, rawDetail };
                 break;
             }
-            if (state.stopPending || state._aborted) break;
-            const kind = state.hostRunning === false ? 'Start' : 'Error';
-            if (!state._applyingReplay) state.status = state.hostRunning === true ? 'error' : 'failed';
+            const rejectedPrompt = event.code === 'PI_PROMPT_REJECTED';
+            if (state.stopPending || (state._aborted && !rejectedPrompt)) break;
+            const kind = !rejectedPrompt && state.hostRunning === false ? 'Start' : 'Error';
+            if (rejectedPrompt) {
+                if (!state._applyingReplay) agentSettlePiPromptRuntime(state, detail);
+            } else {
+                if (!state._applyingReplay) state.status = state.hostRunning === true ? 'error' : 'failed';
+                agentRecordRuntimeIssue(state, kind, detail, rawDetail ? { rawDetail } : {});
+            }
             state._turnFailed = true;
             finalizeAgentStreamingTurn(state);
-            agentRecordRuntimeIssue(state, kind, detail, rawDetail ? { rawDetail } : {});
             // #280: reconnect can resend the same failure. Deduplicate history independently of the live banner, including during replay.
             if (state.lastHistoryError?.kind !== kind || state.lastHistoryError?.detail !== detail) {
                 state.lastHistoryError = { kind, detail };
@@ -1956,6 +2013,7 @@ function resetAgentSettingsHistory(request) {
     // #408: a confirmed branch boundary also invalidates display and replay state.
     resetAgentTimeline(state);
     state.lastSeq = 0;
+    delete state._piPromptRuntimeSeq;
     state._replayBuffer = [];
     state._replayInFlight = false;
     state.historyLoaded = false;

@@ -16,7 +16,8 @@ from app.routers import api_agent_tools as tools
 from tests.test_agent_plan_apply_484 import drain, headers, track_lifetime
 from tests.test_agent_plan_present_binding_482 import binding_http, ORIGINAL_SID
 from tests.test_agent_plan_resumable_hosted_475 import (
-    live_http, hosted_imported_475 as imported, hosted_confirm_475 as confirm, read, operations, inputs, end_response, wait_record,
+    assert_pi_continuation_wire_475, live_http, hosted_imported_475 as imported,
+    hosted_confirm_475 as confirm, read, operations, inputs, end_response, wait_record,
 )
 
 
@@ -292,10 +293,7 @@ def test_R07_pending_competitor_and_repeated_decisions_preserve_one_real_late_ap
                 assert len(http.processes) == len(old_native[1]) + 1
                 assert http.processes[-1].stdin.getvalue() == sent['text']
             else:
-                commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-                assert [c for c in commands if c.get('streamingBehavior') == 'followUp'] == [
-                    {'type': 'prompt', 'message': sent['text'], 'streamingBehavior': 'followUp'},
-                ]
+                assert_pi_continuation_wire_475(session.process, sent['text'])
         assert read(http, draft, actor) == saved and operations(http) == saved_ops
     finally:
         confirm(http, actor, event, False)
@@ -448,10 +446,7 @@ def test_R12_actual_testclient_lifespan_loop_shutdown_does_not_revive_old_gate(
                 assert len(http.processes) == len(old_native[1]) + 1
                 assert http.processes[-1].stdin.getvalue() == sent['text']
             else:
-                commands = [json.loads(line) for line in session.process.stdin.getvalue().splitlines()]
-                assert [c for c in commands if c.get('streamingBehavior') == 'followUp'] == [
-                    {'type': 'prompt', 'message': sent['text'], 'streamingBehavior': 'followUp'},
-                ]
+                assert_pi_continuation_wire_475(session.process, sent['text'])
     before_close_native = native_inputs(http, actor)
     # This exits the real TestClient application lifespan and its execution loop, not an internal task.
     close()

@@ -10,7 +10,7 @@ from app.constants import NODE_TYPE_AGENT
 from app.services.agent_host import (
     agent_host_manager, InvalidEventsCursor, StaleEventsCursor, CorruptEventsLog,
     PI_ABORT_STOP_FAILED_MESSAGE, PI_ABORT_TIMEOUT_MESSAGE, PI_VERSION_ERROR_PREFIX,
-    validate_events_identifiers,
+    PiPromptImageError, validate_events_identifiers,
 )
 from app.services.agent_errors import agent_error, translate_detail
 from app.services.agent_message_refs import resolve_node_refs
@@ -537,6 +537,8 @@ async def _send_input_admitted(project_id: str, node_id: str, input_type: str, b
             await send(session, body["message"], **metadata)
     except HTTPException:
         raise
+    except PiPromptImageError as exc:
+        raise agent_error(400, 'INVALID_ARGUMENT', str(exc)) from exc
     except Exception as exc:
         raise agent_error(502, "UPSTREAM_MODEL_ERROR", f"Agent input send failed: {exc}") from exc
     accepted = {"success": True, "node_id": node_id, "input_type": input_type,

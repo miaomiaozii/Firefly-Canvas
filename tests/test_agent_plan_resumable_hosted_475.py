@@ -1,6 +1,7 @@
 """Real admission/readers and offline native pipes; not native/model behavior (#475)."""
 from copy import deepcopy
 import json
+import re
 import time
 from uuid import uuid4
 
@@ -68,6 +69,16 @@ def wait_record(http, actor, predicate):
             return found[-1]['event']
         time.sleep(.01)
     pytest.fail('Expected public delivery event was not persisted')
+
+
+def assert_pi_continuation_wire_475(process, text):
+    commands = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
+    continuations = [cmd for cmd in commands if cmd.get('streamingBehavior') == 'followUp']
+    assert len(continuations) == 1
+    command = continuations[0]
+    command_id = command.get('id', '')
+    assert re.fullmatch(r'prompt-[0-9a-f]{32}', command_id)
+    assert command == {'type': 'prompt', 'message': text, 'streamingBehavior': 'followUp', 'id': command_id}
 
 
 def hosted_effects_475(http):

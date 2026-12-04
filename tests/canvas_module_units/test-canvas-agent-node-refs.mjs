@@ -87,6 +87,67 @@ test('rejection restores the failed draft and references, but never overwrites a
         assert.deepEqual(f.requests[0].refs,[{node_id:newer?'p':'i'}]);
     }
 });
+test('#548 native rejection restores dispatched Pi text, references and attachments',async()=>{
+    for (const newer of [false,true]) {
+        const f=fixture();
+        f.context.input={value:'  original draft  ',style:{}};
+        f.run("getAgentTuiState('a').viewHost='pi';getAgentTuiState('a').hostRunning=true;getAgentTuiState('a').hostBusy=true;getAgentTuiState('a').pendingImages=[{name:'original.png',attachmentId:'original-id'}];syncAgentInputNodeRefs('a');agentTuiSendInput(input,'a','project')");
+        await new Promise(resolve=>setImmediate(resolve));
+        const requestId=f.requests[0].body.request_id;
+        assert.equal(f.run("getAgentTuiState('a').messages[0].delivery"),'accepted');
+        assert.equal(f.run("getAgentTuiState('a').pendingImages.length"),0);
+        if (newer) f.run("getAgentTuiState('a').draft='new draft';getAgentTuiState('a').pendingImages=[{name:'new.png',attachmentId:'new-id'}];canvasState.selectedIds=['p'];syncAgentInputNodeRefs('a')");
+        f.context.failure={type:'error',level:'error',code:'PI_PROMPT_REJECTED',request_id:requestId,message:'Pi 未接受本轮输入。'};
+        f.run("applyAgentEventBody('a',failure)");
+        assert.equal(f.run("getAgentTuiState('a').hostBusy"),false);
+        assert.equal(f.run("getAgentTuiState('a').status"),'idle');
+        assert.match(f.run("getAgentTuiState('a').runtimeIssue.detail"),/Pi 未接受/);
+        assert.equal(f.run("getAgentTuiState('a').messages[0].delivery"),'unconfirmed');
+        assert.equal(f.run("getAgentTuiState('a').draft"),newer?'new draft':'  original draft  ');
+        assert.equal(f.run("getAgentTuiState('a').pendingImages[0].attachmentId"),newer?'new-id':'original-id');
+        assert.equal(f.run("agentNodeRefsIds(getAgentTuiState('a'))[0]"),newer?'p':'i');
+        assert.equal(f.requests.length,1);
+    }
+});
+test('#548 live rejection settles the composer across a persisted prompt history gap',async()=>{
+    const f=fixture();
+    const submit=f.context.fetch;
+    let loadHistory;
+    f.context.fetch=(url,options)=>options?.body ? submit(url,options) : new Promise(resolve=>{loadHistory=resolve;});
+    f.context.input={value:'reject this image',style:{}};
+    f.run("Object.assign(getAgentTuiState('a'), {viewHost:'pi',projectId:'project',historyLoaded:true,lastSeq:1,hostRunning:true,pendingImages:[{name:'original.png',attachmentId:'original-id',dataUrl:'data:image/png;base64,YQ=='}]});agentTuiSendInput(input,'a','project')");
+    await new Promise(resolve=>setImmediate(resolve));
+    const requestId=f.requests[0].body.request_id;
+    f.context.failure={type:'error',level:'error',code:'PI_PROMPT_REJECTED',request_id:requestId,message:'Pi 未接受本轮输入。',host:'pi',seq:3};
+    f.run("handleAgentEvent('a',failure)");
+    assert.equal(f.run("getAgentTuiState('a').status"),'idle');
+    assert.equal(f.run("getAgentTuiState('a').draft"),'reject this image');
+    loadHistory({ok:true,json:async()=>({events:[{seq:2,event:{type:'user_prompt',request_id:requestId,input_type:'prompt',text:'reject this image',host:'pi',node_refs:[],attachments:[{name:'original.png'}]}},{seq:3,event:f.context.failure}],last_seq:3})});
+    await f.run("getAgentTuiState('a')._replayPromise");
+    assert.equal(f.run("getAgentTuiState('a').status"),'idle');
+    assert.equal(f.run("getAgentTuiState('a').lastSeq"),3);
+    assert.equal(f.run("getAgentTuiState('a').messages.find(row=>row.request_id===failure.request_id).delivery"),'unconfirmed');
+    f.context.input.value='reject this image';
+    f.run("agentTuiSendInput(input,'a','project')");
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(f.requests[1].url.split('/').pop(),'prompt');
+    assert.deepEqual(f.requests[1].body.images,f.requests[0].body.images);
+    assert.deepEqual(f.requests[1].body.attachments,f.requests[0].body.attachments);
+    f.run("handleAgentEvent('a',failure)");
+    assert.equal(f.run("getAgentTuiState('a').status"),'busy');
+});
+test('#548 native prompt response releases only the matching retained draft',async()=>{
+    const f=fixture();
+    f.run("getAgentTuiState('a').viewHost='pi'");
+    await f.run("sendAgentPrompt('a','project','await native receipt')");
+    const requestId=f.requests[0].body.request_id;
+    f.context.reply={type:'response',command:'prompt',success:true,prompt_request_id:'wrong'};
+    f.run("applyAgentEventBody('a',reply)");
+    assert.equal(f.run("getAgentTuiState('a').nodeRefsDraft.latestPiInput.id"),requestId);
+    f.context.reply.prompt_request_id=requestId;
+    f.run("applyAgentEventBody('a',reply)");
+    assert.equal(f.run("getAgentTuiState('a').nodeRefsDraft.latestPiInput"),undefined);
+});
 test('references are deduplicated per Agent and never mutate a saved canvas node',async()=>{
     const f=fixture();
     f.canvasState.selectedIds=['i','p','i','a'];

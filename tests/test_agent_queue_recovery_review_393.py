@@ -172,7 +172,8 @@ def test_restart_distinguishes_attempted_delivered_and_unattempted(tmp_path):
         session.status = 'busy'
         await manager.send_follow_up(session, 'attempted', request_id='attempted')
         await manager.send_follow_up(session, 'delivered', request_id='delivered')
-        await manager.send_follow_up(session, 'pending', request_id='pending', images=[{'data': 'secret'}])
+        inline_png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+        await manager.send_follow_up(session, 'pending', request_id='pending', images=['data:image/png;base64,' + inline_png])
         manager._persist_event(session, {'type': 'input_delivery_attempt', 'request_id': 'attempted'})
         manager._persist_event(session, {'type': 'user_prompt', 'request_id': 'delivered', 'text': 'delivered'})
         restarted = AgentHostManager()
@@ -183,7 +184,7 @@ def test_restart_distinguishes_attempted_delivered_and_unattempted(tmp_path):
         terminals = {r['event']['request_id']: r['event']['delivery'] for r in records
                      if r['event'].get('type') == 'input_delivery_terminal'}
         assert terminals == {'attempted': 'uncertain', 'pending': 'unsent'}
-        assert 'secret' not in str(records)
+        assert inline_png not in str(records)
         assert next(r['event'] for r in records if r['event'].get('request_id') == 'pending')['attachments_missing_on_restart'] == 1
     asyncio.run(scenario())
 
