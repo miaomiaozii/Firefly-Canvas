@@ -241,6 +241,56 @@ class ReplayContextTests(_Base):
             assert excluded not in block
         assert path.read_text(encoding="utf-8") == saved  # filtering is read-only
 
+    async def test_prune_watermark_is_visible_in_both_hosts_only_on_oldest_page(self):
+        session = await self.mgr.get_or_create_session("proj-ev", "node-pruned-562")
+        with mock.patch.object(ah, "EVENTS_LOG_MAX_BYTES", 1200):
+            self.mgr._persist_event(session, {"type": "user_prompt", "text": "old"})
+            self.mgr._persist_event(session, {"type": "tool_execution_end", "result": "界" * 500})
+            self.mgr._persist_event(session, {"type": "agent_end"})
+        session.agent_cli = "codex"
+        for message in ("first retained", "second retained"):
+            self.mgr._persist_event(session, {"type": "user_prompt", "text": message})
+            self.mgr._persist_event(session, {"type": "agent_end"})
+        before = self.log_path("node-pruned-562").read_bytes()
+        latest = self.mgr.load_events_page("proj-ev", session.node_id, "codex", turns=1)
+        assert latest["has_more"] and [r["seq"] for r in latest["events"]] == [6, 7]
+        older = self.mgr.load_events_page("proj-ev", session.node_id, "codex", turns=1, cursor=latest["cursor"])
+        assert not older["has_more"] and [r["seq"] for r in older["events"]] == [3, 4, 5]
+        for host in ("pi", "codex"):
+            batch = self.mgr.load_events("proj-ev", session.node_id, host=host)
+            marker = batch["events"][0]
+            assert marker["seq"] == 3 and marker["host"] == marker["event"]["host"] == host
+            assert marker["event"]["type"] == "history_pruned" and batch["last_seq"] == 7
+            incremental = self.mgr.load_events("proj-ev", session.node_id, since=3, host=host)
+            assert all(r["seq"] > 3 for r in incremental["events"])
+        assert self.log_path("node-pruned-562").read_bytes() == before
+
+    async def test_replay_restores_retained_pi_message_ends_without_duplicating_steered_text(self):
+        session = await self.mgr.get_or_create_session("proj-ev", "node-snapshot-562")
+        session.agent_cli = "pi"
+        events = (
+            {"type": "user_prompt", "text": "first"},
+            {"type": "message_end", "message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "not visible"},
+                {"type": "text", "text": "restored whole"},
+            ]}},
+            {"type": "agent_end"},
+            {"type": "user_prompt", "text": "second"},
+            {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "retained"}},
+            {"type": "queued_input", "input_type": "steer", "text": "keep position"},
+            {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": " followed"}},
+            {"type": "message_end", "message": {"role": "assistant", "content": "prefix retained followed"}},
+            {"type": "agent_end"},
+        )
+        for event in events:
+            self.mgr._persist_event(session, event)
+        block, turns = self.mgr._build_replay_context(session, completed_through=len(events))
+        assert turns == 2
+        assert "user: first\nassistant: restored whole\n" in block
+        assert "user: second\nassistant: prefix retained\nqueued_input (steer): keep position\nassistant:  followed\n" in block
+        assert block.count("followed") == 1
+        assert "not visible" not in block
+
     async def test_resume_failure_retains_context_without_replay(self):
         self.install_which(FAKE_CODEX_RESUME_FAIL)
         s = await self.mgr.get_or_create_session("proj-ev", "node-dg")

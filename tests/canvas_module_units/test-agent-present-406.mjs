@@ -77,6 +77,35 @@ test('a previously live question is not actionable when its host is only being v
     assert.doesNotMatch(h.html(), /data-agent-question-answer/);
 });
 
+test('#562 reload only enables a pending question after exact live server authorization', async () => {
+    for (const mode of ['live', 'expired', 'switched', 'newer-receipt', 'wrong-id', 'not-proven']) {
+        const h = setup();
+        h.state.historyLoaded = false;
+        h.ctx.bindAgentNodeControls(h.harness.makeElement('div'), h.node);
+        h.calls[0].resolve({ ok: true, json: async () => ({ events: [
+            { seq: 1, host: 'pi', event: { type: 'question', presentation: question } }
+        ], last_seq: 1, has_more: false, cursor: null }) });
+        await flush();
+        assert.match(h.html(), /Choose direction/);
+        assert.doesNotMatch(h.html(), /data-agent-question-answer/);
+        assert.equal(h.calls.length, 2, mode);
+        assert.equal(h.calls[1].url, '/api/projects/project%2F1/agent-nodes/agent%2F1/questions/question%2F1');
+        assert.equal(h.calls[1].options?.method ?? 'GET', 'GET');
+        if (mode === 'switched') evaluate(h.ctx, "canvasId='different'");
+        if (mode === 'newer-receipt') h.event({type: 'question', seq: 2, presentation: {
+            ...question, state: 'answered', answers: {mood: 'cold', size: 'small'}
+        }});
+        h.calls[1].resolve({ok: true, json: async () => ({
+            answerable: mode === 'not-proven' ? undefined : mode !== 'expired',
+            presentation: mode === 'expired' ? {...question, state: 'expired'}
+                : mode === 'wrong-id' ? {...question, id: 'other'} : question,
+        })});
+        await flush();
+        assert.equal(/data-agent-question-answer/.test(h.html()), mode === 'live', mode);
+        assert.equal(h.calls.length, 2, 'verification does not send a reply');
+    }
+});
+
 test('paged history remains read-only and an older pending copy cannot duplicate or overwrite an answered receipt', async () => {
     const h = setup();
     h.state.historyLoaded = false;
@@ -97,6 +126,54 @@ test('paged history remains read-only and an older pending copy cannot duplicate
     assert.ok(html.indexOf('Then generate') < html.indexOf('Choose direction'));
     assert.ok(html.indexOf('Choose direction') < html.indexOf('Between question and receipt'));
     assert.equal(h.calls.length, 2, 'history reads never submit answers');
+});
+
+test('#562 verifies each current pending question, even before a later answered row', async () => {
+    const h = setup();
+    h.state.historyLoaded = false;
+    h.ctx.bindAgentNodeControls(h.harness.makeElement('div'), h.node);
+    const second = { ...question, id: 'q-second' };
+    const answered = { ...question, id: 'q-answered', state: 'answered' };
+    h.calls[0].resolve({ok: true, json: async () => ({ events: [question, second, answered].map((p, i) => ({
+        seq: i + 1, host: 'pi', event: {type: 'question', presentation: p},
+    })), last_seq: 3, has_more: false })});
+    await flush();
+    assert.deepEqual(h.calls.slice(1).map(call => call.url.split('/').at(-1)).sort(), ['q-second', 'question%2F1']);
+    for (const p of [question, second]) {
+        h.calls.find(call => call.url.endsWith('/questions/' + encodeURIComponent(p.id)))
+            .resolve({ok: true, json: async () => ({presentation: p, answerable: true})});
+    }
+    await flush();
+    assert.match(h.html(), /data-agent-question-answer="question\/1"/);
+    assert.match(h.html(), /data-agent-question-answer="q-second"/);
+    assert.doesNotMatch(h.html(), /data-agent-question-answer="q-answered"/);
+    assert.equal(h.calls.length, 3);
+});
+
+test('#562 incremental history cannot make an older-page question actionable', async () => {
+    const h = setup();
+    h.state.historyLoaded = false;
+    h.ctx.bindAgentNodeControls(h.harness.makeElement('div'), h.node);
+    h.calls[0].resolve({ok: true, json: async () => ({ events: [
+        {seq: 4, host: 'pi', event: {type: 'user_prompt', text: 'Recent turn'}},
+    ], last_seq: 4, has_more: true, cursor: 'older' })});
+    await flush();
+    assert.doesNotMatch(h.html(), /data-agent-history-pruned/);
+    h.ctx.loadOlderAgentEvents(h.node.id, h.state);
+    h.calls[1].resolve({ok: true, json: async () => ({ events: [
+        {seq: 1, host: 'pi', event: {type: 'history_pruned'}},
+        {seq: 2, host: 'pi', event: {type: 'question', presentation: question}},
+    ], has_more: false })});
+    await flush();
+    const history = h.html();
+    assert.match(history, /data-agent-history-pruned>更早的记录已清理/);
+    assert.match(history, /Choose direction/);
+    assert.ok(history.indexOf('更早的记录已清理') < history.indexOf('Choose direction'));
+    const replay = h.ctx.replayAgentEvents(h.node.id, h.state);
+    h.calls[2].resolve({ok: true, json: async () => ({ events: [], last_seq: 4 })});
+    await replay;
+    assert.doesNotMatch(h.html(), /data-agent-question-answer/);
+    assert.equal(h.calls.length, 3, 'older history is not a candidate for live verification');
 });
 
 test('resolved diff data is read-only escaped text alongside existing rich tool events', () => {

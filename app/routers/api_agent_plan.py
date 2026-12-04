@@ -49,59 +49,66 @@ async def plan_core(project, actor, args, *, tool, binding="rest"):
 
     tools._validate_project(project)
     store = _app_main.FIREFLY_PROJECT_STORE
-    try:
-        scope = _scope(store, manager, project, actor, binding)
-    except HTTPException:
-        if tool != "plan.import_excel":
-            raise plan.stale() from None
-        raise
+    with store._lock:
+        session = manager.conversation_session(project, actor)
+        try:
+            scope = _scope(store, manager, project, actor, binding)
+        except HTTPException:
+            if tool != "plan.import_excel":
+                raise plan.stale() from None
+            raise
 
-    def submitted():
-        return plan.submitted(manager, project, actor, scope[-2], scope[-1])
+    def source_attachment(identifier):
+        return plan.attachment(store, manager, session, scope[3:], identifier)
+
+    def same_conversation():
+        return (_app_main.FIREFLY_PROJECT_STORE is store
+                and manager.conversation_session(project, actor) is session
+                and _scope(store, manager, project, actor, binding) == scope)
 
     if tool == "plan.import_excel":
-        records = submitted()
-        record = plan.attachment(store, project, actor, records, source)
+        record = source_attachment(source)
         if Path(record["name"]).suffix.lower() != ".xlsx":
             raise agent_error(400, "NOT_XLSX", "请提供 .xlsx 方案附件。")
 
         def load():
-            digest, content = plan.read_attachment(record, content=True)
-            return digest, plan.parse_workbook(content, sheet)
+            try:
+                identity = plan.attachment_file_identity(record)
+                digest, content = plan.read_attachment(record, content=True)
+                if plan.attachment_file_identity(record) != identity:
+                    raise plan.file_not_allowed()
+            except OSError:
+                raise plan.file_not_allowed() from None
+            return identity, digest, plan.parse_workbook(content, sheet)
 
-        digest, data = await asyncio.to_thread(load)
-        with store._lock:
-            if _app_main.FIREFLY_PROJECT_STORE is not store or scope != _scope(store, manager, project, actor, binding):
-                raise plan.stale()
-            current = submitted()
-            if plan.read_attachment(plan.attachment(store, project, actor, current, source)) != digest:
-                raise plan.stale()
-            return plan.remember(store, scope, record, digest, sheet, data,
-                                 session=manager.conversation_session(project, actor)).response(current)
-
-    preview = plan.get(store, scope, plan_id, args)
-    if tool == "plan.edit_preview":
-        with store._lock:
-            if _app_main.FIREFLY_PROJECT_STORE is not store or _scope(store, manager, project, actor, binding) != scope:
-                raise plan.stale()
-            records = submitted()
-            return plan.edit(store, project, actor, preview, args["ops"], records).response(records)
-
-    if tool == "plan.read_preview":
+        identity, digest, data = await asyncio.to_thread(load)
         with store._lock:
             try:
-                if (_app_main.FIREFLY_PROJECT_STORE is not store
-                        or _scope(store, manager, project, actor, binding) != scope
-                        or (preview.session is not None and manager.conversation_session(project, actor) is not preview.session)
+                if not same_conversation():
+                    raise plan.stale()
+                current = source_attachment(source)
+                if (current["path"] != record["path"] or plan.attachment_file_identity(current) != identity
+                        or plan.read_attachment(current) != digest):
+                    raise plan.stale()
+            except (HTTPException, OSError):
+                raise plan.stale() from None
+            return plan.remember(store, scope, record, digest, sheet, data, session=session).response()
+
+    preview = plan.get(store, scope, plan_id, args)
+    if tool in ("plan.edit_preview", "plan.read_preview"):
+        with store._lock:
+            try:
+                if (not same_conversation() or (preview.session is not None and session is not preview.session)
                         or plan.get(store, scope, plan_id, args) is not preview):
                     raise plan.stale()
-                records = submitted()
-                digest = plan.read_attachment(plan.attachment(store, project, actor, records, preview.attachment_id))
+                source = source_attachment(preview.attachment_id)
+                if tool == "plan.read_preview" and plan.read_attachment(source) != preview.digest:
+                    raise plan.stale()
             except HTTPException:
                 raise plan.stale() from None
-            if digest != preview.digest:
-                raise plan.stale()
-            return plan.bounded_preview_read(preview, args, records)
+            if tool == "plan.edit_preview":
+                return plan.edit(store, project, actor, preview, args["ops"]).response()
+            return plan.bounded_preview_read(preview, args)
 
     return await _apply_agent_preview(project, actor, store, manager, preview, args)
 
@@ -172,14 +179,10 @@ async def _apply_preview(store, manager, project, actor, preview, args, *, appli
         if not tasks:
             return result
 
-        source_path = source_identity = None
-
-        def file_identity(path):
-            stat = path.stat()
-            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        source_receipt = source_identity = None
 
         def recheck(current, *, check_digest=True):
-            nonlocal source_path, source_identity
+            nonlocal source_receipt, source_identity
             try:
                 if (_app_main.FIREFLY_PROJECT_STORE is not store or current["revision"] != revision
                         or manager.conversation_session(project, actor) is not session or session._stopping
@@ -192,17 +195,15 @@ async def _apply_preview(store, manager, project, actor, preview, args, *, appli
                     confirmation.validate_pending(project, current)
                 if not check_digest:
                     # Poll identity/metadata only; approval and final CAS still hash the full attachment.
-                    if source_path is None or file_identity(source_path) != source_identity:
+                    if source_receipt is None or plan.attachment_file_identity(source_receipt) != source_identity:
                         raise stale()
                     return mutations
-                records = plan.submitted(manager, project, actor, scope[-2], scope[-1])
-                source = plan.attachment(store, project, actor, records, preview.attachment_id)
-                path = Path(source["path"])
-                identity = file_identity(path)
+                source = plan.attachment(store, manager, session, scope[3:], preview.attachment_id, canvas=current)
+                identity = plan.attachment_file_identity(source)
                 if (plan.read_attachment(source) != preview.digest
-                        or (source_identity is not None and (path, identity) != (source_path, source_identity))):
+                        or (source_identity is not None and (source, identity) != (source_receipt, source_identity))):
                     raise stale()
-                source_path, source_identity = path, identity
+                source_receipt, source_identity = source, identity
             except (HTTPException, OSError):
                 raise stale() from None
             return mutations
@@ -365,7 +366,7 @@ async def _apply_human_preview(project_id, agent_node_id, plan_id, args):
     result = await _apply_preview(store, manager, project_id, agent_node_id, preview, args, applied_by="human")
     with store._lock:
         try:
-            response = plan.get_human(store, project_id, agent_node_id, plan_id, {}).response({})
+            response = plan.get_human(store, project_id, agent_node_id, plan_id, {}).response()
         except HTTPException:
             raise plan.human_stale() from None
     return {**response, "no_changes": True, "result": result} if result.get("no_changes") else response
@@ -396,7 +397,7 @@ async def read_human_preview(project_id: str, plan_id: str, request: Request):
         args["generation"] = generation
     store = _app_main.FIREFLY_PROJECT_STORE
     with store._lock:
-        return plan.get_human(store, project_id, actor, plan_id, args).response({})
+        return plan.get_human(store, project_id, actor, plan_id, args).response()
 
 
 @router.post("/previews/{plan_id}/edits", dependencies=[Depends(ensure_same_origin_request)])
@@ -415,7 +416,7 @@ async def edit_human_preview(project_id: str, plan_id: str, request: Request):
     store = _app_main.FIREFLY_PROJECT_STORE
     with store._lock:
         preview = plan.get_human(store, project_id, actor, plan_id, args)
-        return plan.edit(store, project_id, actor, preview, args["ops"], {}).response({})
+        return plan.edit(store, project_id, actor, preview, args["ops"]).response()
 
 
 @router.post("/previews/{plan_id}/apply", dependencies=[Depends(ensure_same_origin_request)])
@@ -471,20 +472,26 @@ async def archive_attachment(project, actor, attachment_id):
     context = tools._media_context(project)
     if not context or context.tool != "media.upload" or context.agent_node_id != actor:
         raise plan.file_not_allowed()
-    identity = plan.conversation(store, manager, project, actor)
-    generation = manager.conversation_session(project, actor).generation
+    with store._lock:
+        session = manager.conversation_session(project, actor)
+        identity = plan.conversation(store, manager, project, actor)
+        generation = session.generation
+        record = plan.attachment(store, manager, session, identity, identifier)
 
-    def resolve():
+    def resolve_current_source():
         if (_app_main.FIREFLY_PROJECT_STORE is not store
-                or plan.conversation(store, manager, project, actor) != identity
-                or manager.conversation_session(project, actor).generation != generation):
+                or manager.conversation_session(project, actor) is not session or session.generation != generation):
             raise plan.file_not_allowed()
-        records = plan.submitted(manager, project, actor, identity[1], identity[2])
-        return plan.attachment(store, project, actor, records, identifier)
-
-    record = resolve()
+        try:
+            return plan.attachment(store, manager, session, identity, identifier)
+        except HTTPException:
+            raise plan.file_not_allowed() from None
     if not record["type"].startswith("image/"):
         raise plan.ref_not_allowed()
+    try:
+        source_identity = plan.attachment_file_identity(record)
+    except OSError:
+        raise plan.file_not_allowed() from None
     digest, data = await asyncio.to_thread(plan.read_attachment, record, content=True)
     try:
         with Image.open(BytesIO(data)) as image:
@@ -494,6 +501,17 @@ async def archive_attachment(project, actor, attachment_id):
                 raise ValueError
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         raise plan.ref_not_allowed() from None
+    def recheck_archive_source():
+        current = resolve_current_source()
+        try:
+            if current != record or plan.attachment_file_identity(current) != source_identity:
+                raise plan.file_not_allowed()
+        except OSError:
+            raise plan.file_not_allowed() from None
+        return current
+
+    with store._lock:
+        recheck_archive_source()
     decision = await tools.request_confirmation_core(
         project, actor, "media.upload", {"attachment_id": identifier, "sha256": digest},
         f"是否将会话图片 {record['name']} [{identifier[-8:]}] 明确归档到当前项目？",
@@ -506,7 +524,7 @@ async def archive_attachment(project, actor, attachment_id):
     try:
         def commit():
             with store._lock:
-                if plan.read_attachment(resolve()) != digest:
+                if plan.read_attachment(recheck_archive_source()) != digest:
                     raise plan.file_not_allowed()
                 tools._media_root(store, project, context, "Explicit conversation image archive", guarded)
                 return store.import_media(project, data, record["name"], mime, plan.archive_source(actor, record))

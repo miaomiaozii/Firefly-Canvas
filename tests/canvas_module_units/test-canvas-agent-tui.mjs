@@ -3063,6 +3063,65 @@ test('r3 history: live receipt stays untimed; canonical replay enriches the same
     assert.doesNotMatch(fn(ctx, 'agentNodeBodyHtml')(node), /2020年5月12日 · Agent/);
 });
 
+test('#562 replays the canonical Pi reply once after complete or partial delta eviction', async () => {
+    const node = d2Node();
+    const rec = (seq, event) => ({ seq, host: 'pi', event });
+    const reply = text => ({ role: 'assistant', content: [{ type: 'text', text }] });
+    const records = [
+        rec(8, { type: 'history_pruned' }),
+        rec(9, { type: 'user_prompt', text: '原始问题' }),
+        rec(10, { type: 'turn_start' }),
+        rec(345, { type: 'message_end', message: reply('完整的第一条') }),
+        rec(346, { type: 'turn_end', message: reply('完整的第一条') }),
+        rec(347, { type: 'turn_start' }),
+        rec(700, d2Text('后缀')),
+        rec(701, { type: 'message_end', message: reply('被压缩前缀＋后缀') }),
+        rec(702, { type: 'turn_end', message: reply('被压缩前缀＋后缀') }),
+        rec(703, { type: 'turn_start' }),
+        rec(704, d2Text('旧记录仍有流')),
+        rec(705, { type: 'message_end', message: reply('旧记录仍有流') }),
+        rec(706, { type: 'turn_end', message: reply('旧记录仍有流') }),
+    ];
+    const { ctx } = loadAgentTuiModule({ nodes: [node], fetchResponse: { ok: true,
+        json: async () => ({ events: records, has_more: false, cursor: null, last_seq: 706 }) } });
+    const state = fn(ctx, 'getAgentTuiState')(node.id);
+    state.projectId = 'p1';
+    await fn(ctx, 'replayAgentEvents')(node.id, state);
+    assert.equal(state.lastSeq, 706);
+    assert.deepEqual(Array.from(state.messages, row => [row.role, row.text]), [
+        ['user', '原始问题'], ['assistant', '完整的第一条'], ['assistant', '被压缩前缀＋后缀'], ['assistant', '旧记录仍有流'],
+    ]);
+    const html = fn(ctx, 'agentNodeBodyHtml')(node);
+    assert.match(html, /data-agent-history-pruned/);
+    assert.ok(html.indexOf('data-agent-history-pruned') < html.indexOf('原始问题'));
+});
+
+test('#562 completes a partially replayed Pi reply from its live canonical snapshot', async () => {
+    const node = d2Node();
+    const rec = (seq, event) => ({ seq, host: 'pi', event });
+    const reply = text => ({ role: 'assistant', content: [{ type: 'text', text }] });
+    const records = [rec(10, { type: 'user_prompt', text: '问题' }),
+        rec(11, { type: 'turn_start' }), rec(12, { type: 'message_start', message: reply('') }),
+        rec(345, d2Text('后缀'))];
+    const { ctx } = loadAgentTuiModule({ nodes: [node], fetchResponse: { ok: true,
+        json: async () => ({ events: records, has_more: false, cursor: null, last_seq: 345 }) } });
+    const state = fn(ctx, 'getAgentTuiState')(node.id);
+    state.projectId = 'p1';
+    await fn(ctx, 'replayAgentEvents')(node.id, state);
+    const retained = state.messages.at(-1);
+    assert.equal(retained.text, '后缀');
+    const handle = fn(ctx, 'handleAgentEvent');
+    handle(node.id, { ...d2Text('和尾巴'), seq: 346, host: 'pi' });
+    const original = reply('缺失前缀＋后缀和尾巴');
+    handle(node.id, { type: 'message_end', seq: 347, host: 'pi', message: original });
+    handle(node.id, { type: 'turn_end', seq: 348, host: 'pi', message: original });
+    assert.equal(state.messages.at(-1), retained, 'keep the original streaming message anchor');
+    assert.deepEqual(Array.from(state.messages, row => [row.role, row.text]), [
+        ['user', '问题'], ['assistant', '缺失前缀＋后缀和尾巴'],
+    ]);
+    assert.doesNotMatch(fn(ctx, 'agentNodeBodyHtml')(node), /缺失前缀＋后缀和尾巴.*缺失前缀＋后缀和尾巴/s);
+});
+
 function r3ActionHarness(fetchResponse) {
     const node = d2Node();
     const m = loadAgentTuiModule({ nodes: [node], fetchResponse });

@@ -1284,6 +1284,7 @@
         "smart.agentRuntimeConnecting": { zh: "正在连接 Agent…", en: "Connecting to Agent…" },
         "smart.agentRuntimeEmpty": { zh: "在下方输入创作指令，Enter 发送 / Shift+Enter 换行", en: "Enter to send a prompt. Shift+Enter for a new line." },
         "smart.agentRuntimeNoMessages": { zh: "暂无对话消息", en: "No messages yet" },
+        "smart.agentHistoryPruned": { zh: "更早的记录已清理", en: "Earlier history has been cleared" },
         "smart.agentRuntimeStopFirst": { zh: "宿主仍在运行。请先停止当前回合；宿主退出后可重新启动。", en: "The host is still running. Stop the current turn first. You can restart the host after it exits." },
         "smart.agentRuntimeHostHelp": { zh: "请检查 {host} CLI 是否安装并可运行。", en: "Check that the {host} CLI is installed and can run." },
         "smart.agentRuntimeModelHelp": { zh: "请检查当前模型地址和配置，或切换模型后再发送。", en: "Check the current model endpoint and settings, or switch models before sending again." },

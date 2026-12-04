@@ -18,6 +18,7 @@ from zlib import error as ZlibError
 from fastapi import HTTPException
 
 from app.constants import NODE_TYPE_AGENT, NODE_TYPE_GROUP, NODE_TYPE_IMAGE
+from app.services import agent_attachment_receipts as receipts
 from app.services.agent_attachments import AGENT_ATTACHMENT_MAX_BYTES, attachment_root, resolve_attachments
 from app.services.agent_errors import agent_error, translate_detail
 from app.services.agent_node_state import ownership_fields
@@ -83,42 +84,28 @@ def ids(values, field, limit):
 
 def conversation(store, manager, project, actor, canvas=None):
     session = manager.conversation_session(project, actor)
-    if not session:
+    scope = receipts.receipt_conversation(store, manager, session, canvas)
+    if scope is None:
         raise file_not_allowed()
-    node = next((n for n in (canvas if canvas is not None else store.canvas(project))["nodes"]
-                 if n.get("id") == actor and n.get("type") in (NODE_TYPE_AGENT, "agent")), None)
-    if not node or (node.get("agentCli") or "pi") != session.agent_cli:
-        raise file_not_allowed()
-    # Codex's runtime generation changes each turn; the resumed thread does not.
-    return session.input_epoch, session.agent_cli, session.input_branch
+    return scope
 
 
 def submitted(manager, project, actor, host, branch):
+    """Compatibility inspector for pre-receipt replay, not tool authorization."""
     session = manager.conversation_session(project, actor)
-    if not session:
+    if not session or (session.agent_cli, session.input_branch) != (host, branch):
         raise file_not_allowed()
-    events = [record for record in manager.load_events(project, actor, host=host)["events"]
-              if record.get("project_id") == project and record.get("node_id") == actor]
-    bindings = {(record.get("input_epoch"), record["generation"]): record["input_branch"] for record in events
-                if record.get("input_binding") is True}
-    found = {}
-    for record in events:
-        if record.get("accepted_input") is not True:
-            continue
-        identity = record.get("input_epoch"), record["generation"]
-        record_branch = record.get("input_branch") or bindings.get(identity, "")
-        if record_branch != branch or (not branch and (session.input_epoch, session.generation) != identity):
-            continue
-        for item in record["event"].get("attachments", []):
-            if isinstance(item, dict) and ATTACHMENT_ID.fullmatch(str(item.get("id", ""))):
-                found[item["id"]] = {key: item.get(key) for key in ("id", "name", "size", "type")}
-    return found
+    return receipts.legacy_evidence(receipts._store(), session, host, branch)
 
 
-def attachment(store, project, actor, submitted_records, identifier):
-    expected = submitted_records.get(identifier)
+def attachment(store, manager, session, scope, identifier, *, canvas=None):
+    expected, cleaned = receipts.lookup_receipt(store, manager, session, scope, identifier, canvas)
+    if cleaned:
+        raise agent_error(400, "REF_REATTACH_REQUIRED", "该附件的发送回执已清理。",
+                          "请在当前会话中重新发送该附件，再使用该附件 ID。")
     if not expected:
         raise file_not_allowed()
+    project, actor = session.project_id, session.node_id
     try:
         root = attachment_root(store.root, project, actor)
         # Never use the path printed to the host, supplied in a tool call, or in replay.
@@ -128,6 +115,11 @@ def attachment(store, project, actor, submitted_records, identifier):
         return record
     except (HTTPException, OSError, ValueError, KeyError, TypeError):
         raise file_not_allowed() from None
+
+
+def attachment_file_identity(record):
+    stat = Path(record["path"]).stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def read_attachment(record, *, content=False):
@@ -194,7 +186,7 @@ class Preview:
     application: Application = field(default_factory=Application, compare=False)
     session: object | None = field(default=None, repr=False, compare=False)
 
-    def response(self, records):
+    def response(self):
         with _LOCK:
             application = {"state": self.application.state, "generation": self.generation,
                            "receipt": deepcopy(self.application.receipt)}
@@ -249,7 +241,7 @@ def compact_preview(response, offset=0):
             }}
 
 
-def bounded_preview_read(preview, args, records):
+def bounded_preview_read(preview, args):
     tasks = preview.data["tasks"]
     offset = args.get("offset", 0)
     if type(offset) is not int or offset < 0:
@@ -257,7 +249,7 @@ def bounded_preview_read(preview, args, records):
     if "task_id" not in args:
         if offset >= len(tasks):
             raise invalid("offset is outside this preview")
-        return compact_preview(preview.response(records), offset)
+        return compact_preview(preview.response(), offset)
 
     task = _task(tasks, text(args["task_id"], "task_id", 128))
     serialized = _preview_json(task)
@@ -348,7 +340,7 @@ def _task(tasks, task_id):
     return found
 
 
-def edit(store, project, actor, preview, ops, records):
+def edit(store, project, actor, preview, ops):
     if not isinstance(ops, list) or not 1 <= len(ops) <= MAX_TASKS:
         raise invalid(f"ops must contain 1..{MAX_TASKS} edits")
     data = deepcopy(preview.data)

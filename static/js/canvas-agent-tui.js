@@ -1149,6 +1149,9 @@ function replayAgentEvents(nodeId, state) {
             generation = state._timelineGeneration;
             state.historyCursor = d.cursor || null;
             state.historyHasMore = d.has_more;
+            state.historyPruned = false;
+            state._nativeTextRows = state._nativeThoughtRows = null;
+            state._nativeReplyReplayed = false;
             state.historyLoaded = true;
         }
         const liveRuntime = {status: state.status, stopPending: state.stopPending, stopStatusError: state.stopStatusError,
@@ -1244,6 +1247,7 @@ function replayAgentEvents(nodeId, state) {
         if (succeeded) {
             agentSyncBatchRecovery(nodeId, state);
             agentOfferPendingConfirmModal(nodeId, state);
+            refreshReplayedAgentQuestion(nodeId, state);
         }
         renderAgentNode(nodeId);
     });
@@ -1316,6 +1320,7 @@ function loadOlderAgentEvents(nodeId, state) {
             state.timeline.unshift(...(older.timeline || []).filter(entry => !duplicateCards.has(entry.message)));
             state.historyCursor = d.cursor || null;
             state.historyHasMore = d.has_more;
+            state.historyPruned ||= older.historyPruned;
             state.eventsError = '';
             state.historyRetry = '';
         }).catch(e => {
@@ -1429,6 +1434,33 @@ function scheduleAgentThinkingUpdate(nodeId, state, thought, finishedText) {
     return true;
 }
 
+function restoreAgentAssistantSnapshot(state, message, recordedAt) {
+    const content = message.content;
+    const parts = Array.isArray(content) ? content : [];
+    const read = kind => parts.filter(part => part?.type === kind && typeof part[kind] === 'string')
+        .map(part => part[kind]).join('');
+    const restore = (value, rows, insert) => {
+        if (!value) return;
+        if (!rows?.length) { insert(value); return; }
+        const retained = rows.map(row => row.text).join('');
+        // Trimming can leave a suffix of an active message. Keep the anchors of any retained rows.
+        if (rows.length === 1) rows[0].text = value;
+        else if (retained && retained !== value && value.endsWith(retained)) {
+            rows[0].text = value.slice(0, -retained.length) + rows[0].text;
+        }
+    };
+    restore(read('thinking'), state._nativeThoughtRows, text => {
+        const thought = {text};
+        (state.thinking ||= []).push(thought);
+        agentTimelineMessage(state, thought, 'thinking');
+    });
+    restore(typeof content === 'string' ? content : read('text'), state._nativeTextRows, text => {
+        const timestamp = agentMessageTimestamp(message.timestamp) ?? recordedAt;
+        state._turnTextMessage = agentAppendMessage(state, { role: 'assistant', text,
+            ...(timestamp !== undefined ? { timestamp } : {}) });
+    });
+}
+
 function applyAgentEventBody(nodeId, event, recordedAt) {
     const state = getAgentTuiState(nodeId);
     // Older-page reducers have no projectId; read-only hosts cannot publish active canvas state.
@@ -1437,11 +1469,30 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         window.canvasAgentActivity?.consumeConfirmation({project_id: state.projectId, node_id: nodeId,
             host: state.activeHost, event});
     }
-    if (agentNodeRefsApplyEvent(nodeId, event, recordedAt)) return;
     const eventType = event.type;
+    if (eventType === 'user_prompt' || eventType === 'agent_start' || eventType === 'agent_end'
+        || eventType === 'turn_start' || eventType === 'turn_end'
+        || (eventType === 'message_start' && event.message?.role === 'assistant')) {
+        state._nativeTextRows = state._nativeThoughtRows = null;
+        state._nativeReplyReplayed = Boolean(state._applyingReplay && eventType !== 'turn_end' && eventType !== 'agent_end');
+    }
+    if (agentNodeRefsApplyEvent(nodeId, event, recordedAt)) return;
     let streamingText = null, streamingThought = null, finishedText = null;
 
     switch (eventType) {
+        case 'history_pruned':
+            state.historyPruned = true;
+            break;
+        case 'message_end':
+            if (event.message?.role !== 'assistant') break;
+            // An open reply can cross from compacted replay to a live terminal snapshot.
+            if (state._applyingReplay || state._nativeReplyReplayed) {
+                restoreAgentAssistantSnapshot(state, event.message, recordedAt);
+                finalizeAgentStreamingTurn(state);
+            }
+            state._nativeTextRows = state._nativeThoughtRows = null;
+            state._nativeReplyReplayed = false;
+            break;
         case 'plan':
         case 'question':
         case 'diff': {
@@ -1460,6 +1511,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             } else {
                 finalizeAgentStreamingTurn(state);
                 agentAppendMessage(state, { role: 'presentation', presentation: p, presentationReadonly: Boolean(state._applyingReplay),
+                    presentationReplayCandidate: Boolean(state._applyingReplay && state.projectId),
                     presentationThread: agentPresentationThread(nodeId, state), presentationProject: agentProjectId(),
                     presentationCanvas: agentViewCanvasId(), presentationDeliveryError: deliveryError });
             }
@@ -1567,6 +1619,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         }
         case 'message_update': {
             const ame = event.assistantMessageEvent || {};
+            if (state._applyingReplay) state._nativeReplyReplayed = true;
             if (ame.type === 'text_delta') {
                 const delta = ame.delta || '';
                 archiveAgentThinking(state);
@@ -1583,6 +1636,8 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
                         ...(timestamp !== undefined ? { timestamp } : {}) });
                 }
                 state._turnTextMessage = state.messages[state.messages.length - 1];
+                const rows = (state._nativeTextRows ||= []);
+                if (rows[rows.length - 1] !== state._turnTextMessage) rows.push(state._turnTextMessage);
             } else if (ame.type === 'thinking_delta') {
                 // Thought boundaries must not move behind later text deltas.
                 const textMessage = state.messages[state.messages.length - 1];
@@ -1601,6 +1656,8 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
                     state.thinking.push(streamingThought);
                     agentTimelineMessage(state, streamingThought, 'thinking');
                 }
+                const rows = (state._nativeThoughtRows ||= []);
+                if (rows[rows.length - 1] !== streamingThought) rows.push(streamingThought);
             }
             break;
         }
@@ -2019,6 +2076,8 @@ function resetAgentSettingsHistory(request) {
     state.historyLoaded = false;
     state.historyCursor = null;
     state.historyHasMore = false;
+    state.historyPruned = false;
+    state._nativeTextRows = state._nativeThoughtRows = null;
     state.historyLoadingOlder = false;
     state.historyBlocked = false;
     state.historyRetry = '';
@@ -4089,7 +4148,7 @@ function agentNodeBodyHtml(node) {
         pendingHtml += `<div class="agent-tui-attach-row">${chips}</div>`;
     }
 
-    const hasTuiContent = Boolean(timeline.length || state.confirm || recoveryHtml);
+    const hasTuiContent = Boolean(timeline.length || state.confirm || recoveryHtml || state.historyPruned);
 
     return `<div class="agent-tui-card">
         ${readonlyBanner}
@@ -4104,6 +4163,7 @@ function agentNodeBodyHtml(node) {
         <div class="agent-tui-body${hasTuiContent ? '' : ' agent-tui-body-empty'}" data-agent-tui-body="${escapeAttr(nodeId)}">
             <div class="agent-tui-messages" data-agent-tui-messages="${escapeAttr(nodeId)}" aria-live="polite" aria-atomic="false">
                 ${state.historyHasMore ? `<button type="button" data-agent-events-older${state.historyLoadingOlder ? ' disabled' : ''}>${state.historyLoadingOlder ? '加载中…' : '加载更早的消息'}</button>` : ''}
+                ${state.historyPruned && !state.historyHasMore ? `<div class="agent-tui-parameter-hint" data-agent-history-pruned>${escapeHtml(tr('smart.agentHistoryPruned'))}</div>` : ''}
                 ${timelineHtml}${recoveryHtml}
                 ${hasTuiContent ? '' : `<div class="agent-tui-empty">${escapeHtml(tr(['starting', 'connecting', 'reconnecting'].includes(state.status)
                     ? 'smart.agentRuntimeConnecting' : state.status === 'idle' ? 'smart.agentRuntimeEmpty' : 'smart.agentRuntimeNoMessages'))}</div>`}
@@ -4710,6 +4770,47 @@ function bindAgentPlanControls(el, nodeId, projectId, state, epoch) {
     });
 }
 
+function validAgentQuestionReceipt(p, id) {
+    return p?.schema === 1 && p.id === id && p.kind === 'question'
+        && ['pending', 'answered', 'expired'].includes(p.state)
+        && Array.isArray(p.data?.questions) && p.data.questions.length > 0
+        && p.data.questions.every(q => q && typeof q.id === 'string' && q.id
+            && typeof q.text === 'string' && Array.isArray(q.options) && q.options.length >= 2
+            && q.options.every(option => option && typeof option.id === 'string' && option.id && typeof option.text === 'string')
+            && new Set(q.options.map(option => option.id)).size === q.options.length
+            && q.options.some(option => option.id === q.recommended))
+        && new Set(p.data.questions.map(q => q.id)).size === p.data.questions.length;
+}
+
+async function refreshReplayedAgentQuestion(nodeId, state) {
+    const { projectId, viewEpoch } = state;
+    const pending = state.messages.filter(row => row.presentationReplayCandidate && row.presentationReadonly
+        && row.presentation?.kind === 'question' && row.presentation.state === 'pending' && !row.presentationChecked);
+    const check = async message => {
+        const owns = agentPresentationOwner(nodeId, projectId, state, viewEpoch, message);
+        if (!owns() || message.presentation.state !== 'pending' || message.presentationChecked) return;
+        // Only the original live waiter can make a persisted question actionable.
+        message.presentationChecked = true;
+        const version = message.presentationVersion || 0, id = message.presentation.id;
+        const url = `/api/projects/${encodeURIComponent(projectId)}/agent-nodes/${encodeURIComponent(nodeId)}/questions/${encodeURIComponent(id)}`;
+        try {
+            const response = await fetch(url);
+            if (!response.ok) return;
+            const data = await response.json();
+            if (!owns() || (message.presentationVersion || 0) !== version || message.presentation.state !== 'pending'
+                || !validAgentQuestionReceipt(data.presentation, id)) return;
+            message.presentation = data.presentation;
+            if (data.answerable === true && data.presentation.state === 'pending') message.presentationReadonly = false;
+            renderAgentNode(nodeId);
+        } catch (error) {
+            // #348: 后台查证失败时，不把旧问题误判为可答。
+            console.warn('[agent-tui] 恢复待答问题状态失败', error);
+        }
+    };
+    // A replay page can retain more than one live waiter; bound simultaneous status reads.
+    for (let i = 0; i < pending.length; i += 4) await Promise.all(pending.slice(i, i + 4).map(check));
+}
+
 async function answerAgentPresentation(nodeId, projectId, state, epoch, message, useChoices = false) {
     const owns = agentPresentationOwner(nodeId, projectId, state, epoch, message);
     const current = () => owns() && !state.stopPending && !state.settingsPending;
@@ -4724,13 +4825,7 @@ async function answerAgentPresentation(nodeId, projectId, state, epoch, message,
         if (!isAnswer && data.answerable === false) answerable = false;
         if (!response.ok) throw Object.assign(new Error(agentNodeRefsError(data, `HTTP ${response.status}`)), { answerRejected: isAnswer });
         const p = data.presentation;
-        if (!p || p.schema !== 1 || p.id !== id || p.kind !== 'question' || !p.data || !Array.isArray(p.data.questions)
-            || !['pending', 'answered', 'expired'].includes(p.state)
-            || !p.data.questions.length || p.data.questions.some(q => !q || typeof q.id !== 'string' || !q.id
-                || typeof q.text !== 'string' || !Array.isArray(q.options) || q.options.length < 2
-                || q.options.some(option => !option || typeof option.id !== 'string' || !option.id || typeof option.text !== 'string')
-                || new Set(q.options.map(option => option.id)).size !== q.options.length || !q.options.some(option => option.id === q.recommended))
-            || new Set(p.data.questions.map(q => q.id)).size !== p.data.questions.length) throw new Error(tr('smart.agentPresentInvalidReceipt'));
+        if (!validAgentQuestionReceipt(p, id)) throw new Error(tr('smart.agentPresentInvalidReceipt'));
         if (data.delivery_error && current() && (message.presentationVersion || 0) === version) message.presentationDeliveryError = agentNodeRefsError({ detail: data.delivery_error }, tr('smart.agentPresentDeliveryUnconfirmed'));
         return p;
     };

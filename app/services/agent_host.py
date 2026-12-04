@@ -26,11 +26,13 @@ from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Dict, List, Optional
 
 from firefly_usage import collect_pi_turn_usage, usage_has_data
 
 from .agent_codex_usage import CodexUsageBaseline, CodexUsageObservation
+from .agent_event_retention import HISTORY_PRUNED, compact_event_lines, is_disposable_event_record
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +48,8 @@ KILL_WAIT_SECONDS = 5.0
 # spawn 就绪等待（get_state）超时：Node 冷启动慢，给足余量；超时后 run_command 必杀整树。
 RPC_SPAWN_TIMEOUT_SECONDS = 60.0
 # #318 票 C：节点级事件回放日志（events.jsonl）与降级重放参数（监理 03:28 裁定）。
-EVENTS_LOG_MAX_LINES = 2000      # 每节点保留尾 N 行（截头不清 seq）
+EVENTS_LOG_MAX_LINES = 2000
+EVENTS_LOG_MAX_BYTES = 32 * 1024 * 1024
 EVENTS_REPLAY_TURNS = 20         # 降级重建重放最近 N 轮（不足按实际全量，含 user 侧）
 EVENTS_REPLAY_MAX_CHARS = 12000  # 重放文本块字符预算（保最近轮）
 _EVENTS_PAGE_KEY = os.urandom(32)
@@ -625,7 +628,8 @@ class AgentSession:
     # #318 票 C：事件回放日志 seq 计数（-1=未初始化，首用时从文件尾恢复）
     _history_recovery_pending: bool = False
     _event_seq: int = -1
-    _events_log_count: int = 0
+    _events_log_disposable_count: int = 0
+    _events_log_next_compaction_bytes: int = 0
     _respawn_count: int = 0  # 连续自动 respawn 次数（spawn 就绪后清零）
     result: dict = field(default_factory=lambda: normalize_result(RESULT_DONE, ""))
     # #318 票 A：宿主选择（默认 pi，行为不变）；ext_session_id 为宿主自有会话 id
@@ -1298,7 +1302,9 @@ class AgentHostManager:
             raise RuntimeError(f"Agent session {session.node_id} is not running")
 
         line = json.dumps(command) + "\n"
-        session.process.stdin.write(line)
+        written = session.process.stdin.write(line)
+        if isinstance(written, int) and written != len(line):
+            raise OSError('Short Pi stdin write')
         session.process.stdin.flush()
         session._last_activity = time.time()
 
@@ -1460,9 +1466,12 @@ class AgentHostManager:
         if ref_images or ref_skipped:
             names = [r["name"] for r in ref_images] + [s["name"] for s in ref_skipped]
             inject_text += f"\n\n【参考框素材清单】{'、'.join(names)}（图片已随本消息注入；视频/超限项见跳过原因）"
+        from .agent_attachment_receipts import capture
         if session.agent_cli == "codex":
+            admission = capture(self, session, user_payload.get('attachments'))
+            receipt_kwargs = {'attachment_admission': admission} if admission is not None else {}
             await self._codex_turn(session, inject_text,
-                                   ref_paths=[r["path"] for r in ref_images])
+                                   ref_paths=[r["path"] for r in ref_images], **receipt_kwargs)
             consume_layout_facts()
             self._persist_event(session, user_payload, accepted_input=True)
             return user_payload
@@ -1476,11 +1485,13 @@ class AgentHostManager:
                 rpc_images.append(payload)
         if rpc_images:
             command["images"] = rpc_images
+        admission = capture(self, session, user_payload.get('attachments'))
         await self._write_pi_prompt(session, command, request_id)
+        if admission is not None:
+            admission.publish(generation=session.generation, process=session.process)
         consume_layout_facts()
-        # Record acceptance only after a successful host send (no false history on
-        # broken stdin/spawn). No await between pi send and persist, so the reader
-        # cannot overtake this user_prompt round boundary on the event loop.
+        # Only a completed native write earns an accepted replay event. The sidecar write
+        # is independent and synchronous so the reader cannot overtake this prompt boundary.
         self._persist_event(session, user_payload, accepted_input=True)
         session.status = "busy"
         return user_payload
@@ -1572,8 +1583,12 @@ class AgentHostManager:
                                   node_ref_context=node_ref_context, request_id=request_id,
                                   attachment_refs=attachment_refs)
         turn_id = session._current_turn_id
-        # Still Pi RPC, not a new Codex queue. Rejected sends cannot authorize attachments.
+        # This is a Pi RPC, not a Codex queue; a rejected write must not issue a receipt.
+        from .agent_attachment_receipts import capture
+        admission = capture(self, session, event.get('attachments'))
         await self.send_command(session, {"type": input_type, "message": self._input_text(event)})
+        if admission is not None:
+            admission.publish(generation=session.generation, process=session.process)
         if turn_id and session._current_turn_id == turn_id:
             session._turn_layout_refs.update(self._layout_ref_ids(node_refs))
         self._persist_event(session, event, accepted_input=True)
@@ -1778,6 +1793,7 @@ class AgentHostManager:
         degrade_budget: bool = True,
         ref_paths: list | None = None,
         settings_snapshot: Optional[tuple[str, Optional[str]]] = None,
+        attachment_admission=None,
     ) -> None:
         """一轮 = 一个 `codex exec --json` 进程（ADR 0024 状态机）。
 
@@ -1927,7 +1943,9 @@ class AgentHostManager:
         session._stderr_thread.start()
 
         def _feed_stdin() -> None:
-            process.stdin.write(message)
+            written = process.stdin.write(message)
+            if isinstance(written, int) and written != len(message):
+                raise OSError('Short Codex stdin write')
             process.stdin.close()
 
         try:
@@ -1939,12 +1957,15 @@ class AgentHostManager:
                 if session.process is process:
                     session.process = None
             raise RuntimeError(f"codex stdin failed: {exc}") from exc
+        attachment_attempt = (attachment_admission.publish(generation=generation, process=process)
+                              if attachment_admission is not None else None)
         session._reader_task = asyncio.create_task(
             self._read_codex_turn(session, process, resumed, message, degrade_budget,
                                   settings_snapshot=settings_snapshot, ref_paths=tuple(ref_paths or ()),
                                   host=host, generation=generation, stderr_result=stderr_result,
                                   resume_binding=turn_binding, replay_through=replay_through,
-                                  previous_binding=previous_binding, usage_baseline=usage_baseline)
+                                  previous_binding=previous_binding, usage_baseline=usage_baseline,
+                                  attachment_attempt=attachment_attempt)
         )
 
     async def _read_codex_turn(
@@ -1959,9 +1980,11 @@ class AgentHostManager:
         stderr_result: Optional[Future] = None, resume_binding: Optional[str] = None,
         replay_through: Optional[int] = None, previous_binding: Optional[str] = None,
         usage_baseline: Optional[CodexUsageBaseline] = None,
+        attachment_attempt=None,
     ) -> None:
         """codex 单轮 reader：JSONL → 内部词汇（ADR 0024 §1），轮末清进程槽。"""
         from .agent_adapters.codex_adapter import map_codex_event
+        from .agent_attachment_receipts import needs_codex_binding_refresh
 
         host = session.agent_cli if host is None else host
         generation = session.generation if generation is None else generation
@@ -2007,14 +2030,22 @@ class AgentHostManager:
                     native_failure = True
                     continue
                 if raw_type == "thread.started":
-                    thread_id = str(raw.get("thread_id") or "")
-                    if thread_id and thread_id != session.ext_session_id:
+                    native_thread = raw.get("thread_id")
+                    thread_id = str(native_thread or "")
+                    # Do not reassign a provisional grant on a second thread signal.
+                    attempt, attachment_attempt = attachment_attempt, None
+                    changed = thread_id and thread_id != session.ext_session_id
+                    can_bind = (attempt is not None and not native_failure and not saw_turn_aborted
+                                and not session._codex_abort_requested and isinstance(native_thread, str)
+                                and _SPAWN_ID_RE.fullmatch(native_thread) and ".." not in native_thread)
+                    if changed or (can_bind and needs_codex_binding_refresh(attempt, thread_id)):
                         session.ext_session_id = thread_id
-                        self._persist_ext_session_id(session, host=host)
-                        # A fresh Codex thread can be named after the server admitted the input.
-                        if session._current_turn_id:
-                            self._persist_event(session, {"type": "input_branch_bound"}, host=host,
-                                                generation=generation, input_binding=True)
+                        if self._persist_ext_session_id(session, host=host) and can_bind:
+                            attempt.bind(generation=generation, process=process, thread=thread_id)
+                    # Keep the historical marker even when the sidecar was not promoted.
+                    if changed and session._current_turn_id:
+                        self._persist_event(session, {"type": "input_branch_bound"}, host=host,
+                                            generation=generation, input_binding=True)
                 if raw_type == 'turn.completed':
                     if native_failure or saw_turn_aborted:
                         continue
@@ -2080,6 +2111,9 @@ class AgentHostManager:
             if (resumed and degrade_budget and replay_through is not None and rejected
                     and clean_wait and type(exit_code) is int and exit_code > 0 and empty_stdout
                     and not cancelled and not session._codex_abort_requested):
+                from .agent_attachment_receipts import begin_codex_recovery
+                recovery = begin_codex_recovery(self, session, generation=generation, process=process,
+                                                thread=resume_binding, delivered=attachment_attempt)
                 try:
                     context, turns = self._build_replay_context(session, completed_through=replay_through)
                 except (OSError, ValueError):
@@ -2094,9 +2128,11 @@ class AgentHostManager:
                 if not session._codex_abort_requested:
                     retry_message = (f"{context}\n\n（以上是画布历史重放，请接着继续）\n{message}"
                                      if context else message)
+                    receipt_kwargs = {'attachment_admission': recovery} if recovery is not None else {}
                     try:
                         await self._codex_turn(session, retry_message, allow_resume=False, degrade_budget=False,
-                                               settings_snapshot=settings_snapshot, ref_paths=list(ref_paths))
+                                               settings_snapshot=settings_snapshot, ref_paths=list(ref_paths),
+                                               **receipt_kwargs)
                     except (RuntimeError, OSError, ValueError) as e:
                         logger.warning("Codex replay retry failed for %s: %s", session.node_id, e)
                         # A failed spawn may have advanced the generation before raising.
@@ -2157,7 +2193,7 @@ class AgentHostManager:
                 session._current_request_id = None
                 await self._deliver_follow_up(session)
 
-    def _persist_ext_session_id(self, session: AgentSession, *, host: Optional[str] = None) -> None:
+    def _persist_ext_session_id(self, session: AgentSession, *, host: Optional[str] = None) -> bool:
         """CAS-update the owning host binding and active legacy projection atomically.
 
         Capture the native identity before store calls. A deleted node is never
@@ -2170,14 +2206,14 @@ class AgentHostManager:
         try:
             store_call = getattr(_app_main, "project_store_call", None)
             if store_call is None or not binding:
-                return
+                return False
             opened = store_call("open_project", session.project_id)
             canvas = opened.get("canvas") or {}
             nodes = canvas.get("nodes") or []
             node = next(
                 (n for n in nodes if str(n.get("id") or "") == session.node_id), None)
             if not isinstance(node, dict):
-                return
+                return False
             fields = read_host_fields(node)
             fields["agentHostSettings"].setdefault(host, {"model": "", "effort": None})
             fields["agentHostSessions"].setdefault(
@@ -2193,8 +2229,10 @@ class AgentHostManager:
                 base_revision=int(canvas.get("revision") or 0),
             )
             store_call("flush", session.project_id)
+            return True
         except Exception as e:
             logger.warning(f"Failed to persist extSessionId for {session.node_id}: {e}")
+            return False
 
     async def _record_codex_usage(self, session: AgentSession, usage: dict, *, model: str) -> None:
         """Verified per-turn Codex delta → ops.db（与 #258 pi 采集点同表同语义；
@@ -2688,29 +2726,26 @@ class AgentHostManager:
             "agent-events", f"{session.node_id}.jsonl")
 
     def _init_event_seq(self, session: AgentSession, path: str) -> None:
-        """从文件尾恢复 seq 与行数（跨重启/跨会话单调）。"""
+        """Recover the cursor and disposable count before the first append."""
         if session._event_seq >= 0:
             return
         seq, count = 0, 0
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "rb") as f:
                 for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    count += 1
                     try:
-                        s = int(json.loads(line).get("seq") or 0)
-                        if s > seq:
-                            seq = s
-                    except (ValueError, json.JSONDecodeError):
+                        record = json.loads(line)
+                        if isinstance(record, dict):
+                            seq = max(seq, int(record.get("seq") or 0))
+                            count += is_disposable_event_record(record)
+                    except (ValueError, TypeError):
                         pass
         except FileNotFoundError:
             pass
         except OSError as e:
             logger.warning(f"events log init {session.node_id}: {e}")
         session._event_seq = seq
-        session._events_log_count = count
+        session._events_log_disposable_count = count
 
     def _persist_event(self, session: AgentSession, event: dict, *,
                        host: Optional[str] = None, generation: Optional[int] = None,
@@ -2735,7 +2770,6 @@ class AgentHostManager:
             # A revision's old resolution and new pending card must either both append or neither (#487).
             for member in [event, *(following or ())]:
                 session._event_seq += 1
-                session._events_log_count += 1
                 member.update(host=host, generation=generation, seq=session._event_seq)
                 record = {
                     "seq": session._event_seq, "ts": time.time(), "host": host, "generation": generation,
@@ -2764,7 +2798,12 @@ class AgentHostManager:
                     f.seek(original_size)
                     f.truncate()
                     raise
-            if session._events_log_count > EVENTS_LOG_MAX_LINES:
+            session._events_log_disposable_count += sum(map(is_disposable_event_record, records))
+            size = original_size + len(data)
+            byte_pressure = size > EVENTS_LOG_MAX_BYTES and (
+                size >= session._events_log_next_compaction_bytes or any(
+                    r["event"].get("type") in ("user_prompt", "agent_end") for r in records))
+            if session._events_log_disposable_count > EVENTS_LOG_MAX_LINES or byte_pressure:
                 self._truncate_events_log(session, path)
             return True
         except Exception as e:
@@ -2772,18 +2811,32 @@ class AgentHostManager:
             return False
 
     def _truncate_events_log(self, session: AgentSession, path: str) -> None:
-        """截头保尾 N 行；seq 单调跨截断（不改写幸存行）。temp+replace 原子。"""
+        tmp = None
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-            tail = lines[-EVENTS_LOG_MAX_LINES:]
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.writelines(tail)
-            os.replace(tmp, path)
-            session._events_log_count = len(tail)
-        except OSError as e:
+            with open(path, "rb") as f:
+                retained = compact_event_lines(f.readlines(), EVENTS_LOG_MAX_LINES, EVENTS_LOG_MAX_BYTES)
+            if retained.lines is not None:
+                with NamedTemporaryFile(dir=os.path.dirname(path), prefix=".events-", suffix=".tmp",
+                                        delete=False) as f:
+                    tmp = f.name
+                    for line in retained.lines:
+                        if f.write(line) != len(line):
+                            raise OSError("short events log compaction write")
+                os.replace(tmp, path)
+                tmp = None
+            session._events_log_disposable_count = retained.disposable_count
+            # An oversized active turn may be indivisible. Retry with headroom or at a turn boundary.
+            session._events_log_next_compaction_bytes = (
+                retained.byte_count + max(1, EVENTS_LOG_MAX_BYTES // 10)
+                if retained.byte_count > EVENTS_LOG_MAX_BYTES else 0)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             logger.warning(f"events log truncate failed {session.node_id}: {e}")
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError as e:
+                    logger.warning(f"events log temporary file cleanup failed {session.node_id}: {e}")
 
     def load_events(self, project_id: str, node_id: str, since: int = 0,
                     host: Optional[str] = None) -> dict:
@@ -2801,7 +2854,7 @@ class AgentHostManager:
         last_seq = since
         try:
             with open(path, "r", encoding="utf-8") as f:
-                for line in f:
+                for index, line in enumerate(f):
                     line = line.strip()
                     if not line:
                         continue
@@ -2812,10 +2865,13 @@ class AgentHostManager:
                     seq = int(rec.get("seq") or 0)
                     last_seq = max(last_seq, seq)
                     record_host = rec.get("host", "pi")
+                    event = rec.get("event")
+                    if index == 0 and host and isinstance(event, dict) and event.get("type") == HISTORY_PRUNED:
+                        # Compaction covers the shared node log, not just the host at the cut.
+                        record_host = host
                     if seq > since and (host is None or record_host == host):
                         rec["host"] = record_host
                         rec.setdefault("generation", 0)
-                        event = rec.get("event")
                         if isinstance(event, dict):
                             event["host"] = record_host
                             event["generation"] = rec["generation"]
@@ -2932,6 +2988,8 @@ class AgentHostManager:
                 if state is None and last_seq == 0:
                     last_seq = seq
                 record_host = rec.get('host', 'pi')
+                if start == 0 and rec['event'].get('type') == HISTORY_PRUNED:
+                    record_host = host
                 if record_host != host:
                     continue
                 is_prompt = rec['event'].get('type') == 'user_prompt'
@@ -3025,9 +3083,14 @@ class AgentHostManager:
             return "", 0
         turns = []  # Only user_prompt opens a round; queued inputs never do.
         cur = None
+        assistant_parts = []
         for rec in records:
             ev = rec.get("event") or {}
             et = ev.get("type")
+            if et in ("user_prompt", "turn_start", "turn_end", "agent_end", "tool_execution_start") or (
+                et == "message_start" and (ev.get("message") or {}).get("role") == "assistant"
+            ):
+                assistant_parts = []
             if et == "user_prompt":
                 cur = {"user": self._input_text({"text": str(ev.get("text") or ""),
                                                "node_ref_context": ev.get("node_ref_context")}),
@@ -3052,13 +3115,32 @@ class AgentHostManager:
             elif ev.get("delivery") == "uncertain" and turns:
                 if et == "error" or (et == "input_delivery_terminal" and ev.get("request_id") == turns[-1]["request_id"]):
                     turns[-1]["complete"] = False
-            elif et == "message_update":
+            elif et == "message_update" and cur is not None:
                 ame = ev.get("assistantMessageEvent") or {}
-                if ame.get("type") == "text_delta" and cur is not None:
+                if ame.get("type") == "text_delta":
                     parts = cur["parts"]
-                    if not parts or parts[-1]["role"] != "assistant":
+                    if not parts or parts[-1]["role"] != "assistant" or (
+                        session.agent_cli == "pi" and not assistant_parts
+                    ):
                         parts.append({"role": "assistant", "text": ""})
+                        assistant_parts.append(parts[-1])
                     parts[-1]["text"] += str(ame.get("delta") or "")
+            elif et == "message_end" and cur is not None and session.agent_cli == "pi":
+                message = ev.get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                content = message.get("content")
+                if isinstance(content, list):
+                    content = "".join(part["text"] for part in content if isinstance(part, dict)
+                                      and part.get("type") == "text" and isinstance(part.get("text"), str))
+                if isinstance(content, str) and content:
+                    retained = "".join(part["text"] for part in assistant_parts)
+                    if not retained:
+                        cur["parts"].append({"role": "assistant", "text": content})
+                    elif content.endswith(retained):
+                        # Only place a missing prefix: do not reorder observed text around a steer.
+                        assistant_parts[0]["text"] = content[:len(content) - len(retained)] + assistant_parts[0]["text"]
+                assistant_parts = []
         if completed_through is not None:
             turns = [turn for turn in turns if turn.get("complete")]
         recent = turns[-EVENTS_REPLAY_TURNS:]
