@@ -77,7 +77,7 @@ class SourceSameOriginTests(unittest.TestCase):
         for name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.delete_node', 'canvas.disconnect', 'canvas.edit_crop',
                      'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
                      'canvas.edit_erase', 'canvas.batch_edit', 'generate.trigger',
-                     'generate.retry', 'generate.request_batch', 'media.delete', 'media.star'):
+                     'generate.retry', 'generate.request_batch', 'media.delete', 'media.star', 'media.export'):
             with self.subTest(tool=name):
                 self.assertNotIn('阻塞最长 90s', descriptions[name])
                 self.assertNotIn('90 秒有效', descriptions[name])
@@ -888,6 +888,8 @@ class DualPathEquivalenceTests(unittest.TestCase):
             "media.list": pair("media.list", {}, "GET", "/media/list"),
             "media.star": pair("media.star", {"items": []}, "POST", "/media/star", {"items": []},
                                expected_error="INVALID_ARGUMENT"),
+            "media.export": pair("media.export", {"starred": False}, "POST", "/media/export",
+                                 {"starred": False}, expected_error="INVALID_ARGUMENT"),
             "media.delete": media_delete_run,
             "viewport.focus": pair("viewport.focus", {"node_id": "prompt-1"}, "POST", "/viewport/focus", {"node_id": "prompt-1"}),
             "viewport.zoom": pair("viewport.zoom", {"level": 2}, "POST", "/viewport/zoom", {"level": 2}),

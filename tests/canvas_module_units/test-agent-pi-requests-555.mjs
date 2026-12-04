@@ -118,6 +118,11 @@ post('media.star', '/media/star', { items: [
     { node_id: NODE, asset_id: ASSET, starred: false },
     { node_id: PEER, asset_id: 'another-asset', starred: true },
 ] }, ACTOR_QUERY, 'asset selector and exact boolean');
+post('media.export', '/media/export', { node_ids: [NODE, PEER], name_template: '{index}-{title}.{ext}' },
+    ACTOR_QUERY, 'project ZIP with explicitly selected nodes');
+post('media.export', '/media/export', { starred: true }, ACTOR_QUERY, 'project starred ZIP');
+post('media.export', '/media/export', { group_id: GROUP }, ACTOR_QUERY, 'project group ZIP');
+post('media.export', '/media/export', { asset_ids: [ASSET] }, ACTOR_QUERY, 'explicit project assets ZIP');
 wire('canvas.delete_node', 'selector in path and actor in query', { node_id: NODE }, 'DELETE', updatePath, { query: ACTOR_QUERY });
 wire('canvas.connect', 'selectors renamed inside edge envelope', { from_node: NODE, to_node: PEER, kind: 'input' },
     'POST', '/canvas/edges', { query: ACTOR_QUERY, body: { edge: { from: NODE, to: PEER, kind: 'input' } } });

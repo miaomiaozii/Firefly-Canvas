@@ -436,6 +436,12 @@ async def _impl_media_star(project_id, agent_node_id, args):
     return await media_star_core(project_id, args)
 
 
+async def _impl_media_export(project_id, agent_node_id, args):
+    from app.services.agent_media_export import media_export_core
+
+    return await media_export_core(project_id, args)
+
+
 async def _impl_delete_node(project_id, agent_node_id, args):
     node_id = str(args.get("node_id") or "")
     await _confirm_gate(project_id, agent_node_id, "canvas.delete_node", args, f"删除画布节点 {node_id}")
@@ -700,6 +706,7 @@ TOOL_IMPLS = {
     "media.upload": _impl_media_upload,
     "media.list": _impl_media_list,
     "media.star": _impl_media_star,
+    "media.export": _impl_media_export,
     "media.delete": _impl_media_delete,
     "viewport.focus": _impl_viewport_focus,
     "viewport.zoom": _impl_viewport_zoom,
@@ -718,7 +725,7 @@ TOOL_IMPLS = {
 from app.services.agent_confirmation import confirmation_transport, resumable
 
 for _name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.duplicate', 'canvas.delete_node', 'canvas.disconnect',
-              'media.star', 'media.delete', 'generate.trigger', 'generate.retry',
+              'media.star', 'media.export', 'media.delete', 'generate.trigger', 'generate.retry',
               'canvas.edit_crop', 'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
               'canvas.edit_erase', 'canvas.batch_edit', 'canvas.batch_prompt_edit', *LAYOUT_TOOLS):
     TOOL_IMPLS[_name] = resumable(TOOL_IMPLS[_name])
@@ -886,7 +893,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         # #350: explicit node binds attribution; reads must not materialize external nodes.
         if node_param:
             node_id = node_param
-        elif name in LAYOUT_MEMBERSHIP_TOOLS | {"canvas.update_nodes", "canvas.duplicate", "media.star"} or (
+        elif name in LAYOUT_MEMBERSHIP_TOOLS | {"canvas.update_nodes", "canvas.duplicate", "media.star", "media.export"} or (
                 name == "canvas.create_node" and NODE_CREATE_EXTRAS.intersection(_mcp_create_node_arguments(args))):
             # Batches have a single-CAS contract, including rejection. Never create or rebind a carrier first.
             canvas = await asyncio.to_thread(_app_main.FIREFLY_PROJECT_STORE.canvas, project_id)

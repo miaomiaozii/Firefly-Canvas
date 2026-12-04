@@ -389,6 +389,9 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
     "media.star": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/media/star${gateQuery()}`, "POST", params)),
 
+    "media.export": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/media/export${gateQuery()}`, "POST", params)),
+
     "media.delete": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/media/${params.asset_id}${gateQuery()}`, "DELETE")),
 

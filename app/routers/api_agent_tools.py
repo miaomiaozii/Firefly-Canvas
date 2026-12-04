@@ -13,6 +13,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from starlette.background import BackgroundTask
+from starlette.responses import StreamingResponse
 import json
 import sqlite3
 import math
@@ -28,7 +30,7 @@ from app.services.agent_confirmation import (
 import sys as _sys
 import os as _os
 _app_main = _sys.modules.get(_os.environ.get('FIREFLY_MAIN_MODULE', '')) or _sys.modules.get('main') or _sys.modules['__main__']
-from app.core import CANVAS_TASKS, CANVAS_TASK_LOCK, ensure_agent_same_origin
+from app.core import CANVAS_TASKS, CANVAS_TASK_LOCK, ensure_agent_same_origin, ensure_same_origin_request
 from app.constants import NODE_TYPE_AGENT, NODE_TYPE_GROUP
 from app.services import agent_batch_prompt, agent_frame, agent_image_settings, agent_layout, agent_refs
 from app.services.agent_legacy_image_refs import LegacyImage, archive_legacy_images, inspect_legacy_images, unavailable
@@ -94,7 +96,7 @@ _LIFETIME_LOCK = threading.RLock()
 _JOURNALED_TOOLS = frozenset({"canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node",
                               "canvas.connect", "canvas.disconnect", "canvas.place_media",
                               "canvas.attach_refs", "canvas.set_ref_order", "canvas.batch_prompt_edit",
-                              "canvas.duplicate", "media.star", "plan.apply", *LAYOUT_TOOLS})
+                              "canvas.duplicate", "media.star", "media.export", "plan.apply", *LAYOUT_TOOLS})
 
 
 def _track_lifetime_task(task):
@@ -2818,6 +2820,44 @@ async def media_star_http(project_id: str, request: Request):
     args = await request.json()
     return await _rest_agent_call(request, project_id, "media.star", args,
                                   lambda: media_star_core(project_id, args))
+
+
+@media_router.post('/export', dependencies=_AGENT_WRITE)
+@resumable
+async def export_agent_media_http(project_id: str, request: Request):
+    from app.services.agent_media_export import media_export_core
+
+    if request.headers.get('X-Agent-Project') != project_id:
+        raise agent_error(403, 'PROJECT_MISMATCH', 'X-Agent-Project must match the requested project')
+    try:
+        args = await request.json()
+    except ValueError as exc:
+        raise agent_refs.invalid('Expected a JSON object') from exc
+    return await _rest_agent_call(request, project_id, 'media.export', args,
+                                  lambda: media_export_core(project_id, args))
+
+
+@confirm_router.get('/media/exports/{export_id}/download', dependencies=[Depends(ensure_same_origin_request)])
+async def download_agent_media_export(project_id: str, export_id: str):
+    from app.services.agent_media_export_storage import open_project_media_export
+
+    store = _app_main.FIREFLY_PROJECT_STORE
+    if store is None:
+        raise HTTPException(404, 'Export not found')
+    try:
+        stream, archive = await asyncio.to_thread(open_project_media_export, store, project_id, export_id)
+    except (FileNotFoundError, ProjectNotFound, ValueError) as exc:
+        raise HTTPException(404, 'Export not found') from exc
+
+    def zip_chunks_570():
+        with stream:
+            while chunk := stream.read(256 * 1024):
+                yield chunk
+
+    return StreamingResponse(zip_chunks_570(), media_type='application/zip', background=BackgroundTask(stream.close),
+                             headers={'Content-Disposition': f'attachment; filename="{archive.filename}"',
+                                      'Content-Length': str(archive.size), 'X-Content-Type-Options': 'nosniff',
+                                      'Cache-Control': 'private, no-store'})
 
 
 @media_router.delete("/{asset_id}", dependencies=_AGENT_WRITE)

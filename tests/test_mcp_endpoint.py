@@ -206,7 +206,7 @@ class McpProtocolTests(McpTestBase):
             "canvas.disconnect", "canvas.view", "canvas.view_media", "canvas.edit_crop", "canvas.batch_edit", "canvas.edit_rotate", "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase",
             "canvas.group_add", "canvas.group_remove", "canvas.ungroup",
             "generate.trigger", "generate.status", "generate.wait", "generate.preflight",
-            "generate.request_batch", "generate.batch_status", "generate.stop_batch", "media.upload", "media.list", "media.star", "media.delete",
+            "generate.request_batch", "generate.batch_status", "generate.stop_batch", "media.upload", "media.list", "media.star", "media.export", "media.delete",
             "models.list", "prompts.search", "viewport.focus", "viewport.zoom", "viewport.state", "ops.list", "ops.undo",
         ):
             self.assertIn(expected, names)
@@ -214,6 +214,7 @@ class McpProtocolTests(McpTestBase):
         by_name = {t["name"]: t for t in tools}
         self.assertIn("确认门", by_name["canvas.delete_node"]["description"])
         self.assertIn("确认门", by_name["media.delete"]["description"])
+        self.assertIn("每次都需人工批准", by_name["media.export"]["description"])
         # every tool has an inputSchema with required fields
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")

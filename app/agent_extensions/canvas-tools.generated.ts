@@ -272,6 +272,11 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         parameters: Type.Unsafe({"type":"object","required":["items"],"properties":{"items":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"object","required":["node_id","asset_id","starred"],"properties":{"node_id":{"type":"string","minLength":1},"asset_id":{"type":"string","minLength":1},"starred":{"type":"boolean"}},"additionalProperties":false}}},"additionalProperties":false}),
     },
     {
+        name: "media.export",
+        description: "仅导出本项目媒体为 ZIP，四种选择恰一；所有自主档位每次都需人工批准。返回同源下载地址，撤销不会删除 ZIP。不接收路径或 URL。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Unsafe({"type":"object","required":[],"additionalProperties":false,"properties":{"starred":{"type":"boolean","enum":[true]},"node_ids":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string"}},"group_id":{"type":"string","minLength":1},"asset_ids":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"string"}},"name_template":{"type":"string","maxLength":240,"description":"只支持 {index}、{title}、{node}、{asset}、{ext}"}},"oneOf":[{"required":["starred"]},{"required":["node_ids"]},{"required":["group_id"]},{"required":["asset_ids"]}]}),
+    },
+    {
         name: "media.delete",
         description: "删除媒体资源（需画布确认门批准）。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ asset_id: Type.String() }),

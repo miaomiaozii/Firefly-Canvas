@@ -510,6 +510,7 @@ DEFAULT_SYSTEM_PROMPT = """你是本项目的画布自动化 Agent，使用获�
 - 调整显式排版框成员用 canvas.group_add / canvas.group_remove，卡片保持独立；只想移除框而保留成员、连线和图片用 canvas.ungroup，不用删除节点。grid 可按用户所需指定 columns（1–20）。不要绕过归属或确认门。
 - media.list 只列项目资源库，不代表媒体已放到画布。先用 canvas.list_nodes 找候选节点，再用 canvas.get_node 核对 images[].asset_id；目标位置已有同一资源时复用该节点，只有需要新增一份时才调用 canvas.place_media。
 - 用 media.star({items:[{node_id,asset_id,starred}]}) 批量挑图；用 canvas.duplicate 按节点或组复制画布结构。仅在用户要求保留成图时传 with_results:true；副本不接管原任务，也不启动生成。
+- 用 media.export 将本项目选定素材导出为 ZIP；四种选择只传一种，不传路径或 URL。每次都等用户批准；撤销不会删除已导出的 ZIP。
 - 默认不移动画布视口；只有用户明确要求定位/聚焦/缩放时才调用 viewport.focus / viewport.zoom。产出、完成或新建节点本身不是视口请求。"""
 
 # Keep the three compatibility keys; autonomy is enforced by server gates, not duplicate prose.
@@ -520,7 +521,7 @@ AUTONOMY_SYSTEM_PROMPT_SUFFIXES = {
 # Node/edge exceptions require journal ownership; caller-provided labels are not authority.
 # Batch prompt approval remains mandatory even in autonomous mode (#398).
 SAFETY_FLOOR_TOOLS = frozenset({"canvas.delete_node", "canvas.disconnect", "canvas.delete_edge", "media.delete",
-                               "canvas.batch_prompt_edit", "canvas.batch_edit"})
+                               "canvas.batch_prompt_edit", "canvas.batch_edit", "media.export"})
 
 
 # The full status vocabulary for AgentSession.status (stable, ordered).

@@ -347,6 +347,16 @@ TOOLS = [
     {"name": "media.upload", "description": "单独导入项目媒体：file_path 为服务器本机路径；或使用 attachment_id 将已发送的会话图片在浏览器批准后明确归档。仅传其中一项。", "inputSchema": {"type": "object", "properties": {"file_path": {"type": "string"}, "attachment_id": _ATTACHMENT_ID}, "required": [], "oneOf": [{"required": ["file_path"]}, {"required": ["attachment_id"]}], "additionalProperties": False}},
     {"name": "media.list", "description": "列出项目媒体资源", "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}},
     {"name": "media.star", "description": "按节点内的 asset_id 一次设置或取消 1–200 个星标。同一资源的画布输出按界面规则同步，涉及受保护节点时只确认一次，整批可一次撤销。不生成或删除媒体。", "inputSchema": _STAR_SCHEMA},
+    {"name": "media.export", "description": "仅导出本项目媒体为 ZIP，四种选择恰一；所有自主档位每次都需人工批准。返回同源下载地址，撤销不会删除 ZIP。不接收路径或 URL。", "inputSchema": {
+        "type": "object", "required": [], "additionalProperties": False,
+        "properties": {"starred": {"type": "boolean", "enum": [True]},
+                       "node_ids": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "string"}},
+                       "group_id": {"type": "string", "minLength": 1},
+                       "asset_ids": {"type": "array", "minItems": 1, "maxItems": 500, "items": {"type": "string"}},
+                       "name_template": {"type": "string", "maxLength": 240,
+                                         "description": "只支持 {index}、{title}、{node}、{asset}、{ext}"}},
+        "oneOf": [{"required": [key]} for key in ("starred", "node_ids", "group_id", "asset_ids")],
+    }},
     {"name": "media.delete", "description": "删除媒体资源（需画布确认门批准）", "inputSchema": {"type": "object", "properties": {"asset_id": {"type": "string"}}, "required": ["asset_id"], "additionalProperties": False}},
     {"name": "viewport.focus", "description": "将唯一就绪画布窗口中的浮动节点对齐 shell 中心，保留缩放；等待实际应用回执，停靠 Agent 拒绝聚焦，超时结果不明勿自动重试", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     {"name": "viewport.zoom", "description": "将唯一就绪画布窗口设置为绝对缩放级别（0.1..8），保持 shell 中心世界点；等待实际应用回执，超时结果不明勿自动重试", "inputSchema": {"type": "object", "properties": {"level": {"type": "number", "minimum": 0.1, "maximum": 8.0, "description": "缩放倍率 0.1..8.0"}}, "required": ["level"], "additionalProperties": False}},
@@ -363,7 +373,7 @@ WRITE_TOOLS = frozenset({
     "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_erase",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_rotate", "canvas.place_media",
     "canvas.set_ref_order", "canvas.update_node", "canvas.update_nodes",
-    "generate.trigger", "generate.retry", "media.delete", "media.star", "media.upload", "plan.apply",
+    "generate.trigger", "generate.retry", "media.delete", "media.star", "media.export", "media.upload", "plan.apply",
 })
 
 # #393：共享描述须明确限定在外部 MCP；turn_id 不进写工具的 JSON schema，Pi 由服务端归属轮次。
@@ -375,7 +385,7 @@ _CONFIRMATION_RECEIPT_TOOLS = frozenset({
     *LAYOUT_MEMBERSHIP_TOOLS,
     "canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.batch_edit",
-    "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "media.star", "plan.apply",
+    "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "media.star", "media.export", "plan.apply",
 })
 _CONFIRMATION_RECEIPT_NOTE = (
     "确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，"
