@@ -36,6 +36,29 @@ var canvasAgentCompletion = (function () {
     function display(value) { return typeof value === 'string' ? value : JSON.stringify(value) ?? t('NoValue'); }
     /** @param {AgentDiffState} state */
     function stateText(state) { return state.present ? display(state.value) : t('Absent'); }
+    /** @param {any} effect */
+    function isMediaExport(effect) { return effect?.kind === 'media_export'; }
+
+    /** @param {AgentCompletionCard} card @param {any} state */
+    function renderExports(card, state) {
+        const project = identity(state.projectId);
+        if (!project || /[^a-z0-9_-]/i.test(project) || project !== deps.getProjectId?.()) return '';
+        let items = '';
+        for (const op of card.operations) for (const effect of op.irreversible_effects) {
+            if (!isMediaExport(effect)) continue;
+            const id = identity(effect.export_id), filename = identity(effect.filename);
+            if (!id || id.length > 64 || /[^0-9a-f]/i.test(id) || !filename || !Number.isSafeInteger(effect.entry_count)
+                || effect.entry_count < 0 || !Number.isSafeInteger(effect.total_bytes) || effect.total_bytes < 0) continue;
+            // Exact equality excludes URL spellings that a browser might normalize into a different request.
+            const path = `/api/projects/${project}/agent/media/exports/${id}/download`;
+            if (effect.download_url !== path) continue;
+            const stats = t('ExportTotals', {count: effect.entry_count, bytes: effect.total_bytes.toLocaleString()});
+            items += `<li><div class="agent-completion-export-info"><strong>${safe(filename)}</strong><span>${safe(stats)}</span></div>`
+                + `<a href="${safe(path)}" download aria-label="${safe(t('ExportDownloadFile', {filename}))}">`
+                + `<svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>${safe(t('ExportDownload'))}</a></li>`;
+        }
+        return items ? `<ul class="agent-completion-exports" aria-label="${safe(t('Exports'))}">${items}</ul>` : '';
+    }
 
     /** @param {string} before @param {string} after */
     function inlineDiff(before, after) {
@@ -205,8 +228,10 @@ var canvasAgentCompletion = (function () {
         if (!context.current() || !canWrite(state, card)) return;
         const op = opId ? card.operations.find(item => item.op_id === opId && !item.undone) : null;
         if (opId ? !op : !card.turnId || card.capped || card.foreign || !card.operations.some(item => !item.undone)) return;
+        const includesExport = (op ? [op] : card.operations).some(item => !item.undone && item.irreversible_effects.some(isMediaExport));
         const text = [t(op ? 'ConfirmOperation' : 'ConfirmTurn'), t('ConfirmEffects'), t('ConfirmConflicts'),
-            `${t('ConfirmExternal')} ${t('MediaRetention')}`, t('ConfirmTrash'), t('ConfirmLog')].join('\n');
+            `${t('ConfirmExternal')} ${t('MediaRetention')}`, ...(includesExport ? [t('ExportRetention')] : []),
+            t('ConfirmTrash'), t('ConfirmLog')].join('\n');
         writing.add(context.project);
         card.busy = true;
         try {
@@ -235,7 +260,9 @@ var canvasAgentCompletion = (function () {
                 return;
             }
             card.notice = t(result.status === 'already_reverted' ? 'UndoAlready' : 'UndoAccepted');
-            if (result.irreversible_effects.length) card.notice += `\n${t('ExternalRemains', {effects: display(result.irreversible_effects)})}`;
+            const otherEffects = result.irreversible_effects.filter((/** @type {any} */ entry) => !isMediaExport(entry?.effect));
+            if (otherEffects.length) card.notice += `\n${t('ExternalRemains', {effects: display(otherEffects)})}`;
+            if (includesExport || otherEffects.length !== result.irreversible_effects.length) card.notice += `\n${t('ExportRetention')}`;
             const merged = await deps.reload?.(context.project);
             if (!context.current()) return;
             card.notice += `\n${t(merged ? 'ReloadAccepted' : 'ReloadUnconfirmed')}`;
@@ -268,9 +295,13 @@ var canvasAgentCompletion = (function () {
             }
             body += '</details>';
         }
-        for (const op of card.operations) body += `<div class="agent-completion-operation"><span>${safe(op.tool)} · ${safe(op.op_id)}${op.undone ? undone : ''}</span>`
-            + `<button type="button" data-completion-undo="${safe(op.op_id)}"${op.undone ? ' disabled' : disabled}>${safe(t('UndoOperation'))}</button>`
-            + (op.irreversible_effects.length ? `<p>${safe(t('Irreversible', {effects: display(op.irreversible_effects)}))}</p>` : '') + '</div>';
+        for (const op of card.operations) {
+            const otherEffects = op.irreversible_effects.filter(effect => !isMediaExport(effect));
+            body += `<div class="agent-completion-operation"><span>${safe(op.tool)} · ${safe(op.op_id)}${op.undone ? undone : ''}</span>`
+                + `<button type="button" data-completion-undo="${safe(op.op_id)}"${op.undone ? ' disabled' : disabled}>${safe(t('UndoOperation'))}</button>`
+                + (otherEffects.length ? `<p>${safe(t('Irreversible', {effects: display(otherEffects)}))}</p>` : '')
+                + (otherEffects.length !== op.irreversible_effects.length ? `<p>${safe(t('ExportRetention'))}</p>` : '') + '</div>';
+        }
         const limits = [card.capped ? t('Capped') : '', card.foreign ? t('Foreign') : '', t('Limits'), t('MediaRetention')].filter(Boolean);
         return body + `<p class="agent-completion-limits">${safe(limits.join(' '))}</p>`;
     }
@@ -292,6 +323,7 @@ var canvasAgentCompletion = (function () {
         const conflicts = status && card.conflictDetails ? `<details data-completion-conflicts><summary>${safe(t('ConflictDetails'))}</summary><pre>${safe(card.conflictDetails)}</pre></details>` : '';
         return `<section class="agent-completion" data-agent-completion="${safe(card.turnId || '')}" aria-label="${safe(t('Label'))}">`
             + `<div class="agent-completion-row"><span class="agent-completion-summary" title="${safe(summary)}">${safe(summary)}</span>${undoTurn}${disclosure}${refresh}</div>`
+            + (ready ? renderExports(card, state) : '')
             + (hasDetails ? `<div data-completion-body${expanded ? '' : ' hidden'}>${renderChanges(card, disabled)}</div>` : '') + status + conflicts + '</section>';
     }
 

@@ -2987,7 +2987,38 @@ function agentIsLayoutConfirmId(id) {
 }
 
 function agentConfirmPendingCopy(confirmation) {
+    if (confirmation.tool === 'media.export') return tr('smart.agentApprovalExportPending');
     return tr(agentIsLayoutConfirmId(confirmation.confirm_id) ? 'smart.agentApprovalLayoutPending' : 'smart.agentApprovalNoDeadline');
+}
+
+const AGENT_EXPORT_SKIP_REASONS = new Map([
+    ['unindexed', 'Unindexed'], ['not_in_project', 'NotInProject'],
+    ['file_unavailable', 'Unavailable'], ['trashed', 'Trashed'],
+]);
+
+function agentExportApprovalPreview(confirmation) {
+    if (confirmation.tool !== 'media.export') return null;
+    const preview = confirmation.params?.export_preview;
+    if (!preview || typeof preview.source !== 'string' || !preview.source.trim()
+        || !Number.isSafeInteger(preview.entry_count) || preview.entry_count < 0
+        || !Number.isSafeInteger(preview.total_bytes) || preview.total_bytes < 0
+        || !Array.isArray(preview.examples) || !preview.examples.every(name => typeof name === 'string' && name.trim())
+        || !Array.isArray(preview.skipped) || !preview.skipped.every(item => typeof item?.reason === 'string'
+            && item.reason.trim() && ((typeof item.asset_id === 'string' && item.asset_id.trim())
+                || (item.asset_id === null && item.reason === 'unindexed')))) return null;
+    return {
+        source: trf('smart.agentApprovalExportSource', { source: preview.source }),
+        totals: trf('smart.agentApprovalExportTotals', { count: preview.entry_count, bytes: preview.total_bytes.toLocaleString() }),
+        names: preview.examples.slice(0, 3),
+        skippedCount: trf('smart.agentApprovalExportSkipped', { count: preview.skipped.length }),
+        skips: preview.skipped.map(item => {
+            const known = AGENT_EXPORT_SKIP_REASONS.get(item.reason);
+            return trf('smart.agentApprovalExportReason', {
+                asset: item.asset_id ?? tr('smart.agentApprovalExportUnknownAsset'),
+                reason: known ? tr('smart.agentApprovalExportSkip' + known) : item.reason,
+            });
+        }),
+    };
 }
 
 function agentDismissConfirmModal(state) {
@@ -3011,12 +3042,16 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
     const owner = { id: confirmation.confirm_id, backdrop: null };
     agentConfirmDialogOwner = state.confirmModalOwner = owner;
     const inputWasFocused = document.activeElement?.getAttribute?.('data-agent-tui-input') === nodeId;
+    const preview = agentExportApprovalPreview(confirmation);
+    const previewLines = preview ? [preview.source, preview.totals,
+        ...(preview.names.length ? [tr('smart.agentApprovalExportExamples'), ...preview.names] : []),
+        preview.skippedCount, ...preview.skips] : [];
     const decision = window.ffDialog.askDecision({
         // Live approval rendering can replace the focused composer while the dialog is open.
         restoreFocus: inputWasFocused ? () => owned() ? agentNodeRefsInput(nodeId) : null : undefined,
         title: tr('smart.agentApprovalTitle'),
-        message: [agentConfirmLabel(confirmation), confirmation.message, agentConfirmPendingCopy(confirmation)].filter(Boolean).join('\n'),
-        scrollMessage: ['plan.apply', 'generate.request_batch', 'generate.retry'].includes(confirmation.tool),
+        message: [agentConfirmLabel(confirmation), confirmation.message, ...previewLines, agentConfirmPendingCopy(confirmation)].filter(Boolean).join('\n'),
+        scrollMessage: ['plan.apply', 'generate.request_batch', 'generate.retry', 'media.export'].includes(confirmation.tool),
         confirmText: tr('smart.agentApprovalApprove'), cancelText: tr('smart.agentApprovalReject'), danger: true,
     });
     const backdrop = document.body?.children[document.body.children.length - 1];
@@ -3296,7 +3331,8 @@ const AGENT_APPROVAL_ACTIONS = new Map([
     ['canvas.disconnect', 'Disconnect'], ['canvas.delete_edge', 'Disconnect'], ['canvas.edit_crop', 'Crop'],
     ['canvas.edit_rotate', 'Rotate'], ['canvas.edit_flip', 'Flip'], ['canvas.edit_outpaint', 'Outpaint'], ['canvas.edit_erase', 'Erase'],
     ['generate.trigger', 'Generate'], ['generate.request_batch', 'GenerateBatch'], ['generate.retry', 'Retry'],
-    ['media.delete', 'DeleteMedia'], ['media.upload', 'UploadMedia'], ['plan.apply', 'Plan'], ['ops.undo', 'Undo'],
+    ['media.delete', 'DeleteMedia'], ['media.upload', 'UploadMedia'], ['media.export', 'ExportMedia'],
+    ['plan.apply', 'Plan'], ['ops.undo', 'Undo'],
 ]);
 function agentConfirmLabel(confirmation) {
     const name = String(confirmation.tool || '');
@@ -3343,9 +3379,18 @@ function agentPendingConfirmationHtml(nodeId, state, c, readonly) {
 function agentOrdinaryConfirmationHtml(nodeId, confirmation, readonly) {
     const locked = readonly || confirmation.sending ? ' disabled' : '';
     const message = confirmation.message || tr('smart.agentApprovalPrompt');
+    const multiline = confirmation.tool === 'plan.apply' || confirmation.tool === 'media.export';
+    const preview = agentExportApprovalPreview(confirmation);
+    const list = items => `<ul>${items.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`;
+    const previewHtml = preview ? `<div class="agent-export-preview">
+        <p>${escapeHtml(preview.source)}</p><p>${escapeHtml(preview.totals)}</p>
+        ${preview.names.length ? `<p>${escapeHtml(tr('smart.agentApprovalExportExamples'))}</p>${list(preview.names)}` : ''}
+        ${preview.skips.length ? `<details${preview.skips.length <= 3 ? ' open' : ''}><summary>${escapeHtml(preview.skippedCount)}</summary>${list(preview.skips)}</details>`
+            : `<p>${escapeHtml(preview.skippedCount)}</p>`}
+    </div>` : '';
     return `<div class="agent-tui-confirm" data-agent-confirm="${escapeAttr(nodeId)}">
-        <div class="agent-tui-confirm-message${confirmation.tool === 'plan.apply' ? ' agent-tui-confirm-plan' : ''}">${agentIco('triangle-alert')} ${escapeHtml(message)}</div>
-        ${confirmation.decisionIssue ? `<p class="agent-batch-notice" role="status">${escapeHtml(tr(confirmation.decisionIssue))}</p>` : ''}
+        <div class="agent-tui-confirm-message${multiline ? ' agent-tui-confirm-plan' : ''}">${agentIco('triangle-alert')} ${escapeHtml(message)}</div>
+        ${previewHtml}${confirmation.decisionIssue ? `<p class="agent-batch-notice" role="status">${escapeHtml(tr(confirmation.decisionIssue))}</p>` : ''}
         <div class="agent-tui-confirm-buttons">
             <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${escapeAttr(confirmation.confirm_id)}"${locked}>${escapeHtml(tr('smart.agentApprovalApprove'))}</button>
             <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-reject" data-agent-confirm-reject="${escapeAttr(confirmation.confirm_id)}"${locked}>${escapeHtml(tr('smart.agentApprovalReject'))}</button>
