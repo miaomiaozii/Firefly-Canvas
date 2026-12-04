@@ -63,9 +63,12 @@ from app.services.agent_image_settings import RUN_SETTINGS_PROPERTIES
 LAYOUT_LIMIT = 10_000_000
 _LAYOUT_ID = {"type": "string", "minLength": 1, "maxLength": 500}
 _LAYOUT_IDS = {"type": "array", "items": _LAYOUT_ID, "maxItems": 500, "uniqueItems": True}
+_LAYOUT_MEMBER_IDS = {**_LAYOUT_IDS, "minItems": 1, "maxItems": 200}
+LAYOUT_MEMBERSHIP_TOOLS = frozenset({"canvas.group_add", "canvas.group_remove", "canvas.ungroup"})
 _LAYOUT_NUMBER = {"type": "number", "minimum": -LAYOUT_LIMIT, "maximum": LAYOUT_LIMIT}
 _LAYOUT_GAP = {**_LAYOUT_NUMBER, "minimum": 0}
 _LAYOUT_INCLUDE_USER = {"type": "boolean", "description": "仅当用户明确点名 node_ids 中的用户节点时设为 true；只有无需确认档且本轮有相应的用户节点引用可免确认。"}
+_MEMBERSHIP_INCLUDE_USER = {"type": "boolean", "description": "仅当用户明确点名受影响的用户框或卡片时设为 true；涉及用户节点仍须确认。"}
 
 
 def _layout_enum(*values):
@@ -81,8 +84,20 @@ LAYOUT_SCHEMAS = {
         plan_section={**_LAYOUT_ID, "maxLength": 200}, include_user_nodes=_LAYOUT_INCLUDE_USER,
         anchor={"oneOf": [_layout_schema(["x", "y"], x=_LAYOUT_NUMBER, y=_LAYOUT_NUMBER),
                          _layout_enum("right_of_selection", "auto")]}),
-    "canvas.group_arrange": _layout_schema(["group_id", "layout"], group_id=_LAYOUT_ID,
-        layout=_layout_enum("grid", "row", "column"), sort_by=_layout_enum("plan_order", "title", "current"), gap=_LAYOUT_GAP),
+    "canvas.group_add": _layout_schema(["group_id", "node_ids"], group_id=_LAYOUT_ID,
+        node_ids=_LAYOUT_MEMBER_IDS, include_user_nodes=_MEMBERSHIP_INCLUDE_USER),
+    "canvas.group_remove": _layout_schema(["group_id", "node_ids"], group_id=_LAYOUT_ID,
+        node_ids=_LAYOUT_MEMBER_IDS, include_user_nodes=_MEMBERSHIP_INCLUDE_USER),
+    "canvas.ungroup": _layout_schema(["group_id"], group_id=_LAYOUT_ID,
+        named_member_ids={**_LAYOUT_MEMBER_IDS, "description": "列出用户明确点名的受保护成员；不用于部分解组。"},
+        include_user_nodes=_MEMBERSHIP_INCLUDE_USER),
+    "canvas.group_arrange": {
+        **_layout_schema(["group_id", "layout"], group_id=_LAYOUT_ID,
+            layout=_layout_enum("grid", "row", "column"), sort_by=_layout_enum("plan_order", "title", "current"),
+            gap=_LAYOUT_GAP, columns={"type": "integer", "minimum": 1, "maximum": 20}),
+        "if": {"required": ["columns"]},
+        "then": {"properties": {"layout": {"const": "grid"}}},
+    },
     "canvas.arrange_groups": _layout_schema(["group_ids", "direction"], group_ids=_LAYOUT_IDS,
         direction=_layout_enum("row", "column"), gap=_LAYOUT_GAP),
     "canvas.align": _layout_schema(["node_ids", "edge"], node_ids=_LAYOUT_IDS,
@@ -130,7 +145,10 @@ _CREATE_SCHEMA = _exclusive_schemas(
 
 _LAYOUT_DESCRIPTIONS = {
     "canvas.group_create": "新建显式排版框；组员及其连线保持独立。同标题、同 Agent 的排版框复用（不增加成员）；不转换旧分组、不允许嵌套；未被接管或锁定的自有卡片若只在本 Agent 的会话框内，可移出该框并加入排版框，一次撤销。其他已有归属不自动解除。anchor 默认 auto（画布右侧）；也可指定 right_of_selection 或 {x,y}。默认跳过受保护节点。",
-    "canvas.group_arrange": "按 grid（最多三列）、row 或 column 排列新建排版框的自有组员。sort_by 默认 current（先上后下、先左后右）；受保护组员原地保留，旧分组和会话框不支持。",
+    "canvas.group_add": "向显式排版框加入 1–200 张独立卡片，不吸收卡片或图片。其他组的成员仅在卡片由本 Agent 所有且只位于自己会话框时可转入。逐个报告跳过原因；没有成员加入时返回错误。旧分组、会话框和纯参考框不可作为目标。",
+    "canvas.group_remove": "从显式排版框移出 1–200 个指定成员，不移动卡片、不删除空框；没有成员移出时返回错误。",
+    "canvas.ungroup": "仅解除显式排版框，移除框但保留独立卡片、成员连线和媒体。涉及用户卡片时，仅按用户明确点名提供 named_member_ids 并设 include_user_nodes:true；这不是选择部分解组。不能解除旧分组、会话框、纯参考框或带自身图片的框。",
+    "canvas.group_arrange": "按 grid、row 或 column 排列显式排版框的自有组员。仅 grid 可指定 columns（整数 1–20），省略仍最多三列。sort_by 默认 current（先上后下、先左后右）；受保护组员原地保留。",
     "canvas.arrange_groups": "按传入顺序并排或竖排显式排版框；成员随框平移。跳过旧框、受保护框及含受保护成员的框。",
     "canvas.align": "将可移动卡片向首个可移动目标的指定边缘/中心对齐。仅属于本 Agent 自己会话框的未接管、未锁定自有卡片可移出后对齐；默认跳过受保护节点，整组平移请用 arrange_groups。",
     "canvas.distribute": "沿指定轴在最外侧卡片之间等距分布（至少三张）；指定 gap 时从首张开始定距排列（至少两张）。仅属于本 Agent 自己会话框的未接管、未锁定自有卡片可移出后分布；默认跳过受保护节点。",
@@ -354,6 +372,7 @@ _EXTERNAL_MCP_TURN_NOTE = (
     "同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。"
 )
 _CONFIRMATION_RECEIPT_TOOLS = frozenset({
+    *LAYOUT_MEMBERSHIP_TOOLS,
     "canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.batch_edit",
     "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "media.star", "plan.apply",

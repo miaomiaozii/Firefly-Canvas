@@ -132,9 +132,24 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         parameters: Type.Object({ title: Type.String({minLength: 1, maxLength: 200}), node_ids: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 500}), {maxItems: 500, uniqueItems: true})), plan_section: Type.Optional(Type.String({minLength: 1, maxLength: 200})), include_user_nodes: Type.Optional(Type.Boolean({description: "仅当用户明确点名 node_ids 中的用户节点时设为 true；只有无需确认档且本轮有相应的用户节点引用可免确认。"})), anchor: Type.Optional(Type.Union([Type.Object({ x: Type.Number({minimum: -10000000, maximum: 10000000}), y: Type.Number({minimum: -10000000, maximum: 10000000}) }, {additionalProperties: false}), Type.Union([Type.Literal("right_of_selection"), Type.Literal("auto")])])) }),
     },
     {
+        name: "canvas.group_add",
+        description: "向显式排版框加入 1–200 张独立卡片，不吸收卡片或图片。其他组的成员仅在卡片由本 Agent 所有且只位于自己会话框时可转入。逐个报告跳过原因；没有成员加入时返回错误。旧分组、会话框和纯参考框不可作为目标。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Object({ group_id: Type.String({minLength: 1, maxLength: 500}), node_ids: Type.Array(Type.String({minLength: 1, maxLength: 500}), {minItems: 1, maxItems: 200, uniqueItems: true}), include_user_nodes: Type.Optional(Type.Boolean({description: "仅当用户明确点名受影响的用户框或卡片时设为 true；涉及用户节点仍须确认。"})) }),
+    },
+    {
+        name: "canvas.group_remove",
+        description: "从显式排版框移出 1–200 个指定成员，不移动卡片、不删除空框；没有成员移出时返回错误。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Object({ group_id: Type.String({minLength: 1, maxLength: 500}), node_ids: Type.Array(Type.String({minLength: 1, maxLength: 500}), {minItems: 1, maxItems: 200, uniqueItems: true}), include_user_nodes: Type.Optional(Type.Boolean({description: "仅当用户明确点名受影响的用户框或卡片时设为 true；涉及用户节点仍须确认。"})) }),
+    },
+    {
+        name: "canvas.ungroup",
+        description: "仅解除显式排版框，移除框但保留独立卡片、成员连线和媒体。涉及用户卡片时，仅按用户明确点名提供 named_member_ids 并设 include_user_nodes:true；这不是选择部分解组。不能解除旧分组、会话框、纯参考框或带自身图片的框。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Object({ group_id: Type.String({minLength: 1, maxLength: 500}), named_member_ids: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 500}), {description: "列出用户明确点名的受保护成员；不用于部分解组。", minItems: 1, maxItems: 200, uniqueItems: true})), include_user_nodes: Type.Optional(Type.Boolean({description: "仅当用户明确点名受影响的用户框或卡片时设为 true；涉及用户节点仍须确认。"})) }),
+    },
+    {
         name: "canvas.group_arrange",
-        description: "按 grid（最多三列）、row 或 column 排列新建排版框的自有组员。sort_by 默认 current（先上后下、先左后右）；受保护组员原地保留，旧分组和会话框不支持。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
-        parameters: Type.Object({ group_id: Type.String({minLength: 1, maxLength: 500}), layout: Type.Union([Type.Literal("grid"), Type.Literal("row"), Type.Literal("column")]), sort_by: Type.Optional(Type.Union([Type.Literal("plan_order"), Type.Literal("title"), Type.Literal("current")])), gap: Type.Optional(Type.Number({minimum: 0, maximum: 10000000})) }),
+        description: "按 grid、row 或 column 排列显式排版框的自有组员。仅 grid 可指定 columns（整数 1–20），省略仍最多三列。sort_by 默认 current（先上后下、先左后右）；受保护组员原地保留。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Unsafe({"type":"object","required":["group_id","layout"],"properties":{"group_id":{"type":"string","minLength":1,"maxLength":500},"layout":{"type":"string","enum":["grid","row","column"]},"sort_by":{"type":"string","enum":["plan_order","title","current"]},"gap":{"type":"number","minimum":0,"maximum":10000000},"columns":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false,"if":{"required":["columns"]},"then":{"properties":{"layout":{"const":"grid"}}}}),
     },
     {
         name: "canvas.arrange_groups",

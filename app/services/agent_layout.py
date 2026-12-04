@@ -9,6 +9,8 @@ from app.services import agent_frame
 from app.services.agent_errors import agent_error
 from app.services.agent_node_state import ownership_fields
 from app.services.agent_tools_manifest import LAYOUT_LIMIT as _LIMIT, LAYOUT_SCHEMAS
+from firefly_projects import ProjectStore
+
 _FRAME_KEYS = ("x", "y", "w", "h")
 _PAD = agent_frame.FRAME_PAD
 _HEADER = agent_frame.FRAME_HEADER
@@ -30,6 +32,16 @@ _SKIP_HINTS = {
     "OUTSIDE_FRAME_BOUNDS": "改用 canvas.group_arrange 在框内排布，或减少/调整目标。",
     "OUTSIDE_CANVAS_BOUNDS": "缩小 gap 或调整目标坐标，确保所有卡片留在支持的画布范围内。",
     "BATCH_BLOCKED_BY_BOUNDS": "先解决同批次其他移动的边界问题，再重新执行布局。",
+    "LEGACY_GROUP": "使用 canvas.group_create 新建排版框；旧分组请用户手动处理。",
+    "CHAT_FRAME": "请选择排版框；会话框不能作为成员操作目标。",
+    "REFERENCE_FRAME": "请选择排版框；仅作参考用的框不能作为成员操作目标。",
+    "NESTED_GROUP": "排版框不能嵌套；请选择单张卡片或请用户先拆开嵌套组。",
+    "ALREADY_IN_GROUP": "已在目标排版框中，不用重复添加。",
+    "NOT_IN_GROUP": "不在目标排版框中；请用 canvas.list_nodes 核对组员。",
+    "NODE_NOT_FOUND": "请用 canvas.list_nodes 核对当前卡片 ID。",
+    "FRAME_OWNS_MEDIA": "该框自身保存了图片或媒体引用；请用户先将它们保存在独立卡片上。",
+    "FRAME_HAS_CONNECTIONS": "该框本身是连线端点；请用户先处理这些连线以免丢失。",
+    "FRAME_IS_REFERENCED": "其他卡片仍引用该框；请用户先处理这些引用。",
 }
 
 
@@ -49,16 +61,20 @@ def _valid(value, schema):
         return (isinstance(value, str) and bool(value.strip()) and len(value) <= schema.get("maxLength", 500)
                 and ("enum" not in schema or value in schema["enum"]))
     if kind == "array":
-        return (isinstance(value, list) and len(value) <= schema["maxItems"]
+        return (isinstance(value, list) and schema.get("minItems", 0) <= len(value) <= schema["maxItems"]
                 and all(_valid(v, schema["items"]) for v in value) and len(value) == len(set(value)))
     if kind == "boolean":
         return type(value) is bool
+    if kind == "integer":
+        return type(value) is int and schema["minimum"] <= value <= schema["maximum"]
     return type(value) in (int, float) and schema["minimum"] <= value <= schema["maximum"]
 
 
 def validate_args(tool, args):
     if tool not in LAYOUT_SCHEMAS or not _valid(args, LAYOUT_SCHEMAS[tool]):
         raise invalid(f"Invalid arguments for {tool}")
+    if tool == "canvas.group_arrange" and "columns" in args and args["layout"] != "grid":
+        raise invalid("columns is only supported with grid layout")
 
 
 def _number(value, default=0):
@@ -173,6 +189,7 @@ class LayoutPlan:
     result: dict = field(default_factory=lambda: {"moved": [], "skipped": []})
     mutations: list = field(default_factory=list)
     confirm: list = field(default_factory=list)
+    affected_node_ids: list = field(default_factory=list)
 
     def skip(self, identity, reason):
         self.result["skipped"].append({"id": identity, "reason": reason})
@@ -186,12 +203,13 @@ class LayoutPlan:
                 "才对这些节点调用 canvas.update_node，每个节点须单独获得用户审批。"
                 "不要自行逐个改坐标来绕过。")
 
-    def skipped_error(self, status, code, message, ids, **details):
+    def skipped_error(self, status, code, message, ids, *, reason_hints=None, **details):
         skips = {entry["id"]: entry for entry in self.result["skipped"]}
         skipped = [skips[i] for i in ids if i in skips]
         reasons = dict.fromkeys(entry["reason"] for entry in skipped)
-        hint = " ".join(self.other_agent_hint() if reason == "OTHER_AGENT" else f"{reason}：{_SKIP_HINTS[reason]}"
-                        for reason in reasons)
+        overrides = reason_hints or {}
+        hint = " ".join(overrides.get(reason) or (self.other_agent_hint() if reason == "OTHER_AGENT"
+                                                  else f"{reason}：{_SKIP_HINTS[reason]}") for reason in reasons)
         return agent_error(status, code, message, hint or _SKIP_HINTS["TOO_FEW_ELIGIBLE_NODES"],
                            details={"skipped": skipped, **details})
 
@@ -224,10 +242,11 @@ def _group_error(group_id, message, hint="请选择 canvas.group_create 新建�
     return agent_error(400, "INVALID_ARGUMENT", message, hint, details={"group_id": group_id})
 
 
-def _grid(cards, layout, gap, x, y, fixed=()):
+def _grid(cards, layout, gap, x, y, fixed=(), *, columns=None):
     if not cards:
         return []
-    cols = len(cards) if layout == "row" else 1 if layout == "column" else min(3, len(cards))
+    cols = len(cards) if layout == "row" else 1 if layout == "column" else min(
+        columns if columns is not None else 3, len(cards))
     # Keep the session-frame slot ordering/padding, but replace its nominal
     # cell pitch with measured column widths and row heights for A7.
     virtual = {"w": 2 * _PAD + cols * agent_frame.CELL_W + (cols - 1) * _GAP}
@@ -254,6 +273,7 @@ def _grid(cards, layout, gap, x, y, fixed=()):
 class LayoutPlanner:
     def __init__(self, canvas, owner):
         self.nodes = {n["id"]: n for n in canvas.get("nodes", [])}
+        self.connections = canvas.get("connections") or []
         self.owner = owner
         self.memberships = {}
         for group in self.nodes.values():
@@ -433,13 +453,190 @@ class LayoutPlanner:
         elif ordering == "plan_order":
             cards.sort(key=lambda n: next((n[k] for k in ("planOrder", "source_row", "index")
                                            if type(n.get(k)) in (int, float) and -_LIMIT <= n[k] <= _LIMIT), float("inf")))
-        boxes = _grid(cards, args["layout"], args.get("gap", _GAP), *_pos(group), fixed)
+        boxes = _grid(cards, args["layout"], args.get("gap", _GAP), *_pos(group), fixed,
+                      columns=args.get("columns"))
         for node, (x, y, _, _) in zip(cards, boxes):
             self.plan.move(node, x, y)
         updated = dict(group)
         self.fit(updated, boxes + fixed)
         self.plan.upsert(group, updated)
         self.plan.result.update(_geometry(updated))
+
+    def _membership_error(self, group_id, ids, message, *, protected=False):
+        return self.plan.skipped_error(403 if protected else 400,
+                                       "NOT_ALLOWED_ON_USER_NODE" if protected else "INVALID_ARGUMENT",
+                                       message, ids, group_id=group_id, reason_hints={
+                                           "OTHER_AGENT": "OTHER_AGENT：其他 Agent 的框和组员不变；请用户手动处理。",
+                                           "USER_NODE": "USER_NODE：仅当用户明确点名相应节点时才可用 include_user_nodes。",
+                                       })
+
+    def _membership_eligible(self, node, *, named):
+        if node.get("locked"):
+            self.plan.skip(node["id"], "LOCKED_NODE")
+            return False
+        return self.eligible(node, named)
+
+    def _membership_target(self, args):
+        group = self.node(args["group_id"], group=True)
+        identity = group["id"]
+        if not is_layout_frame(group):
+            reason = ("CHAT_FRAME" if group.get("chatFrame") else
+                      "REFERENCE_FRAME" if group.get("refFrame") else "LEGACY_GROUP")
+            self.plan.skip(identity, reason)
+            raise self._membership_error(identity, [identity], "Target is not an explicit layout frame")
+        if not self._membership_eligible(group, named=args.get("include_user_nodes", False)):
+            raise self._membership_error(identity, [identity], "Target layout frame is protected", protected=True)
+        members = self.members(group)
+        if members is None or group.get("smartGroupMember"):
+            ids = []
+            parents = self.memberships.get(identity, ())
+            if len(parents) > 1:
+                self.plan.skip(identity, "MULTIPLE_MEMBERSHIPS")
+                ids.append(identity)
+            elif parents:
+                self.plan.skip(identity, "NESTED_GROUP")
+                ids.append(identity)
+            elif group.get("smartGroupMember"):
+                self.plan.skip(identity, "LEGACY_MEMBERSHIP")
+                ids.append(identity)
+            elif isinstance(group.get("items"), list):
+                for member_id in dict.fromkeys(i for i in group["items"] if isinstance(i, str)):
+                    if len(self.memberships.get(member_id, ())) > 1:
+                        self.plan.skip(member_id, "MULTIPLE_MEMBERSHIPS")
+                        ids.append(member_id)
+                    elif self.nodes.get(member_id, {}).get("type") == NODE_TYPE_GROUP:
+                        self.plan.skip(member_id, "NESTED_GROUP")
+                        ids.append(member_id)
+            if not ids:
+                self.plan.skip(identity, "INVALID_MEMBERSHIP")
+                ids.append(identity)
+            raise self._membership_error(identity, ids, "Target layout frame has invalid bounds or membership")
+        return group, members
+
+    def _membership_result(self, group, members, key, positions=None):
+        identity = group["id"]
+        self.plan.result.update(group_id=identity, **{key: [node["id"] for node in members]})
+        positions = positions or {}
+        affected = [group, *members]
+        self.plan.affected_node_ids = [node["id"] for node in affected]
+        for node in affected:
+            if not owned(node, self.owner):
+                self.plan.require_confirmation(node, *positions.get(node["id"], _pos(node)))
+
+    def group_add(self, args):
+        group, members = self._membership_target(args)
+        identity = group["id"]
+        ids = args["node_ids"]
+        added = []
+        current = set(group["items"])
+        for member_id in ids:
+            node = self.nodes.get(member_id)
+            if node is None:
+                self.plan.skip(member_id, "NODE_NOT_FOUND")
+            elif node.get("type") == NODE_TYPE_GROUP:
+                self.plan.skip(member_id, "NESTED_GROUP")
+            elif member_id in current:
+                self.plan.skip(member_id, "ALREADY_IN_GROUP")
+            elif self.layout_candidate(node, named=args.get("include_user_nodes", False), regroup=True):
+                added.append(node)
+        if not added:
+            raise self._membership_error(identity, ids, "No requested card can be added to this layout frame",
+                                         protected=self._has_protected_membership_skip())
+
+        updated = {**group, "items": [*group["items"], *(node["id"] for node in added)]}
+        positions = self._place_added_members(updated, members, added)
+        self._membership_result(group, added, "added", positions)
+        added_ids = self.plan.result["added"]
+        self.detach_chat_members(added_ids)
+        if self.detachable_chat_members.intersection(added_ids):
+            self.plan.affected_node_ids.append(self.nodes[self.owner]["chatFrameId"])
+        self.plan.upsert(group, updated)
+
+    def _place_added_members(self, group, members, added):
+        x, y = _pos(group)
+        fixed = [_rect(node, True) for node in members]
+        to_place = []
+        for node in added:
+            left, top, right, bottom = box = _rect(node, True)
+            if x <= left and y + _HEADER <= top and right <= x + group["w"] and bottom <= y + group["h"]:
+                fixed.append(box)
+            else:
+                to_place.append(node)
+        boxes = _grid(to_place, "grid", _GAP, x, y, fixed)
+        positions = {}
+        for node, (left, top, _, _) in zip(to_place, boxes):
+            self.plan.move(node, left, top)
+            positions[node["id"]] = (left, top)
+        # Membership is not an arrange request: keep anchored members fixed and only grow the frame as needed.
+        if boxes:
+            group["w"] = max(group["w"], ceil(max(right for _, _, right, _ in boxes) - x + _PAD))
+            group["h"] = max(group["h"], ceil(max(bottom for _, _, _, bottom in boxes) - y + _PAD))
+        return positions
+
+    def _has_protected_membership_skip(self):
+        protected = {"OTHER_AGENT", "USER_NODE", "USER_TAKEN_OVER", "LOCKED_NODE", "LOCKED_CHAT_FRAME",
+                     "UNAUTHORIZED_CHAT_FRAME"}
+        return any(entry["reason"] in protected for entry in self.plan.result["skipped"])
+
+    def _eligible_to_release(self, node, *, named):
+        if node.get("smartGroupMember"):
+            self.plan.skip(node["id"], "LEGACY_MEMBERSHIP")
+            return False
+        return self._membership_eligible(node, named=named)
+
+    def group_remove(self, args):
+        group, _ = self._membership_target(args)
+        identity = group["id"]
+        ids = args["node_ids"]
+        current = set(group["items"])
+        removed = []
+        for member_id in ids:
+            if member_id not in current:
+                self.plan.skip(member_id, "NOT_IN_GROUP")
+                continue
+            node = self.nodes[member_id]
+            if self._eligible_to_release(node, named=args.get("include_user_nodes", False)):
+                removed.append(node)
+        if not removed:
+            raise self._membership_error(identity, ids, "No requested card can be removed from this layout frame",
+                                         protected=self._has_protected_membership_skip())
+        self._membership_result(group, removed, "removed")
+        removed_ids = set(self.plan.result["removed"])
+        self.plan.upsert(group, {**group, "items": [i for i in group["items"] if i not in removed_ids]})
+
+    def ungroup(self, args):
+        if "node_ids" in args:
+            raise invalid("ungroup does not select a subset; use named_member_ids only for explicitly named members")
+        group, members = self._membership_target(args)
+        identity = group["id"]
+        reason = None
+        if group.get("images") or ProjectStore._collect_asset_ids(group):
+            reason = "FRAME_OWNS_MEDIA"
+        # ProjectStore removes incident edges with the node; an ungroup must not discard or retarget them.
+        elif any(identity in ProjectStore._edge_endpoints(edge) for edge in self.connections):
+            reason = "FRAME_HAS_CONNECTIONS"
+        elif any(node["id"] != identity and
+                 (node.get("chatFrameId") == identity or node.get("historyFor") == identity or
+                  isinstance(node.get("inputNodeIds"), list) and identity in node["inputNodeIds"])
+                 for node in self.nodes.values()):
+            reason = "FRAME_IS_REFERENCED"
+        if reason:
+            self.plan.skip(identity, reason)
+            raise self._membership_error(identity, [identity], "Deleting this frame would lose owned media or references")
+
+        named = set(args.get("named_member_ids", []))
+        if "named_member_ids" in args and not args.get("include_user_nodes", False):
+            raise invalid("named_member_ids requires include_user_nodes: true", details={"group_id": identity})
+        if not named.issubset(group["items"]):
+            raise invalid("named_member_ids must name current members of the layout frame",
+                          details={"group_id": identity, "named_member_ids": sorted(named.difference(group["items"]))})
+        for node in members:
+            self._eligible_to_release(node, named=node["id"] in named)
+        if self.plan.result["skipped"]:
+            raise self._membership_error(identity, group["items"], "Cannot ungroup a frame with inadmissible members",
+                                         protected=self._has_protected_membership_skip())
+        self._membership_result(group, members, "removed")
+        self.plan.mutations.append({"op": "remove_node", "node_id": identity})
 
     def arrange_groups(self, args):
         pairs = []
@@ -577,6 +774,12 @@ def make_plan(canvas, tool, args, owner, identity, now):
         planner.create(args, identity, now)
     elif tool == "canvas.group_arrange":
         planner.arrange(args)
+    elif tool == "canvas.group_add":
+        planner.group_add(args)
+    elif tool == "canvas.group_remove":
+        planner.group_remove(args)
+    elif tool == "canvas.ungroup":
+        planner.ungroup(args)
     elif tool == "canvas.arrange_groups":
         planner.arrange_groups(args)
     else:

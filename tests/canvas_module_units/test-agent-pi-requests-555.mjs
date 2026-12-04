@@ -138,7 +138,11 @@ for (const [name, path, params] of [
 post('canvas.group_create', '/canvas/group_create', {
     title: 'Layout', node_ids: [NODE, PEER], plan_section: 'section', include_user_nodes: false, anchor: { x: 0, y: 35 },
 });
+post('canvas.group_add', '/canvas/group_add', { group_id: GROUP, node_ids: [NODE, PEER], include_user_nodes: true });
+post('canvas.group_remove', '/canvas/group_remove', { group_id: GROUP, node_ids: [NODE, PEER], include_user_nodes: false });
+post('canvas.ungroup', '/canvas/ungroup', { group_id: GROUP, include_user_nodes: true, named_member_ids: [NODE] });
 post('canvas.group_arrange', '/canvas/group_arrange', { group_id: GROUP, layout: 'grid', sort_by: 'title', gap: 0 });
+post('canvas.group_arrange', '/canvas/group_arrange', { group_id: GROUP, layout: 'grid', columns: 4, gap: 0 }, ACTOR_QUERY, 'explicit columns');
 post('canvas.arrange_groups', '/canvas/arrange_groups', { group_ids: [GROUP, 'frame-2'], direction: 'column', gap: 24 });
 post('canvas.align', '/canvas/align', { node_ids: [NODE, PEER], edge: 'left', include_user_nodes: false });
 post('canvas.distribute', '/canvas/distribute', { node_ids: [NODE, PEER], axis: 'x', gap: 0, include_user_nodes: false });

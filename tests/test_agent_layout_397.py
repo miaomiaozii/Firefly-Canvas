@@ -163,6 +163,48 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(n[group_id]["h"], 60 + 4 * 178 + 3 * 7 + 20)
         self.assertEqual(n["c"]["h"], 140)
 
+    def test_explicit_grid_columns_and_single_undo_restore_exact_state(self):
+        ids = [f"tile-{index}" for index in range(8)]
+        self.write(*(self.card(identity, kind="smart-image", w=136, h=140) for identity in ids),
+                   edges=[{"id": "grid-control", "from": ids[0], "to": ids[7], "kind": "input"}])
+        group_id = self.create("Eight independent cards", ids)["group_id"]
+        before = self.canvas()
+        for mcp in (False, True):
+            with self.subTest(transport="MCP" if mcp else "REST"):
+                args = {"group_id": group_id, "layout": "grid"}
+                self.assertNotIn("op_id", self.ok("group_arrange", args, mcp=mcp))
+                self.assertEqual(self.nodes(), {node["id"]: node for node in before["nodes"]})
+                arranged = self.ok("group_arrange", {**args, "columns": 4}, mcp=mcp)
+                nodes = self.nodes()
+                self.assertEqual(nodes[group_id]["items"], ids)
+                rows = [tuple((nodes[i]["x"], nodes[i]["y"]) for i in ids[start:start + 4])
+                        for start in (0, 4)]
+                self.assertEqual(len({p[0] for p in rows[0]}), 4)
+                self.assertEqual([p[0] for p in rows[0]], [p[0] for p in rows[1]])
+                self.assertEqual([len({p[1] for p in row}) for row in rows], [1, 1])
+                self.assertGreater(rows[1][0][1], rows[0][0][1])
+                self.assertEqual(self.canvas()["connections"], before["connections"])
+                self.assertEqual(self.undo(arranged["op_id"])["reverted"], [arranged["op_id"]])
+                self.assertEqual(self.nodes(), {node["id"]: node for node in before["nodes"]})
+                self.assertEqual(self.canvas()["connections"], before["connections"])
+
+    def test_grid_columns_are_strict_and_never_apply_to_row_or_column(self):
+        ids = ["tile-a", "tile-b"]
+        self.write(*(self.card(identity) for identity in ids))
+        group_id = self.create("Grid bounds", ids)["group_id"]
+        before = self.canvas()
+        for layout, columns in (("grid", 0), ("grid", 21), ("grid", 1.0), ("grid", 2.5),
+                                ("grid", True), ("grid", "4"), ("grid", None), ("row", 4), ("column", 4)):
+            with self.subTest(layout=layout, columns=columns):
+                error = self.request("group_arrange", {"group_id": group_id, "layout": layout, "columns": columns})
+                self.assertEqual(error["code"], "INVALID_ARGUMENT")
+                self.assertEqual(self.canvas(), before)
+        for columns in (1, 20):
+            reply = self.ok("group_arrange", {"group_id": group_id, "layout": "grid", "columns": columns})
+            self.assertEqual(self.nodes()[group_id]["items"], ids)
+            if "op_id" in reply:
+                self.assertEqual(self.undo(reply["op_id"])["reverted"], [reply["op_id"]])
+
     def test_same_title_reuse_requires_owner_and_mode_and_does_not_add_members(self):
         self.write(self.card("a"), self.card("b"),
                    self.card("old", kind="smart-group", title="Main", items=[]),
@@ -335,6 +377,65 @@ class LayoutTests(unittest.TestCase):
         self.assert_other_agent_hint(aligned, ["other-card"])
         self.assert_other_agent_hint(replay, ["other-card"])
         self.assertIn("无需重试", replay["hint"])
+
+    def test_membership_changes_name_frame_and_bind_protected_cards_even_if_positions_stay(self):
+        self.write(self.card("own", 0, 0), self.card("manual", 250, 80, owner=None),
+                   edges=[{"id": "preserved-edge", "from": "own", "to": "manual", "kind": "input"}])
+        frame = self.create("Membership target", ["own"])["group_id"]
+        original_nodes, original_edges = self.nodes(), self.canvas()["connections"]
+        args = {"group_id": frame, "node_ids": ["manual"], "include_user_nodes": True}
+        declined = self.confirmation(approved=False, autonomy="autonomous", named=["manual"])
+        stamp = self.canvas(), self.operations()
+        self.assertEqual(self.request("group_add", args)["code"], "CONFIRM_REJECTED")
+        self.assertEqual((self.canvas(), self.operations()), stamp)
+        self.assertEqual(declined[0]["target_node_ids"], [frame, "manual"])
+        self.assertIn("Membership target", declined[0]["message"])
+        self.assertIn("加入", declined[0]["message"])
+        self.assertIn("manual", declined[0]["message"])
+
+        approved = self.confirmation()
+        added = self.ok("group_add", args)
+        self.assertEqual(added["added"], ["manual"])
+        after_add = self.nodes()
+        removed = self.ok("group_remove", args, mcp=True)
+        self.assertEqual(removed["removed"], ["manual"])
+        self.assertEqual(self.nodes()["manual"], after_add["manual"])
+        self.assertEqual(approved[1]["target_node_ids"], [frame, "manual"])
+        self.assertIn("移出", approved[1]["message"])
+        self.assertEqual(self.undo(removed["op_id"])["reverted"], [removed["op_id"]])
+        self.assertEqual(self.nodes(), after_add)
+
+        stamp = self.canvas(), self.operations()
+        denied = self.request("ungroup", {"group_id": frame}, mcp=True)
+        self.assertIn("code", denied)
+        self.assertEqual((self.canvas(), self.operations()), stamp)
+        ungrouped = self.ok("ungroup", {"group_id": frame, "named_member_ids": ["manual"],
+                                          "include_user_nodes": True}, mcp=True)
+        self.assertEqual(ungrouped["removed"], ["own", "manual"])
+        self.assertEqual(approved[2]["target_node_ids"], [frame, "own", "manual"])
+        self.assertIn("解组", approved[2]["message"])
+        self.assertIn("保留卡片、位置、连线和图片", approved[2]["message"])
+        self.assertEqual(self.nodes(), {key: val for key, val in after_add.items() if key != frame})
+        self.assertEqual(self.canvas()["connections"], original_edges)
+        self.assertEqual(self.undo(ungrouped["op_id"])["reverted"], [ungrouped["op_id"]])
+        self.assertEqual(self.nodes(), after_add)
+        self.assertEqual(self.undo(added["op_id"])["reverted"], [added["op_id"]])
+        self.assertEqual(self.nodes(), original_nodes)
+        self.assertEqual(self.canvas()["connections"], original_edges)
+
+    def test_membership_approval_is_bound_to_original_canvas_revision(self):
+        self.write(self.card("own"), self.card("manual", owner=None))
+        frame = self.create("Before approval", ["own"])["group_id"]
+        args = {"group_id": frame, "node_ids": ["manual"], "include_user_nodes": True}
+        operations = self.operations()
+        events = self.confirmation(before_response=lambda: self.write({**self.nodes()[frame], "title": "Renamed"}))
+        result = self.request("group_add", args, mcp=True)
+        self.assertIn(result["code"], {"CANVAS_CONFLICT", "CONFIRM_STALE"})
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["target_node_ids"], [frame, "manual"])
+        self.assertEqual(self.nodes()[frame]["title"], "Renamed")
+        self.assertEqual(self.nodes()[frame]["items"], ["own"])
+        self.assertEqual(self.operations(), operations)
 
     def test_rejection_and_autonomous_named_only(self):
         self.write(self.card("a", 1, 30), self.card("user", 7, 20, owner=None),

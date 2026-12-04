@@ -248,6 +248,15 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
     "canvas.group_create": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/group_create${gateQuery()}`, "POST", params)),
 
+    "canvas.group_add": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/group_add${gateQuery()}`, "POST", params)),
+
+    "canvas.group_remove": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/group_remove${gateQuery()}`, "POST", params)),
+
+    "canvas.ungroup": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/ungroup${gateQuery()}`, "POST", params)),
+
     "canvas.group_arrange": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/group_arrange${gateQuery()}`, "POST", params)),
 

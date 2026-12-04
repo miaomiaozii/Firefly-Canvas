@@ -34,7 +34,10 @@ from app.services import agent_batch_prompt, agent_frame, agent_image_settings, 
 from app.services.agent_legacy_image_refs import LegacyImage, archive_legacy_images, inspect_legacy_images, unavailable
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS
 from app.services.agent_errors import agent_error
-from app.services.agent_tools_manifest import LAYOUT_TOOLS, NODE_CREATE_EXTRAS, UPDATABLE_NODE_FIELDS as _UPDATABLE_NODE_FIELDS
+from app.services.agent_tools_manifest import (
+    LAYOUT_MEMBERSHIP_TOOLS, LAYOUT_TOOLS, NODE_CREATE_EXTRAS,
+    UPDATABLE_NODE_FIELDS as _UPDATABLE_NODE_FIELDS,
+)
 from app.core import ONLINE_IMAGE_REFERENCE_MAX, PROJECT_IMAGE_GENERATION_FUTURES, ProjectImageGenerationRequest
 from firefly_generation import ImageGenerationRequest, ModelRoutingError
 from firefly_projects import ProjectNotFound, ProjectStoreError, InvalidMutation
@@ -1370,15 +1373,27 @@ async def layout_tool_core(project_id: str, owner: str, tool: str, args: dict, *
         async def confirm_layout():
             existing = {node['id'] for node in snapshot.get('nodes', [])}
             details = {"nodes": preview.confirm, "group_id": preview.result.get("group_id")}
-            targets = [mutation['node']['id'] for mutation in preview.mutations
-                       if mutation['node']['id'] in existing]
+            membership_change = tool in LAYOUT_MEMBERSHIP_TOOLS
+            targets = (preview.affected_node_ids if membership_change else
+                       [mutation['node']['id'] for mutation in preview.mutations if mutation['node']['id'] in existing])
             names = "、".join(f"{entry['title']} ({entry['id']})" for entry in preview.confirm[:8])
             more = f" 等 {len(preview.confirm)} 个节点" if len(preview.confirm) > 8 else ""
-            action = "加入新排版框并移动" if tool == "canvas.group_create" else "移动"
+            action = {
+                "canvas.group_create": "加入新排版框并移动",
+                "canvas.group_add": "向排版框加入卡片（框外卡片可能移动）",
+                "canvas.group_remove": "从排版框移出卡片（保留卡片和位置）",
+                "canvas.ungroup": "解组（仅删除框，保留卡片、位置、连线和图片）",
+            }.get(tool, "移动")
+            if membership_change:
+                frame = next(node for node in snapshot.get('nodes', []) if node['id'] == details['group_id'])
+                frame_name = str(frame.get('title') or frame['id'])[:80]
+                message = f"是否{action}？目标框：{frame_name} ({frame['id']})。涉及受保护节点：{names}{more}。"
+            else:
+                message = f"是否{action}以下受保护节点：{names}{more}？"
             named_nodes = agent_host_manager.layout_named_nodes(project_id, owner, active_turn)
             decision = await request_confirmation_core(project_id, owner, tool, details,
-                f"是否{action}以下受保护节点：{names}{more}？", AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS,
-                allow_automatic={entry['id'] for entry in preview.confirm}.issubset(named_nodes),
+                message, AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS,
+                allow_automatic=not membership_change and {entry['id'] for entry in preview.confirm}.issubset(named_nodes),
                 prepared_target_node_ids=targets, layout_approval=approval)
             if decision.get("approved") is not True:
                 if decision.get("reason") == "rejected":

@@ -342,7 +342,9 @@ mcp_event_recorder = McpEventRecorder()
 # ---------------------------------------------------------------------------
 
 from app.services import agent_layout  # noqa: E402
-from app.services.agent_tools_manifest import LAYOUT_TOOLS, NODE_CREATE_EXTRAS, PLAN_TOOLS, TOOLS, WRITE_TOOLS  # noqa: E402
+from app.services.agent_tools_manifest import (  # noqa: E402
+    LAYOUT_MEMBERSHIP_TOOLS, LAYOUT_TOOLS, NODE_CREATE_EXTRAS, PLAN_TOOLS, TOOLS, WRITE_TOOLS,
+)
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -884,7 +886,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         # #350: explicit node binds attribution; reads must not materialize external nodes.
         if node_param:
             node_id = node_param
-        elif name in {"canvas.update_nodes", "canvas.duplicate", "media.star"} or (
+        elif name in LAYOUT_MEMBERSHIP_TOOLS | {"canvas.update_nodes", "canvas.duplicate", "media.star"} or (
                 name == "canvas.create_node" and NODE_CREATE_EXTRAS.intersection(_mcp_create_node_arguments(args))):
             # Batches have a single-CAS contract, including rejection. Never create or rebind a carrier first.
             canvas = await asyncio.to_thread(_app_main.FIREFLY_PROJECT_STORE.canvas, project_id)
