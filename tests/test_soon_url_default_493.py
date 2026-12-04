@@ -155,7 +155,18 @@ def install_soon_memory_network(monkeypatch, replies=None):
     return network
 
 
+@pytest.fixture
+def manual_json_runtime(runtime):
+    # #591 changed the automatic reference route, not the explicit JSON contract.
+    runtime['_provider'] = soon_default_provider(model_protocols={MODEL: 'openai'},
+                                                model_request_modes={MODEL: 'openai-json'})
+    return runtime
+
+
 def run_soon_default_generation(runtime, refs=None, model=MODEL, **kwargs):
+    if runtime['effective_image_request_mode'](runtime['_provider'], model) == 'openai-json':
+        kwargs.setdefault('preserve_model', True)
+        kwargs.setdefault('lock_model', True)
     return asyncio.run(runtime['generate_ai_image'](PROMPT, '4096x3072', 'high', model,
         refs or [], runtime['_provider']['id'], **kwargs))
 
@@ -170,7 +181,8 @@ def ref(raw):
     return {'url': 'data:image/png;base64,' + base64.b64encode(raw).decode('ascii')}
 
 
-def test_ordinary_default_entry_is_candidate_semantically_without_mutating_provider(runtime, monkeypatch):
+def test_ordinary_default_entry_is_candidate_semantically_without_mutating_provider(manual_json_runtime, monkeypatch):
+    runtime = manual_json_runtime
     original = copy.deepcopy(runtime['_provider'])
     raw = soon_reference_png()
     network = install_soon_memory_network(monkeypatch, [(200, {'image': {}})] * 2)
@@ -192,7 +204,8 @@ def test_ordinary_default_entry_is_candidate_semantically_without_mutating_provi
     assert len(runtime['_scope_calls']) == 2
 
 
-def test_references_and_response_format_are_top_level_fields(runtime, monkeypatch):
+def test_references_and_response_format_are_top_level_fields(manual_json_runtime, monkeypatch):
+    runtime = manual_json_runtime
     # Raw HTTP has no SDK to merge `extra_body`; Soon ignored a literal `extra_body.image` and generated without the
     # reference (paid probes, D:/ff-qa/soon-ref-probe/). The reference bytes must still be sent without re-encoding.
     original = soon_reference_png()
@@ -282,7 +295,8 @@ def test_manual_json_stays_json_and_budgeted(runtime, monkeypatch):
 
 # #493 用户裁定：旧「准备字节求和 > 8,000,000 即拒」策略已被替换——
 # 已知上限按 HTTPX 实际序列化请求体判定（本地目标 16,500,000 / 硬限 16,777,216），超限只压发送副本。
-def test_over_local_limit_ladder_engages_and_still_posts(runtime, monkeypatch):
+def test_over_local_limit_ladder_engages_and_still_posts(manual_json_runtime, monkeypatch):
+    runtime = manual_json_runtime
     import random
     pixels = random.Random(493).randbytes(2000 * 1200 * 4)
     buffer = io.BytesIO()
@@ -302,7 +316,8 @@ def test_over_local_limit_ladder_engages_and_still_posts(runtime, monkeypatch):
             assert max(image.size) <= 4096
 
 
-def test_within_local_limit_baseline_byte_identical_no_reencode(runtime, monkeypatch):
+def test_within_local_limit_baseline_byte_identical_no_reencode(manual_json_runtime, monkeypatch):
+    runtime = manual_json_runtime
     import random
     pixels = random.Random(493).randbytes(2000 * 1200 * 4)
     buffer = io.BytesIO()
@@ -319,19 +334,21 @@ def test_within_local_limit_baseline_byte_identical_no_reencode(runtime, monkeyp
 
 @pytest.mark.parametrize('scheme', ['https://', 'HTTPS://', 'http://'])
 @pytest.mark.parametrize('manual', [False, True])
-def test_remote_reference_passthrough_counted_and_posts(runtime, monkeypatch, manual, scheme):
-    # 裁定：全请求体可测后，远程引用不再「unmeasurable」拒绝；字符串诚实计入，永不压缩。
-    if manual:
-        runtime['_provider'] = soon_default_provider(model_protocols={MODEL: 'openai'}, model_request_modes={MODEL: 'openai-json'})
+def test_remote_reference_passthrough_counted_and_posts(manual_json_runtime, monkeypatch, manual, scheme):
+    runtime = manual_json_runtime
+    # In explicit JSON mode, remote references count as strings and are never re-encoded.
+    if not manual:
+        runtime['_provider'] = soon_default_provider(model_protocols={MODEL: 'openai'}, image_request_mode='openai-json')
     network = install_soon_memory_network(monkeypatch)
     run_soon_default_generation(runtime, [{'url': scheme + 'remote.invalid/ref.png', 'bytes': 1, 'mime_type': 'image/png'}],
-        preserve_model=manual, lock_model=manual)
+        preserve_model=True, lock_model=True)
     body = network.requests()[0][1]
     assert body['image'] == [scheme + 'remote.invalid/ref.png']
 
 
 @pytest.mark.parametrize('size', [(4096, 9), (5000, 9)])
-def test_budget_after_mandatory_4096_and_no_extra_encoding(runtime, monkeypatch, tmp_path, size):
+def test_budget_after_mandatory_4096_and_no_extra_encoding(manual_json_runtime, monkeypatch, tmp_path, size):
+    runtime = manual_json_runtime
     raw = soon_reference_png(size)
     path = tmp_path / 'alpha.png'
     path.write_bytes(raw)
@@ -354,7 +371,8 @@ def test_budget_after_mandatory_4096_and_no_extra_encoding(runtime, monkeypatch,
 
 
 @pytest.mark.parametrize('count', [1, 2])
-def test_actual_valid_png_multi_reference_budget_not_source_or_json_size(runtime, monkeypatch, count):
+def test_actual_valid_png_multi_reference_budget_not_source_or_json_size(manual_json_runtime, monkeypatch, count):
+    runtime = manual_json_runtime
     # 同名接缝保留：高熵 RGBA 不超 max_edge；预算判定看实际序列化体积，不看源文件求和。
     import random
     pixels = random.Random(493).randbytes(1500 * 1000 * 4)
@@ -375,7 +393,8 @@ def test_actual_valid_png_multi_reference_budget_not_source_or_json_size(runtime
 
 
 @pytest.mark.parametrize('height,expected', [(500, 'baseline'), (1000, 'ladder')])
-def test_real_oversized_source_is_measured_only_after_mandatory_resize(runtime, monkeypatch, tmp_path, height, expected):
+def test_real_oversized_source_is_measured_only_after_mandatory_resize(manual_json_runtime, monkeypatch, tmp_path, height, expected):
+    runtime = manual_json_runtime
     # #500：基线 = 原图字节，序列化级判定；超限才压发送副本。参数名/测试 ID 保留以免打乱基线清单。
     import random
     image = Image.frombytes('RGBA', (5000, height), random.Random(493).randbytes(5000 * height * 4))
@@ -459,12 +478,14 @@ def test_apimart_oversize_413_engages_unified_ladder(runtime, monkeypatch):
         assert len(current) < len(previous)
 
 
-def test_upstream_413_known_cap_conversion_then_final_fail(runtime, monkeypatch):
+def test_upstream_413_known_cap_conversion_then_final_fail(manual_json_runtime, monkeypatch):
+    runtime = manual_json_runtime
     # 裁定 A：已知上限仍被 413 → 阶梯转换一步后至多重提一次；再拒即最终失败。
     network = install_soon_memory_network(monkeypatch, [(413, {'error': 'request too large'}), (413, {'error': 'request too large'})])
     with pytest.raises(HTTPException) as caught:
         asyncio.run(runtime['run_provider_generation_with_backoff'](runtime['_provider']['id'],
-            runtime['generate_ai_image'], PROMPT, '4096x3072', '', MODEL, [ref(soon_reference_png((800, 600)))], runtime['_provider']['id']))
+            runtime['generate_ai_image'], PROMPT, '4096x3072', '', MODEL, [ref(soon_reference_png((800, 600)))],
+            runtime['_provider']['id'], preserve_model=True, lock_model=True))
     assert caught.value.status_code == 413
     requests = network.requests()
     assert len(requests) == 2
@@ -545,7 +566,8 @@ def test_ordinary_accepted_task_keeps_runtime_profile_for_get_only_poll(runtime,
 
 
 @pytest.mark.parametrize('manual', [False, True])
-def test_observed_accepted_8007313_does_not_raise_conservative_policy(runtime, monkeypatch, manual):
+def test_observed_accepted_8007313_does_not_raise_conservative_policy(manual_json_runtime, monkeypatch, manual):
+    runtime = manual_json_runtime
     observed = json.loads((FIXTURES / 'provenance.json').read_text(encoding='utf-8'))['observed_accepted_size']
     assert observed['receipt_sha256'] == 'fb38d663d4552d2530098dd0ff719dbab6e66177046589dec6494db52c85b490'
     assert observed['original_file_bytes'] == observed['prepared_file_bytes'] == 8_007_313
@@ -566,13 +588,13 @@ def test_observed_accepted_8007313_does_not_raise_conservative_policy(runtime, m
         image.load()
         assert image.size == (2048, 977) and image.mode == 'RGBA'
         assert image.getchannel('A').getextrema() == (73, 73)
-    if manual:
-        runtime['_provider'] = soon_default_provider(model_protocols={MODEL: 'openai'}, model_request_modes={MODEL: 'openai-json'})
+    if not manual:
+        runtime['_provider'] = soon_default_provider(model_protocols={MODEL: 'openai'}, image_request_mode='openai-json')
     network = install_soon_memory_network(monkeypatch)
     with patch.object(Image.Image, 'save', side_effect=AssertionError('budget must not re-encode')):
         prepared, mime, _filename = runtime['_generation_reference_bytes'](ref(original), max_edge=4096)
         assert prepared == original and mime == 'image/png'
-        run_soon_default_generation(runtime, [ref(original)], preserve_model=manual, lock_model=manual)
+        run_soon_default_generation(runtime, [ref(original)])
     # 实测证据：该 10,676,846 B 实际 JSON 请求体历史上已被接受；新策略下它在 16.5M 本地目标内，
     # 必须原字节提交，不触发任何阶梯。
     bodies = network.raw_bodies()
@@ -591,7 +613,8 @@ def test_generation_scope_rejection_precedes_preparation_and_post(runtime, monke
     assert network.wires == []
 
 
-def test_reference_preparation_report_survives_generation_and_is_scalar_safe(runtime, monkeypatch):
+def test_reference_preparation_report_survives_generation_and_is_scalar_safe(manual_json_runtime, monkeypatch):
+    runtime = manual_json_runtime
     import random
     pixels = random.Random(493).randbytes(1650 * 1650 * 4)  # 交接会话的 fixture 尺寸基于旧 8M 求和策略；新实测基线（16.02M ≤ 16.5M）不会触发阶梯，尺寸调大使 known_cap 必然介入且两张都变。
     buffer = io.BytesIO()
@@ -602,7 +625,8 @@ def test_reference_preparation_report_survives_generation_and_is_scalar_safe(run
 
     async def call():
         await runtime['run_provider_generation_with_backoff'](runtime['_provider']['id'],
-            runtime['generate_ai_image'], PROMPT, '4096x3072', '', MODEL, [ref(raw)] * 2, runtime['_provider']['id'])
+            runtime['generate_ai_image'], PROMPT, '4096x3072', '', MODEL, [ref(raw)] * 2,
+            runtime['_provider']['id'], preserve_model=True, lock_model=True)
         return runtime['snapshot_reference_preparation']()
 
     report = asyncio.run(call())

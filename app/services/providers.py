@@ -7,6 +7,8 @@ from . import secret_store, write_guard  # noqa: E402
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client
 import logging
 from contextvars import ContextVar
+from firefly_generation import is_soon_gemini_native_image_model
+from .image_request_budget import lookup_known_edit_file_limit
 
 logger = logging.getLogger(__name__)
 _AGENT_BATCH_QUOTA_AUTH = ContextVar('agent_batch_quota_auth', default=None)
@@ -685,6 +687,31 @@ def _soon_url_auto_provider(provider, model):
     return {**provider,
             'model_protocols': {**(provider.get('model_protocols') or {}), model: 'openai'},
             'model_request_modes': {**(provider.get('model_request_modes') or {}), model: 'openai-json'}}
+
+
+def _soon_reference_edit_provider(provider, model):
+    """#591 invocation-only multipart profile; callers must know this is a reference edit."""
+    if not provider:
+        return provider
+    try:
+        base = urllib.parse.urlsplit(str(provider.get('base_url') or '').strip().rstrip('/'))
+        if (base.scheme != 'https' or base.hostname != 'api.soonstudio.ai' or base.port not in (None, 443)
+                or base.path not in ('', '/v1') or base.username is not None or base.query or base.fragment):
+            return provider
+    except ValueError:
+        return provider
+    family = re.sub(r'-(?:1k|2k|4k|512px)$', '', str(model or '').strip().lower())
+    if (family == 'gemini-3.1-flash-lite-image' or provider_protocol(provider) != 'openai'
+            or any(isinstance(provider.get(field), dict) and model in provider[field]
+                   for field in ('model_protocols', 'model_request_modes'))
+            or not (banana_model_family(family) or is_soon_gemini_native_image_model(provider, family))):
+        return provider
+    # Do not send the Soon profile or its references to a custom endpoint outside the measured contract.
+    if lookup_known_edit_file_limit(provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits')) is None:
+        return provider
+    return {**provider,
+            'model_protocols': {**(provider.get('model_protocols') or {}), model: 'openai'},
+            'model_request_modes': {**(provider.get('model_request_modes') or {}), model: 'openai'}}
 
 
 def gemini_endpoint_url(provider, model):

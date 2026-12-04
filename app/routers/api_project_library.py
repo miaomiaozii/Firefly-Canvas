@@ -71,7 +71,7 @@ import app.services as _svc
 from app.services.agents import _has_active_project_conversation
 from app.services.generation import copy_project_media_to_global_library
 from app.services.media import VideoPreviewExtractionError, build_project_media_preview, reserve_project_media_import as _reserve_media_import
-from app.services.providers import _soon_url_auto_provider, load_upstream_direct
+from app.services.providers import _soon_reference_edit_provider, _soon_url_auto_provider, load_upstream_direct
 from app.services.upstream_http import create_upstream_async_client as _create_upstream_async_client
 for _nm in _from_main_names:
     _v = getattr(_app_main, _nm, None)
@@ -803,7 +803,13 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED) from exc
     if not isinstance(provider, dict) or provider.get('id') != provider_id:
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
-    provider = _soon_url_auto_provider(provider, model)
+    if receipt.get('soon_reference_edit'):
+        invocation = _soon_reference_edit_provider(provider, model)
+        if invocation is provider:
+            raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
+        provider = invocation
+    else:
+        provider = _soon_url_auto_provider(provider, model)
     fal = None
     if receipt.get('fal'):
         try:
@@ -966,7 +972,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise
                     if attempt:
                         logger.warning('[gen-task %s] provider receipt persistence unavailable', task_id[:8])
-                        if agent_poll:
+                        if agent_poll or slot.get('soon_reference_edit'):
                             raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
             raise_if_project_image_task_cancelled(task_id)
     with CANVAS_TASK_LOCK:
@@ -1027,7 +1033,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 accepted_token = AGENT_IMAGE_ACCEPTED.set(False)
                 slot = receipt['slots'].get(str(candidate_index), {})
 
-                async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None):
+                async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None, soon_reference_edit=False):
                     # Persist before the first GET, including when it never returns.
                     if fal is not None:
                         poll_timeout = _image_generation.RESPONSES_POLL_MAX_SECONDS
@@ -1041,8 +1047,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             model=model,
                         ),
                         'deadline': min(deadline, time.time() + poll_timeout),
+                        # A no-reference or legacy job can share this model but use a different auth profile.
+                        **({'soon_reference_edit': True} if soon_reference_edit else {}),
                         **({'fal': True} if fal is not None else
-                           {'route_digest': _image_poll_route_digest(provider, upstream_id, model)} if agent_poll else {}),
+                           {'route_digest': _image_poll_route_digest(provider, upstream_id, model)}
+                           if agent_poll or soon_reference_edit else {}),
                     }, fal=fal, observed=True)
 
                 receipt_token = IMAGE_POLL_RECEIPT.set(checkpoint if not restart and (not hooks or agent_poll) else None)
@@ -1122,9 +1131,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     provider = approved or get_api_provider(route.provider_id)
                     if not provider or provider.get('id') != route.provider_id:
                         raise ProjectStoreError('原服务商配置不可用，已停止结果下载')
+                    poll_slot = receipt['slots'].get(str(candidate_index), {})
                     download_ids = await result_queue.checkpoint(project_id, checkpoint_history, candidates, raw,
                         provider, mutate=hooks.mutate if hooks else None,
-                        candidate_index=None if hooks and not classify else candidate_index)
+                        candidate_index=None if hooks and not classify else candidate_index,
+                        **({'soon_reference_edit': True} if poll_slot.get('soon_reference_edit') else {}))
                 published = True
                 slot_outputs = []
                 for output_index, candidate in enumerate(candidates):
@@ -2360,8 +2371,12 @@ async def _recover_project_image_result_link(queue, item):
     headers = _app_main.api_headers(provider=provider, model=model)
     if queue.get('model_identity') and provider_identity(provider, headers, model=model) != queue['model_identity']:
         raise ResultLinkExpired(EXPIRED)
-    from app.services.providers import _soon_url_auto_provider
-    invocation_provider = _soon_url_auto_provider(provider, model)
+    if queue.get('soon_reference_edit'):
+        invocation_provider = _soon_reference_edit_provider(provider, model)
+        if invocation_provider is provider:
+            raise ResultLinkExpired(EXPIRED)
+    else:
+        invocation_provider = _soon_url_auto_provider(provider, model)
     if queue.get('invocation_identity'):
         invocation_headers = _app_main.api_headers(provider=invocation_provider, model=model)
         if provider_identity(invocation_provider, invocation_headers, model=model) != queue['invocation_identity']:

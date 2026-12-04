@@ -1,5 +1,11 @@
 # #493：有证据边界的 Soon URL 自动通道与参考图预算
 
+## #591 裁定（2026-12-03）：带参考图改走 multipart
+
+仅对 `https://api.soonstudio.ai:443`（端口可省略、Base URL 可带 `/v1`）、OpenAI 平台协议、没有单模型手动映射的 Gemini 图像模型生效。包括 nano-banana 系列和 Gemini 图像变体，排除 `gemini-3.1-flash-lite-image`。无参考图、手动映射、非此端点仍使用既有请求。以下 #493 JSON 契约和历史证据保留，但不再用于命中这条裁定的参考图请求。
+
+每张参考图作为一个 `image` 文件发往 `/v1/images/edits?async=true`，表单带 `model`、`prompt`、`aspect_ratio`、`image_size`（1K/2K/4K）及 `response_format=url`。#589 限额按单文件（26,214,400 B），只对超限文件压发送副本到 25,000,000 B，本地原件与未超限 PNG/JPEG 不变，不对总正文设限。#590 的 studio 请求头、受理回执落盘和既有轮询继续适用；重启只查询原任务，不重新提交。
+
 ## 授权与证据
 
 依据实际 `D:/Firefly-Canvas/.local/agent-work/channel/review-batch-ui/MESSAGES.md:3813–3816,3852–3866`：整票实施获准，但参考图、4K、比例须先在 URL 通道实测等价；硬限未摸清前超限明确报错，不能静默降质。领域约束见 `CONTEXT.md`、ADR 0006。此文只更新下述运行时自动通道，不代表 #493/#495 整票验收。

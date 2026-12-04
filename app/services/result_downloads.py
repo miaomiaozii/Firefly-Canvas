@@ -414,13 +414,16 @@ class ResultDownloads:
         count = (queue['history'].get('request_payload') or {}).get('n', 1)
         return any(i not in covered and not slots.get(str(i), {}).get('settled') for i in range(count))
 
-    async def checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None):
+    async def checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None,
+                         soon_reference_edit=False):
         with self._worker():
             async with self.locks.setdefault(history['id'], _AsyncClaim()):
                 return await self._checkpoint(project_id, history, candidates, raw, provider,
-                                              mutate=mutate, candidate_index=candidate_index)
+                                              mutate=mutate, candidate_index=candidate_index,
+                                              soon_reference_edit=soon_reference_edit)
 
-    async def _checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None):
+    async def _checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None,
+                          soon_reference_edit=False):
         remote = [item for item in candidates if item.get('type', 'url') == 'url'
                   and str(item.get('value', '')).startswith(('http://', 'https://'))]
         if not remote:
@@ -436,7 +439,13 @@ class ResultDownloads:
             try:
                 queue = self.load(history_id)
             except FileNotFoundError:
-                invocation_provider = _soon_url_auto_provider(provider, model)
+                if soon_reference_edit:
+                    from app.services.providers import _soon_reference_edit_provider
+                    invocation_provider = _soon_reference_edit_provider(provider, model)
+                    if invocation_provider is provider:
+                        raise ResultLinkExpired(EXPIRED)
+                else:
+                    invocation_provider = _soon_url_auto_provider(provider, model)
                 queue = {'history_id': history_id, 'project_id': project_id, 'task_id': history['task_id'],
                          'node_id': history['result_node_id'], 'generation': uuid.uuid4().hex,
                          'provider_id': provider.get('id'), 'model': model,
@@ -445,6 +454,7 @@ class ResultDownloads:
                          # Keep saved-config guards separate from the invocation's account/auth/route.
                          'invocation_identity': provider_identity(invocation_provider,
                              self.app.api_headers(provider=invocation_provider, model=model), model=model),
+                         **({'soon_reference_edit': True} if soon_reference_edit else {}),
                          'projects_identity': self._projects_identity(),
                          'upstream_task_id': (extract_task_id(raw) or '') if isinstance(raw, dict) else '',
                          'items': [], 'history': copy.deepcopy(history),

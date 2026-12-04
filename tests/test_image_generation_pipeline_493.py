@@ -82,6 +82,7 @@ def pipeline(monkeypatch, tmp_path):
     ns = dict(__package__='_pipeline493', _svc=svc, HTTPException=HTTPException,
               Optional=__import__('typing').Optional, Dict=dict, Any=object, Tuple=tuple, Mapping=__import__('collections.abc', fromlist=['Mapping']).Mapping,
               os=os, base64=base64, BytesIO=io.BytesIO, Image=Image, mimetypes=mimetypes,
+              re=__import__('re'),
               _warnings=warnings, _struct=struct, _GenerationPngInfo=PngInfo,
               content_type_for_path=lambda p: mimetypes.guess_type(p)[0] or 'application/octet-stream')
     media.__dict__.update(ns)
@@ -115,6 +116,7 @@ def pipeline(monkeypatch, tmp_path):
     budget_spec.loader.exec_module(budget_mod)
     ns.update(_BudgetPreparedReference=budget_mod.PreparedReference,
               _lookup_known_body_limit=budget_mod.lookup_known_body_limit,
+              lookup_known_edit_file_limit=budget_mod.lookup_known_edit_file_limit,
               _prepare_budgeted_request=budget_mod.prepare_budgeted_request,
               _reference_projection=budget_mod.reference_projection,
               _temporary_413_target=budget_mod.temporary_413_target,
@@ -123,7 +125,8 @@ def pipeline(monkeypatch, tmp_path):
            'open_reference_preparation', 'record_reference_preparation',
            '_budgeted_prepared_references', '_reference_report', '_budgeted_json_send'}, ns)
     bodies('app/core.py', {'gemini_image_config', 'validate_generated_image'}, ns)
-    bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider'}, ns)
+    bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider',
+           '_soon_reference_edit_provider'}, ns)
     bodies('app/services/generation.py', {'generate_gemini_provider_image', 'Image429RetryBudget', 'run_provider_generation_with_backoff',
            '_gemini_generation_reference_part', '_split_image_reference_roles', '_require_image_reference_limit', '_raise_unavailable_image_reference',
            '_extract_generation_image', 'image_request_wire_spec', '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)

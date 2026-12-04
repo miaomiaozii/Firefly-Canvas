@@ -16,7 +16,7 @@ from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, cla
                                   mark_accepted, provider_failure, redact_failure_detail, response_failure,
                                   retry_after_seconds, sensitive_provider_values)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
-from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_url_auto_provider, load_upstream_direct
+from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_reference_edit_provider, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
 from .image_transport import create_image_transport_client as _create_image_transport_client, image_response_json as _image_response_json, record_image_decode as _record_image_decode, _record_current_image_decode, _image_upload_retry_scope, image_upload_progress as _image_upload_progress
 from .multipart_edit_budget import MultipartReference, multipart_edit_budget, multipart_edit_budget_scope
@@ -2844,10 +2844,14 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     # #381: An unavailable selected provider must not silently route to another account.
     provider = approved_provider if approved_provider is not None else (
         _svc._main('get_api_provider_exact')(provider_id) if preserve_model else _svc._main('get_api_provider_required')(provider_id))
-    runtime_provider = _soon_url_auto_provider(provider, model)
+    edit_provider = provider
+    if any(not is_explicit_image_mask(ref) for ref in reference_images or []):
+        edit_provider = _soon_reference_edit_provider(provider, model)
+    soon_reference_edit = edit_provider is not provider
+    runtime_provider = edit_provider if soon_reference_edit else _soon_url_auto_provider(provider, model)
     if runtime_provider is not provider:
         provider = runtime_provider
-        # Match the verified candidate: do not reroute to a variant or discard explicit ratio/resolution.
+        # Keep the routed model and explicit ratio/resolution for both verified Soon profiles.
         preserve_model = lock_model = True
     if provider['id'] == 'modelscope':
         return await generate_modelscope_provider_image(prompt, size, model, reference_images, provider)
@@ -2878,9 +2882,18 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         return await generate_minimax_provider_image(prompt, size, model, reference_images, provider, image_parameters=image_parameters, progress_callback=progress_callback)
     image_refs, mask_refs = _split_image_reference_roles(reference_images)
     default_base_url = '' if provider.get('base_url') else _svc._main('AI_BASE_URL')
-    wire = image_request_wire_spec(provider, model, size, quality, image_parameters, preserve_model=preserve_model,
-                                   lock_model=lock_model, default_base_url=default_base_url,
-                                   has_images=bool(image_refs), has_masks=bool(mask_refs))
+    if soon_reference_edit:
+        config = gemini_image_config(size, image_parameters)
+        image_size = config['imageSize']
+        # The edit form accepts tier names only; pixel-sized variants still use the existing size-to-tier mapping.
+        if image_size not in {'1K', '2K', '4K'}:
+            image_size = apimart_size_resolution(size)[1].upper()
+        wire = {'model': model, 'size': size, 'mode': 'openai', 'gpt2': False, 'apimart': False, 'comfly': False,
+                'fields': {'aspect_ratio': config['aspectRatio'], 'image_size': image_size, 'response_format': 'url'}}
+    else:
+        wire = image_request_wire_spec(provider, model, size, quality, image_parameters, preserve_model=preserve_model,
+                                       lock_model=lock_model, default_base_url=default_base_url,
+                                       has_images=bool(image_refs), has_masks=bool(mask_refs))
     model, size, image_request_mode = wire['model'], wire['size'], wire['mode']
     is_gpt2, is_apimart = wire['gpt2'], wire['apimart']
     is_comfly_provider = inline_base64 = wire['comfly']
@@ -3173,7 +3186,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         mark_accepted()
         try:
             if checkpoint := IMAGE_POLL_RECEIPT.get():
-                await checkpoint(task_id, provider, model)
+                await checkpoint(task_id, provider, model, **({'soon_reference_edit': True} if soon_reference_edit else {}))
             task_result = await wait_for_image_task(client, task_id, provider, model=model)
             # The poll response may omit the submission id; retrieval must retain its original identity (#493).
             if isinstance(task_result, dict) and not extract_task_id(task_result):
