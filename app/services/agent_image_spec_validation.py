@@ -54,13 +54,15 @@ def _same_tier(wire, value):
     return isinstance(wire, str) and wire.lower() == value
 
 
-def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=None):
-    """Validate explicit keys against an effective node; never alter the node or providers."""
-    explicit = [field for field in SPEC_FIELDS if field in patch]
+def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=None, options_for=None):
+    """Validate explicit keys, or return the choices for one field without applying a patch."""
+    explicit = [options_for] if options_for else [field for field in SPEC_FIELDS if field in patch]
     if not explicit:
         return
     first = explicit[0]
     if node.get("type") not in IMAGE_TYPES:
+        if options_for:
+            return []
         raise _spec_error(first, patch[first], [], reason="只有可生成图片的节点可以设置此规格")
 
     # Import lazily: the router and the write path use the same request normalizer.
@@ -149,11 +151,15 @@ def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=N
     # eliminating disagreeing automatic candidates before intersecting their options.
     neutral = request_for("resolution", "") if "resolution" in explicit else request_for(None, "")
     if neutral is None:
+        if options_for:
+            return []
         raise _spec_error(first, patch[first], [], reason="当前节点设置无法构造可验证的生图请求")
     payload, request = neutral
     try:
         provider, _ = select_canvas_image_model(providers, payload.provider_id, payload.model)
     except ModelRoutingError as exc:
+        if options_for:
+            return []
         raise _spec_error(first, patch[first], [], reason=exc.message) from exc
     models = checked_image_models(provider)
     caps = normalize_image_model_capabilities(provider.get("image_model_capabilities"), models, provider)
@@ -179,7 +185,7 @@ def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=N
                 continue
             option_payload, option_request = pair
             actual = routed_model(option_payload, option_request, providers)
-            if value == patch[field]:
+            if value == patch.get(field):
                 selected = actual
             if actual is None or not sends(actual, field, value, option_request):
                 continue
@@ -188,6 +194,8 @@ def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=N
                     and sends(model, field, value, option_request) for model in candidates)):
                 continue
             options.append(value)
+        if options_for:
+            return options
         if patch[field] not in options:
             raise _spec_error(field, patch[field], options, provider=provider["id"],
                               model=None if auto else (selected or payload.model), auto=auto)

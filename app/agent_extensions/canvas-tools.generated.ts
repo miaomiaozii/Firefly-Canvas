@@ -63,7 +63,7 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
     },
     {
         name: "models.list",
-        description: "只读已启用的生图服务商和模型能力。未知能力为 null；不返回凭据或连接配置，不探测服务。填写生图模型前先查此清单。",
+        description: "只读已启用的生图服务商和模型能力。resolutions、qualities、output_formats 是默认手动路由实际可写入的值；空列表的原因见 unknown_fields。auto 路由以写入校验返回的交集为准。不返回凭据或连接配置，不探测服务。填写生图模型前先查此清单。",
         parameters: Type.Object({}),
     },
     {

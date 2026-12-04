@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import sys
+from time import perf_counter
 from types import ModuleType
 
 import httpx
@@ -118,17 +119,87 @@ def test_catalog_projects_only_public_capabilities_read_only(model_catalog_567_c
     assert rows[0] == {
         'provider_id': 'catalog-good', 'provider_name': 'Catalog 图像', 'model': 'gpt-image-2',
         'aspect_ratios': ['1:1', '16:9'], 'resolutions': ['1k', '2k'],
-        'qualities': ['low', 'medium', 'high', 'auto'], 'max_count': None,
-        'unknown_fields': {'max_count': '未声明可验证的单次出图张数上限。'},
+        'qualities': ['low', 'medium', 'high'], 'output_formats': [], 'max_count': None,
+        'unknown_fields': {'output_formats': '默认手动生图请求没有可验证的图片格式写入值。',
+                           'max_count': '未声明可验证的单次出图张数上限。'},
     }
     assert rows[1]['max_count'] == 4
-    assert rows[2]['qualities'] is None
+    assert rows[2]['qualities'] == []
     assert rows[2]['max_count'] is None
     assert {'qualities', 'max_count'} <= rows[2]['unknown_fields'].keys()
     blob = json.dumps(rows, ensure_ascii=False)
     for private in (_URL, _KEY, _HEADER, _PRIVATE_OPTION, 'base_url', 'api_key', 'headers',
                     core.provider_key_env('catalog-good'), '/hidden/catalog567'):
         assert private not in blob
+
+
+@pytest.mark.parametrize('scale', [1, 7], ids=['routes', '44-models'])
+def test_model_catalog_reports_exact_writable_image_specs_571(model_catalog_567_config, monkeypatch, scale):
+    from app.services.agent_image_spec_validation import validate_spec_patch
+    from app.services.agent_image_settings import SPEC_UI_VALUES
+    from app.services.agent_model_catalog import list_agent_image_models
+
+    nano = 'gemini-nano-banana-2.1'
+    seedream = 'doubao-seedream-4-5'
+    moss = 'moss-image-sft-1.0'
+    h3 = 'MiniMax-H3-Image'
+    routes = [
+        _model_catalog_567_provider('comfly-fixture', [seedream, nano, nano + '-2k', nano + '-4k'],
+            protocol='openai', image_model_capabilities={
+                m: {'sizes': ['*'], 'aspect_ratios': ['1:1'], 'resolutions': tiers}
+                for m, tiers in ((seedream, ['1k', '2k', '4k']), (nano, ['1k']),
+                                 (nano + '-2k', ['2k']), (nano + '-4k', ['4k']))}),
+        _model_catalog_567_provider('moss', [moss], protocol='openai', image_request_mode='openai',
+            image_model_capabilities={moss: {'arbitrary_size': True, 'aspect_ratios': ['1:1'],
+                                             'resolutions': ['auto', '1k', '2k'], 'max_reference_images': 0}}),
+        _model_catalog_567_provider('soon', [h3], protocol='openai', base_url='https://api.soonstudio.ai/v1',
+                                   model_request_modes={h3: 'openai-json'}),
+    ]
+    extra = [_model_catalog_567_provider('separate-fixture', ['gpt-image-2', 'comfyui-h3-image'])]
+    records = [{**route, 'id': f'{route["id"]}-{index}' if index else route['id']}
+               for index in range(scale) for route in routes] + extra
+    configure, _ = model_catalog_567_config
+    config, _ = configure(records, with_keys=[route['id'] for route in records])
+    before = _model_catalog_567_snapshot(config.parent)
+    with monkeypatch.context() as guard:
+        _model_catalog_567_forbid_io(guard)
+        configured = providers.load_api_providers(read_only=True)
+        start = perf_counter()
+        rows = list_agent_image_models()
+        elapsed = perf_counter() - start
+        print(f'#571 models.list: {len(rows)} models in {elapsed:.3f}s')
+        assert len(rows) == 6 * scale + 2
+        by_pair = {(row['provider_id'], row['model']): row for row in rows}
+        actual = {}
+        for provider_id, model in by_pair:
+            node = {'id': 'spec-card', 'type': 'smart-image', 'runSettings': {
+                'provider_id': provider_id, 'model': model, 'routingMode': 'manual'}}
+            fields = {}
+            for field, values in SPEC_UI_VALUES.items():
+                fields[field] = []
+                for value in values:
+                    try:
+                        validate_spec_patch(node, {'nodes': [node]}, configured, {field: value})
+                    except HTTPException as exc:
+                        assert exc.status_code == 400 and exc.detail['code'] == 'INVALID_ARGUMENT'
+                    else:
+                        fields[field].append(value)
+            actual[provider_id, model] = fields
+    assert actual['comfly-fixture', seedream]['resolution'] == []
+    assert actual['comfly-fixture', nano]['resolution'] == ['1k', '2k', '4k']
+    assert actual['moss', moss]['resolution'] == ['1k']
+    assert actual['soon', h3]['outputFormat'] == []
+    assert actual['separate-fixture', 'gpt-image-2']['quality'] == ['low', 'medium', 'high']
+    public = {'resolution': 'resolutions', 'quality': 'qualities', 'outputFormat': 'output_formats'}
+    discrepancies = [(pair, field, by_pair[pair].get(key), values[field])
+                     for pair, values in actual.items() for field, key in public.items()
+                     if by_pair[pair].get(key) != values[field]]
+    assert not discrepancies
+    for pair, values in actual.items():
+        for field, key in public.items():
+            if not values[field]:
+                assert by_pair[pair]['unknown_fields'][key]
+    assert _model_catalog_567_snapshot(config.parent) == before
 
 
 def test_catalog_excludes_routes_without_image_capability_endpoint_or_credentials(model_catalog_567_config):

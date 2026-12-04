@@ -2763,7 +2763,7 @@ def image_request_wire_spec(provider, model, size, quality, image_parameters=Non
             # 没有比例/档位参数时，也不能把超出服务商硬约束的像素直接发出去（如 4K 正方形 4096）。
             size = gpt_image_2_request_size(size)
     else:
-        # #274：非 gpt2 家族的区间型像素约束也需要在构造请求时压实（只缩分辨率，不改比例）。
+        # #274：预检门表达不了非 gpt2 家族的区间型像素约束，发请求前在这里压实（只缩分辨率，不改比例）。
         limits = (model_spec_for(model) or {}).get('limits') or {}
         if limits.get('max_edge') or limits.get('max_pixels'):
             size = clamp_size_to_spec(size, limits)

@@ -66,8 +66,8 @@ def test_wire_filter_rejects_soon_quality_and_response_format(monkeypatch):
     monkeypatch.setattr(main, "load_api_providers", lambda *, read_only: active if read_only else pytest.fail("read_only required"))
     monkeypatch.setattr(main, "provider_env_key_value", lambda provider_id: "fixture-only-key")
     row = next(model for model in list_agent_image_models() if model["provider_id"] == "soon")
-    assert row["qualities"] == ["low", "medium", "high", "auto"]
-    assert not row.get("output_formats")
+    assert row["qualities"] == row["output_formats"] == []
+    assert {"qualities", "output_formats"} <= row["unknown_fields"].keys()
     for field, value in [("quality", "high"), ("quality", "auto"), ("outputFormat", "jpeg")]:
         node = _image_node(provider_id="soon", **{field: value})
         with pytest.raises(HTTPException) as caught:

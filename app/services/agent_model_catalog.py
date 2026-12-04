@@ -29,8 +29,9 @@ _QUALITY = re.compile(r'auto|low|medium|high', re.I)
 _OUTPUT_FORMAT = re.compile(r'png|jpeg|webp')
 _UNKNOWN = {
     'aspect_ratios': '未声明可验证的比例选项。',
-    'resolutions': '未声明可验证的分辨率选项。',
-    'qualities': '未声明可验证的画质选项。',
+    'resolutions': '默认手动生图请求没有可验证的分辨率写入值。',
+    'qualities': '默认手动生图请求没有可验证的画质写入值。',
+    'output_formats': '默认手动生图请求没有可验证的图片格式写入值。',
     'max_count': '未声明可验证的单次出图张数上限。',
 }
 
@@ -190,19 +191,26 @@ def image_spec_candidate_options(model: str, caps: dict) -> dict:
 
 
 def _agent_model_catalog_public_capabilities(provider, model: str, caps: dict) -> dict:
+    from app.services.agent_image_spec_validation import validate_spec_patch
+
     limits = (core.model_spec_for(model) or {}).get('limits') or {}
     ratios = allowed_aspect_ratios(provider, model, core.model_spec_for)
-    options = image_spec_candidate_options(model, caps)
     count = limits.get('n')
+    # The list has no source node or graph; prove the defaults of a manual image request.
+    node = {'type': 'smart-image', 'runSettings': {
+        'provider_id': provider['id'], 'model': model, 'routingMode': 'manual',
+    }}
+    options = {
+        public: validate_spec_patch(node, {}, [provider], {}, options_for=field)
+        for public, field in (('resolutions', 'resolution'), ('qualities', 'quality'), ('output_formats', 'outputFormat'))
+    }
     capabilities = {
         'aspect_ratios': _agent_model_catalog_options(ratios, _RATIO) if caps.get('aspect_ratios') or caps.get('arbitrary_aspect_ratio') else None,
-        'resolutions': options['resolution'],
-        'qualities': options['quality'],
-        **({'output_formats': options['outputFormat']} if options['outputFormat'] else {}),
+        **options,
         # A provider/model limit is distinct from the project's fan-out ceiling.
         'max_count': count if type(count) is int and count > 0 else None,
     }
-    return {**capabilities, 'unknown_fields': {key: _UNKNOWN[key] for key, value in capabilities.items() if value is None}}
+    return {**capabilities, 'unknown_fields': {key: _UNKNOWN[key] for key, value in capabilities.items() if not value}}
 
 
 def list_agent_image_models() -> list[dict]:
