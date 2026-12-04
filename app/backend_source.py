@@ -22,7 +22,7 @@ def _source_is_link(info: os.stat_result) -> bool:
     )
 
 
-def source_digest(root: Path) -> str:
+def source_signature(root: Path) -> tuple[tuple[str, int, int], ...]:
     protected = set()
     for key in ("FIREFLY_RUNTIME_ROOT", "FIREFLY_PROJECTS_ROOT"):
         value = os.environ.get(key, "").strip()
@@ -40,7 +40,7 @@ def source_digest(root: Path) -> str:
             return
         if stat.S_ISREG(info.st_mode):
             if path.suffix == ".py":
-                files.append(path)
+                files.append((path.relative_to(root).as_posix(), info.st_size, info.st_mtime_ns))
         elif recurse and stat.S_ISDIR(info.st_mode):
             for child in path.iterdir():
                 if not child.name.startswith(".") and child.name not in _SKIP_DIRS:
@@ -51,11 +51,19 @@ def source_digest(root: Path) -> str:
             visit(child, recurse=False)
     for family in ("app", "plan_ir"):
         visit(root / family, recurse=True)
+    return tuple(sorted(files))
+
+
+def _hash_source_signature(root: Path, signature: tuple[tuple[str, int, int], ...]) -> str:
     digest = hashlib.sha256(b"firefly-backend-source-v1\0")
-    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
-        name = path.relative_to(root).as_posix().encode("utf-8")
-        content = path.read_bytes()
+    for relative, _, _ in signature:
+        name = relative.encode("utf-8")
+        content = (root / relative).read_bytes()
         for part in (name, content):
             digest.update(len(part).to_bytes(8, "big"))
             digest.update(part)
     return "sha256:" + digest.hexdigest()
+
+
+def source_digest(root: Path) -> str:
+    return _hash_source_signature(root, source_signature(root))

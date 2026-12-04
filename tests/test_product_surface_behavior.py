@@ -77,13 +77,18 @@ class ProductSurfaceBehaviorTests(unittest.TestCase):
     def test_app_identity_and_online_provider_contract_are_public(self):
         info = self.client.get("/api/app-info")
         self.assertEqual(info.status_code, 200)
+        instance = info.json()["backend"]["instance"]
+        self.assertRegex(instance, r"^[0-9a-f]{32}$")
+        self.assertEqual(self.client.get("/api/app-info").json()["backend"]["instance"], instance)
         self.assertEqual(info.json(), {
             "name": "萤火画布",
             "version": main.current_app_version(),
             "backend": {
                 "schema": 1,
                 "loaded": main.PROCESS_BACKEND_ID,
+                "instance": instance,
                 "source": main.PROCESS_BACKEND_ID,
+                "source_status": "readable",
                 "restart_required": False,
             },
             "repo_url": "https://github.com/miaomiaozii/Firefly-Canvas",

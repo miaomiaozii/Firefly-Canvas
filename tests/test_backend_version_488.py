@@ -1,7 +1,9 @@
 """#488: startup identity must not follow later source or VERSION edits."""
 import importlib.util
 import json
+import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -33,9 +35,12 @@ def test_startup_snapshot_and_live_source_are_distinct(tmp_path):
     code.write_text("value = 'before'\n", encoding="utf-8")
     version = load_version(source)
     loaded = version.PROCESS_BACKEND_ID
-    assert version.backend_version_info() == {
+    initial = version.backend_version_info()
+    assert initial == {
         "schema": 1, "loaded": loaded, "source": loaded, "restart_required": False,
+        "source_status": "readable", "instance": initial["instance"],
     }
+    assert re.fullmatch(r"[a-f0-9]{32}", initial["instance"])
     code.write_text("value = 'after'\n", encoding="utf-8")
     (tmp_path / "VERSION").write_text("new release", encoding="utf-8")
     stale = version.backend_version_info()
@@ -45,6 +50,85 @@ def test_startup_snapshot_and_live_source_are_distinct(tmp_path):
     restarted = load_version(source)
     assert restarted.PROCESS_BACKEND_ID == stale["source"]
     assert restarted.backend_version_info()["restart_required"] is False
+
+
+def test_live_source_cache_tracks_stat_changes_and_does_not_reopen_a_warm_tree(tmp_path, monkeypatch):
+    source = tmp_path / 'app/backend_version.py'
+    source.parent.mkdir()
+    shutil.copyfile(ROOT / 'app/backend_version.py', source)
+    code = tmp_path / 'app/service.py'
+    code.write_bytes(b'abc')
+    version = load_version(source)
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def count_source_reads(path):
+        if path.is_relative_to(tmp_path):
+            reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', count_source_reads)
+    initial = version.backend_version_info()
+    assert version.backend_version_info() == initial
+    assert len(reads) <= 2, 'two identical live probes may hash this tree at most once'
+    stat_before = code.stat()
+    code.write_bytes(b'different size')
+    os.utime(code, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+    resized = version.backend_version_info()
+    assert resized['restart_required'] is True and resized['source'] != initial['source']
+    code.write_bytes(b'another  bytes')
+    assert code.stat().st_size == len(b'different size')
+    os.utime(code, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 2_000_000_000))
+    edited = version.backend_version_info()
+    assert edited['source'] != resized['source']
+    moved = code.with_name('renamed.py')
+    code.rename(moved)
+    renamed = version.backend_version_info()
+    assert renamed['source'] != edited['source']
+    moved.rename(code)
+    assert version.backend_version_info() == edited
+    extra = source.with_name('extra.py')
+    extra.write_bytes(b'new')
+    assert version.backend_version_info()['source'] != edited['source']
+    extra.unlink()
+    assert version.backend_version_info() == edited
+
+
+def test_live_source_does_not_cache_a_failed_read_of_changed_bytes(tmp_path, monkeypatch):
+    source = tmp_path / 'app/backend_version.py'
+    source.parent.mkdir()
+    shutil.copyfile(ROOT / 'app/backend_version.py', source)
+    code = tmp_path / 'app/service.py'
+    code.write_bytes(b'before')
+    version = load_version(source)
+    initial = version.backend_version_info()
+    code.write_bytes(b'new source bytes')
+    read_bytes = Path.read_bytes
+
+    def locked_read(path):
+        if path == code:
+            raise PermissionError('private Windows path')
+        return read_bytes(path)
+
+    with monkeypatch.context() as locked:
+        locked.setattr(Path, 'read_bytes', locked_read)
+        for _ in range(2):
+            unreadable = version.backend_version_info()
+            assert unreadable == {**initial, 'source': None, 'source_status': 'unreadable', 'restart_required': None}
+    recovered = version.backend_version_info()
+    assert recovered['source'] != initial['source']
+    assert recovered['source_status'] == 'readable' and recovered['restart_required'] is True
+    assert recovered['instance'] == initial['instance']
+
+
+def test_equal_source_startups_have_distinct_process_identity(tmp_path):
+    source = tmp_path / 'app/backend_version.py'
+    source.parent.mkdir()
+    shutil.copyfile(ROOT / 'app/backend_version.py', source)
+    old, new = (load_version(source).backend_version_info() for _ in range(2))
+    assert old['loaded'] == new['loaded'] == old['source'] == new['source']
+    assert old['instance'] != new['instance']
+    assert all(re.fullmatch(r'[a-f0-9]{32}', info['instance']) for info in (old, new))
 
 
 def test_digest_tracks_names_additions_removals_bytes_not_static_or_data(tmp_path):
@@ -156,10 +240,13 @@ def test_app_info_adds_backend_contract_without_private_details(monkeypatch):
         assert {"name", "version", "repo_url", "repository"} <= data.keys()
         assert data["backend"] == backend_version.backend_version_info()
         assert response.headers["cache-control"] == "no-store"
-        monkeypatch.setattr(backend_version, "source_digest", lambda root: (_ for _ in ()).throw(PermissionError("private path")))
-        unknown = client.get("/api/app-info").json()["backend"]
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(backend_version, "source_signature", lambda root: (_ for _ in ()).throw(PermissionError("private path")))
+            unknown = client.get("/api/app-info").json()["backend"]
         assert unknown["source"] is None and unknown["restart_required"] is None
+        assert unknown["source_status"] == "unreadable"
         assert "private path" not in str(unknown)
+        assert client.get("/api/app-info").json()["backend"] == data["backend"]
 
 
 def test_product_pages_load_service_notice_after_localization():
