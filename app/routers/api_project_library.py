@@ -15,6 +15,7 @@ import base64
 import shutil
 import uuid
 import hashlib
+from dataclasses import replace
 from firefly_json_io import write_json_atomic
 import mimetypes
 from typing import Any, Optional
@@ -70,6 +71,15 @@ _from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPL
 import app.services as _svc
 from app.services.agents import _has_active_project_conversation
 from app.services.generation import copy_project_media_to_global_library
+from app.services.video_batch_receipts import (
+    VIDEO_BATCH_RECEIPT_REQUIRED,
+    is_video_batch,
+    new_video_batch,
+    published_video_batch,
+    video_batch_pending,
+    video_batch_recoverable,
+    video_batch_unpublished,
+)
 from app.services.media import VideoPreviewExtractionError, build_project_media_preview, reserve_project_media_import as _reserve_media_import
 from app.services.providers import _soon_reference_edit_provider, _soon_url_auto_provider, load_upstream_direct
 from app.services.upstream_http import create_upstream_async_client as _create_upstream_async_client
@@ -1591,6 +1601,12 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
             raise HTTPException(status_code=409, detail='视频任务未发送到服务商，未扣费。')
         # #80：任务级硬超时——provider 挂起时必须到 timeout 终态，不能让节点无限「生成中」。
         timeout_seconds = float(_app_main.video_generation_task_timeout_seconds())
+        if request_snapshot.count > 1:
+            await _run_project_video_batch(
+                task_id, project_id, payload, request_snapshot, route, references, provider, started_at,
+                registered_revision, timeout_seconds,
+            )
+            return
         try:
             candidates, raw = await asyncio.wait_for(
                 _app_main.execute_project_video_generation(project_id, request_snapshot, route, references, provider, on_provider_task=on_provider_task),
@@ -1713,7 +1729,8 @@ async def shutdown_project_generation_tasks() -> bool:
             except ProjectNotFound:
                 opened = {}
             durable = durable_project_video_task(opened.get('canvas') or {}, task_id) or {}
-            if (durable.get('status') != 'pending' or (durable.get('provider_task') or {}).get('task_id')
+            provider_task = durable.get('provider_task') or {}
+            if (durable.get('status') != 'pending' or is_video_batch(provider_task) or provider_task.get('task_id')
                     or durable.get('video_submission_state') == 'dispatching'):
                 # Restart may poll an accepted ID, or record a no-ID dispatch as ambiguous (#544).
                 with CANVAS_TASK_LOCK:
@@ -3577,13 +3594,24 @@ def _video_poll_fields(receipt=None):
             'can_recover': bool(receipt), 'code': 'video_submission_unknown', 'status_code': 502}
 
 
-def _retained_video_poll(durable, provider_task):
-    if not provider_task.get('task_id'):
-        return None
+def _video_task_binding(provider_task):
     receipt = {key: provider_task[key] for key in ('task_id', 'provider_id', 'provider_name', 'model', 'binding', 'legacy_submit_digest')
                if key in provider_task}
     if 'binding' not in receipt and 'legacy_submit_digest' not in receipt and provider_task.get('task_url'):
         receipt['legacy_submit_digest'] = hashlib.sha256(str(provider_task['task_url']).encode()).hexdigest()
+    return receipt
+
+
+def _retained_video_poll(durable, provider_task):
+    if is_video_batch(provider_task):
+        receipt = {**provider_task, 'slots': [
+            {**{key: slot[key] for key in ('output', 'published', 'failed') if key in slot},
+             **_video_task_binding(slot)} for slot in provider_task['slots']
+        ]}
+    elif provider_task.get('task_id'):
+        receipt = _video_task_binding(provider_task)
+    else:
+        return None
     return {'provider_task': receipt, 'request_payload': durable.get('request_payload') or {},
             'created_at': durable.get('created_at')}
 
@@ -3739,6 +3767,241 @@ def _finish_video_resume_worker(task_id: str, entry: dict, worker: asyncio.Task)
                 entry.update(status='failed', resuming=False, updated_at=time.time())
 
 
+async def _checkpoint_video_batch(project_id, task_id, batch, *, history_id=''):
+    snapshot = copy.deepcopy(batch)
+    if history_id:
+        await settle_with_readable_history(
+            _video_store_io, _app_main.project_store_call, 'checkpoint_recovered_video_batch',
+            project_id, task_id, history_id, snapshot,
+        )
+    else:
+        with CANVAS_TASK_LOCK:
+            entry = CANVAS_TASKS.get(task_id)
+            if entry is None or entry.get('cancelled_by_user'):
+                raise InvalidMutation('视频任务已结束，无法保存收据')
+            # Cancel may win the disk CAS while an accepted result is between memory and flush.
+            entry['provider_task'] = snapshot
+        if await _video_store_io(
+            _app_main.project_store_call, 'attach_media_generation_provider_task', project_id, task_id, snapshot,
+        ) is None:
+            raise InvalidMutation('视频任务已结束，无法保存收据')
+    await _video_store_io(_app_main.project_store_call, 'flush', project_id)
+
+
+async def _archive_video_batch_slot(project_id, task_id, index, candidate):
+    item = await archive_project_generated_video(project_id, candidate, index, store_io=_video_store_io)
+    # Identity belongs to the paid occurrence, not the content-addressed asset.
+    occurrence = hashlib.sha256(f'{task_id}:{index}'.encode()).hexdigest()[:32]
+    return {**item, 'output_id': f'output-{occurrence}', 'output_order': index}
+
+
+async def _settle_video_batch(task_id, project_id, payload, request_snapshot, route, references,
+                              started_at, batch, *, prior=None, timeout=False, registered_revision=0):
+    items = video_batch_unpublished(batch)
+    complete = all(slot.get('output') or slot.get('published') for slot in batch['slots'])
+    recoverable = video_batch_recoverable(batch)
+    unknown = not complete and any(not (slot.get('output') or slot.get('published') or slot.get('failed'))
+                                   for slot in batch['slots'])
+    status = 'succeeded' if complete else 'timeout' if timeout else 'failed'
+    detail = '' if complete else '视频生成未取回全部请求结果，已取得的视频已保留。'
+    outcome = {}
+    receipt = None
+    if unknown:
+        detail += '服务商可能已扣费，不会自动重新提交。'
+        outcome = _video_poll_fields(recoverable)
+        if timeout:
+            outcome['status_code'] = 504
+    if recoverable:
+        receipt = _retained_video_poll(
+            {'request_payload': payload.model_dump(), 'created_at': started_at / 1000}, published_video_batch(batch),
+        )
+    completed_at = _app_main.now_ms()
+    record = _build_video_history_record(
+        task_id, payload, request_snapshot, route, references, items, started_at, completed_at, status, error=detail,
+    )
+    record.update(outcome)
+    if prior:
+        # Preserve the original route, request, and history identity across explicit retrieval.
+        record = {**prior, 'outputs': record['outputs'], 'completed_at': completed_at,
+                  'runMs': record['runMs'], 'status': status, 'error': detail}
+        for field in _video_poll_fields():
+            record.pop(field, None)
+        record.update(outcome, video_poll=receipt)
+    elif receipt:
+        record['video_poll'] = receipt
+
+    if items:
+        canvas = await settle_with_readable_history(
+            _video_store_io, _app_main.project_store_call, 'complete_media_generation',
+            project_id, payload.result_node_id, items, record, media_kind='video', task_id=task_id,
+            require_pending=not prior, append_recovered=bool(prior),
+        )
+    elif prior:
+        canvas = await settle_with_readable_history(
+            _video_store_io, _app_main.project_store_call, 'settle_failed_video_poll',
+            project_id, prior['id'], detail, outcome={**outcome, **({'video_poll': receipt} if receipt else {})},
+        )
+    else:
+        canvas = await settle_with_readable_history(
+            _video_store_io, _app_main.project_store_call, 'fail_media_generation',
+            project_id, payload.result_node_id, task_id, record, require_pending=True,
+        )
+    await _video_store_io(_app_main.project_store_call, 'flush', project_id)
+    durable = durable_project_video_task(canvas, task_id)
+    if durable is None or 'history_record' not in durable:
+        raise InvalidMutation('视频任务缺少终态记录')
+    result = durable_project_video_result(project_id, canvas, durable)
+    result['registered_revision'] = registered_revision
+    result['route'] = route.to_dict()
+    result.update(provider_id=durable['provider_id'], provider_name=route.provider_name, model=durable['model'])
+    with CANVAS_TASK_LOCK:
+        entry = CANVAS_TASKS.get(task_id)
+        if entry is not None and not entry.get('cancelled_by_user'):
+            for field in _video_poll_fields():
+                entry.pop(field, None)
+            entry.update(status=durable['status'], error=durable['error'], result=result, resuming=False,
+                         history_record=durable['history_record'], updated_at=time.time(),
+                         **{field: durable[field] for field in _video_poll_fields() if field in durable})
+    try:
+        await manager.broadcast_canvas_updated(project_id, int(canvas.get('updated_at') or completed_at))
+    except Exception:
+        logger.warning('Could not broadcast settled video for task %s', task_id, exc_info=True)
+
+
+async def _run_project_video_batch(task_id, project_id, payload, request_snapshot, route, references,
+                                  provider, started_at, registered_revision, timeout_seconds):
+    batch = new_video_batch(request_snapshot.count)
+    single = replace(request_snapshot, count=1)
+    workers = []
+
+    async def execute(index, ready, poll):
+        async def accept(info):
+            batch['slots'][index] = _video_task_binding(info)
+            await _checkpoint_video_batch(project_id, task_id, batch)
+            ready.set()
+            await poll.wait()
+
+        token = VIDEO_BATCH_RECEIPT_REQUIRED.set(True)
+        try:
+            return await _app_main.execute_project_video_generation(
+                project_id, single, route, references, provider, on_provider_task=accept,
+            )
+        finally:
+            VIDEO_BATCH_RECEIPT_REQUIRED.reset(token)
+            ready.set()
+
+    async def collect():
+        # Park each accepted adapter before its first GET. Admit only one POST at a
+        # time; a submission error must not trigger another paid sibling.
+        direct = set()
+        for index in range(request_snapshot.count):
+            ready, poll = asyncio.Event(), asyncio.Event()
+            worker = asyncio.create_task(execute(index, ready, poll))
+            workers.append((worker, poll))
+            await ready.wait()
+            if worker.done():
+                direct.add(index)
+                try:
+                    candidates, _ = worker.result()
+                    item = await _archive_video_batch_slot(project_id, task_id, index, candidates[0])
+                except _image_generation.VideoTaskFailed:
+                    batch['slots'][index]['failed'] = True
+                    break
+                except Exception:
+                    if batch['slots'][index].get('task_id'):
+                        raise  # No GET until every observed receipt has reached disk.
+                    break
+                # Some adapters return a video without a queryable task ID. Preserve
+                # what they returned before issuing another paid submission.
+                batch['slots'][index] = {'output': item}
+                await _checkpoint_video_batch(project_id, task_id, batch)
+        for index, (worker, poll) in enumerate(workers):
+            if index in direct:
+                continue
+            poll.set()
+            try:
+                candidates, _ = await worker
+                item = await _archive_video_batch_slot(project_id, task_id, index, candidates[0])
+            except _image_generation.VideoTaskFailed:
+                batch['slots'][index]['failed'] = True
+            except Exception:
+                # Local and transport failures do not invalidate an accepted receipt.
+                continue
+            else:
+                batch['slots'][index]['output'] = item
+            # Commit candidate N before releasing GET for candidate N+1.
+            await _checkpoint_video_batch(project_id, task_id, batch)
+
+    timed_out = False
+    try:
+        await asyncio.wait_for(collect(), timeout_seconds)
+    except asyncio.TimeoutError:
+        timed_out = True
+    except Exception:
+        logger.warning('Video batch checkpoint unavailable for local task %s', task_id)
+    finally:
+        for worker, _ in workers:
+            if not worker.done():
+                worker.cancel()
+        await asyncio.gather(*(worker for worker, _ in workers), return_exceptions=True)
+    try:
+        await _settle_video_batch(
+            task_id, project_id, payload, request_snapshot, route, references, started_at, batch,
+            timeout=timed_out, registered_revision=registered_revision,
+        )
+    except Exception:
+        # Never fall back to a legacy failure write: the batch may be paid, or a
+        # cancellation/completion may already own its terminal record.
+        with CANVAS_TASK_LOCK:
+            current = CANVAS_TASKS.get(task_id)
+            if current and not current.get('cancelled_by_user'):
+                CANVAS_TASKS.pop(task_id, None)
+        logger.warning('Could not settle video batch for task %s', task_id)
+
+
+async def _resume_video_batch(task_id, project_id, durable, source, prior, batch, finish_query_phase):
+    payload = ProjectVideoGenerationRequest(**source['request_payload'])
+    snapshot = project_video_request(payload)
+    started_at = int(float(source.get('created_at') or time.time()) * 1000)
+    history_id = prior['id'] if prior else ''
+    route = _VideoRouteView(durable)
+    for index, slot in enumerate(batch['slots']):
+        if not video_batch_pending(slot):
+            continue
+        provider_task_id = slot['task_id']
+        provider_id = str(slot.get('provider_id') or durable.get('provider_id') or '')
+        model = str(slot.get('model') or durable.get('model') or '')
+        verified = False
+        try:
+            provider = await asyncio.to_thread(_app_main.get_api_provider_exact, provider_id)
+            submit_url, poll_urls = _image_generation.resolve_video_recovery_target(provider, slot, model)
+            headers = await asyncio.to_thread(_app_main.api_headers, provider=provider, model=model)
+            verified = True
+            async with _create_upstream_async_client(poll_urls, direct=load_upstream_direct(),
+                                                     timeout=_app_main.VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+                raw = await _app_main.wait_for_video_task(
+                    client, provider, provider_task_id, submit_url, poll_urls=poll_urls, headers=headers,
+                    single_round=bool(prior),
+                )
+            urls = [url for url in _app_main.video_output_urls(raw) if url]
+            if not urls:
+                continue
+            item = await _archive_video_batch_slot(
+                project_id, task_id, index, {'type': 'url', 'value': urls[0], 'mime_type': content_type_for_path(urls[0])},
+            )
+        except _image_generation.VideoTaskFailed:
+            if not verified:
+                continue
+            slot['failed'] = True
+        except Exception:
+            continue
+        else:
+            slot['output'] = item
+        await _checkpoint_video_batch(project_id, task_id, batch, history_id=history_id)
+    finish_query_phase()
+    await _settle_video_batch(task_id, project_id, payload, snapshot, route, [], started_at, batch, prior=prior)
+
+
 async def _resume_project_video_generation(task_id: str, project_id: str, durable: Mapping[str, Any]) -> None:
     """#82：只查原付费任务；成功 → 归档 + complete，失败文案带 provider task ID。
 
@@ -3756,6 +4019,25 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
 
     provider_task = source.get('provider_task') or {}
     request_payload = copy.deepcopy(source.get('request_payload') or {})
+    count = request_payload.get('n')
+    if not is_video_batch(provider_task) and type(count) is int and 1 < count <= 4 and provider_task.get('task_id'):
+        # A pre-#579 multi receipt can only prove one paid candidate. Never promote
+        # it to a whole-batch success or invent identities for missing siblings.
+        batch = new_video_batch(count)
+        batch['slots'][0] = _video_task_binding(provider_task)
+        provider_task = batch
+    if is_video_batch(provider_task):
+        try:
+            await _resume_video_batch(task_id, project_id, durable, source, prior_history, provider_task, finish_query_phase)
+        except Exception:
+            finish_query_phase()
+            logger.warning('Could not settle recovered video batch for task %s', task_id)
+            with CANVAS_TASK_LOCK:
+                entry = CANVAS_TASKS.get(task_id)
+                if entry and not entry.get('cancelled_by_user'):
+                    # Release registry ownership so the next query reads the durable receipt.
+                    CANVAS_TASKS.pop(task_id, None)
+        return
     provider_id = str(provider_task.get('provider_id') or durable.get('provider_id') or '')
     model = str(provider_task.get('model') or durable.get('model') or '')
     result_node_id = str(durable.get('result_node_id') or '')
@@ -3942,6 +4224,8 @@ def durable_project_video_result(project_id: str, canvas: Mapping[str, Any], dur
 def _public_video_task(task, task_id):
     result = copy.deepcopy(task)
     result['task_id'] = task_id
+    if is_video_batch(result.get('provider_task')):
+        result.pop('provider_task')
     if isinstance(result.get('history_record'), dict):
         result['history_record'] = _public_video_history(result['history_record'])
     return result
@@ -3969,8 +4253,10 @@ async def get_project_video_task(request: Request, project_id: str, task_id: str
         raise HTTPException(status_code=404, detail='项目生视频任务不存在')
     canvas = opened.get('canvas') or {}
     result = durable_project_video_result(project_id, canvas, durable)
-    should_resume = durable.get('status') == 'pending' and bool((durable.get('provider_task') or {}).get('task_id'))
-    manual = recover and durable.get('status') in {'failed', 'timeout'} and bool((durable.get('history_record') or {}).get('video_poll'))
+    provider_task = durable.get('provider_task') or {}
+    should_resume = durable.get('status') == 'pending' and (is_video_batch(provider_task) or bool(provider_task.get('task_id')))
+    receipt = (durable.get('history_record') or {}).get('video_poll')
+    manual = recover and durable.get('status') in {'failed', 'timeout'} and bool(receipt) and durable.get('can_recover', True)
     with CANVAS_TASK_LOCK:
         # A status request that read before another request reserved recovery must not replace that entry (#82).
         existing = CANVAS_TASKS.get(task_id)
@@ -4055,12 +4341,14 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
         history_record.update(_video_history_admission(request_payload))
         history_record['prompt'] = request_payload.get('prompt') or history_record['prompt']
         provider_task = pending.get('provider_task') or {}
-        if not provider_task.get('task_id'):
-            # on_provider_task publishes the ID before attempting the disk write. Read it only
-            # from this exact reservation, under the same Store lock as the terminal CAS.
-            with CANVAS_TASK_LOCK:
-                if CANVAS_TASKS.get(task_id) is entry:
-                    provider_task = copy.deepcopy(entry.get('provider_task') or {})
+        # Only the exact active reservation can have newer evidence than disk.
+        with CANVAS_TASK_LOCK:
+            if CANVAS_TASKS.get(task_id) is entry:
+                observed = entry.get('provider_task') or {}
+                if is_video_batch(observed) or not (is_video_batch(provider_task) or provider_task.get('task_id')):
+                    provider_task = copy.deepcopy(observed)
+        if is_video_batch(provider_task):
+            history_record.update(_video_poll_fields(video_batch_recoverable(provider_task)))
         return _retained_video_poll({
             'request_payload': request_payload,
             'created_at': pending.get('createdAt') or pending.get('created_at') or task.get('created_at'),

@@ -27,6 +27,8 @@ from .image_request_budget import (PreparedReference as _BudgetPreparedReference
 
 # #493：每候选发送副本报告（ContextVar 任务本地）：路由快照后写入历史与节点标注；原图永不动，重试重算直接覆盖。
 _REFERENCE_PREPARATION = ContextVar('reference_preparation', default=None)
+from app.services.video_batch_receipts import VIDEO_BATCH_RECEIPT_REQUIRED
+
 IMAGE_POLL_RECEIPT = ContextVar('image_poll_receipt', default=None)
 
 
@@ -4807,7 +4809,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
                         raise unknown_video_submission(f'{exc}。') from exc
             if poll_urls and on_provider_task is not None:
                 try:
-                    # #82/#544：绑定实际受理候选；统一格式路径才写收据，可灵/RunningHub 等专属适配器尚未接入。
+                    # #82/#544：只有统一格式路径具备可验证的取回绑定。
                     await on_provider_task({
                         'provider_id': str(provider.get('id') or ''),
                         'provider_name': str(provider.get('name') or ''),
@@ -4817,7 +4819,9 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
                         'submitted_at': int(time.time() * 1000),
                     })
                 except Exception:
-                    pass  # 元数据持久化失败不阻断生成主流程
+                    # A sibling GET must not start while its accepted ID is only in memory.
+                    if VIDEO_BATCH_RECEIPT_REQUIRED.get():
+                        raise
             result = raw
             if poll_urls and not outputs:
                 result = await wait_for_video_task(client, provider, task_id, submit_url, poll_urls=poll_urls)

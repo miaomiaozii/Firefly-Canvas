@@ -970,9 +970,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
     @staticmethod
     def _strip_paid_image_runtime(canvas: Dict[str, Any], terminal_ids: Optional[set[str]] = None) -> None:
-        # A portable snapshot does not confer ownership of a paid request. A
-        # local rollback only drops image receipts that the live history already settled.
-        # Local-edit ownership instead resides in its independent ledger, never in a snapshot.
+        # A portable snapshot does not confer ownership of a paid request.
+        # Local rollback separately reconciles image receipts against live history.
         for node in canvas.get("nodes") or []:
             if not isinstance(node, dict):
                 continue
@@ -982,8 +981,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 continue
             kept = [task for task in tasks if not (
                 isinstance(task, dict) and isinstance(task.get("provider_task"), dict)
-                and task["provider_task"].get("kind") == "image-poll-v1"
-                and (terminal_ids is None or str(task.get("taskId") or "") in terminal_ids)
+                and (task["provider_task"].get("kind") == "image-poll-v1"
+                     and (terminal_ids is None or str(task.get("taskId") or "") in terminal_ids)
+                     or task["provider_task"].get("kind") == "video-poll-v1" and terminal_ids is None)
             )]
             if len(kept) == len(tasks):
                 continue
@@ -3574,6 +3574,22 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         return True
             return False
 
+    def checkpoint_recovered_video_batch(
+        self, project_id: str, task_id: str, history_id: str, batch: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        with self._lock:
+            opened = self.open_project(project_id)["canvas"]
+            if opened.get("history_unavailable"):
+                raise ProjectHistoryUnavailable("history.json 暂不可用，请稍后重试")
+            history = copy.deepcopy(opened.get("history") or [])
+            for record in history:
+                if (record.get("id") == history_id and record.get("task_id") == task_id
+                        and record.get("video_poll")):
+                    record["video_poll"]["provider_task"] = copy.deepcopy(batch)
+                    self._persist_settlement_history(project_id, history)
+                    return self._commit_generation_canvas(project_id, self._project_canvas_for_persistence(opened))
+            raise InvalidMutation("原视频收据已结清")
+
     def end_accepted_video_poll(
         self, project_id: str, result_node_id: str, task_id: str, history_record: Dict[str, Any],
         *, build_receipt: Callable[[Dict[str, Any]], Dict[str, Any] | None],
@@ -3589,10 +3605,28 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise InvalidMutation("视频任务已结束，无法停止本地取回")
             receipt = build_receipt(pending)
             record = {**history_record, "video_poll": receipt} if receipt is not None else when_unaccepted(pending)
-            # Make the receipt decision and remove the active slot under the completion CAS.
+            # Cancel owns the same CAS as completion, including sibling media already archived.
+            if receipt is not None:
+                from app.services.video_batch_receipts import (
+                    is_video_batch, published_video_batch, video_batch_unpublished,
+                )
+                batch = receipt["provider_task"]
+                if is_video_batch(batch) and (outputs := video_batch_unpublished(batch)):
+                    record["video_poll"] = {**receipt, "provider_task": published_video_batch(batch)}
+                    record["outputs"] = copy.deepcopy(outputs)
+                    if not record.get("can_recover"):
+                        record.pop("video_poll")
+                    return self.complete_media_generation(
+                        project_id, result_node_id, outputs, record, media_kind="video",
+                        task_id=task_id, require_pending=True,
+                    )
+                if is_video_batch(batch) and not record.get("can_recover"):
+                    record.pop("video_poll")
             return self._end_media_generation(project_id, result_node_id, task_id, record, require_pending=True)
 
-    def settle_failed_video_poll(self, project_id: str, history_id: str, error: str) -> Dict[str, Any]:
+    def settle_failed_video_poll(
+        self, project_id: str, history_id: str, error: str, *, outcome: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
         with self._lock:
             opened = self.open_project(project_id)["canvas"]
             if opened.get("history_unavailable"):
@@ -3602,7 +3636,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if record.get("id") == history_id and record.get("video_poll"):
                     for key in ("video_poll", "bound_video_poll", "submission_unknown", "can_recover", "code", "status_code"):
                         record.pop(key, None)
-                    record["error"] = error
+                    record.update(outcome or {}, error=error)
                     self._persist_settlement_history(project_id, history)
                     return self._commit_generation_canvas(project_id, self._project_canvas_for_persistence(opened))
             raise InvalidMutation("原视频收据已结清")
@@ -4139,13 +4173,27 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         merged_record.pop("image_poll", None)
                     if retire_video_poll:
                         for key in ("video_poll", "bound_video_poll", "submission_unknown", "can_recover", "code", "status_code"):
-                            merged_record.pop(key, None)
+                            if key not in clean_history:
+                                merged_record.pop(key, None)
                     merged_record["outputs"] = self._merge_generation_outputs(
                         merged_record.get("outputs") or [],
                         clean_history.get("outputs") or [],
                     )
                     if merged_record["outputs"]:
                         merged_record.pop("originalDeleted", None)
+                    if append_recovered and media_kind == "video":
+                        from app.services.video_batch_receipts import is_video_batch
+                        receipt = (prior_record.get("video_poll") or {}).get("provider_task")
+                        if is_video_batch(receipt):
+                            # Only reorder this batch's occurrences, not independent node media.
+                            merged_record["outputs"].sort(key=lambda item: item["output_order"])
+                            order = {item["output_id"]: index for index, item in enumerate(merged_record["outputs"])}
+                            images = node.get("images") or []
+                            ordered = iter(sorted(
+                                (item for item in images if item.get("output_id") in order),
+                                key=lambda item: order[item["output_id"]],
+                            ))
+                            node["images"] = [next(ordered) if item.get("output_id") in order else item for item in images]
                     history[existing_index] = merged_record
             else:
                 history.append(clean_history)
