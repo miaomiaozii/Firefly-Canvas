@@ -30,7 +30,7 @@ SUMMARY_KEYS = {
 OPTIONAL_KEYS = {"prompt_preview", "refs", "run"}
 GROUP_KEYS = {
     "id", "type", "title", "x", "y", "w", "h", "items", "createdBy",
-    "agentNodeId", "refFrame", "chatFrame",
+    "agentNodeId", "refFrame", "chatFrame", "image_count",
 }
 
 
@@ -315,7 +315,7 @@ class GroupProjection(unittest.TestCase):
         self.assertEqual(result["groups"][0], {
             "id": "g1", "type": NODE_TYPE_GROUP, "title": "Section 1", "x": 10, "y": 20,
             "w": 600, "h": 300, "items": ["a", "g2"], "createdBy": "user", "agentNodeId": None,
-            "refFrame": True, "chatFrame": False,
+            "refFrame": True, "chatFrame": False, "image_count": 0,
         })
         for group in result["groups"]:
             self.assertEqual(set(group), GROUP_KEYS)
@@ -351,6 +351,7 @@ class GroupProjection(unittest.TestCase):
         self.assertEqual(result["count"], 0)
         self.assertEqual(len(result["groups"]), 1)
         self.assertEqual(result["groups"][0]["items"], [])
+        self.assertEqual(result["groups"][0]["image_count"], 1)
         self.assertNotIn("inside-group", by_id(project_nodes(self.fixture())))
 
     def test_created_by_does_not_filter_groups_and_intersects_group_members(self):

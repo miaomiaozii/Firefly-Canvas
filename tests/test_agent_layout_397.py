@@ -210,13 +210,29 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(aligned["moved"], ["b", "c"])
         self.assertEqual([x["id"] for x in aligned["skipped"]], ["user", "legacy"])
         self.assertNotIn("hint", aligned)
-        self.assertNotIn("op_id", self.ok("align", {"node_ids": ids, "edge": "top"}))
+        align_args = {"node_ids": ids, "edge": "top"}
         args = {"node_ids": ids, "axis": "x"}
+        # #558 changes no-movement replies, but replays must remain free of writes and journal entries.
+        align_state = self.canvas(), self.operations()
+        replay = self.request("align", align_args)
+        self.assertEqual(replay["code"], "INVALID_ARGUMENT")
+        self.assertEqual(replay["details"]["skipped"], [
+            *({"id": i, "reason": "ALREADY_IN_POSITION"} for i in ids[:3]), *aligned["skipped"],
+        ])
+        self.assertNotIn("op_id", replay)
+        self.assertEqual((self.canvas(), self.operations()), align_state)
         self.ok("distribute", args)
         n = self.nodes()
         self.assertAlmostEqual(n["b"]["x"] - n["a"]["x"] - 316, n["c"]["x"] - n["b"]["x"] - 350)
         self.assertEqual((n["a"]["x"], n["c"]["x"], n["user"]["y"], n["legacy"]["y"]), (20, 1100, 60, 80))
-        self.assertNotIn("op_id", self.ok("distribute", args, mcp=True))
+        distribute_state = self.canvas(), self.operations()
+        replay = self.request("distribute", args, mcp=True)
+        self.assertEqual(replay["code"], "INVALID_ARGUMENT")
+        self.assertEqual(replay["details"]["skipped"], [
+            *({"id": i, "reason": "ALREADY_IN_POSITION"} for i in ids[:3]), *aligned["skipped"],
+        ])
+        self.assertNotIn("op_id", replay)
+        self.assertEqual((self.canvas(), self.operations()), distribute_state)
         self.ok("distribute", {**args, "gap": 0})
         n = self.nodes()
         self.assertEqual((n["b"]["x"], n["c"]["x"]), (336, 686))
@@ -244,7 +260,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(self.nodes(), before)
         self.assert_other_agent_hint(result, ["foreign-z", "foreign-a"])
 
-    def test_all_other_agent_layout_is_a_noop_without_confirmation_or_undo_step(self):
+    def test_all_other_agent_layout_is_rejected_without_confirmation_or_undo_step(self):
         ids = ["foreign-c", "foreign-a", "foreign-b"]
         self.write(*(self.card(identity, index * 420, index * 30, owner="other")
                      for index, identity in enumerate(ids)))
@@ -252,9 +268,10 @@ class LayoutTests(unittest.TestCase):
         events = self.confirmation()
         for tool, params, mcp in (("align", {"edge": "top"}, False), ("distribute", {"axis": "x"}, True)):
             with self.subTest(tool=tool):
-                result = self.ok(tool, {"node_ids": ids, **params}, mcp=mcp)
-                self.assertEqual(result["moved"], [])
-                self.assertEqual(result["skipped"], [{"id": identity, "reason": "OTHER_AGENT"} for identity in ids])
+                # #558: an unexecutable selection is an error, not a successful zero-write layout.
+                result = self.request(tool, {"node_ids": ids, **params}, mcp=mcp)
+                self.assertEqual(result["code"], "TOO_FEW_NODES")
+                self.assertEqual(result["details"]["skipped"], [{"id": identity, "reason": "OTHER_AGENT"} for identity in ids])
                 self.assertNotIn("op_id", result)
                 self.assertNotIn("touched_node_ids", result)
                 self.assertEqual(self.canvas(), before)
@@ -295,8 +312,16 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(events[0]['target_node_ids'], ['manual'])
         self.assertIn("manual", events[0]["message"])
         self.assertEqual(self.nodes(), {**before, "manual": {**before["manual"], "y": 50}})
-        replay = self.ok("align", args, mcp=True)
+        replay_state = self.canvas(), self.operations()
+        replay = self.request("align", args, mcp=True)
+        self.assertEqual(replay["code"], "INVALID_ARGUMENT")
+        self.assertEqual(replay["details"]["skipped"], [
+            {"id": "a", "reason": "ALREADY_IN_POSITION"},
+            {"id": "manual", "reason": "ALREADY_IN_POSITION"},
+            {"id": "other-card", "reason": "OTHER_AGENT"},
+        ])
         self.assertNotIn("op_id", replay)
+        self.assertEqual((self.canvas(), self.operations()), replay_state)
         self.assertEqual(len(events), 1)
         op, = self.operations()
         self.assertEqual((op["op_id"], op["tool"], op["agent_node_id"], op["turn_id"], op["args"], op["touched_node_ids"]),
@@ -308,7 +333,8 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(events[1]['target_node_ids'], ['a', 'manual'])
         self.assertEqual(self.nodes()[grouped["group_id"]]["items"], ["a", "manual"])
         self.assert_other_agent_hint(aligned, ["other-card"])
-        self.assertEqual(replay.get("hint"), aligned["hint"])
+        self.assert_other_agent_hint(replay, ["other-card"])
+        self.assertIn("无需重试", replay["hint"])
 
     def test_rejection_and_autonomous_named_only(self):
         self.write(self.card("a", 1, 30), self.card("user", 7, 20, owner=None),

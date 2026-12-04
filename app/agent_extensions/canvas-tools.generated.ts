@@ -58,7 +58,7 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
     },
     {
         name: "canvas.list_nodes",
-        description: "列出画布节点与组索引（含连边、创建来源和人工保护摘要）；可按 group_id 直接成员或 created_by 原创建来源筛选。fields 省略时返回 summary/prompt/refs/run 全部四块，[] 只返回 summary；summary 始终返回。大画布请传 limit 分页；按 query（字面量，不区分大小写）、type、status、starred 筛选，使用 next_cursor 继续；CURSOR_STALE 时从头读取。",
+        description: "列出画布节点与组索引（含连边、创建来源和人工保护摘要）；判断组是否为空必须同时检查 groups[].items 和 image_count；可按 group_id 直接成员或 created_by 原创建来源筛选。fields 省略时返回 summary/prompt/refs/run 全部四块，[] 只返回 summary；summary 始终返回。大画布请传 limit 分页；按 query（字面量，不区分大小写）、type、status、starred 筛选，使用 next_cursor 继续；CURSOR_STALE 时从头读取。",
         parameters: Type.Object({ group_id: Type.Optional(Type.String({description: "组框 ID，仅列出该组的直接成员（不递归）"})), created_by: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("user")], {description: "按原创建来源筛选，不按当前接管者筛选"})), fields: Type.Optional(Type.Array(Type.Union([Type.Literal("summary"), Type.Literal("prompt"), Type.Literal("refs"), Type.Literal("run")]), {description: "返回块：省略=全部；[]=仅 summary；summary 始终返回"})), query: Type.Optional(Type.String({maxLength: 200})), type: Type.Optional(Type.Union([Type.Literal("agent-task"), Type.Literal("local-edit"), Type.Literal("smart-agent"), Type.Literal("smart-conversation"), Type.Literal("smart-group"), Type.Literal("smart-image"), Type.Literal("smart-loop"), Type.Literal("smart-prompt")])), status: Type.Optional(Type.Union([Type.Literal("empty"), Type.Literal("running"), Type.Literal("failed"), Type.Literal("result")])), starred: Type.Optional(Type.Boolean()), limit: Type.Optional(Type.Integer({minimum: 1, maximum: 200})), cursor: Type.Optional(Type.String({minLength: 1})) }),
     },
     {
@@ -73,7 +73,7 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
     },
     {
         name: "canvas.get_node",
-        description: "获取单个节点详情",
+        description: "获取单个节点详情；用组框的 images[].asset_id 核对组图。判断组框是否为空须同时检查 canvas.list_nodes 的 items 和 image_count。",
         parameters: Type.Object({ node_id: Type.String() }),
     },
     {
@@ -98,7 +98,7 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
     },
     {
         name: "canvas.delete_node",
-        description: "删除节点（按档位确认；本轮自建且未被用户改动的节点可直接清理）。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        description: "删除节点（按档位确认；本轮自建且未被用户改动的节点可直接清理）。删除组框前同时检查 items 和 image_count，不能仅因没有成员就当成空组。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ node_id: Type.String() }),
     },
     {
@@ -128,7 +128,7 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
     },
     {
         name: "canvas.group_create",
-        description: "新建显式排版框；组员及其连线保持独立。同标题、同 Agent 的排版框复用（不增加成员）；不转换旧分组，不收已入组节点，不允许嵌套。anchor 默认 auto（画布右侧）；也可指定 right_of_selection 或 {x,y}。默认跳过受保护节点。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        description: "新建显式排版框；组员及其连线保持独立。同标题、同 Agent 的排版框复用（不增加成员）；不转换旧分组、不允许嵌套；未被接管或锁定的自有卡片若只在本 Agent 的会话框内，可移出该框并加入排版框，一次撤销。其他已有归属不自动解除。anchor 默认 auto（画布右侧）；也可指定 right_of_selection 或 {x,y}。默认跳过受保护节点。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ title: Type.String({minLength: 1, maxLength: 200}), node_ids: Type.Optional(Type.Array(Type.String({minLength: 1, maxLength: 500}), {maxItems: 500, uniqueItems: true})), plan_section: Type.Optional(Type.String({minLength: 1, maxLength: 200})), include_user_nodes: Type.Optional(Type.Boolean({description: "仅当用户明确点名 node_ids 中的用户节点时设为 true；只有无需确认档且本轮有相应的用户节点引用可免确认。"})), anchor: Type.Optional(Type.Union([Type.Object({ x: Type.Number({minimum: -10000000, maximum: 10000000}), y: Type.Number({minimum: -10000000, maximum: 10000000}) }, {additionalProperties: false}), Type.Union([Type.Literal("right_of_selection"), Type.Literal("auto")])])) }),
     },
     {
@@ -143,12 +143,12 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
     },
     {
         name: "canvas.align",
-        description: "将可移动卡片向首个可移动目标的指定边缘/中心对齐，默认跳过受保护节点；整组平移请用 arrange_groups。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        description: "将可移动卡片向首个可移动目标的指定边缘/中心对齐。仅属于本 Agent 自己会话框的未接管、未锁定自有卡片可移出后对齐；默认跳过受保护节点，整组平移请用 arrange_groups。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ node_ids: Type.Array(Type.String({minLength: 1, maxLength: 500}), {maxItems: 500, uniqueItems: true}), edge: Type.Union([Type.Literal("left"), Type.Literal("center_x"), Type.Literal("right"), Type.Literal("top"), Type.Literal("center_y"), Type.Literal("bottom")]), include_user_nodes: Type.Optional(Type.Boolean({description: "仅当用户明确点名 node_ids 中的用户节点时设为 true；只有无需确认档且本轮有相应的用户节点引用可免确认。"})) }),
     },
     {
         name: "canvas.distribute",
-        description: "沿指定轴在最外侧卡片之间等距分布（至少三张）；指定 gap 时从首张开始定距排列（至少两张）。默认跳过受保护节点。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        description: "沿指定轴在最外侧卡片之间等距分布（至少三张）；指定 gap 时从首张开始定距排列（至少两张）。仅属于本 Agent 自己会话框的未接管、未锁定自有卡片可移出后分布；默认跳过受保护节点。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ node_ids: Type.Array(Type.String({minLength: 1, maxLength: 500}), {maxItems: 500, uniqueItems: true}), axis: Type.Union([Type.Literal("x"), Type.Literal("y")]), gap: Type.Optional(Type.Number({minimum: 0, maximum: 10000000})), include_user_nodes: Type.Optional(Type.Boolean({description: "仅当用户明确点名 node_ids 中的用户节点时设为 true；只有无需确认档且本轮有相应的用户节点引用可免确认。"})) }),
     },
     {

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from app.constants import NODE_TYPE_AGENT
+from app.constants import NODE_TYPE_AGENT, NODE_TYPE_GROUP
 from app.services.agent_errors import agent_error, translate_detail
 from app.services.agent_ops_context import current_agent_ops_context
 
@@ -327,6 +327,17 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
         'canvas.delete_node', 'canvas.delete_edge', 'canvas.disconnect') else False
     if owned or (allow_automatic and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):
         return {'approved': True}
+    if tool == 'canvas.delete_node':
+        from app.services.agent_node_state import count_projected_group_images, project_group_member_ids
+
+        # Describe the same saved canvas the approval gate inspected (#558).
+        by_id = {row['id']: row for row in canvas.get('nodes', []) if row.get('id')}
+        target = by_id.get(params.get('node_id'))
+        if target and target.get('type') == NODE_TYPE_GROUP:
+            images = count_projected_group_images(target)
+            members = len(project_group_member_ids(target, by_id))
+            if images or members:
+                message += f'（内含 {images} 张图、{members} 个成员）'
     if layout_approval is not None:
         layout_approval.require_valid(canvas)
     if state:

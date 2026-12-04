@@ -13,6 +13,24 @@ _FRAME_KEYS = ("x", "y", "w", "h")
 _PAD = agent_frame.FRAME_PAD
 _HEADER = agent_frame.FRAME_HEADER
 _GAP = agent_frame.CELL_GAP
+_SKIP_HINTS = {
+    "USER_NODE": "请选择本 Agent 卡片；未入组的用户卡片仅在用户明确点名时才可用 include_user_nodes。组内受保护卡片请用户手动处理。",
+    "USER_TAKEN_OVER": "该卡片已由用户接管；请用户在画布上手动布局。",
+    "LOCKED_NODE": "请用户解锁该卡片后重新查看节点，或改选未锁定的卡片。",
+    "MULTIPLE_MEMBERSHIPS": "请用户先修正多重归属，再用 canvas.list_nodes 核对组员。",
+    "LEGACY_MEMBERSHIP": "旧式分组成员不会被自动移出；请用户先手动解组。",
+    "ALREADY_GROUPED": "保留现有排版框归属；使用 canvas.group_arrange 整理该框，或选择未入组的卡片。",
+    "UNAUTHORIZED_CHAT_FRAME": "只可从本 Agent 绑定且未受保护的会话框移出卡片；请选择其他目标或请用户手动处理。",
+    "LOCKED_CHAT_FRAME": "请用户解锁会话框后重新查看节点，或选择其他目标。",
+    "INVALID_MEMBERSHIP": "请用户检查框的尺寸、嵌套、重复或失效的成员 ID，再用 canvas.list_nodes 核对。",
+    "USE_ARRANGE_GROUPS": "排版框整体移动请用 canvas.arrange_groups；会话框和旧式分组请用户手动处理。",
+    "TOO_FEW_ELIGIBLE_NODES": "增加可移动卡片；分布也可指定 gap 以使用两个目标。",
+    "ALREADY_IN_POSITION": "该卡片已在目标位置，无需重试；若要改变排版，请更换目标、对齐边或间距。",
+    "INSUFFICIENT_SPACE": "请指定 gap 扩展分布范围，或选取跨度更大的目标。",
+    "OUTSIDE_FRAME_BOUNDS": "改用 canvas.group_arrange 在框内排布，或减少/调整目标。",
+    "OUTSIDE_CANVAS_BOUNDS": "缩小 gap 或调整目标坐标，确保所有卡片留在支持的画布范围内。",
+    "BATCH_BLOCKED_BY_BOUNDS": "先解决同批次其他移动的边界问题，再重新执行布局。",
+}
 
 
 def invalid(message, *, details=None):
@@ -133,8 +151,9 @@ def _geometry(node):
 
 
 def is_layout_frame(node):
+    # #558: refFrame is a reference marker, not a rendering mode.
     return (node.get("type") == NODE_TYPE_GROUP and node.get("layoutFrame") is True
-            and not node.get("chatFrame") and not node.get("refFrame"))
+            and not node.get("chatFrame"))
 
 
 def _valid_bounds(group):
@@ -158,9 +177,31 @@ class LayoutPlan:
     def skip(self, identity, reason):
         self.result["skipped"].append({"id": identity, "reason": reason})
 
+    def other_agent_hint(self):
+        ids = [item["id"] for item in self.result["skipped"] if item["reason"] == "OTHER_AGENT"]
+        if not ids:
+            return ""
+        return (f"以下节点属于其他 Agent，本次批量布局已跳过（OTHER_AGENT）：{json.dumps(ids, ensure_ascii=False)}。"
+                "请用户在画布上手动对齐；或者仅在用户明确点名具体节点并给出目标坐标时，"
+                "才对这些节点调用 canvas.update_node，每个节点须单独获得用户审批。"
+                "不要自行逐个改坐标来绕过。")
+
+    def skipped_error(self, status, code, message, ids, **details):
+        skips = {entry["id"]: entry for entry in self.result["skipped"]}
+        skipped = [skips[i] for i in ids if i in skips]
+        reasons = dict.fromkeys(entry["reason"] for entry in skipped)
+        hint = " ".join(self.other_agent_hint() if reason == "OTHER_AGENT" else f"{reason}：{_SKIP_HINTS[reason]}"
+                        for reason in reasons)
+        return agent_error(status, code, message, hint or _SKIP_HINTS["TOO_FEW_ELIGIBLE_NODES"],
+                           details={"skipped": skipped, **details})
+
+    @staticmethod
+    def exceeds_bounds(node):
+        return any(type(node.get(k)) in (int, float) and not -_LIMIT <= node[k] <= _LIMIT for k in _FRAME_KEYS)
+
     def upsert(self, before, after):
         if before != after:
-            if any(k in after and type(after[k]) in (int, float) and not -_LIMIT <= after[k] <= _LIMIT for k in _FRAME_KEYS):
+            if self.exceeds_bounds(after):
                 raise invalid("Layout would exceed the supported canvas bounds")
             self.mutations.append({"op": "upsert_node", "node": after})
 
@@ -221,6 +262,7 @@ class LayoutPlanner:
                     if isinstance(member, str):
                         self.memberships.setdefault(member, set()).add(group["id"])
         self.plan = LayoutPlan()
+        self.detachable_chat_members = set()
 
     def node(self, identity, *, group=False):
         node = self.nodes.get(identity)
@@ -252,6 +294,65 @@ class LayoutPlanner:
             return None
         return [self.nodes[i] for i in ids]
 
+    def chat_transfer_refusal(self, node, frame):
+        if node.get("createdBy") == "agent" and node.get("agentNodeId") not in (None, "", self.owner):
+            return "OTHER_AGENT"
+        if node.get("locked"):
+            return "LOCKED_NODE"
+        if not owned(node, self.owner):
+            return ("USER_TAKEN_OVER" if node.get("createdBy") == "agent" and node.get("agentNodeId") == self.owner
+                    else "USER_NODE")
+        # A chat marker alone grants no authority to rewrite a group's membership (#558).
+        actor = self.nodes.get(self.owner, {})
+        if (frame.get("chatFrame") is not True or frame["id"] != actor.get("chatFrameId") or
+                frame.get("chatFrameFor") not in (None, "", self.owner)):
+            return "UNAUTHORIZED_CHAT_FRAME"
+        if frame.get("locked"):
+            return "LOCKED_CHAT_FRAME"
+        if not owned(frame, self.owner):
+            return "UNAUTHORIZED_CHAT_FRAME"
+        if self.members(frame) is None:
+            return "INVALID_MEMBERSHIP"
+        return None
+
+    def layout_candidate(self, node, *, named, regroup=False):
+        identity = node["id"]
+        parents = self.memberships.get(identity, ())
+        if len(parents) > 1:
+            reason = "MULTIPLE_MEMBERSHIPS"
+        elif node.get("smartGroupMember"):
+            reason = "LEGACY_MEMBERSHIP"
+        elif parents:
+            parent = self.nodes[next(iter(parents))]
+            if parent.get("chatFrame"):
+                reason = self.chat_transfer_refusal(node, parent)
+                if reason is None:
+                    self.detachable_chat_members.add(identity)
+                    return True
+            elif not is_layout_frame(parent):
+                reason = "LEGACY_MEMBERSHIP"
+            elif self.members(parent) is None:
+                reason = "INVALID_MEMBERSHIP"
+            elif regroup:
+                reason = "ALREADY_GROUPED"
+            else:
+                reason = None
+        else:
+            reason = None
+        if reason is None and node.get("locked"):
+            reason = "LOCKED_NODE"
+        if reason is not None:
+            self.plan.skip(identity, reason)
+            return False
+        return self.eligible(node, named)
+
+    def detach_chat_members(self, ids):
+        detached = self.detachable_chat_members.intersection(ids)
+        if detached:
+            # The existing CAS/journal sees one frame upsert alongside the card mutations.
+            frame = self.nodes[self.nodes[self.owner]["chatFrameId"]]
+            self.plan.upsert(frame, {**frame, "items": [i for i in frame["items"] if i not in detached]})
+
     def create(self, args, identity, now):
         title = args["title"].strip()
         ids = args.get("node_ids", [])
@@ -272,14 +373,11 @@ class LayoutPlanner:
             i = node["id"]
             if node.get("type") == NODE_TYPE_GROUP:
                 raise invalid("Nested layout groups are not supported", details={"group_id": i})
-            if i in self.memberships or node.get("smartGroupMember"):
-                self.plan.skip(i, "ALREADY_GROUPED")
-            elif self.eligible(node, args.get("include_user_nodes", False)):
+            if self.layout_candidate(node, named=args.get("include_user_nodes", False), regroup=True):
                 cards.append(node)
         if not cards and self.plan.result["skipped"]:
-            raise agent_error(403, "NOT_ALLOWED_ON_USER_NODE", "None of the requested nodes can join this layout frame",
-                              "请选择尚未入组的本 Agent 卡片，或对用户明确点名的卡片使用 include_user_nodes；不会从旧组或会话框移出卡片。",
-                              details={"skipped": self.plan.result["skipped"]})
+            raise self.plan.skipped_error(403, "NOT_ALLOWED_ON_USER_NODE",
+                                          "None of the requested nodes can join this layout frame", ids)
         anchor = args.get("anchor", "auto")
         if isinstance(anchor, dict):
             x, y = anchor["x"], anchor["y"]
@@ -296,6 +394,7 @@ class LayoutPlanner:
             self.plan.move(node, px, py)
             if not owned(node, self.owner):
                 self.plan.require_confirmation(node, px, py)
+        self.detach_chat_members(group["items"])
         self.fit(group, boxes)
         self.plan.upsert(None, group)
         self.plan.result.update(group_id=identity, reused=False, **_geometry(group))
@@ -377,35 +476,26 @@ class LayoutPlanner:
                 y += group["h"] + gap
 
     def align_or_distribute(self, tool, args):
+        ids = args["node_ids"]
         cards = []
-        for identity in args["node_ids"]:
+        for identity in ids:
             node = self.node(identity)
-            parents = self.memberships.get(identity, ())
             if node.get("type") == NODE_TYPE_GROUP:
                 self.plan.skip(identity, "USE_ARRANGE_GROUPS")
-            elif (node.get("smartGroupMember") or len(parents) > 1 or
-                  any(not is_layout_frame(self.nodes[p]) or self.members(self.nodes[p]) is None for p in parents)):
-                self.plan.skip(identity, "LEGACY_OR_SHARED_MEMBERSHIP")
-            elif self.eligible(node, args.get("include_user_nodes", False)):
+            elif self.layout_candidate(node, named=args.get("include_user_nodes", False)):
                 cards.append(node)
         minimum = 3 if tool == "canvas.distribute" and "gap" not in args else 2
-        if len(args["node_ids"]) < minimum:
-            raise agent_error(400, "TOO_FEW_NODES", f"At least {minimum} distinct nodes are required",
-                              "增加目标节点，或为 distribute 指定 gap。")
-        other_agent_ids = [item["id"] for item in self.plan.result["skipped"] if item["reason"] == "OTHER_AGENT"]
-        if other_agent_ids:
-            ids = json.dumps(other_agent_ids, ensure_ascii=False)
-            self.plan.result["hint"] = (
-                f"以下节点属于其他 Agent，本次批量布局已跳过（OTHER_AGENT）：{ids}。"
-                "请用户在画布上手动对齐；或者仅在用户明确点名具体节点并给出目标坐标时，"
-                "才对这些节点调用 canvas.update_node，每个节点须单独获得用户审批。"
-                "不要自行逐个改坐标来绕过。"
-            )
         if len(cards) < minimum:
-            return
+            for node in cards:
+                self.plan.skip(node["id"], "TOO_FEW_ELIGIBLE_NODES")
+            required = "distinct" if len(ids) < minimum else "eligible"
+            raise self.plan.skipped_error(400, "TOO_FEW_NODES", f"At least {minimum} {required} nodes are required", ids)
+        if hint := self.plan.other_agent_hint():
+            self.plan.result["hint"] = hint
 
         def visible_size(node):
-            return _size(node, bool(self.memberships.get(node["id"])))
+            identity = node["id"]
+            return _size(node, identity in self.memberships and identity not in self.detachable_chat_members)
 
         if tool == "canvas.align":
             edge = args["edge"]
@@ -422,22 +512,58 @@ class LayoutPlanner:
             if gap is None:
                 gap = (_pos(cards[-1])[axis] - start - sum(sizes[:-1])) / (len(cards) - 1)
                 if gap < -1e-7:
-                    raise invalid("Not enough space for non-overlapping equal gaps; specify gap to extend the span")
+                    for node in cards:
+                        self.plan.skip(node["id"], "INSUFFICIENT_SPACE")
+                    raise self.plan.skipped_error(400, "INVALID_ARGUMENT",
+                                                  "Not enough space for non-overlapping equal gaps", ids)
                 gap = max(0, gap)
             positions = [start + sum(sizes[:i]) + i * gap for i in range(len(cards))]
+        self.apply_layout_positions(ids, cards, axis, positions, visible_size)
+
+    def apply_layout_positions(self, ids, cards, axis, positions, visible_size):
+        moves = []
+        unchanged = []
+        refused = False
+        blocked_groups = []
         for node, coordinate in zip(cards, positions):
+            identity = node["id"]
             pos = list(_pos(node))
             if abs(pos[axis] - coordinate) < 1e-7:
+                unchanged.append(identity)
                 continue
             pos[axis] = coordinate
-            for group_id in self.memberships.get(node["id"], ()):
-                group = self.nodes[group_id]
-                x, y = _pos(group)
+            if self.plan.exceeds_bounds({**node, "x": pos[0], "y": pos[1]}):
+                self.plan.skip(identity, "OUTSIDE_CANVAS_BOUNDS")
+                refused = True
+                continue
+            parents = self.memberships.get(identity)
+            if parents and identity not in self.detachable_chat_members:
+                parent = self.nodes[next(iter(parents))]
+                x, y = _pos(parent)
                 w, h = visible_size(node)
-                if not (x <= pos[0] <= x + group["w"] - w and y + _HEADER <= pos[1] <= y + group["h"] - h):
-                    raise _group_error(group_id, "Requested move would leave saved frame bounds",
-                                       "改用 canvas.group_arrange 在框内排布，或减少/调整目标。")
+                if not (x <= pos[0] <= x + parent["w"] - w and y + _HEADER <= pos[1] <= y + parent["h"] - h):
+                    self.plan.skip(identity, "OUTSIDE_FRAME_BOUNDS")
+                    blocked_groups.append(parent["id"])
+                    refused = True
+                    continue
+            moves.append((node, pos))
+        # #558 reports a computed no-op separately from an ineligible selection or a refused move.
+        if refused or not moves:
+            for identity in unchanged:
+                self.plan.skip(identity, "ALREADY_IN_POSITION")
+            if not refused:
+                raise self.plan.skipped_error(400, "INVALID_ARGUMENT", "Eligible nodes are already in position", ids)
+            # Keep the existing batch fence: a failed bounds check must not partially apply a layout.
+            for node, _ in moves:
+                self.plan.skip(node["id"], "BATCH_BLOCKED_BY_BOUNDS")
+            details = {"group_id": blocked_groups[0]} if blocked_groups else {}
+            message = ("Requested move would leave saved frame bounds" if blocked_groups
+                       else "Layout would exceed the supported canvas bounds")
+            raise self.plan.skipped_error(400, "INVALID_ARGUMENT", message, ids, **details)
+        for node, pos in moves:
             self.plan.move(node, *pos, confirm=not owned(node, self.owner))
+        # Merely anchoring a layout does not change the anchor's membership.
+        self.detach_chat_members(self.plan.result["moved"])
 
 
 def make_plan(canvas, tool, args, owner, identity, now):

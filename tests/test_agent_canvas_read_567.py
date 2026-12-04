@@ -28,14 +28,14 @@ def test_legacy_projection_preserves_b2b7598_json_and_group_shape():
         node_567("n", "smart-prompt", text="Saved text", generationState="ready", x=4),
         connections=[{"from": "src", "to": "n"}],
     )
-    # This snapshot pins the pre-pagination key order and pre-#558 group shape.
+    # Keep the pre-pagination key order, including the #558 addition after the legacy group fields.
     expected = (
         b'{"nodes":[{"id":"n","type":"smart-prompt","title":"Saved text","x":4,"y":0,"w":null,"h":null,'
         b'"group_id":"g","createdBy":"user","agentNodeId":null,"userTouchedAt":null,"promptEditedByUser":false,'
         b'"agentStatus":null,"lastFailure":null,"incoming":["src"],"outgoing":[],"status":"ready",'
         b'"prompt_preview":"Saved text"}],"count":1,"groups":[{"id":"g","type":"smart-group","title":"Frame",'
         b'"x":0,"y":0,"w":null,"h":null,"items":["n"],"createdBy":"user","agentNodeId":null,"refFrame":false,'
-        b'"chatFrame":false,"layoutFrame":true}]}'
+        b'"chatFrame":false,"layoutFrame":true,"image_count":0}]}'
     )
     kwargs = {"group_id": "g", "created_by": "user", "fields": ["prompt"]}
     old = project_nodes(fixture, **kwargs)

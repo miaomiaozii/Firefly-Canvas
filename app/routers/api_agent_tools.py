@@ -649,7 +649,9 @@ def _creation_context(request: Request, agent_node_id="") -> str:
 @router.get("/nodes/{node_id}")
 async def get_node(project_id: str, node_id: str, x_agent_project: str = Header(default="")):
     """Get detailed information about a specific node."""
-    return _find_node(project_id, node_id)
+    from app.services.agent_node_state import project_group_node_detail
+
+    return project_group_node_detail(_find_node(project_id, node_id))
 
 
 @resumable

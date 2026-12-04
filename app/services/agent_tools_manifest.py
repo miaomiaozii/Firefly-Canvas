@@ -129,11 +129,11 @@ _CREATE_SCHEMA = _exclusive_schemas(
 )
 
 _LAYOUT_DESCRIPTIONS = {
-    "canvas.group_create": "新建显式排版框；组员及其连线保持独立。同标题、同 Agent 的排版框复用（不增加成员）；不转换旧分组，不收已入组节点，不允许嵌套。anchor 默认 auto（画布右侧）；也可指定 right_of_selection 或 {x,y}。默认跳过受保护节点。",
+    "canvas.group_create": "新建显式排版框；组员及其连线保持独立。同标题、同 Agent 的排版框复用（不增加成员）；不转换旧分组、不允许嵌套；未被接管或锁定的自有卡片若只在本 Agent 的会话框内，可移出该框并加入排版框，一次撤销。其他已有归属不自动解除。anchor 默认 auto（画布右侧）；也可指定 right_of_selection 或 {x,y}。默认跳过受保护节点。",
     "canvas.group_arrange": "按 grid（最多三列）、row 或 column 排列新建排版框的自有组员。sort_by 默认 current（先上后下、先左后右）；受保护组员原地保留，旧分组和会话框不支持。",
     "canvas.arrange_groups": "按传入顺序并排或竖排显式排版框；成员随框平移。跳过旧框、受保护框及含受保护成员的框。",
-    "canvas.align": "将可移动卡片向首个可移动目标的指定边缘/中心对齐，默认跳过受保护节点；整组平移请用 arrange_groups。",
-    "canvas.distribute": "沿指定轴在最外侧卡片之间等距分布（至少三张）；指定 gap 时从首张开始定距排列（至少两张）。默认跳过受保护节点。",
+    "canvas.align": "将可移动卡片向首个可移动目标的指定边缘/中心对齐。仅属于本 Agent 自己会话框的未接管、未锁定自有卡片可移出后对齐；默认跳过受保护节点，整组平移请用 arrange_groups。",
+    "canvas.distribute": "沿指定轴在最外侧卡片之间等距分布（至少三张）；指定 gap 时从首张开始定距排列（至少两张）。仅属于本 Agent 自己会话框的未接管、未锁定自有卡片可移出后分布；默认跳过受保护节点。",
 }
 
 UPDATABLE_NODE_FIELDS = frozenset({
@@ -224,7 +224,7 @@ TOOLS = [
         task_ids={"type": "array", "items": _PLAN_ID, "maxItems": 200, "uniqueItems": True})},
     {"name": "ops.list", "description": "列出当前项目的 Agent 操作日志，可按 turn_id 筛选；外部 MCP 的 turn_id 不得复用，未提供轮次时只可逐条撤销。", "inputSchema": {"type": "object", "properties": {"turn_id": {"type": "string", "minLength": 1}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}, "required": [], "additionalProperties": False}},
     {"name": "ops.undo", "description": "按 op_id 或 turn_id 撤销（恰好提供一个）；外部 MCP 的 turn_id 不得复用，未提供轮次时不支持按轮撤销。", "inputSchema": {"type": "object", "properties": {"op_id": {"type": "string", "minLength": 1}, "turn_id": {"type": "string", "minLength": 1}}, "required": [], "additionalProperties": False}},
-    {"name": "canvas.list_nodes", "description": "列出画布节点与组索引（含连边、创建来源和人工保护摘要）；可按 group_id 直接成员或 created_by 原创建来源筛选。fields 省略时返回 summary/prompt/refs/run 全部四块，[] 只返回 summary；summary 始终返回。大画布请传 limit 分页；按 query（字面量，不区分大小写）、type、status、starred 筛选，使用 next_cursor 继续；CURSOR_STALE 时从头读取。", "inputSchema": {"type": "object", "properties": {
+    {"name": "canvas.list_nodes", "description": "列出画布节点与组索引（含连边、创建来源和人工保护摘要）；判断组是否为空必须同时检查 groups[].items 和 image_count；可按 group_id 直接成员或 created_by 原创建来源筛选。fields 省略时返回 summary/prompt/refs/run 全部四块，[] 只返回 summary；summary 始终返回。大画布请传 limit 分页；按 query（字面量，不区分大小写）、type、status、starred 筛选，使用 next_cursor 继续；CURSOR_STALE 时从头读取。", "inputSchema": {"type": "object", "properties": {
         "group_id": {"type": "string", "description": "组框 ID，仅列出该组的直接成员（不递归）"},
         "created_by": {"type": "string", "enum": ["agent", "user"], "description": "按原创建来源筛选，不按当前接管者筛选"},
         "fields": {"type": "array", "items": {"type": "string", "enum": ["summary", "prompt", "refs", "run"]}, "description": "返回块：省略=全部；[]=仅 summary；summary 始终返回"},
@@ -242,7 +242,7 @@ TOOLS = [
                                   library_id={"type": "string", "maxLength": 200},
                                   limit={"type": "integer", "minimum": 1, "maximum": 50},
                                   cursor={"type": "string", "minLength": 1}, id={"type": "string", "minLength": 1, "maxLength": 200})},
-    {"name": "canvas.get_node", "description": "获取单个节点详情", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
+    {"name": "canvas.get_node", "description": "获取单个节点详情；用组框的 images[].asset_id 核对组图。判断组框是否为空须同时检查 canvas.list_nodes 的 items 和 image_count。", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     {"name": "canvas.create_node", "description": "建立单个节点，或用 nodes 一次建立 1–50 个节点（与顶层 type 二选一）。可设尺寸、生图设置、参考图和组框；组内按服务端布局放置，其他节点沿用 x/y 或自动落位。节点 ID 由服务端分配。批内 key 只用于本次引用尚无媒体的节点，建立普通输入连线；真实参考图可指定角色和启用状态。一次提交、一次撤销，不触发生成；写入受保护组框须确认。", "inputSchema": _CREATE_SCHEMA},
     # Public schema stays flat; legacy MCP `updates` compatibility must still use the same whitelist.
     {"name": "canvas.update_node", "description": "更新单个节点属性并返回 prev；多个节点用 canvas.update_nodes。未被人工接管或锁定的自有节点可直接修改，其他节点须逐次确认，autonomous 也不豁免；批准绑定当时内容和本次 patch，runSettings 只合并指定的生图字段", "inputSchema": {
@@ -251,7 +251,7 @@ TOOLS = [
     }},
     {"name": "canvas.update_nodes", "description": "一次修改 1–200 个节点，提供 updates 或 group_id + patch（二选一，仅组框直接成员）。不得重复节点或传空补丁；全部校验后一次提交，逐项返回 prev，可一次撤销。只要涉及受保护节点或正文/提示词实际改动，整批只确认一次，所有档位均不豁免；任一目标变化时旧批准失效。不触发生成。", "inputSchema": _UPDATE_BATCH_SCHEMA},
     {"name": "canvas.duplicate", "description": "复制 1–100 个指定节点或一个组框（二选一）。默认放在右侧，只新建，整批可一次撤销；保留组内和外部输入连线，不复制到外部目标的连线。可替换当前项目参考资源或字面量提示词；仅 with_results:true 带图，不带星标。不会复制生成收据或触发生成。", "inputSchema": _DUPLICATE_SCHEMA},
-    {"name": "canvas.delete_node", "description": "删除节点（按档位确认；本轮自建且未被用户改动的节点可直接清理）", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
+    {"name": "canvas.delete_node", "description": "删除节点（按档位确认；本轮自建且未被用户改动的节点可直接清理）。删除组框前同时检查 items 和 image_count，不能仅因没有成员就当成空组。", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     # #356 D12：connect 统一平铺 from_node/to_node/kind；旧 edge 对象 handler 兼容一版。
     {"name": "canvas.connect", "description": "创建节点连线（平铺 from_node/to_node，kind 可选缺省 flow；连线 id 服务端铸造。旧 edge 对象参数已弃用，下个版本移除）", "inputSchema": {"type": "object", "properties": {
         "from_node": {"type": "string", "description": "起点节点 id"},

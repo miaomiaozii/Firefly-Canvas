@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+from collections.abc import Collection, Iterator
 from typing import Any
 
 from app.constants import (
@@ -178,6 +179,30 @@ def _asset_id(value: Any) -> str | None:
         return None
     value = value.strip()
     return value if _ASSET_ID.fullmatch(value) else None
+
+
+def _project_group_image_occurrences(group: dict) -> Iterator[str | None]:
+    for image in _list(group.get("images")):
+        if not isinstance(image, dict):
+            continue
+        asset_id = _asset_id(image.get("asset_id"))
+        # A legacy URL-only image makes the group nonempty, but has no ID to disclose.
+        if asset_id is not None or _nonempty_string(image.get("url")):
+            yield asset_id
+
+
+def count_projected_group_images(group: dict) -> int:
+    """Count direct saved image occurrences, not distinct assets or member-node images."""
+    return sum(1 for _ in _project_group_image_occurrences(group))
+
+
+def project_group_node_detail(node: dict) -> dict:
+    """Disclose only asset IDs from group images without adding an absent field (#558)."""
+    if node.get("type") != NODE_TYPE_GROUP or "images" not in node:
+        return node
+    return {**node, "images": [
+        {"asset_id": asset_id} for asset_id in _project_group_image_occurrences(node) if asset_id is not None
+    ]}
 
 
 def _project_refs(node: dict, edges) -> list[dict]:
@@ -369,10 +394,23 @@ def _cursor_context(canvas: dict, project_id: Any, binding: dict) -> tuple[dict,
     return {**binding, "project_id": project}, revision
 
 
+def project_group_member_ids(group: dict, existing_ids: Collection[str]) -> list[str]:
+    """Retain unique direct members, even if another group is their canonical parent."""
+    group_id = _nonempty_string(group.get("id"))
+    members = []
+    seen = set()
+    for item in _list(group.get("items")):
+        item_id = _nonempty_string(item)
+        if item_id is not None and item_id != group_id and item_id in existing_ids and item_id not in seen:
+            seen.add(item_id)
+            members.append(item_id)
+    return members
+
+
 def project_nodes(
     canvas: dict, *, group_id=None, fields=None, created_by=None, read_options=None, project_id=None,
 ) -> dict:
-    """Project saved nodes without modifying the canvas or changing legacy rows.
+    """Project saved nodes and direct group contents without modifying the canvas.
 
     ``fields=None`` returns all blocks, [] only summary; summary is always
     present. Optional None values mean omitted (explicit null is a transport
@@ -442,18 +480,9 @@ def project_nodes(
     parent = {}
     members = {}
     for current_id, group in group_nodes.items():
-        items = []
-        seen = set()
-        for item in _list(group.get("items")):
-            item_id = _nonempty_string(item)
-            if item_id is None or item_id == current_id or item_id not in by_id or item_id in seen:
-                continue
-            seen.add(item_id)
-            items.append(item_id)
+        members[current_id] = project_group_member_ids(group, by_id)
+        for item_id in members[current_id]:
             parent.setdefault(item_id, current_id)
-        # Retain valid stored direct members in the group directory, even when
-        # another group is the canonical parent of a multiply-contained node.
-        members[current_id] = items
 
     incoming = defaultdict(list)
     outgoing = defaultdict(list)
@@ -520,8 +549,8 @@ def project_nodes(
             "agentNodeId": ownership["agentNodeId"],
             "refFrame": group.get("refFrame") is True,
             "chatFrame": group.get("chatFrame") is True,
-            **({"layoutFrame": True} if group.get("layoutFrame") is True
-               and not group.get("chatFrame") and not group.get("refFrame") else {}),
+            **({"layoutFrame": True} if group.get("layoutFrame") is True and not group.get("chatFrame") else {}),
+            "image_count": count_projected_group_images(group),
         })
     result = {"nodes": summaries, "count": len(summaries), "groups": groups}
     if options:
