@@ -3370,6 +3370,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if prior is None:
                 prior = copy.deepcopy(history)
                 records.append(prior)
+            # Later slots can contribute sending-copy reports without changing the download owner.
+            for key in ("reference_preparation", "reference_note"):
+                if key in history:
+                    prior[key] = copy.deepcopy(history[key])
             prior.update(status="generated_pending_download", download=copy.deepcopy(download),
                          download_generation=generation)
             prior.update(detached)

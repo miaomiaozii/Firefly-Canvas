@@ -1,6 +1,7 @@
 # misc domain — extracted from app/services.py (W1d)
 from ._base import *  # noqa: F401,F403
 import app.services as _svc  # noqa: E402
+from .multipart_edit_budget import multipart_edit_budget_scope
 from .generation import (Image429RetryBudget, open_reference_preparation as _open_reference_preparation,
                          snapshot_reference_preparation as _snapshot_reference_preparation)
 from .image_request_budget import report_note as _report_note
@@ -202,7 +203,8 @@ async def build_online_image_result(payload: OnlineImageRequest, *, canvas_selec
     try:
         # #493 §4.4：gather 子任务里 ContextVar 写入传不回父任务，先开共享 box；报告随生成记录落盘。
         _open_reference_preparation()
-        generated = await asyncio.gather(*(generate_one() for _ in range(count)))
+        with multipart_edit_budget_scope():
+            generated = await asyncio.gather(*(generate_one() for _ in range(count)))
     except httpx.HTTPStatusError as exc:
         log_net_error(f"生图 HTTP状态错误 provider={provider.get('id')} model={model} size={request_size}", exc)
         text = exc.response.text or ''
@@ -222,10 +224,11 @@ async def build_online_image_result(payload: OnlineImageRequest, *, canvas_selec
     result = {'prompt': payload.prompt, 'images': local_urls, 'image_items': local_items, 'timestamp': time.time(), 'type': 'online', 'model': model, 'provider_id': provider['id'], 'provider_name': provider.get('name') or provider['id'], 'task_id': extract_task_id(raw) if isinstance(raw, dict) else None, 'request_id': raw.get('id') if isinstance(raw, dict) else None, 'params': {'provider_id': provider['id'], 'model': model, 'size': request_size, 'requested_size': payload.size, 'quality': payload.quality, 'n': count, 'reference_images': refs}, 'raw_usage': raw.get('usage') if isinstance(raw, dict) else None}
     _prep_report = _snapshot_reference_preparation()
     attach_reference_preparation(result['image_items'], _prep_report)
-    if _prep_report and _prep_report.get('changed'):
+    if _prep_report and (_prep_report.get('changed') or
+                         (_prep_report.get('transport') == 'multipart' and _prep_report.get('rejected_body_bytes'))):
         # #493 §4.4：历史和画布共用一份文案，避免两处实现压缩阶梯语义。
         result['reference_preparation'] = _prep_report
-        result['reference_note'] = _report_note(_prep_report)
+        result['reference_note'] = _report_note(_prep_report.get('references'))
     _svc.save_to_history(result)
     if GLOBAL_LOOP:
         asyncio.run_coroutine_threadsafe(_svc._main('manager').broadcast_new_image(result), GLOBAL_LOOP)

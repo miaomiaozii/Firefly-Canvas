@@ -1,5 +1,6 @@
 # generation domain — extracted from app/services.py (W1d)
 import sys
+from contextlib import ExitStack
 import time
 import threading  # noqa: E402
 import random  # noqa: E402
@@ -18,7 +19,9 @@ from .media import generation_reference_to_data_url as _generation_reference_to_
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
 from .image_transport import create_image_transport_client as _create_image_transport_client, image_response_json as _image_response_json, record_image_decode as _record_image_decode, _record_current_image_decode, _image_upload_retry_scope, image_upload_progress as _image_upload_progress
+from .multipart_edit_budget import MultipartReference, multipart_edit_budget, multipart_edit_budget_scope
 from .image_request_budget import (PreparedReference as _BudgetPreparedReference, lookup_known_body_limit as _lookup_known_body_limit,
+                                   lookup_known_edit_file_limit as _lookup_known_edit_file_limit,
                                    prepare_budgeted_request as _prepare_budgeted_request, reference_projection as _reference_projection,
                                    temporary_413_target as _temporary_413_target)
 
@@ -2238,6 +2241,30 @@ class _ProgressUpload:
         return getattr(self._stream, name)
 
 
+def _tracked_edit_uploads(files, report_progress):
+    sizes = [len(content) if isinstance(content, bytes) else os.fstat(content.fileno()).st_size
+             for _, (_, content, _) in files]
+    total = sum(sizes)
+    positions = [0] * len(files)
+    last_reported = -1
+
+    def report_upload(index, position):
+        nonlocal last_reported
+        positions[index] = max(positions[index], int(position or 0))
+        uploaded = min(total, sum(positions))
+        if uploaded == total or uploaded - last_reported >= 256 * 1024:
+            last_reported = uploaded
+            report_progress('uploading', bytes_done=uploaded, bytes_total=total)
+        if total > 0 and uploaded >= total:
+            report_progress('provider_generating')
+
+    if total:
+        report_progress('uploading', bytes_done=0, bytes_total=total)
+    return [(field, (filename, _ProgressUpload(BytesIO(content) if isinstance(content, bytes) else content,
+                                              sizes[index], lambda position, index=index: report_upload(index, position)), mime))
+            for index, (field, (filename, content, mime)) in enumerate(files)]
+
+
 def _provider_diagnostic_sensitive_values(prompt, provider_id, preserve_model=False):
     values = [str(prompt or '')]
     # #381：日志标签不再拿 'comfly' 充数——没指定就是没指定，写个假名字会让事后排查认错平台。
@@ -2868,27 +2895,29 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     request_timeout = httpx.Timeout(connect=20.0, read=AI_REQUEST_TIMEOUT, write=120.0, pool=20.0) if is_gpt2 or is_apimart or image_request_mode in {'openai-json', 'openai-video-proxy', 'openai-responses', 'fal'} else AI_REQUEST_TIMEOUT
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=request_timeout, target_url=(gen_url, edit_url, base_url), direct=load_upstream_direct()) as client:
         response = None
+        contradictory_edit = False
 
-        async def post_openai_edits(edit_files=None):
+        async def post_openai_edits(edit_files):
             data = {'model': model, 'prompt': prompt}
             if is_comfly_provider:
                 data['response_format'] = 'url'
             data.update(wire['fields'])
+            headers = _svc._main('api_headers')(json_body=False, provider=provider, model=model)
             if not callable(progress_callback):
-                return await client.post(
-                    edit_url,
-                    headers=_svc._main('api_headers')(json_body=False, provider=provider, model=model),
-                    data=data,
-                    files=edit_files if edit_files is not None else {},
-                )
-            request = client.build_request('POST', edit_url, headers=_svc._main('api_headers')(json_body=False, provider=provider, model=model), data=data, files=edit_files if edit_files is not None else {})
+                # HTTPX computes multipart length without reading the files. Its generated boundaries have fixed length.
+                length = httpx.Request('POST', edit_url, headers=headers, data=data, files=edit_files).headers['content-length']
+                return await client.post(edit_url, headers=headers, data=data, files=edit_files), int(length)
+            request = client.build_request('POST', edit_url, headers=headers, data=data, files=edit_files)
+            request_headers = getattr(request, 'headers', None)
+            if request_headers is None:
+                request_headers = httpx.Request('POST', edit_url, headers=headers, data=data, files=edit_files).headers
             response = await client.send(request, stream=True)
             total_header = str(response.headers.get('content-length') or '').strip()
             response_total = int(total_header) if total_header.isdigit() else 0
             report_progress('receiving', bytes_done=0, bytes_total=response_total)
             content = await response.aread()
             report_progress('receiving', bytes_done=len(content), bytes_total=response_total or len(content))
-            return response
+            return response, int(request_headers['content-length'])
         if image_request_mode == 'fal':
             # 支持 comfly /fal/ 前缀。body 参数由服务商 fal_request.params 决定，不下发 model/size/quality。
             fal_spec = fal_request_spec(provider, model)
@@ -3014,84 +3043,75 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             body = {'model': model, 'prompt': prompt, **wire['fields']}
             response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         elif image_refs:
-            files = []
-            opened = []
-            edit_failed_status = None
-            edit_failed_text = ''
-            try:
+            limit = _lookup_known_edit_file_limit(edit_url)
+
+            def load_edit_files():
+                refs = []
                 for index, ref in enumerate(image_refs, start=1):
                     path = _svc._main('output_file_from_url')(_generation_reference_value(ref))
                     if not path:
                         _raise_unavailable_image_reference(index)
                     try:
-                        if inline_base64:
-                            upload = await asyncio.to_thread(_openai_edit_reference_upload, path, True)
-                        else:
-                            fh = open(path, 'rb')
-                            opened.append(fh)
-                            upload = (os.path.basename(path), fh, content_type_for_path(path))
+                        optimized = _openai_edit_reference_upload(path, True) if inline_base64 and limit is None else None
+                        refs.append(MultipartReference(index - 1, Path(path), content_type_for_path(path),
+                                                       optimized=optimized))
                     except OSError:
                         _raise_unavailable_image_reference(index)
-                    files.append(('image', upload))
+                mask = None
                 if mask_refs:
-                    mask_path = _svc._main('output_file_from_url')(mask_refs[0].get('url', ''))
-                    if mask_path:
-                        fh = open(mask_path, 'rb')
-                        opened.append(fh)
-                        files.append(('mask', (os.path.basename(mask_path), fh, content_type_for_path(mask_path))))
-                tracked_files = files
-                if callable(progress_callback):
-                    upload_sizes = []
-                    for _field, (_filename, content, _mime_type) in files:
-                        if isinstance(content, (bytes, bytearray)):
-                            upload_sizes.append(len(content))
-                        else:
-                            try:
-                                upload_sizes.append(os.fstat(content.fileno()).st_size)
-                            except Exception:
-                                upload_sizes.append(0)
-                    upload_total = sum(upload_sizes)
-                    upload_positions = [0] * len(files)
-                    upload_last_reported = -1
+                    path = _svc._main('output_file_from_url')(mask_refs[0].get('url', ''))
+                    if path:
+                        mask = (os.path.basename(path), Path(path), content_type_for_path(path))
+                return refs, mask
 
-                    def report_upload(index, position):
-                        nonlocal upload_last_reported
-                        upload_positions[index] = max(upload_positions[index], int(position or 0))
-                        uploaded = min(upload_total, sum(upload_positions))
-                        if uploaded == upload_total or uploaded - upload_last_reported >= 256 * 1024:
-                            upload_last_reported = uploaded
-                            report_progress('uploading', bytes_done=uploaded, bytes_total=upload_total)
-                        if upload_total > 0 and uploaded >= upload_total:
-                            report_progress('provider_generating')
-
-                    tracked_files = []
-                    if upload_total > 0:
-                        report_progress('uploading', bytes_done=0, bytes_total=upload_total)
-                    for index, (field, (filename, content, mime_type)) in enumerate(files):
-                        stream = BytesIO(content) if isinstance(content, (bytes, bytearray)) else content
-                        tracked_files.append((field, (filename, _ProgressUpload(stream, upload_sizes[index], lambda position, index=index: report_upload(index, position)), mime_type)))
-                try:
-                    # multipart 已由 _ProgressUpload 按文件字节报进度，关掉传输层那份，免得两套分母交替跳动。
+            async def send_edit_files(uploads):
+                # Use a fresh stream and progress denominator for each authorized send.
+                with ExitStack() as stack:
+                    files = [(field, (name, stack.enter_context(content.open('rb')) if isinstance(content, Path)
+                                     else content, mime))
+                             for field, (name, content, mime) in uploads]
+                    if callable(progress_callback):
+                        files = _tracked_edit_uploads(files, report_progress)
                     with _image_upload_progress(None):
-                        response = await post_openai_edits(tracked_files)
-                    if response.status_code >= 400:
-                        if AGENT_IMAGE_ATTEMPT.get() or response.status_code == 429:
-                            raise response_failure(response)
-                        edit_failed_status = response.status_code
-                        edit_failed_text = response.text[:500]
-                        response = None
-                except httpx.HTTPError as e:
-                    if AGENT_IMAGE_ATTEMPT.get():
-                        raise
-                    edit_failed_status = -1
-                    edit_failed_text = str(e)
+                        return await post_openai_edits(files)
+
+            key = (edit_url, provider.get('id'), model, size, quality, prompt, inline_base64,
+                   tuple(_generation_reference_value(ref) for ref in image_refs + mask_refs))
+            def has_edit_output(body):
+                if isinstance(body, dict) and extract_task_id(body):
+                    return True
+                try:
+                    return bool(extract_images(body))
+                except HTTPException:
+                    return False
+
+            budget = multipart_edit_budget(key, load_edit_files, limit,
+                                           (prompt, *sensitive_provider_values(provider)), has_edit_output)
+            edit_failed_status = None
+            edit_failed_text = ''
+            try:
+                response, contradictory_edit = await budget.send(send_edit_files, record_reference_preparation)
+                if response.status_code >= 400:
+                    if AGENT_IMAGE_ATTEMPT.get() or response.status_code == 429:
+                        error = response_failure(response, uncertain=contradictory_edit)
+                        if contradictory_edit:
+                            error.submission_unknown = True
+                        raise error
+                    edit_failed_status = response.status_code
+                    edit_failed_text = response.text[:500]
                     response = None
-            finally:
-                for fh in opened:
-                    fh.close()
+            except httpx.HTTPError as exc:
+                if AGENT_IMAGE_ATTEMPT.get():
+                    raise
+                edit_failed_status = -1
+                edit_failed_text = str(exc)
+                response = None
             if response is None:
                 # A failed edit may already be charged; changing endpoint is still a resubmission.
-                raise HTTPException(status_code=502, detail=f'图片编辑接口调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重发，请先核对服务商任务与用量。')
+                error = HTTPException(status_code=502, detail=f'图片编辑接口调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重发，请先核对服务商任务与用量。')
+                if contradictory_edit:
+                    error.submission_unknown = True
+                raise error
         else:
             body = {'model': model, 'prompt': prompt, **wire['size_fields'], 'response_format': 'url', 'n': 1}
             body.update(wire['params'])
@@ -3100,7 +3120,9 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            error = response_failure(response)
+            error = response_failure(response, uncertain=contradictory_edit)
+            if contradictory_edit:
+                error.submission_unknown = True
             if not AGENT_IMAGE_ATTEMPT.get():
                 resp_text = (exc.response.text or '')[:800]
                 provider_name = provider.get('name') or provider['id']
@@ -3129,7 +3151,12 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             task_id = extract_task_id(raw)
             if not task_id:
                 if AGENT_IMAGE_ATTEMPT.get() and isinstance(raw, dict) and raw.get('error'):
-                    raise response_failure(response) from exc
+                    error = response_failure(response, uncertain=contradictory_edit)
+                    if contradictory_edit:
+                        error.submission_unknown = True
+                    raise error from exc
+                if contradictory_edit:
+                    exc.submission_unknown = True
                 raise
         mark_accepted()
         try:

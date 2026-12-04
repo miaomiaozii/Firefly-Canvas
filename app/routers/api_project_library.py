@@ -48,7 +48,8 @@ from app.services.generation import (
     snapshot_reference_preparation as _snapshot_reference_preparation,
 )
 from app.services.image_request_budget import report_note as _report_note
-from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
+from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, MultipartSizeFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
+from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.core import SAME_ORIGIN_DETAIL, _reserve_project_video_under_lifecycle_lock, is_registered_conversation_user_message
 from app.project_activity import (
     ProjectCleanupActive,
@@ -887,11 +888,24 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     received_output = False
     retry_missing_count = 0
     retry_download_slots = set()
-    reference_reports = []  # #493 §4.4：每个候选自己的压缩报告；随生成记录落盘
+    reference_reports = {}
     writing_outputs = False
+
+    def store_reference_reports(record):
+        if reference_reports:
+            reports = [reference_reports[index] for index in sorted(reference_reports)]
+            # The Store reserves 'references' for actual project asset IDs.
+            record['reference_preparation'] = [
+                {**{key: value for key, value in report.items() if key != 'references'},
+                 'reference_rows': report.get('references') or []}
+                for report in reports]
+            notes = (_report_note(report.get('references')) for report in reports)
+            record['reference_note'] = '；'.join(dict.fromkeys(note for note in notes if note))
 
     def browser_failure_description(failure):
         cause = failure.cause if isinstance(failure, _CandidateWriteFailure) else failure
+        if isinstance(cause, MultipartSizeFailure):
+            return '参考图太大', cause.detail
         raw = redact_failure_detail(getattr(cause, 'detail', None) or str(cause),
                                     sensitive=(payload.prompt, project_image_executed_prompt(payload)))
         if isinstance(failure, _CandidateWriteFailure):
@@ -1059,9 +1073,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         )
                     received_output = True
                     _prep_report = _snapshot_reference_preparation()
-                    if _prep_report and _prep_report.get('changed'):
-                        reference_reports.append(_prep_report)
+                    if _prep_report and (_prep_report.get('changed') or
+                                         (_prep_report.get('transport') == 'multipart' and _prep_report.get('rejected_body_bytes'))):
+                        reference_reports[candidate_index] = _prep_report
                 except Exception as exc:
+                    _prep_report = _snapshot_reference_preparation()
+                    if _prep_report and _prep_report.get('transport') == 'multipart':
+                        reference_reports[candidate_index] = _prep_report
                     # Only a terminal provider status confirms failure; HTTP and transport errors leave the outcome unknown.
                     if (not hooks or (agent_poll and receipt['slots'].get(str(candidate_index), {}).get('task_id'))) and getattr(exc, 'provider_confirmed_failure', False):
                         _, reason = browser_failure_description(exc)
@@ -1096,6 +1114,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     'created_at': started_at, 'createdAt': started_at, 'result_node_id': payload.result_node_id,
                     'actual_provider_id': route.provider_id, 'actual_model': route.model, 'model': route.model,
                     'route': route.to_dict(), 'request_payload': payload.model_dump(), 'outputs': [], **metadata}
+                store_reference_reports(checkpoint_history)
                 download_ids = {}
                 if any(str(candidate.get('value', '')).startswith(('https://', 'http://')) for candidate in candidates):
                     approved = getattr(hooks, 'approved_provider', None) if hooks else None
@@ -1203,9 +1222,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     if timer.expired():
                         raise ImageGenerationTaskTimeout(f'生成任务执行超时（{timeout_seconds:g}s），已终止') from None
 
-            candidate_results = await asyncio.gather(
-                *(bounded_candidate(index) for index in range(payload.n)), return_exceptions=True,
-            )
+            with multipart_edit_budget_scope():
+                candidate_results = await asyncio.gather(
+                    *(bounded_candidate(index) for index in range(payload.n)), return_exceptions=True,
+                )
             for result in candidate_results:
                 if isinstance(result, ImageGenerationTaskTimeout):
                     raise result
@@ -1232,9 +1252,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             raise cause
                     raise next((cause for cause, outcome in zip(causes, rejections)
                                 if outcome.get('failure', {}).get('code') == 'QUOTA_EXHAUSTED'),
-                               next((cause for cause in causes if cause in provider_errors), causes[0]))
+                               next((cause for cause in causes if not isinstance(cause, MultipartSizeFailure)
+                                     and cause in provider_errors),
+                                    next((cause for cause in causes if cause in provider_errors), causes[0])))
                 if not generated_items:
-                    failure = candidate_failures[0][1]
+                    # A size rejection proves nothing about a sibling's different failure.
+                    failure = next((failure for _, failure in candidate_failures
+                                    if not isinstance(_unwrap(failure), MultipartSizeFailure)), candidate_failures[0][1])
                     raise _unwrap(failure) if hooks else failure
                 descriptions = [browser_failure_description(failure) for _, failure in candidate_failures]
                 raise ProjectStoreError(_image_failure_summary(descriptions, len(generated_items), payload.n)) from _unwrap(candidate_failures[0][1])
@@ -1245,13 +1269,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         timestamp = _app_main.now_ms()
         history_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'succeeded', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': timestamp, 'runMs': max(0, timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries(generated_items, 'image'), 'result_node_id': payload.result_node_id}
         history_record.update(metadata)
-        if reference_reports:
-            # The Store rejects any history 'references' that are not project asset ids; these rows are
-            # scalar budget projections, so they travel under a non-media key.
-            history_record['reference_preparation'] = [
-                {**{k: v for k, v in report.items() if k != 'references'}, 'reference_rows': report.get('references') or []}
-                for report in reference_reports]
-            history_record['reference_note'] = '；'.join(dict.fromkeys(note for note in (_report_note(r) for r in reference_reports) if note))
+        store_reference_reports(history_record)
         history_record['download'] = None
         raise_if_project_image_task_cancelled(task_id)
         canvas = None
@@ -1347,6 +1365,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             if provider_failure_with_downloads:
                 generation_failure = {**provider_errors[exc], 'partial_generation': True,
                                       'replay_safe': False, 'automatic_retry': False}
+                store_reference_reports(generation_failure)
                 pending = [item for item in queued_result['items'] if not item.get('output')]
                 # Each unfinished candidate must own exactly one recoverable output and no extra slots.
                 if (retry_missing_count and len(generated_items) + len(pending) == payload.n - retry_missing_count
@@ -1409,8 +1428,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         partial_generation = bool(batch_item and failed_outputs and resolved_status == 'failed')
         failure_record = {'id': receipt['history_id'] if partial_generation or (agent_poll and bound_poll) else f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
-        if unknown or bound_poll:
+        if unknown or bound_poll or isinstance(cause, MultipartSizeFailure):
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
+        store_reference_reports(failure_record)
         if unresolved:
             failure_record['image_poll'] = {**receipt, 'slots': {**_image_slot_outcomes(receipt['slots']), **unresolved}}
         if classify:

@@ -31,6 +31,9 @@ from PIL import Image
 SOON_BODY_HARD_BYTES = 16_777_216
 SOON_BODY_LOCAL_BYTES = 16_500_000
 
+SOON_EDIT_FILE_HARD_BYTES = 26_214_400
+SOON_EDIT_FILE_LOCAL_BYTES = 25_000_000
+
 _SOON_HOST = 'api.soonstudio.ai'
 _SOON_NATIVE_RE = re.compile(r'^/v1beta/models/[^/]+:generateContent$')
 
@@ -55,6 +58,24 @@ def lookup_known_body_limit(resolved_url: str) -> Optional[KnownBodyLimit]:
         return None
     if parsed.path == '/v1/images/generations' or _SOON_NATIVE_RE.match(parsed.path):
         return KnownBodyLimit(SOON_BODY_HARD_BYTES, SOON_BODY_LOCAL_BYTES)
+    return None
+
+
+@dataclass(frozen=True)
+class KnownEditFileLimit:
+    hard_bytes: int
+    local_bytes: int
+
+
+def lookup_known_edit_file_limit(resolved_url: str) -> Optional[KnownEditFileLimit]:
+    try:
+        url = httpx.URL(resolved_url)
+    except httpx.InvalidURL:
+        return None
+    # #589: The measured endpoint limits each file, not the multipart body.
+    if ((url.scheme, url.host, url.port, url.raw_path) == ('https', _SOON_HOST, None, b'/v1/images/edits')
+            and not (url.userinfo or url.fragment)):
+        return KnownEditFileLimit(SOON_EDIT_FILE_HARD_BYTES, SOON_EDIT_FILE_LOCAL_BYTES)
     return None
 
 

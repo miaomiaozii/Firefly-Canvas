@@ -95,6 +95,27 @@ class UpstreamImageFailure(HTTPException):
         self.sensitive = sensitive
 
 
+class MultipartSizeFailure(HTTPException):
+    def __init__(self, message):
+        super().__init__(status_code=413, detail=message)
+        self.submission_unknown = False
+
+
+def has_image_acceptance_evidence(item):
+    if isinstance(item, list):
+        return any(has_image_acceptance_evidence(child) for child in item)
+    if not isinstance(item, dict):
+        return False
+    if any(item.get(k) for k in ('id', 'task_id', 'taskId', 'request_id', 'requestId',
+                                 'outputs', 'output', 'images', 'b64_json', 'url', 'accepted')):
+        return True
+    if any(str(item.get(k, '')).lower() in {'accepted', 'submitted', 'queued', 'pending',
+                                           'running', 'processing', 'succeeded', 'completed'}
+           for k in ('status', 'state')):
+        return True
+    return any(has_image_acceptance_evidence(child) for child in item.values() if isinstance(child, (dict, list)))
+
+
 def response_failure(response, *, uncertain=False):
     try:
         body = response.json()
@@ -115,22 +136,8 @@ def response_failure(response, *, uncertain=False):
                                   'REF_UPLOAD_FAILED', 'CONTENT_REJECTED', 'QUOTA_EXHAUSTED', 'INVALID_API_KEY'}
     uncertain |= not (explicit and status >= 400 and status != 408)
 
-    def accepted(item):
-        if isinstance(item, list):
-            return any(accepted(child) for child in item)
-        if not isinstance(item, dict):
-            return False
-        if any(item.get(k) for k in ('id', 'task_id', 'taskId', 'request_id', 'requestId',
-                                     'outputs', 'output', 'images', 'b64_json', 'url', 'accepted')):
-            return True
-        if any(str(item.get(k, '')).lower() in {'accepted', 'submitted', 'queued', 'pending',
-                                               'running', 'processing', 'succeeded', 'completed'}
-               for k in ('status', 'state')):
-            return True
-        return any(accepted(child) for child in item.values() if isinstance(child, (dict, list)))
-
     # Admission/output evidence wins even when a gateway labels the response as a rejection.
-    uncertain |= accepted(body)
+    uncertain |= has_image_acceptance_evidence(body)
     try:
         headers = response.request.headers
         sensitive = tuple(value for key, value in headers.items()
@@ -196,6 +203,9 @@ def redact_failure_detail(value, *, sensitive=()):
 
 
 def describe_failure(exc, provider, *, no_replay=False, sensitive=()):
+    if isinstance(exc, MultipartSizeFailure):
+        return {'failure': Failure('REFERENCE_TOO_LARGE', exc.detail, '请换小一点的参考图。').public(),
+                'replay_safe': False, 'automatic_retry': False}
     upstream = provider_failure(exc)
     if upstream is None:
         return {'failure': _UNKNOWN.public(), 'replay_safe': False, 'automatic_retry': False}
