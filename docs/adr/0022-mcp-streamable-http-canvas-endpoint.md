@@ -305,6 +305,12 @@ ready 表示当前代次尚未提交且无待决应用；awaiting_confirmation �
 - Agent `canvas.update_node` 和批次预览中的 `runSettings` 补丁，带 `model` 而未带 `routingMode` 时按 `manual` 处理；显式 `auto` 和只改 `provider_id` 的行为不变，不改写旧节点。托管 Pi 转发同一工具声明的更新字段，只有 `node_id` 或没有有效字段时不发送 PATCH。
 - 生成和重试的付费确认、批次预检及确认文案使用准备后的模型和服务商，不使用节点上的原始选项。单次生成和重试回执也带 `model` / `provider`，包括无确认卡的自主档。它们说明获准的主路由，不代表异步任务已完成，也不抹去批次单独获准的降级链。
 
+### 修订（#571，2026-12-04）：图片规格与付费确认
+
+- 用户于 2026-11-30 裁定开放分辨率、质量、格式，并在确认框写明实际模型与规格，因提高分辨率或质量可能改变单价。Agent 使用与画布相同的 `resolution`、`quality`、`outputFormat` 字段和取值。依 2026-12-04 Review 裁定（#571），`models.list` 同源目录提供候选值，实际请求构造才决定该路由是否支持：目录列出但不会发送或会改写的值，写入返回 `400 INVALID_ARGUMENT`，说明该通道不发送所选值并列出真实可选值（可为空）。自动路由取各候选实际支持值的交集，交集为空须先指定模型。无法证明能力时拒绝显式规格，不做静默降级、近似取整或回写旧节点。Soon GPT Image 2 不支持设置 `quality`；`response_format:url` 只是返回方式，不等于 `outputFormat`。`customSize`、任意宽高和 `anglePreset` 不开放。
+- 单次生成、重试、`canvas.batch_edit`、批次首次/修订预览及逐项付费门公布实际路由的服务商、模型、分辨率、质量、格式、比例、张数，包括请求构造选用的默认值和调整后的尺寸（例如实际发送 `2880x2880` 时，不显示调整前的 `4096x4096`）。请求构造与确认共用纯规格计算，不在 Agent 侧复制适配器规则；省略新字段不改变旧请求体。批准绑定所呈现的规格与输入，准入前发生变化返回 `CONFIRM_STALE` 或 `PREFLIGHT_STALE` 而不提交。原获准降级链和批次子集批准只能照既有授权执行，不能隐式降低已批准的规格。
+- 保持单次 trigger 在自主档的已有免门条件，并在直接回执公布实际规格；批次三档仍需人工选择。额度仍按张数算，无可靠定价时不报金额；Agent 只有在用户明确要求时才提高分辨率或质量。
+
 ### 项身份、快照与一次决策
 
 - 每项发布服务端生成的不透明 `item_id` 和真实 `node_id`，不是列表下标或客户端声明的映射。编辑/移除后的幸存项保持 ID；移除的 ID 不复用。预检、确认事件的 `params.preflight` 和人工读口共用 prepared 项（含有效正文 `user_prompt`、`final_prompt`、refs、model/provider、aspect_ratio、size、count）。
@@ -324,7 +330,7 @@ ready 表示当前代次尚未提交且无待决应用；awaiting_confirmation �
 | `POST /preview/edit` | 严格 `{preview_revision:positive integer,snapshot_sha256:string,item_id:string,patch:{prompt?:string,runSettings?:object}}` | 同上，返回安装后的真实门；有效 no-op 返回原快照/门。 |
 | `POST /preview/remove` | 严格 `{preview_revision:positive integer,snapshot_sha256:string,item_id:string}` | 同上，移除后的快照或空批次终态。 |
 
-- 两种 POST 顶层键必须齐全且无额外字段；revision 不接受 bool/浮点值，item_id 必须非空白字符串，摘要必须小写 64 位十六进制。edit 的 patch 非空且只允许 prompt/runSettings；prompt 非空白、最多 100000 字符，替换本批该项的**有效任务正文**，不是整个含参考说明的 final_prompt。runSettings 只接受既有 `model/provider_id/aspect_ratio/count/routingMode`：字符串最多 200 字，count 严格整数 1..8，routingMode 为 auto/manual，aspect_ratio 为可解析的正宽高比；实际模型/服务商可用性仍由真实预检判断。不得开放 size、refs、任意 payload 或权限/来源字段。空 runSettings 对象本身合法；有效输入未变仍是 no-op。
+- 两种 POST 顶层键必须齐全且无额外字段；revision 不接受 bool/浮点值，item_id 必须非空白字符串，摘要必须小写 64 位十六进制。edit 的 patch 非空且只允许 prompt/runSettings；prompt 非空白、最多 100000 字符，替换本批该项的**有效任务正文**，不是整个含参考说明的 final_prompt。runSettings 只接受 `model/provider_id/aspect_ratio/count/routingMode/resolution/quality/outputFormat` 八个字段（#571）；其余字段仍为 `400 INVALID_ARGUMENT`。字符串最多 200 字，count 严格整数 1..8，routingMode 为 auto/manual，aspect_ratio 为可解析的正宽高比；模型、服务商与规格用真实预检的路由能力校验。不得开放 size、refs、任意 payload 或权限/来源字段。空 runSettings 对象本身合法；有效输入未变仍是 no-op。
 - 三个人工读写口及批次 `/agent-nodes/{actor}/confirm` 均要求严格同源 Origin 或 Referer，且恰一个与路径匹配的 `X-Agent-Project`；缺失/错误/重复项目头为 `403 PROJECT_MISMATCH`。任意 query 字段（含身份覆盖、重复键）为 `400 INVALID_ARGUMENT`；Origin/Host 仍走现有守卫。HTTP 不接收 decision_token 或 caller/source/SID/host/generation/turn 等身份字段，人工通道由专用 handler 固定，不把 body 当原 Agent Caller；审计保留服务端原批次的 rest/mcp 来源。不是密码认证，也不防同源恶意脚本或能伪造头的本机进程。
 - 人工接口定位实际 Store/project/原 actor 下的 RAM 对象、现存 Agent 和原 Origin，不要求浏览器冒充 MCP SID，也不创建/恢复/重绑宿主。原 Agent/MCP 工具仍检查完整 caller key 和原 SID，不提供工具参数 human 模式。
 - 只可在初始 `awaiting_confirmation`、尚未决定选择且真实门可操作时 edit/remove。旧 revision/hash、未知/移除项、选择已决定、运行态及对象/来源失效为 `409 CONFIRM_STALE`；请求格式/字段非法为 `400 INVALID_ARGUMENT`；真实重预检 blocker 为 `409 PREFLIGHT_BLOCKED`，原输入/服务商变化为 `409 PREFLIGHT_STALE`。失败不安装部分候选，不把所有错误冒称画布 CAS 冲突。
