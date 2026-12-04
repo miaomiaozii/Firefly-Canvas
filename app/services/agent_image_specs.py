@@ -1,0 +1,62 @@
+"""Public image specification derived from the selected adapter, never the saved form."""
+
+from math import gcd
+
+from app.core import (
+    effective_protocol, gemini_image_config, is_codex_provider, is_gemini_cli_provider,
+    is_minimax_provider, is_runninghub_provider, is_volcengine_provider, parse_size_pair,
+)
+from app.services import generation
+from app.services.providers import _soon_url_auto_provider
+
+
+def agent_image_wire_fields(provider, model, size, quality, image_parameters, *, has_images=False, has_masks=False) -> dict | None:
+    if not provider:
+        return None
+    provider = _soon_url_auto_provider(provider, model)
+    if provider.get('id') == 'modelscope':
+        width, height = parse_size_pair(size)
+        return {'size': f'{width}x{height}'} if width and height else {}
+    if (is_codex_provider(provider) or is_gemini_cli_provider(provider)
+            or generation.is_comfyui_provider(provider) or is_runninghub_provider(provider)):
+        return None
+    if effective_protocol(provider, model) == 'gemini':
+        image_config = gemini_image_config(size, image_parameters)
+        return {'aspect_ratio': image_config['aspectRatio'], 'resolution': image_config['imageSize']}
+    if is_volcengine_provider(provider):
+        return {'size': size}
+    if is_minimax_provider(provider):
+        fields = generation.image_request_wire_spec(provider, model, size, quality, image_parameters, minimax=True)['fields']
+        aspect_ratio = generation._minimax_aspect_ratio((image_parameters or {}).get('aspect_ratio'))
+        return {**fields, **({'aspect_ratio': aspect_ratio} if aspect_ratio else {})}
+    spec = generation.image_request_wire_spec(provider, model, size, quality, image_parameters,
+                                              preserve_model=True, lock_model=True,
+                                              has_images=has_images, has_masks=has_masks)
+    if spec['mode'] == 'fal':
+        return None  # A custom template is not proof that these settings bind any of its fields.
+    return spec['fields']
+
+
+def agent_image_preflight_spec(plan):
+    if plan.wire_spec is not None:
+        return {**plan.wire_spec, 'count': plan.request.count}
+    request, payload = plan.request, plan.payload
+    # Agent reference roles shape the prompt; the project adapter receives ordinary image records.
+    fields = agent_image_wire_fields(
+        plan.provider, plan.route.model, payload.size, payload.quality,
+        {'width': request.width, 'height': request.height, 'aspect_ratio': request.aspect_ratio,
+         'resolution': request.resolution, 'media_type': request.media_type, 'output_format': payload.output_format},
+        has_images=bool(payload.reference_asset_ids),
+    ) or {}
+    size = fields.get('size') or None
+    aspect_ratio = fields.get('aspect_ratio') or None
+    if not aspect_ratio and isinstance(size, str):
+        width, height = parse_size_pair(size)
+        if width and height:
+            divisor = gcd(width, height)
+            aspect_ratio = f'{width // divisor}:{height // divisor}'
+    return {'model': plan.route.model, 'provider': plan.route.provider_id,
+            'size': size, 'aspect_ratio': aspect_ratio,
+            'resolution': fields.get('image_size') or fields.get('resolution') or fields.get('area') or None,
+            'quality': fields.get('quality') or None, 'output_format': fields.get('output_format') or None,
+            'count': request.count}

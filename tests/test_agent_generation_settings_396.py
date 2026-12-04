@@ -253,12 +253,15 @@ def test_gate_budget_and_dispatch_share_count_snapshot(run, monkeypatch, transpo
     preflight = confirmations[0][0]["preflight"]
     assert (preflight[0] if batch else preflight)["count"] == 2
     assert confirmations[0][0]["n"] == 2
-    if batch and change_during_confirmation:
-        # #402: a confirmed batch cannot silently rebase changed inputs at child admission.
+    if change_during_confirmation:
+        # #402 and #571 bind paid dispatch to the inputs shown before approval.
         assert error, result
         detail = result["detail"] if transport.startswith("rest") else result
-        assert detail["code"] == "CANVAS_CONFLICT"
-        assert detail["details"]["tasks"] == []
+        if batch:
+            assert detail["code"] == "CANVAS_CONFLICT"
+            assert detail["details"]["tasks"] == []
+        else:
+            assert detail["code"] == "CONFIRM_STALE"
         assert calls == []
         expected_calls = 0
     else:

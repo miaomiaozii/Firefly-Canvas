@@ -279,7 +279,8 @@ class GenerationIdentity392Tests(_Transport392):
 
     def confirmation_input(self, identity, prompt, count):
         return {"node_id": identity, "final_prompt": prompt, "user_prompt": prompt, "refs": [],
-                "model": "mock", "provider": "mock", "aspect_ratio": "1:1", "size": "1024x1024", "count": count}
+                "model": "mock", "provider": "mock", "aspect_ratio": "1:1", "size": None,
+                "resolution": None, "quality": None, "output_format": None, "count": count}
 
     def test_trigger_and_batch_forward_explicit_resolved_node_not_argument_override(self):
         self.seed({"id": "owner", "type": NODE_TYPE_AGENT})

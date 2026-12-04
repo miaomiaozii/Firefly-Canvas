@@ -19,6 +19,8 @@ from fastapi import HTTPException
 from app.constants import NODE_TYPE_AGENT, NODE_TYPE_GROUP, NODE_TYPE_IMAGE, NODE_TYPE_PROMPT
 from app.services import agent_refs, agent_image_settings
 from app.services.agent_errors import agent_error
+from app.services.agent_image_spec_validation import validate_spec_patch
+from app.services.agent_image_specs import agent_image_preflight_spec
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.agent_ops_context import agent_ops_scope, current_agent_ops_context
 from app.services.agent_confirmation import Origin, _api, image_primary_routes_line
@@ -184,21 +186,21 @@ def _batch_source_unchanged(preview, proof, presets):
     return proof is not None and _batch_source_proof(preview, *_snapshot(preview.caller.project), presets) == proof
 
 
-def _resolve(project, node, canvas, catalog, providers, graph, presets, override=None):
+def _resolve(project, node, canvas, catalog, providers, graph, presets, *, selection=None):
     source = graph.nodes.get(node)
     if source is None:
         raise agent_error(404, 'NODE_NOT_FOUND', f'Node not found: {node}')
     incoming = graph._inputs(source)
     # Resolve product evidence from the same numbered image positions the task will submit.
-    selection = graph.resolve(node, track_saved_mentions=True,
-                              batch_body_override=(override or {}).get('prompt'))
+    if selection is None:
+        selection = graph.resolve(node, track_saved_mentions=True)
     product_missing = _product_task(source, incoming, canvas, presets) and not any(
         role == 'product' and asset for _, asset, role in graph.image_positions(selection))
     plan = _api().resolve_generation(project, node, canvas, catalog, saved=canvas, providers=providers,
                                     preflight=True, graph=graph, selection=selection)
     stamp = _digest((_source_inputs(source), [upstream['id'] for upstream in incoming], selection,
                      plan.payload.model_dump(exclude={'base_revision'}), plan.final_prompt,
-                     plan.route.to_dict(), plan.reference_files, product_missing))
+                     plan.route.to_dict(), agent_image_preflight_spec(plan), plan.reference_files, product_missing))
     return Item(node, plan, stamp), product_missing
 
 
@@ -443,8 +445,17 @@ def _read_preview(caller, args, loop, *, original=None, overrides=None, survivor
     except (OSError, ValueError):
         providers = []
     for node in ids:
+        override = overrides.get(node, {})
+        source = graph.nodes.get(node)
+        selection = (graph.resolve(node, track_saved_mentions=True, batch_body_override=override.get('prompt'))
+                     if source is not None else None)
+        settings = override.get('runSettings', {})
+        if selection is not None and agent_image_settings.SPEC_FIELDS & settings.keys():
+            # A later route edit must preserve earlier explicit overrides as well.
+            validate_spec_patch(source, canvas, providers, settings,
+                                reference_asset_ids=[asset for _, asset, _ in graph.image_positions(selection)])
         try:
-            item, missing = _resolve(project, node, canvas, catalog, providers, graph, presets, overrides.get(node))
+            item, missing = _resolve(project, node, canvas, catalog, providers, graph, presets, selection=selection)
             if survivors is not None:
                 item = Item(item.node, item.plan, item.stamp, next(old.id for old in survivors if old.node == node))
         except HTTPException as exc:
@@ -458,8 +469,7 @@ def _read_preview(caller, args, loop, *, original=None, overrides=None, survivor
                 for n, (asset, role) in enumerate(
                      zip(plan.payload.reference_asset_ids, plan.reference_roles), 1)]
         output.append({'item_id': item.id, 'node_id': node, 'final_prompt': plan.final_prompt, 'user_prompt': plan.user_prompt,
-                       'refs': refs, 'model': plan.route.model, 'provider': plan.route.provider_id,
-                       'aspect_ratio': plan.request.aspect_ratio, 'size': plan.payload.size, 'count': plan.request.count})
+                       'refs': refs, **agent_image_preflight_spec(plan)})
         if plan.route.model not in used:
             used.append(plan.route.model)
         if missing:
@@ -952,9 +962,9 @@ async def human_mutate(project, actor, batch_id, body, action):
                 raise agent_error(409, 'CONFIRM_STALE', 'Original gate ended during preflight')
             if action == 'edit' and all(
                 (left.plan.payload.model_dump(exclude={'base_revision'}), left.plan.route.to_dict(),
-                 left.plan.user_prompt, left.plan.final_prompt, left.plan.reference_files) ==
+                 left.plan.wire_spec, left.plan.user_prompt, left.plan.final_prompt, left.plan.reference_files) ==
                 (right.plan.payload.model_dump(exclude={'base_revision'}), right.plan.route.to_dict(),
-                 right.plan.user_prompt, right.plan.final_prompt, right.plan.reference_files)
+                 right.plan.wire_spec, right.plan.user_prompt, right.plan.final_prompt, right.plan.reference_files)
                 for left, right in zip(old.items, candidate.items)
             ):
                 return human_preview(project, actor, batch_id)
@@ -1175,16 +1185,35 @@ def _quota_binding(pools, plan):
     return None
 
 
-def _proven_separate(pools, exhausted, item, batch, providers):
+def _retry_preserving_specs(plan, candidate, *, adjust_aspect=False):
+    # Model fallback authorizes a different route, not different specs. The existing aspect retry
+    # alone authorizes changing the aspect and its matching dimensions, not the tier or quality.
+    approved = agent_image_preflight_spec(plan)
+    actual = agent_image_preflight_spec(candidate)
+    shape = ('size', 'aspect_ratio')
+    fixed = ('resolution', 'quality', 'output_format', 'count') + (() if adjust_aspect else shape)
+    if any(actual[key] != approved[key] for key in fixed):
+        return None
+    if adjust_aspect and any(approved[key] is not None and actual[key] is None for key in shape):
+        return None
+    return candidate
+
+
+def _approved_fallback_plan(plan, providers, model):
     from app.services.agent_generation_retry import model_plan
     from firefly_generation import ModelRoutingError
 
+    try:
+        return _retry_preserving_specs(plan, model_plan(plan, providers, model))
+    except (ModelRoutingError, HTTPException, ValueError):
+        return None
+
+
+def _proven_separate(pools, exhausted, item, batch, providers):
     plans = [item.plan]
     for model in batch.models if batch.max_retries else ():
-        try:
-            plans.append(model_plan(item.plan, providers, model))
-        except (ModelRoutingError, HTTPException):
-            continue  # Unroutable fallbacks cannot be admitted by the worker either.
+        if candidate := _approved_fallback_plan(item.plan, providers, model):
+            plans.append(candidate)
     return all((binding := _quota_binding(pools, plan)) is not None and binding[0] not in exhausted for plan in plans)
 
 
@@ -1426,11 +1455,9 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
                 if model in tried:
                     continue
                 tried.add(model)
-                try:
-                    plan = retry.model_plan(plan, providers, model)
+                if fallback := _approved_fallback_plan(plan, providers, model):
+                    plan = fallback
                     break
-                except (ModelRoutingError, HTTPException):
-                    continue
             else:
                 return
         elif code == 'TRANSIENT':
@@ -1443,6 +1470,8 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
             aspect_retried = True
             try:
                 aligned = retry.aligned_plan(plan, providers)
+                if aligned is not None:
+                    aligned = _retry_preserving_specs(plan, aligned, adjust_aspect=True)
             except (ModelRoutingError, HTTPException, ValueError):
                 return
             if aligned is None:

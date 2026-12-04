@@ -34,10 +34,20 @@ _LOG = logging.getLogger(__name__)
 
 
 def image_primary_routes_line(rows):
-    pairs = dict.fromkeys((row['model'], row['provider']) for row in rows)
-    if not pairs:
-        return ''
-    return '\n主路由（模型 · 服务商）：' + '、'.join(f'{model} · {provider}' for model, provider in pairs)
+    fields = (('size', '尺寸'), ('aspect_ratio', '比例'), ('resolution', '分辨率'),
+              ('quality', '质量'), ('output_format', '格式'), ('count', '张数'))
+    routes = {}
+    for row in rows:
+        pair = (row['model'], row['provider'])
+        values = tuple(row.get(key) for key, _ in fields)
+        routes.setdefault(pair, {})[values] = None
+    lines = []
+    for (model, provider), variants in routes.items():
+        lines.append(f'{model} · {provider}')
+        for values in variants:
+            lines.append(' · '.join(f'{label}：{value if value is not None else "服务商默认"}'
+                                    for (_, label), value in zip(fields, values)))
+    return '\n主路由（模型 · 服务商）：\n' + '\n'.join(lines) if lines else ''
 
 
 def _api():

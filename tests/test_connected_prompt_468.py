@@ -20,7 +20,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', store)
     providers = [{'id':'mock', 'name':'Mock', 'protocol':'openai', 'enabled':True,
                   'base_url':'https://example.invalid/v1', 'image_models':['picked']}]
-    monkeypatch.setattr(main, 'load_api_providers', lambda: providers)
+    monkeypatch.setattr(main, 'load_api_providers', lambda *, read_only=False: providers)
     monkeypatch.setattr(agent, 'request_confirmation_core', AsyncMock(return_value={'approved':True}))
     monkeypatch.setattr(main.manager, 'broadcast_canvas_updated', AsyncMock())
     with io.BytesIO() as output:

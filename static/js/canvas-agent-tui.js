@@ -2511,7 +2511,7 @@ function agentBatchSnapshot(confirmation) {
         || typeof params?.batch_id !== 'string' || !['select', 'pay_item', 'pay_batch'].includes(params.approval_stage)
         || !Number.isInteger(preview?.preview_revision) || !/^[a-f0-9]{64}$/.test(preview?.snapshot_sha256)
         || !Array.isArray(preview?.items) || !preview.items.length
-        || !preview.items.every(row => typeof row?.item_id === 'string' && Number.isInteger(row.count) && row.count > 0)
+        || !preview.items.every(row => typeof row?.item_id === 'string' && (row.count === null || agentImageSpecValue(row, 'count') !== null))
         || new Set(preview.items.map(row => row.item_id)).size !== preview.items.length
         || (params.approval_stage === 'pay_item' && preview.items.length !== 1)) return null;
     return { id: params.batch_id, stage: params.approval_stage, preview, params };
@@ -2554,9 +2554,57 @@ async function agentBatchRequest(projectId, path, body, signal) {
     return data;
 }
 
+const agentImageSpecLabels = {
+    provider: 'smart.platform', model: 'smart.model', size: 'smart.size', aspect_ratio: 'smart.ratio',
+    resolution: 'smart.resolution', quality: 'smart.quality', output_format: 'smart.outputFormat', count: 'smart.count',
+};
+const agentImageSpecFields = Object.keys(agentImageSpecLabels);
+const agentImageSpecEdits = [
+    ['resolution', 'resolution', ['auto', '1k', '2k', '4k']],
+    ['quality', 'quality', ['auto', 'low', 'medium', 'high']],
+    ['outputFormat', 'output_format', ['png', 'jpeg', 'webp']],
+];
+
+function agentImageSpecValue(row, field) {
+    const value = row[field];
+    if (field === 'count') return Number.isInteger(value) && value > 0 ? value : null;
+    return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function agentImageSpecLine(row, fields = agentImageSpecFields) {
+    // This is a public wire summary, not a dump of the saved settings or provider configuration.
+    return fields.map(field => trf('smart.agentApprovalImageSpecField', {
+        label: tr(agentImageSpecLabels[field]),
+        value: agentImageSpecValue(row, field) ?? tr('smart.agentApprovalImageSpecDefault'),
+    })).join(' · ');
+}
+
+function agentOrdinaryImageSpecLines(confirmation) {
+    if (!['generate.trigger', 'generate.retry', 'canvas.batch_edit'].includes(confirmation.tool)) return [];
+    const preflight = confirmation.params?.preflight;
+    const rows = Array.isArray(preflight) ? preflight : [preflight];
+    return rows.filter(row => row && agentImageSpecFields.some(field => Object.hasOwn(row, field))).map(row => {
+        const label = typeof row.node_id === 'string' ? agentBatchRowLabel(row) : '';
+        return [label, agentImageSpecLine(row)].filter(Boolean).join(' — ');
+    });
+}
+
 function agentBatchRowLabel(row) {
     const node = canvasState.nodes.find(node => node.id === row.node_id);
     return node?.title || node?.name || row.node_id;
+}
+
+function agentBatchImageMeta(row) {
+    // Preserve the compact legacy metadata for known fields; explicit null is not a legacy missing key.
+    const primary = ['aspect_ratio', 'size', 'count', 'model'].map(field => {
+        const value = agentImageSpecValue(row, field);
+        if (value !== null) return field === 'count' ? `${value} 张` : value;
+        if (row[field] === null) return agentImageSpecLine(row, [field]);
+        return field === 'size' ? '默认尺寸' : '';
+    }).filter(Boolean).join(' · ');
+    const extra = ['provider', 'resolution', 'quality', 'output_format'].filter(field => Object.hasOwn(row, field));
+    return `<div class="agent-batch-meta">${escapeHtml(primary)}</div>${extra.length
+        ? `<div class="agent-batch-summary">${escapeHtml(agentImageSpecLine(row, extra))}</div>` : ''}`;
 }
 
 function agentBatchRefHtml(ref) {
@@ -2576,8 +2624,8 @@ function agentBatchCard(nodeId, state, confirmation, batch) {
     const draft = agentBatchDraft(state, batch);
     const paidItem = batch.stage === 'pay_item';
     const selected = agentBatchSelected(batch, draft);
-    const total = selected.reduce((sum, row) => sum + row.count, 0);
-    const models = [...new Set(selected.map(row => row.model).filter(Boolean))];
+    const total = selected.some(row => row.count === null) ? null : selected.reduce((sum, row) => sum + row.count, 0);
+    const models = [...new Set(selected.map(row => agentImageSpecValue(row, 'model')).filter(Boolean))];
     const fallbacks = Array.isArray(batch.params.fallback_models) ? batch.params.fallback_models : [];
     const locked = agentIsReadonly(state) || confirmation.sending || draft.mutating || draft.stale;
     const disabled = locked ? ' disabled' : '';
@@ -2587,16 +2635,18 @@ function agentBatchCard(nodeId, state, confirmation, batch) {
         const refs = Array.isArray(row.refs) ? row.refs.map(agentBatchRefHtml).join('') : '';
         return `<li class="agent-batch-row"><div class="agent-batch-row-head">${paidItem ? `<strong>${label}</strong>` : `<label><input type="checkbox" data-agent-batch-select="${item}"${draft.excluded.has(row.item_id) ? '' : ' checked'}${disabled}> ${label}</label><button type="button" class="agent-tui-confirm-btn" data-agent-batch-remove="${item}" aria-label="移出 ${escapeAttr(agentBatchRowLabel(row))}"${disabled}>移出</button>`}</div>
             ${refs ? `<div class="agent-batch-refs">${refs}</div>` : ''}
-            <div class="agent-batch-meta">${escapeHtml([row.aspect_ratio, row.size || '默认尺寸', `${row.count} 张`, row.model].filter(Boolean).join(' · '))}</div>
+            ${agentBatchImageMeta(row)}
             <details data-agent-batch-prompt="${item}"${draft.expanded.has(row.item_id) ? ' open' : ''}><summary>最终提示词</summary><pre>${escapeHtml(row.final_prompt || '')}</pre></details></li>`;
     }).join('');
     const waiting = batch.stage === 'select';
     const title = paidItem ? '逐项生成确认' : '批量生成确认';
-    const primary = waiting ? `确认所选 ${total} 张` : `生成 ${total} 张`;
+    const primary = total === null ? tr(waiting ? 'smart.agentApprovalImageSpecSelect' : 'smart.agentApprovalImageSpecGenerate')
+        : waiting ? `确认所选 ${total} 张` : `生成 ${total} 张`;
+    const selection = total === null ? tr('smart.agentApprovalImageSpecUnknownTotal') : `已选 ${total} 张`;
     const warnings = new Set(Array.isArray(batch.preview.warnings) ? batch.preview.warnings.map(row => row.code) : []);
     return `<section class="agent-tui-confirm agent-batch-card" data-agent-confirm="${id}">
         <h4>${title}</h4><ul class="agent-batch-list">${rows}</ul>
-        <div class="agent-batch-summary"><strong>已选 ${total} 张</strong>${models.length ? ` · ${escapeHtml(models.join('、'))}` : ''}
+        <div class="agent-batch-summary"><strong>${escapeHtml(selection)}</strong>${models.length ? ` · ${escapeHtml(models.join('、'))}` : ''}
         <div>备选模型：${fallbacks.length ? escapeHtml(fallbacks.join('、')) : '无'}</div>
         ${waiting ? '<div>本步不消耗额度；所选项还需逐项确认。</div>' : '<div>批准后消耗外部生成额度。</div>'}</div>
         ${warnings.has('BUDGET_EXCEEDED') ? '<p class="agent-batch-notice">全选超出会话张数上限，请检查所选张数。</p>' : ''}
@@ -2605,7 +2655,7 @@ function agentBatchCard(nodeId, state, confirmation, batch) {
         ${draft.error ? `<p class="agent-batch-notice" role="alert">${escapeHtml(draft.error)}</p>` : ''}
         ${draft.stale ? '<p class="agent-batch-notice" role="status">此次确认已失效，请等待新卡或重新预检。</p>' : ''}
         <div class="agent-tui-confirm-buttons">
-            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${id}"${locked || !total ? ' disabled' : ''}>${primary}</button>
+            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${id}"${locked || !selected.length ? ' disabled' : ''}>${escapeHtml(primary)}</button>
             ${paidItem ? '' : `<button type="button" class="agent-tui-confirm-btn" data-agent-batch-edit${disabled}>改一下</button>`}
             <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-reject" data-agent-confirm-reject="${id}"${disabled}>取消</button>
         </div></section>`;
@@ -2667,12 +2717,25 @@ function openAgentBatchEditor(nodeId, projectId, state, confirmation, batch) {
     const dialog = document.createElement('dialog');
     dialog.className = 'agent-batch-editor';
     dialog.setAttribute('aria-label', '批量生成预检');
-    const input = (label, name, value, attrs = '') => `<label>${label}<input name="${name}" value="${escapeAttr(String(value ?? ''))}" ${attrs}></label>`;
+    const input = (row, label, name, attrs, required = false) => {
+        const value = agentImageSpecValue(row, name === 'provider_id' ? 'provider' : name);
+        return `<label>${label}<input name="${name}" value="${escapeAttr(String(value ?? ''))}" ${attrs}${required && value !== null ? ' required' : ''}></label>`;
+    };
+    const select = ([name, field, options]) => `<label>${escapeHtml(tr(agentImageSpecLabels[field]))}<select name="${name}">
+        <option value="">${escapeHtml(tr('smart.agentApprovalImageSpecKeep'))}</option>
+        ${options.map(value => `<option value="${value}">${value}</option>`).join('')}</select></label>`;
+    const specOptions = agentImageSpecEdits.map(select).join('');
     dialog.innerHTML = `<header><h3>批量生成预检</h3><button type="button" class="agent-tui-confirm-btn" data-agent-batch-editor-close>关闭</button></header>
         <p>修改只更新此批次，不改画布。保存后须重新确认。</p><p role="alert" data-agent-batch-editor-error></p>
         ${batch.preview.items.map(row => `<details><summary>${escapeHtml(agentBatchRowLabel(row))}</summary><form data-agent-batch-edit-row="${escapeAttr(row.item_id)}">
             <label>任务正文（参考图前缀由预检生成）<textarea name="prompt" rows="4" required maxlength="100000">${escapeHtml(row.user_prompt || '')}</textarea></label>
-            <div class="agent-batch-editor-fields">${input('比例', 'aspect_ratio', row.aspect_ratio, 'maxlength="200"')}${input('张数', 'count', row.count, 'type="number" min="1" max="8" required')}${input('模型', 'model', row.model, 'maxlength="200" required')}${input('服务商', 'provider_id', row.provider, 'maxlength="200" required')}</div>
+            <p class="agent-batch-meta">${escapeHtml(agentImageSpecLine(row))}</p>
+            <div class="agent-batch-editor-fields">
+                ${input(row, '比例', 'aspect_ratio', 'maxlength="200"')}
+                ${input(row, '张数', 'count', 'type="number" min="1" max="8"', true)}
+                ${input(row, '模型', 'model', 'maxlength="200"', true)}
+                ${input(row, '服务商', 'provider_id', 'maxlength="200"', true)}
+                ${specOptions}</div>
             <button class="agent-tui-confirm-btn" type="submit">保存并重新预检</button></form></details>`).join('')}`;
     state.batchEditor = { dialog, confirmation };
     dialog.addEventListener('close', () => {
@@ -2687,8 +2750,16 @@ function openAgentBatchEditor(nodeId, projectId, state, confirmation, batch) {
         const values = new FormData(form), patch = {}, runSettings = {};
         if (values.get('prompt') !== (row.user_prompt || '')) patch.prompt = values.get('prompt');
         for (const field of ['aspect_ratio', 'count', 'model', 'provider_id']) {
-            const value = field === 'count' ? Number(values.get(field)) : values.get(field).trim();
-            if (value !== (field === 'provider_id' ? row.provider : row[field])) runSettings[field] = value;
+            const current = agentImageSpecValue(row, field === 'provider_id' ? 'provider' : field);
+            const text = values.get(field)?.trim() ?? '';
+            if (field === 'count' && !text) continue;
+            const value = field === 'count' ? Number(text) : text;
+            if (value !== (field === 'count' ? current : current?.trim() ?? '')) runSettings[field] = value;
+        }
+        // Empty selects leave the batch override untouched; a displayed provider default is not an edit.
+        for (const [name, field, options] of agentImageSpecEdits) {
+            const value = values.get(name);
+            if (options.includes(value) && value !== agentImageSpecValue(row, field)?.toLowerCase()) runSettings[name] = value;
         }
         if ('model' in runSettings || 'provider_id' in runSettings) runSettings.routingMode = 'manual';
         if (Object.keys(runSettings).length) patch.runSettings = runSettings;
@@ -3046,12 +3117,13 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
     const previewLines = preview ? [preview.source, preview.totals,
         ...(preview.names.length ? [tr('smart.agentApprovalExportExamples'), ...preview.names] : []),
         preview.skippedCount, ...preview.skips] : [];
+    const imageSpecs = agentOrdinaryImageSpecLines(confirmation);
     const decision = window.ffDialog.askDecision({
         // Live approval rendering can replace the focused composer while the dialog is open.
         restoreFocus: inputWasFocused ? () => owned() ? agentNodeRefsInput(nodeId) : null : undefined,
         title: tr('smart.agentApprovalTitle'),
-        message: [agentConfirmLabel(confirmation), confirmation.message, ...previewLines, agentConfirmPendingCopy(confirmation)].filter(Boolean).join('\n'),
-        scrollMessage: ['plan.apply', 'generate.request_batch', 'generate.retry', 'media.export'].includes(confirmation.tool),
+        message: [agentConfirmLabel(confirmation), confirmation.message, ...previewLines, ...imageSpecs, agentConfirmPendingCopy(confirmation)].filter(Boolean).join('\n'),
+        scrollMessage: imageSpecs.length > 0 || ['plan.apply', 'generate.request_batch', 'generate.retry', 'media.export'].includes(confirmation.tool),
         confirmText: tr('smart.agentApprovalApprove'), cancelText: tr('smart.agentApprovalReject'), danger: true,
     });
     const backdrop = document.body?.children[document.body.children.length - 1];
@@ -3380,6 +3452,7 @@ function agentOrdinaryConfirmationHtml(nodeId, confirmation, readonly) {
     const locked = readonly || confirmation.sending ? ' disabled' : '';
     const message = confirmation.message || tr('smart.agentApprovalPrompt');
     const multiline = confirmation.tool === 'plan.apply' || confirmation.tool === 'media.export';
+    const imageSpecs = agentOrdinaryImageSpecLines(confirmation).map(line => `<div>${escapeHtml(line)}</div>`).join('');
     const preview = agentExportApprovalPreview(confirmation);
     const list = items => `<ul>${items.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`;
     const previewHtml = preview ? `<div class="agent-export-preview">
@@ -3390,6 +3463,7 @@ function agentOrdinaryConfirmationHtml(nodeId, confirmation, readonly) {
     </div>` : '';
     return `<div class="agent-tui-confirm" data-agent-confirm="${escapeAttr(nodeId)}">
         <div class="agent-tui-confirm-message${multiline ? ' agent-tui-confirm-plan' : ''}">${agentIco('triangle-alert')} ${escapeHtml(message)}</div>
+        ${imageSpecs ? `<div class="agent-batch-summary">${imageSpecs}</div>` : ''}
         ${previewHtml}${confirmation.decisionIssue ? `<p class="agent-batch-notice" role="status">${escapeHtml(tr(confirmation.decisionIssue))}</p>` : ''}
         <div class="agent-tui-confirm-buttons">
             <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${escapeAttr(confirmation.confirm_id)}"${locked}>${escapeHtml(tr('smart.agentApprovalApprove'))}</button>

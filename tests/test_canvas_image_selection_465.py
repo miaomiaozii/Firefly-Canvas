@@ -31,7 +31,7 @@ def workspace(tmp_path, monkeypatch):
     ]
     for provider in providers:
         provider.update(base_url=f"https://{provider['id']}.example.invalid", protocol='openai')
-    monkeypatch.setattr(main, 'load_api_providers', lambda: providers)
+    monkeypatch.setattr(main, 'load_api_providers', lambda *, read_only=False: providers)
     upstream = AsyncMock(return_value=({'type': 'b64', 'value': tiny_png_base64(), 'mime_type': 'image/png'}, {}))
     monkeypatch.setattr(main, 'generate_ai_image', upstream)
     gate = AsyncMock(return_value={'approved': True})

@@ -9,6 +9,7 @@ import mimetypes
 import os
 import time
 import threading
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1279,6 +1280,11 @@ def _plan_created_nodes(project_id, canvas, owner, batch, rows, cards):
             changed[target] = nodes[target] = {**nodes[target], "reference_asset_ids": [edge["asset_id"] for edge in after if edge["enabled"]]}
             edge_mutations.extend(agent_refs.edge_changes([], after))
 
+    if any(agent_image_settings.SPEC_FIELDS & (card.get('runSettings') or {}).keys() for card in cards):
+        projected = {**canvas, 'nodes': list(nodes.values()),
+                     'edges': [*canvas.get('edges', []), *(entry['edge'] for entry in edge_mutations)]}
+        agent_node_create.validate_created_image_specs(cards, projected, batch=batch)
+
     def group_change(group):
         return {**_geometry(group), "count": len(group["items"])}
 
@@ -1576,7 +1582,7 @@ async def update_node_core(project_id: str, node_id: str, updates: dict) -> dict
     updated_at = _app_main.now_ms()
     snapshot = _app_main.FIREFLY_PROJECT_STORE.canvas(project_id)
     target = _snapshot_node(snapshot, node_id)
-    patch, prev = materialize_update_patch(target, updates, run_patch)
+    patch, prev = materialize_update_patch(target, updates, run_patch, canvas=snapshot)
     result = {"success": True, "node_id": node_id, "prev": prev}
     bound = BoundNodeUpdate.capture(project_id, node_id, target, patch, snapshot)
     if not bound.patch:
@@ -1921,17 +1927,19 @@ class _PreparedGeneration:
     reference_files: tuple = ()
     provider: dict | None = None
     batch_input: tuple | None = None
+    wire_spec: dict | None = None
 
 
 def generation_confirmation_input(project_id, node_id, plan):
+    from app.services.agent_image_specs import agent_image_preflight_spec
+
     legacy = {image.asset_id: image.url for image in plan.legacy_images}
     roles = plan.reference_roles or (None,) * len(plan.payload.reference_asset_ids)
     return {'node_id': node_id, 'final_prompt': plan.final_prompt, 'user_prompt': plan.user_prompt,
             'refs': [{'n': n, 'asset_id': asset, 'role': role or 'general',
                       'thumb': legacy.get(asset, f'/api/project-library/{project_id}/media/{asset}')}
                      for n, (asset, role) in enumerate(zip(plan.payload.reference_asset_ids, roles), 1)],
-            'model': plan.route.model, 'provider': plan.route.provider_id,
-            'aspect_ratio': plan.request.aspect_ratio, 'size': plan.payload.size, 'count': plan.request.count}
+            **agent_image_preflight_spec(plan)}
 
 
 def generation_trigger_confirmation(project_id, node_id, plan):
@@ -2018,10 +2026,36 @@ def resolve_generation(project_id, node_id, canvas, catalog, *, saved=None, prom
                           details={"routing": exc.to_dict()}) from exc
     except ValueError as exc:
         raise agent_image_settings.invalid(str(exc)) from exc
-    return _PreparedGeneration(request, wire, route, str(node.get("type", "")), _node_prompt_fields(node),
+    from app.services.agent_image_specs import agent_image_preflight_spec
+
+    plan = _PreparedGeneration(request, wire, route, str(node.get("type", "")), _node_prompt_fields(node),
                                tuple(images.values()), selection['displayPrompt'], final_prompt,
                                tuple(role for _, role in refs), files,
-                               next((p for p in providers if p.get('id') == route.provider_id), None))
+                               deepcopy(next((p for p in providers if p.get('id') == route.provider_id), None)))
+    return replace(plan, wire_spec=agent_image_preflight_spec(plan))
+
+
+def _approved_image_inputs(plan):
+    return (plan.payload.model_dump(exclude={'base_revision'}), plan.final_prompt,
+            plan.route.provider_id, plan.route.model, plan.provider, plan.wire_spec,
+            plan.reference_files, plan.legacy_images)
+
+
+def _validate_approved_generation(project_id, node_id, plan):
+    store = _app_main.FIREFLY_PROJECT_STORE
+
+    def admit(_task_id, _result_id):
+        # The existing registration lock protects comparison against the same canvas version being admitted.
+        try:
+            canvas, catalog = store.image_reference_snapshot(project_id)
+            current = resolve_generation(project_id, node_id, canvas, catalog, saved=canvas)
+            if _approved_image_inputs(current) == _approved_image_inputs(plan):
+                return
+        except (HTTPException, ProjectStoreError, OSError, ValueError) as exc:
+            raise agent_error(409, 'CONFIRM_STALE', '画布生图输入或服务商规格已变更，请重新确认。') from exc
+        raise agent_error(409, 'CONFIRM_STALE', '画布生图输入或服务商规格已变更，请重新确认。')
+
+    return admit
 
 
 async def trigger_generation_core(project_id: str, node_id: str, agent_node_id: str = "", *, plan=None,
@@ -2029,6 +2063,9 @@ async def trigger_generation_core(project_id: str, node_id: str, agent_node_id: 
                                   retry_parent=None, retry_models=(), retry_batch_id=None) -> dict:
     if plan is None:
         plan = await prepare_generation(project_id, node_id)
+    elif validate_start is None and plan.wire_spec is not None:
+        validate_start = _validate_approved_generation(project_id, node_id, plan)
+        approved_provider = plan.provider
     creation = ownership_fields(agent_node_id)
     prompt = plan.request.prompt
 
@@ -2078,8 +2115,10 @@ async def trigger_generation_core(project_id: str, node_id: str, agent_node_id: 
     await create_project_image_task_core(project_id, payload, prepared=(plan.request, plan.route), hooks=hooks)
     if context:
         await _broadcast_canvas_updated(project_id, source='agent')
+    from app.services.agent_image_specs import agent_image_preflight_spec
+
     response = {'task_id': task_id, 'type': 'image', 'node_id': node_id,
-                'model': plan.route.model, 'provider': plan.route.provider_id,
+                **agent_image_preflight_spec(plan),
                 'result_node_id': result_node_id, **_geometry(result_node)}
     if context:
         response['op_id'] = context.op_id
@@ -2141,6 +2180,7 @@ class _AgentImageLifecycle:
         self.event = {'op_id': self.metadata['op_id'], 'node_id': result_id,
                       'persisted': False, 'pending': False, 'updated_at': None, 'listener': self.persisted}
         self.registered = self.start_error = self.failure_record = None
+        self.dispatch_inputs = None
         self.registration_started = False
         self.archived = []
 
@@ -2163,6 +2203,8 @@ class _AgentImageLifecycle:
                 validate_pending(self.project_id, self.store.canvas(self.project_id), admit=True)
                 if self.validate_start is not None:
                     self.validate_start(self.task_id, self.result_id)
+                if self.plan.wire_spec is not None and self.approved_provider is not None:
+                    self.dispatch_inputs = self._image_dispatch_inputs()
                 return register_with_refs()
 
         def register_with_refs():
@@ -2210,6 +2252,35 @@ class _AgentImageLifecycle:
             return self.registered
 
         return await run_blocking_to_completion(register)
+
+    def _image_dispatch_inputs(self):
+        from app.services.canvas_image_refs import ReferenceGraph
+
+        canvas, catalog = self.store.image_reference_snapshot(self.project_id)
+        source = _snapshot_node(canvas, self.metadata['source_node_id'])
+        graph = ReferenceGraph(canvas, self.project_id, catalog)
+        selection = graph.resolve(source['id'])
+        # Result placement and Agent status can change independently of what was approved.
+        return (_node_prompt_fields(source), source.get('type'), source.get('runSettings'),
+                source.get('generation_size'), source.get('generation_resolution'),
+                source.get('aspect_ratio'), source.get('width'), source.get('height'),
+                canvas.get('settings'), selection)
+
+    def validate_image_dispatch(self):
+        if self.dispatch_inputs is None:
+            return
+        try:
+            with self.store._lock:
+                providers = _app_main.load_api_providers(read_only=True)
+                current = next((provider for provider in providers if provider['id'] == self.approved_provider['id']), None)
+                if current == self.approved_provider and self._image_dispatch_inputs() == self.dispatch_inputs:
+                    actual = self.store.check_image_reference_files(
+                        self.project_id, self.plan.payload.reference_asset_ids, fingerprint=True)
+                    if set(self.plan.reference_files).issubset(actual):
+                        return
+        except (HTTPException, ProjectStoreError, OSError, ValueError) as exc:
+            raise agent_error(409, 'CONFIRM_STALE', '生图输入或服务商规格已变更，请重新确认。') from exc
+        raise agent_error(409, 'CONFIRM_STALE', '生图输入或服务商规格已变更，请重新确认。')
 
     def register_lineage(self, task_record):
         from app.services import agent_batch, agent_generation_retry as retry
@@ -3505,7 +3576,7 @@ def _legacy_batch_input(project_id, node_id, canvas, catalog, prompt, plan, *, s
             tuple(upstream['id'] for upstream in graph._inputs(node)),
             graph.resolve(node_id, prompt_override=prompt),
             plan.payload.model_dump(exclude={'base_revision'}), plan.final_prompt,
-            (plan.route.provider_id, plan.route.model), plan.reference_files, plan.provider)
+            (plan.route.provider_id, plan.route.model), plan.reference_files, plan.provider, plan.wire_spec)
 
 
 async def prepare_batch_generation(project_id, node_ids, prompt):

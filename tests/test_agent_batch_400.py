@@ -164,8 +164,10 @@ def test_read_only_preview_matches_executed_provider_and_journals_after_turn(fx)
     assert final['approved_count'] == final['spent'] == 2 and final['concurrency'] == 1
     for entry, expected in zip(final['items'], preview['items']):
         prompt, size, model, provider, refs, kw = fx.calls.get(timeout=2)
-        assert (prompt, size, model, provider, refs) == (expected['final_prompt'], expected['size'], expected['model'],
-                                                       expected['provider'], [r['thumb'] for r in expected['refs']])
+        assert (prompt, model, provider, refs) == (expected['final_prompt'], expected['model'],
+                                                 expected['provider'], [r['thumb'] for r in expected['refs']])
+        # The stub sees the internal size; the OpenAI adapter sends aspect_ratio instead.
+        assert size == '1024x1024' and expected['size'] is None
         assert kw['image_parameters']['aspect_ratio'] == expected['aspect_ratio']
         assert kw['approved_provider']['base_url'] == 'https://example.invalid/v1'
         assert entry['attempts'] == 1 and entry['status'] == 'succeeded'
@@ -236,10 +238,11 @@ def test_external_mcp_approved_matches_preview_and_wait_is_bounded(fx):
     assert .04 <= time.monotonic() - begin < 1
     assert mcp(fx, 'batch_status', {**batch, 'wait_seconds': 601})[1]['code'] == 'INVALID_ARGUMENT'
     confirm(fx, event)
-    prompt, size, model, provider, refs, _ = fx.calls.get(timeout=4)
+    prompt, size, model, provider, refs, kw = fx.calls.get(timeout=4)
     expected = pre['items'][0]
-    assert (prompt, size, model, provider, refs) == (expected['final_prompt'], expected['size'],
-                                                     expected['model'], expected['provider'], [])
+    assert (prompt, model, provider, refs) == (expected['final_prompt'], expected['model'], expected['provider'], [])
+    assert size == '1024x1024' and expected['size'] is None
+    assert kw['image_parameters']['aspect_ratio'] == expected['aspect_ratio']
     assert mcp(fx, 'request_batch', args) == (True, {**receipt, 'status': 'approved'})
     fx.release.set()
     deadline = time.monotonic() + 5

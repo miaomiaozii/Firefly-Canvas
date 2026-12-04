@@ -161,7 +161,7 @@ async def update_nodes_core(project_id: str, args: dict) -> dict:
     prompt_gate = False
     for node_id, updates, run_patch in parsed:
         node = _require_node(nodes, node_id)
-        patch, prev = materialize_update_patch(node, updates, run_patch)
+        patch, prev = materialize_update_patch(node, updates, run_patch, canvas=snapshot)
         prompt_patch = _prompt_patch(node, updates, patch)
         prompt_gate |= bool(prompt_patch)
         patch.update(prompt_patch)

@@ -139,6 +139,7 @@ def test_preview_edits_and_removals_never_write_canvas(fx):
     ({'runSettings': {'count': 1.5}}, 400),
     ({'runSettings': {'count': 0}}, 400),
     ({'runSettings': {'aspect_ratio': 'not-a-ratio'}}, 400),
+    ({'prompt': 'valid part', 'runSettings': {'outputFormat': 'webp'}}, 400),
     ({'prompt': ''}, 400),
     ({'prompt': ['not text']}, 400),
     ({'runSettings': {'model': 'not-available', 'routingMode': 'manual'}}, 409),
@@ -146,14 +147,19 @@ def test_preview_edits_and_removals_never_write_canvas(fx):
     ({'runSettings': {'routingMode': True}}, 400),
     ({'runSettings': {'provider_id': {'id': 'offline'}}}, 400),
 ], ids=['unknown-patch', 'unknown-setting', 'bool-count', 'float-count', 'zero-count', 'ratio',
-        'empty-prompt', 'prompt-type', 'model-blocker', 'provider-blocker', 'routing-type', 'provider-type'])
+        'unsent-format', 'empty-prompt', 'prompt-type', 'model-blocker', 'provider-blocker', 'routing-type', 'provider-type'])
 def test_invalid_patch_is_atomic_and_keeps_original_confirmation(fx, patch, expected):
     _, receipt, _ = _transports_start_batch_487(fx, ['b'])
     old = read_gate(fx, receipt)
     before = fx.store.canvas(fx.pid)
     response = _preview_edit_mutate_487(fx, receipt, old, patch=patch)
     assert response.status_code == expected, response.text
-    assert response.json()['detail']['code'] == ('INVALID_ARGUMENT' if expected == 400 else 'PREFLIGHT_BLOCKED')
+    detail = response.json()['detail']
+    assert detail['code'] == ('INVALID_ARGUMENT' if expected == 400 else 'PREFLIGHT_BLOCKED')
+    if 'outputFormat' in patch.get('runSettings', {}):
+        assert detail['details'] == {'field': 'runSettings.outputFormat', 'value': 'webp', 'options': [],
+                                     'provider_id': 'offline', 'model': 'fixture'}
+        assert list_operations(OpsDb(fx.store.root), fx.pid) == []
     assert read_gate(fx, receipt) == old
     assert fx.store.canvas(fx.pid) == before and fx.calls.empty() and fx.events.empty()
     final = approve_current(fx, receipt)

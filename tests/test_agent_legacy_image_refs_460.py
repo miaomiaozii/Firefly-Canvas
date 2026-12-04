@@ -212,7 +212,8 @@ def test_changed_bytes_after_confirmation_do_not_archive(project, monkeypatch):
     monkeypatch.setattr(agent, 'request_confirmation_core', confirm)
     before = disk(project)
     response = post(project, {'node_id': 'source'})
-    assert response.status_code == 400, response.text
+    assert response.status_code == 409, response.text
+    assert response.json()['detail']['code'] == 'CONFIRM_STALE'
     project.calls.assert_not_called()
     assert disk(project) == before
 

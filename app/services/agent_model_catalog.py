@@ -26,6 +26,7 @@ from firefly_generation import (
 _RATIO = re.compile(r'[1-9][0-9]{0,8}:[1-9][0-9]{0,8}')
 _RESOLUTION = re.compile(r'(?:auto|[1-9][0-9]{0,2}k|[1-9][0-9]{1,4}p|[1-9][0-9]{0,4}[x*][1-9][0-9]{0,4}|sd|hd|fhd|uhd)', re.I)
 _QUALITY = re.compile(r'auto|low|medium|high', re.I)
+_OUTPUT_FORMAT = re.compile(r'png|jpeg|webp')
 _UNKNOWN = {
     'aspect_ratios': '未声明可验证的比例选项。',
     'resolutions': '未声明可验证的分辨率选项。',
@@ -175,18 +176,29 @@ def _agent_model_catalog_options(values, pattern):
     return list(dict.fromkeys(item for item in (values or ()) if isinstance(item, str) and pattern.fullmatch(item))) or None
 
 
-def _agent_model_catalog_public_capabilities(provider, model: str, caps: dict) -> dict:
-    spec = core.model_spec_for(model) or {}
-    params, limits = spec.get('parameters') or {}, spec.get('limits') or {}
-    ratios = allowed_aspect_ratios(provider, model, core.model_spec_for)
+def image_spec_candidate_options(model: str, caps: dict) -> dict:
+    """Catalog candidates, not a promise that a particular adapter emits them."""
+    params = (core.model_spec_for(model) or {}).get('parameters') or {}
     resolutions = caps.get('resolutions')
     if not resolutions and caps.get('arbitrary_resolution'):
         resolutions = params.get('resolution', {}).get('options') or params.get('image_size', {}).get('options')
+    return {
+        'resolution': _agent_model_catalog_options(resolutions, _RESOLUTION),
+        'quality': _agent_model_catalog_options(params.get('quality', {}).get('options'), _QUALITY),
+        'outputFormat': _agent_model_catalog_options(params.get('output_format', {}).get('options'), _OUTPUT_FORMAT),
+    }
+
+
+def _agent_model_catalog_public_capabilities(provider, model: str, caps: dict) -> dict:
+    limits = (core.model_spec_for(model) or {}).get('limits') or {}
+    ratios = allowed_aspect_ratios(provider, model, core.model_spec_for)
+    options = image_spec_candidate_options(model, caps)
     count = limits.get('n')
     capabilities = {
         'aspect_ratios': _agent_model_catalog_options(ratios, _RATIO) if caps.get('aspect_ratios') or caps.get('arbitrary_aspect_ratio') else None,
-        'resolutions': _agent_model_catalog_options(resolutions, _RESOLUTION),
-        'qualities': _agent_model_catalog_options(params.get('quality', {}).get('options'), _QUALITY),
+        'resolutions': options['resolution'],
+        'qualities': options['quality'],
+        **({'output_formats': options['outputFormat']} if options['outputFormat'] else {}),
         # A provider/model limit is distinct from the project's fan-out ceiling.
         'max_count': count if type(count) is int and count > 0 else None,
     }

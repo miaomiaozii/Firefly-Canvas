@@ -73,6 +73,7 @@ def claim(store, project, task, *, parent=None):
 
 def model_plan(plan, providers, model, *, provider_id='', change=None):
     from app.routers.api_project_library import project_image_request
+    from app.services.agent_image_specs import agent_image_preflight_spec
     wire = plan.payload.model_copy(update=change or {})
     request = project_image_request(wire)
     route = _api()._app_main.route_image_generation(request, providers, provider_id=provider_id, model=model)
@@ -80,7 +81,8 @@ def model_plan(plan, providers, model, *, provider_id='', change=None):
         # Routing aliases or resolution variants are not an approval for another identifier.
         raise _model_error()
     provider = next(p for p in providers if p['id'] == route.provider_id)
-    return replace(plan, payload=wire, request=request, route=route, provider=provider)
+    routed = replace(plan, payload=wire, request=request, route=route, provider=provider, wire_spec=None)
+    return replace(routed, wire_spec=agent_image_preflight_spec(routed))
 
 
 def _model_error():
@@ -242,18 +244,22 @@ def prepare(caller, args):
             wire = plan.payload.model_copy(update={'n': missing})
             plan = replace(plan, payload=wire, request=project_image_request(wire))
         stamp = _digest((scope, parent, node, attached, plan.reference_files,
-                         plan.payload.model_dump(exclude={'base_revision'}), plan.route.to_dict(), plan.provider))
+                         plan.payload.model_dump(exclude={'base_revision'}), plan.route.to_dict(), plan.provider,
+                         api.generation_confirmation_input(project, node['id'], plan)))
         return node['id'], parent, approved, stamp, deepcopy(plan)
 
 
 def retry_confirmation_content(caller, args, prepared):
     node, parent, _, _, plan = prepared
+    from app.services.agent_confirmation import image_primary_routes_line
+
     count = plan.request.count
+    preflight = _api().generation_confirmation_input(caller.project, node, plan)
     return (
         {'task_id': parent[1], 'node_id': node, 'n': count, 'model': plan.route.model, 'provider': plan.route.provider_id,
-         'use_snapshot': args.get('use_snapshot', True),
-         'preflight': _api().generation_confirmation_input(caller.project, node, plan)},
-        f'重新生成 {count} 张图片（重新消耗外部额度）\n模型：{plan.route.model} · {plan.route.provider_id}\n{plan.final_prompt}',
+         'use_snapshot': args.get('use_snapshot', True), 'preflight': preflight},
+        f'重新生成 {count} 张图片（重新消耗外部额度）\n模型：{plan.route.model} · {plan.route.provider_id}\n{plan.final_prompt}'
+        + image_primary_routes_line((preflight,)),
     )
 
 

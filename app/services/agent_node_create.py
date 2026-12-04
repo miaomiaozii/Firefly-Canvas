@@ -112,3 +112,18 @@ def parse_node_creation(args):
                 with at_node_creation_item(i, field):
                     raise invalid_node_creation("Batch source key must name another node in the batch", field=field)
     return batch, parsed
+
+
+def validate_created_image_specs(cards, canvas, *, batch=False):
+    """Validate after placement and references are present in the projected canvas."""
+    explicit = [(i, card) for i, card in enumerate(cards)
+                if agent_image_settings.SPEC_FIELDS & (card.get("runSettings") or {}).keys()]
+    if not explicit:
+        return
+    from app.services.agent_image_spec_validation import load_spec_providers, validate_spec_patch
+
+    providers = load_spec_providers()
+    planned = {node["id"]: node for node in canvas["nodes"]}
+    for i, card in explicit:
+        with at_node_creation_item(i if batch else None, "runSettings"):
+            validate_spec_patch(planned[card["id"]], canvas, providers, card["runSettings"])

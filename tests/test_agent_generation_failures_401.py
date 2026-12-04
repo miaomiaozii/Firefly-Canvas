@@ -87,6 +87,31 @@ def test_l1_first_503_only_uses_exact_approved_fallback_and_cleans_failed_node(f
     assert 'lastFailure' not in fx.store.find_canvas_node(fx.pid, 'a')
 
 
+def test_approved_batch_fallback_cannot_drop_explicit_quality(fx, monkeypatch):
+    config = fx.providers[0]
+    config['image_models'] += ['fallback']
+    config['image_model_capabilities']['fallback'] = deepcopy(config['image_model_capabilities']['fixture'])
+    config['model_request_modes'] = {'fallback': 'openai-json'}
+    settings = fx.store.find_canvas_node(fx.pid, 'b')['runSettings']
+    patch_node(fx, 'b', runSettings={**settings, 'quality': 'high'})
+    calls = []
+
+    async def provider(prompt, size, quality, model, refs, provider_id, **kwargs):
+        calls.append((model, quality))
+        raise upstream(503, {'message': '无可用渠道'})
+
+    monkeypatch.setattr(main, 'generate_ai_image', provider)
+    preview = rest(fx, 'preflight', {'node_ids': ['b']})[1]
+    assert not preview['blockers'] and preview['items'][0]['quality'] == 'high'
+    code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id'], 'fallback_models': ['fallback']})
+    assert code == 200, receipt
+    confirm(fx, fx.events.get(timeout=2))
+    final = status_until(fx, receipt['batch_id'], lambda d: d['status'] == 'done')
+    row, = final['items']
+    assert row['status'] == 'failed' and row['attempts'] == 1 and row['failure']['code'] == 'MODEL_UNAVAILABLE'
+    assert calls == [('fixture', 'high')] and final['spent'] == 1
+
+
 @pytest.mark.parametrize('mode,calls,code', [
     ('rate', 3, 'RATE_LIMITED'), ('quota', 1, 'QUOTA_EXHAUSTED'), ('content', 2, 'CONTENT_REJECTED'),
     ('uncertain', 2, 'TRANSIENT'), ('unknown', 2, 'UNKNOWN'), ('ref', 4, 'REF_UPLOAD_FAILED'),

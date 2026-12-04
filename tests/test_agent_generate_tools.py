@@ -131,17 +131,18 @@ class AgentGenerateToolsTests(unittest.TestCase):
             response = self._post_tool("generate/trigger", {"node_id": "img-routed"})
         self.assertEqual(response.status_code, 200, response.text)
 
-        # Auto routes within the selected provider's checked models, without a model pin.
-        router.assert_called_once()
-        req, providers = router.call_args.args
-        self.assertEqual([p["id"] for p in providers], ["test-offline"])
-        self.assertEqual(providers[0]["image_models"], ["test-image-model"])
-        self.assertNotIn("available_models", providers[0])
-        self.assertEqual(router.call_args.kwargs, {"provider_id": "", "model": ""})
-        self.assertEqual(req.size, "2048x1152")
-        self.assertEqual(req.aspect_ratio, "16:9")
-        self.assertEqual(req.resolution, "2k")
-        self.assertEqual(req.prompt, "a test subject")
+        # #571 rechecks the resolved route at admission; both resolutions must honor the same provider pin.
+        self.assertEqual(router.call_count, 2)
+        for routing_call in router.call_args_list:
+            req, providers = routing_call.args
+            self.assertEqual([p["id"] for p in providers], ["test-offline"])
+            self.assertEqual(providers[0]["image_models"], ["test-image-model"])
+            self.assertNotIn("available_models", providers[0])
+            self.assertEqual(routing_call.kwargs, {"provider_id": "", "model": ""})
+            self.assertEqual(req.size, "2048x1152")
+            self.assertEqual(req.aspect_ratio, "16:9")
+            self.assertEqual(req.resolution, "2k")
+            self.assertEqual(req.prompt, "a test subject")
 
     def test_trigger_generation_no_prompt(self):
         """generate.trigger returns 400 if node has no prompt."""

@@ -996,6 +996,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     timeout_seconds = min(timeout_seconds, max(0.001, max(saved_deadlines) - time.time()))
 
             if hooks:
+                validate_dispatch = getattr(hooks, 'validate_image_dispatch', None)
+                if not restart and validate_dispatch is not None:
+                    # Approval must still hold after asynchronous reference preparation.
+                    await asyncio.to_thread(validate_dispatch)
                 await hooks.effect('external image generation attempted')
 
             async def generate_one_candidate(candidate_index):
@@ -1410,7 +1414,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if unresolved:
             failure_record['image_poll'] = {**receipt, 'slots': {**_image_slot_outcomes(receipt['slots']), **unresolved}}
         if classify:
-            policy = provider_errors.get(exc) or describe_failure(None, route.provider_id)
+            if isinstance(detail, dict) and detail.get('code') in {'CONFIRM_STALE', 'PREFLIGHT_STALE'}:
+                policy = {'failure': detail, 'replay_safe': False, 'automatic_retry': False}
+            else:
+                policy = provider_errors.get(exc) or describe_failure(None, route.provider_id)
             if received_output or failed_outputs or upstream_task_id or len(provider_errors) != payload.n or any(
                 not outcome['replay_safe'] or outcome['failure']['code'] != policy['failure']['code']
                 for outcome in provider_errors.values()

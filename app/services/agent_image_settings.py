@@ -6,12 +6,20 @@ from app.services.agent_errors import agent_error
 from app.services.agent_node_state import _RATIO_PRESETS, _saved_ratio
 from firefly_generation import COMMON_IMAGE_SIZES, GEMINI_FLASH_IMAGE_ASPECT_RATIOS, checked_image_model
 
+SPEC_UI_VALUES = {
+    "resolution": ("auto", "1k", "2k", "4k"),
+    "quality": ("auto", "low", "medium", "high"),
+    "outputFormat": ("png", "jpeg", "webp"),
+}
+SPEC_FIELDS = SPEC_UI_VALUES.keys()
+
 RUN_SETTINGS_PROPERTIES = {
     "model": {"type": "string"},
     "provider_id": {"type": "string"},
     "aspect_ratio": {"type": "string", "description": "宽高比，例如 16:9"},
     "count": {"type": "integer", "minimum": 1, "maximum": 8},
     "routingMode": {"type": "string", "enum": ["auto", "manual"]},
+    **{key: {"type": "string", "enum": list(options)} for key, options in SPEC_UI_VALUES.items()},
 }
 # Tie order follows IMAGE_RATIO_PRESETS, not COMMON_IMAGE_SIZES pixel order.
 _RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "9:21", "1:4", "4:1", "1:8", "8:1")
@@ -25,11 +33,16 @@ def invalid(message):
 
 def validate_patch(value):
     if not isinstance(value, dict) or value.keys() - RUN_SETTINGS_PROPERTIES.keys():
-        raise invalid("runSettings must be an object containing only model, provider_id, aspect_ratio, count or routingMode")
+        raise invalid("runSettings must be an object containing only " + ", ".join(RUN_SETTINGS_PROPERTIES))
     for key, item in value.items():
         if key == "count":
             if type(item) is not int or not 1 <= item <= 8:
                 raise invalid("runSettings.count must be an integer from 1 to 8")
+        elif key in SPEC_UI_VALUES and item not in SPEC_UI_VALUES[key]:
+            values = list(SPEC_UI_VALUES[key])
+            raise agent_error(400, "INVALID_ARGUMENT", f"runSettings.{key} must use an exact canvas value",
+                              "按原样填写画布字段的取值，不要使用自定义规格。",
+                              details={"field": f"runSettings.{key}", "ui_values": values})
         elif not isinstance(item, str) or len(item) > 200:
             raise invalid(f"runSettings.{key} must be a string of at most 200 characters")
         elif key == "routingMode" and item not in ("auto", "manual"):

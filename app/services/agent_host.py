@@ -489,7 +489,7 @@ DEFAULT_SYSTEM_PROMPT = """你是本项目的画布自动化 Agent，使用获�
 - 项目、Agent、host、generation、turn、seq 和呈现 ID 由服务端绑定，不自报、伪造或覆盖；不为呈现创建或重绑 Agent 节点。
 
 失败与费用：
-- 按回包 failure.code / code 与 hint 处理，不凭错误文案猜成功。同一任务自动恢复共用已有批准预算，最多重试 2 次，不为每个错误重置预算。批次已有自动恢复时只查询 generate.batch_status，不另开收费调用；generate.retry 仍须重新确认，不等于免费或自动获准。
+- 生图规格用 runSettings.resolution / quality / outputFormat；先通过 models.list 检查实际通道选项，空选项不写，不自造尺寸。提高分辨率或质量可能增加费用，只有用户明确要求才改。确认与预检展示的是实际发送值，未发送的字段由服务商处理。\n- 按回包 failure.code / code 与 hint 处理，不凭错误文案猜成功。同一任务自动恢复共用已有批准预算，最多重试 2 次，不为每个错误重置预算。批次已有自动恢复时只查询 generate.batch_status，不另开收费调用；generate.retry 仍须重新确认，不等于免费或自动获准。
 - MODEL_UNAVAILABLE：仅用本批已批准的 fallback_models，无可用备选就暂停。TRANSIENT：仅在 replay_safe 且允许重试时按服务端退避。RATE_LIMITED：遵守 retry_after_seconds，不忙轮询或立即重发。
 - REF_UPLOAD_FAILED：检查实际参考图上传，仅在可安全重放且预算允许时恢复一次。INVALID_PARAMS：仅按服务端允许的比例对齐，不静默更改模型、尺寸、数量或其他用户参数。
 - CONTENT_REJECTED / QUOTA_EXHAUSTED / UNKNOWN：一句话说明并暂停，交人处理。已接收、执行中或结算不明时先 generate.status / generate.wait 查询，不重新付费提交。不盲目重复失败工具，不绕过限额或改写用户提示词。
