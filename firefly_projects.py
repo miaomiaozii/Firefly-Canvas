@@ -3549,8 +3549,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             return None
         with self._lock:
             opened = self.open_project(project_id)["canvas"]
-            canvas = copy.deepcopy(opened)
-            canvas.pop("history", None)
+            # Receipt checkpoints may proceed under a history lock, but must not
+            # turn the read projection's temporary outage into cached canvas state (#553, #578).
+            canvas = self._project_canvas_for_persistence(opened)
             found = False
             for node in canvas.get("nodes") or []:
                 if not isinstance(node, dict):

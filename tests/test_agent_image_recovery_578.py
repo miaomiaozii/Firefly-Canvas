@@ -8,7 +8,7 @@ import httpx
 from PIL import Image
 
 from app.services import generation
-from firefly_projects import ProjectStore
+from firefly_projects import ProjectHistoryUnavailable, ProjectStore
 from tests.test_agent_batch_400 import status_until
 from tests.test_agent_batch_partial_560 import paid, set_nodes
 from tests.test_agent_generation_failures_401 import start_batch
@@ -104,3 +104,29 @@ def test_live_unknown_agent_result_keeps_its_queryable_receipt(paid, monkeypatch
     assert recovered['result']['history_record']['id'] == history_id
     assert len(recovered['result']['image_items']) == 1
     assert [method for method, _ in requests] == ['POST', 'GET', 'GET']
+
+
+def test_provider_checkpoint_does_not_cache_history_unavailability(tmp_path, monkeypatch):
+    store = ProjectStore(tmp_path, snapshot_delay=0)
+    try:
+        project = store.create_project('Isolated checkpoint')['id']
+        node = {'id': 'result', 'type': 'smart-image', 'images': []}
+        canvas = store.apply_mutations(project, [{'op': 'upsert_node', 'node': node}], base_revision=0)
+        task = {'taskId': 'agent_img_checkpoint', 'kind': 'image', 'count': 1}
+        store.begin_image_generation(project, node['id'], task, base_revision=canvas['revision'])
+        receipt = {'slots': {'0': {'task_id': 'upstream_checkpoint'}}}
+
+        def unavailable(*args, **kwargs):
+            raise ProjectHistoryUnavailable('history.json temporarily unavailable')
+
+        with monkeypatch.context() as lock:
+            lock.setattr(store, '_load_history', unavailable)
+            assert store.canvas(project)['history_unavailable']
+            store.attach_media_generation_provider_task(project, task['taskId'], receipt)
+            assert store.flush(project)['history_unavailable']
+
+        live = store.canvas(project)
+        assert not live.get('history_unavailable')
+        assert live['nodes'][0]['pendingTasks'][0]['provider_task'] == receipt
+    finally:
+        store.close()
