@@ -2903,14 +2903,25 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 data['response_format'] = 'url'
             data.update(wire['fields'])
             headers = _svc._main('api_headers')(json_body=False, provider=provider, model=model)
+            submit_url = edit_url
+            try:
+                endpoint = httpx.URL(edit_url)
+            except httpx.InvalidURL:
+                endpoint = None  # Leave malformed targets to the ordinary request failure path.
+            # #590: Ask for an early receipt only on Soon's verified multipart endpoint.
+            if (endpoint is not None and endpoint.scheme == 'https' and endpoint.host == 'api.soonstudio.ai'
+                    and endpoint.port is None and endpoint.raw_path.partition(b'?')[0] == b'/v1/images/edits'
+                    and not (endpoint.userinfo or endpoint.fragment)):
+                submit_url = str(endpoint.copy_set_param('async', 'true'))
+                headers = {**headers, 'x-studio-channel-group': 'default', 'x-studio-request-model': model}
             if not callable(progress_callback):
                 # HTTPX computes multipart length without reading the files. Its generated boundaries have fixed length.
-                length = httpx.Request('POST', edit_url, headers=headers, data=data, files=edit_files).headers['content-length']
-                return await client.post(edit_url, headers=headers, data=data, files=edit_files), int(length)
-            request = client.build_request('POST', edit_url, headers=headers, data=data, files=edit_files)
+                length = httpx.Request('POST', submit_url, headers=headers, data=data, files=edit_files).headers['content-length']
+                return await client.post(submit_url, headers=headers, data=data, files=edit_files), int(length)
+            request = client.build_request('POST', submit_url, headers=headers, data=data, files=edit_files)
             request_headers = getattr(request, 'headers', None)
             if request_headers is None:
-                request_headers = httpx.Request('POST', edit_url, headers=headers, data=data, files=edit_files).headers
+                request_headers = httpx.Request('POST', submit_url, headers=headers, data=data, files=edit_files).headers
             response = await client.send(request, stream=True)
             total_header = str(response.headers.get('content-length') or '').strip()
             response_total = int(total_header) if total_header.isdigit() else 0

@@ -168,7 +168,12 @@ class Harness:
 
     def receive(self, request):
         assert request.method == 'POST'
-        assert request.url == httpx.URL(f'{self.base_url}/images/edits')
+        expected_url = httpx.URL(f'{self.base_url}/images/edits')
+        allowed_urls = {expected_url}
+        # #590 owns the Soon async wire contract; this stub checks the upload budget in either mode.
+        if expected_url == httpx.URL('https://api.soonstudio.ai/v1/images/edits'):
+            allowed_urls.add(expected_url.copy_set_param('async', 'true'))
+        assert request.url in allowed_urls
         assert request.headers['authorization'] == 'Bearer synthetic-589'
         body_bytes = int(request.headers['content-length'])
         assert body_bytes == len(request.content)
