@@ -1337,7 +1337,7 @@ function agentSettlePiPromptRuntime(state, detail) {
     state.status = 'idle';
     state._aborted = false;
     state._turnFailed = true;
-    agentRecordRuntimeIssue(state, 'Error', detail);
+    agentRecordRuntimeIssue(state, 'Error', detail, { promptRejected: true });
 }
 
 function handleAgentEvent(nodeId, event) {
@@ -3583,7 +3583,8 @@ function agentReconnectBannerHtml(state) {
         ? tr('smart.agentRuntimeHostHelp').replace('{host}', host) : '');
     const failure = issue && !issue.dismissed ? banner('error', tr(`smart.agentRuntime${issue.kind}`), issue.detail,
         [issue.exitCode != null && tr('smart.agentRuntimeExitCode').replace('{code}', String(issue.exitCode)), hint,
-            state.hostRunning === true && !state.stopPending && tr('smart.agentRuntimeStopFirst')].filter(Boolean).join(' · '),
+            // #548: a rejected prompt never started a turn, so there is nothing to stop.
+            state.hostRunning === true && !state.stopPending && !issue.promptRejected && tr('smart.agentRuntimeStopFirst')].filter(Boolean).join(' · '),
         restart + action('dismiss-issue', 'Dismiss'), issue.rawDetail) : (restart ? banner('connection', tr('smart.agentRuntimeStopped'), '', '', restart) : '');
     const note = state.runtimeNotice;
     const notice = note ? banner(note.level, tr(note.level === 'warning' ? 'smart.agentRuntimeWarning' : 'smart.agentRuntimeNotice'),

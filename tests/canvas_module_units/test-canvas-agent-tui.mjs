@@ -665,6 +665,10 @@ test('#533 warning/notice preserves controls; active model failure can Stop with
     assert.doesNotMatch(html(), /data-agent-runtime-action="(?:restart|reconnect)"|百炼|FIREFLY_PI_CLI|Error: ECONNREFUSED/);
     assert.match(html(), /ECONNREFUSED 127.0.0.1:1 &lt;raw&gt;/);
     assert.match(html(), /smart\.agentRuntimeStopFirst/);
+    // #548: a rejected prompt started no turn, so the banner must not ask to stop one.
+    handle({ type: 'error', level: 'error', code: 'PI_PROMPT_REJECTED', message: 'Pi 未接受本轮输入。' });
+    assert.match(html(), /Pi 未接受本轮输入。/);
+    assert.doesNotMatch(html(), /smart\.agentRuntimeStopFirst/);
     assert.equal(state().socket, socket);
 });
 
