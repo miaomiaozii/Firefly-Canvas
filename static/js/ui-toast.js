@@ -55,8 +55,8 @@
     ".ff-toast-dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;margin-top:5px;background:var(--muted);}",
     ".ff-toast-error{border-color:color-mix(in srgb,var(--danger) 40%,var(--line));}",
     ".ff-toast-error .ff-toast-dot{background:var(--danger);}",
-    ".ff-toast-success .ff-toast-dot{background:#1f8a4c}",
-    "html.studio-theme-dark .ff-toast-success .ff-toast-dot{background:#4ade80}",
+    // 成功点用 --ok：深浅主题各有一个值，不再需要暗色覆盖
+    ".ff-toast-success .ff-toast-dot{background:var(--ok)}",
     // #347：撤销按钮（action toast）——点按钮只触发 action，不随手点掉
     ".ff-toast-action{flex:0 0 auto;border:0;background:transparent;color:var(--accent);cursor:pointer;",
     "font:600 13px/1.55 var(--font-sans,system-ui,sans-serif);padding:0 0 0 6px;margin-left:auto;white-space:nowrap;}",

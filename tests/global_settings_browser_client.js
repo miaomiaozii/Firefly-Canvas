@@ -186,7 +186,7 @@
     const darkMetrics = themeMetrics('dark', themeElements);
     window.StudioTheme.apply(initialTheme);
     record('light and dark token surfaces are distinct', lightMetrics.page !== darkMetrics.page && lightMetrics.panel !== darkMetrics.panel, JSON.stringify({ light: lightMetrics, dark: darkMetrics }));
-    record('canvas accent is shared in both themes', lightMetrics.accent === '#865500' && darkMetrics.accent === '#edbd62', `${lightMetrics.accent}/${darkMetrics.accent}`);
+    record('canvas accent is shared in both themes', lightMetrics.accent === '#9a5a00' && darkMetrics.accent === '#edbd62', `${lightMetrics.accent}/${darkMetrics.accent}`);
     record('light theme content meets readable contrast', Math.min(lightMetrics.body, lightMetrics.subtitle, lightMetrics.primary, lightMetrics.input) >= 4.5, JSON.stringify(lightMetrics));
     record('dark theme content meets readable contrast', Math.min(darkMetrics.body, darkMetrics.subtitle, darkMetrics.primary, darkMetrics.input) >= 4.5, JSON.stringify(darkMetrics));
 

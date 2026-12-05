@@ -149,7 +149,7 @@
             const secondGapOk = imageGeometry.filenameToImage >= 5.9 && imageGeometry.filenameToImage <= 8.1;
             assertion('image node vertical order is toolbar -> filename -> image', imageGeometry.toolbarRect.bottom <= imageGeometry.filenameRect.top && imageGeometry.filenameRect.bottom <= imageGeometry.mediaRect.top, {toolbarBottom:imageGeometry.toolbarRect.bottom, filenameTop:imageGeometry.filenameRect.top, filenameBottom:imageGeometry.filenameRect.bottom, imageTop:imageGeometry.mediaRect.top});
             assertion('image toolbar and filename keep 6-8px geometry gaps', firstGapOk && secondGapOk, {toolbarToFilename:imageGeometry.toolbarToFilename, filenameToImage:imageGeometry.filenameToImage, scale:imageGeometry.scale});
-            assertion('image toolbar and filename typography follows foundation', imageGeometry.toolbarFont === '12px' && imageGeometry.filenameFont === '11px', {toolbar:imageGeometry.toolbarFont, filename:imageGeometry.filenameFont});
+            assertion('image toolbar and filename typography follows foundation', imageGeometry.toolbarFont === '12px' && imageGeometry.filenameFont === '12px', {toolbar:imageGeometry.toolbarFont, filename:imageGeometry.filenameFont});
             assertion('image toolbar is interactive without covering node content', imageGeometry.toolbarPointerEvents === 'auto' && imageGeometry.toolbarRect.bottom < imageGeometry.mediaRect.top, {pointerEvents:imageGeometry.toolbarPointerEvents, toolbarBottom:imageGeometry.toolbarRect.bottom, imageTop:imageGeometry.mediaRect.top});
         }
 

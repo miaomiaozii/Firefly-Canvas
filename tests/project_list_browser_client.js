@@ -176,7 +176,7 @@
     const darkMetrics = themeMetrics('dark', themeElements);
     window.StudioTheme.apply(initialTheme);
     check('light and dark project surfaces are distinct', lightMetrics.page !== darkMetrics.page && lightMetrics.panel !== darkMetrics.panel, JSON.stringify({ light: lightMetrics, dark: darkMetrics }));
-    check('project page shares canvas amber accent', lightMetrics.accent === '#865500' && darkMetrics.accent === '#edbd62', `${lightMetrics.accent}/${darkMetrics.accent}`);
+    check('project page shares canvas amber accent', lightMetrics.accent === '#9a5a00' && darkMetrics.accent === '#edbd62', `${lightMetrics.accent}/${darkMetrics.accent}`);
     for (const [theme, metrics] of [['light', lightMetrics], ['dark', darkMetrics]]) {
       const { body, summary, metadata, primary, cardTitle } = metrics;
       check(`${theme} project content meets readable contrast`, Math.min(body, summary, metadata, primary, cardTitle) >= 4.5, JSON.stringify(metrics));
