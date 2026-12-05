@@ -156,6 +156,16 @@ def test_explicit_failure_retains_humanized_reason_but_not_secrets(poll):
     assert not getattr(caught.value, 'submission_unknown', False)
 
 
+def test_587_terminal_video_poll_keeps_chinese_and_redacts_credentials(poll):
+    reason = '参考图分辨率过高请缩小后再试一次谢谢合作好吗'
+    failed = {'data': {'status': 'failed', 'error': {'message': f'{reason} {KEY} {OUTPUT}'}}}
+    with pytest.raises(generation.VideoTaskFailed) as caught:
+        script(poll, [failed])
+    assert paths(poll[1]) == [CANDIDATES[0]]
+    assert not getattr(caught.value, 'submission_unknown', False)
+    assert caught.value.detail == f'视频生成任务失败：{reason} [redacted] [redacted]'
+
+
 @pytest.mark.parametrize('auth_status', [401, 403])
 def test_auth_failure_is_unknown_only_after_fallback(poll, auth_status):
     with pytest.raises(HTTPException) as caught:

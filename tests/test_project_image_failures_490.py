@@ -217,3 +217,15 @@ def test_provider_reason_and_worker_logs_redact_sensitive_values(worker, caplog,
     exposed = state.task['error'] + caplog.text + printed.out + printed.err
     for secret in (prompt, 'fixture-secret', 'https://cdn.invalid', 'fixture-signature', worker.image['value']):
         assert secret not in exposed
+
+
+def test_587_project_image_failure_keeps_chinese_in_task_and_history(worker):
+    reason = '参考图分辨率过高请缩小后再试一次谢谢合作好吗'
+    secret = '0123456789abcdef0123456789abcdef01234567'
+    error = httpx.ReadError(f'{reason}；{secret}')
+    state = asyncio.run(worker.run(['success', error]))
+    assert state.calls == 2
+    assert state.task['status'] == state.history['status'] == 'failed'
+    for detail in (state.task['error'], state.history['error']):
+        assert f'{reason}；[redacted]' in detail
+        assert secret not in detail

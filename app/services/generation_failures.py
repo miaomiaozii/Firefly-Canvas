@@ -165,10 +165,11 @@ def provider_failure(exc):
     return None
 
 
+# Only the unlabelled token heuristic is ASCII; labelled secrets may use Unicode (#587).
 _SECRET = re.compile(
     r'(?i)(?:https?://[^\s<>"\']+|(?:bearer|basic)\s+[^\s,;"\']+|'
     r'["\']?(?:[\w-]*(?:key|token|secret|password|authorization|credential|signature|cookie)[\w-]*)["\']?\s*[:=]\s*'
-    r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s,;}]*)|[\w+/=.-]{20,})')
+    r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s,;}]*)|(?a:[\w+/=.-]{20,}))')
 
 
 def sensitive_provider_values(provider):

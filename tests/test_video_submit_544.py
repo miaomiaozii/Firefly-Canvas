@@ -214,7 +214,10 @@ def test_unrecognized_reply_is_unknown(video_544, status, shape, reason):
     (404, {'status': 'failed', 'error': 'rejected fixture-key-544'}, 'rejected [redacted]'),
     (503, {'data': {'task_status': 'REJECTED', 'error': {'message': 'bad content fixture-key-544'}}},
      'bad content [redacted]'),
-], ids=['200-failed', '404-failed-no-fallback', '503-nested-rejected'])
+    (503, {'data': {'task_status': 'REJECTED', 'error': {'message':
+        '图片像素总数超出最大限制（当前尺寸：8064x4536=36578304像素，最大允许… fixture-key-544'}}},
+     '图片像素总数超出最大限制（当前尺寸：8064x4536=36578304像素，最大允许… [redacted]'),
+], ids=['200-failed', '404-failed-no-fallback', '503-nested-rejected', '503-chinese-size-587'])
 def test_explicit_submission_failure_without_output_is_definitive(video_544, status, body, reason):
     h = video_544
     h.first_reply = httpx.Response(status, json=body)
