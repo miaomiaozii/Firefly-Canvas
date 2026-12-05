@@ -5778,6 +5778,10 @@ function smartCanvasAgentActivityBridge(){
     window.canvasResultRetrieval?.configure({
         getProjectId: () => canvasId,
         getHistory: () => canvas?.history || [],
+        getUnverifiedSubmissionLabel: () => {
+            const count = canvasState.nodes.reduce((sum, node) => sum + savedImageSubmissionReview(node).unverified.length, 0);
+            return count ? trf('smart.unverifiedSubmissionCount', {count}) : '';
+        },
         adoptCanonical: (project, isCurrent) => mergeReloadCanvasNow(project, isCurrent),
         repaint: () => { render(); scheduleSmartHistoryWindowRender(true); },
     });
@@ -10349,14 +10353,13 @@ async function cancelProjectVideoRecovery(taskId){
     }
 }
 
-function unverifiedImageSubmissionsHtml(node, overlay){
-    const markers = unverifiedImageSubmissions(node);
-    const waiting = hasWaitingSavedImageSubmission(node);
-    if(!waiting && !markers.length) return '';
+function unverifiedImageSubmissionsHtml(node, review, overlay){
+    const {unverified, waiting} = review;
+    if(!waiting && !unverified.length) return '';
     return `<div class="image-submission-review ${overlay ? 'image-submission-review-overlay' : ''}">
         ${waiting ? `<span class="image-submission-waiting" role="status">${escapeHtml(tr('smart.savedSubmissionWaiting'))}</span>` : ''}
-        ${markers.map(marker => `<div class="image-submission-review-card">
-            <span role="status">${escapeHtml(tr('smart.savedSubmissionUnknown'))}</span>
+        ${unverified.map(marker => `<div class="image-submission-review-card">
+            <span role="status">${escapeHtml(tr('smart.submissionUnconfirmed'))}</span>
             <div>
                 <button class="generation-failed-retry" type="button" data-image-submission-retry="${escapeAttr(node.id)}" data-submission-key="${escapeAttr(marker.idempotencyKey)}" ${marker.requestPayload?.prompt ? '' : 'disabled'}>${escapeHtml(tr('smart.savedSubmissionRetry'))}</button>
                 <button class="generation-failed-url" type="button" data-image-submission-abandon="${escapeAttr(node.id)}" data-submission-key="${escapeAttr(marker.idempotencyKey)}">${escapeHtml(tr('smart.savedSubmissionAbandon'))}</button>
@@ -10463,7 +10466,7 @@ function projectImageRecoveryActionsHtml(node, tasks, overlay=false){
     </details>`;
 }
 function failedGenerationBodyHtml(node, latest, layout, recoveries){
-    const error = String(latest.error || tr('smart.errRunFailed')).slice(0, 200);
+    const error = latest.submissionUnknown ? tr('smart.submissionUnconfirmed') : String(latest.error || tr('smart.errRunFailed')).slice(0, 200);
     return `<div class="loading-cell single generation-failed" style="width:${layout.width}px;height:${layout.height}px" role="status" aria-label="${escapeHtml(tr('smart.generationFailed'))}">
         <div class="generation-failed-panel">
             <span class="generation-failed-icon"><svg class="ico" aria-hidden="true"><use href="#i-triangle-alert"/></svg></span>
@@ -10969,8 +10972,13 @@ function render(){
         const isGroup = isImageNode && imgs.length > 1;
         const isPending = Boolean(node.pending || isQueued);
         const reviewInBody = isImageNode && !imgs.length && !smartPendingTasks(node).length;
-        const review = unverifiedImageSubmissionsHtml(node, !reviewInBody);
-        const body = reviewInBody && review ? review : nodeBodyHtml(node, layout, smartProjectImageRecoveries(node));
+        const reviewState = isImageNode ? savedImageSubmissionReview(node) : null;
+        const review = reviewState ? unverifiedImageSubmissionsHtml(node, reviewState, !reviewInBody) : '';
+        const abandoned = reviewState?.abandoned ? `<div class="image-submission-abandoned">
+            <span role="status">${escapeHtml(tr('smart.abandonedSubmissionNote'))}</span>
+            <button type="button" class="mini-x" data-image-submission-dismiss="${escapeAttr(node.id)}" aria-label="${escapeAttr(tr('common.close'))}">×</button>
+        </div>` : '';
+        const body = (reviewInBody && review ? review : nodeBodyHtml(node, layout, smartProjectImageRecoveries(node))) + abandoned;
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
         const hint = isLayoutFrame ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
         const deletedInputCount = Array.isArray(node.deletedInputTombstones) ? node.deletedInputTombstones.length : 0;
@@ -12755,12 +12763,13 @@ function bindNodeEvents(){
                 retryFailedGeneration(btn.dataset.imageTaskRetry, btn.dataset.taskId);
             });
         });
-        el.querySelectorAll('[data-image-submission-retry], [data-image-submission-abandon]').forEach(btn => {
+        el.querySelectorAll('[data-image-submission-retry], [data-image-submission-abandon], [data-image-submission-dismiss]').forEach(btn => {
             btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
             btn.addEventListener('click', e => {
                 e.preventDefault(); e.stopPropagation();
-                const {imageSubmissionRetry, imageSubmissionAbandon, submissionKey} = btn.dataset;
-                void resolveSavedImageSubmission(imageSubmissionRetry || imageSubmissionAbandon, submissionKey, imageSubmissionRetry ? 'retry' : 'abandon');
+                const {imageSubmissionRetry, imageSubmissionAbandon, imageSubmissionDismiss, submissionKey} = btn.dataset;
+                void resolveSavedImageSubmission(imageSubmissionRetry || imageSubmissionAbandon || imageSubmissionDismiss,
+                    submissionKey, imageSubmissionRetry ? 'retry' : imageSubmissionAbandon ? 'abandon' : 'dismiss');
             });
         });
         el.querySelectorAll('[data-image-task-url]').forEach(btn => {
@@ -16702,7 +16711,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
             pendingNode.running = false;
             pendingNode.pending = Math.max(1, Number(pendingNode.pending || 0), smartGenerationSubmissions(pendingNode).length);
             scheduleSave();
-            toast((e.message || tr('smart.submitUnknownRecover')).slice(0, 160));
+            toast(tr('smart.submissionUnconfirmed'));
             return;
         }
         const remainingTasks = smartPendingTasks(pendingNode);

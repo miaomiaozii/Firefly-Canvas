@@ -3,7 +3,7 @@ var canvasResultRetrieval = (function () {
     'use strict';
     let services = {}, project = '', epoch = 0, version = 0, timer = null, loading = null;
     let groups = new Map(), pending = new Set(), chains = new Map(), notices = new Map();
-    let listError = '', panelOpen = false, paintedKey = '';
+    let listError = '', panelOpen = false, paintedKey = '', unverifiedLabel = '';
     const working = new Set(['downloading', 'retrying', 'recovering']);
     const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const en = () => window.StudioI18n?.lang() === 'en';
@@ -169,8 +169,13 @@ var canvasResultRetrieval = (function () {
         const badge = document.getElementById('smartRetrievalToggle');
         if (!badge) return;
         const n = listedGroups().reduce((sum,group) => sum + remaining(group).length, 0);
-        badge.hidden = !groups.size && !listError;
-        const label = listError ? text('取回列表读取失败','Retrieval list unavailable') : `${n} ${text('张待取回','awaiting retrieval')}`;
+        // Local submission markers are not authoritative original slots and cannot change that count.
+        unverifiedLabel = services.getUnverifiedSubmissionLabel?.() || '';
+        badge.hidden = !groups.size && !listError && !unverifiedLabel;
+        if(badge.hidden) panelOpen = false;
+        const originals = listError ? text('取回列表读取失败','Retrieval list unavailable')
+            : groups.size ? `${n} ${text('张待取回','awaiting retrieval')}` : '';
+        const label = [originals, unverifiedLabel].filter(Boolean).join(' · ');
         let count = document.getElementById('smartRetrievalCount') || badge.querySelector('.retrieval-count');
         if (!count) {
             count = document.createElement('span');
@@ -188,7 +193,7 @@ var canvasResultRetrieval = (function () {
         if (!panelOpen) return;
         const expanded = new Set([...panel.querySelectorAll('details')].filter(details => details.open).map(panelIdentity));
         const scrollTop = panel.scrollTop;
-        panel.innerHTML = `<header><strong>${text('本项目待取回','Project retrievals')}</strong><button type="button" data-retrieval-close aria-label="${text('关闭','Close')}">×</button></header>${listError ? `<p role="alert">${esc(listError)}</p><button type="button" data-retrieval-refresh>${text('重新读取','Reload')}</button>` : ''}${listedGroups().filter(group => missing(group).length).map((group,index) => `<section data-retrieval-group="${esc(group.history_id)}"><h3>${esc(groupHeading(group,index))}</h3>${summaryHtml(group)}<div class="retrieval-project-slots">${group.items.map(item => slotHtml(group,item)).join('')}</div></section>`).join('') || `<p>${text('没有待取回原件','No pending originals')}</p>`}`;
+        panel.innerHTML = `<header><strong>${text('本项目待取回','Project retrievals')}</strong><button type="button" data-retrieval-close aria-label="${text('关闭','Close')}">×</button></header>${unverifiedLabel ? `<p role="status">${esc(unverifiedLabel)}</p>` : ''}${listError ? `<p role="alert">${esc(listError)}</p><button type="button" data-retrieval-refresh>${text('重新读取','Reload')}</button>` : ''}${listedGroups().filter(group => missing(group).length).map((group,index) => `<section data-retrieval-group="${esc(group.history_id)}"><h3>${esc(groupHeading(group,index))}</h3>${summaryHtml(group)}<div class="retrieval-project-slots">${group.items.map(item => slotHtml(group,item)).join('')}</div></section>`).join('') || `<p>${text('没有待取回原件','No pending originals')}</p>`}`;
         panel.querySelector('[data-retrieval-close]').onclick = () => { panelOpen=false; paintToolbar(); badge.focus(); };
         const retry = panel.querySelector('[data-retrieval-refresh]');
         if(retry) retry.onclick = () => void refresh();
@@ -245,7 +250,11 @@ var canvasResultRetrieval = (function () {
         if(p === project) return;
         project=p; epoch++; version++; groups=new Map(); pending=new Set(); chains=new Map(); notices=new Map(); loading=null; listError=''; panelOpen=false; paintedKey=''; clearTimeout(timer); timer=null; paintToolbar();
     }
-    function sync() { syncProject(); if(project && !loading && !timer) void refresh(); }
+    function sync() {
+        syncProject();
+        if((services.getUnverifiedSubmissionLabel?.() || '') !== unverifiedLabel) paintToolbar();
+        if(project && !loading && !timer) void refresh();
+    }
     async function resumeRestoredHistory(projectId, historyId, generation, isCurrent) {
         syncProject();
         const e=epoch;

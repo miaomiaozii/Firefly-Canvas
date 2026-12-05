@@ -222,9 +222,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        self.assertEqual(rev["reverse_names"], 289)
+        self.assertEqual(rev["reverse_names"], 288)
         self.assertEqual(rev["reverse_core_refs"], 1068)
-        self.assertEqual(rev["core_dominant_names"], 191)
+        self.assertEqual(rev["core_dominant_names"], 190)
         self.assertEqual(rev["core_dominant_core_refs"], 863)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
@@ -235,10 +235,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),
                                            ("clearSmartFailedGenerationTasks", 2, 2),
                                            ("smartProjectImageRecoveries", 1, 0),
-                                           ("savedImageSubmissionState", 1, 4),
-                                           ("unverifiedImageSubmissions", 1, 0),
+                                           ("savedImageSubmissionState", 1, 2),
+                                           ("savedImageSubmissionReview", 2, 0),
                                            ("resolveSavedImageSubmission", 1, 0),
-                                           ("hasWaitingSavedImageSubmission", 1, 0),
                                            ("rememberRemovedImageSubmissions", 1, 0)):
             row = rows[("canvas-generation-tasks.js", name)]
             self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))

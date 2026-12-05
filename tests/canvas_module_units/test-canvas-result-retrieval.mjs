@@ -233,6 +233,23 @@ test('toolbar server group outside client history window posts only its own sele
     assert.equal(api.nodeGroup({id:'n',pendingTasks:[{taskId:'t',download:{history_id:'h'}}]}),null);
 });
 
+test('#606 retiring a local submission changes the badge without touching four server originals',async()=>{
+    const group=dto();
+    group.items[0]={...group.items[0],status:'failed',can_retrieve:true,output_id:null};
+    const {api,harness,state,calls}=await setup(group);
+    state.history=[];
+    let unverified='1 笔提交待确认';
+    const badge=harness.element('smartRetrievalToggle');
+    api.configure({getUnverifiedSubmissionLabel:()=>unverified});
+    api.sync();
+    assert.equal(badge.title,'4 张待取回 · 1 笔提交待确认');
+    unverified='';
+    api.sync();
+    assert.equal(badge.title,'4 张待取回');
+    assert.equal(badge.hidden,false);
+    assert.ok(calls.every(call=>call.options?.method !== 'POST'));
+});
+
 test('three saved plus confirmed unavailable is an outcome, not one awaiting retrieval',async()=>{
     const group=dto();group.items.forEach((item,index)=>Object.assign(item,{status:index===3?'unavailable':'succeeded',can_retrieve:false}));
     const {api}=await setup(group),html=api.summaryHtml(group);

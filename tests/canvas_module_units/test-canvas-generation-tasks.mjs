@@ -1594,6 +1594,35 @@ test('#576 an original terminal receipt clears the saved marker’s busy state',
     assert.ok(harness.fetchLog.every(entry => entry.options?.method !== 'POST'));
 });
 
+test('#606 waits for explicit consent, deduplicates clicks and revalidates the original marker', async () => {
+    const marker = {idempotencyKey:'original', requestPayload:{prompt:'original'}};
+    const node = {id:'img', pending:1, generationSubmissions:[marker]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    harness.flushResult = true;
+    harness.fetchResponder = () => fakeResponse({ok:false, status:404});
+    let answer;
+    const dialogs = [];
+    ctx.ffDialog = {ask:options => { dialogs.push(options); return new Promise(resolve => { answer = resolve; }); }};
+    const resolve = globalFunction(ctx, 'resolveSavedImageSubmission');
+    await globalFunction(ctx, 'lookupSavedImageSubmission')(node.id, marker.idempotencyKey);
+    const retry = resolve(node.id, marker.idempotencyKey, 'retry');
+    await resolve(node.id, marker.idempotencyKey, 'abandon');
+    assert.equal(dialogs.length, 1);
+    assert.equal(dialogs[0].message, 'smart.retryUnknownCharge');
+    assert.equal(node.generationSubmissions[0].idempotencyKey, marker.idempotencyKey);
+    assert.ok(harness.fetchLog.every(entry => entry.options?.method !== 'POST'));
+    answer(false);
+    await retry;
+    assert.equal(node.pending, 1);
+    const abandon = resolve(node.id, marker.idempotencyKey, 'abandon');
+    assert.equal(dialogs[1].message, 'smart.abandonUnknownCharge');
+    node.generationSubmissions = [];
+    answer(true);
+    await abandon;
+    assert.equal(node.pending, 1, 'the canvas may settle the original while the prompt is open');
+    assert.ok(harness.fetchLog.every(entry => entry.options?.method !== 'POST'));
+});
+
 test('#576 abandon retires only the chosen saved marker without a POST', async () => {
     const first = {idempotencyKey:'first', requestPayload:{prompt:'first'}};
     const second = {idempotencyKey:'second', requestPayload:{prompt:'second'}};
@@ -1602,9 +1631,22 @@ test('#576 abandon retires only the chosen saved marker without a POST', async (
     harness.fetchResponder = () => fakeResponse({ok:false, status:404});
     globalFunction(ctx, 'resumeSmartPendingTasks')();
     await tick();
-    await globalFunction(ctx, 'resolveSavedImageSubmission')(node.id, first.idempotencyKey, 'abandon');
+    const resolve = globalFunction(ctx, 'resolveSavedImageSubmission');
+    const review = globalFunction(ctx, 'savedImageSubmissionReview');
+    ctx.ffDialog = {ask:async () => false};
+    await resolve(node.id, first.idempotencyKey, 'abandon');
+    assert.equal(node.pending, 2);
+    assert.equal(review(node).abandoned, false);
+    assert.equal(review(node).unverified.length, 2);
+    ctx.ffDialog = {ask:async () => true};
+    await resolve(node.id, first.idempotencyKey, 'abandon');
     assert.deepEqual(node.generationSubmissions.map(marker => marker.idempotencyKey), ['second']);
     assert.equal(node.pending, 1);
+    assert.equal(review(node).abandoned, true);
+    assert.equal(review(node).unverified.length, 1);
+    await resolve(node.id, '', 'dismiss');
+    assert.equal(review(node).abandoned, false);
+    assert.equal(review(node).unverified.length, 1);
     assert.ok(harness.fetchLog.every(entry => entry.options?.method !== 'POST'));
 });
 
@@ -1620,7 +1662,9 @@ test('#576 a lost resubmission response cannot cause a second POST', async () =>
     const resume = globalFunction(ctx, 'resumeSmartPendingTasks');
     resume();
     await tick();
+    ctx.ffDialog = {ask:async () => true};
     await globalFunction(ctx, 'resolveSavedImageSubmission')(node.id, marker.idempotencyKey, 'retry');
+    assert.equal(harness.element('toast').textContent, 'smart.submissionUnconfirmed');
     resume();
     await tick();
     const posts = harness.fetchLog.filter(entry => entry.options?.method === 'POST');
@@ -2327,7 +2371,8 @@ test('#543 return3: manual URL clears the real history-derived failure card with
     resume();
     await tick();
     assert.match(card().html, /generation-failed-panel/);
-    assert.match(card().html, /history-only failure/);
+    assert.match(card().html, /smart\.submissionUnconfirmed/);
+    assert.equal(globalFunction(ctx, 'smartProjectImageRecoveries')(node)[0].error, 'history-only failure');
     assert.equal(node.failedGenerationTasks, undefined, 'the displayed failure came from history, not the node');
     card().click('[data-image-task-url]');
     await tick();
@@ -2663,7 +2708,7 @@ for(const mode of ['poll', 'reload', 'dispatching']) test(`#543 return2: ${mode}
         assert.equal(harness.fetchLog.length, 1);
     }
     assert.match(card().html, /generation-failed-panel/);
-    assert.match(card().html, /paid, result unknown/);
+    assert.match(card().html, /smart\.submissionUnconfirmed/);
     assert.equal(card().html.includes('data-image-task-query'), canRecover);
     assert.equal(queries, 0, 'poll and reload must not query previously paid results');
     if(canRecover){
@@ -2896,12 +2941,15 @@ test('retryFailedGeneration: 先取回归档，旧提交需要单独的计费确
         };
         await globalFunction(ctx, 'retryFailedGeneration')('img-2');
         assert.equal(harness.fetchLog.filter(entry => entry.options?.method === 'POST').length, 0);
+        let confirmations = 0;
+        ctx.ffDialog = {ask:async () => { confirmations++; return true; }};
         const resolve = globalFunction(ctx, 'resolveSavedImageSubmission');
         const settled = resolve('img-2', 'k-old', 'retry');
         await resolve('img-2', 'k-old', 'retry');
         await tick();
         const postEntry = harness.fetchLog.find(f => f.url === '/api/project-library/proj-1/image-generation-tasks' && f.options.method === 'POST');
         assert.ok(postEntry, '重新生成发了 POST');
+        assert.equal(confirmations, 1);
         const body = JSON.parse(postEntry.options.body);
         assert.match(body.idempotency_key, /^browser:proj-1:/);
         assert.equal(harness.fetchLog.filter(entry => entry.options?.method === 'POST').length, 1);
