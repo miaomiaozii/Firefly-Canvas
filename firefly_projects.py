@@ -2760,6 +2760,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     return {"canvas": result, "deleted": [], "removed_files": [], "reset_node_ids": [],
                             **({"undo_id": undo_id} if undo_id else {})}
 
+                self._cleanup_expired_deleted_media_locked(project_id)
                 media_index = self._load_media_index(project_id)
                 project_dir = self._project_directory(project_id)
                 preview_root = self._safe_project_path(project_dir, "previews")

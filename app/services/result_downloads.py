@@ -428,6 +428,7 @@ async def stream_result(url, path, state, save, *, client_factory=None, resolve=
                     finally:
                         state['downloaded_bytes'] = path.stat().st_size
                         save()
+                    # num_bytes_downloaded is wire/compressed bytes; aiter_bytes yields decoded bytes.
                     if ((declared is not None and response.num_bytes_downloaded != declared)
                             or (new_total is not None and offset + added != new_total)):
                         raise ProjectStoreError('结果下载不完整')
@@ -1059,6 +1060,7 @@ class ResultDownloads:
             try:
                 return self.public(await self.failed(history_id, exc, project_id=project_id, generation=generation))
             except (FileNotFoundError, ProjectStoreError):
+                # Missing histories or unprovable ownership must never resurrect user-deleted state.
                 return self.public({**queue, 'status': 'unavailable', 'error': '原节点或生成记录已失效'})
 
     async def _retrieve_one(self, project_id, history_id, item_id, refresh, writer, generation):
