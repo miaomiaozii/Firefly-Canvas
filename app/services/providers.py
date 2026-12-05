@@ -599,16 +599,21 @@ def _public_global_preferences(raw):
     raw = raw if isinstance(raw, dict) else {}
     theme = raw.get('theme')
     # #365、#423：旧语言和未验证的文件访问模式只以安全值生效。
-    return {'theme': theme if theme in ('light', 'dark') else 'dark',
+    return {'theme': theme if theme in ('light', 'dark') else 'light',
             'language': 'zh', 'agent_file_access': 'read-only',
             'upstream_direct': raw.get('upstream_direct') is not False,
             'chat_dock_enabled': raw.get('chat_dock_enabled') is True}
 
 
-def load_global_preferences():
+def load_global_preferences_snapshot() -> tuple[dict, bool]:
     with _GLOBAL_PREFERENCES_LOCK:
         raw = firefly_json_io.read_global_json(_svc._main('GLOBAL_SETTINGS_FILE'), dict, encoding='utf-8-sig')
-        return _public_global_preferences(raw)
+        theme_saved = isinstance(raw, dict) and raw.get('theme') in ('light', 'dark')
+        return _public_global_preferences(raw), theme_saved
+
+
+def load_global_preferences():
+    return load_global_preferences_snapshot()[0]
 
 
 def save_global_preferences(theme: Optional[str], language: str, autosave_interval_minutes: Optional[int]=None,
@@ -626,7 +631,11 @@ def save_global_preferences(theme: Optional[str], language: str, autosave_interv
         if isinstance(chat_dock_enabled, bool):
             preferences['chat_dock_enabled'] = chat_dock_enabled
         public = _public_global_preferences(preferences)
+        theme_saved = preferences.get('theme') in ('light', 'dark')
         preferences.update(public)
+        if not theme_saved:
+            # #602: an unrelated save must not promote the fallback over a browser preference.
+            preferences.pop('theme')
         firefly_json_io.write_json_atomic(path, preferences)
         return public
 

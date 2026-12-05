@@ -190,7 +190,8 @@ async def update_global_preferences(payload: GlobalPreferencesPayload):
 
 @router.get('/api/global-settings/preferences')
 async def get_global_preferences():
-    return {'preferences': load_global_preferences()}
+    preferences, theme_saved = _svc.providers.load_global_preferences_snapshot()
+    return {'preferences': preferences, 'theme_saved': theme_saved}
 
 @router.post('/api/global-settings/project-library')
 async def update_project_library(payload: ProjectLibraryChangeRequest):

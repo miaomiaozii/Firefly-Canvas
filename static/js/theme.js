@@ -238,6 +238,7 @@
     window.StudioTheme = {
         key: KEY,
         get: currentTheme,
+        getApplied: () => document.documentElement.classList.contains('studio-theme-dark') ? 'dark' : 'light',
         apply: applyTheme,
         set(theme){
             const next = theme === 'dark' ? 'dark' : 'light';

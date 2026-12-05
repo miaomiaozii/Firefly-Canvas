@@ -1600,7 +1600,7 @@
         {
           "module": "app/services/providers.py",
           "ordinal": 1,
-          "ast_sha256": "0ef6ba53c44dc3f634be8380efb5f66927b04446f4f1a8a3a231e52dd41735ef"
+          "ast_sha256": "4c27ed830ab511f44d842da89a6c8fb7fd58d3cf596ea95d6b1fc827334ee3e4"
         }
       ]
     },
@@ -3240,7 +3240,7 @@
         {
           "module": "app/services/providers.py",
           "ordinal": 1,
-          "ast_sha256": "bce452e01b409b5759f6db972c2b1cf2f6f09d9af70704bae72225d7ca4f8304"
+          "ast_sha256": "c5bf367251304904a996955ee35eb0326ebe5aaaf47868a741671b6ed3173e3b"
         }
       ]
     },

@@ -5,6 +5,8 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../static/js/global-settings.js', import.meta.url), 'utf8');
 const translations = readFileSync(new URL('../static/js/i18n/studio.js', import.meta.url), 'utf8');
+const themeScript = readFileSync(new URL('../static/js/theme.js', import.meta.url), 'utf8');
+const preferenceScript = readFileSync(new URL('../static/js/global-preferences.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../static/global-settings.html', import.meta.url), 'utf8');
 const bypass = '[data-field="image_bypass_system_proxy"]';
 
@@ -50,11 +52,15 @@ class Element {
     replaceChildren(...children) { for (const child of [...this.children]) child.remove(); this.append(...children); }
     get options() { return this.children; }
     get classList() {
-        return {toggle: (name, on) => {
-            const classes = new Set(this.className.split(/\s+/).filter(Boolean));
-            if (on) classes.add(name); else classes.delete(name);
-            this.className = [...classes].join(' ');
-        }};
+        return {
+            contains: name => this.className.split(' ').includes(name),
+            add: name => this.classList.toggle(name, true),
+            toggle: (name, on) => {
+                const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+                if (on) classes.add(name); else classes.delete(name);
+                this.className = [...classes].join(' ');
+            },
+        };
     }
     get root() { return this.parentNode?.root || this; }
     get nextElementSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1]; }
@@ -105,6 +111,11 @@ async function boot(language = 'zh', receipts = {}) {
     const document = new Element('document');
     document.innerHTML = html;
     document.body = document.querySelector('body');
+    document.head = document.querySelector('head');
+    document.documentElement = document.querySelector('html');
+    document.documentElement.style = {setProperty() {}};
+    const storage = new Map(Object.entries(receipts.themeStorage || {}));
+    const windowEvents = new Map();
     const elements = new Proxy({}, {get: (_, id) => document.getElementById(id)});
     const calls = [];
     let providers = [
@@ -152,7 +163,7 @@ async function boot(language = 'zh', receipts = {}) {
             if (receipts.clipboardError) throw new Error('fake clipboard unavailable');
             clipboard.push(text);
         }}},
-        StudioI18n: {register: value => Object.assign(dictionary, value), t: key => dictionary[key]?.[language] || key, lang: () => language},
+        StudioI18n: {register: value => Object.assign(dictionary, value), t: key => dictionary[key]?.[language] || key, lang: () => language, set() {}},
         location: new URL(receipts.origin || 'http://private-qa.invalid'),
         FireflyChatDockClient: {
             async hello() { dockCalls.push('hello'); return receipts.dockHello ?? null; },
@@ -164,7 +175,19 @@ async function boot(language = 'zh', receipts = {}) {
                 return receipts.uninstallConfirmed ?? false;
             },
         },
-        addEventListener() {},
+        localStorage: {
+            getItem: key => storage.get(key) ?? null,
+            setItem: (key, value) => storage.set(key, String(value)),
+        },
+        getComputedStyle: () => ({}),
+        CustomEvent: class { constructor(type, opts) { this.type = type; this.detail = opts.detail; } },
+        addEventListener(type, listener) {
+            if (!windowEvents.has(type)) windowEvents.set(type, []);
+            windowEvents.get(type).push(listener);
+        },
+        dispatchEvent(event) {
+            for (const listener of windowEvents.get(event.type) || []) listener(event);
+        },
         BroadcastChannel: class { postMessage(message) { messages.push(message); } },
         async fetch(url, options = {}) {
             const body = options.body ? JSON.parse(options.body) : null;
@@ -185,6 +208,10 @@ async function boot(language = 'zh', receipts = {}) {
                 if (receipts.preferenceError) return {ok: false, json: async () => ({detail: 'test save failure'})};
                 preferences = {...preferences, ...body};
                 data = {preferences: preferenceReceipt({language: 'zh', agent_file_access: 'read-only'})};
+            } else if (url === '/api/global-settings/preferences' && receipts.themeBootstrap) {
+                if (receipts.themeGate) await receipts.themeGate;
+                if (receipts.themeReadError) return {ok: false, status: 503};
+                data = {preferences: preferenceReceipt(), theme_saved: receipts.themeSaved};
             } else if (url === '/api/global-settings/project-library' && options.method === 'POST') {
                 library.path = body.path;
                 data = {project_library: library, migration: {file_count: 2}};
@@ -209,6 +236,10 @@ async function boot(language = 'zh', receipts = {}) {
     context.top = receipts.embedded ? {postMessage: message => messages.push(message)} : context;
     context.parent = context.top;
     vm.runInContext(translations, context);
+    if (receipts.themeBootstrap) {
+        vm.runInContext(themeScript, context);
+        vm.runInContext(preferenceScript, context);
+    }
     vm.runInContext(source, context);
     await settle();
     assert.equal(elements.pageStatus.dataset.kind, receipts.recovery ? 'error' : 'success', elements.pageStatus.textContent);
@@ -227,10 +258,75 @@ async function boot(language = 'zh', receipts = {}) {
         }
         now = until;
     };
-    return {document, elements, calls, messages, nav, tick, dockCalls, clipboard, preferenceReads,
+    return {document, elements, calls, messages, nav, tick, dockCalls, clipboard, preferenceReads, context, storage,
         addRemoteProvider() { providers.push({...providers[0], id: 'remote', name: 'Remote provider'}); revision++; },
         card: id => elements.providerList.children.find(card => card.dataset.providerId === id)};
 }
+
+for (const scenario of [
+    {name: 'no stored theme', effective: 'light', server: 'dark', saved: false, storage: {}},
+    {name: 'modern key before legacy alias when server has no theme', effective: 'light', server: 'dark', saved: false, storage: {studio_theme: 'light', canvas_theme: 'dark'}},
+    {name: 'only a legacy dark theme', effective: 'dark', server: 'light', saved: false, storage: {canvas_theme: 'dark'}},
+    {name: 'only the service theme', effective: 'dark', server: 'dark', saved: true, storage: {}},
+    {name: 'existing explicit service light versus local dark', effective: 'light', server: 'light', saved: true, storage: {studio_theme: 'dark'}},
+    {name: 'existing explicit service dark versus local light', effective: 'dark', server: 'dark', saved: true, storage: {studio_theme: 'light'}},
+    {name: 'failed server preference read', effective: 'dark', server: 'light', saved: false, storage: {studio_theme: 'dark'}, fail: true},
+]) {
+    test(`#602 matches the applied theme for ${scenario.name}`, async () => {
+        const {document, elements, storage, calls} = await boot('zh', {
+            themeBootstrap: true, themeSaved: scenario.saved, themeStorage: scenario.storage,
+            preferences: {theme: scenario.server}, themeReadError: scenario.fail,
+        });
+        assert.equal(document.documentElement.classList.contains('studio-theme-dark'), scenario.effective === 'dark');
+        assert.equal(document.body.classList.contains('studio-theme-dark'), scenario.effective === 'dark');
+        assert.equal(elements.themeSelect.value, scenario.effective);
+        for (const key of ['studio_theme', 'canvas_theme']) {
+            assert.equal(storage.get(key), scenario.saved ? scenario.effective : scenario.storage[key]);
+        }
+        assert.ok(calls.every(call => call.method === 'GET'));
+    });
+}
+
+test('#602 preserves the draft across refresh and does not let a late startup response undo Save', async () => {
+    let release;
+    const themeGate = new Promise(resolve => { release = resolve; });
+    const {document, elements, storage, calls, context} = await boot('zh', {
+        themeBootstrap: true, themeSaved: true, themeGate,
+        themeStorage: {studio_theme: 'light'}, preferences: {theme: 'dark'},
+    });
+    assert.equal(elements.themeSelect.value, 'light');
+    elements.themeSelect.value = 'dark';
+    await elements.themeSelect.fire('change');
+    await elements.refreshAll.fire('click');
+    assert.equal(elements.themeSelect.value, 'dark');
+    context.StudioTheme.apply('dark');
+    elements.themeSelect.value = 'light';
+    await elements.themeSelect.fire('change');
+    const save = elements.savePreferences.fire('click');
+    await settle();
+    assert.equal(calls.filter(call => call.method === 'PATCH').length, 0);
+    release();
+    await save;
+    assert.deepEqual(calls.filter(call => call.method === 'PATCH').map(call => call.body), [{theme: 'light', upstream_direct: true}]);
+    assert.equal(document.documentElement.classList.contains('studio-theme-dark'), false);
+    assert.equal(elements.themeSelect.value, 'light');
+    assert.equal(storage.get('studio_theme'), 'light');
+});
+
+test('#602 follows live theme application without using its old server snapshot', async () => {
+    const {elements, context} = await boot('zh', {
+        themeBootstrap: true, themeSaved: true, preferences: {theme: 'dark'},
+    });
+    context.StudioTheme.apply('light');
+    assert.equal(elements.themeSelect.value, 'light');
+    await elements.refreshAll.fire('click');
+    assert.equal(elements.themeSelect.value, 'light');
+    elements.themeSelect.value = 'dark';
+    await elements.themeSelect.fire('change');
+    await elements.refreshAll.fire('click');
+    assert.equal(elements.themeSelect.value, 'dark');
+    assert.equal(context.document.documentElement.classList.contains('studio-theme-dark'), false);
+});
 
 test('#557 reloads the saved list after a conflict without merging or losing the local draft', async () => {
     const receipts = {requireRevision: true};

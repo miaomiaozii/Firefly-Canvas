@@ -359,12 +359,36 @@ class GlobalSettingsApiTests(unittest.TestCase):
 
     def test_new_install_defaults_are_persisted_only_on_save(self):
         path = Path(main.GLOBAL_SETTINGS_FILE)
-        expected = {"theme": "dark", "language": "zh", "agent_file_access": "read-only",
+        expected = {"theme": "light", "language": "zh", "agent_file_access": "read-only",
                     "upstream_direct": True, "chat_dock_enabled": False}
-        self.assertEqual(self.client.get("/api/global-settings/preferences").json()["preferences"], expected)
+        self.assertEqual(self.client.get("/api/global-settings/preferences").json(),
+                         {"preferences": expected, "theme_saved": False})
         self.assertFalse(path.exists())
-        self.assertEqual(main.save_global_preferences("dark", "zh"), expected)
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), expected)
+        self.assertEqual(main.save_global_preferences("dark", "zh"), {**expected, "theme": "dark"})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {**expected, "theme": "dark"})
+        self.assertEqual(self.client.get("/api/global-settings/preferences").json(),
+                         {"preferences": {**expected, "theme": "dark"}, "theme_saved": True})
+
+    def test_unrelated_patch_does_not_turn_theme_fallback_into_saved_theme(self):
+        path = Path(main.GLOBAL_SETTINGS_FILE)
+        path.write_text(json.dumps({"other": "keep"}), encoding="utf-8")
+        saved = self.client.patch("/api/global-settings/preferences", json={"upstream_direct": False})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()["preferences"]["theme"], "light")
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("theme", persisted)
+        self.assertEqual(persisted["other"], "keep")
+        self.assertIs(persisted["upstream_direct"], False)
+        self.assertIs(self.client.get("/api/global-settings/preferences").json()["theme_saved"], False)
+
+        saved = self.client.patch("/api/global-settings/preferences", json={"theme": "light"})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["theme"], "light")
+        self.assertIs(self.client.get("/api/global-settings/preferences").json()["theme_saved"], True)
+        unrelated = self.client.patch("/api/global-settings/preferences", json={"upstream_direct": True})
+        self.assertEqual(unrelated.status_code, 200)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["theme"], "light")
+        self.assertIs(self.client.get("/api/global-settings/preferences").json()["theme_saved"], True)
 
     def test_corrupt_settings_are_not_overwritten_when_quarantine_fails(self):
         import firefly_json_io

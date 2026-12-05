@@ -12,6 +12,14 @@
   const issueActions = document.getElementById('settingsIssueActions');
   const refreshAll = document.getElementById('refreshAll');
   const themeSelect = document.getElementById('themeSelect');
+  let appliedTheme = window.StudioTheme?.getApplied?.() || 'light';
+  themeSelect.value = appliedTheme;
+  window.addEventListener('studio-theme-change', event => {
+    const theme = event.detail.theme;
+    // #602: a live theme change updates the displayed value, not an unsaved selection.
+    if(themeSelect.value === appliedTheme) themeSelect.value = theme;
+    appliedTheme = theme;
+  });
   const upstreamDirect = document.getElementById('upstreamDirect');
   const addProvider = document.getElementById('addProvider');
   const saveProviders = document.getElementById('saveProviders');
@@ -588,7 +596,6 @@
     }));
   }
 
-  const savedTheme = preferences => preferences?.theme || 'dark';
   const savedDirect = preferences => preferences?.upstream_direct !== false;
   const savedLibraryPath = library => library?.path || '';
 
@@ -637,7 +644,6 @@
       cards.forEach(card => invalidateProviderTest(card, false));
     }
     renderCli(data.cli);
-    if(!previous || themeSelect.value === savedTheme(previous.preferences)) themeSelect.value = savedTheme(data.preferences);
     if(!previous || upstreamDirect.checked === savedDirect(previous.preferences)) upstreamDirect.checked = savedDirect(data.preferences);
     if(!previous || libraryPath.value === savedLibraryPath(previous.project_library)) libraryPath.value = savedLibraryPath(data.project_library);
     document.getElementById('librarySummary').textContent = librarySummaryText(data.project_library);
@@ -923,6 +929,8 @@
     try {
       const theme = themeSelect.value;
       const body = {theme, upstream_direct: upstreamDirect.checked === true};
+      // #602: a late startup snapshot must not repaint over a successful Save.
+      await window.FireflyGlobalPreferences?.load();
       const saved = await requestJson('/api/global-settings/preferences', {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
       if(savedDirect(state.preferences) !== savedDirect(saved.preferences)){
         [...providerList.querySelectorAll('.provider-card')].forEach(card => invalidateProviderTest(card, false));
