@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from tests import test_agent_ops_generation_route_393 as generation_tests
 from tests.agent_image_task_fakes import patch_archive, patch_candidate
+from tests.image_test_support import rgba_png
 from tests.test_agent_ops_store import record
 from app.routers import api_agent_tools as routes
 from app.services import agent_ops_store
@@ -109,7 +110,7 @@ class GenerationReviewTests(generation_tests.GenerationJournalTests):
         self.assertEqual(self.undo(result['op_id'])['status'], 'reverted')
 
     async def test_complete_mutates_then_raises_keeps_one_success(self):
-        media = self.store.import_media(self.pid, b'image', 'image.png', 'image/png')
+        media = self.store.import_media(self.pid, rgba_png((100, 160, 210, 255)), 'image.png', 'image/png')
         complete = self.store.complete_image_generation
         def injected(*args, **kwargs):
             complete(*args, **kwargs)
@@ -129,7 +130,7 @@ class GenerationReviewTests(generation_tests.GenerationJournalTests):
 
     async def test_cancel_complete_has_one_terminal_history(self):
         entered, release = threading.Event(), threading.Event()
-        media = self.store.import_media(self.pid, b'image', 'image.png', 'image/png')
+        media = self.store.import_media(self.pid, rgba_png((100, 160, 210, 255)), 'image.png', 'image/png')
         complete = self.store.complete_image_generation
         def blocked(*args, **kwargs):
             entered.set()

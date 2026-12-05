@@ -9,6 +9,8 @@ import hashlib
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from app.core import (FileResponse, HTTPException, Image, ImageOps, _os, _sys, asyncio, hashlib, os)
+from app.media_responses import SafeMediaFileResponse
+from app.media_types import media_kind, sniff_media_path
 _from_main_names = ['MEDIA_PREVIEW_DIR', 'output_file_from_url']
 import app.services as _svc
 for _nm in _from_main_names:
@@ -31,9 +33,11 @@ async def image_jpeg(url: str, w: int=0):
     key = hashlib.sha1(f'{os.path.realpath(path)}|{stat.st_mtime_ns}|{stat.st_size}|{width}|jpg'.encode('utf-8', 'ignore')).hexdigest()
     cache_path = os.path.join(_app_main.MEDIA_PREVIEW_DIR, f'{key}.jpg')
     if os.path.exists(cache_path):
-        return FileResponse(cache_path, media_type='image/jpeg')
+        return await asyncio.to_thread(SafeMediaFileResponse, cache_path)
 
     def _build():
+        if media_kind(sniff_media_path(path)) != 'image':
+            raise ValueError('不支持该图像类型')
         os.makedirs(_app_main.MEDIA_PREVIEW_DIR, exist_ok=True)
         with Image.open(path) as src:
             img = ImageOps.exif_transpose(src)
@@ -50,6 +54,6 @@ async def image_jpeg(url: str, w: int=0):
         return cache_path
     try:
         out_path = await asyncio.to_thread(_build)
-        return FileResponse(out_path, media_type='image/jpeg')
+        return await asyncio.to_thread(SafeMediaFileResponse, out_path)
     except Exception as exc:
         raise HTTPException(status_code=415, detail=f'无法转换图片：{exc}') from exc

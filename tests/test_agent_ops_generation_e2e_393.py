@@ -11,6 +11,7 @@ from app.services.agent_ops_journal import AgentOpsJournal, record_sides
 from app.services.agent_ops_undo import undo_ops
 from firefly_opsdb import OpsDb
 from firefly_projects import ProjectStore
+from tests.image_test_support import rgba_png
 
 
 @pytest.fixture(params=["failure", "completion"])
@@ -47,7 +48,7 @@ def lifecycle(tmp_path, request):
         record(terminal, "root", lambda: store.fail_image_generation(
             project_id, "result", "task", {"id": "history", "type": "online-image", "status": "failed", "outputs": []}))
     else:
-        media = store.import_media(project_id, b"image", "image.png", "image/png")
+        media = store.import_media(project_id, rgba_png((100, 160, 210, 255)), "image.png", "image/png")
         record(terminal, "root", lambda: store.complete_image_generation(
             project_id, "result", [{"asset_id": media["asset_id"], "kind": "image"}],
             {"id": "history", "type": "online-image", "status": "succeeded"},

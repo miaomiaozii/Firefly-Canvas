@@ -9,6 +9,8 @@ import hashlib
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from app.core import (FileResponse, HTTPException, Image, ImageOps, _os, _sys, asyncio, hashlib, image_has_alpha, is_video_preview_file, os)
+from app.media_responses import SafeMediaFileResponse
+from app.media_types import media_preview_source_kind
 _from_main_names = ['MEDIA_PREVIEW_DIR', 'generate_video_preview_image', 'media_preview_cache_paths', 'output_file_from_url']
 import app.services as _svc
 for _nm in _from_main_names:
@@ -34,13 +36,16 @@ async def media_preview(url: str, w: int=512):
     width = max(64, min(2048, int(w or 512)))
     webp_path, png_path = media_preview_cache_paths(path, width)
     if os.path.exists(webp_path):
-        return FileResponse(webp_path, media_type='image/webp')
+        return await asyncio.to_thread(SafeMediaFileResponse, webp_path)
     if os.path.exists(png_path):
-        return FileResponse(png_path, media_type='image/png')
+        return await asyncio.to_thread(SafeMediaFileResponse, png_path)
 
     def _build_preview():
         os.makedirs(_app_main.MEDIA_PREVIEW_DIR, exist_ok=True)
-        if is_video_preview_file(path):
+        kind = media_preview_source_kind(path)
+        if kind not in {'image', 'video'}:
+            raise ValueError('该媒体没有图像预览')
+        if kind == 'video':
             img = _app_main.generate_video_preview_image(path, width)
         else:
             with Image.open(path) as source:
@@ -49,12 +54,12 @@ async def media_preview(url: str, w: int=512):
                 img = img.convert('RGBA' if image_has_alpha(img) else 'RGB')
         try:
             img.save(webp_path, format='WEBP', quality=80, method=1)
-            return (webp_path, 'image/webp')
+            return webp_path
         except Exception:
             img.save(png_path, format='PNG')
-            return (png_path, 'image/png')
+            return png_path
     try:
-        out_path, media_type = await asyncio.to_thread(_build_preview)
-        return FileResponse(out_path, media_type=media_type)
+        out_path = await asyncio.to_thread(_build_preview)
+        return await asyncio.to_thread(SafeMediaFileResponse, out_path)
     except Exception as exc:
         raise HTTPException(status_code=415, detail=f'无法生成预览图：{exc}') from exc

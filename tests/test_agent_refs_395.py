@@ -4,14 +4,22 @@ from fastapi.testclient import TestClient
 import main
 from app.services.agent_ops_undo import undo_ops
 from firefly_projects import ProjectStore
+from tests.image_test_support import rgba_png
 
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     store = ProjectStore(tmp_path / "projects", snapshot_delay=0)
     pid = store.create_project("reference tools")["id"]
-    assets = {key: store.import_media(pid, key.encode(), key + ".png", "image/png")["asset_id"]
-              for key in ("base", "product", "detail", "off", "a_遮罩_ID")}
+    fixtures = {
+        "base": rgba_png((255, 0, 0, 255)),
+        "product": rgba_png((0, 255, 0, 255)),
+        "detail": rgba_png((0, 0, 255, 255)),
+        "off": rgba_png((255, 255, 0, 255)),
+        "a_遮罩_ID": "a_遮罩_ID".encode(),
+    }
+    assets = {key: store.import_media(pid, data, key + ".png", "image/png")["asset_id"]
+              for key, data in fixtures.items()}
     nodes = [
         {"id": "actor", "type": "smart-agent"},
         {"id": "target", "type": "smart-image", "prompt": "user prompt",

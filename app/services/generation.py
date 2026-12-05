@@ -10,6 +10,7 @@ from ._base import *  # noqa: F401,F403
 import app.services as _svc  # noqa: E402
 from app.core import _local_upload_kind_ext, banana_model_family, clamp_size_to_spec, looks_like_gemini_image_model, model_spec_for  # noqa: E402,F401
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
+from app.media_types import MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_BYTES as _MEDIA_PROBE_BYTES, sniff_media_type as _sniff_media_type
 from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import is_soon_openrouter_video_model, soon_gemini_native_model
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
@@ -4870,23 +4871,26 @@ def copy_project_media_to_global_library(project_id: str, asset_id: str, *, stor
     if store_call is None:
         store_call = _svc._main('project_store_call')
     record = store_call('media_record', project_id, asset_id)
-    kind, extension = _local_upload_kind_ext(str(record.get('name') or record.get('filename') or ''), str(record.get('mime_type') or ''))
-    if kind not in {'image', 'video', 'audio'}:
-        raise ProjectStoreError('该媒体类型不能保存到全局资源库')
-    base = os.path.splitext(os.path.basename(str(record.get('name') or 'project-media')))[0]
-    base = re.sub('[^0-9A-Za-z一-鿿._-]+', '_', base).strip('_') or 'project-media'
-    filename = f'up_{uuid.uuid4().hex[:12]}_{base[:60]}{extension}'
-    root.mkdir(parents=True, exist_ok=True)
-    destination = root / filename
-    temporary = root / f'.{filename}.{uuid.uuid4().hex}.tmp'
-    try:
-        with open(record['path'], 'rb') as source_handle, temporary.open('wb') as destination_handle:
-            shutil.copyfileobj(source_handle, destination_handle, length=1024 * 1024)
-            destination_handle.flush()
-            os.fsync(destination_handle.fileno())
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with open(record['path'], 'rb') as source_handle:
+        prefix = source_handle.read(_MEDIA_PROBE_BYTES)
+        extension = _MEDIA_EXTENSIONS.get(_sniff_media_type(prefix))
+        if extension is None:
+            raise ProjectStoreError('该媒体类型不能保存到全局资源库')
+        base = os.path.splitext(os.path.basename(str(record.get('name') or 'project-media')))[0]
+        base = re.sub('[^0-9A-Za-z一-鿿._-]+', '_', base).strip('_') or 'project-media'
+        filename = f'up_{uuid.uuid4().hex[:12]}_{base[:60]}{extension}'
+        root.mkdir(parents=True, exist_ok=True)
+        destination = root / filename
+        temporary = root / f'.{filename}.{uuid.uuid4().hex}.tmp'
+        try:
+            with temporary.open('wb') as destination_handle:
+                destination_handle.write(prefix)
+                shutil.copyfileobj(source_handle, destination_handle, length=1024 * 1024)
+                destination_handle.flush()
+                os.fsync(destination_handle.fileno())
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
     return _svc._local_upload_item(filename, upload_root=root)
 
 def smart_group_export_folder(folder: str, group_name: str) -> str:

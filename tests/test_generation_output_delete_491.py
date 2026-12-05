@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from firefly_projects import ProjectStore
+from tests.image_test_support import rgba_png
 
 
 class GenerationOutputDeletionTests(unittest.TestCase):
@@ -19,10 +20,11 @@ class GenerationOutputDeletionTests(unittest.TestCase):
             {'op': 'upsert_node', 'node': {'id': name, 'type': 'smart-image', 'images': []}}
             for name in ('producer', 'copy')
         ], base_revision=0)
+        self.asset_bytes = [rgba_png((255, 0, 0, 255)), rgba_png((0, 255, 0, 255))]
         self.assets = [self.store.import_media(
-            self.pid, f'generated-{index}'.encode(), f'{index}.png', 'image/png',
+            self.pid, data, f'{index}.png', 'image/png',
             {'type': 'online_generation'},
-        )['asset_id'] for index in range(2)]
+        )['asset_id'] for index, data in enumerate(self.asset_bytes)]
         self.store.begin_image_generation(self.pid, 'producer', {
             'taskId': 'task', 'kind': 'image', 'count': 2, 'referenceAssetIds': [],
         }, base_revision=1)
@@ -134,7 +136,7 @@ class GenerationOutputDeletionTests(unittest.TestCase):
             history_id='history', output_id=first['output_id'], output_index=0,
         )
         fresh_asset = self.store.import_media(
-            self.pid, b'generated-0', 'fresh.png', 'image/png', {'type': 'online_generation'},
+            self.pid, self.asset_bytes[0], 'fresh.png', 'image/png', {'type': 'online_generation'},
         )['asset_id']
         self.assertEqual(fresh_asset, first['asset_id'])
         fresh = {'asset_id': fresh_asset, 'kind': 'image', 'output_id': 'output-' + 'b' * 32}

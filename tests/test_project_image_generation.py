@@ -89,7 +89,9 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
 
     def test_project_generation_routes_without_mutation_and_persists_original_node_and_history(self):
         project = self.store.create_project("统一生图")
-        reference = self.store.import_media(project["id"], b"reference", "reference.png", "image/png")
+        reference = self.store.import_media(
+            project["id"], base64.b64decode(tiny_png_base64((110, 68, 155))), "reference.png", "image/png"
+        )
         self.store.apply_mutations(
             project["id"],
             [{"op": "upsert_node", "node": {"id": "result-node", "type": "smart-image", "x": 420, "y": 80, "images": [], "pending": 1}}],

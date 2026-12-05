@@ -2507,7 +2507,7 @@
         {
           "module": "tests/test_agent_refs_395.py",
           "ordinal": 1,
-          "ast_sha256": "2e209113cdd19b7540c527f77fe80c192af8f9cfe38e49b9e5c0a4f805835cc9"
+          "ast_sha256": "77e725e4877bb2541ad87b59ff09b3cf65a56d155c822641ef27e254ebe25800"
         },
         {
           "module": "tests/test_connected_prompt_468.py",
@@ -3481,7 +3481,7 @@
         {
           "module": "tests/conversation_browser.py",
           "ordinal": 1,
-          "ast_sha256": "34406fa42bf9e6e8f192b144b2651d63103a239bfd2f6bf03d4228fa37ee936d"
+          "ast_sha256": "380616483c9812e6dee9f6379d4e0b886e16767b615c3256f71ccb0c734c92b5"
         },
         {
           "module": "tests/conversation_ui_browser.py",

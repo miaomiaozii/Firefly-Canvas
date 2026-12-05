@@ -14,6 +14,15 @@ from fastapi.testclient import TestClient
 
 import main
 from firefly_projects import ProjectStore
+from tests.image_test_support import rgba_png
+from tests.test_project_video_generation import small_structural_mp4
+
+
+REFERENCE_IMAGE_BYTES = rgba_png((38, 190, 133, 255))
+SECOND_IMAGE_BYTES = rgba_png((216, 90, 58, 255))
+REFERENCE_VIDEO_BYTES = small_structural_mp4()
+# Silent MPEG Layer III frames preserve the audio/mpeg wire contract without an encoder dependency.
+REFERENCE_AUDIO_BYTES = (bytes.fromhex("fffb9064") + bytes(413)) * 3
 
 
 class _ConversationNodeTests(unittest.TestCase):
@@ -44,9 +53,9 @@ class _ConversationNodeTests(unittest.TestCase):
     def _seed_conversation_canvas(self, *, connected=True):
         project = self.store.create_project("对话节点项目")
         media = [
-            self.store.import_media(project["id"], b"image-bytes", "reference.png", "image/png"),
-            self.store.import_media(project["id"], b"video-bytes", "reference.mp4", "video/mp4"),
-            self.store.import_media(project["id"], b"audio-bytes", "reference.mp3", "audio/mpeg"),
+            self.store.import_media(project["id"], REFERENCE_IMAGE_BYTES, "reference.png", "image/png"),
+            self.store.import_media(project["id"], REFERENCE_VIDEO_BYTES, "reference.mp4", "video/mp4"),
+            self.store.import_media(project["id"], REFERENCE_AUDIO_BYTES, "reference.mp3", "audio/mpeg"),
         ]
         source_nodes = [
             {
@@ -461,7 +470,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         self.assertEqual(result["text"], "素材可读")
         image_url = captured["json"]["messages"][-1]["content"][1]["image_url"]["url"]
         self.assertTrue(image_url.startswith("data:image/png;base64,"))
-        self.assertEqual(base64.b64decode(image_url.split(",", 1)[1]), b"image-bytes")
+        self.assertEqual(base64.b64decode(image_url.split(",", 1)[1]), REFERENCE_IMAGE_BYTES)
 
     def test_project_media_handles_are_resolved_before_fake_http_provider_boundary(self):
         project, media, conversation, _prompt = self._seed_conversation_canvas()
@@ -502,19 +511,19 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         self.assertIn("data:", encoded)
         parts = captured["json"]["messages"][-1]["content"]
         image_url = next(part["image_url"]["url"] for part in parts if part.get("type") == "image_url")
-        self.assertEqual(base64.b64decode(image_url.split(",", 1)[1]), b"image-bytes")
+        self.assertEqual(base64.b64decode(image_url.split(",", 1)[1]), REFERENCE_IMAGE_BYTES)
         video_url = next(part["video_url"]["url"] for part in parts if part.get("type") == "video_url")
-        self.assertEqual(base64.b64decode(video_url.split(",", 1)[1]), b"video-bytes")
+        self.assertEqual(base64.b64decode(video_url.split(",", 1)[1]), REFERENCE_VIDEO_BYTES)
         audio = next(part for part in parts if part.get("type") == "audio_reference")
         self.assertTrue(audio["audio_reference"]["url"].startswith("data:audio/mpeg;base64,"))
-        self.assertEqual(base64.b64decode(audio["audio_reference"]["url"].split(",", 1)[1]), b"audio-bytes")
+        self.assertEqual(base64.b64decode(audio["audio_reference"]["url"].split(",", 1)[1]), REFERENCE_AUDIO_BYTES)
         canvas_encoded = json.dumps(self.store.canvas(project["id"]), ensure_ascii=False)
         self.assertNotIn("data:", canvas_encoded)
         self.assertNotIn("base64", canvas_encoded.lower())
 
     def test_conversation_media_count_budget_rejects_whole_request_before_adapter_call(self):
         project, media, conversation, _prompt = self._seed_conversation_canvas()
-        second_image = self.store.import_media(project["id"], b"second-image", "second.png", "image/png")
+        second_image = self.store.import_media(project["id"], SECOND_IMAGE_BYTES, "second.png", "image/png")
         calls = []
         async def must_not_call(payload): calls.append(payload)
         request = {
@@ -535,7 +544,7 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
 
     def test_conversation_media_byte_budgets_reject_before_base64_and_bound_four_workers(self):
         project, media, conversation, _prompt = self._seed_conversation_canvas()
-        second_image = self.store.import_media(project["id"], b"second-image", "second.png", "image/png")
+        second_image = self.store.import_media(project["id"], SECOND_IMAGE_BYTES, "second.png", "image/png")
         request = {
             "project_id": project["id"], "node_id": conversation["id"], "request_id": "media-bytes",
             "message": "超量", "messages": [], "provider": "fake",
@@ -550,8 +559,9 @@ class ConversationNodeApiContractTests(_ConversationNodeTests):
         self.assertEqual(encoded, [])
 
         request["references"].append({"asset_id": second_image["asset_id"], "kind": "image"})
-        with patch.object(main, "PROJECT_CONVERSATION_MEDIA_MAX_FILE_BYTES", 100), \
-             patch.object(main, "PROJECT_CONVERSATION_MEDIA_MAX_TOTAL_BYTES", 15), \
+        image_sizes = (len(REFERENCE_IMAGE_BYTES), len(SECOND_IMAGE_BYTES))
+        with patch.object(main, "PROJECT_CONVERSATION_MEDIA_MAX_FILE_BYTES", max(image_sizes)), \
+             patch.object(main, "PROJECT_CONVERSATION_MEDIA_MAX_TOTAL_BYTES", sum(image_sizes) - 1), \
              patch.object(main, "reference_to_data_url", side_effect=lambda *args, **kwargs: encoded.append(args)):
             with self.assertRaises(main.HTTPException) as raised:
                 asyncio.run(main.project_conversation_adapter(request))

@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 
 from firefly_projects import ProjectStore, RevisionConflict
+from tests.image_test_support import rgba_png
 
 
 class ProjectStoreEdgeCasesTests(unittest.TestCase):
@@ -144,7 +145,7 @@ class ProjectStoreEdgeCasesTests(unittest.TestCase):
     def test_media_with_unicode_filename(self):
         project = self.store.create_project("edge")
         pid = project["id"]
-        record = self.store.import_media(pid, b"fake-png-bytes", "照片🎨图.png", "image/png")
+        record = self.store.import_media(pid, rgba_png((140, 80, 220, 255)), "照片🎨图.png", "image/png")
         stored = self.store.media_record(pid, record["asset_id"])
         self.assertEqual(stored["name"], "照片🎨图.png")
         self.assertEqual(stored["mime_type"], "image/png")

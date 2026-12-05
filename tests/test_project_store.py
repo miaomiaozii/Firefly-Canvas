@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +21,24 @@ if str(ROOT) not in sys.path:
 import firefly_projects
 from app.constants import NODE_TYPE_PROMPT
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
+from tests.image_test_support import rgba_png
+
+
+def _small_structural_mp4() -> bytes:
+    def box(kind: bytes, payload: bytes) -> bytes:
+        return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+
+    ftyp = box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41")
+    hdlr = box(b"hdlr", b"\x00\x00\x00\x00\x00\x00\x00\x00vide\x00\x00\x00\x00")
+    return ftyp + box(b"moov", box(b"trak", box(b"mdia", hdlr))) + box(b"mdat", b"\x00")
+
+
+def _pcm_wav() -> bytes:
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\x00\x00" * 80)
+    return output.getvalue()
 
 
 def make_fly_package(
@@ -84,9 +103,10 @@ class ProjectStoreContractTests(unittest.TestCase):
 
     def test_cleanup_preview_lists_unowned_transient_generation_without_mutating_project(self):
         project = self.store.create_project("待清理项目")
+        content = rgba_png((70, 130, 180, 255))
         candidate = self.store.import_media(
             project["id"],
-            b"transient-generation-bytes",
+            content,
             "failed-output.png",
             "image/png",
             source_info={"type": "online_generation", "lifecycle": "transient"},
@@ -111,13 +131,13 @@ class ProjectStoreContractTests(unittest.TestCase):
         self.assertEqual(preview["revision"], 0)
         self.assertRegex(preview["ownership_proof"], r"^[0-9a-f]{64}$")
         self.assertEqual(preview["candidate_count"], 1)
-        self.assertEqual(preview["total_bytes"], len(b"transient-generation-bytes"))
+        self.assertEqual(preview["total_bytes"], len(content))
         self.assertEqual(preview["candidates"], [{
             "asset_id": candidate["asset_id"],
             "name": "failed-output.png",
             "kind": "image",
             "mime_type": "image/png",
-            "size": len(b"transient-generation-bytes"),
+            "size": len(content),
             "source_category": "transient_generation",
         }])
         self.assertEqual(tree_snapshot(), before)
@@ -349,7 +369,7 @@ class ProjectStoreContractTests(unittest.TestCase):
         project = self.store.create_project("成功生成所有权")
         media = self.store.import_media(
             project["id"],
-            b"committed-generation",
+            rgba_png((70, 130, 180, 255)),
             "committed.png",
             "image/png",
             source_info={"type": "online_generation", "lifecycle": "transient"},
@@ -1199,9 +1219,9 @@ class ProjectStoreContractTests(unittest.TestCase):
     def test_project_media_catalog_classifies_image_video_and_audio_originals(self):
         project = self.store.create_project("多媒体原件")
         expected = {
-            "image": self.store.import_media(project["id"], b"image-bytes", "image.png", "image/png"),
-            "video": self.store.import_media(project["id"], b"video-bytes", "video.mp4", "video/mp4"),
-            "audio": self.store.import_media(project["id"], b"audio-bytes", "audio.mp3", "audio/mpeg"),
+            "image": self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "image.png", "image/png"),
+            "video": self.store.import_media(project["id"], _small_structural_mp4(), "video.mp4", "video/mp4"),
+            "audio": self.store.import_media(project["id"], _pcm_wav(), "audio.wav", "audio/wav"),
         }
 
         catalog = self.store.list_media(project["id"])
@@ -1275,8 +1295,8 @@ class ProjectStoreContractTests(unittest.TestCase):
 
     def test_browser_history_save_merges_with_completed_server_generations(self):
         project = self.store.create_project("并发生图历史")
-        first = self.store.import_media(project["id"], b"first", "first.png", "image/png")
-        second = self.store.import_media(project["id"], b"second", "second.png", "image/png")
+        first = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "first.png", "image/png")
+        second = self.store.import_media(project["id"], rgba_png((46, 139, 87, 255)), "second.png", "image/png")
         self.store.complete_image_generation(
             project["id"], "result-a", [{"asset_id": first["asset_id"], "kind": "image"}],
             {"id": "generation-a", "prompt": "甲"},
@@ -1296,7 +1316,7 @@ class ProjectStoreContractTests(unittest.TestCase):
 
     def test_generation_result_cannot_overwrite_a_non_image_node(self):
         project = self.store.create_project("节点类型边界")
-        media = self.store.import_media(project["id"], b"image", "image.png", "image/png")
+        media = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "image.png", "image/png")
         self.apply_mutations(project["id"], [
             {"op": "upsert_node", "node": {"id": "prompt-node", "type": "prompt", "text": "保留我"}},
         ])
@@ -1319,7 +1339,7 @@ class ProjectStoreContractTests(unittest.TestCase):
         用 find_canvas_node 预检，按「用户已丢弃结果」收场。
         """
         project = self.store.create_project("幽灵卡守卫")
-        media = self.store.import_media(project["id"], b"img", "img.png", "image/png")
+        media = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "img.png", "image/png")
         self.apply_mutations(project["id"], [
             {"op": "upsert_node", "node": {"id": "ghost-target", "type": "image", "x": 40, "y": 40}},
             {"op": "upsert_node", "node": {"id": "keep-me", "type": "image", "x": 340, "y": 40}},
@@ -1475,9 +1495,9 @@ class ProjectStoreContractTests(unittest.TestCase):
 
     def test_overlapping_generation_completions_form_one_result_group(self):
         project = self.store.create_project("并发生图分组")
-        old = self.store.import_media(project["id"], b"old", "old.png", "image/png")
-        first = self.store.import_media(project["id"], b"first", "first.png", "image/png")
-        second = self.store.import_media(project["id"], b"second", "second.png", "image/png")
+        old = self.store.import_media(project["id"], rgba_png((210, 120, 45, 255)), "old.png", "image/png")
+        first = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "first.png", "image/png")
+        second = self.store.import_media(project["id"], rgba_png((46, 139, 87, 255)), "second.png", "image/png")
         self.apply_mutations(project["id"], [{
             "op": "upsert_node",
             "node": {
@@ -1525,7 +1545,7 @@ class ProjectStoreContractTests(unittest.TestCase):
         project = self.store.create_project("共享原件输出项")
         shared = self.store.import_media(
             project["id"],
-            b"identical-generated-bytes",
+            rgba_png((70, 130, 180, 255)),
             "shared.png",
             "image/png",
             {"type": "online_generation", "name": "shared.png"},
@@ -1700,7 +1720,7 @@ class ProjectStoreContractTests(unittest.TestCase):
 
     def test_fly_export_contains_complete_project_without_cache_or_trash(self):
         project = self.store.create_project("完整导出")
-        media = self.store.import_media(project["id"], b"project-original", "original.png", "image/png")
+        media = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "original.png", "image/png")
         self.apply_mutations(project["id"], [
             {"op": "upsert_node", "node": {"id": "result", "images": [{"asset_id": media["asset_id"]}]}},
             {"op": "set_canvas_meta", "history": [{"id": "history-1", "outputs": [{"asset_id": media["asset_id"]}]}]},
@@ -2440,9 +2460,9 @@ class GenerationHistoryMergeAndDeletionOwnershipTests(unittest.TestCase):
     def test_partial_history_records_accumulate_outputs_instead_of_replacing(self):
         """#83: 4 张生 3 张卡 1 张——历史记录必须保留全部 3 张完成图（此前永远只剩最后 1 张）。"""
         project = self.store.create_project("partial 历史累加")
-        a = self.store.import_media(project["id"], b"img-a", "a.png", "image/png")
-        b = self.store.import_media(project["id"], b"img-b", "b.png", "image/png")
-        c = self.store.import_media(project["id"], b"img-c", "c.png", "image/png")
+        a = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "a.png", "image/png")
+        b = self.store.import_media(project["id"], rgba_png((46, 139, 87, 255)), "b.png", "image/png")
+        c = self.store.import_media(project["id"], rgba_png((210, 120, 45, 255)), "c.png", "image/png")
         self._start_batch(project["id"], "result", "task-1", 4)
         history_id = "generation-run-1"
         for media in (a, b, c):
@@ -2466,8 +2486,8 @@ class GenerationHistoryMergeAndDeletionOwnershipTests(unittest.TestCase):
     def test_final_completion_merges_with_partials_without_duplicates(self):
         """#83: final 全量写回与 partial 累加合并后按 asset_id 去重，不产生重复图。"""
         project = self.store.create_project("final 合并去重")
-        a = self.store.import_media(project["id"], b"img-a", "a.png", "image/png")
-        b = self.store.import_media(project["id"], b"img-b", "b.png", "image/png")
+        a = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "a.png", "image/png")
+        b = self.store.import_media(project["id"], rgba_png((46, 139, 87, 255)), "b.png", "image/png")
         self._start_batch(project["id"], "result", "task-1", 2)
         history_id = "generation-run-1"
         self._partial(project["id"], "result", "task-1", history_id, a, None)
@@ -2505,8 +2525,8 @@ class GenerationHistoryMergeAndDeletionOwnershipTests(unittest.TestCase):
     def test_cancel_terminal_merges_into_running_record_keeps_outputs(self):
         """#83/#79: 取消记录的 outputs=[] 不得清掉 partial 已归档的图；历史只剩一条终态记录。"""
         project = self.store.create_project("取消保留已归档图")
-        a = self.store.import_media(project["id"], b"img-a", "a.png", "image/png")
-        b = self.store.import_media(project["id"], b"img-b", "b.png", "image/png")
+        a = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "a.png", "image/png")
+        b = self.store.import_media(project["id"], rgba_png((46, 139, 87, 255)), "b.png", "image/png")
         self._start_batch(project["id"], "result", "task-1", 4)
         history_id = "generation-run-1"
         self._partial(project["id"], "result", "task-1", history_id, a, None)
@@ -2533,8 +2553,8 @@ class GenerationHistoryMergeAndDeletionOwnershipTests(unittest.TestCase):
     def test_failure_terminal_merges_salvage_outputs(self):
         """#83/#79: 失败记录带取回兑底 outputs，与 partial 累加合并；节点 pending 清零。"""
         project = self.store.create_project("失败取回合并")
-        a = self.store.import_media(project["id"], b"img-a", "a.png", "image/png")
-        b = self.store.import_media(project["id"], b"img-b", "b.png", "image/png")
+        a = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "a.png", "image/png")
+        b = self.store.import_media(project["id"], rgba_png((46, 139, 87, 255)), "b.png", "image/png")
         self._start_batch(project["id"], "result", "task-1", 4)
         history_id = "generation-run-1"
         self._partial(project["id"], "result", "task-1", history_id, a, None)

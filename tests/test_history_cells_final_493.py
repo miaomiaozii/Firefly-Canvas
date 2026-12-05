@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from firefly_projects import ProjectStore
+from tests.image_test_support import rgba_png
 
 
 def test_history_cells_with_restarted_canonical_dto(tmp_path, monkeypatch):
@@ -39,7 +40,7 @@ def test_history_cells_with_restarted_canonical_dto(tmp_path, monkeypatch):
             for index, item in enumerate(q['items']):
                 item['status'] = 'unavailable' if saved == 3 else 'failed'
                 if index < saved:
-                    media = store.import_media(project, b'offline fixture ' + bytes([index]), f'saved-{index}.png', 'image/png')
+                    media = store.import_media(project, rgba_png((110, 150, index, 255)), f'saved-{index}.png', 'image/png')
                     item['output'] = {'asset_id': media['asset_id'], 'kind': 'image', 'output_id': item['output_id'], 'output_order': index}
                     item['status'] = 'succeeded'
             q['status'] = 'download_failed'

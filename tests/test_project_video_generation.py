@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 import httpx
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +47,16 @@ def tiny_png_bytes():
     stream = io.BytesIO()
     image.save(stream, format="PNG")
     return stream.getvalue()
+
+
+def pcm_wav_bytes(frame_count: int = 800) -> bytes:
+    output = io.BytesIO()
+    with wave.open(output, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(8_000)
+        stream.writeframes(b"\x00\x00" * frame_count)
+    return output.getvalue()
 
 
 class ProjectVideoGenerationContractTests(unittest.TestCase):
@@ -879,7 +890,8 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         project = self.store.create_project("视频路由根地址")
         video_bytes = small_structural_mp4()
         video = self.store.import_media(project["id"], video_bytes, "reference.mp4", "video/mp4")
-        audio = self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00\x00", "reference.mp3", "audio/mpeg")
+        # The audio must stay under both video-derived caps so only video flips the result.
+        audio = self.store.import_media(project["id"], pcm_wav_bytes(8), "reference.wav", "audio/wav")
         request = main.ProjectVideoGenerationRequest(**self.payload(
             size="", width=None, height=None, resolution="", aspect_ratio="", quality="auto", seed=None,
             camera_fixed=False, video_reference_asset_ids=[video["asset_id"]], audio_reference_asset_ids=[audio["asset_id"]],
@@ -941,7 +953,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
     def test_unified_proxy_with_audio_is_rejected_before_registration_and_auto_skips_it(self):
         project = self.store.create_project("统一协议音频参考")
         self.add_result_node(project)
-        audio = self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00\x00", "reference.mp3", "audio/mpeg")
+        audio = self.store.import_media(project["id"], pcm_wav_bytes(), "reference.wav", "audio/wav")
         unified_model = "doubao-seedance-2-0-260128"
         fallback_model = "generic-fallback-video"
         capabilities = {"min_duration": 1, "max_duration": 60, "max_audio_references": 1}
@@ -1024,7 +1036,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         self.add_result_node(project)
         image = self.store.import_media(project["id"], tiny_png_bytes(), "reference.png", "image/png")
         video = self.store.import_media(project["id"], small_structural_mp4(), "reference.mp4", "video/mp4")
-        audio = self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00\x00", "reference.mp3", "audio/mpeg")
+        audio = self.store.import_media(project["id"], pcm_wav_bytes(), "reference.wav", "audio/wav")
         generated = base64.b64encode(small_structural_mp4()).decode("ascii")
         fake_generate = AsyncMock(return_value=([{"type": "b64", "value": generated, "mime_type": "video/mp4"}], {"id": "fake-task"}))
 
@@ -1101,7 +1113,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         project = self.store.create_project("视频引用校验")
         other = self.store.create_project("其他项目")
         self.add_result_node(project)
-        audio = self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00\x00", "audio.mp3", "audio/mpeg")
+        audio = self.store.import_media(project["id"], pcm_wav_bytes(), "audio.wav", "audio/wav")
         foreign = self.store.import_media(other["id"], b"foreign-project-image", "foreign.png", "image/png")
         fake_generate = AsyncMock()
         for payload in (
@@ -1121,7 +1133,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
         other = self.store.create_project("另一个适配边界")
         image = self.store.import_media(project["id"], tiny_png_bytes(), "reference.png", "image/png")
         video = self.store.import_media(project["id"], small_structural_mp4(), "reference.mp4", "video/mp4")
-        audio = self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00\x00", "reference.mp3", "audio/mpeg")
+        audio = self.store.import_media(project["id"], pcm_wav_bytes(), "reference.wav", "audio/wav")
         foreign = self.store.import_media(other["id"], b"foreign-project-image", "foreign.png", "image/png")
         payload = main.ProjectVideoGenerationRequest(**self.payload(
             image_reference_asset_ids=[image["asset_id"]],
@@ -1219,8 +1231,16 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
     def test_project_references_reach_a_real_http_video_adapter_as_encoded_media(self):
         project = self.store.create_project("HTTP 适配")
         images = [self.store.import_media(project["id"], tiny_png_bytes(), f"reference-{index}.png", "image/png") for index in range(5)]
-        videos = [self.store.import_media(project["id"], small_structural_mp4() + bytes([index]), f"reference-{index}.mp4", "video/mp4") for index in range(4)]
-        audios = [self.store.import_media(project["id"], b"ID3\x04\x00\x00\x00\x00\x00" + bytes([index]), f"reference-{index}.mp3", "audio/mpeg") for index in range(4)]
+        videos = [
+            self.store.import_media(
+                project["id"], small_structural_mp4() + box("free", bytes([index])), f"reference-{index}.mp4", "video/mp4",
+            )
+            for index in range(4)
+        ]
+        audios = [
+            self.store.import_media(project["id"], pcm_wav_bytes(800 + index), f"reference-{index}.wav", "audio/wav")
+            for index in range(4)
+        ]
         payload = main.ProjectVideoGenerationRequest(**self.payload(
             size="1280x720",
             width=1280,

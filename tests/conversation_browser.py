@@ -13,6 +13,7 @@ from tools.browser_process import browser_popen, remove_profile
 from tools.process_tree import kill_process_tree
 
 import asyncio
+import base64
 import http.server
 import importlib.util
 import json
@@ -152,6 +153,21 @@ def video_bytes() -> bytes:
     return chunk(b"RIFF", b"AVI " + header + movi + index)
 
 
+def browser_webm_bytes() -> bytes:
+    # One 16×16 VP8 color frame; keep the browser probe independent of an installed encoder.
+    return base64.b64decode(
+        "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAHREU2bdLpNu4tT"
+        "q4QVSalmU6yBoU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggEiTbuMU6uEHFO7a1OsggG77AEA"
+        "AAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZm"
+        "V0GETGF2ZkSJiECPQAAAAAAAFlSua9euAQAAAAAAAE7XgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSI"
+        "gQCGhVZfVlA4g4EBI+ODhDuaygDgkLCBELqBEJqBAlWwhFW5gQFV7oEA7AEAAAAAAAACAAASVMNn"
+        "0HNzzWPAi2PFiAAAAAAAAAABZ8iYRaOHRU5DT0RFUkSHi0xhdmMgbGlidnB4Z8ihRaOIRFVSQVRJ"
+        "T05Eh5MwMDowMDowMS4wMDAwMDAwMDAAH0O2db/ngQCjuoEAAIDwAgCdASoQABAAAEcIhYWImYSI"
+        "AgICdaoD+AP4Ag1NGAD+7qY//vGedBc39i7/3ebAGEv+EAAcU7trkbuPs4EAt4r3gQHxggF38IED"
+    )
+
+
 def audio_bytes() -> bytes:
     """Return a short valid PCM WAV fixture without embedding binary data."""
     output = BytesIO()
@@ -172,10 +188,10 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
     assets = {}
     for label, filename, mime, color in (
         ("IMAGE", "reference.png", "image/png", (46, 92, 138)),
-        ("VIDEO", "reference.avi", "video/x-msvideo", (138, 74, 46)),
+        ("VIDEO", "reference.webm", "video/webm", (138, 74, 46)),
         ("AUDIO", "reference.wav", "audio/wav", (74, 138, 92)),
     ):
-        content = image_bytes(label, color) if label == "IMAGE" else video_bytes() if label == "VIDEO" else audio_bytes()
+        content = image_bytes(label, color) if label == "IMAGE" else browser_webm_bytes() if label == "VIDEO" else audio_bytes()
         assets[label.lower()] = store.import_media(
             project["id"],
             content,
@@ -203,7 +219,7 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
             "w": 180,
             "h": 120,
             "scale": 1,
-            "images": [{"asset_id": assets["video"], "kind": "video", "name": "reference.avi"}],
+            "images": [{"asset_id": assets["video"], "kind": "video", "name": "reference.webm"}],
         },
         {
             "id": "reference-audio",

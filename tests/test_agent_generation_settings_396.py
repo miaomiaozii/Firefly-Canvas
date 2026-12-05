@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from tests.image_test_support import rgba_png
 
 import main
 from app.project_sessions import register_project_session, unregister_project_session
@@ -124,9 +125,10 @@ def test_actual_browser_payload_and_agent_provider_request_match(run, monkeypatc
     expected_prompt = 'A firefly'
     expected_ratio = '9:21'
     if mixed:
-        def extra(name):
-            return store.import_media(pid, b'fake-image-' + name.encode(), name + '.png', 'image/png')['asset_id']
-        ordinary, manual, mention, base = map(extra, ('ordinary', 'manual', 'mention', 'base'))
+        ordinary, manual, mention, base = (
+            store.import_media(pid, rgba_png((130, 180, i, 255)), name + '.png', 'image/png')['asset_id']
+            for i, name in enumerate(('ordinary', 'manual', 'mention', 'base'))
+        )
         url = f'/api/project-library/{pid}/media/'
         source = store.find_canvas_node(pid, 'source')
         html = (f'<div>Compose <span class="mention-image-token" data-url="{url}{ids[1]}" data-name="Product">'

@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 import main
 import firefly_json_io
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError
+from tests.image_test_support import rgba_png
 
 
 class ProjectHistoryContractTests(unittest.TestCase):
@@ -55,7 +56,7 @@ class ProjectHistoryContractTests(unittest.TestCase):
         )
         downstream_media = self.store.import_media(
             project["id"],
-            b"downstream-result",
+            rgba_png((40, 120, 200, 255)),
             "downstream.png",
             "image/png",
             {"type": "online_generation", "name": "downstream.png"},

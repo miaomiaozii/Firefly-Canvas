@@ -3,6 +3,7 @@ import json
 import pytest
 
 from firefly_projects import ProjectHistoryUnavailable, ProjectStore
+from tests.test_project_video_generation import small_structural_mp4
 
 
 @pytest.mark.parametrize('locked_stage', ['admission', 'dispatch'])
@@ -18,7 +19,7 @@ def test_history_lock_does_not_stick_after_video_canvas_write(tmp_path, monkeypa
         if locked_stage == 'dispatch':
             pending = store.begin_media_generation(project_id, 'result', task,
                                                    base_revision=canvas['revision'], media_kind='video')
-        asset = store.import_media(project_id, b'video fixture', 'result.mp4', 'video/mp4')
+        asset = store.import_media(project_id, small_structural_mp4(), 'result.mp4', 'video/mp4')
         outputs = [{'asset_id': asset['asset_id']}]
         record = {'id': 'generation-dispatch', 'task_id': task_id, 'status': 'succeeded', 'outputs': outputs}
 

@@ -45,6 +45,7 @@ from contextlib import asynccontextmanager
 from app.core import *  # noqa: F401,F403
 import app.core as _core_runtime
 from app.static_pages import FireflyStaticFiles
+from app.media_responses import MediaStaticFiles
 from firefly_projects import ProjectDocumentUnavailable
 import firefly_json_io
 
@@ -1387,8 +1388,8 @@ if STORAGE_RECOVERY_ERROR is None:
     for directory in (OUTPUT_DIR, ASSETS_DIR, OUTPUT_INPUT_DIR, OUTPUT_OUTPUT_DIR,
                       ASSET_LIBRARY_DIR, LOCAL_UPLOAD_DIR, CONVERSATION_DIR, CANVAS_DIR):
         os.makedirs(directory, exist_ok=True)
-    app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
-    app.mount("/assets", StaticFiles(directory=ASSETS_DIR), name="assets")
+    app.mount("/output", MediaStaticFiles(directory=OUTPUT_DIR), name="output")
+    app.mount("/assets", MediaStaticFiles(directory=ASSETS_DIR), name="assets")
 
 PROJECTS_PATH = os.path.join(DATA_DIR, "projects.json")
 

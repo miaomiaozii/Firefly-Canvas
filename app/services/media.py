@@ -2,6 +2,7 @@
 from ._base import *  # noqa: F401,F403
 import app.services as _svc  # noqa: E402
 from app.constants import NODE_TYPE_IMAGE
+from app.media_types import media_preview_source_kind as _media_preview_source_kind
 import logging
 import warnings as _warnings
 import struct as _struct
@@ -864,15 +865,16 @@ def build_project_media_preview(project_id: str, asset_id: str, width: int, *, s
     if store_call is None:
         store_call = _svc._main('project_store_call')
     record = store_call('media_record', project_id, asset_id)
-    if record.get('kind') not in {'image', 'video'}:
-        raise ProjectStoreError('该媒体没有图像预览')
     source = Path(record['path'])
+    kind = _media_preview_source_kind(source)
+    if kind not in {'image', 'video'}:
+        raise ProjectStoreError('该媒体没有图像预览')
     preview_root = source.parent.parent / 'previews'
     preview_root.mkdir(parents=True, exist_ok=True)
     preview_path = preview_root / f'{asset_id}-{width}.webp'
     if preview_path.is_file():
         return str(preview_path)
-    if record.get('kind') == 'video':
+    if kind == 'video':
         if video_frame is None:
             video_frame = _svc._main('generate_video_preview_image')
         try:

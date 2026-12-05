@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import mimetypes
+from app.media_types import MEDIA_EXTENSIONS, media_kind, sniff_media_path, sniff_media_type
 import os
 from app.constants import NODE_TYPE_AGENT, NODE_TYPE_IMAGE, NODE_TYPE_LOCAL_EDIT
 import re
@@ -1609,7 +1610,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     relative_name = str(Path(*name.split("/")[1:]))
                     exported_record = packaged_media_index.get(asset_id) or {}
                     original_name = Path(str(exported_record.get("name") or Path(name).name)).name
-                    mime_type = str(exported_record.get("mime_type") or mimetypes.guess_type(name)[0] or "application/octet-stream")[:256]
+                    mime_type = sniff_media_path(directory / "media" / relative_name)
                     try:
                         created_at = max(0, int(exported_record.get("created_at") or 0))
                     except (TypeError, ValueError):
@@ -1621,7 +1622,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         "mime_type": mime_type,
                         "size": member.file_size,
                         "sha256": str(declared[name]["sha256"]).lower(),
-                        "kind": self._media_kind(mime_type, relative_name),
+                        "kind": media_kind(mime_type),
                         "created_at": created_at,
                     }
                 _write_json_atomic(directory / "media" / "index.json", media_index, keep_backup=False)
@@ -1800,6 +1801,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             raise ProjectStoreError("媒体文件为空")
         if len(content) > 1024 * 1024 * 1024:
             raise ProjectStoreError("媒体文件超过 1GB 限制")
+        mime_type = sniff_media_type(content)
         with self._lock:
             self.open_project(project_id)
             digest = hashlib.sha256(content).hexdigest()
@@ -1816,7 +1818,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise ProjectDocumentUnavailable("index.json 暂不可用，请稍后重试") from exc
             suffix = Path(str(filename or "")).suffix.lower()
             if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
-                suffix = mimetypes.guess_extension(str(mime_type or "").split(";", 1)[0].strip()) or ".bin"
+                suffix = MEDIA_EXTENSIONS.get(mime_type, ".bin")
             stored_name = f"{digest}{suffix}"
             media_root = self.root / project_id / "media"
             media_path = media_root / stored_name
@@ -1894,6 +1896,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 os.fsync(destination.fileno())
             if copied_size <= 0:
                 raise ProjectStoreError("媒体文件为空")
+            mime_type = sniff_media_path(temporary)
             digest = digest_builder.hexdigest()
             with self._lock:
                 if not _media_only:
@@ -1905,7 +1908,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     return existing
                 suffix = Path(str(filename or source.name)).suffix.lower()
                 if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
-                    suffix = mimetypes.guess_extension(str(mime_type or "").split(";", 1)[0].strip()) or ".bin"
+                    suffix = MEDIA_EXTENSIONS.get(mime_type, ".bin")
                 stored_name = f"{digest}{suffix}"
                 media_path = self._safe_project_path(media_root, stored_name) if _media_only else media_root / stored_name
                 if not media_path.exists():
@@ -2552,10 +2555,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             "asset_id": digest,
             "filename": stored_name,
             "name": Path(str(filename or stored_name)).name,
-            "mime_type": str(mime_type or mimetypes.guess_type(stored_name)[0] or "application/octet-stream"),
+            "mime_type": mime_type,
             "size": size,
             "sha256": digest,
-            "kind": cls._media_kind(mime_type, stored_name),
+            "kind": media_kind(mime_type),
             "created_at": _now_ms(),
         }
         if source_info:

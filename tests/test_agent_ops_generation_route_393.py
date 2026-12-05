@@ -17,6 +17,7 @@ from app.services.agent_ops_undo import undo_ops
 from firefly_opsdb import OpsDb
 from firefly_projects import ProjectStore
 from tests.agent_image_task_fakes import patch_archive, patch_candidate, route_stub, stub_providers
+from tests.image_test_support import rgba_png
 
 
 class GenerationJournalTests(unittest.IsolatedAsyncioTestCase):
@@ -124,7 +125,7 @@ class GenerationJournalTests(unittest.IsolatedAsyncioTestCase):
             entered.set()
             await release.wait()
             return {'image_items': [{'url': 'mock://image'}], 'provider_id': 'mock', 'model': 'mock'}
-        media = self.store.import_media(self.pid, b'image', 'image.png', 'image/png')
+        media = self.store.import_media(self.pid, rgba_png((100, 160, 210, 255)), 'image.png', 'image/png')
         async def archive(*args):
             return {'asset_id': media['asset_id'], 'kind': 'image'}
         with patch_candidate(provider), patch_archive(archive):
@@ -226,7 +227,7 @@ class GenerationJournalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancellation_during_completion_waits_for_journal_settlement(self):
         entered, release = threading.Event(), threading.Event()
-        media = self.store.import_media(self.pid, b'image', 'image.png', 'image/png')
+        media = self.store.import_media(self.pid, rgba_png((100, 160, 210, 255)), 'image.png', 'image/png')
         original = self.store.complete_image_generation
         def blocked(*args, **kwargs):
             entered.set()

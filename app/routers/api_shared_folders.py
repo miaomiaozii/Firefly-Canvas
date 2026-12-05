@@ -6,7 +6,9 @@ _app_main = _sys.modules.get(_os.environ.get('FIREFLY_MAIN_MODULE', '')) or _sys
 import os
 import json
 import uuid
+from app.media_responses import SafeMediaFileResponse
 from app.services.shared import shared_folders_load, shared_folders_save
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -89,7 +91,7 @@ async def get_shared_folder_file(folder_id: str, request: Request, path: str='')
     ext = os.path.splitext(abs_path)[1].lower()
     if ext not in SHARED_MEDIA_EXTS:
         raise HTTPException(status_code=400, detail='不支持的文件类型')
-    return FileResponse(abs_path, media_type=content_type_for_path(abs_path))
+    return await run_in_threadpool(SafeMediaFileResponse, abs_path)
 
 @router.post('/api/shared-folders/import')
 async def import_shared_folder_files(payload: SharedFolderImport, request: Request):

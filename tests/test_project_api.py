@@ -1,8 +1,10 @@
 import ast
 import asyncio
+import base64
 import copy
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import sys
@@ -12,6 +14,7 @@ import json
 import hashlib
 import threading
 import time
+import wave
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,6 +32,45 @@ from app.project_sessions import register_project_session, unregister_project_se
 from firefly_projects import ProjectStore
 from tests.conversation_browser import video_bytes
 from tests.test_project_store import agent_binding_node
+
+
+def _image_bytes(fmt: str = "PNG", *, color: tuple[int, int, int] = (21, 94, 117)) -> bytes:
+    output = io.BytesIO()
+    Image.new("RGB", (4, 4), color).save(output, format=fmt)
+    return output.getvalue()
+
+
+# Store one FFmpeg-generated black frame so copy and mocked-preview tests need no encoder.
+_MP4_FRAME = base64.b64decode(
+    "AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAAGW1kYXQAAAGzABAHAAABthYF"
+    "GCPbfgAAAwttb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAD6AABAAABAAAAAAAAAAAAAAAA"
+    "AQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAACAAACWnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAD6AAAAAAAAAAAAAAA"
+    "AAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAEAAAABAAAAAAACRlZHRz"
+    "AAAAHGVsc3QAAAAAAAAAAQAAA+gAAAAAAAEAAAAAAdJtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAA"
+    "AEAAAABAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAA"
+    "AAF9bWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVy"
+    "bCAAAAABAAABPXN0YmwAAADZc3RzZAAAAAAAAAABAAAAyW1wNHYAAAAAAAAAAQAAAAAAAAAAAAAA"
+    "AAAAAAAAEAAQAEgAAABIAAAAAAAAAAEKTGF2YyBtcGVnNAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY"
+    "//8AAABPZXNkcwAAAAADgICAPgABAASAgIAwIBEAAAAAAw1AAAAAiAWAgIAeAAABsAEAAAG1iRMA"
+    "AAEAAAABIADEjYgADQCEAhRjBoCAgAECAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAADDUAA"
+    "AACIAAAAGHN0dHMAAAAAAAAAAQAAAAEAAEAAAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAABAAAAAQAA"
+    "ABRzdHN6AAAAAAAAABEAAAABAAAAFHN0Y28AAAAAAAAAAQAAACwAAAA9dWR0YQAAADVtZXRhAAAA"
+    "AAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAAAhpbHN0"
+)
+
+
+def _mp4_bytes(variant: int = 0) -> bytes:
+    # A free-space box keeps content-addressed assets distinct without altering the frame.
+    return _MP4_FRAME + struct.pack(">I4sI", 12, b"free", variant)
+
+
+def _wav_bytes() -> bytes:
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\x00\x00" * 80)
+    return output.getvalue()
 
 
 class ProjectApiContractTests(unittest.TestCase):
@@ -109,13 +151,15 @@ class ProjectApiContractTests(unittest.TestCase):
         self.assertNotIn("viewport", reloaded)
         self.assertNotIn("settings", reloaded)
 
-        media = self.store.import_media(project["id"], b"owned-image", "owned.png", "image/png")
+        owned_content = _image_bytes()
+        media = self.store.import_media(project["id"], owned_content, "owned.png", "image/png")
         media_response = self.client.get(f"/api/project-library/{project['id']}/media/{media['asset_id']}")
         self.assertEqual(media_response.status_code, 200)
-        self.assertEqual(media_response.content, b"owned-image")
+        self.assertEqual(media_response.content, owned_content)
 
+        source_content = _image_bytes(color=(240, 16, 16))
         source = Path(self.temp_dir.name) / "source.png"
-        source.write_bytes(b"imported-through-api")
+        source.write_bytes(source_content)
         previous_input_dir = main.OUTPUT_INPUT_DIR
         storage_input = Path(self.temp_dir.name) / "configured-input"
         storage_input.mkdir()
@@ -148,7 +192,7 @@ class ProjectApiContractTests(unittest.TestCase):
                 f"/api/project-library/{project['id']}/media/import/{task_id}"
             ).json()["task"]
         self.assertEqual(task["status"], "completed")
-        self.assertEqual(task["media"]["sha256"], hashlib.sha256(b"imported-through-api").hexdigest())
+        self.assertEqual(task["media"]["sha256"], hashlib.sha256(source_content).hexdigest())
 
     def test_cleanup_preview_api_returns_read_only_candidates_for_a_closed_project(self):
         project = self.store.create_project("已关闭项目")
@@ -953,9 +997,10 @@ class ProjectApiContractTests(unittest.TestCase):
 
     def test_duplicate_project_api_preserves_project_owned_media_and_scope(self):
         source = self.store.create_project("API 原项目")
+        content = _image_bytes()
         media = self.store.import_media(
             source["id"],
-            b"unreferenced-project-media",
+            content,
             "owned.png",
             "image/png",
             source_info={"locator": "https://example.test/owned.png?credential=hidden", "type": "remote_url"},
@@ -972,18 +1017,19 @@ class ProjectApiContractTests(unittest.TestCase):
         self.assertEqual(copied_media[0]["source"]["locator"], "https://example.test/owned.png")
         self.assertEqual(
             self.client.get(f"/api/project-library/{duplicate['id']}/media/{media['asset_id']}").content,
-            b"unreferenced-project-media",
+            content,
         )
         self.assertEqual(self.client.delete(f"/api/project-library/{duplicate['id']}").status_code, 200)
         self.assertEqual(self.client.get(f"/api/project-library/{source['id']}").status_code, 200)
         self.assertEqual(
             self.client.get(f"/api/project-library/{source['id']}/media/{media['asset_id']}").content,
-            b"unreferenced-project-media",
+            content,
         )
 
     def test_download_output_serves_project_media_as_an_attachment(self):
         project = self.store.create_project("下载项目媒体")
-        media = self.store.import_media(project["id"], b"project-image", "generated.png", "image/png")
+        content = _image_bytes()
+        media = self.store.import_media(project["id"], content, "generated.png", "image/png")
         media_url = f"/api/project-library/{project['id']}/media/{media['asset_id']}"
 
         response = self.client.get(
@@ -992,7 +1038,7 @@ class ProjectApiContractTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b"project-image")
+        self.assertEqual(response.content, content)
         self.assertEqual(response.headers["content-type"], "image/png")
         self.assertIn("attachment", response.headers["content-disposition"])
         self.assertIn("cat.png", response.headers["content-disposition"])
@@ -1001,7 +1047,7 @@ class ProjectApiContractTests(unittest.TestCase):
             params={"url": f"{media_url}/preview?w=512", "name": "preview.png"},
         )
         self.assertEqual(preview_response.status_code, 200)
-        self.assertEqual(preview_response.content, b"project-image")
+        self.assertEqual(preview_response.content, content)
         self.assertIn("attachment", preview_response.headers["content-disposition"])
         self.assertIn("preview.png", preview_response.headers["content-disposition"])
         self.assertEqual(
@@ -1016,9 +1062,10 @@ class ProjectApiContractTests(unittest.TestCase):
         from starlette.responses import FileResponse
 
         project = self.store.create_project("下载 owner")
+        content = _image_bytes()
         media = self.store.import_media(
             project["id"],
-            b"active-download-candidate",
+            content,
             "active-download.png",
             "image/png",
             source_info={"type": "online_generation", "lifecycle": "failed"},
@@ -1062,7 +1109,7 @@ class ProjectApiContractTests(unittest.TestCase):
 
         self.assertFalse(thread.is_alive())
         self.assertEqual(responses[0].status_code, 200, responses[0].text)
-        self.assertEqual(responses[0].content, b"active-download-candidate")
+        self.assertEqual(responses[0].content, content)
         released = self.client.get(
             f"/api/project-library/{project['id']}/cleanup-preview"
         )
@@ -1074,7 +1121,7 @@ class ProjectApiContractTests(unittest.TestCase):
         project = self.store.create_project("下载异常释放")
         media = self.store.import_media(
             project["id"],
-            b"failed-download-candidate",
+            _image_bytes(),
             "failed-download.png",
             "image/png",
             source_info={"type": "online_generation", "lifecycle": "failed"},
@@ -1422,9 +1469,9 @@ class ProjectApiContractTests(unittest.TestCase):
     def test_project_media_copy_to_global_streams_all_supported_media_kinds(self):
         project = self.client.post("/api/project-library", json={"name": "全局副本"}).json()["project"]
         records = [
-            self.store.import_media(project["id"], b"image", "image.png", "image/png"),
-            self.store.import_media(project["id"], b"video", "video.mp4", "video/mp4"),
-            self.store.import_media(project["id"], b"audio", "audio.mp3", "audio/mpeg"),
+            self.store.import_media(project["id"], _image_bytes(), "image.png", "image/png"),
+            self.store.import_media(project["id"], _mp4_bytes(), "video.mp4", "video/mp4"),
+            self.store.import_media(project["id"], _wav_bytes(), "audio.wav", "audio/wav"),
         ]
         global_root = Path(self.temp_dir.name) / "global-media"
         with patch.object(main, "LOCAL_UPLOAD_DIR", str(global_root)):
@@ -1480,7 +1527,7 @@ class ProjectApiContractTests(unittest.TestCase):
     def test_http_project_media_preview_uses_live_owner_and_cache_without_serializing_assets(self):
         project_id = self.store.create_project('预览归属')['id']
         assets = [
-            self.store.import_media(project_id, f'local-video-{i}'.encode(), f'{i}.mp4', 'video/mp4')['asset_id']
+            self.store.import_media(project_id, _mp4_bytes(i), f'{i}.mp4', 'video/mp4')['asset_id']
             for i in range(2)
         ]
         source_paths = [Path(self.store.media_record(project_id, asset_id)['path']) for asset_id in assets]
@@ -1611,7 +1658,7 @@ class ProjectApiContractTests(unittest.TestCase):
     def test_project_media_previews_for_different_assets_build_in_parallel(self):
         projects = [self.store.create_project(name) for name in ("预览甲", "预览乙")]
         records = [
-            self.store.import_media(project["id"], f"video-{index}".encode(), f"video-{index}.mp4", "video/mp4")
+            self.store.import_media(project["id"], _mp4_bytes(index), f"video-{index}.mp4", "video/mp4")
             for index, project in enumerate(projects)
         ]
         barrier = threading.Barrier(2)
@@ -1703,7 +1750,7 @@ class ProjectApiContractTests(unittest.TestCase):
 
     def test_fly_export_import_and_project_trash_lifecycle(self):
         project = self.client.post("/api/project-library", json={"name": "生命周期"}).json()["project"]
-        media = self.store.import_media(project["id"], b"lifecycle-media", "result.mp4", "video/mp4")
+        media = self.store.import_media(project["id"], _mp4_bytes(), "result.mp4", "video/mp4")
         saved = self.client.patch(
             f"/api/project-library/{project['id']}/canvas",
             json={"base_revision": 0, "mutations": [
@@ -1868,9 +1915,8 @@ class MediaCleanupEndpointTests(unittest.TestCase):
 
     def test_media_unused_lists_only_unreferenced_assets(self):
         project = self._project()
-        used = self._import(project["id"], b"used-bytes", "used.png")
-        unused = self._import(project["id"], b"unused-bytes", "unused.png")
-        # 画布节点引用 used（嵌套 asset_id），不引用 unused
+        used = self._import(project["id"], _image_bytes(), "used.png")
+        unused = self._import(project["id"], _image_bytes(color=(240, 16, 16)), "unused.png")
         changed = self._patch_canvas(project["id"], [
             {"op": "upsert_node", "node": {"id": "n1", "type": "smart-image", "images": [{"asset_id": used["asset_id"], "url": ""}]}},
         ], 0)
@@ -1978,9 +2024,9 @@ class MediaCleanupEndpointTests(unittest.TestCase):
         )
 
     def test_trash_media_preview_falls_back_to_original_and_404(self):
-        # issue #86：回收区预览端点——无预览图回退原文件；条目/项目不存在 404。
         project = self._project()
-        asset = self._import(project["id"], b"prev-bytes", "prev.png")
+        content = _image_bytes()
+        asset = self._import(project["id"], content, "prev.png")
         archived = self.client.post(
             f"/api/project-library/{project['id']}/media/{asset['asset_id']}/archive",
             json={"reason": "node-delete"},
@@ -1989,7 +2035,7 @@ class MediaCleanupEndpointTests(unittest.TestCase):
         preview_url = f"/api/project-library/{project['id']}/trash/media/{asset['asset_id']}/preview"
         response = self.client.get(preview_url)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b"prev-bytes")
+        self.assertEqual(response.content, content)
         self.assertIn("image/png", response.headers["content-type"])
         self.assertEqual(
             self.client.get("/api/project-library/nope/trash/media/x/preview").status_code, 404)
@@ -1997,13 +2043,13 @@ class MediaCleanupEndpointTests(unittest.TestCase):
             self.client.get(f"/api/project-library/{project['id']}/trash/media/nope/preview").status_code, 404)
 
     def test_trash_media_preview_prefers_preview_file(self):
-        # issue #86：有条目且存在预览图时返回预览（而非原文件）。
         project = self._project()
+        preview_bytes = _image_bytes("WEBP")
         trash_dir = Path(self.temp_dir.name) / "projects" / project["id"] / "trash"
         (trash_dir / "previews").mkdir(parents=True, exist_ok=True)
-        (trash_dir / "previews" / "p2-preview.webp").write_bytes(b"preview-bytes")
+        (trash_dir / "previews" / "p2-preview.webp").write_bytes(preview_bytes)
         (trash_dir / "media").mkdir(parents=True, exist_ok=True)
-        (trash_dir / "media" / "p2-original.jpg").write_bytes(b"original-bytes")
+        (trash_dir / "media" / "p2-original.jpg").write_bytes(_image_bytes("JPEG"))
         (trash_dir / "index.json").write_text(
             json.dumps({"items": [{
                 "asset_id": "p2", "deletion_id": "d2", "deleted_at": 1,
@@ -2014,17 +2060,18 @@ class MediaCleanupEndpointTests(unittest.TestCase):
         )
         response = self.client.get(f"/api/project-library/{project['id']}/trash/media/p2/preview")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b"preview-bytes")
+        self.assertEqual(response.content, preview_bytes)
         self.assertIn("image/webp", response.headers["content-type"])
 
     def test_trash_media_preview_view_original_serves_original(self):
-        # issue #208：view=original 返回生成原件（而不是预览图）；响应头告知前端本次返回的是哪一种。
         project = self._project()
+        preview_bytes = _image_bytes("WEBP")
+        original_bytes = _image_bytes()
         trash_dir = Path(self.temp_dir.name) / "projects" / project["id"] / "trash"
         (trash_dir / "previews").mkdir(parents=True, exist_ok=True)
-        (trash_dir / "previews" / "v1-preview.webp").write_bytes(b"v1-preview-bytes")
+        (trash_dir / "previews" / "v1-preview.webp").write_bytes(preview_bytes)
         (trash_dir / "media").mkdir(parents=True, exist_ok=True)
-        (trash_dir / "media" / "v1-original.png").write_bytes(b"v1-original-bytes")
+        (trash_dir / "media" / "v1-original.png").write_bytes(original_bytes)
         (trash_dir / "index.json").write_text(
             json.dumps({"items": [{
                 "asset_id": "v1", "deleted_at": 1, "expires_at": 4102444800000, "name": "V1",
@@ -2036,27 +2083,27 @@ class MediaCleanupEndpointTests(unittest.TestCase):
         base = f"/api/project-library/{project['id']}/trash/media/v1/preview"
         original = self.client.get(base, params={"view": "original"})
         self.assertEqual(original.status_code, 200)
-        self.assertEqual(original.content, b"v1-original-bytes")
+        self.assertEqual(original.content, original_bytes)
         self.assertIn("image/png", original.headers["content-type"])
         self.assertEqual(original.headers.get("x-canvas-media-view"), "original")
         preview = self.client.get(base, params={"view": "preview"})
         self.assertEqual(preview.status_code, 200)
-        self.assertEqual(preview.content, b"v1-preview-bytes")
+        self.assertEqual(preview.content, preview_bytes)
         self.assertEqual(preview.headers.get("x-canvas-media-view"), "preview")
-        # 默认与未知取值保持旧行为（预览优先），列表缩略图不受影响。
+        # issue #208：默认与未知取值保留列表缩略图的预览优先行为。
         default = self.client.get(base)
-        self.assertEqual(default.content, b"v1-preview-bytes")
+        self.assertEqual(default.content, preview_bytes)
         self.assertEqual(default.headers.get("x-canvas-media-view"), "preview")
         unknown = self.client.get(base, params={"view": "weird"})
-        self.assertEqual(unknown.content, b"v1-preview-bytes")
+        self.assertEqual(unknown.content, preview_bytes)
         self.assertEqual(unknown.headers.get("x-canvas-media-view"), "preview")
 
     def test_trash_media_preview_view_original_falls_back_to_preview(self):
-        # issue #208：原件文件缺失时回退预览图，响应头告知本次实际返回的是预览图。
         project = self._project()
+        preview_bytes = _image_bytes("WEBP")
         trash_dir = Path(self.temp_dir.name) / "projects" / project["id"] / "trash"
         (trash_dir / "previews").mkdir(parents=True, exist_ok=True)
-        (trash_dir / "previews" / "v2-preview.webp").write_bytes(b"v2-preview-bytes")
+        (trash_dir / "previews" / "v2-preview.webp").write_bytes(preview_bytes)
         (trash_dir / "index.json").write_text(
             json.dumps({"items": [{
                 "asset_id": "v2", "deleted_at": 1, "expires_at": 4102444800000, "name": "V2",
@@ -2068,7 +2115,7 @@ class MediaCleanupEndpointTests(unittest.TestCase):
         response = self.client.get(
             f"/api/project-library/{project['id']}/trash/media/v2/preview", params={"view": "original"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b"v2-preview-bytes")
+        self.assertEqual(response.content, preview_bytes)
         self.assertEqual(response.headers.get("x-canvas-media-view"), "preview")
 
     def test_trash_media_preview_view_original_missing_files_404(self):
@@ -2090,14 +2137,14 @@ class MediaCleanupEndpointTests(unittest.TestCase):
             404)
 
     def test_download_output_serves_trash_media_original(self):
-        # issue #207/#208：「生成详情」面板（回收区收口）的「下载原图」走 /api/download-output：
-        # 返回生成原件（view=original），文件名取回收区记录而不是 URL 尾段 "preview"。
+        # issue #207/#208：「生成详情」的回收区下载链接以 preview 结尾，不能用 URL 推断下载文件名。
         project = self._project()
+        original_bytes = _image_bytes()
         trash_dir = Path(self.temp_dir.name) / "projects" / project["id"] / "trash"
         (trash_dir / "previews").mkdir(parents=True, exist_ok=True)
-        (trash_dir / "previews" / "d1-preview.webp").write_bytes(b"d1-preview-bytes")
+        (trash_dir / "previews" / "d1-preview.webp").write_bytes(_image_bytes("WEBP"))
         (trash_dir / "media").mkdir(parents=True, exist_ok=True)
-        (trash_dir / "media" / "d1-original.png").write_bytes(b"d1-original-bytes")
+        (trash_dir / "media" / "d1-original.png").write_bytes(original_bytes)
         (trash_dir / "index.json").write_text(
             json.dumps({"items": [{
                 "asset_id": "d1", "deleted_at": 1, "expires_at": 4102444800000, "name": "D1-original-final.png",
@@ -2109,7 +2156,7 @@ class MediaCleanupEndpointTests(unittest.TestCase):
         url = f"/api/project-library/{project['id']}/trash/media/d1/preview?view=original"
         response = self.client.get("/api/download-output", params={"url": url, "name": "preview.png"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b"d1-original-bytes")
+        self.assertEqual(response.content, original_bytes)
         disposition = response.headers.get("content-disposition", "")
         self.assertIn("D1-original-final.png", disposition)
         self.assertNotIn("d1-original.png", disposition)

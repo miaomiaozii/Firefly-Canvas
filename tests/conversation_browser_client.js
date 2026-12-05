@@ -18,7 +18,7 @@
     const assistantText = `参考素材已收到；${expected.selectedText}。<b data-legacy-witness>原文</b>`;
     const media = [
         ['image', 'reference.png', 'image/png', [137, 80, 78, 71]],
-        ['video', 'reference.avi', 'video/x-msvideo', [65, 86, 73, 32], 8],
+        ['video', 'reference.webm', 'video/webm', [26, 69, 223, 163]],
         ['audio', 'reference.wav', 'audio/wav', [87, 65, 86, 69], 8],
     ];
     const legacyCreateSelector = '[data-create-type="conversation"], [data-create-type="smart-conversation"]';

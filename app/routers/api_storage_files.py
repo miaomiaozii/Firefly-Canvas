@@ -7,7 +7,9 @@ import os
 from typing import Any, Optional
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
-from app.core import (Any, Dict, FileResponse, HTTPException, Image, STORAGE_IMAGE_EXTS, _os, _sys, content_type_for_path, os, storage_file_item, urllib)
+from app.core import (Any, Dict, FileResponse, HTTPException, Image, STORAGE_IMAGE_EXTS, _os, _sys, os, storage_file_item, urllib)
+from app.media_responses import SafeMediaFileResponse
+from starlette.concurrency import run_in_threadpool
 _from_main_names = ['storage_file_path', 'storage_kind_dir']
 import app.services as _svc
 for _nm in _from_main_names:
@@ -47,7 +49,7 @@ async def get_storage_file(kind: str, rel_path: str):
         # #249：文件已被清理时返回 204 No Content（ComfyArt userdata 缺资源约定），
         # 避免前端缩略图/预览轮询把 console 刷满 404。
         return Response(status_code=204)
-    return FileResponse(path, media_type=content_type_for_path(path))
+    return await run_in_threadpool(SafeMediaFileResponse, path)
 
 @router.post('/api/storage-files/delete')
 async def delete_storage_files(payload: Dict[str, Any]):

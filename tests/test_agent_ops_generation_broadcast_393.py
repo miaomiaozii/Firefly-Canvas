@@ -10,6 +10,7 @@ from app.services.agent_ops_context import agent_ops_scope
 from starlette.requests import Request
 from tests import test_agent_ops_generation_route_393 as generation_tests
 from tests.agent_image_task_fakes import patch_archive, patch_candidate
+from tests.image_test_support import rgba_png
 
 
 class GenerationBroadcastTests(generation_tests.GenerationJournalTests):
@@ -44,7 +45,7 @@ class GenerationBroadcastTests(generation_tests.GenerationJournalTests):
         for cancel in (False, True):
             events = []
             entered, release = threading.Event(), threading.Event()
-            media = self.store.import_media(self.pid, b'image', 'test.png', 'image/png')
+            media = self.store.import_media(self.pid, rgba_png((100, 160, 210, 255)), 'test.png', 'image/png')
             complete = self.store.complete_image_generation
             def blocked(*args, **kwargs):
                 result = complete(*args, **kwargs)

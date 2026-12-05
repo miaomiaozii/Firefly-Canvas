@@ -226,8 +226,8 @@ class ConversationBrowserHarnessTests(unittest.TestCase):
         self.assertTrue(records["image"]["path"])
         self.assertEqual(Path(records["image"]["path"]).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         video = Path(records["video"]["path"]).read_bytes()
-        self.assertEqual(video[:4], b"RIFF")
-        self.assertEqual(video[8:12], b"AVI ")
+        self.assertEqual(video[:4], b"\x1aE\xdf\xa3")
+        self.assertIn(b"\x42\x82\x84webm", video[:32])
         with wave.open(io.BytesIO(Path(records["audio"]["path"]).read_bytes()), "rb") as stream:
             self.assertEqual((stream.getnchannels(), stream.getsampwidth(), stream.getframerate()), (1, 2, 8_000))
 
