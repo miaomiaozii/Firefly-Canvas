@@ -599,6 +599,94 @@ class ProjectCleanupMixin:
         with self._lock:
             return self._archive_unreferenced_media_locked(project_id, asset_id, reason=reason)
 
+    def _media_file_stamp(
+        self, project_dir: Path, folder: str, filename: Any, *, sha256: str | None = None,
+    ) -> tuple[int, ...] | None:
+        if not isinstance(filename, str) or not filename:
+            return None
+        relative = Path(filename)
+        if relative.is_absolute() or relative.drive or not relative.parts or any(
+            not self._valid_media_basename(name) for name in relative.parts
+        ):
+            return None
+        try:
+            path = self._safe_project_path(project_dir, (Path(folder) / relative).as_posix())
+            if not path.is_file():
+                return None
+            with path.open("rb") as handle:
+                info = os.fstat(handle.fileno())
+                if sha256 is None:
+                    handle.read(1)
+                else:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(block)
+                    after = os.fstat(handle.fileno())
+                    if digest.hexdigest() != sha256 or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                        info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                    ):
+                        return None
+            return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+        except (OSError, _store.ProjectStoreError):
+            return None
+
+    @staticmethod
+    def _valid_media_basename(filename: str) -> bool:
+        return bool(filename) and filename == filename.rstrip(" .") and not (
+            any(char in filename for char in "/\\:\0") or filename.lower().startswith("index.json")
+        )
+
+    def _version_restore_archive(self, project_dir, asset_id, item, media_items, original_owners, preview_owners, now):
+        # Explicit output deletion and Agent recycle require their own undo identity.
+        if (item.get("reason") not in ("node-delete", "generation-orphan")
+                or any(key in item for key in ("undo", "deletion_id", "agent_deletion_id", "deleted_output_id"))
+                or type(item.get("deleted_at")) is not int
+                or type(item.get("expires_at")) is not int
+                or item["expires_at"] <= max(now, item["deleted_at"])):
+            return None
+        filename = item.get("filename")
+        source_name = item.get("media_filename")
+        if (not isinstance(filename, str) or not isinstance(source_name, str)
+                or not self._valid_media_basename(source_name) or original_owners[source_name.casefold()] != 1):
+            return None
+        relative = Path(filename)
+        if relative.name != source_name or relative.is_absolute() or relative.drive or any(
+            not self._valid_media_basename(name) for name in relative.parts
+        ):
+            return None
+        filename = relative.as_posix()
+        digest = item.get("sha256")
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+            return None
+        digest = digest.lower() if digest else None
+        if re.fullmatch(r"[0-9a-f]{64}", asset_id):
+            if digest is not None and digest != asset_id:
+                return None
+            digest = asset_id
+        stamp = self._media_file_stamp(project_dir, "trash/media", source_name, sha256=digest)
+        if stamp is None or (type(item.get("size")) is int and item["size"] != stamp[0]):
+            return None
+        if any(isinstance(record, dict) and isinstance(record.get("filename"), str)
+               and Path(record["filename"]).as_posix().casefold() == filename.casefold()
+               for key, record in media_items.items() if key != asset_id):
+            return None
+        if self._safe_project_path(project_dir, f"media/{filename}").exists():
+            return None
+
+        files = [{"live": f"media/{filename}", "trash": f"trash/media/{source_name}", "required": True}]
+        stamps = [stamp]
+        previews = item.get("preview_filenames")
+        if isinstance(previews, list):
+            names = {name for name in previews if isinstance(name, str) and self._valid_media_basename(name)
+                     and name.startswith(f"{asset_id}-") and preview_owners[name.casefold()] == 1}
+            for name in sorted(names):
+                preview_stamp = self._media_file_stamp(project_dir, "trash/previews", name)
+                if preview_stamp is not None and not self._safe_project_path(project_dir, f"previews/{name}").exists():
+                    files.append({"live": f"previews/{name}", "trash": f"trash/previews/{name}", "required": True})
+                    stamps.append(preview_stamp)
+        record = {key: value for key, value in item.items() if key == "name" or key not in self._TRASH_ONLY_FIELDS}
+        return {"item": item, "record": record, "files": files, "stamps": stamps}
+
     def restore_trash_media(self, project_id: str, asset_id: str, *, base_revision: int) -> Dict[str, Any]:
         """通用回收区恢复：把回收区内的媒体移回 media/ 并重新注册到资源库。
 
@@ -634,20 +722,24 @@ class ProjectCleanupMixin:
                     return {**result, "restored": asset_id}
                 referenced = self._collect_asset_ids(opened.get("nodes") or [])
                 referenced.update(self._collect_asset_ids(history))
-                if asset_id in referenced:
-                    raise _store.ProjectStoreError("该媒体已被画布引用，无需恢复")
-                if asset_id in index["items"]:
+                project_dir = self._project_directory(project_id)
+                live_record = index["items"].get(asset_id)
+                if isinstance(live_record, dict) and self._media_file_stamp(project_dir, "media", live_record.get("filename")):
+                    if asset_id in referenced:
+                        raise _store.ProjectStoreError("该媒体已被画布引用，无需恢复")
                     raise _store.ProjectStoreError("该媒体已存在，无需恢复")
                 media_filename = str(item.get("media_filename") or "").strip()
-                if not media_filename:
-                    raise _store.ProjectStoreError("该项目回收记录缺少媒体文件")
-                project_dir = self._project_directory(project_id)
-                trash_media_path = self._safe_project_path(
-                    project_dir,
-                    (Path("trash") / "media" / media_filename).as_posix(),
-                )
-                if not trash_media_path.is_file():
+                if not self._valid_media_basename(media_filename):
+                    raise _store.ProjectStoreError("该项目回收记录缺少有效媒体文件")
+                trash_media_path = self._safe_project_path(project_dir, f"trash/media/{media_filename}")
+                if not self._media_file_stamp(project_dir, "trash/media", media_filename):
                     raise _store.ProjectNotFound("回收区媒体文件不存在")
+                if self._safe_project_path(project_dir, f"media/{media_filename}").exists() or any(
+                    isinstance(record, dict) and isinstance(record.get("filename"), str)
+                    and Path(record["filename"]).as_posix().casefold() == media_filename.casefold()
+                    for key, record in index["items"].items() if key != asset_id
+                ):
+                    raise _store.ProjectStoreError("媒体文件归属冲突")
                 media_root = self._safe_project_path(project_dir, "media")
                 media_root.mkdir(parents=True, exist_ok=True)
                 preview_names = item.get("preview_filenames") if isinstance(item.get("preview_filenames"), list) else []

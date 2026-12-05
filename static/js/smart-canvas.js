@@ -10836,6 +10836,7 @@ function render(){
         const deletedInputMarker = deletedInputCount
             ? `<div class="node-upstream-deleted-marker" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>`
             : '';
+        const missingRestoreMedia = Array.isArray(node.missingMediaAssetIds) ? node.missingMediaAssetIds : [];
         const archiveReasons = smartCanvasPendingState.current?.mediaFailures?.get(`nodes:${node.id}`);
         const agentCardStatus = isAgent ? agentCardStatusHtml(node.id) : '';
         const titleKind = isAgent ? '<span class="agent-title-kind">Agent</span>' : '';
@@ -10846,6 +10847,7 @@ function render(){
             ${smartGroupToolbarHtml(node)}
             ${runTimePillHtml(node)}
             ${deletedInputMarker}
+            ${missingRestoreMedia.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(missingRestoreMedia.join('、'))}">${escapeHtml(tr('smart.versionRestoreMediaMissing').replace('{count}', String(missingRestoreMedia.length)))}</div>` : ''}
             ${Array.isArray(node.unavailableUndoMedia) && node.unavailableUndoMedia.length ? `<div class="node-media-save-warning" role="status">${escapeHtml(tr('smart.undoMediaMissingLabel'))}：${escapeHtml(node.unavailableUndoMedia.join('、'))}</div>` : ''}
             ${archiveReasons?.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(archiveReasons.join('\n'))}">${escapeHtml(tr('smart.mediaNotSaved'))}：${escapeHtml(archiveReasons[0])}</div>` : ''}
             ${nodeReferenceNoteHtml(node)}

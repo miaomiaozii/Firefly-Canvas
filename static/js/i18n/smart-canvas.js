@@ -623,6 +623,7 @@
         "smart.toastDanglingMediaDropped": { zh: "已清理无法恢复的已删除媒体引用", en: "Dropped references to permanently deleted media" },
         "smart.undoMediaUnavailable": { zh: "画布已恢复，但部分媒体已丢失或无法恢复", en: "Canvas restored, but some media is missing or could not be restored" },
         "smart.undoMediaMissingLabel": { zh: "媒体已失效", en: "Media unavailable" },
+        "smart.versionRestoreMediaMissing": { zh: "历史版本中的 {count} 项媒体无法恢复，此卡片仍可编辑", en: "{count} media items could not be restored. This card is still editable." },
         "smart.projectSaveMissingMedia": { zh: "已标记失效的媒体，其余改动仍待保存", en: "Missing media was marked unavailable. Other changes still need to be saved." },
         "smart.undoMediaCheckFailed": { zh: "无法确认媒体状态，本次未撤回或重做。请稍后再试", en: "Could not verify the media. No undo or redo was applied. Try again shortly." },
         "smart.nodeTitleImage": { zh: "图片", en: "Image" },

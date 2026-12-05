@@ -287,6 +287,46 @@ class ProjectVersionsApiTests(unittest.TestCase):
             meta = self.client.get(f"/api/canvases/{project_id}/meta").json()
             self.assertEqual(meta.get("version_restore_revision"), previous["revision"] + 1)
 
+    def test_version_restore_preview_discloses_missing_media_and_binds_confirmation_561(self):
+        project_id = self.make_project()
+        endpoint = f"/api/project-library/{project_id}"
+        archive, gone = [self.store.import_media(project_id, data, name, "image/png")
+                         for data, name in ((b"archive", "archive.png"), (b"gone", "gone.png"))]
+        image = {**_node("historical-image", "旧图"),
+                 "images": [{"asset_id": media["asset_id"], "kind": "image"} for media in (archive, gone)]}
+        self.store.apply_mutations(project_id, [{"op": "upsert_node", "node": image}],
+                                   base_revision=self.current_revision(project_id))
+        self.store.flush(project_id)
+        target = self.store.list_project_versions(project_id)[0]["id"]
+        self.store.apply_mutations(project_id, [{"op": "remove_node", "node_id": image["id"]}],
+                                   base_revision=self.current_revision(project_id), force_empty=True)
+        self.store.flush(project_id)
+        for media in (archive, gone):
+            self.store.archive_unreferenced_media(project_id, media["asset_id"])
+        self.assertEqual(self.store.purge_deleted_media(project_id, gone["asset_id"]), 1)
+
+        path = f"{endpoint}/versions/{target}"
+        response = self.client.get(f"{path}/diff", params={"base": "current", "preview_restore": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([node["id"] for node in response.json()["added"]], [image["id"]])
+        self.assertIn("restore_preview", response.json())
+        preview = response.json()["restore_preview"]
+        self.assertEqual(preview["restorable_asset_ids"], [archive["asset_id"]])
+        self.assertEqual(preview["missing_asset_ids"], [gone["asset_id"]])
+        self.assertEqual(self.client.post(f"{path}/restore").status_code, 409)
+        self.assertEqual(self.current_revision(project_id), preview["revision"])
+        intent = {"base_revision": preview["revision"], "plan_token": preview["plan_token"]}
+        rejected = self.client.post(f"{path}/restore", json={**intent, "plan_token": "stale"})
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        response = self.client.post(f"{path}/restore", json=intent)
+        self.assertEqual(response.status_code, 200, response.text)
+        canvas = self.client.get(endpoint).json()["canvas"]
+        restored, = canvas["nodes"]
+        self.assertEqual(restored["id"], image["id"])
+        self.assertEqual(restored["missingMediaAssetIds"], [gone["asset_id"]])
+        self.assertEqual([item["asset_id"] for item in restored["images"]], [archive["asset_id"]])
+        self.assertEqual(Path(self.store.media_record(project_id, archive["asset_id"])["path"]).read_bytes(), b"archive")
+
     def test_version_restore_preserves_node_ownership_and_legacy_presence_after_reload(self):
         """#392 D4: version and pre-restore recovery retain the same node identities."""
         project_id = self.make_project()

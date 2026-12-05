@@ -99,6 +99,11 @@ class ProjectTrashRestoreRequest(BaseModel):
     base_revision: int = Field(ge=0)
 
 
+class ProjectVersionRestoreRequest(BaseModel):
+    base_revision: int = Field(ge=0, strict=True)
+    plan_token: str = Field(min_length=1, max_length=128)
+
+
 def _normalize_generation_size_params(payload: Any, *, code: str, message: str) -> tuple:
     """Normalize empty size/resolution/aspect_ratio strings to None so they're treated
     as "not specified" rather than invalid values. The frontend sends empty strings for
@@ -6360,9 +6365,17 @@ async def list_project_versions(project_id: str):
     return {'project_id': project_id, 'versions': versions}
 
 @router.get('/api/project-library/{project_id}/versions/{version_id}/diff')
-async def diff_project_versions_endpoint(project_id: str, version_id: int, base: str = 'current'):
+async def diff_project_versions_endpoint(project_id: str, version_id: int, base: str = 'current', preview_restore: bool = False):
     """回滚前 diff：对比 base（'current' 或版本 id）与目标版本，供前端确认弹窗展示。"""
     try:
+        if preview_restore:
+            if base != 'current':
+                raise ValueError('回滚预览只能与当前画布对比')
+            preview = await asyncio.to_thread(
+                _app_main.project_store_call, 'preview_version_restore_media', project_id, version_id, include_diff=True,
+            )
+            diff = preview.pop('diff')
+            return {**diff, 'restore_preview': preview}
         result = await asyncio.to_thread(
             _app_main.project_store_call,
             'diff_project_versions',
@@ -6374,12 +6387,12 @@ async def diff_project_versions_endpoint(project_id: str, version_id: int, base:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail='项目或版本不存在') from exc
-    except ValueError as exc:
+    except (ValueError, ProjectStoreError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return result
 
 @router.post('/api/project-library/{project_id}/versions/{version_id}/restore')
-async def restore_project_version_endpoint(project_id: str, version_id: int):
+async def restore_project_version_endpoint(project_id: str, version_id: int, payload: ProjectVersionRestoreRequest | None = None):
     """回滚到历史版本：先存当前为 pre-restore 快照，再恢复目标版本（ADR 0018 语义）。"""
     try:
         result = await asyncio.to_thread(
@@ -6387,11 +6400,16 @@ async def restore_project_version_endpoint(project_id: str, version_id: int):
             'restore_project_version',
             project_id,
             version_id,
+            **(payload.model_dump() if payload is not None else {}),
         )
+    except RevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={'message': str(exc), 'canvas': exc.canvas}) from exc
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail='项目或版本不存在') from exc
+    except ProjectStoreError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     await manager.broadcast_canvas_updated(
         project_id, result['saved_at'], source='version_restore',
         version_restore_revision=result['revision'],

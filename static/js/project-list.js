@@ -44,6 +44,7 @@
   const versionsDiffList = document.getElementById('versionsDiffList');
   const versionsDiffMore = document.getElementById('versionsDiffMore');
   const versionsConfirmArea = document.getElementById('versionsConfirmArea');
+  const versionsRestoreMedia = document.getElementById('versionsRestoreMedia');
   const versionsRestoreButton = document.getElementById('versionsRestore');
   const versionsRestoreError = document.getElementById('versionsRestoreError');
   let versionsSession = null;
@@ -741,12 +742,38 @@
     versionsRestoreButton.disabled = false;
     versionsRestoreButton.textContent = tr('projectList.versionsRestoreConfirm');
     try {
-      const response = await fetch(versionsApiUrl(session.projectId, `/${encodeURIComponent(versionId)}/diff?base=current`), {method:'GET'});
+      const query = withConfirm ? 'base=current&preview_restore=1' : 'base=current';
+      const response = await fetch(versionsApiUrl(session.projectId, `/${encodeURIComponent(versionId)}/diff?${query}`), {method:'GET'});
       const data = await response.json().catch(() => ({}));
       if(!isCurrentVersionDiff(session, diff)) return;
       if(!response.ok) throw new Error(String(data.detail || tr('projectList.versionsDiffFailed')));
       renderVersionDiff(data);
       if(withConfirm){
+        const media = data.restore_preview;
+        if(media?.project_id !== session.projectId || media.version_id !== versionId
+            || !Number.isSafeInteger(media.revision) || media.revision < 0
+            || typeof media.plan_token !== 'string' || !media.plan_token
+            || !Array.isArray(media.restorable_asset_ids) || !Array.isArray(media.missing_asset_ids)){
+          throw new Error(tr('projectList.versionsPreviewUnavailable'));
+        }
+        versionsRestoreMedia.replaceChildren();
+        if(media.restorable_asset_ids.length){
+          const note = document.createElement('p');
+          note.textContent = tr('projectList.versionsMediaRestorable').replace('{count}', String(media.restorable_asset_ids.length));
+          versionsRestoreMedia.appendChild(note);
+        }
+        if(media.missing_asset_ids.length){
+          const note = document.createElement('p');
+          note.textContent = tr('projectList.versionsMediaMissing').replace('{count}', String(media.missing_asset_ids.length));
+          const list = document.createElement('ul');
+          for(const id of media.missing_asset_ids){
+            const item = document.createElement('li');
+            item.textContent = String(id);
+            list.appendChild(item);
+          }
+          versionsRestoreMedia.append(note, list);
+        }
+        diff.restoreIntent = {base_revision: media.revision, plan_token: media.plan_token};
         diff.canRestore = true;
         versionsConfirmArea.hidden = false;
         versionsRestoreButton.hidden = false;
@@ -800,9 +827,16 @@
     versionsRestoreButton.textContent = tr('projectList.versionsRestoring');
     versionsRestoreError.textContent = '';
     try {
-      const response = await fetch(versionsApiUrl(session.projectId, `/${encodeURIComponent(diff.versionId)}/restore`), {method:'POST'});
+      const response = await fetch(versionsApiUrl(session.projectId, `/${encodeURIComponent(diff.versionId)}/restore`), {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(diff.restoreIntent),
+      });
       const data = await response.json().catch(() => ({}));
       if(!isCurrentVersionDiff(session, diff)) return;
+      if(response.status === 409){
+        diff.canRestore = false;
+        versionsRestoreButton.hidden = true;
+        throw new Error(tr('projectList.versionsRestoreRepreview'));
+      }
       if(!response.ok) throw new Error(String(data.detail || tr('projectList.versionsRestoreFailed')));
       diff.canRestore = false;
       const preId = data.pre_restore_version_id;

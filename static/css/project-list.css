@@ -816,6 +816,16 @@ input:focus-visible {
   gap: var(--space-8);
 }
 
+.versions-confirm[hidden] { display: none; }
+
+.versions-restore-media {
+  color: var(--text);
+  font-size: var(--font-control);
+  overflow-wrap: anywhere;
+}
+.versions-restore-media p { margin: 0; }
+.versions-restore-media ul { margin: var(--space-8) 0; }
+
 .versions-confirm-note {
   margin: 0;
   border-left: var(--space-3) solid var(--accent);

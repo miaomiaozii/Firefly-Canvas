@@ -9,11 +9,15 @@ const library = '/api/project-library';
 const html = readFileSync(join(ROOT, 'static/project-list.html'), 'utf8');
 const script = readFileSync(join(JS_DIR, 'project-list.js'), 'utf8');
 const settle = () => new Promise(resolve => setImmediate(resolve));
-const reply = (data, ok = true) => ({ ok, json: async () => data });
+const reply = (data, ok = true, status = ok ? 200 : 400) => ({ ok, status, json: async () => data });
 const preview = name => ({ preview: { revision: 7, ownership_proof: `proof-${name}`,
     candidate_count: 1, candidates: [{ asset_id: name, name }] } });
 const versions = (...ids) => ({ versions: ids.map(id => ({ id, label: 'auto' })) });
 const diff = node => ({ added: [{ id: node, label: node }] });
+const restoreDiff = (versionId, node, missing = []) => ({ ...diff(node), restore_preview: {
+    project_id: 'B', version_id: versionId, revision: 7, plan_token: `plan-${versionId}`,
+    restorable_asset_ids: [], missing_asset_ids: missing,
+} });
 
 async function setup() {
     const { ctx, harness } = createCanvasContext();
@@ -63,8 +67,8 @@ async function setup() {
         assert.ok(found, `missing request: ${path} [${occurrence}]`);
         return found;
     };
-    const respond = async (path, data, { ok = true, occurrence = 0 } = {}) => {
-        request(path, occurrence).resolve(reply(data, ok));
+    const respond = async (path, data, { ok = true, status, occurrence = 0 } = {}) => {
+        request(path, occurrence).resolve(reply(data, ok, status));
         await settle();
     };
     return { el, request, respond, requests,
@@ -172,7 +176,7 @@ test('an old compare result cannot replace the version the user chose to restore
     await page.respond('B/versions', versions(22, 21));
     page.versionAction(1, 0);
     page.versionAction(0, 1);
-    await page.respond('B/versions/22/diff?base=current', diff('current-intent'));
+    await page.respond('B/versions/22/diff?base=current&preview_restore=1', restoreDiff(22, 'current-intent'));
     await page.respond('B/versions/21/diff?base=current', diff('stale-compare'));
     assert.match(page.el('versionsDiffList').children[0].textContent, /current-intent/);
     page.el('versionsRestore').click();
@@ -185,9 +189,9 @@ test('a late restore-preview failure does not hide a newer confirmation', async 
     await page.respond('B/versions', versions(22, 21));
     page.versionAction(1, 1);
     page.versionAction(0, 1);
-    await page.respond('B/versions/22/diff?base=current', diff('newer-intent'));
+    await page.respond('B/versions/22/diff?base=current&preview_restore=1', restoreDiff(22, 'newer-intent'));
     const summary = page.el('versionsDiffSummary').textContent;
-    await page.respond('B/versions/21/diff?base=current', { detail: 'stale failure' }, { ok: false });
+    await page.respond('B/versions/21/diff?base=current&preview_restore=1', { detail: 'stale failure' }, { ok: false });
     assert.equal(page.el('versionsDiffSummary').textContent, summary);
     assert.equal(page.el('versionsRestore').hidden, false);
     page.el('versionsRestore').click();
@@ -199,12 +203,40 @@ test('an accepted restore response cannot reset a newer version selection', asyn
     page.history('B');
     await page.respond('B/versions', versions(22, 21));
     page.versionAction(1, 1);
-    await page.respond('B/versions/21/diff?base=current', diff('first-intent'));
+    await page.respond('B/versions/21/diff?base=current&preview_restore=1', restoreDiff(21, 'first-intent'));
     page.el('versionsRestore').click();
     page.versionAction(0, 1);
-    await page.respond('B/versions/22/diff?base=current', diff('newer-intent'));
+    await page.respond('B/versions/22/diff?base=current&preview_restore=1', restoreDiff(22, 'newer-intent'));
     await page.respond('B/versions/21/restore', { pre_restore_version_id: 23 });
     assert.match(page.el('versionsDiffList').children[0].textContent, /newer-intent/);
     assert.deepEqual([page.el('versionsRestore').hidden, page.el('versionsRestore').disabled, page.el('versionsRestore').textContent],
         [false, false, 'projectList.versionsRestoreConfirm']);
+});
+
+test('#561 discloses unavailable media and rejects blind replay of a stale restore preview', async () => {
+    const page = await setup();
+    page.history('B');
+    await page.respond('B/versions', versions(22));
+    const path = 'B/versions/22/diff?base=current&preview_restore=1';
+    page.versionAction(0, 1);
+    await page.respond(path, restoreDiff(22, 'old version', ['missing-media']));
+    assert.equal(page.el('versionsRestoreMedia').children[1].children[0].textContent, 'missing-media');
+    page.el('versionsRestore').click();
+    assert.deepEqual(JSON.parse(page.request('B/versions/22/restore').options.body), {
+        base_revision: 7, plan_token: 'plan-22',
+    });
+    await page.respond('B/versions/22/restore', {}, { ok: false, status: 409 });
+    page.el('versionsRestore').click();
+    assert.equal(page.el('versionsRestore').hidden, true);
+    assert.equal(page.el('versionsRestoreError').textContent, 'projectList.versionsRestoreRepreview');
+    assert.equal(page.requests.filter(r => r.options.method === 'POST').length, 1);
+    page.versionAction(0, 1);
+    const updated = restoreDiff(22, 'old version');
+    Object.assign(updated.restore_preview, {revision: 8, plan_token: 'fresh-plan'});
+    await page.respond(path, updated, { occurrence: 1 });
+    assert.deepEqual(page.el('versionsRestoreMedia').children, []);
+    page.el('versionsRestore').click();
+    assert.deepEqual(JSON.parse(page.request('B/versions/22/restore', 1).options.body), {
+        base_revision: 8, plan_token: 'fresh-plan',
+    });
 });
