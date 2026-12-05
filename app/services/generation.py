@@ -9,11 +9,12 @@ import email.utils  # noqa: E402
 from fractions import Fraction  # noqa: E402
 from ._base import *  # noqa: F401,F403
 import app.services as _svc  # noqa: E402
-from app.core import _local_upload_kind_ext, banana_model_family, clamp_size_to_spec, looks_like_gemini_image_model, model_spec_for  # noqa: E402,F401
+from app.core import _local_upload_kind_ext, banana_model_family, bounded_seedream_size, clamp_size_to_spec, looks_like_gemini_image_model, model_spec_for  # noqa: E402,F401
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
 from app.media_types import MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_BYTES as _MEDIA_PROBE_BYTES, sniff_media_type as _sniff_media_type
 from firefly_diagnostics import emit as _diag_emit
-from firefly_generation import (is_soon_openrouter_video_model, is_soon_provider, match_bounded_image_model_spec,
+from firefly_generation import (is_comfly_image_provider, is_soon_openrouter_video_model, is_soon_provider,
+                                match_bounded_image_model_spec, match_seedream_image_spec,
                                 soon_gemini_native_model, soon_image_size_alignment)
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
                                   has_image_acceptance_evidence, mark_accepted, openai_image_submit_boundary,
@@ -1900,10 +1901,9 @@ def _extract_generation_image(raw, response):
     return image
 
 
-async def generate_volcengine_provider_image(prompt, size, model, reference_images=None, provider=None, preserve_size=False):
+async def generate_volcengine_provider_image(prompt, size, model, reference_images=None, provider=None, preserve_size=False, image_parameters=None):
     endpoint = _svc.volcengine_endpoint_url(provider)
-    if not preserve_size:
-        size = normalize_volcengine_size(size, model)
+    size = normalize_volcengine_size(size, model, preserve_size=preserve_size, image_parameters=image_parameters)
     body = {'model': model, 'prompt': prompt, 'size': size, 'response_format': 'url'}
     images = [_svc.volcengine_image_payload(ref) for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]]
     images = [value for value in images if value]
@@ -2774,37 +2774,6 @@ def _soon_seedream_wire_profile(provider, model):
     return bounded[1], alignment
 
 
-def _soon_seedream_wire_size(size, params, spec, alignment):
-    limits = {**spec['limits'], 'size_multiple': alignment}
-    width, height = parse_size_pair(size)
-    requested_ratio = params.get('aspect_ratio') or (size if not (width and height) else '')
-    ratio_match = re.fullmatch(r'\s*([0-9]{1,6})\s*:\s*([0-9]{1,6})\s*', str(requested_ratio or ''))
-    ratio = width / height if width and height else 1
-    if ratio_match and min(ratio_parts := tuple(map(int, ratio_match.groups()))) > 0:
-        ratio = ratio_parts[0] / ratio_parts[1]
-    maximum_ratio = limits['max_ratio']
-    ratio = min(maximum_ratio, max(1 / maximum_ratio, ratio))
-    if width and height:
-        area = width * height
-    else:
-        default = spec['parameters']['resolution']['default'].lower()
-        tier = str(params.get('resolution') or size or default).strip().lower()
-        sides = {'1k': 1024, '1.5k': 1536, '2k': 2048, '4k': 4096}
-        side = sides.get(tier, sides[default])
-        area = side * side * min(ratio, 1 / ratio)
-    if area < limits['min_pixels']:
-        # Quantize the short edge first at the floor, then fit the long edge to its ratio.
-        long_ratio = max(ratio, 1 / ratio)
-        short = math.ceil(math.sqrt(limits['min_pixels'] / long_ratio) / alignment) * alignment
-        long_steps = max(round(short * long_ratio / alignment), math.ceil(limits['min_pixels'] / (short * alignment)))
-        long = long_steps * alignment
-        width, height = (short, long) if ratio < 1 else (long, short)
-    else:
-        width = max(1, round(math.sqrt(area * ratio)))
-        height = max(1, round(math.sqrt(area / ratio)))
-    return clamp_size_to_spec(f'{width}x{height}', limits)
-
-
 def image_request_wire_spec(provider, model, size, quality, image_parameters=None, *, preserve_model=False,
                             lock_model=False, default_base_url='', has_images=False, has_masks=False, minimax=False):
     """Compute provider fields without serializing a request or opening references."""
@@ -2814,8 +2783,7 @@ def image_request_wire_spec(provider, model, size, quality, image_parameters=Non
                 'area': _minimax_area(params.get('resolution')),
                 'output_format': _minimax_output_format(params.get('output_format'))}}
 
-    comfly = ('comfly' in str(provider.get('base_url') or default_base_url or '').strip().lower()
-              or 'comfly' in str(provider.get('id') or '').strip().lower())
+    comfly = is_comfly_image_provider(provider, default_base_url)
     route = route_openai_image_request(provider, model, size, lock_model=lock_model)
     routed = dict(route['params'])
     if preserve_model:
@@ -2824,7 +2792,7 @@ def image_request_wire_spec(provider, model, size, quality, image_parameters=Non
     model = route['model']
     if not comfly and (profile := _soon_seedream_wire_profile(provider, model)):
         spec, alignment = profile
-        size = _soon_seedream_wire_size(size, {**routed, **params}, spec, alignment)
+        size = bounded_seedream_size(size, {**routed, **params}, spec, alignment)
         size_fields = {'size': size}
         configured_mode = effective_image_request_mode(provider, model)
         mode = 'openai' if has_images or has_masks else configured_mode
@@ -2859,10 +2827,17 @@ def image_request_wire_spec(provider, model, size, quality, image_parameters=Non
         limits = spec.get('limits') or {}
         if not spec.get('soon_only') and any(limits.get(key) for key in ('max_edge', 'max_pixels', 'min_pixels', 'max_ratio')):
             size = clamp_size_to_spec(size, limits)
-    if comfly:
-        routed.pop('resolution', None)
     apimart = is_apimart_provider(provider)
     mode = effective_image_request_mode(provider, model)
+    if comfly:
+        if mode in {'openai', 'openai-json'}:
+            seedream = match_seedream_image_spec(model, load_specs()['image_models'])
+            if seedream and seedream[0] == 'seedream-v5.0':
+                # #583: aspect_ratio suppresses size in all three comfly serializers.
+                spec = seedream[1]
+                size = bounded_seedream_size(size, {**routed, **params}, spec, spec['soon_size_multiple'])
+                routed.pop('aspect_ratio', None)
+        routed.pop('resolution', None)
     quality = str(quality or '').strip().lower()
     quality = quality if quality in {'low', 'medium', 'high'} else ''
     size_fields = {} if routed.get('aspect_ratio') else {'size': size}
@@ -2941,7 +2916,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     if effective_protocol(provider, model) == 'gemini':
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
     if is_volcengine_provider(provider):
-        return await generate_volcengine_provider_image(prompt, size, model, reference_images, provider, preserve_model)
+        return await generate_volcengine_provider_image(prompt, size, model, reference_images, provider, preserve_model, image_parameters)
     if is_minimax_provider(provider):
         # #330: MiniMax H3（国内站）——非幂等计费，严禁自动重试；按是否连接参考图自动切换 edits/generations 端点。
         return await generate_minimax_provider_image(prompt, size, model, reference_images, provider, image_parameters=image_parameters, progress_callback=progress_callback)

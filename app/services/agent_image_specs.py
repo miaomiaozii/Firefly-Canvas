@@ -4,7 +4,7 @@ from math import gcd
 
 from app.core import (
     effective_protocol, gemini_image_config, is_codex_provider, is_gemini_cli_provider,
-    is_minimax_provider, is_runninghub_provider, is_volcengine_provider, parse_size_pair,
+    is_minimax_provider, is_runninghub_provider, is_volcengine_provider, normalize_volcengine_size, parse_size_pair,
 )
 from app.services import generation
 from app.services.providers import _soon_url_auto_provider
@@ -24,7 +24,7 @@ def agent_image_wire_fields(provider, model, size, quality, image_parameters, *,
         image_config = gemini_image_config(size, image_parameters)
         return {'aspect_ratio': image_config['aspectRatio'], 'resolution': image_config['imageSize']}
     if is_volcengine_provider(provider):
-        return {'size': size}
+        return {'size': normalize_volcengine_size(size, model, preserve_size=True, image_parameters=image_parameters)}
     if is_minimax_provider(provider):
         fields = generation.image_request_wire_spec(provider, model, size, quality, image_parameters, minimax=True)['fields']
         aspect_ratio = generation._minimax_aspect_ratio((image_parameters or {}).get('aspect_ratio'))

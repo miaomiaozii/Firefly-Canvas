@@ -255,7 +255,12 @@ def test_soon_seedream_584_registry_and_preflight(model, canonical, minimum, max
                 canonical, 16, minimum, maximum, tiers, 16, references)
     native = {**provider, 'id': 'volcengine', 'base_url': 'https://ark.example.invalid', 'protocol': 'volcengine'}
     other = {**provider, 'id': 'other-584-fixture', 'base_url': 'https://openai.example.invalid'}
-    for out_of_scope in (native, other, {**provider, 'image_request_mode': 'openai-responses'}):
+    native_caps = normalize_image_model_capabilities({}, [model], native)[model]
+    assert (native_caps['spec_model'], native_caps['min_pixels'], native_caps['max_pixels'],
+            native_caps['resolutions'], native_caps['max_ratio'], native_caps['max_reference_images']) == (
+                canonical, minimum, maximum, tiers, 16, references)
+    assert 'size_alignment' not in native_caps
+    for out_of_scope in (other, {**provider, 'image_request_mode': 'openai-responses'}):
         outside = normalize_image_model_capabilities({}, [model], out_of_scope)[model]
         assert 'size_alignment' not in outside and 'spec_model' not in outside
     for overrides in ({'protocol': 'gemini'}, {'image_request_mode': 'openai-responses'},

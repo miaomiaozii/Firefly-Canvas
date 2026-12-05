@@ -21,7 +21,10 @@ import httpx
 import pytest
 
 from app.services.model_specs import load_specs
-from firefly_generation import is_soon_provider, match_bounded_image_model_spec, soon_image_size_alignment
+from firefly_generation import (
+    is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
+    match_seedream_image_spec, soon_image_size_alignment,
+)
 
 BASE = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location('_t493_transport', BASE / 'app/services/image_transport.py')
@@ -41,6 +44,7 @@ def ns():
     scope = dict(httpx=httpx, asyncio=asyncio, Path=Path, Dict=typing.Dict, Any=typing.Any,
                  Tuple=typing.Tuple, re=re, urllib=urllib, ipaddress=ipaddress, math=math,
                  load_specs=load_specs, is_soon_provider=is_soon_provider,
+                 is_comfly_image_provider=is_comfly_image_provider, match_seedream_image_spec=match_seedream_image_spec,
                  match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
                  load_upstream_direct=lambda: True,
                  _create_upstream_async_client=lambda target, *, direct, **kw: httpx.AsyncClient(**kw),
@@ -53,7 +57,8 @@ def ns():
                  _GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,
                  _GENERATION_DOWNLOAD_CHUNK_BYTES=1024**2, _GENERATION_DOWNLOAD_MAX_WORKERS=6)
     bind_poll_download_ast('app/core.py', {'ensure_public_generation_target', 'effective_protocol', 'effective_image_request_mode',
-                        'normalize_image_request_mode', 'httpx_request_with_transient_retries', 'image_task_data', 'image_task_status'}, scope)
+                        'normalize_image_request_mode', 'httpx_request_with_transient_retries', 'image_task_data', 'image_task_status',
+                        'bounded_seedream_size'}, scope)
     scope.update(provider_protocol=lambda p: (p or {}).get('protocol', 'openai'), FIXED_PROTOCOL_PROVIDER_IDS=set(),
                  PER_MODEL_PROTOCOL_OPTIONS={'openai','gemini'}, PER_MODEL_REQUEST_MODE_OPTIONS={'openai-json','openai-video-proxy'},
                  SUPPORTED_IMAGE_REQUEST_MODES={'openai','openai-json','openai-video-proxy'},
@@ -65,7 +70,7 @@ def ns():
     bind_poll_download_ast('app/services/media.py', {'_generation_reference_value', 'is_explicit_image_mask'}, scope)
     bind_poll_download_ast('app/services/generation.py', {'_download_generation_asset', '_parallel_range_download', 'image_task_url_for_provider',
           'fetch_image_task_payload', 'wait_for_image_task', '_generate_soon_url_candidate',
-          '_soon_seedream_wire_profile', '_soon_seedream_wire_size', 'image_request_wire_spec', '_generate_ai_image_impl',
+          '_soon_seedream_wire_profile', 'image_request_wire_spec', '_generate_ai_image_impl',
           '_extract_generation_image', '_split_image_reference_roles', '_require_image_reference_limit',
           '_raise_unavailable_image_reference',
           # #493：发送副本阶梯接缝在 _generate_ai_image_impl 内被调用；助手与预算模块必须同步进 scope。

@@ -380,6 +380,19 @@ def match_bounded_image_model_spec(
     return (match[1], match[2]) if match else None
 
 
+def match_seedream_image_spec(
+    model: str, specs: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, Mapping[str, Any]] | None:
+    bounded = match_bounded_image_model_spec(model, specs, soon=True)
+    return bounded if bounded and bounded[0].startswith('seedream-v') else None
+
+
+def is_comfly_image_provider(provider: Mapping[str, Any] | None, default_base_url: str = '') -> bool:
+    provider = provider or {}
+    return ('comfly' in str(provider.get('base_url') or default_base_url or '').strip().lower()
+            or 'comfly' in str(provider.get('id') or '').strip().lower())
+
+
 def soon_image_size_alignment(provider: Mapping[str, Any] | None, model: str, spec: Mapping[str, Any]) -> int | None:
     alignment = spec.get("soon_size_multiple")
     if not alignment or not provider or not is_soon_provider(provider):
@@ -405,14 +418,28 @@ def normalize_image_model_capabilities(
     """Return sanitized online-image capabilities, using the caller's family specs."""
     source = value if isinstance(value, Mapping) else {}
     result: dict[str, dict[str, Any]] = {}
+    provider = provider or {}
     soon = is_soon_provider(provider)
+    protocol = str(provider.get('protocol') or 'openai').strip().lower()
+    ark = protocol == 'volcengine'
+    comfly = is_comfly_image_provider(provider)
+    modes = provider.get('model_request_modes')
+    specs = bounded_image_specs or {}
     for model in models:
-        bounded = match_bounded_image_model_spec(model, bounded_image_specs or {}, soon=soon)
+        bounded = match_bounded_image_model_spec(model, specs, soon=soon)
         alignment = soon_image_size_alignment(provider, model, bounded[1]) if bounded else None
         if bounded and soon and not alignment:
-            bounded = match_bounded_image_model_spec(model, bounded_image_specs or {})
-        if bounded and bounded[1].get("soon_only") and not alignment:
+            bounded = match_bounded_image_model_spec(model, specs)
+        if bounded and bounded[1].get('soon_only') and not alignment:
             bounded = None
+        seedream = match_seedream_image_spec(model, specs) if ark or comfly else None
+        model_mode = modes.get(model) if isinstance(modes, Mapping) else None
+        comfly_seedream = (comfly and seedream and seedream[0] == 'seedream-v5.0'
+                           and _effective_protocol(provider, model) == 'openai'
+                           and (model_mode or provider.get('image_request_mode') or 'openai') in {'openai', 'openai-json'})
+        if seedream and (ark or comfly_seedream):
+            bounded = seedream
+            alignment = seedream[1]['soon_size_multiple'] if comfly_seedream else None
         raw = source.get(model)
         if raw is None and bounded:
             raw = next((item for key, item in source.items() if str(key).casefold() == model.casefold()), None)
@@ -446,7 +473,10 @@ def normalize_image_model_capabilities(
             normalized.update(_soon_gemini_native_capabilities(soon_gemini_native_model(provider, model)))
         if bounded:
             normalized.pop("sizes", None)
-            normalized.update(_bounded_image_capability(*bounded, raw, legacy_minimax=(provider or {}).get("id") == "minimax"))
+            if comfly_seedream:
+                # #583: Comfly's saved 4.x size table was never sent. Use the 5.0 bounds, not those presets.
+                raw = {key: value for key, value in raw.items() if key != 'sizes'}
+            normalized.update(_bounded_image_capability(*bounded, raw, legacy_minimax=provider.get("id") == "minimax"))
             if alignment:
                 normalized["size_alignment"] = alignment
         normalized.setdefault("media_types", ["image"])

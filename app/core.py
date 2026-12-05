@@ -70,7 +70,7 @@ from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
 from firefly_generation import ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_soon_gemini_native_image_model, normalize_video_model_capabilities
-from firefly_generation import normalize_image_model_capabilities as _normalize_image_model_capabilities
+from firefly_generation import match_seedream_image_spec, normalize_image_model_capabilities as _normalize_image_model_capabilities
 from firefly_generation import route_image_generation as _route_image_generation, route_video_generation
 from local_edit import as_rgba, composite_preserve, composite_rect, encode_png, rasterize_preserve_mask, selection_json
 QUIET_ACCESS_PATHS = {'/api/queue_status', '/api/canvases', '/api/canvases/trash'}
@@ -4378,7 +4378,47 @@ def is_volcengine_seedream_model(model):
     value = str(model or '').strip().lower()
     return 'seedream' in value or 'doubao-seedream' in value
 
-def normalize_volcengine_size(size, model=''):
+def bounded_seedream_size(size, params, spec, alignment):
+    limits = {**spec['limits'], 'size_multiple': alignment}
+    width, height = parse_size_pair(size)
+    requested_ratio = params.get('aspect_ratio') or (size if not (width and height) else '')
+    ratio_match = re.fullmatch(r'\s*([0-9]{1,6})\s*:\s*([0-9]{1,6})\s*', str(requested_ratio or ''))
+    ratio = width / height if width and height else 1
+    if ratio_match and min(ratio_parts := tuple(map(int, ratio_match.groups()))) > 0:
+        ratio = ratio_parts[0] / ratio_parts[1]
+    maximum_ratio = limits['max_ratio']
+    ratio = min(maximum_ratio, max(1 / maximum_ratio, ratio))
+    if width and height:
+        area = width * height
+    else:
+        default = spec['parameters']['resolution']['default'].lower()
+        tier = str(params.get('resolution') or size or default).strip().lower()
+        sides = {'1k': 1024, '1.5k': 1536, '2k': 2048, '4k': 4096}
+        side = sides.get(tier, sides[default])
+        area = side * side * min(ratio, 1 / ratio)
+    if area < limits['min_pixels']:
+        # Quantize the short edge first at the floor, then fit the long edge to its ratio.
+        long_ratio = max(ratio, 1 / ratio)
+        short = math.ceil(math.sqrt(limits['min_pixels'] / long_ratio) / alignment) * alignment
+        long_steps = max(round(short * long_ratio / alignment), math.ceil(limits['min_pixels'] / (short * alignment)))
+        long = long_steps * alignment
+        width, height = (short, long) if ratio < 1 else (long, short)
+    else:
+        width = max(1, round(math.sqrt(area * ratio)))
+        height = max(1, round(math.sqrt(area / ratio)))
+    return clamp_size_to_spec(f'{width}x{height}', limits)
+
+
+def normalize_volcengine_size(size, model='', *, preserve_size=False, image_parameters=None):
+    bounded = match_seedream_image_spec(model, _configured_bounded_image_specs())
+    if bounded:
+        width, height = parse_size_pair(size)
+        # Explicit Ark WxH is the request, not a hint to rederive it from a ratio preset.
+        params = {} if width and height else image_parameters or {}
+        return bounded_seedream_size(size, params, bounded[1], alignment=1)
+    if preserve_size:
+        # Opaque Ark endpoint IDs cannot be assigned another family's constraints.
+        return size
     width, height = parse_size_pair(size)
     raw = str(size or '').strip().lower()
     if not width or not height:
@@ -4423,10 +4463,18 @@ def friendly_image_error_detail(text, size='', model=''):
     if m:
         limit = m.group(1)
         return f'该模型不支持当前分辨率：最长边超过 {limit}px。请把图片分辨率调低（例如换到 2K 或更小），或更换支持高分辨率的模型。'
+    if is_volcengine_seedream_model(model) and re.search(r'image size\b.{0,80}\b(?:at most|less than or equal to|not exceed|exceeds?)\b', lower_text):
+        pixel_match = re.search(r'(?:at most|less than or equal to|not exceed|exceeds?)\s+([\d,]+)\s+pixels', lower_text)
+        bounded = match_seedream_image_spec(model, _configured_bounded_image_specs())
+        limit = pixel_match.group(1) if pixel_match else bounded[1]['limits']['max_pixels'] if bounded else None
+        if limit:
+            return f"当前尺寸 {size or '过大'} 超出该 Seedream 版本的像素上限（最多 {limit} 像素）。请调低分辨率。"
     if 'image size must be at least' in lower_text:
-        pixel_match = re.search('at least (\\d+) pixels', lower_text)
-        pixels = pixel_match.group(1) if pixel_match else '3686400'
-        return f"该模型要求更高分辨率，当前尺寸 {size or '过小'} 不满足最低像素要求（至少 {pixels} 像素）。火山 Seedream 5.0 建议从 2K 起步。"
+        pixel_match = re.search(r'at least ([\d,]+) pixels', lower_text)
+        bounded = match_seedream_image_spec(model, _configured_bounded_image_specs())
+        pixels = pixel_match.group(1) if pixel_match else bounded[1]['limits']['min_pixels'] if bounded else '3686400'
+        advice = '请调高分辨率。' if bounded else '火山 Seedream 5.0 建议从 2K 起步。'
+        return f"该模型要求更高分辨率，当前尺寸 {size or '过小'} 不满足最低像素要求（至少 {pixels} 像素）。{advice}"
     if is_gpt_size_error or (('invalid size' in lower_text or 'invalid_value' in lower_text) and is_gpt_image_2_model(model)):
         return gpt_image_2_size_error_message(size)
     if 'invalid size' in lower_text or 'invalid_value' in lower_text:

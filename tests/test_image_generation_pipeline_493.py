@@ -35,7 +35,10 @@ from app.services.generation_failures import (
     openai_image_submit_boundary, provider_failure, response_failure, retry_after_seconds,
 )
 from app.services.model_specs import load_specs
-from firefly_generation import is_soon_provider, match_bounded_image_model_spec, soon_image_size_alignment
+from firefly_generation import (
+    is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
+    match_seedream_image_spec, soon_image_size_alignment,
+)
 
 BASE = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location('_pipeline_transport493', BASE / 'app/services/image_transport.py')
@@ -127,14 +130,16 @@ def pipeline(monkeypatch, tmp_path):
     bodies('app/services/generation.py', {'clear_reference_preparation', 'snapshot_reference_preparation',
            'open_reference_preparation', 'record_reference_preparation',
            '_budgeted_prepared_references', '_reference_report', '_budgeted_json_send'}, ns)
-    bodies('app/core.py', {'gemini_image_config', 'validate_generated_image'}, ns)
+    bodies('app/core.py', {'gemini_image_config', 'validate_generated_image', 'bounded_seedream_size',
+           'normalize_volcengine_size', '_configured_bounded_image_specs'}, ns)
     bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider',
            '_soon_reference_edit_provider'}, ns)
     bodies('app/services/generation.py', {'generate_gemini_provider_image', 'Image429RetryBudget', 'run_provider_generation_with_backoff',
            '_gemini_generation_reference_part', '_split_image_reference_roles', '_require_image_reference_limit', '_raise_unavailable_image_reference',
-           '_extract_generation_image', '_soon_seedream_wire_profile', '_soon_seedream_wire_size', 'image_request_wire_spec',
+           '_extract_generation_image', '_soon_seedream_wire_profile', 'image_request_wire_spec',
            '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)
     ns.update(math=math, load_specs=load_specs, is_soon_provider=is_soon_provider,
+              is_comfly_image_provider=is_comfly_image_provider, match_seedream_image_spec=match_seedream_image_spec,
               match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
               _GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,
               _GENERATION_DOWNLOAD_CHUNK_BYTES=1024**2, _GENERATION_DOWNLOAD_MAX_WORKERS=6,
