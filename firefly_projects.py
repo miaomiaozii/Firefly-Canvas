@@ -4917,57 +4917,59 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
     def _load_canvas_with_recovery(self, project_id: str) -> Dict[str, Any]:
         project_dir = self._project_directory(project_id)
         primary = self._safe_project_path(project_dir, "canvas.json")
+        recovery_error = None
+        recovery_source = None
         try:
             canvas = _read_project_document(primary)
         except (FileNotFoundError, ValueError) as primary_error:
+            recovery_error = primary_error
             # 回退链 .bak → .bak-2 → .bak-3（issue #94，ADR 0018 轮转备份）。
-            canvas = None
-            restored_name = None
             for name in ("canvas.json.bak", "canvas.json.bak-2", "canvas.json.bak-3"):
                 candidate = self._safe_project_path(project_dir, name)
                 try:
-                    backup_canvas = _read_json(candidate)
-                    if backup_canvas.get("project_id") != project_id or backup_canvas.get("id") != project_id:
-                        continue
-                    canvas = backup_canvas
-                    restored_name = name
-                    break
+                    canvas = _read_json(candidate)
+                    if canvas.get("project_id") == project_id and canvas.get("id") == project_id:
+                        recovery_source = candidate
+                        break
                 except (OSError, ValueError, json.JSONDecodeError):
                     continue
-            if canvas is None:
+            else:
                 raise ProjectStoreError("画布文件和备份均不可读取") from primary_error
-            # #345：用备份覆盖 canvas.json 之前先把坏文件改名 .corrupt-<UTC> 保住现场。
-            # 以前这一步直接把坏内容用备份顶掉（keep_backup=False），现场从此不存在，
-            # 而“第二次编辑的内容没了”这种事故只能靠那份现场定因。
-            corrupt_saved = None
-            if not isinstance(primary_error, FileNotFoundError):
-                corrupt_saved = firefly_json_io.quarantine_corrupt_json(primary)
-                if corrupt_saved is None:
-                    raise ProjectDocumentUnavailable("canvas.json 损坏且无法隔离，原文件未覆盖") from primary_error
-            self._drop_canvas_local_edit_markers(canvas)
-            _write_json_atomic(primary, self._project_canvas_for_persistence(canvas), keep_backup=False)
-            # 记录自动回退（issue #94，ADR 0018）：前端据此打开恢复向导，
-            # 让用户显式确认恢复目标，而不是静默使用旧状态。
-            self._recovery_marks[project_id] = {
-                "file": "canvas.json",
-                "restored_from": restored_name,
-                "corrupt_saved": corrupt_saved.name if corrupt_saved is not None else None,
-                "at": _now_ms(),
-            }
         if canvas.get("project_id") != project_id or canvas.get("id") != project_id:
             raise ProjectStoreError("画布不属于请求的项目")
-        # Backward-compatible: older canvas.json files stored the generation history under the legacy "logs" key; accept both on load.
-        # Keep inline history on disk until the separate history document is readable.
+        # Older canvases stored generation history under "logs" or "history"; retain it until the sidecar is durable.
         inline_history = canvas.pop("history", None)
         legacy_history = canvas.get("logs") or inline_history
-        if isinstance(legacy_history, list) and legacy_history:
+        legacy_history = legacy_history if isinstance(legacy_history, list) else []
+        if legacy_history:
             canvas["logs"] = legacy_history
         else:
             canvas.pop("logs", None)
         had_application_state = "viewport" in canvas or "settings" in canvas
         canvas.pop("viewport", None)
         canvas.pop("settings", None)
-        if had_application_state:
+        if recovery_source is not None:
+            if legacy_history:
+                disk = self._load_history(project_id)
+                self._save_legacy_canvas_history(project_id, recovery_source, disk, legacy_history)
+                canvas.pop("logs")
+            # #345：用备份覆盖 canvas.json 之前先把坏文件改名 .corrupt-<UTC> 保住现场，便于定因。
+            corrupt_saved = None
+            if not isinstance(recovery_error, FileNotFoundError):
+                corrupt_saved = firefly_json_io.quarantine_corrupt_json(primary)
+                if corrupt_saved is None:
+                    raise ProjectDocumentUnavailable("canvas.json 损坏且无法隔离，原文件未覆盖") from recovery_error
+            self._drop_canvas_local_edit_markers(canvas)
+            _write_json_atomic(primary, self._project_canvas_for_persistence(canvas), keep_backup=False)
+            # 记录自动回退（issue #94，ADR 0018）：前端据此打开恢复向导，
+            # 让用户显式确认恢复目标，而不是静默使用旧状态。
+            self._recovery_marks[project_id] = {
+                "file": "canvas.json",
+                "restored_from": recovery_source.name,
+                "corrupt_saved": corrupt_saved.name if corrupt_saved is not None else None,
+                "at": _now_ms(),
+            }
+        if had_application_state and not legacy_history:
             # One-time migration for projects created before the persistence
             # boundary was tightened. Keep both recovery copies canonical.
             canonical = self._project_canvas_for_persistence(canvas)
@@ -4978,6 +4980,50 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 keep_backup=False,
             )
         return canvas
+
+    @staticmethod
+    def _merge_legacy_canvas_history(disk: list, legacy: list) -> list:
+        # The sidecar may already contain newer revisions of inline rows. Id-less rows
+        # are matched by content and multiplicity so a retry after sidecar commit is safe.
+        seen_ids = set()
+        unkeyed = {}
+        for row in disk:
+            row_id = str(row.get("id") or "") if isinstance(row, dict) else ""
+            if row_id:
+                seen_ids.add(row_id)
+            else:
+                key = json.dumps(row, sort_keys=True)
+                unkeyed[key] = unkeyed.get(key, 0) + 1
+        merged = list(disk)
+        for row in legacy:
+            row_id = str(row.get("id") or "") if isinstance(row, dict) else ""
+            if row_id:
+                if row_id in seen_ids:
+                    continue
+                seen_ids.add(row_id)
+            else:
+                key = json.dumps(row, sort_keys=True)
+                if unkeyed.get(key, 0):
+                    unkeyed[key] -= 1
+                    continue
+            merged.append(copy.deepcopy(row))
+        return merged
+
+    def _save_legacy_canvas_history(self, project_id: str, source: Path, disk: list, legacy: list) -> list:
+        merged = self._merge_legacy_canvas_history(disk, legacy)
+        try:
+            # #561: neither the primary nor any canvas backup may change before the sidecar commits.
+            if len(merged) != len(disk):
+                path = self._safe_project_path(source.parent, "history.json")
+                _write_auxiliary_document(path, "records", merged, list)
+            backup = self._safe_project_path(source.parent, "canvas.json.pre-migration.bak")
+            if not backup.exists():
+                firefly_json_io._atomic_copy(source, backup)
+        except (OSError, ProjectDocumentUnavailable) as exc:
+            raise ProjectHistoryUnavailable(str(exc)) from exc
+        if project_id in self._histories:
+            self._histories[project_id] = self._merge_legacy_canvas_history(self._histories[project_id], legacy)
+        return merged
 
     def _load_history(self, project_id: str, *, repair: bool = True) -> List[Dict[str, Any]]:
         project_dir = self._project_directory(project_id)
@@ -4992,13 +5038,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         disk = self._load_history(project_id, repair=repair)
         canvas = self._canvases.get(project_id, {})
         if repair and (legacy := canvas.get("logs")):
-            if not disk:
-                disk = copy.deepcopy(legacy[-5000:])
-                try:
-                    _write_auxiliary_document(self.root / project_id / "history.json", "records", disk, list)
-                except ProjectDocumentUnavailable as exc:
-                    raise ProjectHistoryUnavailable(str(exc)) from exc
-            canvas.pop("logs", None)
+            primary = self._safe_project_path(self._project_directory(project_id), "canvas.json")
+            # A retry can run with unsaved canvas edits in memory; only migrate the durable snapshot.
+            original = _read_project_document(primary)
+            disk = self._save_legacy_canvas_history(project_id, primary, disk, legacy)
+            canonical = self._project_canvas_for_persistence(original)
+            canonical.pop("logs", None)
+            _write_json_atomic(primary, canonical, keep_backup=False)
+            canvas.pop("logs")
         # A cache can contain pending local edits, but it is not proof the sidecar is readable.
         return self._histories.setdefault(project_id, disk)
 
