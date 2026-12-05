@@ -112,6 +112,8 @@
             const openBtn = event.target.closest('.canvas-search-hit-open[data-node]');
             if (openBtn) {
                 event.preventDefault();
+                // #601: The canvas shell otherwise reads this click as a background deselection.
+                event.stopPropagation();
                 if (typeof window.focusAndSelectNode === 'function') window.focusAndSelectNode(openBtn.dataset.node);
                 setOpen(false);
                 return;

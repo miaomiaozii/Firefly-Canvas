@@ -6967,21 +6967,22 @@ async function archiveProjectMediaAsset(assetId, reason){
     return {ok:true};
 }
 function focusAndSelectNode(nodeId){
-    // 滚动到节点并选中
-    const node = (canvas?.nodes || []).find(n => n.id === nodeId);
-    if(!node) return;
-    // 设置选中状态（清掉多选残留，保持单节点选中语义）
+    if(!(canvas?.nodes || []).some(node => node.id === nodeId)) return;
     canvasState.selectedIds = [];
     canvasState.selectedId = nodeId;
     canvasState.selectedImage = {nodeId:'', index:-1};
-    // 渲染并滚动到节点
     render();
-    const nodeEl = document.querySelector(`[data-node-id="${nodeId}"]`);
-    if(nodeEl){
-        nodeEl.scrollIntoView({behavior: 'smooth', block: 'center'});
-        nodeEl.classList.add('node-selected-pulse');
-        setTimeout(() => nodeEl.classList.remove('node-selected-pulse'), 2000);
+    const nodeEl = world.querySelector(`.image-node[data-id="${CSS.escape(nodeId)}"]`);
+    if(!nodeEl) return;
+    // #601: Use the rendered card bounds; compact layouts can place a card differently from its stored coordinates.
+    const card = nodeEl.getBoundingClientRect();
+    const view = shell.getBoundingClientRect();
+    const visible = card.right > view.left && card.left < view.right && card.bottom > view.top && card.top < view.bottom;
+    if(card.width && card.height && !visible){
+        centerViewportOnWorldPoint(screenToWorld({clientX:card.left + card.width / 2, clientY:card.top + card.height / 2}));
     }
+    nodeEl.classList.add('node-selected-pulse');
+    setTimeout(() => nodeEl.classList.remove('node-selected-pulse'), 2000);
 }
 async function copyProjectMediaToGlobal(item){
     const projectId = canvas?.project_id || canvas?.project || sourceProjectId || canvasId || '';
