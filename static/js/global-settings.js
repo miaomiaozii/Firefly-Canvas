@@ -974,7 +974,10 @@
         body:JSON.stringify({providers, revision:providerRevision})});
       applyProviderSnapshot(data);
       notifyCanvas('providers-changed');
-      setStatus(localText('在线服务商与模型已保存；Key 已写入 API/.env', 'Providers and models saved; keys were written to API/.env'), 'success');
+      const cleared = Array.isArray(data.cleared_credentials) && data.cleared_credentials.length > 0;
+      setStatus(cleared
+        ? tr('globalSettings.providerKeysCleared')
+        : localText('在线服务商与模型已保存', 'Providers and models saved'), 'success');
     } catch(error) {
       if(error.status === 409){
         providerConflict.hidden = false;

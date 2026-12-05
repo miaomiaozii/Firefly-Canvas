@@ -254,13 +254,15 @@ def test_probe_auth_is_optional_bearer_and_uses_saved_or_environment_key(tmp_pat
     responses = {STATS_PATH: {'json': SYSTEM_STATS}, NODES_PATH: {'json': {NODE: H3_METADATA}}}
     environment = {}
     action = probe()
-    if source == 'saved':
+    if source in ('saved', 'environment'):
+        # #557: an environment credential can only be reused at its saved provider address.
         saved = exercise(tmp_path, responses, actions=[{
-            'method': 'PUT', 'path': '/api/providers', 'json': [{**PROVIDER, 'api_key': key}],
+            'method': 'PUT', 'path': '/api/providers',
+            'json': [{**PROVIDER, **({'api_key': key} if source == 'saved' else {})}],
         }])
         assert saved['replies'][0]['http_status'] == 200
-    elif source == 'environment':
-        environment['API_PROVIDER_COMFYUI_KEY'] = key
+        if source == 'environment':
+            environment['API_PROVIDER_COMFYUI_KEY'] = key
     else:
         action = probe(api_key=key)
         if key.strip():

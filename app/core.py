@@ -5359,6 +5359,8 @@ async def probe_volcengine_task_endpoint(client, base_url: str, api_key: str):
     if not probe_url:
         return (False, {'status': 0, 'message': 'Base URL 为空'})
     response = await client.get(probe_url, headers=upstream_model_headers(api_key, 'volcengine'))
+    if 300 <= response.status_code < 400:
+        return (False, {'status': response.status_code, 'message': '方舟任务接口发生跳转，请填写实际 API 地址。'})
     try:
         raw = response.json() if response.text else {}
     except Exception:
@@ -5385,6 +5387,8 @@ async def probe_openai_compat_bearer_endpoint(client, base_url: str, api_key: st
         return (False, {'status': 0, 'message': 'Base URL 为空'})
     url = f'{root}/chat/completions'
     response = await client.post(url, headers={**upstream_model_headers(api_key, 'openai'), 'Content-Type': 'application/json'}, json={'messages': []})
+    if 300 <= response.status_code < 400:
+        return (False, {'status': response.status_code, 'message': 'OpenAI 兼容入口发生跳转，请填写实际 API 地址。'})
     try:
         raw = response.json() if response.text else {}
     except Exception:
@@ -5400,14 +5404,12 @@ async def probe_openai_compat_bearer_endpoint(client, base_url: str, api_key: st
 async def probe_openai_models_endpoint(client, base_url: str, api_key: str):
     url = upstream_models_url(base_url, 'openai')
     response = await client.get(url, headers=upstream_model_headers(api_key, 'openai'))
+    if 300 <= response.status_code < 400:
+        return (False, {'status': response.status_code, 'message': 'OpenAI /v1/models 发生跳转，请填写实际 API 地址。'})
     try:
         raw = response.json() if response.text else {}
     except Exception:
         raw = response.text[:500]
-    if response.status_code in (301, 302, 303, 307, 308):
-        location = response.headers.get('Location') or response.headers.get('location') or ''
-        suffix = f'：{location}' if location else ''
-        return (False, {'status': response.status_code, 'message': f'OpenAI /v1/models 发生跳转{suffix}，请填写 API Base URL，不要填写网页登录地址', 'raw': raw})
     if response.status_code in (401, 403):
         return (False, {'status': response.status_code, 'message': 'OpenAI API Key 无效或无权限', 'raw': raw})
     if looks_like_html_response(response.text):

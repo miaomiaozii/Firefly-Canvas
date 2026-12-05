@@ -102,7 +102,7 @@ def load_app(root: Path, store: ProjectStore):
 
     Path(module.API_ENV_FILE).parent.mkdir(parents=True, exist_ok=True)
     Path(module.API_ENV_FILE).write_text(
-        "API_PROVIDER_SECRET_TEST_KEY=super-secret-value\n",
+        "API_PROVIDER_SECRET_TEST_KEY=super-secret-value\nAPI_PROVIDER_ORIGIN_BROWSER_CLEAR_KEY=browser-old-key\n",
         encoding="utf-8",
     )
     Path(module.API_PROVIDERS_FILE).parent.mkdir(parents=True, exist_ok=True)
@@ -119,7 +119,14 @@ def load_app(root: Path, store: ProjectStore):
                     "video_models": ["legacy-video"],
                     "enabled": True,
                     "primary": True,
-                }
+                },
+                {
+                    "id": "origin-browser-clear",
+                    "name": "Origin change browser provider",
+                    "base_url": "https://before.example.test/v1",
+                    "protocol": "openai",
+                    "enabled": True,
+                },
             ]
         ),
         encoding="utf-8",
@@ -215,6 +222,7 @@ def main():
                     "newLibraryProjectCopied": (target_root / project_id / "project.json").is_file(),
                     "oldLibraryRetained": (projects_root / project_id / "project.json").is_file(),
                     "providerKeyWritten": _stored_env_secret(module, "API_PROVIDER_SECRET_TEST_KEY") == "browser-key-rotated",
+                    "oldOriginKeyCleared": _stored_env_secret(module, "API_PROVIDER_ORIGIN_BROWSER_CLEAR_KEY") == "",
                 }
                 result["pass"] = result.get("pass") and all(result["pythonChecks"].values())
                 if not result.get("pass"):

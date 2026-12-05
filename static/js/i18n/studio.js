@@ -145,6 +145,7 @@
         "globalSettings.libraryCanvasTimeout": { zh: "等待画布响应超时，项目库切换已取消", en: "Timed out waiting for the canvas; the library switch was cancelled" },
         "globalSettings.providerReadFailed": { zh: "无法读取已保存的服务商设置，当前编辑未改变。", en: "Could not load the saved providers. Your edits are unchanged." },
         "globalSettings.providerReloaded": { zh: "已载入保存的设置；本窗口的草稿保留在下方。", en: "Saved settings reloaded. This window’s draft is kept below." },
+        "globalSettings.providerKeysCleared": { zh: "在线服务商已保存。地址不同源且未重新填写的旧密钥已清除。", en: "Providers saved. Old keys were cleared where the address changed origin and no replacement was entered." },
         "globalSettings.keyNote": { zh: "Key 写入本机全局 API/.env；页面只显示脱敏尾号，留空不会覆盖已有 Key。", en: "Keys are stored in the global local API/.env. Only masked suffixes are shown; blank fields preserve existing keys." },
         "globalSettings.cli": { zh: "CLI 状态", en: "CLI status" },
         "globalSettings.agentFileAccess": { zh: "Agent 文件访问", en: "Agent file access" },

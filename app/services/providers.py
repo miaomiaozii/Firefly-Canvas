@@ -2,6 +2,7 @@
 from ._base import *  # noqa: F401,F403
 import app.services as _svc  # noqa: E402
 from app.core import _storage_abs_path  # noqa: E402,F401
+from app.provider_origin import provider_origin
 import firefly_json_io  # noqa: E402
 from . import secret_store, write_guard  # noqa: E402
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client
@@ -339,11 +340,19 @@ def runninghub_app_headers(json_body=True, use_wallet=False, provider=None):
         headers['Content-Type'] = 'application/json'
     return headers
 
-async def fetch_runninghub_llm_models(provider=None):
-    headers = runninghub_api_headers(provider)
+async def fetch_runninghub_llm_models(provider=None, *, diagnostic_key=None):
+    urls = RUNNINGHUB_LLM_MODELS_URLS
+    if diagnostic_key is None:
+        headers = runninghub_api_headers(provider)
+    else:
+        origin = provider_origin(provider.get('base_url') or '')
+        urls = [url for url in urls if origin is not None and provider_origin(url) == origin]
+        if not urls:
+            return [], {'source': '', 'count': 0}
+        headers = upstream_model_headers(diagnostic_key, 'runninghub')
     errors = []
-    async with _create_upstream_async_client(RUNNINGHUB_LLM_MODELS_URLS, direct=load_upstream_direct(), timeout=20, follow_redirects=True) as client:
-        for url in RUNNINGHUB_LLM_MODELS_URLS:
+    async with _create_upstream_async_client(urls, direct=load_upstream_direct(), timeout=20, follow_redirects=diagnostic_key is None) as client:
+        for url in urls:
             try:
                 resp = await client.get(url, headers=headers)
                 if resp.status_code >= 400 or looks_like_html_response(resp.text):
@@ -382,21 +391,44 @@ async def runninghub_upload_reference(client, provider, ref):
 
 def api_key_from_payload(payload, protocol: str=''):
     explicit = str(getattr(payload, 'api_key', '') or '').strip()
-    provider_id = str(getattr(payload, 'provider_id', '') or '').strip().lower()
-    protocol = str(protocol or protocol_from_payload(payload) or '').strip().lower()
+    protocol = protocol or protocol_from_payload(payload)
+    if protocol in ('codex', 'gemini-cli'):
+        return ''
+    destination = provider_origin(getattr(payload, 'base_url', ''))
+    if destination is None:
+        raise HTTPException(status_code=400, detail='请输入有效的 HTTP(S) 请求地址，不要包含用户名、密码、查询参数或片段；请单独填写 API Key（Bearer）。')
     if explicit:
         return explicit
-    if provider_id:
+    provider_id = (
+        str(getattr(payload, 'provider_id', '') or '').strip().lower()
+        or (protocol if protocol in ('runninghub', 'volcengine') else '')
+    )
+    if not provider_id:
+        return ''
+    # Keep the saved URL and credential read inside the same settings transaction (#557 A/B).
+    with GLOBAL_CONFIG_LOCK:
+        providers = _svc._main('load_api_providers')(read_only=True)
+        matches = [item for item in providers if item['id'] == provider_id]
+        saved = matches[0] if len(matches) == 1 else {}
+        key = ''
+        bound = matches
         if provider_id == 'runninghub':
-            value = os.getenv(runninghub_wallet_key_env(), '')
-            if value:
-                return value
-        value = _svc._main('provider_env_key_value')(provider_id)
-        if value:
-            return value
-    if protocol == 'volcengine':
-        return volcengine_provider_api_key('')
-    return ''
+            wallet = runninghub_wallet_key_value()
+            key = wallet or saved.get('wallet_api_key') or ''
+            if wallet:
+                bound = [item for item in providers if provider_protocol(item) == 'runninghub']
+        if not key:
+            env_key = _svc._main('provider_env_key_value')(provider_id)
+            key = env_key or saved.get('api_key') or ''
+            if env_key:
+                # Legacy custom IDs can normalize to the same environment variable.
+                slot = provider_key_env(provider_id)
+                bound = [item for item in providers if provider_key_env(item['id']) == slot]
+        if key and (destination != provider_origin(saved.get('base_url') or '')
+                    or any(provider_origin(item.get('base_url') or '') != destination for item in bound)):
+            raise HTTPException(status_code=400, detail='换了地址，请重新填写密钥')
+        key = str(key).strip()
+        return '' if secret_store.is_encrypted(key) else key
 
 async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str='openai', image_request_mode: str='openai'):
     """从上游模型列表端点拉取模型，并按名称做轻量分类。"""
@@ -776,15 +808,16 @@ async def runninghub_store_remote_output(client, remote):
         f.write(response.content)
     return _svc.output_url_for(filename, 'output')
 
-async def fetch_runninghub_model_registry(provider=None, include_fallback=True, include_meta=False):
-    urls = [('openapi', runninghub_openapi_url(provider, 'models')), ('github', RUNNINGHUB_MODEL_REGISTRY_URL)]
+async def fetch_runninghub_model_registry(provider=None, include_fallback=True, include_meta=False, *, diagnostic_key=None):
+    openapi_url = runninghub_openapi_url(provider, 'models')
+    urls = [('openapi', openapi_url), ('github', RUNNINGHUB_MODEL_REGISTRY_URL)]
     if os.path.exists(STATIC_RUNNINGHUB_MODEL_REGISTRY_FILE):
         urls.append(('local', STATIC_RUNNINGHUB_MODEL_REGISTRY_FILE))
-    headers = runninghub_api_headers(provider)
+    headers = runninghub_api_headers(provider) if diagnostic_key is None else upstream_model_headers(diagnostic_key, 'runninghub')
     errors = []
     source = ''
     items = []
-    async with _create_upstream_async_client(runninghub_openapi_url(provider, 'models'), direct=load_upstream_direct(), timeout=30, follow_redirects=True) as client:
+    async with _create_upstream_async_client(openapi_url, direct=load_upstream_direct(), timeout=30, follow_redirects=diagnostic_key is None) as client:
         for source_name, url in urls:
             try:
                 if source_name == 'local':
@@ -793,6 +826,11 @@ async def fetch_runninghub_model_registry(provider=None, include_fallback=True, 
                 else:
                     req_headers = headers if source_name == 'openapi' else {'Accept': 'application/json'}
                     resp = await client.get(url, headers=req_headers)
+                    if diagnostic_key is not None and 300 <= resp.status_code < 400:
+                        if source_name == 'openapi':
+                            raise HTTPException(status_code=400, detail='RunningHub 模型接口发生跳转，请填写实际 API 地址。')
+                        errors.append(f'{source_name}: HTTP {resp.status_code}')
+                        continue
                     if resp.status_code >= 400 or looks_like_html_response(resp.text):
                         errors.append(f'{source_name}: HTTP {resp.status_code} {resp.text[:180]}')
                         continue
@@ -803,10 +841,16 @@ async def fetch_runninghub_model_registry(provider=None, include_fallback=True, 
                     source = source_name
                     break
                 errors.append(f'{source_name}: empty')
+            except HTTPException:
+                if diagnostic_key is not None:
+                    raise
+                errors.append(f'{source_name}: 读取失败')
             except Exception as exc:
                 errors.append(f'{source_name}: {str(exc)[:180]}')
-                continue
-    llm_items, llm_meta = await fetch_runninghub_llm_models(provider)
+    if diagnostic_key is None:
+        llm_items, llm_meta = await fetch_runninghub_llm_models(provider)
+    else:
+        llm_items, llm_meta = await fetch_runninghub_llm_models(provider, diagnostic_key=diagnostic_key)
     combined = [*items]
     seen = {runninghub_model_id(item) for item in combined if runninghub_model_id(item)}
     for item in llm_items:
@@ -823,8 +867,9 @@ async def fetch_runninghub_model_registry(provider=None, include_fallback=True, 
         return (fallback, meta) if include_meta else fallback
     raise HTTPException(status_code=502, detail=f"拉取 RunningHub 模型注册表失败：{'; '.join(errors[-4:]) or 'unknown error'}")
 
-async def runninghub_models_payload(provider=None):
-    registry, meta = await _svc._main('fetch_runninghub_model_registry')(provider, include_fallback=True, include_meta=True)
+async def runninghub_models_payload(provider=None, *, diagnostic_key=None):
+    options = {'diagnostic_key': diagnostic_key} if diagnostic_key is not None else {}
+    registry, meta = await _svc._main('fetch_runninghub_model_registry')(provider, include_fallback=True, include_meta=True, **options)
     payload = runninghub_registry_payload(registry)
     payload['raw'] = {'registry_count': len(registry), **meta}
     if meta.get('source') == 'fallback':

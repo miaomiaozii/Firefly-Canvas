@@ -56,7 +56,7 @@
         {
           "module": "app/routers/api_providers.py",
           "ordinal": 1,
-          "ast_sha256": "92fb54e3cb07695700104228906ea914fbe19425d2a417c0307836a545ebefe4"
+          "ast_sha256": "ffb452fc0c439fd175c573c9a9238259f589d4a5b0a948d915efc8b99a80ec09"
         },
         {
           "module": "app/services/providers.py",
@@ -968,7 +968,7 @@
         {
           "module": "app/routers/api_providers.py",
           "ordinal": 1,
-          "ast_sha256": "370e2937cfed66788d462d1d604b7a9a7c85d6b09b98105652804906a0619146"
+          "ast_sha256": "8ca34db45c941c5189050526e3867ee950d57169597f88c91b9f2e44b99dc0f4"
         },
         {
           "module": "app/services/providers.py",
@@ -1558,7 +1558,7 @@
         {
           "module": "tests/settings_browser.py",
           "ordinal": 1,
-          "ast_sha256": "5228cafcb7731e2dc94b74ffc6294bc1834312d07942aaf5a3e194c9bea64c5d"
+          "ast_sha256": "d7257696f25f08e9cd0b53a7c719b82442a21732ee37fa9f9b0c770388ace2d5"
         },
         {
           "module": "tests/undo_redo_browser.py",
@@ -2012,7 +2012,7 @@
         {
           "module": "tests/settings_browser.py",
           "ordinal": 1,
-          "ast_sha256": "2e46fb1091b9a8388eb8da86f376bf8d765113bb799da91685c1fe9ccc8b57ae"
+          "ast_sha256": "1ac3acdb2554bed093f28b6444759c5050ff3f8720344c59857c15da3ebcaf8e"
         },
         {
           "module": "tests/single_image_pending_placeholder_browser.py",

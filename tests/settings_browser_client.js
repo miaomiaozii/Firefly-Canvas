@@ -132,6 +132,19 @@
             leaked:serializedProviderResponse.includes('browser-key-rotated')
         });
 
+        const movedCard = [...frameDoc.querySelectorAll('#providerList .provider-card')]
+            .find(item => item.querySelector('[data-field="name"]').value === 'Origin change browser provider');
+        const readMoved = async () => (await fetchSettings()).providers?.find(item => item.id === 'origin-browser-clear');
+        const beforeMove = await readMoved();
+        movedCard.querySelector('.provider-toggle').click();
+        setValue(movedCard.querySelector('[data-field="base_url"]'), 'https://after.example.test/v1');
+        setting('#saveProviders')?.click();
+        const sawClearNotice = await waitFor(() => /旧密钥已清除|old keys were cleared/i.test(setting('#pageStatus')?.textContent || ''));
+        const afterMove = await readMoved();
+        assertion('changed provider origin clears its un-replaced key and shows the save receipt',
+            beforeMove?.has_key === true && sawClearNotice && afterMove?.has_key === false && afterMove?.base_url === 'https://after.example.test/v1',
+            {status:setting('#pageStatus')?.textContent || '', hasKey:afterMove?.has_key, baseUrl:afterMove?.base_url});
+
         selectCategory('libraryPanel');
         const pathInput = setting('#libraryPath');
         const moveExisting = setting('#moveExisting');
