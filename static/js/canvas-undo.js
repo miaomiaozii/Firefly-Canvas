@@ -12,7 +12,10 @@ const undoStack = [];
 const redoStack = [];
 let undoSuppressed = false;
 let pendingUndoSnapshot = null;
-let undoHistoryEpoch = 0; // local history/capture transactions, not a canvas-wide touch counter
+let undoHistoryEpoch = 0;
+// #605: in-flight Undo still observes a provisional action, but restoring the
+// whole history only loses ownership to an actual history edit or open capture.
+let undoRestoreEpoch = 0;
 const pendingUndoRemoteBaselines = new WeakMap(); // runtime-only receipt deduplication
 let redoPushing = false;
 let pendingAgentHostSettingsUndo = null; // one settings history transaction, never a canvas save
@@ -178,7 +181,7 @@ function finalizePendingCanvasUndo({afterRemote=false, materializedMedia=null}={
             pendingUndoRemoteBaselines.set(pendingUndoSnapshot, after);
         } catch(err){ toast(err?.message || tr('smart.toastSaveFail')); return; }
     }
-    let changed = false;
+    let changed = false, durableChange = false;
     const seal = snap => {
         if(snap?.actionDeltaVersion !== 1 || (snap.actionDelta && snap !== pendingUndoSnapshot) || snap.projectOriginalDelete) return;
         const delta = tools.build(canvasUndoContents(snap), after);
@@ -196,7 +199,10 @@ function finalizePendingCanvasUndo({afterRemote=false, materializedMedia=null}={
         if(snap === pendingUndoSnapshot && !delta.changes.length && !snap.actionDelta) return;
         if(JSON.stringify(snap.actionDelta) === JSON.stringify(delta)) return;
         snap.actionDelta = delta;
-        if(delta.changes.length && undoStack.includes(snap) && !redoPushing) redoStack.length = 0;
+        if(delta.changes.length){
+            durableChange = true;
+            if(undoStack.includes(snap) && !redoPushing) redoStack.length = 0;
+        }
         changed = true;
     };
     undoStack.forEach(seal);
@@ -208,12 +214,18 @@ function finalizePendingCanvasUndo({afterRemote=false, materializedMedia=null}={
             changed = true;
         }
     }
-    if(undoStack.length > UNDO_LIMIT){ undoStack.splice(0, undoStack.length - UNDO_LIMIT); changed = true; }
-    if(changed){ syncUndoRedoButtons(); scheduleUndoStackPersist(); }
+    if(undoStack.length > UNDO_LIMIT){
+        undoStack.splice(0, undoStack.length - UNDO_LIMIT);
+        changed = durableChange = true;
+    }
+    if(changed) syncUndoRedoButtons();
+    if(durableChange) scheduleUndoStackPersist();
+    else if(changed) undoHistoryEpoch += 1;
 }
 
 function capturePendingUndo(){
     undoHistoryEpoch += 1;
+    undoRestoreEpoch += 1;
     finalizePendingCanvasUndo();
     pendingUndoSnapshot = snapshotForUndo();
 }
@@ -231,7 +243,10 @@ function commitPendingUndo(){
 }
 
 function discardPendingUndo(){
-    if(pendingUndoSnapshot) undoHistoryEpoch += 1;
+    if(pendingUndoSnapshot){
+        undoHistoryEpoch += 1;
+        undoRestoreEpoch += 1;
+    }
     pendingUndoSnapshot = null;
 }
 
@@ -265,7 +280,7 @@ function pushUndo(extra=null){
     if(!redoPushing && redoStack.length && (snapshot.projectOriginalDelete
         || snapshot.actionDeltaVersion !== 1 || snapshot.actionDelta?.changes.length)) redoStack.length = 0;
     syncUndoRedoButtons();
-    scheduleUndoStackPersist();
+    scheduleUndoStackPersist({provisional: snapshot.actionDeltaVersion === 1 && !snapshot.actionDelta && !snapshot.projectOriginalDelete});
 }
 
 // 新差量与旧快照共用恢复副作用，保留 #62/#146 的顺序及选区/批注语义。
@@ -796,37 +811,51 @@ function removeProjectOriginalUndoTokens(assetId, deletionId, projectId){
     if(removed) scheduleUndoStackPersist();
 }
 
-// ── #251：undo/redo 栈跨刷新持久化（ops.db ADR 0021 租户之二：undo_snapshots）────────────────
-// 快照栈原先只在内存（buildSavePayload 不含 undoStack，canvas 加载也不重建）→ 刷新即失忆。
-// 现在整栈（undo + redo）按项目持久化进工程 ops.db 的 undo_snapshots 租户（单行 upsert，
-// 后端裁剪到 40 条 = 本模块 UNDO_LIMIT 同口径）：任何栈变更触发防抖自动保存，页面加载时
-// 由 smart-canvas.js loadCanvas 调 restorePersistedUndoStack() 从服务端拉回。
-// 与 #257 versions 端点不同概念：这里是会话级 undo 连续性（不是版本树），不同表、勿混。
-// 恢复的快照走同一条 performUndo/performRedo 路径——悬空媒体守卫（#62 L1/B-5、#146）原样生效。
+// #251, ADR 0021: this is project-scoped session history, not the #257 version tree.
 const UNDO_PERSIST_DELAY_MS = 1500;
 let undoPersistTimer = null;
+let undoPendingWrite = null;
+let undoStackAuthority = null;
 
-// 只有项目画布才持久化（API 是 project-library 作用域）：classic 画布没有 project_id → 空。
-function undoStackProjectId(){
-    return canvas?.project_id || canvas?.project || '';
+function undoStackProjectId(owner=canvas){
+    return owner?.project_id || owner?.project || '';
 }
 
-// 防抖自动保存：栈变更后等 UNDO_PERSIST_DELAY_MS 静默窗口发一次 PUT（连串操作合并成一条请求）。
-function scheduleUndoStackPersist(){
+function undoStackView(){
+    const owner = canvas;
+    const projectId = undoStackProjectId(owner);
+    return projectId ? {projectId, documentId:owner.id} : null;
+}
+
+function isCurrentUndoStackView(view){
+    const current = undoStackView();
+    return current && view && current.projectId === view.projectId && current.documentId === view.documentId;
+}
+
+function scheduleUndoStackPersist({provisional=false}={}){
     undoHistoryEpoch += 1;
-    const projectId = undoStackProjectId();
-    if(!projectId || !canvas) return;
+    if(!provisional) undoRestoreEpoch += 1;
+    const view = undoStackView();
+    if(!view) return;
+    if(!provisional) undoPendingWrite = view;
     if(undoPersistTimer) clearTimeout(undoPersistTimer);
     undoPersistTimer = setTimeout(() => {
         undoPersistTimer = null;
-        void persistUndoStackNow(projectId);
+        if(isCurrentUndoStackView(view)) void persistUndoStackNow(view.projectId, {onlyIfDirty:true});
     }, UNDO_PERSIST_DELAY_MS);
 }
 
-async function persistUndoStackNow(projectId){
+async function persistUndoStackNow(projectId, {onlyIfDirty=false}={}){
     try {
+        const view = undoStackView();
+        if(!view || view.projectId !== projectId) return;
+        // Some callers leave sealing to this timer. A sealed no-op cannot
+        // make a clean stack writable or invalidate the same-view restore.
         finalizePendingCanvasUndo();
-        // 发送时取整栈深拷贝（快照窗口内的最终状态；栈可能仍在变，下次变更会再排一次）。
+        if(onlyIfDirty && !isCurrentUndoStackView(undoPendingWrite)) return;
+        undoPendingWrite = null;
+        // #605: an empty startup stack is not permission to delete saved history.
+        if(!undoStack.length && !redoStack.length && !isCurrentUndoStackView(undoStackAuthority)) return;
         const payload = {
             undo: JSON.parse(JSON.stringify(undoStack)),
             redo: JSON.parse(JSON.stringify(redoStack)),
@@ -837,32 +866,35 @@ async function persistUndoStackNow(projectId){
             body: JSON.stringify(payload),
         });
         if(!res.ok) console.warn('[canvas-undo] undo-stack 持久化失败', res.status);
+        // A confirmed full write owns the server contents it just replaced,
+        // even if this view never finished restoring the previous history.
+        else if((payload.undo.length || payload.redo.length) && isCurrentUndoStackView(view)) undoStackAuthority = view;
     } catch(err) {
         // #348: 后台持久化（防抖触发）；失败时本次会话内撤销仍可用，下次变更会再试。
         console.warn('[canvas-undo] undo-stack 持久化失败', err && err.message);
     }
 }
 
-// 页面加载恢复：loadCanvas 完成后 fire-and-forget 调用（void，不阻塞渲染）。
-// 本地栈非空时不覆盖（项目切换/已在操作中）；404（无 ops.db）= 首次使用，静默跳过。
 async function restorePersistedUndoStack(){
-    const projectId = undoStackProjectId();
-    if(!projectId || !canvas) return;
-    if(undoStack.length || redoStack.length || pendingUndoSnapshot) return;
-    const epoch = undoHistoryEpoch;
-    const activeCanvasId = canvas.id;
-    const stillCurrent = () => canvas && canvas.id === activeCanvasId && undoStackProjectId() === projectId
-        && undoHistoryEpoch === epoch && !pendingUndoSnapshot && !undoStack.length && !redoStack.length;
+    const view = undoStackView();
+    if(!view || undoStack.length || redoStack.length || pendingUndoSnapshot) return;
+    undoStackAuthority = null;
+    const epoch = undoRestoreEpoch;
+    const stillCurrent = () => isCurrentUndoStackView(view) && undoRestoreEpoch === epoch
+        && !pendingUndoSnapshot && !undoStack.length && !redoStack.length;
     try {
-        const res = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/undo-stack`);
+        const res = await fetch(`/api/project-library/${encodeURIComponent(view.projectId)}/undo-stack`);
         if(!stillCurrent()) return;
-        if(!res.ok){ syncUndoRedoButtons(); return; }   // 404（无 ops.db）= 首次使用；按钮与空栈对齐
+        if(!res.ok){
+            if(res.status === 404) undoStackAuthority = view;
+            syncUndoRedoButtons();
+            return;
+        }
         const data = await res.json();
-        if(!stillCurrent()) return;
-        const undoEntries = (data && Array.isArray(data.undo)) ? data.undo : [];
-        const redoEntries = (data && Array.isArray(data.redo)) ? data.redo : [];
-        undoEntries.forEach(snap => { if(snap && typeof snap === 'object') undoStack.push(snap); });
-        redoEntries.forEach(snap => { if(snap && typeof snap === 'object') redoStack.push(snap); });
+        if(!stillCurrent() || !Array.isArray(data?.undo) || !Array.isArray(data?.redo)) return;
+        undoStackAuthority = view;
+        data.undo.forEach(snap => { if(snap && typeof snap === 'object') undoStack.push(snap); });
+        data.redo.forEach(snap => { if(snap && typeof snap === 'object') redoStack.push(snap); });
         syncUndoRedoButtons();
     } catch(err) {
         // #348: 恢复失败回落「刷新失忆」的旧行为，不影响画布可用（原注释保留）。

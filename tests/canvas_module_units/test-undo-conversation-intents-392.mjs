@@ -273,17 +273,83 @@ test('content and all ownership presence/value fields including created_at round
     await h.ctx.performRedo(); assert.deepEqual(h.stored(), edited);
 });
 
-test('persisted history rechecks after response JSON and does not import over a cancelled no-op transaction', async () => {
+test('#605: an equal sealed action does not invalidate the persisted history still being decoded', async () => {
     const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
     const body = deferred(), reading = deferred();
     const snapshot = fromContext(h.ctx.snapshotForUndo());
-    h.ctx.fetch = async () => ({ok:true, json:() => { reading.resolve(); return body.promise; }});
+    const puts = [];
+    h.ctx.fetch = async (url, options) => {
+        if(options?.method !== 'PUT') return {ok:true, json:() => { reading.resolve(); return body.promise; }};
+        puts.push(JSON.parse(options.body));
+        return {ok:true};
+    };
     const restoring = h.ctx.restorePersistedUndoStack();
     await reading.promise;
     h.ctx.pushUndo(); h.ctx.finalizePendingCanvasUndo();
     assert.equal(evaluate(h.ctx, 'undoStack.length'), 0, 'no-op action leaves empty history');
     body.resolve({undo:[snapshot], redo:[]}); await restoring;
-    assert.equal(evaluate(h.ctx, 'undoStack.length'), 0, 'old history must not reappear after the no-op transaction');
+    assert.deepEqual(fromContext(evaluate(h.ctx, 'undoStack')), [snapshot], 'equal action leaves authority with the same-view GET');
+    h.harness.advanceTimers();
+    assert.deepEqual(puts, [], 'the provisional timer does not rewrite restored history');
+});
+
+test('#605: a pending, abandoned, or failed read cannot authorize an empty stack write', async () => {
+    for(const outcome of ['abandoned', 'failed', 'malformed']){
+        const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
+        const response = deferred();
+        const puts = [];
+        h.ctx.fetch = (url, options) => {
+            if(options?.method !== 'PUT') return response.promise;
+            puts.push(JSON.parse(options.body));
+            return Promise.resolve({ok:true});
+        };
+        const restore = h.ctx.restorePersistedUndoStack();
+        await h.ctx.persistUndoStackNow('unit-392');
+        assert.deepEqual(puts, [], 'an in-flight GET does not give the empty stack authority');
+        if(outcome === 'abandoned'){
+            h.ctx.capturePendingUndo(); h.ctx.discardPendingUndo();
+        }
+        response.resolve(outcome === 'failed' ? {ok:false, status:500} : {ok:true, json:async () => outcome === 'malformed'
+            ? {undo:[]} : {undo:[{nodes:[{id:'old'}]}], redo:[]}});
+        await restore;
+        await h.ctx.persistUndoStackNow('unit-392');
+        assert.deepEqual(puts, [], outcome+' GET still does not authorize an empty PUT');
+        assert.deepEqual(fromContext(evaluate(h.ctx, 'undoStack')), []);
+    }
+});
+
+test('#605: a deliberate empty stack after a valid restore still persists', async () => {
+    const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
+    const token = {projectOriginalDelete:{assetId:'original', deletionId:'receipt', projectId:'unit-392'}};
+    const puts = [];
+    h.ctx.fetch = async (url, options) => {
+        if(options?.method !== 'PUT') return {ok:true, json:async () => ({undo:[token], redo:[]})};
+        puts.push(JSON.parse(options.body));
+        return {ok:true};
+    };
+    await h.ctx.restorePersistedUndoStack();
+    h.ctx.removeProjectOriginalUndoTokens('original', 'receipt', 'unit-392');
+    await h.ctx.persistUndoStackNow('unit-392');
+    assert.deepEqual(puts, [{undo:[], redo:[]}]);
+});
+
+test('#605: a replacement PUT must succeed before it authorizes a later clear without a GET', async () => {
+    for(const ok of [false, true]){
+        const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
+        const token = {assetId:'original', deletionId:'receipt', projectId:'unit-392'};
+        const puts = [];
+        h.ctx.fetch = async (url, options) => {
+            assert.equal(options.method, 'PUT');
+            puts.push(JSON.parse(options.body));
+            return {ok, status:ok ? 200 : 500};
+        };
+        h.ctx.pushUndo({projectOriginalDelete:token});
+        await h.ctx.persistUndoStackNow('unit-392');
+        h.ctx.removeProjectOriginalUndoTokens('original', 'receipt', 'unit-392');
+        await h.ctx.persistUndoStackNow('unit-392');
+        assert.equal(puts[0].undo[0].projectOriginalDelete.assetId, 'original');
+        assert.deepEqual(puts.slice(1), ok ? [{undo:[], redo:[]}] : []);
+    }
 });
 
 test('a valid empty-history startup loads, but an active capture blocks history loading without clearing it', async () => {
