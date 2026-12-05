@@ -38,6 +38,7 @@ ORIGINAL_MEDIA_TRANSACTION_FORMAT = "firefly-original-media-transaction-v1"
 ORIGINAL_MEDIA_TRANSACTION_NAME = "original-media-transaction.json"
 LOCAL_EDIT_RECEIPTS_NAME = "local-edit-receipts.json"
 LOCAL_EDIT_TERMINAL_RECEIPTS = 64
+FLY_MAX_METADATA_BYTES = 64 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 
@@ -1008,6 +1009,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 record.pop("can_recover", None)
 
     def export_fly_to(self, project_id: str, target: Path | str) -> Dict[str, Any]:
+        def encode_metadata(path: str, payload: Dict[str, Any]) -> bytes:
+            content = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            if len(content) > FLY_MAX_METADATA_BYTES:
+                limit_mib = FLY_MAX_METADATA_BYTES / (1024 * 1024)
+                raise ProjectStoreError(f"Fly 项目元数据超过安全限制: {path}（单个 JSON 上限 {limit_mib:g} MiB）")
+            return content
+
         project_id = _clean_project_id(project_id)
         destination = Path(target).expanduser().resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1049,7 +1057,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     media_index["items"][asset_id] = record
                     media_files.append((archive_path, source_path))
 
-                # Collect agent_nodes/ session files (US-27: sessions travel with project)
+                # US-27: Agent sessions must travel with their project.
                 agent_files: List[tuple[str, Path]] = []
                 agent_root = directory / "agent_nodes"
                 if agent_root.is_dir():
@@ -1065,10 +1073,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                                 agent_files.append((f"agent_nodes/{relative}", session_file))
 
                 json_files = {
-                    "project.json": json.dumps(project_payload, ensure_ascii=False, indent=2).encode("utf-8"),
-                    "canvas.json": json.dumps(canvas_payload, ensure_ascii=False, indent=2).encode("utf-8"),
-                    "history.json": json.dumps(history_payload, ensure_ascii=False, indent=2).encode("utf-8"),
-                    "media/index.json": json.dumps(media_index, ensure_ascii=False, indent=2).encode("utf-8"),
+                    "project.json": encode_metadata("project.json", project_payload),
+                    "canvas.json": encode_metadata("canvas.json", canvas_payload),
+                    "history.json": encode_metadata("history.json", history_payload),
+                    "media/index.json": encode_metadata("media/index.json", media_index),
                 }
             declared = [
                 {"path": path, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
@@ -1088,6 +1096,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 "project_id": project_id,
                 "files": sorted(declared, key=lambda item: item["path"]),
             }
+            manifest_content = encode_metadata("manifest.json", manifest)
             try:
                 with zipfile.ZipFile(temporary, "w", allowZip64=True) as archive:
                     for path, content in json_files.items():
@@ -1096,11 +1105,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         archive.write(source, path, compress_type=zipfile.ZIP_STORED)
                     for path, source in agent_files:
                         archive.write(source, path, compress_type=zipfile.ZIP_DEFLATED)
-                    archive.writestr(
-                        "manifest.json",
-                        json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
-                        compress_type=zipfile.ZIP_DEFLATED,
-                    )
+                    archive.writestr("manifest.json", manifest_content, compress_type=zipfile.ZIP_DEFLATED)
                 os.replace(temporary, destination)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -1410,7 +1415,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise ProjectStoreError("Fly 项目包含文件与目录路径冲突")
             if any(required not in safe_members for required in ("manifest.json", "project.json", "canvas.json")):
                 raise ProjectStoreError("Fly 项目缺少 manifest.json、project.json 或 canvas.json")
-            if any(safe_members[name].file_size > 16 * 1024 * 1024 for name in ("manifest.json", "project.json", "canvas.json")):
+            if any(
+                safe_members[name].file_size > FLY_MAX_METADATA_BYTES
+                for name in ("manifest.json", "project.json", "canvas.json")
+            ):
                 raise ProjectStoreError("Fly 项目元数据超过安全限制")
             try:
                 manifest = json.loads(archive.read(safe_members["manifest.json"]).decode("utf-8"))
@@ -1508,7 +1516,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     raise ProjectStoreError("Fly 画布包含无效连线")
             source_history: List[Dict[str, Any]] = []
             if "history.json" in safe_members:
-                if safe_members["history.json"].file_size > 64 * 1024 * 1024:
+                if safe_members["history.json"].file_size > FLY_MAX_METADATA_BYTES:
                     raise ProjectStoreError("Fly 生成历史超过安全限制")
                 try:
                     history_payload = json.loads(archive.read(safe_members["history.json"]).decode("utf-8"))
@@ -1523,7 +1531,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             packaged_media_index: Dict[str, Dict[str, Any]] = {}
             if "media/index.json" in safe_members:
                 index_member = safe_members["media/index.json"]
-                if index_member.file_size > 64 * 1024 * 1024:
+                if index_member.file_size > FLY_MAX_METADATA_BYTES:
                     raise ProjectStoreError("Fly 项目媒体索引超过安全限制")
                 try:
                     index_payload = json.loads(archive.read(index_member).decode("utf-8"))
@@ -1614,7 +1622,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         "created_at": created_at,
                     }
                 _write_json_atomic(directory / "media" / "index.json", media_index, keep_backup=False)
-                # Extract agent_nodes/ session files (US-27)
+                # US-27: Agent conversations must survive project exchange.
                 for name, member in safe_members.items():
                     if member.is_dir() or not name.startswith("agent_nodes/"):
                         continue
@@ -1672,7 +1680,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             except ProjectDocumentUnavailable:
                 history = None
             # #236: 即梦已全量退役 —— 遗留 jimengPending 节点定格为失败终态（幂等，变更即持久化）。
-            if self._migrate_retired_jimeng_nodes(canvas):
+            if not (history is None and canvas.get("logs")) and self._migrate_retired_jimeng_nodes(canvas):
                 self.flush(project_id)
             if history is not None:
                 self._ensure_output_occurrence_ids(canvas, history)
