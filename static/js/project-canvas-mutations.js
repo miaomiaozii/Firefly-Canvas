@@ -483,6 +483,9 @@
             }
             if(status !== 409 || !response?.canvas) return {saved:false, canvas, mutations, conflictRetries, response};
             const latest = clone(response.canvas);
+            if(options?.shouldRebase?.(latest) === false){
+                return {saved:false, canvas, serverCanvas:latest, baseline, mutations, conflictRetries, response};
+            }
             const rebased = rebaseProjectCanvasMutations(latest, baseline, mutations);
             canvas = rebased.canvas;
             mutations = rebased.mutations;

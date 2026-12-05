@@ -1106,8 +1106,8 @@ async function goToProjectList(){
 }
 async function backToProjectList(){
     savePromptDraftForCurrent();
-    if(canvasProjectGone){
-        // #377：没地方可存了。以前这里会先 saveCanvas，失败就 return，结栗是把人困在页面上。
+    if(canvasProjectGone || canvas?.versionRestoreRequiresReload){
+        // #377: leave even when the old page has no writable base. The dirty-exit guard still applies after a rollback.
         await goToProjectList();
         return;
     }
@@ -5489,6 +5489,7 @@ let pendingAgentMergeUndo = false;
 let pendingAgentMergeFingerprint = '';
 function applyMergedServerCanvas(serverCanvas, options={}){
     if(!serverCanvas || !canvas || smartCanvasResponseIsStale(serverCanvas)) return false;
+    if(canvas.versionRestoreRequiresReload || (serverCanvas.version_restore_revision && requireCanvasVersionReload(serverCanvas.version_restore_revision))) return false;
     if(options.historyAvailabilityAuthoritative !== false) updateProjectHistoryAvailability(serverCanvas);
     const previousTitle = canvas.title;
     finalizePendingCanvasUndo();
@@ -5600,7 +5601,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     return true;
 }
 async function mergeReloadCanvasNow(expectedProjectId=canvasId){
-    if(!canvasId || expectedProjectId !== canvasId) return false;
+    if(!canvasId || expectedProjectId !== canvasId || canvas?.versionRestoreRequiresReload) return false;
     const projectId = canvasId;
     if(dragState || selectionState){
         scheduleCanvasMergeReload(600);
@@ -5713,6 +5714,7 @@ function smartCanvasAgentActivityBridge(){
 }
 function handleCanvasUpdatedMessage(data={}){
     if(!data || data.type !== 'canvas_updated' || !canvasId || data.canvas_id !== canvasId) return;
+    if(canvas?.versionRestoreRequiresReload || (data.version_restore_revision && requireCanvasVersionReload(data.version_restore_revision))) return;
     smartCanvasAgentActivityBridge()?.consumeCanvasUpdate(data);
     // Same-project Agent writes must retain legacy undo coalescing even when
     // self/timestamp/save guards suppress this particular authority fetch (#375).
@@ -5734,12 +5736,13 @@ function startCanvasMetaPoll(){
     if(canvasMetaPollTimer) return;
     canvasMetaPollTimer = setInterval(async () => {
         if(canvasProjectGone) return;  // #377：项目已经没了，不再每 8 秒去摸一个不存在的 id
-        if(!canvasId || !canvas) return;
+        if(!canvasId || !canvas || canvas.versionRestoreRequiresReload) return;
         if(canvasSyncInFlight || dragState || selectionState) return;
         try {
             const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}/meta`);
             if(!res.ok) return;
             const meta = await res.json();
+            if(meta.version_restore_revision && requireCanvasVersionReload(meta.version_restore_revision)) return;
             if(Number(meta.updated_at || 0) > Number(canvas.updated_at || 0)) mergeReloadCanvasNow();
         } catch(e) {
             // #348: 后台 8s 轮询兜底——单次失败记日志、等下一轮，不提示用户（避免网络抖动时弹窗打扰）
@@ -7508,8 +7511,38 @@ function showCanvasGoneNotice(){
     banner.append(text, exportButton, backButton);
     document.body.appendChild(banner);
 }
+function requireCanvasVersionReload(revision){
+    if(!Number.isSafeInteger(revision) || canvas?.format !== 'firefly-canvas-v1' || revision <= Number(canvas.revision || 0)) return false;
+    // This is a page-local latch, not canvas metadata. A rollback is an authority boundary, not a merge base.
+    Object.defineProperty(canvas, 'versionRestoreRequiresReload', {value:true, configurable:true});
+    clearTimeout(debouncedSaveTimer);
+    debouncedSaveTimer = null;
+    setProjectSaveState('error', tr('smart.versionRestoreSaveStopped'));
+    if(!document.getElementById('canvasVersionRestoreNotice')){
+        const banner = document.createElement('div');
+        banner.id = 'canvasVersionRestoreNotice';
+        banner.className = 'canvas-gone-notice';
+        banner.setAttribute('role', 'alert');
+        const message = document.createElement('span');
+        message.className = 'canvas-gone-notice-text';
+        message.textContent = tr('smart.versionRestoreNotice');
+        const reload = document.createElement('button');
+        reload.type = 'button';
+        reload.className = 'canvas-gone-notice-button';
+        reload.textContent = tr('smart.versionRestoreReload');
+        reload.addEventListener('click', () => window.location.reload());
+        const exportButton = document.createElement('button');
+        exportButton.type = 'button';
+        exportButton.className = 'canvas-gone-notice-button canvas-gone-notice-secondary';
+        exportButton.textContent = tr('smart.projectGoneExport');
+        exportButton.addEventListener('click', exportCanvasProjectSnapshot);
+        banner.append(message, reload, exportButton);
+        document.body.appendChild(banner);
+    }
+    return true;
+}
 function markContentDirty(){
-    if(canvas?.format !== 'firefly-canvas-v1') return;
+    if(canvas?.format !== 'firefly-canvas-v1' || canvas.versionRestoreRequiresReload) return;
     if(canvasProjectGone) return;  // #377：项目已经没了，不再排新的自动保存
     contentDirty = true;
     scheduleDebouncedSave();
@@ -7644,7 +7677,7 @@ async function saveProjectCanvasUntilSettled({maxAttempts=4, retryMedia=false, a
         clearTimeout(debouncedSaveTimer);
         debouncedSaveTimer = null;
         while(canvasSyncInFlight) await new Promise(resolve => setTimeout(resolve, 50));
-        if(canvasId !== projectId) return false;
+        if(canvasId !== projectId || canvas?.versionRestoreRequiresReload) return false;
         if(retryMedia && attempt === 0) requestProjectMediaRetry(smartCanvasPendingState());
         const saved = await saveCanvas({automatic:false, allowPartial});
         if(canvasId !== projectId) return false;
@@ -7920,12 +7953,12 @@ function scheduleProjectMediaRetry(state){
     clearTimeout(state.mediaRetryTimer);
     // A real edit/save will re-scan the current references before another request
     // can start for a deleted or replaced source.
-    if(canvasProjectGone || canvasSyncInFlight || contentDirty) return;
+    if(canvasProjectGone || canvas?.versionRestoreRequiresReload || canvasSyncInFlight || contentDirty) return;
     const ready = [...(state.mediaAttempts || [])].filter(([,attempt]) => attempt.item && !attempt.pending);
     const due = Math.min(Infinity, ...ready.map(([,attempt]) => attempt.changed ? 0 : attempt.due));
     if(!Number.isFinite(due)) return;
     state.mediaRetryTimer = setTimeout(() => {
-        if(smartCanvasPendingState() !== state || canvasProjectGone || canvasSyncInFlight || contentDirty) return;
+        if(smartCanvasPendingState() !== state || canvasProjectGone || canvas?.versionRestoreRequiresReload || canvasSyncInFlight || contentDirty) return;
         let changed = false;
         for(const [key,attempt] of state.mediaAttempts){
             if(!attempt.item || attempt.pending) continue;
@@ -7945,6 +7978,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     // Freeze intent, server shadow and journal seq before the first await: archival can overlap edits and server updates.
     const batch = freezeSmartCanvasSave(storageCanvas);
     const {safe:projectStorageCanvas, desired, deferred, excelMediaOnly} = await projectMediaSaveProjection(storageCanvas, batch.state, batch.server);
+    if(canvas?.versionRestoreRequiresReload) return {saved:false, hasLateChanges:false};
     const partial = deferred.changes.length > 0 || batch.state.mediaFailures.size > 0;
     const changeSet = buildCoreMutations(projectStorageCanvas, batch.baseline);
     const baselineHistory = JSON.parse(batch.baseline?.meta || '{}').history || [];
@@ -7969,7 +8003,10 @@ async function saveCoreCanvasIncrementally(storageCanvas){
         baseline:batch.baseline,
         mutations:changeSet.mutations,
         maxConflictRetries:2,
+        shouldRebase: latest => !canvas.versionRestoreRequiresReload
+            && !(latest.version_restore_revision && requireCanvasVersionReload(latest.version_restore_revision)),
         confirmSaved:async accepted => {
+            if(canvas?.versionRestoreRequiresReload) return false;
             const projectId = canvas.project_id || canvas.project || canvasId;
             const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/flush`, {method:'POST'});
             if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.canvasFlushFailed')));
@@ -7977,6 +8014,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
             return result.saved !== false && Number(result.revision || 0) >= Number(accepted.revision || 0);
         },
         send:async (baseRevision, mutations) => {
+            if(canvas?.versionRestoreRequiresReload) return {status:409};
             // Empty-canvas guard (H39 incident): declare force_empty only when the
             // canvas was authoritatively loaded and the user has (deliberately)
             // emptied it. A failed load leaves canvasLoadReady=false, so a bogus
@@ -8012,6 +8050,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
             return {status:response.status, ...(await response.json())};
         },
     });
+    if(canvas?.versionRestoreRequiresReload) return {saved:false, hasLateChanges:false};
     if(flushResult.response?.projectGone){
         // #377：一次 404 就够。后续自动保存全部停掉，只弹一次提示。
         markCanvasProjectGone();
@@ -8021,7 +8060,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     // mutation is not an acknowledgement of unrelated body/ownership edits.
     if(flushResult.response?.invalidMutation){
         const projectId = canvas.project_id || canvas.project || canvasId;
-        const current = () => smartCanvasPendingState() === batch.state && !canvasProjectGone;
+        const current = () => smartCanvasPendingState() === batch.state && !canvasProjectGone && !canvas?.versionRestoreRequiresReload;
         try {
             // Project open is the read route. /canvas accepts mutations only.
             const res = await fetch(`/api/project-library/${encodeURIComponent(projectId)}`);
@@ -8029,6 +8068,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
             if(!current()) return {saved:false, hasLateChanges:false};
             if(serverCanvas?.project_id === projectId && Array.isArray(serverCanvas.nodes)){
                 applyMergedServerCanvas(serverCanvas);
+                if(!current()) return {saved:false, hasLateChanges:false};
                 const mediaId = flushResult.response.invalidMediaId;
                 // A rejection only attests one ID. Never sanitize unrelated
                 // local media or acknowledge any of the rejected edit batch.
@@ -8076,6 +8116,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
 }
 async function saveCanvas({automatic=false, allowPartial=false}={}){
     if(!canvasId || !canvas) return;
+    if(canvas?.versionRestoreRequiresReload) return false;
     if(canvasProjectGone) return false;  // #377：已经知道项目没了，一次 PATCH 都不再发
     if(automatic && !contentDirty) return true;
     if(canvasSyncInFlight){
@@ -8118,6 +8159,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
                 else if(!result?.saved || hasLateDurableChanges) markContentDirty();
             }
         } catch(e) {
+            if(canvas?.versionRestoreRequiresReload) return false;
             setProjectSaveState('error', tr('smart.projectSaveFailed'));
             toast(smartCanvasSaveConflictMessage(e) || tr('smart.toastSaveFail'));
             markContentDirty();
@@ -8126,7 +8168,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
             scheduleProjectMediaRetry(smartCanvasPendingState());
             // 保存期间到达的 canvas_updated 广播被 in-flight 跳过且确实比本地新时，
             // 补偿一次远程合并，避免对方在保存窗口内的更新丢失（配合 meta poll 兜底）。
-            if(pendingRemoteUpdatedAt && pendingRemoteUpdatedAt > Number(canvas?.updated_at || 0)){
+            if(!canvas?.versionRestoreRequiresReload && pendingRemoteUpdatedAt && pendingRemoteUpdatedAt > Number(canvas?.updated_at || 0)){
                 pendingRemoteUpdatedAt = 0;
                 mergeReloadCanvasNow();
             }

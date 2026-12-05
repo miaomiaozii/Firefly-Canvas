@@ -548,7 +548,8 @@ test('real authoritative reload uses existing merge receiver, reports rejection 
     const source = readFileSync(path.join(JS_DIR,'smart-canvas.js'),'utf8');
     const start = source.indexOf('async function mergeReloadCanvasNow('), end = source.indexOf('\nwindow.refreshSmartCanvas',start);
     evaluate(ctx, source.slice(start,end));
-    ctx.canvasId = 'p'; ctx.dragState = null; ctx.selectionState = null; ctx.pendingAgentMergeUndo = false;
+    ctx.canvasId = 'p'; ctx.canvas = {id:'p', format:'firefly-canvas-v1'};
+    ctx.dragState = null; ctx.selectionState = null; ctx.pendingAgentMergeUndo = false;
     const merged = [], scheduled = [];
     ctx.applyMergedServerCanvas = (...args) => { merged.push(args); return true; };
     ctx.scheduleCanvasMergeReload = delay => scheduled.push(delay);

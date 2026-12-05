@@ -6392,5 +6392,8 @@ async def restore_project_version_endpoint(project_id: str, version_id: int):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail='项目或版本不存在') from exc
-    await manager.broadcast_canvas_updated(project_id, _app_main.now_ms())
+    await manager.broadcast_canvas_updated(
+        project_id, result['saved_at'], source='version_restore',
+        version_restore_revision=result['revision'],
+    )
     return result

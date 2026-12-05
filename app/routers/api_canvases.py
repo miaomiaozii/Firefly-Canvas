@@ -285,7 +285,10 @@ async def create_canvas(payload: CanvasCreateRequest):
 @router.get('/api/canvases/{canvas_id}/meta')
 async def get_canvas_meta(canvas_id: str):
     canvas = load_canvas(canvas_id)
-    return {'id': canvas.get('id'), 'updated_at': canvas.get('updated_at', 0), 'title': canvas.get('title', '未命名画布'), 'icon': canvas.get('icon', 'layers'), 'kind': normalize_canvas_kind(canvas.get('kind'))}
+    meta = {'id': canvas.get('id'), 'updated_at': canvas.get('updated_at', 0), 'title': canvas.get('title', '未命名画布'), 'icon': canvas.get('icon', 'layers'), 'kind': normalize_canvas_kind(canvas.get('kind'))}
+    if 'version_restore_revision' in canvas:
+        meta['version_restore_revision'] = canvas['version_restore_revision']
+    return meta
 
 @router.post('/api/canvases/{canvas_id}/meta')
 async def update_canvas_meta(canvas_id: str, payload: CanvasMetaUpdate):

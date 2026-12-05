@@ -63,6 +63,41 @@ function editor(initial=seed()){
     };
 }
 
+test('#561: a restore boundary blocks stale edit replay after CAS without losing the local journal', async () => {
+    const e = editor();
+    e.ctx.smartSettingsForNode = () => ({});
+    e.call('settleSmartCanvasPendingView');
+    e.edit('unacknowledged local draft');
+    const restored = {...seed(), revision:7, version_restore_revision:7, updated_at:700};
+    restored.nodes[0].text = 'older version on disk';
+    let patches = 0;
+    e.ctx.fetch = async (_url, init) => {
+        assert.equal(init.method, 'PATCH');
+        assert.equal(JSON.parse(init.body).base_revision, 4);
+        patches += 1;
+        return {ok:false, status:409, json:async () => ({detail:{canvas:restored}})};
+    };
+    assert.equal(await e.call('saveCanvas'), false);
+    assert.equal(patches, 1);
+    assert.equal(e.state().revision, 4);
+    assert.equal(e.node().text, 'unacknowledged local draft');
+    assert.equal(e.call('smartCanvasPendingState').journal.hasPending(), true);
+    assert.equal(e.call('applyMergedServerCanvas', restored), false);
+    assert.equal(await e.call('saveCanvas'), false);
+    assert.equal(patches, 1);
+});
+
+test('#561: a page loaded after rollback still merges later normal revisions', () => {
+    const current = {...seed(), revision:7, version_restore_revision:7, updated_at:700};
+    const e = editor(current);
+    e.ctx.smartSettingsForNode = () => ({});
+    e.call('settleSmartCanvasPendingView');
+    const later = {...copy(current), revision:8, updated_at:800, title:'post-restore regular edit'};
+    assert.equal(e.call('applyMergedServerCanvas', later), true);
+    assert.equal(e.state().revision, 8);
+    assert.equal(e.state().title, later.title);
+});
+
 test('#574: a receipt retires only its matching submission even when the local journal replays', () => {
     const marker = key => ({idempotencyKey:key, requestPayload:{prompt:key}});
     const initial = seed();

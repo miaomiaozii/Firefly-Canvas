@@ -20,7 +20,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from firefly_opsdb import OpsDb, ops_utc_now_iso as _now_iso
-from firefly_projects import _clean_project_id
+from firefly_projects import _clean_project_id, _now_ms
 from firefly_withdrawn_refs import preserve_withdrawals
 
 # 节点级运行时字段：不参与版本 diff 对比（与 duplicate_project 的剥离口径一致）
@@ -285,7 +285,10 @@ class ProjectVersionsMixin:
                 canvas["id"] = project_id
                 canvas["project_id"] = project_id
                 canvas["project"] = project_id
-                canvas["revision"] = int(canvas.get("revision") or 0) + 1
+                # A revision identifies one authority even after reverting creative content.
+                canvas["revision"] = max(int((current or {}).get("revision") or 0), int(canvas.get("revision") or 0)) + 1
+                canvas["updated_at"] = max(_now_ms(), int((current or {}).get("updated_at") or 0) + 1)
+                canvas["version_restore_revision"] = canvas["revision"]
                 detached_callbacks = self._detached_image_callbacks_on_restore(project_id, current, canvas)
                 self._canvases[project_id] = canvas
                 if not detached_callbacks:

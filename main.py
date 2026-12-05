@@ -319,7 +319,8 @@ class ConnectionManager:
                 self.active_connections.remove(connection)
 
     async def broadcast_canvas_updated(self, canvas_id: str, updated_at: int, client_id: str = "", source: str = "", *,
-                                       op_id: str = None, touched_node_ids: list[str] = None, phase: str = None):
+                                       op_id: str = None, touched_node_ids: list[str] = None, phase: str = None,
+                                       version_restore_revision: int | None = None):
         if phase is not None and phase not in ("start", "end", "undo"):
             raise ValueError("phase must be start, end, or undo")
         payload = {
@@ -338,6 +339,8 @@ class ConnectionManager:
             payload["touched_node_ids"] = touched_node_ids
         if phase is not None:
             payload["phase"] = phase
+        if version_restore_revision is not None:
+            payload["version_restore_revision"] = version_restore_revision
         data = json.dumps(payload)
         for connection in self.active_connections[:]:
             try:

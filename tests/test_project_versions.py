@@ -260,6 +260,33 @@ class ProjectVersionsApiTests(unittest.TestCase):
         canvas = self.client.get(f"/api/project-library/{project_id}").json()["canvas"]
         self.assertEqual([n["id"] for n in canvas["nodes"]], ["a"])
 
+    def test_restore_keeps_revision_monotonic_and_rejects_the_old_base_561(self):
+        project_id = self.make_project()
+        endpoint = f"/api/project-library/{project_id}"
+        target = self.client.get(f"{endpoint}/versions").json()["versions"][0]["id"]
+        for number in range(6):
+            self.save_nodes(project_id, [f"new-{number}"])
+        previous = self.client.get(endpoint).json()["canvas"]
+        stale_patch = {
+            "mutations": [{"op": "upsert_node", "node": _node("old-window", "旧窗口")}],
+            "base_revision": previous["revision"],
+        }
+        self.assertEqual(self.client.post(f"{endpoint}/versions/{target}/restore").status_code, 200)
+        restored = self.client.get(endpoint).json()["canvas"]
+        # Advance the old implementation to the reused revision before delivering the stale edit.
+        for number in range(max(0, previous["revision"] - restored["revision"])):
+            self.save_nodes(project_id, [f"after-{number}"])
+        mutation = self.client.patch(f"{endpoint}/canvas", json=stale_patch)
+        with self.subTest("stale PATCH"):
+            self.assertEqual(mutation.status_code, 409, mutation.text)
+            self.assertNotIn("old-window", [node["id"] for node in mutation.json()["detail"]["canvas"]["nodes"]])
+        with self.subTest("durable revision and timestamp"):
+            self.assertEqual(restored["revision"], previous["revision"] + 1)
+            self.assertGreater(restored["updated_at"], previous["updated_at"])
+        with self.subTest("rollback beacon for windows that miss the broadcast"):
+            meta = self.client.get(f"/api/canvases/{project_id}/meta").json()
+            self.assertEqual(meta.get("version_restore_revision"), previous["revision"] + 1)
+
     def test_version_restore_preserves_node_ownership_and_legacy_presence_after_reload(self):
         """#392 D4: version and pre-restore recovery retain the same node identities."""
         project_id = self.make_project()
