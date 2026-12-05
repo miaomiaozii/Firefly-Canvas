@@ -3083,12 +3083,20 @@ function boundedImageAspectRatio(sourceSettings, capability){
     const options = boundedImagePresetOptions(capability);
     return options.find(([, ratio]) => ratio === '1:1')?.[1] || options[0]?.[1] || '';
 }
+function isLegacySoonSeedream4k(sourceSettings, capability){
+    if(String(sourceSettings.resolution || '').trim().toLowerCase() !== '4k') return false;
+    if(capability === undefined) capability = apiImageBoundedCapability(sourceSettings);
+    return capability?.spec_model === 'seedream-v5.5' && Boolean(capability.size_alignment);
+}
 function normalizeBoundedImageSize(sourceSettings, capability){
     const tiers = capability.resolutions || [];
     const resolution = String(sourceSettings.resolution || '').trim().toLowerCase();
     if(resolution === 'custom' && capability.custom_size) return;
     const preferred = String(apiImageModelSpec(sourceSettings)?.parameters?.resolution?.default || '').toLowerCase();
-    sourceSettings.resolution = tiers.includes(resolution) ? resolution : tiers.includes(preferred) ? preferred : tiers.at(-1) || '';
+    // #584: Opening an old card is not consent to run at a different tier.
+    if(!isLegacySoonSeedream4k(sourceSettings, capability)){
+        sourceSettings.resolution = tiers.includes(resolution) ? resolution : tiers.includes(preferred) ? preferred : tiers.at(-1) || '';
+    }
     if(sourceSettings.ratio === 'custom' || sourceSettings.ratio === 'source') return;
     const options = boundedImagePresetOptions(capability);
     if(!options.length) return;
@@ -3600,6 +3608,7 @@ function sizePickerDefaultResolution(prefix=''){
     return value === 'auto' ? '1k' : value;
 }
 function sizePickerLabel(prefix=''){
+    if(!prefix && isLegacySoonSeedream4k(settings)) return tr('smart.seedreamLegacy4kLabel');
     if(!prefix && !apiImageUsesExplicitResolution(settings)) return ratioLabel(prefix);
     const scope = sizePickerScope(prefix);
     if(scope === 'auto') return tr('smart.sizeAuto');
@@ -3661,6 +3670,7 @@ function renderSizePickerControl(prefix='', includeSource=false){
                     <button type="button" class="${scope === 'custom' ? 'active' : ''}" data-size-scope="custom" data-size-prefix="${escapeHtml(prefix)}" ${prefix || apiImageAllowsCustomSize(settings) ? '' : 'disabled'}>${escapeHtml(tr('smart.custom'))}</button>
                 </div>
             </div>
+            ${!prefix && isLegacySoonSeedream4k(settings, capability) ? `<div class="size-picker-note"><span>${escapeHtml(tr('smart.seedreamLegacy4kChoose'))}</span></div>` : ''}
             ${scope === 'auto' ? `<div class="size-picker-pane size-picker-auto"><div class="size-picker-note"><strong>${escapeHtml(tr('smart.sizeAutoTitle'))}</strong><span>${escapeHtml(tr('smart.sizeAutoNote'))}</span></div></div>` : ''}
             ${scope === 'preset' ? `<div class="size-picker-pane size-picker-preset">
                 <div class="size-picker-list">
@@ -15172,6 +15182,7 @@ function assertH3RunRatioBeforeReferences(sourceSettings, outpaintSize, projectC
     assertH3RunRatio(sourceSettings, outpaintSize);
 }
 function boundedImageRunRequest(sourceSettings, capability, outpaintSize){
+    if(isLegacySoonSeedream4k(sourceSettings, capability)) throw new Error(tr('smart.seedreamLegacy4kChoose'));
     const effective = {...sourceSettings};
     if(outpaintSize){
         effective.ratio = 'custom';
@@ -15201,7 +15212,8 @@ function boundedImageSizeForRun(sourceSettings, capability, aspectRatio){
         return capability.custom_size && boundedImageDimensionsAllowed(width, height, capability) ? `${width}x${height}` : '';
     }
     if(!capability.resolutions?.includes(sourceSettings.resolution) || !boundedImageAllowsRatio(aspectRatio, capability)) return '';
-    const nominal = parseSizeValue(SIZE_MAP[sourceSettings.ratio || 'square']?.[sourceSettings.resolution]);
+    const alignment = capability.size_alignment || 1;
+    const nominal = alignment === 1 ? parseSizeValue(SIZE_MAP[sourceSettings.ratio || 'square']?.[sourceSettings.resolution]) : null;
     const ratio = parseRatioValue(aspectRatio);
     const side = sourceSettings.resolution === '1.5k' ? 1536 : RES_LONG_SIDE[sourceSettings.resolution];
     // Round into the bounds rather than independently clamping either edge out of proportion.
@@ -15212,7 +15224,8 @@ function boundedImageSizeForRun(sourceSettings, capability, aspectRatio){
     for(const scale of new Set([Math.max(min, Math.min(1, max)), Math.min(1, max), min, max])){
         for(const roundWidth of [Math.round, Math.ceil, Math.floor]){
             for(const roundHeight of [Math.round, Math.ceil, Math.floor]){
-                const width = roundWidth(w * scale), height = roundHeight(h * scale);
+                const width = roundWidth(w * scale / alignment) * alignment;
+                const height = roundHeight(h * scale / alignment) * alignment;
                 if(boundedImageDimensionsAllowed(width, height, capability)) return `${width}x${height}`;
             }
         }
@@ -16512,6 +16525,10 @@ async function runGeneration(){
     let node = selectedNode();
     if(!node || isSmartLayoutFrame(node)) return;
     const runSettings = smartSettingsForNode(node);
+    if(isLegacySoonSeedream4k(runSettings)){
+        toast(tr('smart.seedreamLegacy4kChoose'));
+        return;
+    }
     const projectVideo = canvas?.format === 'firefly-canvas-v1' && runSettings.apiKind === 'video' && isApiLikeEngine(runSettings.engine);
     if((projectVideo && smartPendingTasks(node).some(task => task.kind === 'video'))
         || (smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node))){

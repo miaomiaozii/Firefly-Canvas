@@ -1028,6 +1028,8 @@
     },
     "seedream-v5.5": {
       "bounded_image_family": true,
+      "soon_size_multiple": 16,
+      "soon_model_aliases": ["seedream-5.5", "seedream-v5-5", "doubao-seedream-5-5", "doubao-seedream-5.5"],
       "display_name": "Seedream 5.5",
       "api_type": "images_generations",
       "supports_vision": true,
@@ -1051,6 +1053,51 @@
         "size_multiple": 1
       },
       "source": "BytePlus ModelArk / 火山引擎方舟官方 Seedream 5.5 图像生成参数；#582 离线通用能力，不代表 soon 端点实测"
+    },
+    "seedream-v5.0": {
+      "bounded_image_family": true,
+      "soon_only": true,
+      "soon_size_multiple": 16,
+      "model_aliases": ["seedream-v5-pro", "seedream-v5-flash", "seedream-5.0", "doubao-seedream-5-0", "doubao-seedream-5.0"],
+      "display_name": "Seedream 5.0",
+      "api_type": "images_generations",
+      "supports_vision": true,
+      "parameters": {
+        "size": {"type": "string"},
+        "resolution": {"type": "enum", "options": ["1K", "1.5K", "2K"], "default": "2K"}
+      },
+      "limits": {"custom_size": true, "min_pixels": 921600, "max_pixels": 4624220, "max_ratio": 16, "max_reference_images": 10},
+      "source": "https://www.volcengine.com/docs/82379/1541523 (Seedream 5.0 Pro / Flash; Soon geometry policy #584)"
+    },
+    "seedream-v4.5": {
+      "bounded_image_family": true,
+      "soon_only": true,
+      "soon_size_multiple": 16,
+      "model_aliases": ["seedream-v4-5", "seedream-4.5", "doubao-seedream-4-5", "doubao-seedream-4.5"],
+      "display_name": "Seedream 4.5",
+      "api_type": "images_generations",
+      "supports_vision": true,
+      "parameters": {
+        "size": {"type": "string"},
+        "resolution": {"type": "enum", "options": ["2K", "4K"], "default": "2K"}
+      },
+      "limits": {"custom_size": true, "min_pixels": 3686400, "max_pixels": 16777216, "max_ratio": 16, "max_reference_images": 14},
+      "source": "https://web.archive.org/web/20260109041708/https://www.volcengine.com/docs/82379/1541523 (Volcengine Seedream 4.0–4.5 API; Soon geometry policy #584)"
+    },
+    "seedream-v4.0": {
+      "bounded_image_family": true,
+      "soon_only": true,
+      "soon_size_multiple": 16,
+      "model_aliases": ["seedream-v4", "seedream-4.0", "doubao-seedream-4-0", "doubao-seedream-4.0"],
+      "display_name": "Seedream 4.0",
+      "api_type": "images_generations",
+      "supports_vision": true,
+      "parameters": {
+        "size": {"type": "string"},
+        "resolution": {"type": "enum", "options": ["1K", "2K", "4K"], "default": "2K"}
+      },
+      "limits": {"custom_size": true, "min_pixels": 921600, "max_pixels": 16777216, "max_ratio": 16, "max_reference_images": 14},
+      "source": "https://www.volcengine.com/docs/82379/1541523 (Seedream 4.0; Soon geometry policy #584)"
     },
     "seedream-v5-pro": {
       "display_name": "seedream-v5-pro",

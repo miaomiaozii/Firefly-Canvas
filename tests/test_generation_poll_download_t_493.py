@@ -6,6 +6,7 @@ import importlib.util
 import ipaddress
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import socket
@@ -18,6 +19,9 @@ import urllib.parse
 from fastapi import HTTPException
 import httpx
 import pytest
+
+from app.services.model_specs import load_specs
+from firefly_generation import is_soon_provider, match_bounded_image_model_spec, soon_image_size_alignment
 
 BASE = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location('_t493_transport', BASE / 'app/services/image_transport.py')
@@ -35,7 +39,9 @@ def bind_poll_download_ast(path, names, ns):
 @pytest.fixture
 def ns():
     scope = dict(httpx=httpx, asyncio=asyncio, Path=Path, Dict=typing.Dict, Any=typing.Any,
-                 Tuple=typing.Tuple, re=re, urllib=urllib, ipaddress=ipaddress,
+                 Tuple=typing.Tuple, re=re, urllib=urllib, ipaddress=ipaddress, math=math,
+                 load_specs=load_specs, is_soon_provider=is_soon_provider,
+                 match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
                  load_upstream_direct=lambda: True,
                  _create_upstream_async_client=lambda target, *, direct, **kw: httpx.AsyncClient(**kw),
                  ProjectStoreError=RuntimeError, HTTPException=HTTPException, time=time, json=json,
@@ -58,7 +64,8 @@ def ns():
     scope['Mapping'] = typing.Mapping
     bind_poll_download_ast('app/services/media.py', {'_generation_reference_value', 'is_explicit_image_mask'}, scope)
     bind_poll_download_ast('app/services/generation.py', {'_download_generation_asset', '_parallel_range_download', 'image_task_url_for_provider',
-          'fetch_image_task_payload', 'wait_for_image_task', '_generate_soon_url_candidate', 'image_request_wire_spec', '_generate_ai_image_impl',
+          'fetch_image_task_payload', 'wait_for_image_task', '_generate_soon_url_candidate',
+          '_soon_seedream_wire_profile', '_soon_seedream_wire_size', 'image_request_wire_spec', '_generate_ai_image_impl',
           '_extract_generation_image', '_split_image_reference_roles', '_require_image_reference_limit',
           '_raise_unavailable_image_reference',
           # #493：发送副本阶梯接缝在 _generate_ai_image_impl 内被调用；助手与预算模块必须同步进 scope。

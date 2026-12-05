@@ -172,7 +172,7 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     loadHostFunctions(ctx, source, ['imageProviders', 'primaryProviderId', 'volcengineProvider', 'orderedProviderModels',
         'apiProviderById', 'imageProviderSelection', 'imageGenerationSelectionError', 'isApiLikeEngine',
         'selectedGenerationMedia', 'generationRequestFingerprint', 'generationMediaIdentity', 'assertSavedGenerationMedia',
-        'apiImageBoundedCapability', 'boundedImageRatioPair', 'assertH3RunRatio', 'assertH3RunRatioBeforeReferences',
+        'apiImageBoundedCapability', 'isLegacySoonSeedream4k', 'boundedImageRatioPair', 'assertH3RunRatio', 'assertH3RunRatioBeforeReferences',
         'generationOutpaintSize', 'prepareGenerationRequest', 'liveNode', 'projectVideoFailure',
         'applyApiVideoGenerationResult', 'resumeSavedProjectVideo']);
     ctx.AbortSignal = AbortSignal;

@@ -369,13 +369,30 @@ def _image_ratio_within_bound(value: str, max_ratio: float) -> bool:
 
 
 def match_bounded_image_model_spec(
-    model: str, specs: Mapping[str, Mapping[str, Any]]
+    model: str, specs: Mapping[str, Mapping[str, Any]], *, soon: bool = False,
 ) -> tuple[str, Mapping[str, Any]] | None:
     identifier = str(model or "").strip().casefold().rsplit("/", 1)[-1]
-    # A suffix must start at a token boundary; 5.50 and h3-imagery are unrelated models.
-    matches = ((canonical, spec) for canonical, spec in specs.items() if spec.get("bounded_image_family")
-               and re.match(rf'{re.escape(canonical.casefold())}(?:$|[-_:])', identifier))
-    return max(matches, key=lambda item: len(item[0]), default=None)
+    # Dated aliases may overlap a shorter family. A suffix still needs a token boundary.
+    matches = ((len(name), canonical, spec) for canonical, spec in specs.items() if spec.get("bounded_image_family")
+               for name in (canonical, *spec.get("model_aliases", ()), *(spec.get("soon_model_aliases", ()) if soon else ()))
+               if re.match(rf'{re.escape(name.casefold())}(?:$|[-_:])', identifier))
+    match = max(matches, key=lambda item: item[0], default=None)
+    return (match[1], match[2]) if match else None
+
+
+def soon_image_size_alignment(provider: Mapping[str, Any] | None, model: str, spec: Mapping[str, Any]) -> int | None:
+    alignment = spec.get("soon_size_multiple")
+    if not alignment or not provider or not is_soon_provider(provider):
+        return None
+    protocols = provider.get("model_protocols")
+    modes = provider.get("model_request_modes")
+    protocol = protocols.get(model) if isinstance(protocols, Mapping) else None
+    mode = modes.get(model) if isinstance(modes, Mapping) else None
+    if str(protocol or provider.get("protocol") or "openai").strip().lower() != "openai":
+        return None
+    if str(mode or provider.get("image_request_mode") or "openai").strip().lower() not in {"openai", "openai-json"}:
+        return None
+    return alignment
 
 
 def normalize_image_model_capabilities(
@@ -388,8 +405,14 @@ def normalize_image_model_capabilities(
     """Return sanitized online-image capabilities, using the caller's family specs."""
     source = value if isinstance(value, Mapping) else {}
     result: dict[str, dict[str, Any]] = {}
+    soon = is_soon_provider(provider)
     for model in models:
-        bounded = match_bounded_image_model_spec(model, bounded_image_specs or {})
+        bounded = match_bounded_image_model_spec(model, bounded_image_specs or {}, soon=soon)
+        alignment = soon_image_size_alignment(provider, model, bounded[1]) if bounded else None
+        if bounded and soon and not alignment:
+            bounded = match_bounded_image_model_spec(model, bounded_image_specs or {})
+        if bounded and bounded[1].get("soon_only") and not alignment:
+            bounded = None
         raw = source.get(model)
         if raw is None and bounded:
             raw = next((item for key, item in source.items() if str(key).casefold() == model.casefold()), None)
@@ -424,6 +447,8 @@ def normalize_image_model_capabilities(
         if bounded:
             normalized.pop("sizes", None)
             normalized.update(_bounded_image_capability(*bounded, raw, legacy_minimax=(provider or {}).get("id") == "minimax"))
+            if alignment:
+                normalized["size_alignment"] = alignment
         normalized.setdefault("media_types", ["image"])
         result[model] = normalized
     return result

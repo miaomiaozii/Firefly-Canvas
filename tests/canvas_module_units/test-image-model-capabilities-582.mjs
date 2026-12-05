@@ -108,6 +108,36 @@ test('Seedream replaces stale 4K with 2K for display and submit without mutating
     assert.deepEqual([restricted.calls.at(-1).size, restricted.calls.at(-1).resolution], ['2048x2048','1.5k']);
 });
 
+test('Soon Seedream 5.5 keeps saved 4K visible and cannot dispatch until the user chooses a supported tier', async () => {
+    const capability = {...seedCap, size_alignment:16};
+    const saved = settingsFor(seedream, {resolution:'4k'});
+    const {ctx, calls, run} = fixture(saved, {seedCapability:capability});
+    const picker = ctx.renderSizePickerControl();
+    assert.equal(saved.resolution, '4k');
+    assert.match(picker, /最高 2K/);
+    assert.doesNotMatch(picker, /data-smart-value="4k"/);
+    await assert.rejects(run(references(1)), /请重新选择/);
+    assert.equal(calls.some(call => call === 'import' || typeof call === 'object'), false);
+    saved.resolution = '2k';
+    await run();
+    assert.equal(calls.at(-1).size, '2048x2048');
+});
+
+test('Soon Seedream raises small preset combinations to an aligned legal size', async () => {
+    const capability = {...seedCap, size_alignment:16, aspect_ratios:['1:1','21:9','1:4','1:8']};
+    for(const [ratio, tier] of [['21:9','1k'], ['1:4','1k'], ['1:8','1k'], ['1:8','2k']]){
+        const {calls, run} = fixture(settingsFor(seedream, {ratio, resolution:tier}), {seedCapability:capability});
+        await run();
+        const payload = calls.at(-1);
+        const [w,h] = payload.size.split('x').map(Number);
+        assert.equal(payload.aspect_ratio, ratio);
+        assert.equal(payload.resolution, tier);
+        assert.equal(w % 16, 0, payload.size);
+        assert.equal(h % 16, 0, payload.size);
+        assert.ok(w*h >= capability.min_pixels && w*h <= capability.max_pixels, payload.size);
+    }
+});
+
 test('bounded presets keep their ratio signal and generate geometry within model limits', async () => {
     for(const [model, cap] of [[h3,h3Cap], [seedream,seedCap]]){
         for(const ratio of cap.aspect_ratios){

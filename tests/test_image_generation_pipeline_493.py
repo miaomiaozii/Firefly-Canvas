@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -33,6 +34,8 @@ from app.services.generation_failures import (
     UpstreamImageFailure, classify_generation_failure, has_image_acceptance_evidence, mark_accepted,
     openai_image_submit_boundary, provider_failure, response_failure, retry_after_seconds,
 )
+from app.services.model_specs import load_specs
+from firefly_generation import is_soon_provider, match_bounded_image_model_spec, soon_image_size_alignment
 
 BASE = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location('_pipeline_transport493', BASE / 'app/services/image_transport.py')
@@ -129,8 +132,11 @@ def pipeline(monkeypatch, tmp_path):
            '_soon_reference_edit_provider'}, ns)
     bodies('app/services/generation.py', {'generate_gemini_provider_image', 'Image429RetryBudget', 'run_provider_generation_with_backoff',
            '_gemini_generation_reference_part', '_split_image_reference_roles', '_require_image_reference_limit', '_raise_unavailable_image_reference',
-           '_extract_generation_image', 'image_request_wire_spec', '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)
-    ns.update(_GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,
+           '_extract_generation_image', '_soon_seedream_wire_profile', '_soon_seedream_wire_size', 'image_request_wire_spec',
+           '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)
+    ns.update(math=math, load_specs=load_specs, is_soon_provider=is_soon_provider,
+              match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
+              _GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,
               _GENERATION_DOWNLOAD_CHUNK_BYTES=1024**2, _GENERATION_DOWNLOAD_MAX_WORKERS=6,
               _IMAGE_SUBMISSION_STARTED=ContextVar('submitted493', default=False),
               _image_upload_retry_scope=transport._image_upload_retry_scope,

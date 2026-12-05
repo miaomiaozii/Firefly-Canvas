@@ -1,7 +1,8 @@
 # generation domain — extracted from app/services.py (W1d)
+import math
 import sys
-from contextlib import ExitStack
 import time
+from contextlib import ExitStack
 import threading  # noqa: E402
 import random  # noqa: E402
 import email.utils  # noqa: E402
@@ -12,12 +13,14 @@ from app.core import _local_upload_kind_ext, banana_model_family, clamp_size_to_
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
 from app.media_types import MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_BYTES as _MEDIA_PROBE_BYTES, sniff_media_type as _sniff_media_type
 from firefly_diagnostics import emit as _diag_emit
-from firefly_generation import is_soon_openrouter_video_model, soon_gemini_native_model
+from firefly_generation import (is_soon_openrouter_video_model, is_soon_provider, match_bounded_image_model_spec,
+                                soon_gemini_native_model, soon_image_size_alignment)
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
                                   has_image_acceptance_evidence, mark_accepted, openai_image_submit_boundary,
                                   provider_failure, redact_failure_detail, response_failure,
                                   retry_after_seconds, sensitive_provider_values)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
+from .model_specs import load_specs
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_reference_edit_provider, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
 from .image_transport import create_image_transport_client as _create_image_transport_client, image_response_json as _image_response_json, record_image_decode as _record_image_decode, _record_current_image_decode, _image_upload_retry_scope, image_upload_progress as _image_upload_progress
@@ -2762,6 +2765,46 @@ async def _generate_soon_url_candidate(prompt, size, quality, model, reference_i
         progress_callback=progress_callback, lock_model=True, approved_provider=provider)
 
 
+def _soon_seedream_wire_profile(provider, model):
+    if not is_soon_provider(provider):
+        return None
+    bounded = match_bounded_image_model_spec(model, load_specs()['image_models'], soon=True)
+    if not bounded or not (alignment := soon_image_size_alignment(provider, model, bounded[1])):
+        return None
+    return bounded[1], alignment
+
+
+def _soon_seedream_wire_size(size, params, spec, alignment):
+    limits = {**spec['limits'], 'size_multiple': alignment}
+    width, height = parse_size_pair(size)
+    requested_ratio = params.get('aspect_ratio') or (size if not (width and height) else '')
+    ratio_match = re.fullmatch(r'\s*([0-9]{1,6})\s*:\s*([0-9]{1,6})\s*', str(requested_ratio or ''))
+    ratio = width / height if width and height else 1
+    if ratio_match and min(ratio_parts := tuple(map(int, ratio_match.groups()))) > 0:
+        ratio = ratio_parts[0] / ratio_parts[1]
+    maximum_ratio = limits['max_ratio']
+    ratio = min(maximum_ratio, max(1 / maximum_ratio, ratio))
+    if width and height:
+        area = width * height
+    else:
+        default = spec['parameters']['resolution']['default'].lower()
+        tier = str(params.get('resolution') or size or default).strip().lower()
+        sides = {'1k': 1024, '1.5k': 1536, '2k': 2048, '4k': 4096}
+        side = sides.get(tier, sides[default])
+        area = side * side * min(ratio, 1 / ratio)
+    if area < limits['min_pixels']:
+        # Quantize the short edge first at the floor, then fit the long edge to its ratio.
+        long_ratio = max(ratio, 1 / ratio)
+        short = math.ceil(math.sqrt(limits['min_pixels'] / long_ratio) / alignment) * alignment
+        long_steps = max(round(short * long_ratio / alignment), math.ceil(limits['min_pixels'] / (short * alignment)))
+        long = long_steps * alignment
+        width, height = (short, long) if ratio < 1 else (long, short)
+    else:
+        width = max(1, round(math.sqrt(area * ratio)))
+        height = max(1, round(math.sqrt(area / ratio)))
+    return clamp_size_to_spec(f'{width}x{height}', limits)
+
+
 def image_request_wire_spec(provider, model, size, quality, image_parameters=None, *, preserve_model=False,
                             lock_model=False, default_base_url='', has_images=False, has_masks=False, minimax=False):
     """Compute provider fields without serializing a request or opening references."""
@@ -2779,6 +2822,21 @@ def image_request_wire_spec(provider, model, size, quality, image_parameters=Non
         routed.update({key: value for key, value in params.items()
                        if key in {'aspect_ratio', 'resolution'} and value not in (None, '')})
     model = route['model']
+    if not comfly and (profile := _soon_seedream_wire_profile(provider, model)):
+        spec, alignment = profile
+        size = _soon_seedream_wire_size(size, {**routed, **params}, spec, alignment)
+        size_fields = {'size': size}
+        configured_mode = effective_image_request_mode(provider, model)
+        mode = 'openai' if has_images or has_masks else configured_mode
+        quality = str(quality or '').strip().lower()
+        omit = route.get('omit') or ()
+        quality_fields = ({'quality': quality} if configured_mode == 'openai' and quality in {'low', 'medium', 'high'}
+                          and (has_images or 'quality' not in omit) else {})
+        # #584: Soon edits retain multipart and #590's receipt; only the geometry fields change.
+        return {'model': model, 'mode': mode, 'fields': {**size_fields, **quality_fields}, 'size': size,
+                'size_fields': size_fields, 'params': {}, 'quality_fields': quality_fields,
+                'gpt2': False, 'comfly': False, 'apimart': False,
+                'reference_limit': spec['limits']['max_reference_images']}
     if preserve_model and routed.get('resolution') and (banana_model_family(model) or looks_like_gemini_image_model(model)):
         routed['image_size'] = str(routed['resolution']).upper()
     omit = set(route.get('omit') or ())
@@ -2797,8 +2855,9 @@ def image_request_wire_spec(provider, model, size, quality, image_parameters=Non
     else:
         # #274 / ADR 0006：H3/5.5 由项目路由预检区间；MOSS 等通用适配仍需在发送前
         # 把档位压到合规像素，只缩分辨率、不改合法比例。经典入口也依靠这层约束。
-        limits = (model_spec_for(model) or {}).get('limits') or {}
-        if any(limits.get(key) for key in ('max_edge', 'max_pixels', 'min_pixels', 'max_ratio')):
+        spec = model_spec_for(model) or {}
+        limits = spec.get('limits') or {}
+        if not spec.get('soon_only') and any(limits.get(key) for key in ('max_edge', 'max_pixels', 'min_pixels', 'max_ratio')):
             size = clamp_size_to_spec(size, limits)
     if comfly:
         routed.pop('resolution', None)
@@ -2909,7 +2968,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     gen_url = _svc.provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/images/generations')
     edit_url = _svc.provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits')
     # #493：预算判定移入分支内用 client.build_request 实测实际序列化；不再预扫参考图求和（旧 8M 求和策略已被用户裁定替换）。
-    _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, 6) if image_request_mode == 'openai-video-proxy' else ONLINE_IMAGE_REFERENCE_MAX)
+    reference_limit = 6 if image_request_mode == 'openai-video-proxy' else wire.get('reference_limit', ONLINE_IMAGE_REFERENCE_MAX)
+    _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, reference_limit))
     # #249: Long-running image modes share the configured read timeout; other phases are engineering limits.
     request_timeout = httpx.Timeout(connect=20.0, read=AI_REQUEST_TIMEOUT, write=120.0, pool=20.0) if is_gpt2 or is_apimart or image_request_mode in {'openai-json', 'openai-video-proxy', 'openai-responses', 'fal'} else AI_REQUEST_TIMEOUT
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=request_timeout, target_url=(gen_url, edit_url, base_url), direct=load_upstream_direct()) as client:

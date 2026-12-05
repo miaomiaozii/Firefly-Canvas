@@ -1255,6 +1255,8 @@
         "smart.networkInterrupted": { zh: "网络中断", en: "Network interrupted" },
         "smart.projectImageMissingResult": { zh: "项目生图缺少结果节点", en: "Project image generation has no result node" },
         "smart.imageSizeInvalid": { zh: "生图尺寸无效", en: "Invalid image generation size" },
+        "smart.seedreamLegacy4kLabel": { zh: "旧 4K · 最高 2K", en: "Legacy 4K · max 2K" },
+        "smart.seedreamLegacy4kChoose": { zh: "Soon Seedream 5.5 不支持 4K。请重新选择 1K、1.5K 或 2K 后再生成。", en: "Soon Seedream 5.5 does not support 4K. Choose 1K, 1.5K, or 2K before generating." },
         "smart.imageSourceRatioOutOfRange": { zh: "{model} 只支持 1:{limit} 到 {limit}:1 的比例，当前原图比例 {ratio} 超出范围，请换一个比例。", en: "{model} supports ratios from 1:{limit} to {limit}:1. The source image ratio {ratio} is out of range; choose a different ratio." },
         "smart.imageOutpaintRatioOutOfRange": { zh: "{model} 只支持 1:{limit} 到 {limit}:1 的比例，当前扩图比例 {ratio} 超出范围，请调整扩图区域。", en: "{model} supports ratios from 1:{limit} to {limit}:1. The outpaint ratio {ratio} is out of range; adjust the outpaint area." },
         "smart.imageReferenceLimitExceeded": { zh: "{model} 最多支持 {limit} 张参考图，当前有 {count} 张。", en: "{model} accepts up to {limit} reference images; {count} were selected." },
