@@ -432,7 +432,13 @@ class ProjectVersionsMixin:
     def restore_project_version(
         self, project_id: str, version_id: int, *, base_revision: int | None = None, plan_token: str | None = None,
     ) -> Dict[str, Any]:
-        """Preserve the editable pre-restore canvas before replacing its authority (ADR 0018)."""
+        """回滚到历史版本（ADR 0018 恢复语义）：
+
+        1. 先存当前：把内存中未保存内容与当前状态存为 ``pre-restore`` 快照（strict，
+           失败则中止回滚且不动画布）——回滚毁不了数据，"回滚前"永远在版本树里；
+        2. 恢复目标版本进内存画布并 flush：canvas.json 原子写 + .bak 轮转，
+           磁盘上同时保留 ADR 0018 的 .bak 副本，"回滚前"也可从 .bak 恢复。
+        """
         project_id = _clean_project_id(project_id)
         with self._project_operation_lock(project_id):
             with self._lock:
