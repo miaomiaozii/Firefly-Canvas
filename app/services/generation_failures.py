@@ -5,6 +5,7 @@ from email.utils import parsedate_to_datetime
 import math
 import re
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 
 from fastapi import HTTPException
@@ -99,6 +100,26 @@ class MultipartSizeFailure(HTTPException):
     def __init__(self, message):
         super().__init__(status_code=413, detail=message)
         self.submission_unknown = False
+
+
+class ImageSubmitNotSent(HTTPException):
+    def __init__(self, raw, *, agent_replay_safe):
+        super().__init__(status_code=503, detail='无法连接服务商（网络或 DNS 问题），请求没有发出，未扣费，可以直接重新生成。')
+        self.raw = raw
+        self.submission_unknown = False
+        self.agent_replay_safe = agent_replay_safe
+
+
+@contextmanager
+def openai_image_submit_boundary(prompt, provider, *, prior_acceptance=False):
+    try:
+        yield
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+        # A final connect error does not erase a prior write in the existing transport retry budget.
+        if prior_acceptance or getattr(exc, '_image_submit_may_have_started', False):
+            raise
+        raw = redact_failure_detail(str(exc), sensitive=(prompt, *sensitive_provider_values(provider)))
+        raise ImageSubmitNotSent(raw, agent_replay_safe=not getattr(exc, '_image_transport_final', False)) from None
 
 
 def has_image_acceptance_evidence(item):
@@ -203,7 +224,16 @@ def redact_failure_detail(value, *, sensitive=()):
     return _SECRET.sub('[redacted]', raw[:16000])[:500]
 
 
-def describe_failure(exc, provider, *, no_replay=False, sensitive=()):
+def describe_failure(exc, provider, *, no_replay=False, sensitive=(), agent_batch=False):
+    if isinstance(exc, ImageSubmitNotSent):
+        if agent_batch:
+            # Keep the existing Agent transient retry, but never restart a finalized SDK budget.
+            retry = exc.agent_replay_safe and not no_replay
+            return {'failure': Failure('TRANSIENT', exc.detail, '可由用户重新发起生成。').public(),
+                    'details': {'raw': exc.raw}, 'replay_safe': retry, 'automatic_retry': retry,
+                    'image_submit_not_sent': True}
+        return {'failure': Failure('IMAGE_SUBMIT_NOT_SENT', exc.detail, '可由用户重新发起生成。').public(),
+                'details': {'raw': exc.raw}, 'replay_safe': False, 'automatic_retry': False}
     if isinstance(exc, MultipartSizeFailure):
         return {'failure': Failure('REFERENCE_TOO_LARGE', exc.detail, '请换小一点的参考图。').public(),
                 'replay_safe': False, 'automatic_retry': False}

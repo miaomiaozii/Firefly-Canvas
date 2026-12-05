@@ -30,8 +30,8 @@ from PIL.PngImagePlugin import PngInfo
 import pytest
 
 from app.services.generation_failures import (
-    UpstreamImageFailure, classify_generation_failure, mark_accepted, provider_failure,
-    response_failure, retry_after_seconds,
+    UpstreamImageFailure, classify_generation_failure, has_image_acceptance_evidence, mark_accepted,
+    openai_image_submit_boundary, provider_failure, response_failure, retry_after_seconds,
 )
 
 BASE = Path(__file__).parents[1]
@@ -136,6 +136,8 @@ def pipeline(monkeypatch, tmp_path):
               _image_upload_retry_scope=transport._image_upload_retry_scope,
               UpstreamImageFailure=UpstreamImageFailure, provider_failure=provider_failure,
               response_failure=response_failure, mark_accepted=mark_accepted,
+              openai_image_submit_boundary=openai_image_submit_boundary,
+              has_image_acceptance_evidence=has_image_acceptance_evidence,
               classify_generation_failure=classify_generation_failure, retry_after_seconds=retry_after_seconds)
     return ns
 

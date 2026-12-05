@@ -1435,7 +1435,9 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
                     row['failure'] = {**failure, 'hint': '剩余项目已暂停；请检查服务商额度。'}
                 batch.signal()
                 return
-        if (attempt >= min(batch.max_retries, 2) or status['status'] != 'failed'
+        # A proven unsent POST may use one existing TRANSIENT retry, not a fresh transport budget.
+        max_retries = min(batch.max_retries, 1 if record.get('image_submit_not_sent') else 2)
+        if (attempt >= max_retries or status['status'] != 'failed'
                 or not record.get('automatic_retry') or not record.get('retry_root_id')):
             return
         parent = (record['retry_root_id'], submitted, record['retry_index'])

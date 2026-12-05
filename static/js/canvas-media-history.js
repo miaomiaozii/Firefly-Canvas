@@ -2297,7 +2297,9 @@ function bindLongContentHistoryTriggers(){
             // The card shows the category; only this explicit action reveals the server-sanitized diagnostic.
             const value = isError ? (log?.type === 'online-image' && log.submission_unknown === true
                 ? smartHistoryFailureText(log) : log?.error) : log?.prompt;
-            const text = String(value || '');
+            const message = String(value || '');
+            const raw = isError && log?.failure?.code === 'IMAGE_SUBMIT_NOT_SENT' ? log.details?.raw : null;
+            const text = message && typeof raw === 'string' && raw ? `${message}\n\n${raw}` : message;
             if(!text) return;
             openLongContentReader({
                 title:tr(isError ? 'smart.generationErrorFull' : 'smart.historyPromptFull'),

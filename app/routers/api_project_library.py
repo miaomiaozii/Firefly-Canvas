@@ -51,7 +51,7 @@ from app.services.generation import (
     snapshot_reference_preparation as _snapshot_reference_preparation,
 )
 from app.services.image_request_budget import report_note as _report_note
-from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, MultipartSizeFailure, UpstreamImageFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
+from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, ImageSubmitNotSent, MultipartSizeFailure, UpstreamImageFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
 from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.core import SAME_ORIGIN_DETAIL, _reserve_project_video_under_lifecycle_lock, is_registered_conversation_user_message
 from app.project_activity import (
@@ -938,6 +938,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
 
     def browser_failure_description(failure):
         cause = failure.cause if isinstance(failure, _CandidateWriteFailure) else failure
+        if isinstance(cause, ImageSubmitNotSent):
+            return '未发出', cause.detail
         if isinstance(cause, MultipartSizeFailure):
             return '参考图太大', cause.detail
         raw = redact_failure_detail(getattr(cause, 'detail', None) or str(cause),
@@ -1131,7 +1133,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     provider_errors[exc] = describe_failure(
                         policy_cause, route.provider_id,
                         no_replay=AGENT_IMAGE_ACCEPTED.get() or bool(getattr(exc, 'upstream_task_id', '')),
-                        sensitive=hooks.failure_secrets(executed_prompt) if classify else (executed_prompt, payload.prompt))
+                        sensitive=hooks.failure_secrets(executed_prompt) if classify else (executed_prompt, payload.prompt),
+                        agent_batch=bool(classify))
                     raise exc
                 finally:
                     IMAGE_POLL_RECEIPT.reset(receipt_token)
@@ -1305,13 +1308,18 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             raise cause
                     raise next((cause for cause, outcome in zip(causes, rejections)
                                 if outcome.get('failure', {}).get('code') == 'QUOTA_EXHAUSTED'),
-                               next((cause for cause in causes if not isinstance(cause, MultipartSizeFailure)
+                               next((cause for cause in causes if not isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure))
                                      and cause in provider_errors),
-                                    next((cause for cause in causes if cause in provider_errors), causes[0])))
+                                    next((cause for cause in causes if not isinstance(cause, ImageSubmitNotSent)
+                                          and cause in provider_errors),
+                                         next((cause for cause in causes if not isinstance(cause, ImageSubmitNotSent)), causes[0]))))
                 if not generated_items:
-                    # A size rejection proves nothing about a sibling's different failure.
-                    failure = next((failure for _, failure in candidate_failures
-                                    if not isinstance(_unwrap(failure), MultipartSizeFailure)), candidate_failures[0][1])
+                    # Proof about one POST says nothing about a different candidate's failure.
+                    failures = [failure for _, failure in candidate_failures]
+                    failure = next((failure for failure in failures
+                                    if not isinstance(_unwrap(failure), (ImageSubmitNotSent, MultipartSizeFailure))),
+                                   next((failure for failure in failures if not isinstance(_unwrap(failure), ImageSubmitNotSent)),
+                                        failures[0]))
                     raise _unwrap(failure) if hooks else failure
                 descriptions = [browser_failure_description(failure) for _, failure in candidate_failures]
                 raise ProjectStoreError(_image_failure_summary(descriptions, len(generated_items), payload.n)) from _unwrap(candidate_failures[0][1])
@@ -1418,6 +1426,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             if provider_failure_with_downloads:
                 generation_failure = {**provider_errors[exc], 'partial_generation': True,
                                       'replay_safe': False, 'automatic_retry': False}
+                if isinstance(exc, ImageSubmitNotSent):
+                    generation_failure['failure'] = {**generation_failure['failure'],
+                                                     'message': '部分图片请求未发出，请检查生成记录。'}
                 store_reference_reports(generation_failure)
                 pending = [item for item in queued_result['items'] if not item.get('output')]
                 # Each unfinished candidate must own exactly one recoverable output and no extra slots.
@@ -1481,8 +1492,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         partial_generation = bool(batch_item and failed_outputs and resolved_status == 'failed')
         failure_record = {'id': receipt['history_id'] if partial_generation or (agent_poll and bound_poll) else f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
-        if unknown or bound_poll or isinstance(cause, MultipartSizeFailure):
+        if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure)):
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
+        if isinstance(cause, ImageSubmitNotSent) and not unknown:
+            public_failure = describe_failure(cause, route.provider_id)
+            failure_record.update(failure=public_failure['failure'], details=public_failure['details'])
         store_reference_reports(failure_record)
         if unresolved:
             failure_record['image_poll'] = {**receipt, 'slots': {**_image_slot_outcomes(receipt['slots']), **unresolved}}
@@ -1496,6 +1510,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 for outcome in provider_errors.values()
             ):
                 policy = {**policy, 'replay_safe': False, 'automatic_retry': False}
+            if isinstance(cause, ImageSubmitNotSent) and (received_output or failed_outputs or upstream_task_id):
+                policy = {**policy, 'failure': {**policy['failure'],
+                          'message': '部分图片请求未发出，请检查生成记录。'}}
             if policy['failure']['code'] == 'RATE_LIMITED':
                 policy['retry_after_seconds'] = max(outcome.get('retry_after_seconds', 0)
                                                     for outcome in provider_errors.values())

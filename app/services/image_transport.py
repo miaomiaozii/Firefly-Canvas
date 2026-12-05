@@ -385,6 +385,7 @@ class ImageTransportClient(_OriginalAsyncClient):
         except Exception:
             # A closed/unsupported body still belongs to HTTPX's original failure path.
             replay = None
+        prior_request_may_have_started = False
         for attempt in range(1, self._image_retries + 2):
             record = _Record(self._image_publish, self._image_phase, attempt,
                              getattr(request, "_image_transport_build_ms", None))
@@ -449,6 +450,11 @@ class ImageTransportClient(_OriginalAsyncClient):
                         retry = False
                 if retry and budget is not None:
                     budget['remaining'] -= 1
+                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)) and (
+                        prior_request_may_have_started or any(record.operations.values()) or trace_failed):
+                    exc._image_submit_may_have_started = True
+                # Upload retries can be safe without proving that none of the preceding request was sent.
+                prior_request_may_have_started |= retry and not connect_proof
                 record.data["retry_scheduled"] = retry
                 record.finish()
                 if not retry:

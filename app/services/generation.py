@@ -14,7 +14,8 @@ from app.media_types import MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_B
 from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import is_soon_openrouter_video_model, soon_gemini_native_model
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
-                                  mark_accepted, provider_failure, redact_failure_detail, response_failure,
+                                  has_image_acceptance_evidence, mark_accepted, openai_image_submit_boundary,
+                                  provider_failure, redact_failure_detail, response_failure,
                                   retry_after_seconds, sensitive_provider_values)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_reference_edit_provider, _soon_url_auto_provider, load_upstream_direct
@@ -90,10 +91,11 @@ def _reference_report(prepared, body_bytes, *, policy, resubmits=0, rejected_bod
             'references': [_reference_projection(r) for r in prepared]}
 
 
-async def _budgeted_json_send(client, build_request, prepared_refs, known_limit):
+async def _budgeted_json_send(client, build_request, prepared_refs, known_limit, *, send_request=None):
     """#493 裁定落地：已知上限按基准实际序列化判定、超限只压发送副本（每轮最大者、first-fit）；
     已知上限仍 413 → 转换一步至多重提一次；未知上限 → floor(被拒正文×0.85) 临时上限、最多 4 次重发，
     不写回登记；压到编码底线仍被拒才最终失败，错误附每次被拒体积。报告写 _REFERENCE_PREPARATION。"""
+    send = client.send if send_request is None else send_request
     holder = _REFERENCE_PREPARATION.get()
     if isinstance(holder, dict) and holder.get('__box__'):
         holder['report'] = None  # 同一 box 跨多次 send：每次发送重置，报告对应最后一次 send
@@ -102,14 +104,14 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit)
     if known_limit is not None:
         outcome = _prepare_budgeted_request(prepared_refs, build_request=build_request, local_bytes=known_limit.local_bytes)
         request = outcome.request
-        response = await client.send(request)
+        response = await send(request)
         if response.status_code == 413:
             movers = [r for r in prepared_refs if r.has_next_stage()]
             rejected = [len(request.content)]
             if movers:
                 max(movers, key=lambda r: (r.current_bytes, -r.index)).advance()
                 request = build_request(prepared_refs)
-                response = await client.send(request)
+                response = await send(request)
                 record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='known_cap', resubmits=1, rejected_bodies=rejected))
             else:
                 record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='known_cap', rejected_bodies=rejected))
@@ -117,7 +119,7 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit)
             record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='known_cap'))
         return response, request
     request = build_request(prepared_refs)
-    response = await client.send(request)
+    response = await send(request)
     rejected_bodies, resubmits = [], 0
     while response.status_code == 413 and resubmits < 4 and any(r.has_next_stage() for r in prepared_refs):
         rejected_bodies.append(len(request.content))
@@ -134,11 +136,11 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit)
                     exc.detail['rejected_body_bytes'] = list(rejected_bodies)
                 raise
             request = best
-            response = await client.send(request)
+            response = await send(request)
             resubmits += 1
             break
         request = outcome.request
-        response = await client.send(request)
+        response = await send(request)
         resubmits += 1
     if rejected_bodies:
         record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='unknown_cap_413', resubmits=resubmits, rejected_bodies=rejected_bodies))
@@ -2913,6 +2915,22 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=request_timeout, target_url=(gen_url, edit_url, base_url), direct=load_upstream_direct()) as client:
         response = None
         contradictory_edit = False
+        prior_json_acceptance = False
+
+        async def send_openai_image_json(request):
+            nonlocal prior_json_acceptance
+            with openai_image_submit_boundary(prompt, provider, prior_acceptance=prior_json_acceptance):
+                sent = await client.send(request)
+            if sent.status_code == 413 and not prior_json_acceptance:
+                try:
+                    raw = sent.json()
+                except ValueError:
+                    pass
+                else:
+                    # A later connect error cannot make an earlier receipt or result unissued.
+                    prior_json_acceptance = (has_image_acceptance_evidence(raw)
+                                             or isinstance(raw, dict) and bool(extract_task_id(raw)))
+            return sent
 
         async def post_openai_edits(edit_files):
             data = {'model': model, 'prompt': prompt}
@@ -2934,12 +2952,14 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             if not callable(progress_callback):
                 # HTTPX computes multipart length without reading the files. Its generated boundaries have fixed length.
                 length = httpx.Request('POST', submit_url, headers=headers, data=data, files=edit_files).headers['content-length']
-                return await client.post(submit_url, headers=headers, data=data, files=edit_files), int(length)
+                with openai_image_submit_boundary(prompt, provider):
+                    return await client.post(submit_url, headers=headers, data=data, files=edit_files), int(length)
             request = client.build_request('POST', submit_url, headers=headers, data=data, files=edit_files)
             request_headers = getattr(request, 'headers', None)
             if request_headers is None:
                 request_headers = httpx.Request('POST', submit_url, headers=headers, data=data, files=edit_files).headers
-            response = await client.send(request, stream=True)
+            with openai_image_submit_boundary(prompt, provider):
+                response = await client.send(request, stream=True)
             total_header = str(response.headers.get('content-length') or '').strip()
             response_total = int(total_header) if total_header.isdigit() else 0
             report_progress('receiving', bytes_done=0, bytes_total=response_total)
@@ -3049,7 +3069,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                     sent['extra_body'] = eb
                 return client.build_request('POST', json_url, headers=headers_json, json=sent)
 
-            response, _sent_request = await _budgeted_json_send(client, build_json_request, prepared_refs, _lookup_known_body_limit(gen_url))
+            response, _sent_request = await _budgeted_json_send(client, build_json_request, prepared_refs,
+                _lookup_known_body_limit(gen_url), send_request=send_openai_image_json)
         elif is_apimart:
             fields = wire['fields']
             body = {'model': model, 'prompt': prompt, 'n': 1, 'size': fields['size'],
@@ -3066,10 +3087,12 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                     sent['image_urls'] = [r.data_url() for r in refs_list]
                 return client.build_request('POST', gen_url, headers=headers_json, json=sent)
 
-            response, _sent_request = await _budgeted_json_send(client, build_apimart_request, prepared_refs, _lookup_known_body_limit(gen_url))
+            response, _sent_request = await _budgeted_json_send(client, build_apimart_request, prepared_refs,
+                _lookup_known_body_limit(gen_url), send_request=send_openai_image_json)
         elif is_gpt2 and (not image_refs) and (not mask_refs):
             body = {'model': model, 'prompt': prompt, **wire['fields']}
-            response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
+            with openai_image_submit_boundary(prompt, provider):
+                response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         elif image_refs:
             limit = _lookup_known_edit_file_limit(edit_url)
 
@@ -3145,7 +3168,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             body = {'model': model, 'prompt': prompt, **wire['size_fields'], 'response_format': 'url', 'n': 1}
             body.update(wire['params'])
             body.update(wire['quality_fields'])
-            response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
+            with openai_image_submit_boundary(prompt, provider):
+                response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:

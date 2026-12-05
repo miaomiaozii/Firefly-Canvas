@@ -403,6 +403,28 @@ def test_partial_multipart_upload_retries_exact_original_stream(failure, monkeyp
     assert delays == [1]
 
 
+@pytest.mark.parametrize("prior_write", [False, True])
+def test_final_connect_failure_preserves_prior_write_evidence_586(prior_write, monkeypatch):
+    async def sleep(_delay):
+        pass
+
+    monkeypatch.setattr(transport.asyncio, "sleep", sleep)
+
+    async def exercise():
+        first = Stream([httpcore.ReadError("after partial upload")],
+                       fail_write=(8, httpcore.WriteError("partial upload"))) if prior_write else httpcore.ConnectError()
+        async with transport.ImageTransportClient(trust_env=False, max_upload_retries=1) as client:
+            backend = backend_for(client, [first, httpcore.ConnectError("final connection failure")])
+            with pytest.raises(httpx.ConnectError) as failure:
+                await client.post("http://fixture.invalid", files={"image": ("fixture.png", b"x" * 128)},
+                                  data={"prompt": "synthetic"})
+            assert backend.calls == 2
+            assert client.telemetry_records[0]["retry_scheduled"] is True
+            assert getattr(failure.value, "_image_submit_may_have_started", False) is prior_write
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("mode", ["fully_yielded", "final_write", "headers_read", "http429", "http500"])
 def test_ambiguous_or_response_failures_never_retry(mode, monkeypatch):
     async def no_sleep(delay):

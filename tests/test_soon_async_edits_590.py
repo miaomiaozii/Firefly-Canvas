@@ -389,5 +389,5 @@ def test_590_soon_edits_disconnect_before_response_never_reposts(soon_edits_590,
             assert history['failure']['code'] == 'TRANSIENT'
             assert history['replay_safe'] is history['automatic_retry'] is False
     else:
-        assert '已停止自动重发' in task['error']
+        assert ('请求没有发出，未扣费' if failure == 'connect' else '已停止自动重发') in task['error']
         assert not task.get('can_recover')
