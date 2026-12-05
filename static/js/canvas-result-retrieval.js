@@ -246,9 +246,44 @@ var canvasResultRetrieval = (function () {
         project=p; epoch++; version++; groups=new Map(); pending=new Set(); chains=new Map(); notices=new Map(); loading=null; listError=''; panelOpen=false; paintedKey=''; clearTimeout(timer); timer=null; paintToolbar();
     }
     function sync() { syncProject(); if(project && !loading && !timer) void refresh(); }
-    async function retrieve(historyId, ids, projectList = false) {
+    async function resumeRestoredHistory(projectId, historyId, generation, isCurrent) {
         syncProject();
-        const log=(services.getHistory?.() || []).find(log => log.id === historyId);
+        const e=epoch;
+        const restored = () => {
+            if(!current(projectId,e) || !isCurrent()) return null;
+            const log=(services.getHistory?.() || []).find(entry => entry.id === historyId);
+            return log?.download_restored === true && log.download_generation === generation ? log : null;
+        };
+        const log=restored(), receipt=log?.download;
+        const matches=group => valid(group) && group.history_id === historyId && group.task_id === task(log) && group.node_id === owner(log);
+        if(!generation || !matches(receipt)) return;
+        const ids=new Set(receipt.items.filter(item => item.status === 'pending' && item.can_retrieve).map(item => item.id));
+        if(!ids.size) return;
+        // The prior request may be unwinding the deleted queue. Consult its replacement only after that chain settles (#594).
+        while(restored()) {
+            const previous=chains.get(historyId);
+            await previous;
+            if(!restored()) return;
+            if(chains.get(historyId) !== previous) continue;
+            try {
+                const queue=await request(`${base(projectId)}/${encodeURIComponent(historyId)}`);
+                if(!restored()) return;
+                if(chains.get(historyId) !== previous) continue;
+                if(!matches(queue)) return;
+                const selected=queue.items.filter(item => item.status === 'pending' && item.can_retrieve && ids.has(item.id)).map(item => item.id);
+                if(!selected.length) return;
+                groups.set(historyId,queue);
+                return retrieve(historyId,selected,false,{isCurrent,restored});
+            } catch(error) {
+                if(restored()) {notices.set(historyId,String(error.message || error));paint();}
+                return;
+            }
+        }
+    }
+    async function retrieve(historyId, ids, projectList = false, restore = null) {
+        syncProject();
+        const readLog=()=>(services.getHistory?.() || []).find(entry => entry.id === historyId);
+        const log=readLog();
         const group=log ? historyGroup(log) : groups.get(historyId), p=project, e=epoch;
         // Server-listed groups outlive the client's bounded history window; canonical tombstones still veto every surface.
         if(!group || !valid(group) || (!projectList && !log)) return;
@@ -259,17 +294,20 @@ var canvasResultRetrieval = (function () {
         const previous=chains.get(historyId) || Promise.resolve();
         const run=previous.then(async () => {
             if(!current(p,e)) return;
+            const sameView = () => current(p,e) && (!restore || restore.isCurrent());
             try {
+                // A queued selection for a retired generation must not drive its replacement (#594).
+                if((log?.download_generation && readLog()?.download_generation !== log.download_generation) || (restore && !restore.restored())) return;
                 const result=await request(`${base(p)}/${encodeURIComponent(historyId)}/redownload`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_ids:selected})});
-                if(!current(p,e)) return;
+                if(!sameView() || (restore && !restore.restored())) return;
                 if(result.history_id !== historyId || (result.items && (!valid(result) || result.task_id !== group.task_id || result.node_id !== group.node_id))) throw new Error(text('取回响应身份不匹配','Retrieval response identity mismatch'));
-                if(!await services.adoptCanonical?.(p)) throw new Error(text('原件状态已更新，画布同步未确认；请稍后刷新','Original state updated; canvas synchronization not confirmed'));
-                if(!current(p,e)) return;
+                if(!await services.adoptCanonical?.(p, restore?.isCurrent)) throw new Error(text('原件状态已更新，画布同步未确认；请稍后刷新','Original state updated; canvas synchronization not confirmed'));
+                if(!sameView()) return;
                 if(result.items) groups.set(historyId,result);
                 else if(result.status === 'succeeded') groups.delete(historyId);
                 else throw new Error(text('取回响应缺少逐项状态','Retrieval response lacks item states'));
                 notices.delete(historyId);
-            } catch(error) { if(current(p,e)) notices.set(historyId,String(error.message || error)); }
+            } catch(error) { if(sameView()) notices.set(historyId,String(error.message || error)); }
             finally { if(current(p,e)) {selected.forEach(id => pending.delete(key(historyId,id))); version++; paint(); schedule();} }
         });
         chains.set(historyId,run); return run;
@@ -288,5 +326,5 @@ var canvasResultRetrieval = (function () {
             };
         });
     }
-    return {configure(next) {services={...services,...next};}, sync, refresh, retrieve, bind, historyGroup, nodeGroup, activeSlots, nodeHtml, batchHeight, slotHtml, slots, summaryHtml, generatedText};
+    return {configure(next) {services={...services,...next};}, sync, refresh, retrieve, resumeRestoredHistory, bind, historyGroup, nodeGroup, activeSlots, nodeHtml, batchHeight, slotHtml, slots, summaryHtml, generatedText};
 })();

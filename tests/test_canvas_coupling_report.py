@@ -223,9 +223,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
         self.assertEqual(rev["reverse_names"], 289)
-        self.assertEqual(rev["reverse_core_refs"], 1063)
+        self.assertEqual(rev["reverse_core_refs"], 1068)
         self.assertEqual(rev["core_dominant_names"], 191)
-        self.assertEqual(rev["core_dominant_core_refs"], 858)
+        self.assertEqual(rev["core_dominant_core_refs"], 863)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
@@ -261,7 +261,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
         })
         self.assertEqual(rows[("canvas-result-retrieval.js", "canvasResultRetrieval")], {
             "name": "canvasResultRetrieval", "owner": "canvas-result-retrieval.js",
-            "core_refs": 10, "owner_refs": 0, "category": "hub",
+            "core_refs": 11, "owner_refs": 0, "category": "hub",
         })
         self.assertEqual(rows[("canvas-media-history.js", "scheduleSmartHistoryWindowRender")]["core_refs"], 3)
         # canvas-core.js 是合法下层，不能当「寄居在模块里」的 owner。

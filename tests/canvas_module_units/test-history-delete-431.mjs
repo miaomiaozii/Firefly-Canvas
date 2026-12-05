@@ -4,7 +4,7 @@ import test from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {ROOT} from './harness.mjs';
 import {editor, declarations} from './smart-human-handlers-harness-392.mjs';
-import {evaluate, fromContext} from './harness.mjs';
+import {evaluate, fromContext, loadModules} from './harness.mjs';
 
 const copy = value => structuredClone(value);
 const image = (id, output) => ({asset_id:id, output_id:output, kind:'image', url:`/media/${id}.png`});
@@ -381,4 +381,162 @@ test('failed deletions retain cards and show a visible error',async()=>{
         assert.equal(e.html(),before);
         assert.ok(e.harness.toasts.includes('delete failed visibly'));
     }
+});
+
+const historyUndoReceipt594 = '13579bdf'.repeat(4);
+function historyUndoFixture594({withMedia=false, receipt=historyUndoReceipt594, restoreStatus=200, accepted=true}={}){
+    const e=fixture();
+    const calls=[], notices=[];
+    const before=e.server();
+    const deleted=copy(before);
+    deleted.revision++;
+    deleted.history=deleted.history.filter(row=>row.id!=='one');
+    const newer={...deleted,revision:9,title:'Concurrent title'};
+    const restored={...newer,revision:10,history:[...newer.history,
+        {...before.history.find(row=>row.id==='one'),status:'generated_pending_download',outputs:withMedia?[]:[a]}]};
+    if(withMedia){
+        deleted.nodes.find(node=>node.id==='one-node').images=[];
+        restored.nodes=copy(deleted.nodes);
+    }
+    e.ctx.smartTitleText=null;
+    e.ctx.refreshSmartProjectMediaTrashButton=()=>{};
+    e.ctx.ffToast.success=(message,options)=>notices.push({message,action:options?.action});
+    e.ctx.fetch=async(url,options)=>{
+        calls.push([url,JSON.parse(options.body)]);
+        const reply=(status,data)=>({status,ok:status===200,json:async()=>copy(data)});
+        if(url.endsWith('/history/restore')){
+            if(restoreStatus===409) return reply(409,{detail:{canvas:{...newer,revision:11,title:'Conflict title'},message:'stale'}});
+            if(restoreStatus===404) return reply(404,{detail:'missing'});
+            return reply(200,{ok:true,canvas:restored});
+        }
+        assert.equal(url,`/api/project-library/unit-392/history/delete${withMedia?'-with-media':''}`);
+        if(!accepted) return reply(409,{detail:{canvas:{...before,revision:9},message:'delete stale'}});
+        return reply(200,{ok:true,canvas:deleted,undo_id:receipt,removed_files:withMedia?['asset-a']:[]});
+    };
+    return {...e,calls,notices,newer,restored};
+}
+
+test('#594 receipt prompts only; one deliberate click uses the current revision and accepts canonical history',async()=>{
+    const e=historyUndoFixture594();
+    await e.ctx.deleteCanvasLogEntry('one');
+    assert.equal(e.calls.length,1,'not accepting the toast never calls restore');
+    assert.doesNotMatch(e.html(),/data-canvas-history-id="one"/);
+    assert.equal(e.notices[0]?.action?.label,'common.undo');
+    e.ctx.applyMergedServerCanvas(e.newer);
+    e.node('other-node').x=456;
+    e.ctx.observeSmartCanvasPending();
+    const action=e.notices[0].action;
+    await Promise.all([action.run(),action.run()]);
+    assert.deepEqual(e.calls.slice(1),[['/api/project-library/unit-392/history/restore',{undo_id:historyUndoReceipt594,base_revision:9}]]);
+    assert.match(e.html(),/data-canvas-history-id="one"/);
+    assert.equal(e.logs().find(row=>row.id==='one').outputs[0].asset_id,'asset-a');
+    assert.equal(e.node('other-node').x,456);
+    assert.equal(evaluate(e.ctx,'smartCanvasPendingState().journal.hasPending()'),true);
+    assert.ok(e.harness.toasts.includes('canvas.historyRestored'));
+});
+
+test('#594 delete-with-media restores the server record only, without reviving removed media',async()=>{
+    const e=historyUndoFixture594({withMedia:true});
+    await e.ctx.deleteCanvasLogEntry('one',true);
+    assert.match(e.notices[0]?.message||'',/canvas\.historyUndoKeepsMediaInTrash/);
+    await e.notices[0].action.run();
+    assert.equal(e.calls.length,2);
+    assert.deepEqual(e.logs().find(row=>row.id==='one').outputs,[]);
+    assert.equal(e.node('one-node').images.length,0);
+    assert.match(e.html(),/data-canvas-history-id="one"/);
+});
+
+test('#594 Undo alone starts the original unfinished slot after adopting the restored history',async()=>{
+    const e=historyUndoFixture594();
+    const base='/api/project-library/unit-392/image-result-downloads/one';
+    const row=e.restored.history.find(entry=>entry.id==='one');
+    const group={project_id:'unit-392',history_id:'one',task_id:'task-one',node_id:'one-node',status:'generated_pending_download',items:[
+        {id:'saved',index:0,status:'succeeded',can_retrieve:false},
+        {id:'unfinished',index:1,status:'pending',can_retrieve:true},
+        {id:'discarded',index:2,status:'retired',can_retrieve:false},
+    ]};
+    Object.assign(row,{task_id:'task-one',download_restored:true,download_generation:'restore-one',download:group});
+    loadModules(e.ctx,['canvas-result-retrieval.js']);
+    e.ctx.canvasResultRetrieval.configure({getProjectId:()=> 'unit-392',getHistory:e.logs,repaint:()=>{},adoptCanonical:async()=>true});
+    const projectFetch=e.ctx.fetch;
+    e.ctx.fetch=async(url,options={})=>{
+        if(!url.startsWith(base)) return projectFetch(url,options);
+        e.calls.push([url,options.body ? JSON.parse(options.body) : null]);
+        assert.equal(e.logs().find(entry=>entry.id==='one')?.download_generation,'restore-one');
+        return {ok:true,status:200,json:async()=>url===base ? group : {history_id:'one',status:'succeeded'}};
+    };
+    await e.ctx.deleteCanvasLogEntry('one');
+    assert.equal(e.calls.length,1);
+    await e.notices[0].action.run();
+    assert.deepEqual(e.calls.slice(1),[
+        ['/api/project-library/unit-392/history/restore',{undo_id:historyUndoReceipt594,base_revision:2}],
+        [base,null],
+        [`${base}/redownload`,{item_ids:['unfinished']}],
+    ]);
+});
+
+test('#594 a 409 adopts the authoritative canvas, never retries or claims restoration',async()=>{
+    const e=historyUndoFixture594({restoreStatus:409});
+    await e.ctx.deleteCanvasLogEntry('one');
+    assert.equal(e.notices[0]?.action?.label,'common.undo');
+    await e.notices[0].action.run();
+    assert.equal(e.calls.length,2);
+    assert.equal(evaluate(e.ctx,'canvas.title'),'Conflict title');
+    assert.equal(evaluate(e.ctx,'canvas.revision'),11);
+    assert.doesNotMatch(e.html(),/data-canvas-history-id="one"/);
+    assert.ok(e.harness.toasts.includes('canvas.historyRestoreConflict'));
+    assert.ok(!e.harness.toasts.includes('canvas.historyRestored'));
+});
+
+test('#594 no action for absent or malformed receipts or an unsuccessful delete',async()=>{
+    for(const options of [{receipt:null},{receipt:historyUndoReceipt594+'\n'},{receipt:{}},{accepted:false}]){
+        const e=historyUndoFixture594(options);
+        await e.ctx.deleteCanvasLogEntry('one');
+        assert.equal(e.calls.length,1);
+        assert.equal(e.notices.length,0);
+        assert.equal(e.logs().some(row=>row.id==='one'),options.accepted===false);
+    }
+});
+
+test('#594 a stale view action cannot send a restore from another project',async()=>{
+    const e=historyUndoFixture594();
+    await e.ctx.deleteCanvasLogEntry('one');
+    assert.equal(e.notices[0]?.action?.label,'common.undo');
+    evaluate(e.ctx,`canvasId='another'; canvas.id='another'; canvas.project_id='another';`);
+    await e.notices[0].action.run();
+    assert.equal(e.calls.length,1);
+    assert.doesNotMatch(e.html(),/data-canvas-history-id="one"/);
+});
+
+test('#594 a late restore response cannot update a reopened view of the same project',async()=>{
+    const e=historyUndoFixture594();
+    await e.ctx.deleteCanvasLogEntry('one');
+    assert.equal(e.notices[0]?.action?.label,'common.undo');
+    const fetchRestore=e.ctx.fetch;
+    let releaseResponse;
+    const responseHeld=new Promise(resolve=>{releaseResponse=resolve;});
+    e.ctx.fetch=async(...args)=>{
+        const response=await fetchRestore(...args);
+        await responseHeld;
+        return response;
+    };
+    const pending=e.notices[0].action.run();
+    assert.equal(e.calls.length,2);
+    evaluate(e.ctx,`smartCanvasPendingState.current=null;`);
+    e.ctx.applyMergedServerCanvas(e.newer);
+    releaseResponse();
+    await pending;
+    assert.equal(evaluate(e.ctx,'canvas.revision'),9);
+    assert.doesNotMatch(e.html(),/data-canvas-history-id="one"/);
+    assert.ok(!e.harness.toasts.includes('canvas.historyRestored'));
+});
+
+test('#594 expired receipt reports the unavailable restore without editing history',async()=>{
+    const e=historyUndoFixture594({restoreStatus:404});
+    await e.ctx.deleteCanvasLogEntry('one');
+    assert.equal(e.notices[0]?.action?.label,'common.undo');
+    await e.notices[0].action.run();
+    assert.equal(e.calls.length,2);
+    assert.ok(e.harness.toasts.includes('canvas.historyRestoreUnavailable'));
+    assert.doesNotMatch(e.html(),/data-canvas-history-id="one"/);
 });

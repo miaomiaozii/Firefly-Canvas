@@ -5690,8 +5690,8 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     }
     return true;
 }
-async function mergeReloadCanvasNow(expectedProjectId=canvasId){
-    if(!canvasId || expectedProjectId !== canvasId || canvas?.versionRestoreRequiresReload) return false;
+async function mergeReloadCanvasNow(expectedProjectId=canvasId, isCurrent=null){
+    if(!canvasId || expectedProjectId !== canvasId || canvas?.versionRestoreRequiresReload || (isCurrent && !isCurrent())) return false;
     const projectId = canvasId;
     if(dragState || selectionState){
         scheduleCanvasMergeReload(600);
@@ -5701,8 +5701,8 @@ async function mergeReloadCanvasNow(expectedProjectId=canvasId){
         const res = await fetch(`/api/canvases/${encodeURIComponent(projectId)}`);
         if(!res.ok) return false;
         const data = await res.json();
-        // A delayed refresh must never install another project's canvas (#413).
-        if(canvasId !== projectId) return false;
+        // A delayed refresh must not install another project's canvas (#413) or settle a closed Undo view (#594).
+        if(canvasId !== projectId || (isCurrent && !isCurrent())) return false;
         // Consume here so every reload path retains legacy Agent undo coalescing (#375).
         const agentUndo = pendingAgentMergeUndo;
         pendingAgentMergeUndo = false;
@@ -5778,7 +5778,7 @@ function smartCanvasAgentActivityBridge(){
     window.canvasResultRetrieval?.configure({
         getProjectId: () => canvasId,
         getHistory: () => canvas?.history || [],
-        adoptCanonical: project => mergeReloadCanvasNow(project),
+        adoptCanonical: (project, isCurrent) => mergeReloadCanvasNow(project, isCurrent),
         repaint: () => { render(); scheduleSmartHistoryWindowRender(true); },
     });
     window.canvasResultRetrieval?.sync();
@@ -9086,12 +9086,51 @@ function openSmartImageDetail(nodeId, imageIndex=0){
         outputIndex:ctx?.outputIndex ?? 0
     });
 }
-// 查找图片对应的生成历史条目（asset_id 优先，url 兜底），返回 {historyId, outputIndex} 或 null。
+async function restoreDeletedCanvasHistory(projectId, historyId, undoId, isCurrent){
+    if(!isCurrent()) return;
+    try {
+        const result = await projectCanvasRequest(`/api/project-library/${encodeURIComponent(projectId)}/history/restore`, {
+            isCurrent,
+            conflictMessage:tr('canvas.historyRestoreConflict'),
+            payload:{undo_id:undoId, base_revision:Number(canvas.revision || 0)},
+        });
+        if(result.status === 409){
+            if(result.canvasSynced) renderSmartCanvasHistory();
+            toast(result.canvasSynced ? result.message : (result.message || tr('canvas.historyRestoreFailed')));
+            return;
+        }
+        if(result.status === 404){
+            toast(tr('canvas.historyRestoreUnavailable'));
+            return;
+        }
+        if(!result.ok || result.data?.ok !== true || !result.data.canvas){
+            throw new Error(result.message || tr('canvas.historyRestoreFailed'));
+        }
+        // The receipt restores history only. The server decides which outputs and downloads still exist.
+        await adoptServerCanvas(result.data.canvas, {activeTaskLogs:smartActiveHistoryTaskLogs(canvas.history)});
+        if(!isCurrent()) return;
+        renderSmartCanvasHistory();
+        toast(tr('canvas.historyRestored'));
+        const row = result.data.canvas.history?.find(entry => entry.id === historyId);
+        if(row?.download_restored === true && row.download_generation){
+            await window.canvasResultRetrieval?.resumeRestoredHistory(projectId, historyId, row.download_generation, isCurrent);
+        }
+    } catch(err){
+        if(isCurrent()) toast(err?.message || tr('canvas.historyRestoreFailed'));
+    }
+}
+
 async function deleteCanvasLogEntry(historyId, deleteMedia=false){
-    if(!canvas || !canvasId || !historyId) return;
-    if(smartHistoryDeletingBusy) return;
+    if(!canvas || !canvasId || !historyId || smartHistoryDeletingBusy) return;
+    const projectHistory = canvas.format === 'firefly-canvas-v1';
+    const viewId = canvasId;
+    const documentId = canvas.id;
+    const projectId = smartProjectId();
+    // A revision can advance while the toast is open; reopening the document invalidates the action.
+    const view = smartCanvasPendingState();
+    const isCurrent = () => canvasId === viewId && canvas?.id === documentId && smartProjectId() === projectId
+        && !canvasProjectGone && !canvas?.versionRestoreRequiresReload && smartCanvasPendingState() === view;
     const confirmText = deleteMedia ? tr('canvas.deleteLogMediaConfirm') : tr('canvas.deleteLogConfirm');
-    // #347: 原生 confirm 换应用内对话框（deleteMedia 时连带删媒体文件，均不可逆）
     if(!(await window.ffDialog?.ask({
         title: tr('common.confirmTitle'),
         message: confirmText,
@@ -9099,6 +9138,7 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
         cancelText: tr('common.cancel'),
         danger: deleteMedia,
     }))) return;
+    if(!isCurrent() || smartHistoryDeletingBusy) return;
     smartHistoryDeletingBusy = true;
     const activeTaskLogs = smartActiveHistoryTaskLogs(canvas.history, historyId);
     try {
@@ -9107,12 +9147,10 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
             debouncedSaveTimer = null;
             await saveCanvas();
         }
-        const projectHistory = canvas.format === 'firefly-canvas-v1';
+        if(!isCurrent()) return;
         const endpoint = projectHistory
-            ? (deleteMedia
-                ? `/api/project-library/${encodeURIComponent(canvas.project_id || canvas.project || canvasId)}/history/delete-with-media`
-                : `/api/project-library/${encodeURIComponent(canvas.project_id || canvas.project || canvasId)}/history/delete`)
-            : `/api/canvases/${encodeURIComponent(canvasId)}/history/delete`;
+            ? `/api/project-library/${encodeURIComponent(projectId)}/history/delete${deleteMedia ? '-with-media' : ''}`
+            : `/api/canvases/${encodeURIComponent(viewId)}/history/delete`;
         const payload = projectHistory ? {
             history_id:historyId,
             base_revision:Number(canvas.revision || 0),
@@ -9123,11 +9161,8 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
             reset_referencing_nodes:deleteMedia,
             base_updated_at:Number(canvas.updated_at || 0)
         };
-        // #76 (C-3)：统一 helper——409 自动 rebase 到最新画布
-        const result = await projectCanvasRequest(endpoint, {method:'POST', payload});
+        const result = await projectCanvasRequest(endpoint, {payload, isCurrent});
         if(!result.ok){
-            // #68: 409 = 画布版本冲突（revision 已被其他操作推进）——rebase 后停止本次删除，
-            // 不让过期状态继续连锁冲突。
             if(result.canvasSynced){
                 toast(result.message || tr('canvas.historyDeleteConflict'));
                 return;
@@ -9136,10 +9171,9 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
         }
         const data = result.data;
         if(projectHistory && data.canvas){
-            // 重型水合：合并活动任务日志 + materialize + 刷新 persisted 快照（与删原图流一致）
             await adoptServerCanvas(data.canvas, {activeTaskLogs});
+            if(!isCurrent()) return;
         } else {
-            // 遗留 canvas 路径：本地合并删除结果
             canvas.history = mergeSmartActiveHistoryTaskLogs(
                 data.canvas?.history || (canvas.history || []).filter(item => item.id !== historyId),
                 activeTaskLogs,
@@ -9159,9 +9193,21 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
         if(data.removed_files?.length) notes.push(tr('canvas.historyMediaRemoved').replace('{n}', data.removed_files.length));
         if(data.reset_node_ids?.length) notes.push(tr('canvas.historyNodesReset').replace('{n}', data.reset_node_ids.length));
         if(data.skipped_referenced?.length) notes.push(tr('canvas.historyMediaReferenced').replace('{n}', data.skipped_referenced.length));
-        toast(notes.join(' · '));
+        const undoId = data.undo_id;
+        if(projectHistory && data.ok === true && data.canvas && typeof undoId === 'string' && undoId.length === 32
+            && /^[a-f0-9]{32}$/.test(undoId) && window.ffToast?.success){
+            if(deleteMedia) notes.push(tr('canvas.historyUndoKeepsMediaInTrash'));
+            let used = false;
+            window.ffToast.success(notes.join(' · '), {timeoutMs:8000, action:{label:tr('common.undo'), run:() => {
+                if(used) return;
+                used = true;
+                return restoreDeletedCanvasHistory(projectId, historyId, undoId, isCurrent);
+            }}});
+        } else {
+            toast(notes.join(' · '));
+        }
     } catch(err) {
-        toast(err?.message || tr('canvas.historyDeleteFailed'));
+        if(isCurrent()) toast(err?.message || tr('canvas.historyDeleteFailed'));
     } finally {
         smartHistoryDeletingBusy = false;
     }

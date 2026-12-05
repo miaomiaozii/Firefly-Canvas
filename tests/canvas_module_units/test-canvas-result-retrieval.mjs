@@ -46,6 +46,83 @@ test('batch exact IDs, de-duplicates parallel views, queues disjoint single slot
     assert.deepEqual(calls.filter(c=>c.options.method).map(c=>JSON.parse(c.options.body).item_ids),[['private-1'],['private-2','private-3']]);
 });
 
+test('#594 resumes only still-pending items from the restored receipt',async()=>{
+    const item=(index,status,can_retrieve)=>({...dto().items[index],status,can_retrieve});
+    const restored=dto({items:[item(0,'succeeded',false),item(1,'pending',true),item(2,'pending',true),item(3,'pending',true)]});
+    const {api,state,calls,ctx}=await setup();
+    state.history=[{...log,download_restored:true,download_generation:'restored',download:restored,
+        deletedOutputTombstones:[{output_id:'removed-original'}]}];
+    restored.items[3].output_id='removed-original';
+    const listed={...restored,items:[restored.items[0],restored.items[1],item(2,'unavailable',false),restored.items[3],
+        {id:'new-slot',index:4,status:'pending',can_retrieve:true}]};
+    ctx.fetch=async(url,options={})=>{calls.push({url,options});return response(listed);};
+    await api.resumeRestoredHistory('p','h','restored',()=>true);
+    assert.deepEqual(calls.slice(1).map(({url,options})=>[url,options.method ? JSON.parse(options.body) : null]),[
+        ['/api/project-library/p/image-result-downloads/h',null],
+        ['/api/project-library/p/image-result-downloads/h/redownload',{item_ids:['private-1']}],
+    ]);
+    assert.deepEqual(state.adoptions,['p']);
+});
+
+test('#594 waits for the old worker, then rechecks the current view and receipt before dispatch',async()=>{
+    const {api,state,calls,ctx}=await setup();
+    let releaseOld;
+    ctx.fetch=async(url,options={})=>{
+        calls.push({url,options});
+        if(options.method) await new Promise(resolve=>{releaseOld=resolve;});
+        return response(state.group);
+    };
+    const old=api.retrieve('h',['private-1']); await tick();
+    const snapshot=dto();
+    snapshot.items[1].status='pending';
+    state.history=[{...log,download_restored:true,download_generation:'restored',download:snapshot}];
+    let open=true;
+    const resume=api.resumeRestoredHistory('p','h','restored',()=>open);
+    await tick();
+    assert.equal(calls.length,2,'an older retrieval is still settling');
+    open=false;
+    releaseOld(); await Promise.all([old,resume]);
+    assert.equal(calls.length,2);
+});
+
+test('#594 old queued selections cannot run on the replacement, but Undo can',async()=>{
+    const {api,state,calls,ctx}=await setup();
+    state.history=[{...log,download_generation:'old'}];
+    const group=dto();
+    group.items[1].status='pending'; group.items[2].status='pending';
+    let releaseOld;
+    ctx.fetch=async(url,options={})=>{
+        calls.push({url,options});
+        if(calls.length===2) await new Promise(resolve=>{releaseOld=resolve;});
+        return response(group);
+    };
+    const old=api.retrieve('h',['private-1']); await tick();
+    const queued=api.retrieve('h',['private-2']);
+    state.history=[{...log,download_restored:true,download_generation:'restored',download:group}];
+    const resume=api.resumeRestoredHistory('p','h','restored',()=>true);
+    await tick();
+    assert.equal(calls.length,2);
+    releaseOld(); await Promise.all([old,queued,resume]);
+    assert.deepEqual(calls.filter(c=>c.options.method).map(c=>JSON.parse(c.options.body).item_ids),[['private-1'],['private-1','private-2']]);
+});
+
+test('#594 a newer generation during queue lookup cancels the intended resume',async()=>{
+    const {api,state,calls,ctx}=await setup();
+    const snapshot=dto();
+    snapshot.items[1].status='pending';
+    const receipt={...log,download_restored:true,download_generation:'restored',download:snapshot};
+    state.history=[receipt];
+    ctx.fetch=async(url,options={})=>{
+        calls.push({url,options});
+        state.history=[{...receipt,download_generation:'another'}];
+        return response(dto());
+    };
+    await api.resumeRestoredHistory('p','h','restored',()=>true);
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].options.method,undefined);
+    assert.deepEqual(state.adoptions,[]);
+});
+
 test('history/task/node/project identity all required; node ID alone grants no action',async()=>{
     const {api,state,calls}=await setup();
     for(const altered of [{...log,id:'other'},{...log,task_id:'other'},{...log,result_node_id:'other'}]) assert.equal(api.historyGroup(altered),null);
