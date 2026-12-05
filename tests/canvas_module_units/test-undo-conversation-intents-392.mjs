@@ -293,6 +293,46 @@ test('#605: an equal sealed action does not invalidate the persisted history sti
     assert.deepEqual(puts, [], 'the provisional timer does not rewrite restored history');
 });
 
+test('#605: a real edit during restore waits to write, then appends above the saved undo history', async () => {
+    const nodes = x => [{id:'p', type:'smart-prompt', x, text:'keep'}];
+    const previous = editor(nodes(0));
+    for(let x = 1; x <= 41; x++){
+        previous.ctx.pushUndo(); previous.node().x = x; previous.ctx.finalizePendingCanvasUndo();
+    }
+    await previous.ctx.performUndo();
+    const saved = JSON.parse(stacks(previous));
+    assert.deepEqual([saved.undo.length, saved.redo.length], [39, 1]);
+
+    const h = editor(nodes(40));
+    const body = deferred(), reading = deferred();
+    const puts = [];
+    h.ctx.fetch = async (url, options) => {
+        assert.equal(url, '/api/project-library/unit-392/undo-stack');
+        if(options?.method !== 'PUT') return {ok:true, json:() => { reading.resolve(); return body.promise; }};
+        puts.push(JSON.parse(options.body));
+        return {ok:true};
+    };
+    const restoring = h.ctx.restorePersistedUndoStack();
+    await reading.promise;
+    for(const x of [45, 50]){
+        h.ctx.pushUndo(); h.node().x = x; h.ctx.finalizePendingCanvasUndo();
+    }
+    const local = JSON.parse(stacks(h)).undo;
+    h.harness.advanceTimers();
+    const preRestoreWrites = puts.length;
+    body.resolve(saved); await restoring;
+    h.harness.advanceTimers();
+    const merged = {undo:[...saved.undo.slice(1), ...local], redo:[]};
+    assert.equal(preRestoreWrites, 0, 'debounce must not overwrite the server with only the local tail');
+    assert.deepEqual(JSON.parse(stacks(h)), merged, 'local tail is newest, prior redo is cleared, only oldest entry is trimmed');
+    assert.deepEqual(puts, [merged], 'the first PUT contains the complete capped stack');
+    for(const x of [45, ...Array.from({length:39}, (_, i) => 40 - i)]){
+        await h.ctx.performUndo();
+        assert.equal(h.node().x, x);
+    }
+    assert.equal(evaluate(h.ctx, 'undoStack.length'), 0);
+});
+
 test('#605: a pending, abandoned, or failed read cannot authorize an empty stack write', async () => {
     for(const outcome of ['abandoned', 'failed', 'malformed']){
         const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
@@ -306,9 +346,7 @@ test('#605: a pending, abandoned, or failed read cannot authorize an empty stack
         const restore = h.ctx.restorePersistedUndoStack();
         await h.ctx.persistUndoStackNow('unit-392');
         assert.deepEqual(puts, [], 'an in-flight GET does not give the empty stack authority');
-        if(outcome === 'abandoned'){
-            h.ctx.capturePendingUndo(); h.ctx.discardPendingUndo();
-        }
+        if(outcome === 'abandoned') evaluate(h.ctx, "canvas.id = 'other-canvas'");
         response.resolve(outcome === 'failed' ? {ok:false, status:500} : {ok:true, json:async () => outcome === 'malformed'
             ? {undo:[]} : {undo:[{nodes:[{id:'old'}]}], redo:[]}});
         await restore;
@@ -363,25 +401,61 @@ test('a valid empty-history startup loads, but an active capture blocks history 
     assert.equal(requests, 1); assert.equal(evaluate(h.ctx, 'undoStack.length'), 1);
 });
 
-test('delayed persisted history cannot overwrite local history, a cancelled action, or a switched project', async () => {
-    for(const change of ['local history', 'cancelled capture', 'project switch']){
+test('#605: a cancelled capture preserves the saved stack without persisting it again', async () => {
+    const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
+    const response = deferred();
+    const old = fromContext(h.ctx.snapshotForUndo()); delete old.actionDeltaVersion;
+    const saved = {undo:[old], redo:[old]};
+    const puts = [];
+    h.ctx.fetch = (url, options) => {
+        if(options?.method !== 'PUT') return response.promise;
+        puts.push(JSON.parse(options.body));
+        return Promise.resolve({ok:true});
+    };
+    const restoring = h.ctx.restorePersistedUndoStack();
+    h.ctx.capturePendingUndo(); h.ctx.discardPendingUndo();
+    response.resolve({ok:true, json:async () => saved});
+    await restoring;
+    h.harness.advanceTimers();
+    assert.deepEqual(JSON.parse(stacks(h)), saved);
+    assert.deepEqual(puts, []);
+});
+
+test('delayed persisted history cannot overwrite a switched project or canvas', async () => {
+    for(const field of ['project_id', 'id']){
         const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
         const response = deferred();
-        const old = fromContext(h.ctx.snapshotForUndo());
-        delete old.actionDeltaVersion;
+        const old = fromContext(h.ctx.snapshotForUndo()); delete old.actionDeltaVersion;
         old.nodes[0].text = 'old persisted step';
         h.ctx.fetch = () => response.promise;
         const restoring = h.ctx.restorePersistedUndoStack();
-        if(change === 'local history'){
-            h.ctx.pushUndo(); h.node().text = 'local action'; h.ctx.finalizePendingCanvasUndo();
-        } else if(change === 'cancelled capture'){
-            h.ctx.capturePendingUndo(); h.ctx.discardPendingUndo();
-        } else {
-            evaluate(h.ctx, `canvas.project_id = 'other-project'; canvas.id = 'other-canvas';`);
-        }
+        evaluate(h.ctx, `canvas.${field} = 'other';`);
+        h.ctx.pushUndo(); h.node().text = 'different view action'; h.ctx.finalizePendingCanvasUndo();
         const before = stacks(h);
         response.resolve({ok:true, json:async () => ({undo:[old], redo:[]})});
         await restoring;
-        assert.equal(stacks(h), before, change+' rejects the stale GET instead of importing old steps');
+        assert.equal(stacks(h), before, field+' mismatch rejects the old view response');
+        assert.equal(h.node().text, 'different view action');
     }
+});
+
+test('#605: failed restore keeps the local tail unwritten until a retry reads the saved stack', async () => {
+    const h = editor([{id:'p', type:'smart-prompt', text:'before'}]);
+    const old = fromContext(h.ctx.snapshotForUndo()); delete old.actionDeltaVersion;
+    const recovered = deferred(), written = deferred();
+    const methods = [];
+    h.ctx.fetch = async (url, options) => {
+        methods.push(options?.method || 'GET');
+        if(options?.method === 'PUT') { written.resolve(JSON.parse(options.body)); return {ok:true}; }
+        return methods.length === 1 ? {ok:false, status:503} : recovered.promise;
+    };
+    await h.ctx.restorePersistedUndoStack();
+    h.ctx.pushUndo(); h.node().text = 'local'; h.ctx.finalizePendingCanvasUndo();
+    h.harness.advanceTimers();
+    assert.deepEqual(methods, ['GET', 'GET']);
+    assert.equal(evaluate(h.ctx, 'undoStack.length'), 1);
+    recovered.resolve({ok:true, json:async () => ({undo:[old], redo:[]})});
+    assert.deepEqual(await written.promise, JSON.parse(stacks(h)));
+    assert.deepEqual(methods, ['GET', 'GET', 'PUT']);
+    assert.equal(evaluate(h.ctx, 'undoStack.length'), 2);
 });

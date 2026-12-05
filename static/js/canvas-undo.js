@@ -13,9 +13,6 @@ const redoStack = [];
 let undoSuppressed = false;
 let pendingUndoSnapshot = null;
 let undoHistoryEpoch = 0;
-// #605: in-flight Undo still observes a provisional action, but restoring the
-// whole history only loses ownership to an actual history edit or open capture.
-let undoRestoreEpoch = 0;
 const pendingUndoRemoteBaselines = new WeakMap(); // runtime-only receipt deduplication
 let redoPushing = false;
 let pendingAgentHostSettingsUndo = null; // one settings history transaction, never a canvas save
@@ -225,7 +222,6 @@ function finalizePendingCanvasUndo({afterRemote=false, materializedMedia=null}={
 
 function capturePendingUndo(){
     undoHistoryEpoch += 1;
-    undoRestoreEpoch += 1;
     finalizePendingCanvasUndo();
     pendingUndoSnapshot = snapshotForUndo();
 }
@@ -243,10 +239,7 @@ function commitPendingUndo(){
 }
 
 function discardPendingUndo(){
-    if(pendingUndoSnapshot){
-        undoHistoryEpoch += 1;
-        undoRestoreEpoch += 1;
-    }
+    if(pendingUndoSnapshot) undoHistoryEpoch += 1;
     pendingUndoSnapshot = null;
 }
 
@@ -811,11 +804,15 @@ function removeProjectOriginalUndoTokens(assetId, deletionId, projectId){
     if(removed) scheduleUndoStackPersist();
 }
 
-// #251, ADR 0021: this is project-scoped session history, not the #257 version tree.
+// #251, ADR 0021: project canvas history lives in the ops.db undo_snapshots
+// tenant, not the #257 version tree. Classic canvases have no project scope.
+// The backend trims to the same 40 entries as UNDO_LIMIT. Restored snapshots
+// still use performUndo/performRedo and their dangling-media guards (#62, #146).
 const UNDO_PERSIST_DELAY_MS = 1500;
 let undoPersistTimer = null;
 let undoPendingWrite = null;
 let undoStackAuthority = null;
+let undoStackRestore = null;
 
 function undoStackProjectId(owner=canvas){
     return owner?.project_id || owner?.project || '';
@@ -834,7 +831,6 @@ function isCurrentUndoStackView(view){
 
 function scheduleUndoStackPersist({provisional=false}={}){
     undoHistoryEpoch += 1;
-    if(!provisional) undoRestoreEpoch += 1;
     const view = undoStackView();
     if(!view) return;
     if(!provisional) undoPendingWrite = view;
@@ -853,8 +849,14 @@ async function persistUndoStackNow(projectId, {onlyIfDirty=false}={}){
         // make a clean stack writable or invalidate the same-view restore.
         finalizePendingCanvasUndo();
         if(onlyIfDirty && !isCurrentUndoStackView(undoPendingWrite)) return;
+        // #605: even a nonempty local tail must not replace unread history.
+        // After a read failure, a later dirty write can retry the read first.
+        if(isCurrentUndoStackView(undoStackRestore?.view)){
+            if(!undoStackRestore.pending && isCurrentUndoStackView(undoPendingWrite)) void readPersistedUndoStack(view);
+            return;
+        }
         undoPendingWrite = null;
-        // #605: an empty startup stack is not permission to delete saved history.
+        // An empty startup stack is not permission to delete saved history.
         if(!undoStack.length && !redoStack.length && !isCurrentUndoStackView(undoStackAuthority)) return;
         const payload = {
             undo: JSON.parse(JSON.stringify(undoStack)),
@@ -866,8 +868,7 @@ async function persistUndoStackNow(projectId, {onlyIfDirty=false}={}){
             body: JSON.stringify(payload),
         });
         if(!res.ok) console.warn('[canvas-undo] undo-stack 持久化失败', res.status);
-        // A confirmed full write owns the server contents it just replaced,
-        // even if this view never finished restoring the previous history.
+        // A confirmed nonempty write establishes authority for a later clear.
         else if((payload.undo.length || payload.redo.length) && isCurrentUndoStackView(view)) undoStackAuthority = view;
     } catch(err) {
         // #348: 后台持久化（防抖触发）；失败时本次会话内撤销仍可用，下次变更会再试。
@@ -878,26 +879,42 @@ async function persistUndoStackNow(projectId, {onlyIfDirty=false}={}){
 async function restorePersistedUndoStack(){
     const view = undoStackView();
     if(!view || undoStack.length || redoStack.length || pendingUndoSnapshot) return;
+    if(undoStackRestore?.pending && isCurrentUndoStackView(undoStackRestore.view)) return;
+    await readPersistedUndoStack(view);
+}
+
+async function readPersistedUndoStack(view){
     undoStackAuthority = null;
-    const epoch = undoRestoreEpoch;
-    const stillCurrent = () => isCurrentUndoStackView(view) && undoRestoreEpoch === epoch
-        && !pendingUndoSnapshot && !undoStack.length && !redoStack.length;
+    const restore = {view, pending:true};
+    undoStackRestore = restore;
+    const stillCurrent = () => undoStackRestore === restore && isCurrentUndoStackView(view);
     try {
         const res = await fetch(`/api/project-library/${encodeURIComponent(view.projectId)}/undo-stack`);
         if(!stillCurrent()) return;
-        if(!res.ok){
-            if(res.status === 404) undoStackAuthority = view;
-            syncUndoRedoButtons();
-            return;
-        }
-        const data = await res.json();
+        // A first-use 404 has no saved entries to reconcile.
+        if(!res.ok && res.status !== 404) return;
+        const data = res.ok ? await res.json() : {undo:[], redo:[]};
         if(!stillCurrent() || !Array.isArray(data?.undo) || !Array.isArray(data?.redo)) return;
+
+        finalizePendingCanvasUndo();
+        const localHistory = undoStack.length || redoStack.length;
+        const savedUndo = data.undo.filter(snap => snap && typeof snap === 'object');
+        const available = Math.max(0, UNDO_LIMIT - undoStack.length - redoStack.length);
+        // New edits supersede the saved redo branch, not the saved undo prefix.
+        // Redo created by explicitly undoing a new local step belongs to this view.
+        undoStack.unshift(...savedUndo.slice(Math.max(0, savedUndo.length - available)));
+        if(!localHistory) redoStack.push(...data.redo.filter(snap => snap && typeof snap === 'object'));
         undoStackAuthority = view;
-        data.undo.forEach(snap => { if(snap && typeof snap === 'object') undoStack.push(snap); });
-        data.redo.forEach(snap => { if(snap && typeof snap === 'object') redoStack.push(snap); });
+        undoStackRestore = null;
         syncUndoRedoButtons();
+        if(localHistory) void persistUndoStackNow(view.projectId, {onlyIfDirty:true});
     } catch(err) {
-        // #348: 恢复失败回落「刷新失忆」的旧行为，不影响画布可用（原注释保留）。
+        // #348: local Undo remains usable; never replace unread server history.
         console.warn('[canvas-undo] 恢复持久化 undo 栈失败', err && err.message);
+    } finally {
+        if(undoStackRestore === restore){
+            if(isCurrentUndoStackView(view)) restore.pending = false;
+            else undoStackRestore = null;
+        }
     }
 }
