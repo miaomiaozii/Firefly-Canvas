@@ -9131,6 +9131,7 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
     const isCurrent = () => canvasId === viewId && canvas?.id === documentId && smartProjectId() === projectId
         && !canvasProjectGone && !canvas?.versionRestoreRequiresReload && smartCanvasPendingState() === view;
     const confirmText = deleteMedia ? tr('canvas.deleteLogMediaConfirm') : tr('canvas.deleteLogConfirm');
+    // #347: 原生 confirm 换应用内对话框（deleteMedia 时连带删媒体文件；#594 的撤销只恢复生成记录，不恢复媒体）
     if(!(await window.ffDialog?.ask({
         title: tr('common.confirmTitle'),
         message: confirmText,
@@ -9161,8 +9162,11 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
             reset_referencing_nodes:deleteMedia,
             base_updated_at:Number(canvas.updated_at || 0)
         };
+        // #76 (C-3)：统一 helper——409 自动 rebase 到最新画布
         const result = await projectCanvasRequest(endpoint, {payload, isCurrent});
         if(!result.ok){
+            // #68: 409 = 画布版本冲突（revision 已被其他操作推进）——rebase 后停止本次删除，
+            // 不让过期状态继续连锁冲突。
             if(result.canvasSynced){
                 toast(result.message || tr('canvas.historyDeleteConflict'));
                 return;
