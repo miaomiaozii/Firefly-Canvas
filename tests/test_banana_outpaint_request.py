@@ -1,5 +1,4 @@
 import asyncio
-import importlib.util
 import sys
 import tempfile
 import unittest
@@ -11,40 +10,6 @@ from PIL import Image, ImageChops
 
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-SPEC = importlib.util.spec_from_file_location("infinite_canvas_main", ROOT / "main.py")
-APP = importlib.util.module_from_spec(SPEC)
-sys.modules["infinite_canvas_main"] = APP
-SPEC.loader.exec_module(APP)
-
-# The exec'd module must not linger in sys.modules nor leave FIREFLY_MAIN_MODULE
-# set: otherwise later `import main` (same process) would bind routers to this
-# stale module. Routers already captured their _app_main reference at exec time.
-for _m in ("infinite_canvas_main",):
-    sys.modules.pop(_m, None)
-    for _k in list(sys.modules):
-        if _k.startswith(_m + "."):
-            sys.modules.pop(_k, None)
-import os as _os
-_os.environ.pop("FIREFLY_MAIN_MODULE", None)
-# Routers resolve their main module once, at import time
-# (`_app_main = sys.modules.get(FIREFLY_MAIN_MODULE) or ...`). main.py imported the
-# routers while FIREFLY_MAIN_MODULE still pointed at APP, so all of them captured APP.
-# Popping APP from sys.modules does not undo those references: later tests in the same
-# process patch the *real* main's CANVAS_DIR/OUTPUT_DIR and then get 404 画布不存在,
-# because the router still reads the repo's real data/. Re-point them explicitly.
-import main as _real_main
-for _name, _module in list(sys.modules.items()):
-    if _name.startswith("app.routers.") and getattr(_module, "_app_main", None) is APP:
-        _module._app_main = _real_main
-# restore services binding to the real main module if it was already imported
-try:
-    import app.services as _services
-    _services._bind_main(sys.modules["main"])
-except KeyError:
-    pass
-
 
 class FakeResponse:
     status_code = 200
@@ -94,24 +59,15 @@ class BananaOutpaintRequestTests(unittest.TestCase):
     def test_extract_image_accepts_nested_signed_url_without_file_extension(self):
         signed_url = "https://cdn.example.invalid/generated/object?token=signed"
 
-        image = APP.extract_image({"data": {"images": [{"image_url": signed_url}]}})
+        image = self.app.extract_image({"data": {"images": [{"image_url": signed_url}]}})
 
         self.assertEqual(image, {"type": "url", "value": signed_url})
 
     def setUp(self):
-        try:
-            import app.services as _services
-            self._services = _services
-            self._services._bind_main(APP)
-        except Exception:
-            self._services = None
+        # Keep app initialization out of collection; use the canonical binding (#604).
+        import main
 
-    def tearDown(self):
-        if getattr(self, "_services", None) is not None:
-            try:
-                self._services._bind_main(sys.modules["main"])
-            except KeyError:
-                self._services._main_bound_module = None
+        self.app = main
 
     def test_openai_compatible_banana_edit_sends_supported_aspect_ratio(self):
         provider = {
@@ -125,13 +81,13 @@ class BananaOutpaintRequestTests(unittest.TestCase):
         }
         reference = [{"url": "/assets/input/source.png", "name": "source.png", "role": "source"}]
         with (
-            patch.object(APP, "get_api_provider", return_value=provider),
-            patch.object(APP, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
-            patch.object(APP, "output_file_from_url", return_value=str(__file__)),
-            patch.object(APP, "api_headers", return_value={}),
-            patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(self.app, "get_api_provider", return_value=provider),
+            patch.object(self.app, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
+            patch.object(self.app, "output_file_from_url", return_value=str(__file__)),
+            patch.object(self.app, "api_headers", return_value={}),
+            patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
         ):
-            asyncio.run(APP.generate_ai_image(
+            asyncio.run(self.app.generate_ai_image(
                 "Remove white area and fill the scene",
                 "3840x1648",
                 "high",
@@ -163,13 +119,13 @@ class BananaOutpaintRequestTests(unittest.TestCase):
             source.save(source_path, "PNG")
             reference = [{"url": "/assets/input/reference.png", "name": "reference.png", "role": "source"}]
             with (
-                patch.object(APP, "get_api_provider", return_value=provider),
-                patch.object(APP, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
-                patch.object(APP, "output_file_from_url", return_value=str(source_path)),
-                patch.object(APP, "api_headers", return_value={}),
-                patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+                patch.object(self.app, "get_api_provider", return_value=provider),
+                patch.object(self.app, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
+                patch.object(self.app, "output_file_from_url", return_value=str(source_path)),
+                patch.object(self.app, "api_headers", return_value={}),
+                patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
             ):
-                asyncio.run(APP.generate_ai_image(
+                asyncio.run(self.app.generate_ai_image(
                     "Turn the cat white",
                     "3840x1648",
                     "high",
@@ -207,13 +163,13 @@ class BananaOutpaintRequestTests(unittest.TestCase):
             source.save(source_path, "PNG")
             reference = [{"url": "/assets/input/reference.png", "name": "reference.png", "role": "source"}]
             with (
-                patch.object(APP, "get_api_provider", return_value=provider),
-                patch.object(APP, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
-                patch.object(APP, "output_file_from_url", return_value=str(source_path)),
-                patch.object(APP, "api_headers", return_value={}),
-                patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+                patch.object(self.app, "get_api_provider", return_value=provider),
+                patch.object(self.app, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
+                patch.object(self.app, "output_file_from_url", return_value=str(source_path)),
+                patch.object(self.app, "api_headers", return_value={}),
+                patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
             ):
-                asyncio.run(APP.generate_ai_image(
+                asyncio.run(self.app.generate_ai_image(
                     "Turn the cat white",
                     "3840x1648",
                     "high",
@@ -234,10 +190,10 @@ class BananaOutpaintRequestTests(unittest.TestCase):
         self.assertEqual(receive_updates[-1], {"bytes_done": 2, "bytes_total": 2})
 
     def test_every_outpaint_preset_maps_to_a_supported_gemini_ratio(self):
-        allowed = {item[2] for item in APP.GEMINI_IMAGE_ASPECT_RATIOS}
+        allowed = {item[2] for item in self.app.GEMINI_IMAGE_ASPECT_RATIOS}
         for preset in ("1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3", "21:9", "9:21"):
             with self.subTest(preset=preset):
-                self.assertIn(APP.gemini_supported_aspect_ratio(preset), allowed)
+                self.assertIn(self.app.gemini_supported_aspect_ratio(preset), allowed)
 
     def test_route_uses_base_banana_family_and_size_parameters(self):
         provider = {
@@ -254,24 +210,24 @@ class BananaOutpaintRequestTests(unittest.TestCase):
         )
         for requested, size, expected_model, expected_ratio, expected_image_size in cases:
             with self.subTest(requested=requested, size=size):
-                route = APP.route_openai_image_request(provider, requested, size)
+                route = self.app.route_openai_image_request(provider, requested, size)
                 self.assertEqual(route["model"], expected_model)
                 self.assertEqual(route["params"]["aspect_ratio"], expected_ratio)
                 self.assertEqual(route["params"]["image_size"], expected_image_size)
 
     def test_route_falls_back_to_base_when_resolution_alias_is_unavailable(self):
         provider = {"image_models": ["nano-banana-pro"]}
-        route = APP.route_openai_image_request(provider, "nano-banana-pro-2k", "4096x2304")
+        route = self.app.route_openai_image_request(provider, "nano-banana-pro-2k", "4096x2304")
         self.assertEqual(route["model"], "nano-banana-pro")
         self.assertEqual(route["params"]["image_size"], "4K")
 
     def test_openai_gateway_gemini_image_id_receives_image_parameters(self):
-        route = APP.route_openai_image_request({}, "gemini-3-pro-image-preview", "1536x1024")
+        route = self.app.route_openai_image_request({}, "gemini-3-pro-image-preview", "1536x1024")
         self.assertEqual(route["model"], "gemini-3-pro-image-preview")
         self.assertEqual(route["params"], {"aspect_ratio": "3:2", "image_size": "1K"})
 
     def test_unrelated_image_model_is_not_routed(self):
-        route = APP.route_openai_image_request({}, "flux-kontext-pro", "1536x1024")
+        route = self.app.route_openai_image_request({}, "flux-kontext-pro", "1536x1024")
         self.assertEqual(route["model"], "flux-kontext-pro")
         self.assertEqual(route["params"], {})
 
@@ -287,12 +243,12 @@ class BananaOutpaintRequestTests(unittest.TestCase):
             "image_models": ["nano-banana-2", "nano-banana-2-2k", "nano-banana-2-4k"],
         }
         with (
-            patch.object(APP, "get_api_provider", return_value=provider),
-            patch.object(APP, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
-            patch.object(APP, "api_headers", return_value={}),
-            patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(self.app, "get_api_provider", return_value=provider),
+            patch.object(self.app, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
+            patch.object(self.app, "api_headers", return_value={}),
+            patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
         ):
-            asyncio.run(APP.generate_ai_image(
+            asyncio.run(self.app.generate_ai_image(
                 "A panoramic orchard",
                 "4096x2304",
                 "high",
@@ -316,11 +272,11 @@ class BananaOutpaintRequestTests(unittest.TestCase):
             "image_models": ["nano-banana-pro", "nano-banana-pro-2k", "nano-banana-pro-4k"],
         }
         with (
-            patch.object(APP, "get_api_provider_exact", return_value=provider),
-            patch.object(APP, "api_headers", return_value={}),
-            patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(self.app, "get_api_provider_exact", return_value=provider),
+            patch.object(self.app, "api_headers", return_value={}),
+            patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
         ):
-            asyncio.run(APP.generate_ai_image(
+            asyncio.run(self.app.generate_ai_image(
                 "A panoramic orchard", "3840x1648", "high", "nano-banana-pro-4k", [], "custom-api",
                 preserve_model=True,
                 image_parameters={"width": 3840, "height": 1648, "aspect_ratio": "21:9", "resolution": "4k", "media_type": "image"},
@@ -342,11 +298,11 @@ class BananaOutpaintRequestTests(unittest.TestCase):
             "model_protocols": {}, "image_models": ["gemini-3.1-flash-image-preview"],
         }
         with (
-            patch.object(APP, "get_api_provider_exact", return_value=provider),
-            patch.object(APP, "api_headers", return_value={}),
-            patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(self.app, "get_api_provider_exact", return_value=provider),
+            patch.object(self.app, "api_headers", return_value={}),
+            patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
         ):
-            asyncio.run(APP.generate_ai_image(
+            asyncio.run(self.app.generate_ai_image(
                 "生成一只白猫", "3840x1648", "high", "gemini-3.1-flash-image-preview", [],
                 "provider-ms5fzxu7", preserve_model=True,
                 image_parameters={"width": 3840, "height": 1648, "aspect_ratio": "21:9", "resolution": "4k", "media_type": "image"},
@@ -383,12 +339,12 @@ class BananaOutpaintRequestTests(unittest.TestCase):
                 "/assets/input/second.png": str(second_path),
             }
             with (
-                patch.object(APP, "get_api_provider_exact", return_value=provider),
-                patch.object(APP, "output_file_from_url", side_effect=lambda url: paths[url]),
-                patch.object(APP, "api_headers", return_value={}),
-                patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+                patch.object(self.app, "get_api_provider_exact", return_value=provider),
+                patch.object(self.app, "output_file_from_url", side_effect=lambda url: paths[url]),
+                patch.object(self.app, "api_headers", return_value={}),
+                patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
             ):
-                asyncio.run(APP.generate_ai_image(
+                asyncio.run(self.app.generate_ai_image(
                     "精修途中的產品細節，高級感，商業攝影，白色背景。",
                     "4096x4096", "high", "gemini-3.1-flash-image-preview", references,
                     "provider-ms5fzxu7", preserve_model=True,
@@ -444,12 +400,12 @@ class BananaOutpaintRequestTests(unittest.TestCase):
                             "available_models": {"image_models": [model, *available]},
                         }
                         with (
-                            patch.object(APP, "get_api_provider_exact", return_value=provider),
-                            patch.object(APP, "output_file_from_url", return_value=str(image_path)),
-                            patch.object(APP, "api_headers", return_value={}),
-                            patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+                            patch.object(self.app, "get_api_provider_exact", return_value=provider),
+                            patch.object(self.app, "output_file_from_url", return_value=str(image_path)),
+                            patch.object(self.app, "api_headers", return_value={}),
+                            patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
                         ):
-                            asyncio.run(APP.generate_ai_image(
+                            asyncio.run(self.app.generate_ai_image(
                                 "Keep the selected product details", f"{pixels}x{pixels}", "high", model,
                                 [{"url": "/assets/input/reference.png", "name": "reference.png", "role": "source"}],
                                 "comfly", preserve_model=True,
@@ -475,12 +431,12 @@ class BananaOutpaintRequestTests(unittest.TestCase):
             "available_models": {"image_models": ["nano-banana-pro", "nano-banana-pro-4k"]},
         }
         with (
-            patch.object(APP, "get_api_provider", return_value=provider),
-            patch.object(APP, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
-            patch.object(APP, "api_headers", return_value={}),
-            patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(self.app, "get_api_provider", return_value=provider),
+            patch.object(self.app, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
+            patch.object(self.app, "api_headers", return_value={}),
+            patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
         ):
-            asyncio.run(APP.generate_ai_image(
+            asyncio.run(self.app.generate_ai_image(
                 "A wide landscape", "3840x1648", "high", "nano-banana-pro", [], "comfly",
             ))
 
@@ -503,13 +459,13 @@ class BananaOutpaintRequestTests(unittest.TestCase):
         }
         reference = [{"url": "/assets/input/source.png", "name": "source.png", "role": "source"}]
         with (
-            patch.object(APP, "get_api_provider", return_value=provider),
-            patch.object(APP, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
-            patch.object(APP, "output_file_from_url", return_value=str(__file__)),
-            patch.object(APP, "api_headers", return_value={}),
-            patch.object(APP.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(self.app, "get_api_provider", return_value=provider),
+            patch.object(self.app, "get_api_provider_required", return_value=provider),  # #381：不保模型这条路现在走 required
+            patch.object(self.app, "output_file_from_url", return_value=str(__file__)),
+            patch.object(self.app, "api_headers", return_value={}),
+            patch.object(self.app.httpx, "AsyncClient", FakeAsyncClient),
         ):
-            asyncio.run(APP.generate_ai_image(
+            asyncio.run(self.app.generate_ai_image(
                 "Expand the image",
                 "1536x1024",
                 "high",
@@ -524,17 +480,7 @@ class BananaOutpaintRequestTests(unittest.TestCase):
 
 
 class MainModuleBindingIsolationTests(unittest.TestCase):
-    """红线回归：exec main.py 不能把 router 的 _app_main 留在假 main 上。
-
-    app/routers/*.py 在 import 时一次性取
-    `_app_main = sys.modules.get(FIREFLY_MAIN_MODULE) or sys.modules.get("main") or __main__`。
-    本模块把 main.py 以 infinite_canvas_main 这个名字 exec 出来，main.py 顺便 import 了
-    router，router 就绑在这个假 main 上。sys.modules 里把假 main 弹掉并不会撤销那个引用：
-    之后别的测试 patch 真 main 的 CANVAS_DIR / OUTPUT_DIR 全部失效——测试写临时目录，
-    router 读仓库真实 data/，表现为 404「画布不存在」。
-    门按实测耗时做 LPT 装箱，谁跟谁同片、谁排第一都会随耗时漂移变（20261021-210356
-    门红：banana 排到片首，同片 17 个红），所以不能指望分片顺序兼带屏蔽。
-    """
+    """红线回归：收集后 router 仍绑定真 main，不依赖快门分片顺序（#604）。"""
 
     def test_routers_stay_bound_to_the_real_main(self):
         import main as real_main
@@ -562,4 +508,8 @@ class MainModuleBindingIsolationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import tests  # Keep unittest's direct-entry path on the isolated test roots.
+
     unittest.main()
