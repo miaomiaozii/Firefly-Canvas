@@ -87,7 +87,7 @@ def fixture(tmp_path, monkeypatch, isolated_app):
     delays = []
     async def sleep(delay):
         delays.append(delay)
-    monkeypatch.setattr(rd.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(rd, 'retry_delay', sleep)
     yield SimpleNamespace(main=main, store=store, project=project, history=history, queue=queue, requests=requests,
                           monkeypatch=monkeypatch, delays=delays, tmp=tmp_path)
     store.close()
@@ -463,7 +463,8 @@ def test_deleted_history_never_resurrects(fixture):
     async def run():
         await checkpoint(f)
         f.store.delete_history_record(f.project, f.history['id'], base_revision=f.store.canvas(f.project)['revision'])
-        assert (await f.queue.resume(f.project, f.history['id']))['status'] == 'unavailable'
+        with pytest.raises(FileNotFoundError):
+            await f.queue.resume(f.project, f.history['id'])
         assert not f.store.canvas(f.project)['history']
     asyncio.run(run())
 

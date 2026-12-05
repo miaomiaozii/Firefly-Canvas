@@ -8,7 +8,11 @@ import json
 import logging
 import math
 import re
+import shutil
+from asyncio import sleep as retry_delay
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
+from weakref import WeakValueDictionary
 import threading
 import time
 import urllib.parse
@@ -105,87 +109,336 @@ def result_metadata(candidate, raw, received_at):
             'expected_bytes': expected, 'etag': '', 'sha256': str(metadata.get('sha256') or '').lower()}
 
 
-async def stream_result(url, path, state, save, *, client_factory=None, resolve=None):
-    """Only append a verified byte range of the same strong-ETag representation."""
+class _AsyncLimit:
+    # Project generation runs on several event loops; host admission cannot be loop-local.
+    def __init__(self, count):
+        self.slots = threading.BoundedSemaphore(count)
+
+    async def __aenter__(self):
+        while not self.slots.acquire(blocking=False):
+            await asyncio.sleep(0.015)
+
+    async def __aexit__(self, *_args):
+        self.slots.release()
+
+
+_HOST_LIMITS = WeakValueDictionary()
+_HOST_GUARD = threading.Lock()
+_RANGE_FLOOR = 4 * 1024 * 1024
+_STALL_BYTES = 32 * 1024
+STALL_SECONDS = 15.0
+_READ_TIMEOUT = 90.0
+_REDIRECTS = {301, 302, 303, 307, 308}
+
+
+class _InvalidSegment(ProjectStoreError):
+    pass
+
+
+class _StalledRead(Exception):
+    pass
+
+
+def _strong_etag(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', value))
+
+
+@asynccontextmanager
+async def _stream_original(client, url, resolve, range_headers, before_request):
+    current = url
+    for redirects in range(6):
+        target, headers, extensions = await resolve(current)
+        host = urllib.parse.urlsplit(current).hostname or ''
+        with _HOST_GUARD:
+            limit = _HOST_LIMITS.get(host)
+            if limit is None:
+                limit = _HOST_LIMITS[host] = _AsyncLimit(6)
+        async with limit, AsyncExitStack() as stack:
+            if before_request is not None:
+                before_request()
+            request = client.stream('GET', target, headers={**headers, 'Accept-Encoding': 'identity', **range_headers},
+                                    extensions=extensions)
+            # Waiting for a host slot is not an on-wire stall. A verified range may reconnect even before headers.
+            try:
+                async with asyncio.timeout(STALL_SECONDS if range_headers else None):
+                    response = await stack.enter_async_context(request)
+            except TimeoutError:
+                raise _StalledRead from None
+            if response.status_code not in _REDIRECTS:
+                if response.status_code in {403, 404}:
+                    raise ResultLinkExpired(EXPIRED)
+                yield response
+                return
+            location = response.headers.get('location')
+            if not location or redirects == 5:
+                raise ProjectStoreError('结果链接重定向过多')
+            current = urllib.parse.urljoin(current, location)
+
+
+def _content_length(response):
+    value = response.headers.get('content-length')
+    if value is not None and not re.fullmatch(r'[0-9]+', value):
+        raise ProjectStoreError('结果长度声明无效')
+    return int(value) if value is not None else None
+
+
+def _segment_layout(total):
+    return [(i * total // 4, (i + 1) * total // 4 - 1) for i in range(4)]
+
+
+def _segment_path(path, index):
+    part = path.with_name(f'{path.name}.segment-{index}')
+    if part.is_symlink():
+        raise ProjectStoreError('结果分段文件无效')
+    return part
+
+
+def _clear_segments(path, state):
+    for index in range(4):
+        _segment_path(path, index).unlink(missing_ok=True)
+    state.pop('segments', None)
+    state.pop('assembled', None)
+
+
+class _ReadWindow:
+    def __init__(self):
+        self.last_progress = asyncio.get_running_loop().time()
+
+    def reconnect(self):
+        if asyncio.get_running_loop().time() - self.last_progress >= _READ_TIMEOUT:
+            raise httpx.ReadTimeout('结果连接未在读取期限内恢复')
+
+    async def consume(self, response, path, offset, goal, progress, *, resumable):
+        loop = asyncio.get_running_loop()
+        chunks = response.aiter_bytes().__aiter__()
+        added = window_bytes = 0
+        window_end = loop.time() + STALL_SECONDS
+        with path.open('ab' if offset else 'wb', buffering=0) as handle:
+            while True:
+                try:
+                    if resumable:
+                        async with asyncio.timeout_at(window_end):
+                            chunk = await anext(chunks)
+                    else:
+                        chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    raise _StalledRead from None
+                added += len(chunk)
+                window_bytes += len(chunk)
+                if offset + added > goal:
+                    raise ProjectStoreError('结果长度超过声明或 1GB 限制')
+                handle.write(chunk)
+                progress()
+                if window_bytes >= _STALL_BYTES:
+                    self.last_progress = loop.time()
+                    window_end = self.last_progress + STALL_SECONDS
+                    window_bytes = 0
+        return added
+
+
+async def _read_segment(client, url, resolve, part, start, end, total, etag, progress, before_request):
+    window = _ReadWindow()
+    length = end - start + 1
+    while True:
+        count = part.stat().st_size if part.exists() else 0
+        if count == length:
+            return None
+        if count > length:
+            raise _InvalidSegment('结果分段长度不匹配')
+        low = start + count
+        headers = {'Range': f'bytes={low}-{end}', 'If-Range': etag}
+        try:
+            async with _stream_original(client, url, resolve, headers, before_request) as response:
+                if response.status_code not in {200, 206, 412, 416}:
+                    response.raise_for_status()
+                try:
+                    declared = _content_length(response)
+                except ProjectStoreError as exc:
+                    raise _InvalidSegment('结果分段长度声明无效') from exc
+                if (response.status_code != 206 or response.headers.get('etag') != etag
+                        or response.headers.get('content-encoding', 'identity').lower() != 'identity'
+                        or response.headers.get('content-range') != f'bytes {low}-{end}/{total}'
+                        or (declared is not None and declared != end - low + 1)):
+                    raise _InvalidSegment('结果分段校验失败')
+                added = await window.consume(response, part, count, length, progress, resumable=True)
+                if count + added != length:
+                    raise ProjectStoreError('结果下载不完整')
+                return response
+        except _StalledRead:
+            progress()
+            window.reconnect()
+
+
+def _join_segments(path, parts, total):
+    temporary = path.with_name(f'{path.name}.joining')
+    try:
+        if temporary.is_symlink():
+            raise ProjectStoreError('结果分段文件无效')
+        with temporary.open('wb') as target:
+            for part in parts:
+                with part.open('rb') as source:
+                    shutil.copyfileobj(source, target, length=1024 * 1024)
+        if temporary.stat().st_size != total:
+            raise ProjectStoreError('结果下载不完整')
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _download_progress(state, size_on_disk, save, total):
+    last_saved = time.monotonic()
+    # Disk offsets resume the transfer. Keep progress snapshots bounded even
+    # when segments wait for the shared host limit or an origin sends slowly.
+    step = (total + 31) // 32 if total else 1
+
+    def progress():
+        nonlocal last_saved
+        now = time.monotonic()
+        if now - last_saved >= 0.5:
+            downloaded = size_on_disk()
+            if downloaded >= state.get('downloaded_bytes', 0) + step:
+                last_saved = now
+                state['downloaded_bytes'] = downloaded
+                save()
+
+    return progress
+
+
+async def _read_segments(client, url, resolve, path, state, save, before_request):
+    total, etag = state['total_bytes'], state['etag']
+    parts = [_segment_path(path, i) for i in range(4)]
+    progress = _download_progress(state, lambda: sum(p.stat().st_size for p in parts if p.exists()), save, total)
+
+    tasks = [asyncio.create_task(_read_segment(client, url, resolve, path, start, end, total, etag, progress, before_request))
+             for path, (start, end) in zip(parts, _segment_layout(total))]
+    try:
+        responses = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    # The completed parts remain restartable until the assembled file replaces its path atomically.
+    from app.services.agent_ops_async import run_blocking_to_completion
+    await run_blocking_to_completion(_join_segments, path, parts, total)
+    _clear_segments(path, state)
+    state.update(downloaded_bytes=total, assembled=True)
+    save()
+    return next((response for response in responses if response is not None), None)
+
+
+async def stream_result(url, path, state, save, *, client_factory=None, resolve=None, before_request=None):
+    """Resume only the same strong-ETag representation, never append unproved bytes."""
     from app.services.image_transport import create_image_transport_client
     if resolve is None:
         from app.core import ensure_public_generation_target
         resolve = ensure_public_generation_target
-    offset = path.stat().st_size if path.exists() else 0
-    etag = state.get('etag', '')
-    resumable = offset and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag) and state.get('encoding', 'identity') == 'identity'
+    window = _ReadWindow()
+    allow_segments = True
+    ready = None
     async with create_image_transport_client(client_factory=client_factory, phase_tag='download',
-                              timeout=httpx.Timeout(connect=20, read=90, write=60, pool=20),
+                              timeout=httpx.Timeout(connect=20, read=_READ_TIMEOUT, write=60, pool=20),
+                              limits=httpx.Limits(max_keepalive_connections=0),
                               follow_redirects=False, trust_env=False) as client:
-        current = url
-        for redirects in range(6):
-            target, headers, extensions = await resolve(current)
-            headers = {**headers, 'Accept-Encoding': 'identity'}
-            if resumable:
-                headers.update({'Range': f'bytes={offset}-', 'If-Range': etag})
-            async with client.stream('GET', target, headers=headers, extensions=extensions) as response:
-                if response.status_code in {301, 302, 303, 307, 308}:
-                    location = response.headers.get('location')
-                    if not location or redirects == 5:
-                        raise ProjectStoreError('结果链接重定向过多')
-                    current = urllib.parse.urljoin(current, location)
+        while True:
+            offset = path.stat().st_size if path.exists() else 0
+            etag = state.get('etag', '')
+            total = state.get('total_bytes')
+            if state.get('assembled') and offset and offset == total:
+                break
+            manifest = state.get('segments')
+            if manifest:
+                try:
+                    if (manifest != 'v1' or type(total) is not int or not _RANGE_FLOOR <= total <= MAX_BYTES
+                            or not _strong_etag(etag) or state.get('expected_bytes') not in (None, total)):
+                        raise _InvalidSegment('结果分段收据无效')
+                    if offset == total:
+                        # Interrupted after atomic assembly, before retiring the manifest.
+                        _clear_segments(path, state)
+                        state.update(downloaded_bytes=total, assembled=True)
+                        save()
+                    else:
+                        ready = await _read_segments(client, url, resolve, path, state, save, before_request)
+                    break
+                except _InvalidSegment:
+                    _clear_segments(path, state)
+                    path.unlink(missing_ok=True)
+                    state.update(etag='', encoding='identity', total_bytes=None, downloaded_bytes=0)
+                    save()
+                    allow_segments = False
                     continue
-                if response.status_code in {403, 404}:
-                    raise ResultLinkExpired(EXPIRED)
-                if response.status_code == 416:
-                    path.unlink(missing_ok=True)
-                    state['etag'] = ''
-                    save()
-                    raise ProjectStoreError('结果续传范围已失效')
-                response.raise_for_status()
-                encoding = response.headers.get('content-encoding', 'identity').lower()
-                length = response.headers.get('content-length')
-                if length is not None and not length.isdigit():
-                    raise ProjectStoreError('结果长度声明无效')
-                declared = int(length) if length is not None else None
-                total = None
-                if response.status_code == 206:
-                    match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('content-range', ''))
-                    if not resumable or not match or encoding != 'identity' or response.headers.get('etag') != etag:
+            resumable = bool(offset and _strong_etag(etag) and state.get('encoding', 'identity') == 'identity')
+            headers = {'Range': f'bytes={offset}-', 'If-Range': etag} if resumable else {}
+            try:
+                async with _stream_original(client, url, resolve, headers, before_request) as response:
+                    if response.status_code == 416 and resumable:
                         path.unlink(missing_ok=True)
-                        state.update(etag='', encoding='identity')
+                        state.update(etag='', downloaded_bytes=0)
                         save()
-                        raise ProjectStoreError('结果续传校验失败')
-                    start, end, total = map(int, match.groups())
-                    if (start != offset or end < start or end != total - 1
-                            or (state.get('total_bytes') is not None and total != state['total_bytes'])
-                            or (declared is not None and declared != end - start + 1)):
-                        path.unlink(missing_ok=True)
-                        raise ProjectStoreError('结果续传范围不匹配')
-                    mode = 'ab'
-                elif response.status_code == 200:
-                    # An ignored Range is a full replacement, never an append.
-                    offset = 0
-                    mode = 'wb'
-                    total = declared if encoding == 'identity' else None
-                else:
-                    raise ProjectStoreError('结果下载响应状态无效')
-                raw_count = decoded_count = 0
-                # num_bytes_downloaded is wire/compressed bytes; aiter_bytes yields decoded bytes.
-                with path.open(mode) as handle:
-                    state.update(etag=response.headers.get('etag', ''), encoding=encoding, total_bytes=total)
+                        raise ProjectStoreError('结果续传范围已失效')
+                    response.raise_for_status()
+                    encoding = response.headers.get('content-encoding', 'identity').lower()
+                    declared = _content_length(response)
+                    new_etag = response.headers.get('etag', '')
+                    if response.status_code == 206:
+                        match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)',
+                                             response.headers.get('content-range', ''))
+                        if not resumable or not match or encoding != 'identity' or new_etag != etag:
+                            path.unlink(missing_ok=True)
+                            state.update(etag='', encoding='identity', downloaded_bytes=0)
+                            save()
+                            raise ProjectStoreError('结果续传校验失败')
+                        start, end, new_total = map(int, match.groups())
+                        if (start != offset or end < start or end != new_total - 1
+                                or (total is not None and new_total != total)
+                                or (declared is not None and declared != end - start + 1)):
+                            path.unlink(missing_ok=True)
+                            raise ProjectStoreError('结果续传范围不匹配')
+                    elif response.status_code == 200:
+                        # An ignored Range is a full replacement, never an append.
+                        was_resuming = resumable
+                        offset = 0
+                        new_total = declared if encoding == 'identity' else None
+                        accept_ranges = response.headers.get('accept-ranges', '').strip().lower() == 'bytes'
+                        if (allow_segments and not was_resuming and accept_ranges and _strong_etag(new_etag)
+                                and new_total is not None and _RANGE_FLOOR <= new_total <= MAX_BYTES
+                                and state.get('expected_bytes') in (None, new_total)):
+                            _clear_segments(path, state)
+                            path.unlink(missing_ok=True)
+                            state.update(etag=new_etag, encoding='identity', total_bytes=new_total,
+                                         downloaded_bytes=0, segments='v1')
+                            save()
+                            continue
+                    else:
+                        raise ProjectStoreError('结果下载响应状态无效')
+                    if ((new_total is not None and new_total > MAX_BYTES)
+                            or (declared is not None and declared > MAX_BYTES)):
+                        raise ProjectStoreError('在线模型返回的图片超过 1GB 限制')
+                    if offset == 0:
+                        # Commit the new representation only after truncating any old partial.
+                        path.write_bytes(b'')
+                    state.update(etag=new_etag, encoding=encoding, total_bytes=new_total, downloaded_bytes=offset)
                     save()
-                    async for chunk in response.aiter_bytes(64 * 1024):
-                        decoded_count += len(chunk)
-                        if offset + decoded_count > MAX_BYTES:
-                            raise ProjectStoreError('在线模型返回的图片超过 1GB 限制')
-                        handle.write(chunk)
-                        state['downloaded_bytes'] = offset + decoded_count
+                    progress = _download_progress(state, lambda: path.stat().st_size, save, new_total)
+
+                    try:
+                        added = await window.consume(response, path, offset, new_total or MAX_BYTES, progress,
+                            resumable=_strong_etag(new_etag) and encoding == 'identity')
+                    finally:
+                        state['downloaded_bytes'] = path.stat().st_size
                         save()
-                    raw_count = response.num_bytes_downloaded
-                size = path.stat().st_size
-                if (declared is not None and raw_count != declared) or (total is not None and size != total):
-                    raise ProjectStoreError('结果下载不完整')
-                if state.get('expected_bytes') is not None and size != state['expected_bytes']:
-                    path.unlink(missing_ok=True)
-                    raise ProjectStoreError('结果大小与预期不符')
-                return response
-    raise ProjectStoreError('结果链接重定向过多')
+                    if ((declared is not None and response.num_bytes_downloaded != declared)
+                            or (new_total is not None and offset + added != new_total)):
+                        raise ProjectStoreError('结果下载不完整')
+                    ready = response
+                    break
+            except _StalledRead:
+                window.reconnect()
+    if state.get('expected_bytes') is not None and path.stat().st_size != state['expected_bytes']:
+        path.unlink(missing_ok=True)
+        raise ProjectStoreError('结果大小与预期不符')
+    return ready
 
 
 class _AsyncClaim:
@@ -195,7 +448,7 @@ class _AsyncClaim:
 
     async def __aenter__(self):
         while not self.lock.acquire(blocking=False):
-            await asyncio.to_thread(time.sleep, 0.02)
+            await asyncio.sleep(0.02)
         return self
 
     async def __aexit__(self, *_args):
@@ -206,10 +459,11 @@ class ResultDownloads:
     def __init__(self, root, app):
         self.root = Path(root)
         self.app = app
-        self.guard = threading.RLock()
-        self.locks = {}
-        self.workers = set()
-        self.resume_locks = {}
+        self.guard = app.FIREFLY_PROJECT_STORE.result_download_io
+        self.locks = WeakValueDictionary()
+        self.history_writes = WeakValueDictionary()
+        self.history_limits = WeakValueDictionary()
+        self.resume_locks = WeakValueDictionary()
         self.store = app.FIREFLY_PROJECT_STORE
         self.closing = False
         self.active = {}
@@ -263,6 +517,8 @@ class ResultDownloads:
                     if project_id is not None else next(self._paths(history_id), None))
             if path is None or not path.exists():
                 raise FileNotFoundError(history_id)
+            if self.store.image_result_download_retirement_path(path.parent.parent.name, history_id).exists():
+                raise FileNotFoundError(history_id)
             return json.loads(path.read_text(encoding='utf-8'))
 
     def save(self, queue):
@@ -270,12 +526,46 @@ class ResultDownloads:
             path = self.app.FIREFLY_PROJECT_STORE.image_result_download_queue_path(queue['project_id'], queue['history_id'])
             write_json_atomic(path, queue, keep_backup=False)
 
+    def _live_queue(self, history_id, project_id, generation):
+        latest = self.load(history_id, project_id)
+        if generation is not None and latest['generation'] != generation:
+            raise InvalidMutation('原生成记录已失效')
+        return latest
+
+    def _save_live(self, queue):
+        with self.guard:
+            latest = self._live_queue(queue['history_id'], queue['project_id'], queue['generation'])
+            # Failure reports must not overwrite a sibling's in-flight checkpoint.
+            items = {item['id']: item for item in latest['items']}
+            items.update({item['id']: item for item in queue['items'] if item['id'] not in items})
+            queue['items'] = sorted(items.values(), key=lambda item: item.get('index', 0))
+            self.save(queue)
+
+    def _save_item(self, queue, item):
+        # Each downloader owns one item; merging under the guard avoids replaying its stale siblings.
+        with self.guard:
+            latest = self._live_queue(queue['history_id'], queue['project_id'], queue['generation'])
+            for index, current in enumerate(latest['items']):
+                if current['id'] == item['id']:
+                    if not current.get('output') or item.get('output'):
+                        latest['items'][index] = copy.deepcopy(item)
+                        self.save(latest)
+                    return
+        raise InvalidMutation('原结果槽身份已失效')
+
+    def _claim(self, claims, key, new):
+        with self.guard:
+            value = claims.get(key)
+            if value is None:
+                value = claims[key] = new()
+            return value
+
     def find_task(self, project_id, task_id):
         if not self.root.exists():
             return None
         for path in self._paths():
             try:
-                queue = self.load(path.stem)
+                queue = self.load(path.stem, path.parent.parent.name)
             except FileNotFoundError:
                 # Completion can remove the sidecar after enumeration; do not hide corrupt queues.
                 continue
@@ -378,14 +668,14 @@ class ResultDownloads:
 
     @staticmethod
     def select(queue, item_ids):
-        if item_ids is None:
-            return [i['id'] for i in queue['items'] if not i.get('output') and i.get('url')
-                    and i.get('status') != 'unavailable']
-        if (not isinstance(item_ids, list) or not item_ids or any(type(i) is not str for i in item_ids)
-                or len(set(item_ids)) != len(item_ids)
-                or not set(item_ids) <= {i['id'] for i in queue['items']}):
+        known = {i['id']: i for i in queue['items']}
+        if item_ids is not None and (not isinstance(item_ids, list) or not item_ids
+                or any(type(i) is not str for i in item_ids) or len(set(item_ids)) != len(item_ids)
+                or not set(item_ids) <= known.keys()):
             raise InvalidMutation('结果标识无效或不属于本次生成')
-        return [item_id for item_id in item_ids if next(i for i in queue['items'] if i['id'] == item_id).get('status') != 'unavailable']
+        return [item_id for item_id in (known if item_ids is None else item_ids)
+                if not known[item_id].get('output') and known[item_id].get('url')
+                and known[item_id].get('status') not in {'retired', 'unavailable'}]
 
     @staticmethod
     def generation_pending(queue, canvas):
@@ -417,7 +707,7 @@ class ResultDownloads:
     async def checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None,
                          soon_reference_edit=False):
         with self._worker():
-            async with self.locks.setdefault(history['id'], _AsyncClaim()):
+            async with self._claim(self.history_writes, (project_id, history['id']), _AsyncClaim):
                 return await self._checkpoint(project_id, history, candidates, raw, provider,
                                               mutate=mutate, candidate_index=candidate_index,
                                               soon_reference_edit=soon_reference_edit)
@@ -436,8 +726,12 @@ class ResultDownloads:
             raise InvalidMutation('原生成模型标识缺失')
         opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', project_id)
         with self.guard:
+            if self.store.image_result_download_retirement_path(project_id, history_id).exists():
+                raise InvalidMutation('原生成记录已删除')
             try:
-                queue = self.load(history_id)
+                queue = self.load(history_id, project_id)
+                if queue.get('restored'):
+                    raise InvalidMutation('请通过原生成记录取回结果')
             except FileNotFoundError:
                 if soon_reference_edit:
                     from app.services.providers import _soon_reference_edit_provider
@@ -491,15 +785,18 @@ class ResultDownloads:
         await self._mutate('flush', project_id)
         return ids
 
-    def remember_saved(self, history_id, output, item_id):
+    def remember_saved(self, history_id, output, item_id, *, project_id=None, generation=None):
         with self.guard:
-            queue = self.load(history_id)
+            queue = self._live_queue(history_id, project_id, generation)
+            if generation is None and queue.get('restored'):
+                raise InvalidMutation('原取回批次已失效')
             item = next((i for i in queue['items'] if i['id'] == item_id), None)
             if item is None:
                 raise InvalidMutation('原结果槽身份已失效')
             output.update(output_id=item['output_id'], output_order=item['index'])
-            item.update(output=copy.deepcopy(output), status='succeeded', error='')
-            self.save(queue)
+            if item.get('output') != output:
+                item.update(output=copy.deepcopy(output), status='succeeded', error='')
+                self.save(queue)
 
     async def _mutate(self, *args, **kwargs):
         return await settle_with_readable_history(self._owned_write, *args, **kwargs)
@@ -520,20 +817,36 @@ class ResultDownloads:
         # Cancellation must not let Store.close race a still-running retrieval write (#493).
         return await run_blocking_to_completion(write, *args, **kwargs)
 
-    async def archive(self, history_id, item_id, *, refresh=None, agent_recovery=False):
+    async def archive(self, history_id, item_id, *, refresh=None, agent_recovery=False,
+                      project_id=None, generation=None):
         with self._worker():
-            return await self._archive(history_id, item_id, refresh=refresh,
-                                       **({'agent_recovery': True} if agent_recovery else {}))
+            return await self._archive(history_id, item_id, refresh=refresh, agent_recovery=agent_recovery,
+                                       project_id=project_id, generation=generation)
 
-    async def _archive(self, history_id, item_id, *, refresh=None, agent_recovery=False):
+    async def _archive(self, history_id, item_id, *, refresh=None, agent_recovery=False,
+                       project_id=None, generation=None):
         scope = {'agent_recovery': True} if agent_recovery else {}
-        lock = self.locks.setdefault(history_id, _AsyncClaim())
-        async with lock:
-            queue = self.load(history_id)
+        owner = self._live_queue(history_id, project_id, generation)
+        if generation is None and owner.get('restored'):
+            raise InvalidMutation('原取回批次已失效')
+        key = (owner['project_id'], history_id)
+        item_lock = self._claim(self.locks, (*key, item_id), _AsyncClaim)
+        room = self._claim(self.history_limits, key, lambda: _AsyncLimit(4))
+        async with item_lock, room:
+            queue = self._live_queue(history_id, owner['project_id'], owner['generation'])
             await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'], **scope)
-            item = next(i for i in queue['items'] if i['id'] == item_id)
+            item = next((i for i in queue['items'] if i['id'] == item_id), None)
+            if item is None:
+                raise InvalidMutation('原结果槽身份已失效')
             if item.get('output'):
                 return item['output']
+
+            def save():
+                self._save_item(queue, item)
+
+            def verify_lease():
+                self._live_queue(history_id, queue['project_id'], queue['generation'])
+
             path = Path(await self._mutate('image_result_download_path', queue['project_id'], queue['node_id'],
                                           queue['task_id'], history_id, queue['generation'], item_id, **scope))
             from app.services.image_transport import _capture_image_transport, record_image_decode, _IMAGE_OBSERVATION_SINK
@@ -546,18 +859,17 @@ class ResultDownloads:
                         pass
                 item.setdefault('transport_metrics', []).append(record)
                 item['transport_metrics'] = item['transport_metrics'][-128:]
-                self.save(queue)
             for attempt in range(4):
                 await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'], **scope)
                 item.update(status='downloading' if attempt == 0 else 'retrying', error='')
-                self.save(queue)
+                save()
                 try:
                     if not item.get('expiry_estimated') and item['expires_at'] <= time.time():
                         raise ResultLinkExpired(EXPIRED)
                     token = _PRIVATE_DOWNLOAD.set(True)
                     try:
                         with _capture_image_transport(observe):
-                            response = await stream_result(item['url'], path, item, lambda: self.save(queue))
+                            response = await stream_result(item['url'], path, item, save, before_request=verify_lease)
                     finally:
                         _PRIVATE_DOWNLOAD.reset(token)
                     from app.core import validate_generated_image, generated_image_filename
@@ -572,8 +884,9 @@ class ResultDownloads:
                             raise ProjectStoreError('结果 SHA256 校验失败')
                     except ProjectStoreError:
                         path.unlink(missing_ok=True)
+                        _clear_segments(path, item)
                         item['etag'] = ''
-                        self.save(queue)
+                        save()
                         raise
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
@@ -583,35 +896,37 @@ class ResultDownloads:
                                       'output_id': item.get('output_id', 'output-' + item_id),
                                       'output_order': item.get('index', queue['items'].index(item))}
                     item.update(actual_sha256=digest, status='succeeded', error='', downloaded_bytes=path.stat().st_size)
-                    self.save(queue)
+                    save()
                     path.unlink(missing_ok=True)
                     return item['output']
                 except ResultLinkExpired:
                     item.update(status='recovering', error=EXPIRED)
-                    self.save(queue)
+                    save()
                     try:
                         if refresh is None or item.get('refreshed'):
                             raise ResultLinkExpired(EXPIRED)
+                        verify_lease()
                         with _capture_image_transport(observe):
                             replacement = await refresh(queue, item)
-                        item.update(replacement, refreshed=True, etag='')
+                        item.update(replacement, refreshed=True, etag='', total_bytes=None, downloaded_bytes=0)
                         path.unlink(missing_ok=True)
-                        self.save(queue)
+                        _clear_segments(path, item)
+                        save()
                     except ResultLinkExpired:
                         item.update(status='unavailable', error=EXPIRED)
-                        self.save(queue)
+                        save()
                         raise ResultLinkExpired(EXPIRED) from None
                     except (httpx.HTTPError, ProjectStoreError, OSError):
                         item.update(status='expired', error='原任务查询暂不可用，可重新取回')
-                        self.save(queue)
+                        save()
                         raise ResultRecoveryPending(item['error']) from None
                 except (httpx.HTTPError, ProjectStoreError, OSError):
                     if attempt == 3:
                         item.update(status='failed', error='下载失败，可重新取回（不会重新生成、不扣费）')
-                        self.save(queue)
+                        save()
                         raise ProjectStoreError(item['error']) from None
                 if attempt < 3:
-                    await asyncio.sleep(BACKOFF[attempt])
+                    await retry_delay(BACKOFF[attempt])
             raise ResultLinkExpired(EXPIRED)
 
     @staticmethod
@@ -622,8 +937,9 @@ class ResultDownloads:
                 digest.update(chunk)
         return digest.hexdigest()
 
-    async def failed(self, history_id, error, *, generation_failure=None, archived=()):
-        queue = self.load(history_id)
+    async def failed(self, history_id, error, *, generation_failure=None, archived=(),
+                     project_id=None, generation=None):
+        queue = self._live_queue(history_id, project_id, generation)
         opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', queue['project_id'])
         self.sync_saved(queue, opened['canvas'])
         if self.generation_pending(queue, opened['canvas']):
@@ -639,7 +955,7 @@ class ResultDownloads:
                 logging.getLogger(__name__).warning('Result retrieval completion deferred history=%s error=%s',
                                                     history_id, type(exc).__name__)
                 queue.update(status='generated_pending_download', error='')
-                self.save(queue)
+                self._save_live(queue)
                 return queue
         queue.update(status='download_failed', error=EXPIRED if isinstance(error, ResultLinkExpired) else
                      '下载失败，可重新取回（不会重新生成、不扣费）')
@@ -657,26 +973,30 @@ class ResultDownloads:
             await self._mutate('publish_image_result_download', queue['project_id'], queue['node_id'], queue['task_id'],
                                history_id, queue['generation'], outputs, self.public(queue),
                                generation_failure=generation_failure)
-            self.save(queue)
+            self._save_live(queue)
             if all(item.get('output') for item in queue['items']):
                 await self._complete(queue['project_id'], queue)
                 queue.update(status='succeeded', error='')
         else:
-            self.save(queue)
+            self._save_live(queue)
             await self._mutate('update_image_result_download', queue['project_id'], queue['node_id'], queue['task_id'],
                                history_id, queue['generation'], self.public(queue))
         return queue
 
-    def discard(self, history_id):
+    def discard(self, history_id, *, project_id=None, generation=None):
         # Windows can deny a status read while completion deletes its sidecar (#577).
         with self.guard:
-            for path in self._paths(history_id):
-                path.unlink(missing_ok=True)
+            try:
+                queue = self._live_queue(history_id, project_id, generation)
+            except (FileNotFoundError, InvalidMutation):
+                return
+            if generation is not None or not queue.get('restored'):
+                Path(self.store.image_result_download_queue_path(queue['project_id'], history_id)).unlink(missing_ok=True)
 
     async def resume(self, project_id, history_id, *, refresh=None, item_ids=None):
         # Serialize selections, not requests: the second caller must eventually run its own subset.
         with self._worker():
-            async with self.resume_locks.setdefault(history_id, _AsyncClaim()):
+            async with self._claim(self.resume_locks, (project_id, history_id), _AsyncClaim):
                 return await self._resume(project_id, history_id, refresh=refresh, item_ids=item_ids)
 
     async def _resume(self, project_id, history_id, *, refresh=None, item_ids=None):
@@ -701,48 +1021,58 @@ class ResultDownloads:
         if self.generation_pending(queue, opened['canvas']):
             return self.public(queue)
         selected = self.select(queue, item_ids)
-        with self.guard:
-            self.workers.add(history_id)
+        writer = self._claim(self.history_writes, (project_id, history_id), _AsyncClaim)
+        generation = queue['generation']
         try:
-            queue.update(status='generated_pending_download', error='')
-            self.save(queue)
-            opened = await self._mutate('prepare_image_result_download', project_id, queue['node_id'], queue['task_id'],
-                               history_id, queue['generation'], self.public(queue))
-            self.sync_saved(queue, opened)
-            self.save(queue)
-            await self._mutate('update_image_result_download', project_id, queue['node_id'], queue['task_id'],
-                               history_id, queue['generation'], self.public(queue))
-            for item_id in selected:
-                try:
-                    await self.archive(history_id, item_id, refresh=refresh)
-                except (ProjectStoreError, OSError, httpx.HTTPError):
-                    pass
-                queue = self.load(history_id, project_id)
-                outputs = [i['output'] for i in queue['items'] if i.get('output')]
-                await self._mutate('publish_image_result_download', project_id, queue['node_id'], queue['task_id'],
-                                  history_id, queue['generation'], outputs, self.public(queue))
-            queue = self.load(history_id, project_id)
-            if any(not i.get('output') for i in queue['items']):
-                errors = [i.get('error') for i in queue['items'] if i.get('error')]
-                queue.update(status='download_failed' if errors else 'generated_pending_download', error=errors[0] if errors else '')
-                self.save(queue)
+            async with writer:
+                opened = await self._mutate('prepare_image_result_download', project_id, queue['node_id'], queue['task_id'],
+                                   history_id, queue['generation'], self.public(queue))
+                with self.guard:
+                    queue = self._live_queue(history_id, project_id, generation)
+                    queue.update(status='generated_pending_download', error='')
+                    self.sync_saved(queue, opened)
+                    self.save(queue)
+                await self._mutate('update_image_result_download', project_id, queue['node_id'], queue['task_id'],
+                                   history_id, queue['generation'], self.public(queue))
+            results = await asyncio.gather(*(self._retrieve_one(project_id, history_id, item_id, refresh, writer, generation)
+                                             for item_id in selected), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            async with writer:
+                with self.guard:
+                    queue = self._live_queue(history_id, project_id, generation)
+                    incomplete = any(not i.get('output') and i.get('status') != 'retired' for i in queue['items'])
+                    if incomplete:
+                        errors = [i['error'] for i in queue['items'] if i.get('error')]
+                        queue.update(status='download_failed' if errors else 'generated_pending_download',
+                                     error=errors[0] if errors else '')
+                        self.save(queue)
+                if not incomplete:
+                    return await self._complete(project_id, queue)
                 canvas = await self._mutate('update_image_result_download', project_id, queue['node_id'], queue['task_id'],
                                            history_id, queue['generation'], self.public(queue))
                 await self._mutate('flush', project_id)
                 await self.app.manager.broadcast_canvas_updated(project_id, int(canvas['updated_at']))
                 return self.public(queue)
-            return await self._complete(project_id, queue)
         except (ProjectStoreError, OSError, httpx.HTTPError) as exc:
             try:
-                return self.public(await self.failed(history_id, exc))
-            except ProjectStoreError:
-                # Missing histories or unprovable ownership must never resurrect user-deleted state.
-                queue.update(status='unavailable', error='原节点或生成记录已失效')
-                self.save(queue)
-                return self.public(queue)
-        finally:
-            with self.guard:
-                self.workers.discard(history_id)
+                return self.public(await self.failed(history_id, exc, project_id=project_id, generation=generation))
+            except (FileNotFoundError, ProjectStoreError):
+                return self.public({**queue, 'status': 'unavailable', 'error': '原节点或生成记录已失效'})
+
+    async def _retrieve_one(self, project_id, history_id, item_id, refresh, writer, generation):
+        try:
+            await self.archive(history_id, item_id, refresh=refresh, project_id=project_id, generation=generation)
+        except (ProjectStoreError, OSError, httpx.HTTPError):
+            return
+        async with writer:
+            queue = self._live_queue(history_id, project_id, generation)
+            outputs = [i['output'] for i in queue['items'] if i.get('output')]
+            canvas = await self._mutate('publish_image_result_download', project_id, queue['node_id'], queue['task_id'],
+                                        history_id, queue['generation'], outputs, self.public(queue))
+            await self._mutate('flush', project_id)
+            await self.app.manager.broadcast_canvas_updated(project_id, int(canvas['updated_at']))
 
     async def _complete(self, project_id, queue):
         history_id = queue['history_id']
@@ -761,7 +1091,7 @@ class ResultDownloads:
                     download=history['download'], result=durable_project_image_result(project_id, canvas,
                         {'history_record': history, 'result_node_id': queue['node_id']}))
         await self._mutate('flush', project_id)
-        self.discard(history_id)
+        self.discard(history_id, project_id=project_id, generation=queue['generation'])
         if history['status'] == 'failed' and history.get('partial_generation') and history.get('outputs'):
             from app.services.agent_batch import settle_partial_retrieval
             settle_partial_retrieval(self.store, project_id, history)
@@ -772,7 +1102,7 @@ class ResultDownloads:
         if self.root.exists():
             for path in self._paths():
                 try:
-                    queue = self.load(path.stem)
+                    queue = self.load(path.stem, path.parent.parent.name)
                     await self.resume(queue['project_id'], queue['history_id'], refresh=refresh)
                 except (OSError, ValueError, ProjectStoreError) as exc:
                     logging.getLogger(__name__).warning('Result retrieval startup skipped history=%s error=%s',

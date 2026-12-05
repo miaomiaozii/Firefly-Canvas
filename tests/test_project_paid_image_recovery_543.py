@@ -324,12 +324,12 @@ def test_543_download_sidecar_does_not_hide_interrupted_paid_sibling(tmp_path, m
         return httpx.Response(200, stream=httpx.ByteStream(payload),
                               headers={'Content-Type': 'image/png', 'Content-Length': str(len(payload))})
 
-    async def local_stream(url, destination, state, save):
+    async def local_stream(url, destination, state, save, **lease):
         async def resolve(candidate):
             assert candidate == asset_url
             return candidate, {}, {}
 
-        return await real_stream(url, destination, state, save, resolve=resolve,
+        return await real_stream(url, destination, state, save, resolve=resolve, **lease,
             client_factory=lambda **kw: http_client(transport=httpx.MockTransport(asset_transport), **kw))
 
     real_stream = result_downloads.stream_result

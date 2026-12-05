@@ -1153,12 +1153,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         **({'soon_reference_edit': True} if poll_slot.get('soon_reference_edit') else {}))
                 published = True
                 slot_outputs = []
-                for output_index, candidate in enumerate(candidates):
+                async def write_candidate_output(output_index, candidate):
+                    nonlocal published
                     raise_if_project_image_task_cancelled(task_id)
                     checkpoint_id = download_ids.get(id(candidate))
                     output_id = f'output-{checkpoint_id or _image_slot_output_key(task_id, candidate_index, output_index)}'
                     if not hooks and any(item.get('output_id') == output_id for item in generated_items):
-                        continue
+                        return
                     download_id = checkpoint_id if (candidate.get('type', 'url') == 'url'
                         and str(candidate.get('value', '')).startswith(('https://', 'http://'))) else None
                     if not download_id:
@@ -1169,7 +1170,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             await set_candidate_phase(candidate_index, 'downloading')
                             async def archive_download(*_args):
                                 return await result_queue.archive(progress_history_id, download_id,
-                                    refresh=_recover_project_image_result_link)
+                                    refresh=_recover_project_image_result_link, project_id=project_id)
                             if hooks:
                                 item = await hooks.archive(archive_download)
                             else:
@@ -1183,14 +1184,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     logger.info(f'[gen-task {task_id[:8]}] provider={provider_elapsed}ms archive={_app_main.now_ms() - archive_start}ms item={len(generated_items) + 1}/{payload.n}')
                     # Content-addressed originals may repeat; preserve the captured slot across Agent journal yields.
                     if checkpoint_id:
-                        result_queue.remember_saved(progress_history_id, item, checkpoint_id)
+                        result_queue.remember_saved(progress_history_id, item, checkpoint_id, project_id=project_id)
                     elif not item.get('output_id'):
                         item['output_id'] = f'output-{uuid.uuid4().hex}' if hooks and not agent_poll else output_id
                     generated_items.append(item)
                     slot_outputs.append(item)
                     update_project_image_task_progress(task_id, 'saving', current=len(generated_items), total=payload.n)
                     if hooks:
-                        continue  # The Agent journal publishes all owned outputs in one terminal write for undo.
+                        return  # The Agent journal publishes all owned outputs in one terminal write for undo.
                     # Keep the pending slot placeholders until the other browser candidates settle.
                     partial_start = _app_main.now_ms()
                     partial_timestamp = partial_start
@@ -1223,6 +1224,17 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             logger.info(f'[gen-task {task_id[:8]}] flush+broadcast={_app_main.now_ms() - flush_start}ms')
                         except Exception:
                             pass
+                if len(candidates) > 1 and download_ids:
+                    # Drain every archive before settling; a failed link cannot erase a completed sibling.
+                    results = await asyncio.gather(*(write_candidate_output(i, candidate)
+                                                     for i, candidate in enumerate(candidates)),
+                                                   return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+                else:
+                    for output_index, candidate in enumerate(candidates):
+                        await write_candidate_output(output_index, candidate)
                 if (not hooks and published) or agent_poll:
                     try:
                         await record_slot(candidate_index, {**receipt['slots'].get(str(candidate_index), {}), 'settled': True,
@@ -2088,9 +2100,11 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
             return None
         result_queue = downloads(_app_main)
         sidecar_items = {}
+        download_generation = None
         try:
             queue = result_queue.load(history_id, project_id)
             await asyncio.to_thread(result_queue.validate, queue, project_id, agent_recovery=True)
+            download_generation = queue['generation']
             for item in queue['items']:
                 if item.get('candidate_index') is not None and item.get('upstream_output_index') is not None:
                     sidecar_items.setdefault(str(item['candidate_index']), {})[item['upstream_output_index']] = item
@@ -2110,14 +2124,15 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
             if slot.get('failure'):
                 continue
             # Try the original, privately checkpointed result link before asking the provider again.
-            for ordinal, item in items.items():
-                if ordinal in recovered or not item.get('url'):
-                    continue
+            async def retrieve_original(ordinal, item):
                 try:
                     async with asyncio.timeout(min(10, _app_main.AI_REQUEST_TIMEOUT)):
-                        recovered[ordinal] = await result_queue.archive(history_id, item['id'], agent_recovery=True)
+                        recovered[ordinal] = await result_queue.archive(history_id, item['id'], agent_recovery=True,
+                            project_id=project_id, generation=download_generation)
                 except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
                     pass
+            await asyncio.gather(*(retrieve_original(ordinal, item) for ordinal, item in items.items()
+                                   if ordinal not in recovered and item.get('url')))
             expected = set(items)
             if not (expected and expected <= recovered.keys()) and slot.get('task_id') and (manual or time.time() < slot['deadline']):
                 try:
@@ -6158,7 +6173,8 @@ async def delete_project_history(project_id: str, payload: ProjectHistoryDeleteR
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
     await manager.broadcast_canvas_updated(project_id, int(canvas.get('updated_at') or _app_main.now_ms()))
-    return {'ok': True, 'canvas': canvas}
+    undo_id = canvas.pop('history_undo_id', None)
+    return {'ok': True, 'canvas': canvas, **({'undo_id': undo_id} if undo_id else {})}
 
 @router.post('/api/project-library/{project_id}/history/delete-with-media')
 async def delete_project_history_with_media(project_id: str, payload: ProjectHistoryDeleteRequest):
@@ -6187,7 +6203,29 @@ async def delete_project_history_with_media(project_id: str, payload: ProjectHis
         'deleted': result.get('deleted', []),
         'removed_files': result.get('removed_files', []),
         'reset_node_ids': result.get('reset_node_ids', []),
+        **({'undo_id': result['undo_id']} if result.get('undo_id') else {}),
     }
+
+class ProjectHistoryRestoreRequest(BaseModel):
+    undo_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    base_revision: int = Field(ge=0)
+
+
+@router.post('/api/project-library/{project_id}/history/restore')
+async def restore_project_history(project_id: str, payload: ProjectHistoryRestoreRequest):
+    try:
+        canvas = await asyncio.to_thread(_app_main.project_store_call, 'restore_history_record',
+            project_id, payload.undo_id, base_revision=payload.base_revision)
+    except RevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={'message': str(exc), 'canvas': exc.canvas}) from exc
+    except ProjectNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidMutation as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
+    await manager.broadcast_canvas_updated(project_id, int(canvas.get('updated_at') or _app_main.now_ms()))
+    return {'ok': True, 'canvas': canvas}
+
 
 @router.post('/api/project-library/{project_id}/original/delete')
 async def delete_project_generated_original(project_id: str, payload: ProjectOriginalDeleteRequest):

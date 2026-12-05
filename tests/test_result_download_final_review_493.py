@@ -135,7 +135,7 @@ def test_deleted_history_does_not_hide_valid_retrieval_groups(fixture):
                                  {'task_id': 'valid-original'}, PROVIDER)
         f.store.delete_history_record(f.project, f.history['id'], base_revision=f.store.canvas(f.project)['revision'])
         deleted_path = f.store.root / f.project / 'private-result-downloads' / (f.history['id'] + '.json')
-        deleted_bytes = deleted_path.read_bytes()
+        assert not deleted_path.exists()
         before = copy.deepcopy(f.store.canvas(f.project))
         async with client() as c:
             response = await c.get(f'/api/project-library/{f.project}/image-result-downloads')
@@ -148,7 +148,7 @@ def test_deleted_history_does_not_hide_valid_retrieval_groups(fixture):
             missing = await c.get(f'/api/project-library/{f.project}/image-result-downloads/{f.history["id"]}')
             assert missing.status_code == 404
         assert f.store.canvas(f.project) == before
-        assert deleted_path.read_bytes() == deleted_bytes
+        assert not deleted_path.exists()
         assert not f.requests
     asyncio.run(run())
 

@@ -16,6 +16,7 @@ import time
 import types
 import uuid
 import sys
+from weakref import WeakValueDictionary
 
 import pytest
 
@@ -54,7 +55,8 @@ def auth(runtime, monkeypatch, tmp_path):
     ns.update(_api_headers=ns['api_headers'], _image_upload_retry_scope=contextlib.nullcontext,
               UpstreamImageFailure=type('UpstreamImageFailure', (Exception,), {}), provider_failure=lambda e: None,
               functools=functools, threading=threading, copy=copy, hashlib=hashlib, datetime=datetime,
-              timezone=timezone, math=math, MAX_BYTES=1024**3, EXPIRED='expired')
+              timezone=timezone, math=math, MAX_BYTES=1024**3, EXPIRED='expired',
+              WeakValueDictionary=WeakValueDictionary)
     class StoreError(Exception):
         pass
     class Captured(BaseException):
@@ -108,15 +110,16 @@ def auth(runtime, monkeypatch, tmp_path):
         return str(tmp_path / 'projects/result.tmp')
     app = types.SimpleNamespace(api_headers=ns['api_headers'], get_api_provider_required=lambda *a, **k: current[0],
         project_store_call=store_call, now_ms=lambda: int(time.time()*1000),
-        FIREFLY_PROJECT_STORE=types.SimpleNamespace(root=tmp_path / 'projects'))
+        FIREFLY_PROJECT_STORE=types.SimpleNamespace(root=tmp_path / 'projects', result_download_io=threading.RLock(),
+            image_result_download_retirement_path=lambda project, history: tmp_path / 'retired' / project / history))
     ns['_svc']._main = lambda name: {'provider_env_key_value': lambda pid: key[0],
         'get_api_provider_exact': lambda pid: current[0], 'get_api_provider_required': lambda pid: current[0],
         'api_headers': ns['api_headers'], 'run_provider_generation_with_backoff': ns['run_provider_generation_with_backoff'],
         'generate_ai_image': ns['generate_ai_image'], 'AI_BASE_URL': ''}[name]
     bind_result_auth_ast('app/services/result_downloads.py', {'provider_identity', 'result_metadata', '_AsyncClaim', 'ResultDownloads'}, ns)
     queue = ns['ResultDownloads'](tmp_path / 'runtime', app)
-    def load(hid):
-        if hid not in memory:
+    def load(hid, project_id=None):
+        if hid not in memory or (project_id is not None and memory[hid]['project_id'] != project_id):
             raise FileNotFoundError(hid)
         return copy.deepcopy(memory[hid])
     queue.load = load

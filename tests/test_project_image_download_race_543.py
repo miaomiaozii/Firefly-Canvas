@@ -21,7 +21,7 @@ def test_543_status_uses_canvas_only_when_enumerated_download_disappears(fixture
         sidecar = next(f.queue._paths(f.history['id']))
         # Delay the real unlink until the status handler has enumerated this completed sidecar.
         with f.monkeypatch.context() as delayed:
-            delayed.setattr(f.queue, 'discard', lambda _: None)
+            delayed.setattr(f.queue, 'discard', lambda _, **lease: None)
             assert (await f.queue.resume(f.project, f.history['id']))['status'] == 'succeeded'
         with f.main.CANVAS_TASK_LOCK:
             f.main.CANVAS_TASKS.pop(task_id, None)

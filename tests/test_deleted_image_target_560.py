@@ -21,12 +21,12 @@ def stub_detached_result_download(harness, monkeypatch, asset_url, png, before_d
         return httpx.Response(200, stream=httpx.ByteStream(png),
                               headers={'Content-Type': 'image/png', 'Content-Length': str(len(png))})
 
-    async def stream_asset(url, destination, state, save):
+    async def stream_asset(url, destination, state, save, **lease):
         async def resolve(candidate):
             assert candidate == asset_url
             return candidate, {}, {}
 
-        return await real_stream(url, destination, state, save, resolve=resolve,
+        return await real_stream(url, destination, state, save, resolve=resolve, **lease,
             client_factory=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(serve_asset), **kw))
 
     monkeypatch.setattr(result_downloads, 'stream_result', stream_asset)
