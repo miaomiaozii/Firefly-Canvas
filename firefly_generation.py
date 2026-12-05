@@ -1,13 +1,13 @@
 """Unified, parameter-preserving routing for online media generation.
 
-This module deliberately has no HTTP, filesystem, or FastAPI dependencies.
-It selects an execution target and explains incompatibilities; adapters remain
-responsible for translating the already-approved request to an upstream API.
+Routing selects an execution target and explains incompatibilities without
+consulting an upstream API. Adapters translate the approved request.
 """
 
 from __future__ import annotations
 
 import copy
+import math
 import re
 import urllib.parse
 from dataclasses import dataclass
@@ -300,16 +300,89 @@ def _soon_gemini_native_capabilities(model: str) -> dict[str, Any]:
     }
 
 
+def _numeric_image_bound(value: Any, *, allow_zero: bool = False) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and (number >= 0 if allow_zero else number > 0) else None
+
+
+def _bounded_image_options(options: Iterable[str], raw: Mapping[str, Any], key: str, arbitrary: str) -> list[str]:
+    declared = _string_list(raw.get(key))
+    allowed = {value.casefold() for value in declared}
+    # A wildcard is not a narrower provider restriction. An explicit empty list is.
+    return [value for value in options if key not in raw or raw.get(arbitrary) or "*" in allowed or value.casefold() in allowed]
+
+
+def _bounded_image_capability(canonical: str, spec: Mapping[str, Any], raw: Mapping[str, Any], *, legacy_minimax: bool) -> dict[str, Any]:
+    limits = spec["limits"]
+    parameters = spec.get("parameters") or {}
+    bounds: dict[str, Any] = {
+        "spec_model": canonical,
+        "arbitrary_size": False,
+        "arbitrary_aspect_ratio": False,
+        "arbitrary_resolution": False,
+        "custom_size": limits.get("custom_size", True) and raw.get("custom_size") is not False,
+    }
+    for key in ("min_pixels", "max_pixels", "max_ratio", "max_reference_images"):
+        allow_zero = key == "max_reference_images"
+        declared = _numeric_image_bound(raw.get(key), allow_zero=allow_zero)
+        if key == "max_ratio" and declared is not None and declared < 1:
+            declared = None
+        limit = limits[key]
+        effective = (max if key == "min_pixels" else min)(limit, declared) if declared is not None else limit
+        bounds[key] = effective if key == "max_ratio" else math.ceil(effective) if key == "min_pixels" else int(effective)
+
+    presets = parameters.get("aspect_ratio", {}).get("options") or GEMINI_FLASH_IMAGE_ASPECT_RATIOS
+    declared_ratios = set(_string_list(raw.get("aspect_ratios")))
+    # Native MiniMax's old saved list was only a set of UI presets, not a cap
+    # on source ratios. A genuinely narrower declaration still takes precedence.
+    continuous = (
+        "aspect_ratios" not in raw or "*" in declared_ratios or bool(raw.get("arbitrary_aspect_ratio"))
+        or (raw.get("spec_model") == canonical and raw.get("aspect_ratio_mode") == "bounded")
+        or (legacy_minimax and spec.get("api_type") == "minimax_images" and declared_ratios == set(presets))
+    )
+    bounds["aspect_ratio_mode"] = "bounded" if continuous else "enumerated"
+    native_ratio = limits["max_ratio"]
+    candidates = [*presets, f"1:{native_ratio}", f"{native_ratio}:1"] if continuous else sorted(declared_ratios)
+    bounds["aspect_ratios"] = [
+        ratio for ratio in dict.fromkeys(candidates) if _image_ratio_within_bound(ratio, bounds["max_ratio"])
+    ]
+    tiers = [tier.lower() for tier in parameters["resolution"]["options"]]
+    bounds["resolutions"] = _bounded_image_options(tiers, raw, "resolutions", "arbitrary_resolution")
+    sizes = _string_list(raw.get("sizes"))
+    if "sizes" in raw and "*" not in sizes and not raw.get("arbitrary_size"):
+        bounds["sizes"] = sizes
+    return bounds
+
+
+def _image_ratio_within_bound(value: str, max_ratio: float) -> bool:
+    pair = re.fullmatch(r"\s*([0-9]{1,6})\s*:\s*([0-9]{1,6})\s*", value)
+    if not pair:
+        return False
+    width, height = map(int, pair.groups())
+    return min(width, height) > 0 and max(width, height) <= max_ratio * min(width, height)
+
+
 def normalize_image_model_capabilities(
     value: Any,
     models: Sequence[str],
     provider: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return sanitized explicit or trusted built-in online-image capabilities."""
+    """Return sanitized online-image capabilities, bounded by known family specs."""
+    from app.services.model_specs import bounded_image_model_spec
+
     source = value if isinstance(value, Mapping) else {}
     result: dict[str, dict[str, Any]] = {}
     for model in models:
-        raw = source.get(model) if isinstance(source.get(model), Mapping) else {}
+        bounded = bounded_image_model_spec(model)
+        raw = source.get(model)
+        if raw is None and bounded:
+            raw = next((item for key, item in source.items() if str(key).casefold() == model.casefold()), None)
+        raw = raw if isinstance(raw, Mapping) else {}
         normalized = _inferred_image_model_capabilities(model)
         if raw:
             # Explicit declarations are authoritative: the permissive defaults
@@ -324,7 +397,7 @@ def normalize_image_model_capabilities(
             if key in raw and raw.get(key) is not None:
                 try:
                     normalized[key] = max(0, int(raw[key]))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
         for key in ("arbitrary_size", "arbitrary_aspect_ratio", "arbitrary_resolution"):
             if key in raw:
@@ -337,6 +410,9 @@ def normalize_image_model_capabilities(
             # 已保存的 soon 能力表是旧推断（按变体模型名把基础模型锁在 1k）的快照，
             # 不是用户声明，所以档位/尺寸/比例以原生协议能力为准。
             normalized.update(_soon_gemini_native_capabilities(soon_gemini_native_model(provider, model)))
+        if bounded:
+            normalized.pop("sizes", None)
+            normalized.update(_bounded_image_capability(*bounded, raw, legacy_minimax=(provider or {}).get("id") == "minimax"))
         normalized.setdefault("media_types", ["image"])
         result[model] = normalized
     return result
@@ -778,8 +854,43 @@ def _incompatible_common_parameters(request: Mapping[str, Any], capability: Mapp
     return list(dict.fromkeys(incompatible))
 
 
+def _bounded_image_geometry_errors(request: Mapping[str, Any], capability: Mapping[str, Any]) -> list[str]:
+    size = request.get("size")
+    width, height = request.get("width"), request.get("height")
+    if size and str(size).strip().lower() != "auto":
+        pair = re.fullmatch(r"\s*([0-9]{1,9})\s*[xX*]\s*([0-9]{1,9})\s*", str(size))
+        if not pair:
+            return ["size"]
+        parsed_width, parsed_height = map(int, pair.groups())
+        if (width is not None and width != parsed_width) or (height is not None and height != parsed_height):
+            return ["size"]
+        width, height = parsed_width, parsed_height
+    if size is not None and "sizes" in capability and not _capability_option_match(size, capability["sizes"]):
+        return ["size"]
+    if width is None and height is None:
+        return []
+    if width is None or height is None or width <= 0 or height <= 0:
+        return ["size"]
+    pixels = width * height
+    if (not capability["min_pixels"] <= pixels <= capability["max_pixels"]
+            or max(width, height) > capability["max_ratio"] * min(width, height)):
+        return ["size"]
+    return [key for key, dimension in (("width", width), ("height", height))
+            if (dimension < capability.get(f"min_{key}", dimension)
+                or dimension > capability.get(f"max_{key}", dimension))]
+
+
 def _incompatible_parameters(request: Mapping[str, Any], capability: Mapping[str, Any]) -> list[str]:
     incompatible = _incompatible_common_parameters(request, capability)
+    if capability.get("spec_model"):
+        incompatible = [key for key in incompatible if key not in {"size", "width", "height"}]
+        incompatible.extend(_bounded_image_geometry_errors(request, capability))
+        ratio = request.get("aspect_ratio")
+        if ratio is not None and capability["aspect_ratio_mode"] == "bounded":
+            if _image_ratio_within_bound(str(ratio), capability["max_ratio"]):
+                incompatible = [key for key in incompatible if key != "aspect_ratio"]
+            else:
+                incompatible.append("aspect_ratio")
     maximum_references = capability.get("max_reference_images")
     reference_count = int(request.get("reference_count") or 0)
     if reference_count and maximum_references is None:

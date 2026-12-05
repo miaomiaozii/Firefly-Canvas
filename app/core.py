@@ -740,13 +740,9 @@ def bearer_auth_value(value):
     return f'Bearer {token}' if token else ''
 
 def minimax_default_provider():
-    # #330: 内置 MiniMax 预设——用户只填 Key，端点/模型可改（端点走
-    # image_generation_endpoint / image_edit_endpoint 覆盖机制，本地部署兼容口）。
-    # 能力位：H3 比例整数 1–300 且 1:3–3:1，画布标准 11 比例全部合法；
-    # 档位 1k/2k/4k 映射 area；参考图 1–16 张；size 恒为 auto（画布像素值不发送）。
-    minimax_aspect_ratios = ['1:1', '16:9', '9:16', '4:3', '3:4', '4:5', '5:4', '3:2', '2:3', '21:9', '9:21']
+    # #330: keep editable endpoints; model limits come from the same registry as routing.
     minimax_image_models = list(MINIMAX_DEFAULT_IMAGE_MODELS)
-    return {'id': 'minimax', 'name': 'MiniMax（海螺）', 'base_url': MINIMAX_DEFAULT_BASE_URL, 'protocol': 'minimax', 'image_request_mode': 'openai', 'image_generation_endpoint': '', 'image_edit_endpoint': '', 'enabled': True, 'primary': False, 'image_models': minimax_image_models, 'image_model_capabilities': {model: {'media_types': ['image'], 'sizes': ['*'], 'aspect_ratios': list(minimax_aspect_ratios), 'resolutions': ['1k', '2k', '4k'], 'max_reference_images': 16, 'arbitrary_aspect_ratio': True} for model in minimax_image_models}, 'chat_models': [], 'video_models': [], 'ms_loras': [], 'ms_defaults_version': 0, 'volcengine_project_name': '', 'volcengine_region': ''}
+    return {'id': 'minimax', 'name': 'MiniMax（海螺）', 'base_url': MINIMAX_DEFAULT_BASE_URL, 'protocol': 'minimax', 'image_request_mode': 'openai', 'image_generation_endpoint': '', 'image_edit_endpoint': '', 'enabled': True, 'primary': False, 'image_models': minimax_image_models, 'image_model_capabilities': normalize_image_model_capabilities({}, minimax_image_models), 'chat_models': [], 'video_models': [], 'ms_loras': [], 'ms_defaults_version': 0, 'volcengine_project_name': '', 'volcengine_region': ''}
 
 def default_api_providers():
     return [{'id': 'volcengine', 'name': '火山引擎', 'base_url': VOLCENGINE_DEFAULT_BASE_URL, 'protocol': 'volcengine', 'image_request_mode': 'openai', 'image_generation_endpoint': '', 'image_edit_endpoint': '', 'enabled': True, 'primary': False, 'image_models': [], 'chat_models': [], 'video_models': [], 'ms_loras': [], 'ms_defaults_version': 0, 'volcengine_project_name': VOLCENGINE_DEFAULT_PROJECT_NAME, 'volcengine_region': VOLCENGINE_DEFAULT_REGION}, minimax_default_provider()]
@@ -783,13 +779,6 @@ def merge_default_api_providers(providers, inject_missing=True):
             if not current.get('base_url'):
                 current['base_url'] = minimax_default['base_url']
             current['protocol'] = 'minimax'
-            # 适配器把任意比例近似到 H3 可接受范围（「原图比例」会算出非内置值），
-            # 旧配置的能力表没有这一位，加载时补上，否则预检仍会拒。
-            capabilities = current.get('image_model_capabilities')
-            if isinstance(capabilities, dict):
-                for model in MINIMAX_DEFAULT_IMAGE_MODELS:
-                    if isinstance(capabilities.get(model), dict):
-                        capabilities[model]['arbitrary_aspect_ratio'] = True
     for current in merged:
         current_protocol = str((current or {}).get('protocol') or '').strip().lower()
         if current_protocol not in {'codex', 'gemini-cli'}:
@@ -1156,7 +1145,7 @@ def normalize_provider(item):
         model_selection_version = max(0, int(item.get('model_selection_version') or 0))
     except (TypeError, ValueError):
         model_selection_version = 0
-    return {'id': provider_id, 'name': name, 'base_url': base_url, 'protocol': protocol, 'image_request_mode': image_request_mode, 'image_generation_endpoint': image_generation_endpoint, 'image_edit_endpoint': image_edit_endpoint, 'video_generation_endpoint': video_generation_endpoint, 'enabled': bool(item.get('enabled', True)), 'primary': bool(item.get('primary', False)), 'image_models': image_models, 'image_model_capabilities': normalize_image_model_capabilities(item.get('image_model_capabilities'), image_models, {'base_url': base_url}), 'chat_models': model_list_from_values(item.get('chat_models') or []), 'chat_audio_input': bool(item.get('chat_audio_input', False)), 'video_models': video_models, 'video_model_capabilities': normalize_video_model_capabilities(item.get('video_model_capabilities'), video_models), 'recommended_models': normalize_recommended_models(item.get('recommended_models')), 'available_models': normalize_available_models(item.get('available_models')), 'model_selection_version': model_selection_version, 'model_names': normalize_model_name_map(item.get('model_names')), 'model_protocols': normalize_model_protocols(item.get('model_protocols')), 'model_request_modes': normalize_model_request_modes(item.get('model_request_modes')), 'ms_loras': normalize_ms_loras(item.get('ms_loras') or []), 'ms_defaults_version': int(item.get('ms_defaults_version') or 0), 'rh_apps': normalize_runninghub_entries(item.get('rh_apps') or [], 'app'), 'volcengine_project_name': volc_project, 'volcengine_region': volc_region}
+    return {'id': provider_id, 'name': name, 'base_url': base_url, 'protocol': protocol, 'image_request_mode': image_request_mode, 'image_generation_endpoint': image_generation_endpoint, 'image_edit_endpoint': image_edit_endpoint, 'video_generation_endpoint': video_generation_endpoint, 'enabled': bool(item.get('enabled', True)), 'primary': bool(item.get('primary', False)), 'image_models': image_models, 'image_model_capabilities': normalize_image_model_capabilities(item.get('image_model_capabilities'), image_models, {'base_url': base_url, 'id': provider_id}), 'chat_models': model_list_from_values(item.get('chat_models') or []), 'chat_audio_input': bool(item.get('chat_audio_input', False)), 'video_models': video_models, 'video_model_capabilities': normalize_video_model_capabilities(item.get('video_model_capabilities'), video_models), 'recommended_models': normalize_recommended_models(item.get('recommended_models')), 'available_models': normalize_available_models(item.get('available_models')), 'model_selection_version': model_selection_version, 'model_names': normalize_model_name_map(item.get('model_names')), 'model_protocols': normalize_model_protocols(item.get('model_protocols')), 'model_request_modes': normalize_model_request_modes(item.get('model_request_modes')), 'ms_loras': normalize_ms_loras(item.get('ms_loras') or []), 'ms_defaults_version': int(item.get('ms_defaults_version') or 0), 'rh_apps': normalize_runninghub_entries(item.get('rh_apps') or [], 'app'), 'volcengine_project_name': volc_project, 'volcengine_region': volc_region}
 
 def modelscope_image_api_root():
     return MODELSCOPE_CHAT_BASE_URL.rstrip('/')
@@ -4174,12 +4163,10 @@ def snap_size_to_multiple(size, multiple=16):
     return f'{snapped_w}x{snapped_h}'
 
 def clamp_size_to_spec(size, limits):
-    """把请求像素压进服务商硬约束（max_edge/min_edge/max_pixels/size_multiple），保持比例。
+    """Clamp explicit pixels while preserving proportions within the model's ratio bound.
 
-    #274 MOSS：任意比例可用，但每边 256-2048、总像素 ≤2097152、必须是 16 的倍数。
-    画布预选的 4K 档位（4096x2304）直接发会被 400；预检门只能表达枚举/任意，
-    区间型约束在发请求前在这里压实（ADR 0006 的例外：比例不变，只缩分辨率，
-    等同于 gpt_image_2_request_size 先例）。
+    #274 / ADR 0006: valid canvas tiers can exceed a generic adapter's pixel
+    limits; translate pixels here without turning a tier into a different ratio.
     """
     width, height = parse_size_pair(size)
     if not width or not height or not isinstance(limits, dict):
@@ -4188,6 +4175,38 @@ def clamp_size_to_spec(size, limits):
     max_edge = int(limits.get('max_edge') or 0) or None
     min_edge = max(step, int(limits.get('min_edge') or step))
     max_pixels = int(limits.get('max_pixels') or 0) or None
+    min_pixels = int(limits.get('min_pixels') or 0)
+    max_ratio = limits.get('max_ratio')
+    if min_pixels or max_ratio:
+        area_per_step = step * step
+        short, long = sorted((width / step, height / step))
+        ratio = min(long / short, max_ratio) if max_ratio else long / short
+        target = short
+        min_short = math.ceil(min_edge / step)
+        max_short = max_edge // step if max_edge else math.inf
+        if max_pixels:
+            max_short = min(max_short, math.isqrt(max_pixels // area_per_step))
+            target = min(target, math.sqrt(max_pixels / (area_per_step * ratio)))
+        if min_pixels:
+            target = max(target, math.sqrt(min_pixels / (area_per_step * ratio)))
+        if max_edge:
+            target = min(target, max_short / ratio)
+        target = max(min_short, min(max_short, target))
+
+        # Validate after snapping: at a pixel/ratio boundary, rounding the
+        # short side down can otherwise yield an infeasible long side.
+        for side in sorted({math.floor(target), math.ceil(target)}, key=lambda side: abs(side - target)):
+            if not min_short <= side <= max_short:
+                continue
+            required = max(side, math.ceil(min_pixels / (side * area_per_step)))
+            limit = min(max_edge // step if max_edge else math.inf,
+                        math.floor(side * max_ratio) if max_ratio else math.inf,
+                        max_pixels // (side * area_per_step) if max_pixels else math.inf)
+            if required <= limit:
+                long = min(limit, max(required, round(side * ratio)))
+                w, h = (side, long) if width <= height else (long, side)
+                return f'{w * step}x{h * step}'
+
     w, h = float(width), float(height)
     if max_edge:
         scale = min(1.0, max_edge / max(w, h))
@@ -4195,7 +4214,6 @@ def clamp_size_to_spec(size, limits):
     if max_pixels and w * h > max_pixels:
         scale = math.sqrt(max_pixels / (w * h))
         w, h = w * scale, h * scale
-    # 向下取步进（宁小勿超硬上限），再保最短边 ≥ min_edge（等比回调）。
     def floor_step(v):
         return max(step, int(math.floor(v / step)) * step)
     w, h = floor_step(w), floor_step(h)

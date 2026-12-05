@@ -218,18 +218,17 @@ console.log(JSON.stringify({{
 
     def test_generation_request_paths_align_ratio_before_size_is_derived(self):
         source = (REPO_ROOT / "static" / "js" / "canvas-generation-tasks.js").read_text(encoding="utf-8")
-        # The two send paths share a preflight now. Assert ordering on both
-        # branches; test-canvas-generation-tasks.mjs verifies the actual wire sizes.
+        # Neither send path may derive geometry before resolving the provider's capabilities.
         match = re.search(r"^async function runApiGeneration\([^\n]+\{\n(.*?)^\}", source, re.M | re.S)
         self.assertIsNotNone(match)
-        body = match.group(1)
-        shared, project = body.split("if(projectCanvas){", 1)
-        project, classic = project.split("return taskResult;\n    }", 1)
+        shared, project = match.group(1).split("if(projectCanvas){", 1)
+        project, classic = re.split(r"^ {4}\}$", project, maxsplit=1, flags=re.M)
         self.assertNotIn("sizeForRun(", shared)
-        self.assertRegex(shared, r"runSettings = \{\.\.\.runSettings, provider_id:selection\.providerId, model\};\s*canvasCore\.alignRatioToModel\(runSettings\);")
-        self.assertIn("sizeForRun(runSettings)", project)
-        self.assertIn("aspect_ratio:aspectRatioForRun(runSettings)", project)
-        self.assertIn("size:sizeForRun(runSettings)", classic)
+        self.assertRegex(shared, r"const selectedSettings = \{\.\.\.runSettings, provider_id:selection\.providerId, model\};\s*const prepareImageRequest = canvasCore\.prepareBoundedImageRun\?\.\(selectedSettings,")
+        self.assertRegex(shared, r"runSettings = selectedSettings;\s*if\(!prepareImageRequest\) canvasCore\.alignRatioToModel\(runSettings\);")
+        self.assertLess(project.index("prepareImageRequest?.(outpaintSize)"), project.index("sizeForRun(runSettings)"))
+        self.assertIn("aspect_ratio:bounded?.aspectRatio ?? aspectRatioForRun(runSettings)", project)
+        self.assertLess(classic.index("prepareImageRequest?.()"), classic.index("sizeForRun(runSettings)"))
 
     def test_changed_frontend_files_get_a_fresh_cache_buster(self):
         html = (REPO_ROOT / "static" / "smart-canvas.html").read_text(encoding="utf-8")

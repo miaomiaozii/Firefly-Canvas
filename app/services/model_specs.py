@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 # Path to model_specs.json
@@ -62,6 +63,21 @@ def load_specs(force_reload: bool = False) -> Dict[str, Any]:
         raise ValueError(f"Invalid model_specs.json: {e}")
 
 
+def bounded_image_model_spec(model_id: str) -> Optional[tuple[str, Dict[str, Any]]]:
+    """Match a bounded image family without changing the provider's wire model ID."""
+    identifier = str(model_id or '').strip().casefold().rsplit('/', 1)[-1]
+    specs = load_specs().get('image_models', {})
+    candidates = []
+    for canonical, spec in specs.items():
+        if not spec.get('bounded_image_family'):
+            continue
+        prefix = canonical.casefold()
+        # A suffix must start at a token boundary; 5.50 and h3-imagery are unrelated models.
+        if re.match(rf'{re.escape(prefix)}(?:$|[-_:])', identifier):
+            candidates.append((canonical, spec))
+    return max(candidates, key=lambda item: len(item[0]), default=None)
+
+
 def get_model_spec(model_id: str) -> Optional[Dict[str, Any]]:
     """Get specification for a specific model.
     
@@ -82,10 +98,15 @@ def get_model_spec(model_id: str) -> Optional[Dict[str, Any]]:
             if mid.lower() == model_id_lower:
                 return spec
     
-    # Try partial match (e.g., "gpt-5" might match "gpt-5.4")
+    bounded = bounded_image_model_spec(model_id)
+    if bounded:
+        return bounded[1]
+
+    # Keep legacy partial lookup for other models. Applying a bounded spec to a
+    # truncated ID here would bypass the router's family boundary.
     for category in ["chat_models", "image_models", "video_models"]:
         for mid, spec in specs.get(category, {}).items():
-            if mid.lower().startswith(model_id_lower):
+            if not spec.get("bounded_image_family") and mid.lower().startswith(model_id_lower):
                 return spec
     
     return None

@@ -1026,6 +1026,32 @@
         }
       }
     },
+    "seedream-v5.5": {
+      "bounded_image_family": true,
+      "display_name": "Seedream 5.5",
+      "api_type": "images_generations",
+      "supports_vision": true,
+      "parameters": {
+        "size": {
+          "type": "string",
+          "description": "显式 WxH 按总像素和比例校验；2K 是档位，不是最长边上限"
+        },
+        "resolution": {
+          "type": "enum",
+          "options": ["1K", "1.5K", "2K"],
+          "default": "2K"
+        }
+      },
+      "limits": {
+        "custom_size": true,
+        "min_pixels": 921600,
+        "max_pixels": 8294400,
+        "max_ratio": 16,
+        "max_reference_images": 10,
+        "size_multiple": 1
+      },
+      "source": "BytePlus ModelArk / 火山引擎方舟官方 Seedream 5.5 图像生成参数；#582 离线通用能力，不代表 soon 端点实测"
+    },
     "seedream-v5-pro": {
       "display_name": "seedream-v5-pro",
       "api_type": "images_generations",
@@ -1679,6 +1705,7 @@
       "source": "百炼实测探针 2026-11-02（维护者提供端点/key；D:/tmp/mosi-smoke/ 存档）"
     },
     "MiniMax-H3-Image": {
+      "bounded_image_family": true,
       "display_name": "MiniMax H3 Image（海螺，国内站）",
       "api_type": "minimax_images",
       "supports_vision": true,
@@ -1709,7 +1736,11 @@
           "url"
         ],
         "custom_size": false,
+        "min_pixels": 655360,
+        "max_pixels": 20000000,
+        "max_ratio": 3,
         "max_reference_images": 16,
+        "size_multiple": 1,
         "size_rule": "size 固定 auto：面积 655360–20000000、比例 1:3–3:1 由 aspect_ratio+area 控制；size 传 WxH 时不得同传 aspect_ratio/area",
         "unsupported_params": [
           "quality"
@@ -1718,6 +1749,7 @@
       "source": "MiniMax 国内站 H3 Image API（platform.minimaxi.com），维护者实测 2026-11-13：端点/错误码/非幂等计费见 issue #330"
     },
     "MiniMax-H3-Image-Highspeed": {
+      "bounded_image_family": true,
       "display_name": "MiniMax H3 Image 高速版（海螺，国内站）",
       "api_type": "minimax_images",
       "supports_vision": true,
@@ -1748,7 +1780,11 @@
           "url"
         ],
         "custom_size": false,
+        "min_pixels": 655360,
+        "max_pixels": 20000000,
+        "max_ratio": 3,
         "max_reference_images": 16,
+        "size_multiple": 1,
         "size_rule": "size 固定 auto：面积 655360–20000000、比例 1:3–3:1 由 aspect_ratio+area 控制；size 传 WxH 时不得同传 aspect_ratio/area",
         "unsupported_params": [
           "quality"

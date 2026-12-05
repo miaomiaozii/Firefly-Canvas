@@ -91,7 +91,12 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
     def test_angle_reference_is_sent_as_prompt_preset_with_exact_parameters(self):
         self.assertIn("anglePreset:'none'", self.source)
         self.assertIn("renderAnglePresetControl", self.source)
-        for field in ("width:parsed?.width || null", "height:parsed?.height || null", "aspect_ratio:aspectRatioForRun", "resolution:usesExplicitResolution", "media_type:'image'"):
+        for field in (
+            "width:parsed?.width || null", "height:parsed?.height || null",
+            "aspect_ratio:bounded?.aspectRatio ?? aspectRatioForRun(runSettings)",
+            "resolution:bounded?.resolution ?? (usesExplicitResolution ? (runSettings.resolution || '') : '')",
+            "media_type:'image'", "angle_preset:runSettings.anglePreset || 'none'",
+        ):
             self.assertIn(field, self.source)
 
     def test_outpaint_keeps_the_selected_or_exact_result_ratio(self):
@@ -407,7 +412,8 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         # 且 app/services/generation.py 在 aspect_ratio 存在时不写 body['size']。
         self.assertNotIn("const usesExplicitResolution = !outpaintSize && apiImageUsesExplicitResolution(runSettings);", self.source)
         self.assertIn("const sendsExplicitSize = usesExplicitResolution && !outpaintSize;", self.source)
-        self.assertIn("resolution:usesExplicitResolution ? (runSettings.resolution || '') : ''", self.source)
+        self.assertIn("const bounded = prepareImageRequest?.(outpaintSize);", self.source)
+        self.assertIn("resolution:bounded?.resolution ?? (usesExplicitResolution ? (runSettings.resolution || '') : '')", self.source)
         self.assertIn(".size-picker-popover.resolution-free", self.styles)
 
     def test_llm_prompt_output_remains_directly_editable(self):

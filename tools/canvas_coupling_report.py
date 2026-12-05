@@ -335,6 +335,7 @@ CATEGORY_BY_NAME = {
     # 整簇待从核心抽出（见 #203）。
     "alignRatioToModel": "hub",
     "imageProviderSelection": "hub",  # #465：画布生成预检与参数面板共用服务商选择。
+    "prepareBoundedImageRun": "hub",  # #582：生成请求与参数面板共用模型能力。
     "promptNodePromptItems": "util",  # 纯：node -> 拆分后的 prompt 列表
     "parseSizeAspect": "util",  # 纯：尺寸/比例串 -> {w,h}
     "nodeBodyHtml": "util",  # 纯 builder：node+layout -> body HTML（分派纯子 builder）

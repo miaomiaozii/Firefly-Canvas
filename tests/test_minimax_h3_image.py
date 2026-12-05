@@ -57,7 +57,7 @@ MINIMAX_CONTRACT = next(
 
 
 def minimax_capabilities():
-    # 与内置预设（app/core.py minimax_default_provider）保持一致的 H3 能力位
+    # Legacy saved provider rows predate numeric bounds and have to remain loadable.
     return {
         model: {
             'media_types': ['image'],
@@ -195,12 +195,15 @@ class MinimaxRegistrationTests(MinimaxBase):
         self.assertEqual(preset['image_models'], [H3_MODEL, H3_FAST_MODEL])
         self.assertEqual(preset['image_generation_endpoint'], '')
         self.assertEqual(preset['image_edit_endpoint'], '')
-        # 能力位与 H3 契约一致，且与测试夹具同源
-        self.assertEqual(preset['image_model_capabilities'], minimax_capabilities())
-        caps = preset['image_model_capabilities'][H3_MODEL]
-        self.assertEqual(caps['resolutions'], ['1k', '2k', '4k'])
-        self.assertIn('16:9', caps['aspect_ratios'])
-        self.assertEqual(caps['max_reference_images'], 16)
+        caps_by_model = preset['image_model_capabilities']
+        self.assertEqual(set(caps_by_model), {H3_MODEL, H3_FAST_MODEL})
+        for model, caps in caps_by_model.items():
+            self.assertEqual(caps['spec_model'], model)
+            self.assertEqual(caps['resolutions'], ['1k', '2k', '4k'])
+            self.assertIn('16:9', caps['aspect_ratios'])
+            self.assertEqual(caps['max_reference_images'], 16)
+            self.assertEqual(caps['max_ratio'], 3)
+            self.assertIs(caps['arbitrary_aspect_ratio'], False)
 
     def test_preset_injected_for_fresh_install(self):
         merged = main.merge_default_api_providers([])
@@ -229,9 +232,8 @@ class MinimaxRegistrationTests(MinimaxBase):
         self.assertEqual(route.model, H3_MODEL)
         self.assertEqual(route.request, request.to_dict())
 
-    def test_routing_preflight_accepts_source_image_ratio(self):
-        # 「原图比例」会算出 1920:1081 这类非内置值；超出 1:3–3:1 的也放行，由适配器近似/钳位。
-        # 已保存的旧配置没有 arbitrary_aspect_ratio，加载时也要放行。
+    def test_routing_preflight_bounds_source_image_ratios(self):
+        # Old saved caps listed presets only. Preserve legal source ratios without reviving out-of-range input.
         legacy = minimax_record()
         for caps in legacy['image_model_capabilities'].values():
             caps.pop('arbitrary_aspect_ratio')
@@ -244,8 +246,15 @@ class MinimaxRegistrationTests(MinimaxBase):
                                                      aspect_ratio=ratio, resolution='1k', reference_asset_ids=(),
                                                      media_type='image', quality='auto', count=1)
                     for provider in (normalize_provider(minimax_record()), main.load_api_providers()[0]):
-                        route = route_image_generation(request, [provider], provider_id=PROVIDER_ID, model=model)
-                        self.assertEqual(route.model, model)
+                        caps = provider['image_model_capabilities'][model]
+                        self.assertIs(caps['arbitrary_aspect_ratio'], False)
+                        if ratio == '1920:1081':
+                            route = route_image_generation(request, [provider], provider_id=PROVIDER_ID, model=model)
+                            self.assertEqual(route.request['aspect_ratio'], ratio)
+                        else:
+                            with self.assertRaises(ModelRoutingError) as failure:
+                                route_image_generation(request, [provider], provider_id=PROVIDER_ID, model=model)
+                            self.assertEqual(failure.exception.incompatible_parameters, ['aspect_ratio'])
 
     def test_routing_preflight_rejects_too_many_references(self):
         provider = normalize_provider(minimax_record())

@@ -174,6 +174,11 @@ function requireImageProviderSelection(runSettings){
 async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=null, runOptions={}){
     const selection = requireImageProviderSelection(runSettings);
     const projectCanvas = canvas?.format === 'firefly-canvas-v1';
+    // 经典画布没有自动路由；未固定模型时用当前服务商的第一个已勾选模型。
+    const model = selection.selectedModel || (projectCanvas ? '' : selection.models[0]);
+    const imageRefs = imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX);
+    const selectedSettings = {...runSettings, provider_id:selection.providerId, model};
+    const prepareImageRequest = canvasCore.prepareBoundedImageRun?.(selectedSettings, imageRefs.length, projectCanvas);
     const count = Math.max(1, Math.min(8, Number(runSettings.count || 1)));
     const pendingHistoryId = runOptions.pendingHistoryId || beginSmartPendingHistoryLog(resultNode, {
             prompt,
@@ -191,11 +196,9 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             registrationQueued:true
         }));
     }
-    // 经典画布入口没有自动路由；未固定模型时用当前服务商的第一个已勾选模型。
-    const model = selection.selectedModel || (projectCanvas ? '' : selection.models[0]);
-    // 两条发送路径都按对齐后的副本计算尺寸，不能改写节点保存的设置。
-    runSettings = {...runSettings, provider_id:selection.providerId, model};
-    canvasCore.alignRatioToModel(runSettings);
+    // 尺寸对齐不能改写节点保存的设置。
+    runSettings = selectedSettings;
+    if(!prepareImageRequest) canvasCore.alignRatioToModel(runSettings);
     if(projectCanvas){
         const resolveResultNode = runOptions.resolveResultNode;
         if(resolveResultNode) resultNode = resolveResultNode();
@@ -204,10 +207,10 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
         const usesExplicitResolution = apiImageUsesExplicitResolution(runSettings);
         // #187：扩图几何由 outpaintSize 的比例表达，不发像素尺寸，但仍保留用户的分辨率档位。
         const sendsExplicitSize = usesExplicitResolution && !outpaintSize;
-        const size = sendsExplicitSize && runSettings.resolution !== 'auto' ? sizeForRun(runSettings) : '';
+        const bounded = prepareImageRequest?.(outpaintSize);
+        const size = bounded?.size ?? (sendsExplicitSize && runSettings.resolution !== 'auto' ? sizeForRun(runSettings) : '');
         const parsed = size ? canvasCore.parseSizeValue(size) : null;
         if(size && !parsed) throw new Error(tr('smart.imageSizeInvalid'));
-        const imageRefs = imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX);
         const ownedRefs = await Promise.all(imageRefs.map(ref => canvasCore.importProjectMediaReference(ref)));
         if(resolveResultNode) resultNode = resolveResultNode();
         const reference_asset_ids = ownedRefs.filter(Boolean).map(item => item.asset_id).filter(Boolean);
@@ -225,8 +228,8 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             size,
             width:parsed?.width || null,
             height:parsed?.height || null,
-            aspect_ratio:aspectRatioForRun(runSettings),
-            resolution:usesExplicitResolution ? (runSettings.resolution || '') : '',
+            aspect_ratio:bounded?.aspectRatio ?? aspectRatioForRun(runSettings),
+            resolution:bounded?.resolution ?? (usesExplicitResolution ? (runSettings.resolution || '') : ''),
             quality:runSettings.quality || 'auto',
             output_format:runSettings.outputFormat || '',
             n:count,
@@ -300,7 +303,8 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             activeSmartSubmissionRecoveries.delete(recoveryKey);
         }
     }
-    const payload = {prompt, provider_id:runSettings.provider_id, model:runSettings.model, size:sizeForRun(runSettings), quality:runSettings.quality || 'auto', n:1, reference_images:imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX)};
+    const bounded = prepareImageRequest?.();
+    const payload = {prompt, provider_id:runSettings.provider_id, model:runSettings.model, size:bounded?.size ?? sizeForRun(runSettings), quality:runSettings.quality || 'auto', n:1, reference_images:imageRefs};
     const tasks = await Promise.all(Array.from({length:count}, () => fetch('/api/canvas-image-tasks', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(async r => {
         if(!r.ok) throw new Error(await r.text());
         return r.json();

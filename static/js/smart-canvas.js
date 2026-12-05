@@ -2955,7 +2955,9 @@ function apiImageAllowedAspectRatios(sourceSettings=settings){
     // #465：未绑定服务商的节点不能继承主服务商的模型能力。
     if(!model || !providerId) return null;
     const provider = apiProviderById(providerId) || {};
-    const fromProvider = (provider?.image_model_capabilities || {})[model]?.aspect_ratios;
+    const capability = provider?.image_model_capabilities?.[model];
+    const fromProvider = capability?.aspect_ratios;
+    if(capability?.spec_model) return Array.isArray(fromProvider) ? fromProvider : [];
     if(Array.isArray(fromProvider) && fromProvider.length) return fromProvider.map(item => String(item || '').trim()).filter(Boolean);
     const fromSpec = (modelSpecs?.image_models || {})[model]?.parameters?.aspect_ratio?.options;
     if(Array.isArray(fromSpec) && fromSpec.length) return fromSpec.map(item => String(item || '').trim()).filter(Boolean);
@@ -3017,9 +3019,18 @@ function apiImageUsesExplicitResolution(sourceSettings=settings){
     if(capabilities) return capabilities.arbitrary_resolution === true || (Array.isArray(capabilities.resolutions) && capabilities.resolutions.length > 0);
     return true;
 }
+function apiImageBoundedCapability(sourceSettings=settings){
+    if(!isApiLikeEngine(sourceSettings?.engine) || sourceSettings.apiKind === 'video') return null;
+    const providerId = sourceSettings.engine === 'volcengine' ? 'volcengine' : String(sourceSettings.provider_id || '').trim();
+    if(!providerId || !sourceSettings.model) return null;
+    const capability = apiProviderById(providerId)?.image_model_capabilities?.[String(sourceSettings.model).trim()];
+    return capability?.spec_model ? capability : null;
+}
 function apiImageModelSpec(sourceSettings=settings){
-    if(String(sourceSettings?.engine || '') !== 'api') return null;
-    return (modelSpecs?.image_models || {})[String(sourceSettings?.model || '').trim()] || null;
+    const capability = apiImageBoundedCapability(sourceSettings);
+    if(!capability && String(sourceSettings?.engine || '') !== 'api') return null;
+    const specModel = capability?.spec_model || String(sourceSettings?.model || '').trim();
+    return modelSpecs?.image_models?.[specModel] || null;
 }
 // 只有 model_specs 声明了 output_format 的模型才发该字段（#330 MiniMax H3）；其他协议不读。
 function apiImageOutputFormat(sourceSettings=settings){
@@ -3029,9 +3040,58 @@ function apiImageOutputFormat(sourceSettings=settings){
     return param.options.includes(value) ? value : String(param.default || '');
 }
 function apiImageAllowsCustomSize(sourceSettings=settings){
-    return apiImageModelSpec(sourceSettings)?.limits?.custom_size !== false;
+    const capability = apiImageBoundedCapability(sourceSettings);
+    return capability ? capability.custom_size === true : apiImageModelSpec(sourceSettings)?.limits?.custom_size !== false;
+}
+function boundedImagePresetOptions(capability){
+    const options = capability.aspect_ratios || [];
+    const existing = IMAGE_RATIO_PRESETS.filter(([,ratio]) => options.includes(ratio));
+    return [...existing, ...options.filter(ratio => !IMAGE_RATIO_PRESET_KEYS_BY_RATIO[ratio]).map(ratio => [ratio, ratio, ''])];
+}
+function boundedImageAllowsRatio(ratio, capability){
+    if(capability.aspect_ratio_mode !== 'bounded') return capability.aspect_ratios?.includes(ratio) === true;
+    const pair = /^\s*([0-9]{1,6})\s*:\s*([0-9]{1,6})\s*$/.exec(ratio);
+    if(!pair) return false;
+    const [width, height] = pair.slice(1).map(Number);
+    return Math.min(width, height) > 0 && Math.max(width, height) <= capability.max_ratio * Math.min(width, height);
+}
+function boundedImageAspectRatio(sourceSettings, capability){
+    const key = sourceSettings.ratio || 'square';
+    if(key === 'custom' || key === 'source'){
+        const custom = String(sourceSettings.customRatio || '').trim();
+        if(custom) return custom;
+    } else {
+        const ratio = IMAGE_RATIO_PRESETS.find(([value]) => value === key)?.[1] || key;
+        if(boundedImageAllowsRatio(ratio, capability)) return ratio;
+    }
+    const options = boundedImagePresetOptions(capability);
+    return options.find(([, ratio]) => ratio === '1:1')?.[1] || options[0]?.[1] || '';
+}
+function normalizeBoundedImageSize(sourceSettings, capability){
+    const tiers = capability.resolutions || [];
+    const resolution = String(sourceSettings.resolution || '').trim().toLowerCase();
+    if(resolution === 'custom' && capability.custom_size) return;
+    const preferred = String(apiImageModelSpec(sourceSettings)?.parameters?.resolution?.default || '').toLowerCase();
+    sourceSettings.resolution = tiers.includes(resolution) ? resolution : tiers.includes(preferred) ? preferred : tiers.at(-1) || '';
+    if(sourceSettings.ratio === 'custom' || sourceSettings.ratio === 'source') return;
+    const options = boundedImagePresetOptions(capability);
+    if(!options.length) return;
+    const key = sourceSettings.ratio || 'square';
+    if(options.some(([value]) => value === key)) return;
+    const current = IMAGE_RATIO_PRESETS.find(([value]) => value === key)?.[1] || key;
+    const target = ratioLog(current) ?? 0;
+    const score = ([, ratio]) => {
+        const log = ratioLog(ratio);
+        return Math.abs(log - target) + (log && Math.sign(log) !== Math.sign(target) ? Math.LN2 : 0);
+    };
+    sourceSettings.ratio = options.reduce((best, item) => score(item) < score(best) ? item : best)[0];
 }
 function normalizeApiSizeSettings(prefix=''){
+    const capability = !prefix && apiImageBoundedCapability(settings);
+    if(capability){
+        normalizeBoundedImageSize(settings, capability);
+        return;
+    }
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
     if(!prefix && !apiImageAllowsCustomSize(settings)){
@@ -3354,7 +3414,9 @@ function ratioLabel(prefix=''){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const customKey = prefix ? `${prefix}CustomRatio` : 'customRatio';
     const sourceLabel = sourceImageRatioLabel(prefix) || tr('smart.imageRatio');
-    const map = Object.fromEntries(IMAGE_RATIO_PRESETS.map(([value, ratio]) => [value, ratio]));
+    const capability = !prefix && apiImageBoundedCapability(settings);
+    const presets = capability ? boundedImagePresetOptions(capability) : IMAGE_RATIO_PRESETS;
+    const map = Object.fromEntries(presets.map(([value, ratio]) => [value, ratio]));
     map.source = sourceLabel;
     map.custom = settings[customKey] || tr('smart.custom');
     return map[settings[ratioKey] || 'square'] || '1:1';
@@ -3495,6 +3557,20 @@ function renderMsCustomModelPill(){
         </div>
     </div>`;
 }
+function modelscopeModelApiSettings(sourceSettings){
+    return {
+        ...sourceSettings,
+        engine:'api',
+        apiKind:'image',
+        routingMode:'manual',
+        provider_id:'modelscope',
+        model:sourceSettings.msCustomModel || modelscopeImageModels()[0] || '',
+        ratio:sourceSettings.msRatio || 'square',
+        resolution:sourceSettings.msResolution || '1k',
+        customRatio:sourceSettings.msCustomRatio || '',
+        customSize:sourceSettings.msCustomSize || ''
+    };
+}
 function sizePickerScope(prefix=''){
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
@@ -3526,22 +3602,22 @@ function sizePickerLabel(prefix=''){
 function renderSizePickerControl(prefix='', includeSource=false){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
-    const customRatioKey = prefix ? `${prefix}CustomRatio` : 'customRatio';
     if(settings[ratioKey] === 'source') applySourceRatioToSettings(prefix);
-    // 从 canvas.json 读回的节点可能存着旧模型的比例（例如 gpt-image-2.5-flare + portrait14），
-    // 渲染时先收敛一次，避免面板显示一个该模型不支持的比例。
-    if(!prefix) alignRatioToModel(settings);
+    const capability = !prefix && apiImageBoundedCapability(settings);
+    if(capability){
+        normalizeBoundedImageSize(settings, capability);
+    } else if(!prefix) alignRatioToModel(settings);
     const scope = sizePickerScope(prefix);
-    const options = (!prefix && settings.engine === 'api') ? ['auto','1k','2k','4k'] : ['1k','2k','4k'];
+    const options = capability ? capability.resolutions || [] : ['1k','2k','4k'];
     const currentRes = settings[resKey] || ((!prefix && settings.engine === 'api') ? defaultSmartApiResolution(settings.model) : '1k');
     const currentRatio = settings[ratioKey] || 'square';
-    const currentCustomRatio = settings[customRatioKey] || (currentRatio === 'source' ? sourceImageRatioLabel(prefix) : '');
     const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
     const ratios = [
-        ...apiImageRatioPresets(prefix ? null : settings).map(([value, ratio, labelKey]) => [value, ratio, tr(labelKey)]),
+        ...(capability ? boundedImagePresetOptions(capability) : apiImageRatioPresets(prefix ? null : settings))
+            .map(([value, ratio, labelKey]) => [value, ratio, labelKey ? tr(labelKey) : '']),
         ...(includeSource ? [['source', sourceImageRatioLabel(prefix) || tr('smart.sizeRatioSource'), tr('smart.sizeRatioSourceAdaptive')]] : [])
     ];
-    if(!prefix && !apiImageUsesExplicitResolution(settings)){
+    if(!prefix && !capability && !apiImageUsesExplicitResolution(settings)){
         return `<div class="smart-control size-picker-control resolution-free">
             <button class="smart-pill size-picker-pill" type="button"><svg class="ico" aria-hidden="true"><use href="#i-scan-line"/></svg><span class="size-picker-label"><span class="size-picker-type">${escapeHtml(tr('smart.sizeTypeAspect'))}</span><span class="size-picker-dot"></span><span class="size-picker-value">${escapeHtml(ratioLabel(prefix))}</span></span></button>
             <div class="smart-popover size-picker-popover resolution-free">
@@ -3573,14 +3649,14 @@ function renderSizePickerControl(prefix='', includeSource=false){
                     ${ratios.map(([value, label, sub]) => `<button type="button" class="size-picker-option ${value === currentRatio ? 'active' : ''}" data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><small>${escapeHtml(sub)}</small></button>`).join('')}
                 </div>
                 <div class="size-picker-list">
-                    ${options.filter(v => v !== 'auto').map(value => `<button type="button" class="size-picker-option ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}"><span>${value.toUpperCase()}</span></button>`).join('')}
+                    ${options.map(value => `<button type="button" class="size-picker-option ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}"><span>${value.toUpperCase()}</span></button>`).join('')}
                 </div>
             </div>` : ''}
             ${scope === 'custom' ? `<div class="size-picker-pane size-picker-custom">
                 <div class="size-custom-box">
                     <div class="size-custom-title">${escapeHtml(tr('smart.sizeCustomTitle'))}</div>
                     <div class="size-custom-presets">
-                        ${['1k','2k','4k'].map(value => `<button type="button" class="size-custom-preset-btn ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}">${value.toUpperCase()}</button>`).join('')}
+                        ${options.map(value => `<button type="button" class="size-custom-preset-btn ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}">${value.toUpperCase()}</button>`).join('')}
                     </div>
                     <div class="size-custom-row"><input type="number" data-param="${wKey}" value="${escapeHtml(settings[wKey] || '')}" placeholder="${escapeHtml(tr('canvas.width'))}"><span>×</span><input type="number" data-param="${hKey}" value="${escapeHtml(settings[hKey] || '')}" placeholder="${escapeHtml(tr('canvas.height'))}"></div>
                 </div>
@@ -4168,8 +4244,14 @@ function bindDynamicParams(){
             } else if(scope === 'custom'){
                 settings[resKey] = 'custom';
             } else {
-                settings[resKey] = ['1k','2k','4k'].includes(settings[resKey]) ? settings[resKey] : sizePickerDefaultResolution(prefix);
+                const capability = !prefix && apiImageBoundedCapability(settings);
                 if(!settings[ratioKey] || settings[ratioKey] === 'custom') settings[ratioKey] = 'square';
+                if(capability){
+                    if(settings[resKey] === 'custom') settings[resKey] = '';
+                    normalizeBoundedImageSize(settings, capability);
+                } else if(!['1k','2k','4k'].includes(settings[resKey])){
+                    settings[resKey] = sizePickerDefaultResolution(prefix);
+                }
             }
             persistActiveSmartSettings();
             rememberRecentSmartSettings(settings, activeSettingsSubject());
@@ -14836,7 +14918,78 @@ async function handleSmartImageDropPayload(payload, targetId='', opts={}){
         toast(e.message || tr('smart.toastUploadFail'));
     }
 }
+function assertBoundedImageReferenceLimit(sourceSettings, count, projectCanvas){
+    if(projectCanvas && sourceSettings.routingMode !== 'manual') return;
+    const limit = apiImageBoundedCapability(sourceSettings)?.max_reference_images;
+    if(!Number.isInteger(limit) || count <= limit) return;
+    throw new Error(trf('smart.imageReferenceLimitExceeded', {model:sourceSettings.model, limit, count}));
+}
+function prepareBoundedImageRun(sourceSettings, referenceCount, projectCanvas){
+    const capability = apiImageBoundedCapability(sourceSettings);
+    if(!capability) return null;
+    assertBoundedImageReferenceLimit(sourceSettings, referenceCount, projectCanvas);
+    return outpaintSize => boundedImageRunRequest(sourceSettings, capability, outpaintSize);
+}
+function boundedImageRunRequest(sourceSettings, capability, outpaintSize){
+    const effective = {...sourceSettings};
+    if(outpaintSize){
+        effective.ratio = 'custom';
+        effective.customRatio = outpaintSize.aspectRatio || effective.customRatio;
+        if(effective.resolution === 'custom') effective.resolution = '';
+    }
+    normalizeBoundedImageSize(effective, capability);
+    const explicit = effective.resolution === 'custom';
+    const aspectRatio = explicit ? '' : boundedImageAspectRatio(effective, capability);
+    const size = outpaintSize ? '' : boundedImageSizeForRun(effective, capability, aspectRatio);
+    if(outpaintSize ? !boundedImageAllowsRatio(aspectRatio, capability) : !size) throw new Error(tr('smart.imageSizeInvalid'));
+    return {size, aspectRatio, resolution:explicit ? '' : effective.resolution};
+}
+function boundedImageDimensionsAllowed(width, height, capability){
+    if(!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) return false;
+    const pixels = width * height;
+    return pixels >= capability.min_pixels && pixels <= capability.max_pixels
+        && Math.max(width, height) <= capability.max_ratio * Math.min(width, height)
+        && width >= (capability.min_width ?? width) && width <= (capability.max_width ?? width)
+        && height >= (capability.min_height ?? height) && height <= (capability.max_height ?? height)
+        && (!Array.isArray(capability.sizes) || capability.sizes.some(size => size.toLowerCase() === `${width}x${height}`));
+}
+function boundedImageSizeForRun(sourceSettings, capability, aspectRatio){
+    if(sourceSettings.resolution === 'custom'){
+        const size = parseSizeValue(sourceSettings.customSize);
+        const width = Number(size?.width), height = Number(size?.height);
+        return capability.custom_size && boundedImageDimensionsAllowed(width, height, capability) ? `${width}x${height}` : '';
+    }
+    if(!capability.resolutions?.includes(sourceSettings.resolution) || !boundedImageAllowsRatio(aspectRatio, capability)) return '';
+    const nominal = parseSizeValue(SIZE_MAP[sourceSettings.ratio || 'square']?.[sourceSettings.resolution]);
+    const ratio = parseRatioValue(aspectRatio);
+    const side = sourceSettings.resolution === '1.5k' ? 1536 : RES_LONG_SIDE[sourceSettings.resolution];
+    // Round into the bounds rather than independently clamping either edge out of proportion.
+    const w = nominal ? Number(nominal.width) : side * Math.min(1, ratio);
+    const h = nominal ? Number(nominal.height) : side * Math.min(1, 1 / ratio);
+    const min = Math.max(Math.sqrt(capability.min_pixels / (w * h)), (capability.min_width || 1) / w, (capability.min_height || 1) / h);
+    const max = Math.min(Math.sqrt(capability.max_pixels / (w * h)), (capability.max_width ?? Infinity) / w, (capability.max_height ?? Infinity) / h);
+    for(const scale of new Set([Math.max(min, Math.min(1, max)), Math.min(1, max), min, max])){
+        for(const roundWidth of [Math.round, Math.ceil, Math.floor]){
+            for(const roundHeight of [Math.round, Math.ceil, Math.floor]){
+                const width = roundWidth(w * scale), height = roundHeight(h * scale);
+                if(boundedImageDimensionsAllowed(width, height, capability)) return `${width}x${height}`;
+            }
+        }
+    }
+    // An explicit provider size list can constrain geometry independently of the tier.
+    const candidates = (capability.sizes || []).map(parseSizeValue).filter(Boolean).map(size => [Number(size.width), Number(size.height)])
+        .filter(([width, height]) => boundedImageDimensionsAllowed(width, height, capability)
+            && (width === Math.round(height * ratio) || height === Math.round(width / ratio)));
+    const distance = ([width,height]) => Math.abs(Math.log(width * height / (w * h)));
+    return candidates.reduce((best, item) => !best || distance(item) < distance(best) ? item : best, null)?.join('x') || '';
+}
 function sizeForRun(sourceSettings=settings){
+    const capability = canvasCore.apiImageBoundedCapability?.(sourceSettings);
+    if(capability){
+        const effective = {...sourceSettings};
+        normalizeBoundedImageSize(effective, capability);
+        return boundedImageSizeForRun(effective, capability, boundedImageAspectRatio(effective, capability));
+    }
     const fallbackResolution = sourceSettings.engine === 'api' && isGptImageAutoSizeModel(sourceSettings.model)
         ? defaultSmartApiResolution(sourceSettings.model)
         : '1k';
@@ -16068,7 +16221,12 @@ async function prepareGenerationRequest(read, runSettings, isCurrent, {server=fa
     if(!current()) throw conflict();
     const select = value => selectedGenerationMedia(value.refs, runSettings);
     const fingerprint = value => generationRequestFingerprint(value, {refs:select(value), receipts});
-    await assertSavedGenerationMedia(select(request), {receipts, isCurrent:current});
+    const media = select(request);
+    const imageSettings = runSettings.engine === 'runninghub' && runningHubSelectedModel(runSettings)
+        ? runningHubModelApiSettings(runSettings)
+        : runSettings.engine === 'modelscope' ? modelscopeModelApiSettings(runSettings) : runSettings;
+    canvasCore.assertBoundedImageReferenceLimit?.(imageSettings, media.length, canvas?.format === 'firefly-canvas-v1');
+    await assertSavedGenerationMedia(media, {receipts, isCurrent:current});
     const expected = fingerprint(request);
     const verify = async () => {
         if(!server){
@@ -16381,18 +16539,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
             : settings.engine === 'runninghub'
                 ? await runRunningHubGeneration(prompt, refs)
                 : settings.engine === 'modelscope'
-                ? await runApiGeneration(prompt, refs, {
-                    ...settings,
-                    engine:'api',
-                    apiKind:'image',
-                    routingMode:'manual',
-                    provider_id:'modelscope',
-                    model:settings.msCustomModel || modelscopeImageModels()[0] || '',
-                    ratio:settings.msRatio || 'square',
-                    resolution:settings.msResolution || '1k',
-                    customRatio:settings.msCustomRatio || '',
-                    customSize:settings.msCustomSize || ''
-                }, pendingNode, {pendingHistoryId})
+                ? await runApiGeneration(prompt, refs, modelscopeModelApiSettings(settings), pendingNode, {pendingHistoryId})
                 : await runApiGeneration(prompt, refs, settings, pendingNode, {pendingHistoryId, overlapping:priorPendingTasks.length > 0});
         if(isApiLikeEngine(settings.engine) || rhModelMode){
             const taskIds = Array.isArray(outImages?.taskIds) ? outImages.taskIds : [];

@@ -71,10 +71,15 @@ class MinimaxResolutionRoutingTests(unittest.TestCase):
         self.assertIn('resolution', ctx.exception.incompatible_parameters)
 
     def test_source_image_ratio_routes(self):
-        # 「原图比例」算出的非内置比例由适配器近似，预检不拦
-        for ratio in ('1920:1081', '4:1'):
+        # 原图比例不必匹配预设，但不能越过 H3 的 1:3–3:1 边界。
+        for ratio in ('1920:1081', '1:3', '3:1'):
             with self.subTest(ratio=ratio):
                 self.assertEqual(self.route('2K', ratio).provider_id, 'minimax')
+        for ratio in ('1:4', '4:1'):
+            with self.subTest(ratio=ratio):
+                with self.assertRaises(ModelRoutingError) as ctx:
+                    self.route('2K', ratio)
+                self.assertIn('aspect_ratio', ctx.exception.incompatible_parameters)
 
 
 if __name__ == '__main__':
