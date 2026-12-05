@@ -124,10 +124,10 @@ test('actual saved-group renderer budgets complete rows using the scoped gap and
             assert.match(root.querySelector('.smart-group-thumb-grid').getAttribute('style'),new RegExp(`--thumb-max-height:${fullRows}px`));
             assert.equal(root.querySelectorAll('.thumb-item').length,count);
             assert.ok(root.querySelectorAll('.thumb-item').every(cell=>cell.getAttribute('style')==='--thumb-w:192px;--thumb-h:144px'));
-            assert.equal(grid.boxH,20*2+14+8+fullRows);
+            assert.equal(grid.boxH,20*2+16+8+fullRows);
         }
     }
-    assert.deepEqual(fromContext(evaluate(e.ctx,'[SMART_GROUP_LAYOUT.PADDING,SMART_GROUP_LAYOUT.SUMMARY_H,SMART_GROUP_LAYOUT.SUMMARY_GAP,BATCH_THUMB.GAP]')),[20,14,8,12]);
+    assert.deepEqual(fromContext(evaluate(e.ctx,'[SMART_GROUP_LAYOUT.PADDING,SMART_GROUP_LAYOUT.SUMMARY_H,SMART_GROUP_LAYOUT.SUMMARY_GAP,BATCH_THUMB.GAP]')),[20,16,8,12]);
 });
 
 test('manual group geometry is never expanded to fit rows; valid constrained scrolling survives', () => {

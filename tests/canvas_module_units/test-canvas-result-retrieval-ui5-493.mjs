@@ -66,7 +66,7 @@ async function setup(lang = 'zh', change = () => {}) {
 
 test('retrieval footer alone adopts existing batch caption tokens, weight and tracking', () => {
     const caption = declarations(shared, '.batch-statusbar-label'), actual = rule(footer);
-    assert.equal(caption['font-size'], '11px');
+    assert.equal(caption['font-size'], 'var(--font-caption)');
     assert.equal(caption['font-weight'], '700');
     assert.match(foundation, /--font-caption:\s*12px/);
     assert.match(actual.font, /^700 var\(--font-caption, 11px\)\/var\(--line-compact, 1\.3\) var\(--font-sans,/);

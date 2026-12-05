@@ -100,7 +100,7 @@ test('单图布局：宽不超限时按宽算高', () => {
     assert.equal(box.imgH, 195);
     assert.equal(box.boxW, 260 + 32);
     assert.equal(box.boxH, 195 + 32);
-    assert.equal(box.groupBoxH, 14 + 8 + 195 + 32);
+    assert.equal(box.groupBoxH, 16 + 8 + 195 + 32);
 });
 
 test('单图布局：高度超限必须按高反算宽（否则竖图撑破卡片）', () => {

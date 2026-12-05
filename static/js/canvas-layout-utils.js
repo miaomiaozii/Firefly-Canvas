@@ -12,7 +12,7 @@ const BATCH_THUMB = {
 
 const SMART_GROUP_LAYOUT = {
     PADDING: 20,
-    SUMMARY_H: 14,          // summary 行高度（图标+统计文字）
+    SUMMARY_H: 16,          // summary 行高度（图标+统计文字）；#596：12px 字号需 16px 才不裁切
     SUMMARY_GAP: 8,         // summary 到内容的间距
 };
 

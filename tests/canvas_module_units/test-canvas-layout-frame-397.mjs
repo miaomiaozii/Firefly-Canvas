@@ -39,18 +39,19 @@ test('ordinary groups without independent image cards retain the original sizes'
     const p = {...prompt, x:90,y:420};
     const one = [picture('one')];
     const two = [...one, picture('two')];
+    // #596：带 summary 行的分组高度随 SUMMARY_H 14→16 各 +2（314→316、254→256）；其余尺寸沿用 #397 合同。
     const cases = [
         ['empty legacy height', {w:420,h:220}, [], 420, 286],
         ['prompt legacy height', {w:420,h:220,items:['prompt']}, [p], 420, 286],
         ['small prompt', {w:120,h:120,items:['prompt']}, [p], 340, 130],
         ['small empty', {w:80,h:80}, [], 340, 130],
-        ['single own small', {w:120,h:120,images:one}, [], 292, 314],
-        ['single own large', {w:900,h:900,images:one}, [], 292, 314],
-        ['own and prompt small', {w:120,h:120,images:two,items:['prompt']}, [p], 436, 254],
+        ['single own small', {w:120,h:120,images:one}, [], 292, 316],
+        ['single own large', {w:900,h:900,images:one}, [], 292, 316],
+        ['own and prompt small', {w:120,h:120,images:two,items:['prompt']}, [p], 436, 256],
         ['prompt unsized', {items:['prompt']}, [p], 340, 286],
-        ['own and prompt unsized', {images:two,items:['prompt']}, [p], 436, 254],
+        ['own and prompt unsized', {images:two,items:['prompt']}, [p], 436, 256],
         ['two own small', {w:120,h:120,images:two}, [], 120, 120],
-        ['two own unsized', {images:two}, [], 436, 254],
+        ['two own unsized', {images:two}, [], 436, 256],
         ['independent legacy height', {w:420,h:220,items:['result']}, [result], 420, 286],
         ['independent small', {w:120,h:120,items:['result']}, [result], 340, 130],
     ];

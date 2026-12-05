@@ -29,7 +29,7 @@ test('2/4/6/8 exact old/new bounds and unchanged columns, summary and status bar
         const previous = old(`getBatchThumbGridSize(${count})`);
         assert.deepEqual([previous.cols,previous.rows,previous.boxW,previous.boxH], [cols,rows,cols*136+(cols-1)*9+32,rows*102+(rows-1)*9+54]);
         const grid = fromContext(e.ctx.getBatchThumbGridSize(count));
-        assert.deepEqual([grid.cols,grid.rows,grid.boxW,grid.boxH], [cols,rows,width,rows*144+(rows-1)*12+62]);
+        assert.deepEqual([grid.cols,grid.rows,grid.boxW,grid.boxH], [cols,rows,width,rows*144+(rows-1)*12+64]);
         const node = {id:'batch',type:'smart-image',_batchTotal:count,pending:count,images:[]};
         const pending = e.ctx.imageLayout([],1,node);
         const box = e.ctx.pendingBoxSize(count,{node});
@@ -37,7 +37,7 @@ test('2/4/6/8 exact old/new bounds and unchanged columns, summary and status bar
         const complete = e.ctx.imageLayout(Array.from({length:count},(_,i)=>image(i)),1,{...node,pending:0});
         assert.deepEqual([complete.width,complete.height,complete.thumb], [width,grid.gridH+80,192]);
     }
-    assert.deepEqual(fromContext(evaluate(e.ctx,'[SMART_GROUP_LAYOUT.SUMMARY_H,SMART_GROUP_LAYOUT.SUMMARY_GAP,BATCH_STATUSBAR_H]')), [14,8,48]);
+    assert.deepEqual(fromContext(evaluate(e.ctx,'[SMART_GROUP_LAYOUT.SUMMARY_H,SMART_GROUP_LAYOUT.SUMMARY_GAP,BATCH_STATUSBAR_H]')), [16,8,48]);
 });
 
 test('saved batch rows use their 12px gap while ordinary grids retain 8px', () => {
@@ -74,10 +74,16 @@ test('upgrade only both exact old dimensions for same count; retain every coordi
 
 test('single and ungrouped geometry/caps match the actual pre-change implementation', () => {
     const e = fixture(),old=oldApi();
+    // #596：groupBoxH 含 summary 行（SUMMARY_H 14→16），其余几何必须与 #495 之前逐字段一致。
+    const withoutSummary = size => { const {groupBoxH, ...rest} = size; return rest; };
+    const sameExceptSummary = (current, previous) => {
+        assert.equal(current.groupBoxH, previous.groupBoxH + 2);
+        assert.deepEqual(withoutSummary(current), withoutSummary(previous));
+    };
     for(const aspect of [{w:4,h:3},{w:1,h:10},{w:16,h:9},{w:3,h:4}]) {
-        assert.deepEqual(fromContext(e.ctx.getSingleImageLayoutSize(aspect)),old(`getSingleImageLayoutSize(${JSON.stringify(aspect)})`));
+        sameExceptSummary(fromContext(e.ctx.getSingleImageLayoutSize(aspect)), old(`getSingleImageLayoutSize(${JSON.stringify(aspect)})`));
         assert.deepEqual(fromContext(e.ctx.getUngroupedImageSize(aspect)),old(`getUngroupedImageSize(${JSON.stringify(aspect)})`));
-        assert.deepEqual(fromContext(e.ctx.getSingleImageLayoutSize(aspect,640)),old(`getSingleImageLayoutSize(${JSON.stringify(aspect)},640)`));
+        sameExceptSummary(fromContext(e.ctx.getSingleImageLayoutSize(aspect,640)), old(`getSingleImageLayoutSize(${JSON.stringify(aspect)},640)`));
     }
 });
 

@@ -12,7 +12,7 @@
 .anno-pin:hover { color:var(--strong); border-color:var(--strong); }
 
 /* 批注气泡：节点内 (x%, y%)，锚点圆点 + 截断文本 + hover 删除钮 */
-.anno-bubble { position:absolute; transform:translate(-5px, -50%); max-width:190px; display:flex; align-items:center; gap:5px; padding:3px 18px 3px 4px; border-radius:999px; background:color-mix(in srgb, var(--panel) 94%, transparent); border:1px solid var(--line); box-shadow:0 8px 22px var(--shadow); backdrop-filter:blur(10px); font-size:11px; font-weight:750; color:var(--text); cursor:pointer; white-space:nowrap; }
+.anno-bubble { position:absolute; transform:translate(-5px, -50%); max-width:190px; display:flex; align-items:center; gap:5px; padding:3px 18px 3px 4px; border-radius:999px; background:color-mix(in srgb, var(--panel) 94%, transparent); border:1px solid var(--line); box-shadow:0 8px 22px var(--shadow); backdrop-filter:blur(10px); font-size:var(--font-caption); font-weight:750; color:var(--text); cursor:pointer; white-space:nowrap; }
 .anno-bubble:hover { border-color:var(--strong); }
 .anno-bubble:focus-visible { outline:2px solid var(--strong); outline-offset:1px; }
 .anno-bubble-dot { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--strong); }
@@ -28,7 +28,7 @@
 .anno-editor textarea { width:100%; min-height:56px; max-height:140px; resize:vertical; border:1px solid var(--line); border-radius:8px; background:var(--soft); color:var(--text); font-size:12px; font-weight:600; line-height:1.5; padding:6px 8px; font-family:inherit; }
 .anno-editor textarea:focus { outline:none; border-color:var(--strong); }
 .anno-editor-actions { display:flex; gap:6px; justify-content:flex-end; }
-.anno-editor-actions button { height:24px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--muted); font-size:11px; font-weight:750; cursor:pointer; transition:color .12s ease, border-color .12s ease; }
+.anno-editor-actions button { height:24px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--muted); font-size:var(--font-caption); font-weight:750; cursor:pointer; transition:color .12s ease, border-color .12s ease; }
 .anno-editor-actions button:hover { color:var(--strong); border-color:var(--strong); }
 .anno-editor-actions .anno-editor-save { background:var(--accent); border-color:var(--accent); color:var(--accent-text); }
 .anno-editor-actions .anno-editor-save:hover { color:var(--accent-text); opacity:.88; }
