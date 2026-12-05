@@ -583,13 +583,6 @@ def load_env_file():
     except Exception as e:
         logger.warning(f"加载 API/.env 失败: {e}")
 
-@app.exception_handler(RequestValidationError)
-async def request_validation_exception_handler(request: Request, exc: RequestValidationError):
-    return JSONResponse(
-        status_code=422,
-        content={"detail": friendly_validation_error(exc.errors()), "errors": exc.errors()},
-    )
-
 
 
 

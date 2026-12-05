@@ -583,7 +583,98 @@ def friendly_validation_error(errors):
     return '\n'.join(parts) or '请求参数不正确。'
 
 async def request_validation_exception_handler(request: Request, exc: RequestValidationError):
-    return JSONResponse(status_code=422, content={'detail': friendly_validation_error(exc.errors()), 'errors': exc.errors()})
+    from math import isfinite
+    from types import UnionType
+    from typing import Annotated, Union, get_args, get_origin
+
+    from pydantic import BaseModel
+    from pydantic_core import ErrorType, PydanticKnownError
+
+    route = request.scope.get("route")
+    parameter_sources = {"path", "query", "header", "cookie"}
+
+    def child_types(annotation, part):
+        origin, args = get_origin(annotation), get_args(annotation)
+        if origin is Annotated:
+            yield from child_types(args[0], part)
+        elif origin in (Union, UnionType):
+            for option in args:
+                yield from child_types(option, part)
+        elif origin is list and type(part) is int and args:
+            yield args[0]
+        elif type(part) is str and isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            for name, field in annotation.model_fields.items():
+                if part == (field.validation_alias or field.alias or name):
+                    yield field.annotation
+
+    def safe_location(raw_loc, code):
+        if not isinstance(raw_loc, (list, tuple)) or not raw_loc or type(raw_loc[0]) is not str:
+            return []
+        source, *parts = raw_loc
+        if source == "body":
+            if code == "json_invalid":
+                # FastAPI supplies a parse offset rather than a field name for malformed JSON.
+                offset = parts[0] if parts else None
+                return [source, offset] if type(offset) is int and 0 <= offset < 2**63 else [source]
+            body_field = getattr(route, "body_field", None)
+            candidates = [body_field.field_info.annotation] if body_field is not None else []
+            loc = [source]
+        elif source in parameter_sources:
+            params = getattr(getattr(route, "dependant", None), f"{source}_params", ())
+            if not parts or type(parts[0]) is not str:
+                return [source]
+            name, *parts = parts
+            candidates = [field.field_info.annotation for field in params if field.alias == name]
+            loc = [source, name] if candidates else [source]
+        else:
+            return []
+        # Pydantic locations for mappings and extra fields can contain keys from the request.
+        for part in parts:
+            if type(part) is not str and not (type(part) is int and 0 <= part < 2**63):
+                break
+            candidates = [child for annotation in candidates for child in child_types(annotation, part)]
+            if not candidates:
+                break
+            loc.append(part)
+        return loc
+
+    public_errors, friendly_errors = [], []
+    known_codes = get_args(ErrorType)
+    for error in exc.errors():
+        if not isinstance(error, dict):
+            continue
+        code = error.get("type")
+        if type(code) is not str or code not in known_codes:
+            code = "invalid_value"
+        # Re-render known messages from constraint bounds only: validator text, input and
+        # context can contain request values, bytes or objects that JSON cannot encode (#564).
+        context = error.get("ctx")
+        bounds = {}
+        if isinstance(context, dict):
+            for key in ("min_length", "max_length", "limit_value", "gt", "ge", "lt", "le", "multiple_of",
+                        "max_digits", "decimal_places", "whole_digits"):
+                value = context.get(key)
+                if (type(value) is int and abs(value) < 2**63) or (type(value) is float and isfinite(value)):
+                    bounds[key] = value
+        if code == "json_invalid":
+            message = "JSON decode error"
+        elif code == "too_long" and "max_length" in bounds:
+            message = f"Value should have at most {bounds['max_length']} items"
+        elif code == "too_short" and "min_length" in bounds:
+            message = f"Value should have at least {bounds['min_length']} items"
+        else:
+            try:
+                message = PydanticKnownError(code, bounds or None).message()
+            except (KeyError, TypeError, ValueError, OverflowError):
+                message = "Invalid value"
+        public_error = {"loc": safe_location(error.get("loc"), code), "type": code, "msg": message}
+        public_errors.append(public_error)
+        friendly_errors.append({**public_error, "ctx": bounds})
+
+    return JSONResponse(
+        status_code=422,
+        content={"detail": friendly_validation_error(friendly_errors), "errors": public_errors},
+    )
 
 def model_list(env_name, primary, defaults):
     configured = os.getenv(env_name, '')

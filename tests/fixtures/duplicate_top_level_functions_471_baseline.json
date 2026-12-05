@@ -2899,22 +2899,6 @@
         }
       ]
     },
-    "request_validation_exception_handler": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "app/core.py",
-          "ordinal": 1,
-          "ast_sha256": "cd9fe542ced88fd8cd079ee44e0fa994da2ba60369d0164f2742fe58e7f94757"
-        },
-        {
-          "module": "main.py",
-          "ordinal": 1,
-          "ast_sha256": "41536c3737b75186bba1bdc92648070a10652acd1666d978ddac99f5af15a1ac"
-        }
-      ]
-    },
     "reserve_project_image_task": {
       "category": "逻辑已经分叉",
       "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
