@@ -4809,7 +4809,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
                         raise unknown_video_submission(f'{exc}。') from exc
             if poll_urls and on_provider_task is not None:
                 try:
-                    # #82/#544：只有统一格式路径具备可验证的取回绑定。
+                    # #82/#544：只有统一格式路径具备可验证的取回绑定；可灵/RunningHub 等专属适配器尚未接入。
                     await on_provider_task({
                         'provider_id': str(provider.get('id') or ''),
                         'provider_name': str(provider.get('name') or ''),
@@ -4822,6 +4822,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
                     # A sibling GET must not start while its accepted ID is only in memory.
                     if VIDEO_BATCH_RECEIPT_REQUIRED.get():
                         raise
+                    # 单条路径的元数据持久化失败不阻断生成主流程。
             result = raw
             if poll_urls and not outputs:
                 result = await wait_for_video_task(client, provider, task_id, submit_url, poll_urls=poll_urls)

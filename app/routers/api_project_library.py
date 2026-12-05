@@ -3605,7 +3605,7 @@ def _video_task_binding(provider_task):
 def _retained_video_poll(durable, provider_task):
     if is_video_batch(provider_task):
         receipt = {**provider_task, 'slots': [
-            {**{key: slot[key] for key in ('output', 'published', 'failed') if key in slot},
+            {**{key: slot[key] for key in ('output', 'published', 'failed', 'failure', 'failure_status', 'submission_unknown') if key in slot},
              **_video_task_binding(slot)} for slot in provider_task['slots']
         ]}
     elif provider_task.get('task_id'):
@@ -3795,22 +3795,49 @@ async def _archive_video_batch_slot(project_id, task_id, index, candidate):
     return {**item, 'output_id': f'output-{occurrence}', 'output_order': index}
 
 
+def _video_batch_failure(slot, exc, *, sensitive=()):
+    detail = getattr(exc, 'detail', None)
+    reason = detail.get('message') if isinstance(detail, dict) else detail
+    # The video adapter already sanitizes explicit upstream rejections, as for n=1.
+    slot['failure'] = (reason if isinstance(exc, HTTPException) and isinstance(reason, str) else
+                       redact_failure_detail(reason or str(exc) or '没有取得视频', sensitive=sensitive))
+    slot['failure_status'] = getattr(exc, 'status_code', 500)
+    if getattr(exc, 'submission_unknown', False):
+        slot['submission_unknown'] = True
+    else:
+        slot['failed'] = True
+
+
 async def _settle_video_batch(task_id, project_id, payload, request_snapshot, route, references,
                               started_at, batch, *, prior=None, timeout=False, registered_revision=0):
+    slots = batch['slots']
     items = video_batch_unpublished(batch)
-    complete = all(slot.get('output') or slot.get('published') for slot in batch['slots'])
+    retained = any(slot.get('output') or slot.get('published') for slot in slots)
+    complete = all(slot.get('output') or slot.get('published') for slot in slots)
     recoverable = video_batch_recoverable(batch)
-    unknown = not complete and any(not (slot.get('output') or slot.get('published') or slot.get('failed'))
-                                   for slot in batch['slots'])
+    # Empty slots may never have been dispatched; only a bound or explicitly
+    # inconclusive submission justifies the paid-unknown warning.
+    unknown = recoverable or any(slot.get('submission_unknown') for slot in slots)
     status = 'succeeded' if complete else 'timeout' if timeout else 'failed'
-    detail = '' if complete else '视频生成未取回全部请求结果，已取得的视频已保留。'
+    detail = ''
     outcome = {}
     receipt = None
-    if unknown:
-        detail += '服务商可能已扣费，不会自动重新提交。'
-        outcome = _video_poll_fields(recoverable)
-        if timeout:
-            outcome['status_code'] = 504
+    if not complete:
+        reasons = [f"第 {index} 条：{slot['failure']}" for index, slot in enumerate(slots, 1)
+                   if slot.get('failure')]
+        if slots[0].get('failed') and len(reasons) == 1 and not (retained or unknown):
+            detail = slots[0]['failure']
+            outcome['status_code'] = slots[0]['failure_status']
+        else:
+            detail = '\n'.join(reasons) or '视频生成未取回全部请求结果。'
+            if retained:
+                detail += '\n已取得的视频已保留。'
+        if unknown:
+            if '可能已扣费' not in detail:
+                detail += '\n服务商可能已扣费，不会自动重新提交。'
+            outcome = _video_poll_fields(recoverable)
+            if timeout:
+                outcome['status_code'] = 504
     if recoverable:
         receipt = _retained_video_poll(
             {'request_payload': payload.model_dump(), 'created_at': started_at / 1000}, published_video_batch(batch),
@@ -3873,6 +3900,7 @@ async def _run_project_video_batch(task_id, project_id, payload, request_snapsho
     batch = new_video_batch(request_snapshot.count)
     single = replace(request_snapshot, count=1)
     workers = []
+    sensitive = (payload.prompt, *sensitive_provider_values(provider or {}))
 
     async def execute(index, ready, poll):
         async def accept(info):
@@ -3904,12 +3932,13 @@ async def _run_project_video_batch(task_id, project_id, payload, request_snapsho
                 try:
                     candidates, _ = worker.result()
                     item = await _archive_video_batch_slot(project_id, task_id, index, candidates[0])
-                except _image_generation.VideoTaskFailed:
-                    batch['slots'][index]['failed'] = True
-                    break
-                except Exception:
-                    if batch['slots'][index].get('task_id'):
+                except Exception as exc:
+                    slot = batch['slots'][index]
+                    if slot.get('task_id'):
                         raise  # No GET until every observed receipt has reached disk.
+                    _video_batch_failure(slot, exc, sensitive=sensitive)
+                    if index:
+                        await _checkpoint_video_batch(project_id, task_id, batch)
                     break
                 # Some adapters return a video without a queryable task ID. Preserve
                 # what they returned before issuing another paid submission.
@@ -3922,8 +3951,8 @@ async def _run_project_video_batch(task_id, project_id, payload, request_snapsho
             try:
                 candidates, _ = await worker
                 item = await _archive_video_batch_slot(project_id, task_id, index, candidates[0])
-            except _image_generation.VideoTaskFailed:
-                batch['slots'][index]['failed'] = True
+            except _image_generation.VideoTaskFailed as exc:
+                _video_batch_failure(batch['slots'][index], exc, sensitive=sensitive)
             except Exception:
                 # Local and transport failures do not invalidate an accepted receipt.
                 continue
@@ -3989,10 +4018,10 @@ async def _resume_video_batch(task_id, project_id, durable, source, prior, batch
             item = await _archive_video_batch_slot(
                 project_id, task_id, index, {'type': 'url', 'value': urls[0], 'mime_type': content_type_for_path(urls[0])},
             )
-        except _image_generation.VideoTaskFailed:
+        except _image_generation.VideoTaskFailed as exc:
             if not verified:
                 continue
-            slot['failed'] = True
+            _video_batch_failure(slot, exc)
         except Exception:
             continue
         else:

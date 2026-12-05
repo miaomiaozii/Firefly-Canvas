@@ -972,6 +972,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
     def _strip_paid_image_runtime(canvas: Dict[str, Any], terminal_ids: Optional[set[str]] = None) -> None:
         # A portable snapshot does not confer ownership of a paid request.
         # Local rollback separately reconciles image receipts against live history.
+        # Local-edit ownership instead resides in its independent ledger, never in a snapshot.
         for node in canvas.get("nodes") or []:
             if not isinstance(node, dict):
                 continue
