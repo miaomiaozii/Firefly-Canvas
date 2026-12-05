@@ -11,9 +11,7 @@ from app.services.agent_model_catalog import image_spec_candidate_options
 from app.services.agent_refs import IMAGE_TYPES
 from app.services.canvas_image_refs import ReferenceGraph
 from app.services.canvas_image_selection import route_canvas_image, select_canvas_image_model
-from firefly_generation import (
-    ModelRoutingError, checked_image_models, normalize_image_model_capabilities, route_image_generation,
-)
+from firefly_generation import ModelRoutingError, checked_image_models
 
 _WIRE_FIELDS = {"quality": "quality", "outputFormat": "output_format"}
 
@@ -143,7 +141,7 @@ def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=N
 
     def routed_model(payload, request, directory):
         try:
-            return route_canvas_image(request, payload, directory, route_image_generation).model
+            return route_canvas_image(request, payload, directory, core.route_configured_image_generation).model
         except ModelRoutingError:
             return None
 
@@ -162,7 +160,7 @@ def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=N
             return []
         raise _spec_error(first, patch[first], [], reason=exc.message) from exc
     models = checked_image_models(provider)
-    caps = normalize_image_model_capabilities(provider.get("image_model_capabilities"), models, provider)
+    caps = core.normalize_configured_image_capabilities(provider.get("image_model_capabilities"), models, provider)
     declared = {model: {field: {value.lower() for value in values or ()}
                         for field, values in image_spec_candidate_options(model, caps[model]).items()}
                 for model in models}

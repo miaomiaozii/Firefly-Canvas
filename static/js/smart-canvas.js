@@ -3048,12 +3048,18 @@ function boundedImagePresetOptions(capability){
     const existing = IMAGE_RATIO_PRESETS.filter(([,ratio]) => options.includes(ratio));
     return [...existing, ...options.filter(ratio => !IMAGE_RATIO_PRESET_KEYS_BY_RATIO[ratio]).map(ratio => [ratio, ratio, ''])];
 }
+function boundedImageRatioPair(ratio){
+    const pair = /^\s*([0-9]{1,6})\s*:\s*([0-9]{1,6})\s*$/.exec(ratio);
+    if(!pair) return null;
+    const width = Number(pair[1]), height = Number(pair[2]);
+    return width > 0 && height > 0 ? {width, height} : null;
+}
 function boundedImageAllowsRatio(ratio, capability){
     if(capability.aspect_ratio_mode !== 'bounded') return capability.aspect_ratios?.includes(ratio) === true;
-    const pair = /^\s*([0-9]{1,6})\s*:\s*([0-9]{1,6})\s*$/.exec(ratio);
+    const pair = boundedImageRatioPair(ratio);
     if(!pair) return false;
-    const [width, height] = pair.slice(1).map(Number);
-    return Math.min(width, height) > 0 && Math.max(width, height) <= capability.max_ratio * Math.min(width, height);
+    const {width, height} = pair;
+    return Math.max(width, height) <= capability.max_ratio * Math.min(width, height);
 }
 function boundedImageAspectRatio(sourceSettings, capability){
     const key = sourceSettings.ratio || 'square';
@@ -3603,6 +3609,8 @@ function renderSizePickerControl(prefix='', includeSource=false){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
     if(settings[ratioKey] === 'source') applySourceRatioToSettings(prefix);
+    // 从 canvas.json 读回的节点可能存着旧模型的比例（例如 gpt-image-2.5-flare + portrait14），
+    // 渲染时先收敛一次，避免面板显示当前模型不支持的预设比例。
     const capability = !prefix && apiImageBoundedCapability(settings);
     if(capability){
         normalizeBoundedImageSize(settings, capability);
@@ -14928,7 +14936,31 @@ function prepareBoundedImageRun(sourceSettings, referenceCount, projectCanvas){
     const capability = apiImageBoundedCapability(sourceSettings);
     if(!capability) return null;
     assertBoundedImageReferenceLimit(sourceSettings, referenceCount, projectCanvas);
-    return outpaintSize => boundedImageRunRequest(sourceSettings, capability, outpaintSize);
+    return outpaintSize => {
+        assertH3RunRatio(sourceSettings, outpaintSize, capability);
+        return boundedImageRunRequest(sourceSettings, capability, projectCanvas ? outpaintSize : null);
+    };
+}
+function assertH3RunRatio(sourceSettings, outpaintSize, capability=apiImageBoundedCapability(sourceSettings)){
+    if(!['MiniMax-H3-Image', 'MiniMax-H3-Image-Highspeed'].includes(capability?.spec_model)) return;
+    if(!outpaintSize && sourceSettings.ratio !== 'source') return;
+    const ratio = String(outpaintSize?.aspectRatio || sourceSettings.customRatio || '').trim();
+    const limit = capability.max_ratio;
+    const pair = boundedImageRatioPair(ratio);
+    if(!pair || !Number.isFinite(limit) || limit < 1) return;
+    const {width, height} = pair;
+    if(Math.max(width, height) <= limit * Math.min(width, height)) return;
+    const key = outpaintSize ? 'smart.imageOutpaintRatioOutOfRange' : 'smart.imageSourceRatioOutOfRange';
+    throw new Error(trf(key, {model:sourceSettings.model, ratio, limit}));
+}
+function assertH3RunRatioBeforeReferences(sourceSettings, outpaintSize, projectCanvas){
+    if(!outpaintSize && sourceSettings.ratio !== 'source') return;
+    if(!projectCanvas && !sourceSettings.model && isApiLikeEngine(sourceSettings.engine) && sourceSettings.apiKind !== 'video'){
+        const selection = imageProviderSelection(sourceSettings);
+        if(selection.error) return;
+        sourceSettings = {...sourceSettings, provider_id:selection.providerId, model:selection.models[0]};
+    }
+    assertH3RunRatio(sourceSettings, outpaintSize);
 }
 function boundedImageRunRequest(sourceSettings, capability, outpaintSize){
     const effective = {...sourceSettings};
@@ -16072,6 +16104,11 @@ function usesServerImageReferences(runSettings){
     );
 }
 
+function generationOutpaintSize(node, resultNode){
+    const sizeFor = validOutpaintSize;
+    return (resultNode && sizeFor(liveNode(resultNode))) || sizeFor(liveNode(node));
+}
+
 async function resolveWorkflowImageRequest(node, options){
     const selectionError = imageGenerationSelectionError(options.runSettings);
     if(selectionError) throw new Error(selectionError);
@@ -16090,7 +16127,10 @@ async function resolveWorkflowImageRequest(node, options){
     const settingsAtClick = JSON.stringify(smartSettingsForNode(liveNode(node)));
     const isCurrent = () => [node, options.resultNode, options.sourceNode].filter(Boolean).every(item => canvasState.nodes.some(n => n.id === item.id))
         && JSON.stringify(smartSettingsForNode(liveNode(node))) === settingsAtClick && !options.ctx?.runState?.stopRequested;
-    const prepared = await prepareGenerationRequest(currentInput, options.runSettings, isCurrent, {server:true, hold:options.hold});
+    const prepared = await prepareGenerationRequest(currentInput, options.runSettings, isCurrent, {
+        server:true, hold:options.hold,
+        outpaintSize:generationOutpaintSize(node, options.resultNode)
+    });
     if(!loopIntent) return prepared;
     const request = options.hold ? prepared.request : prepared;
     return options.hold ? {...prepared, request:{...request, loopIntent}} : {...request, loopIntent};
@@ -16210,8 +16250,14 @@ async function assertSavedGenerationMedia(refs, {receipts=new Map(), isCurrent=(
     return identities;
 }
 
-async function prepareGenerationRequest(read, runSettings, isCurrent, {server=false, hold=false}={}){
+async function prepareGenerationRequest(read, runSettings, isCurrent, {server=false, hold=false, outpaintSize=null}={}){
     const projectId = canvas.project_id || canvas.project || canvasId;
+    const projectCanvas = canvas?.format === 'firefly-canvas-v1';
+    const imageSettings = runSettings.engine === 'runninghub' && runningHubSelectedModel(runSettings)
+        ? runningHubModelApiSettings(runSettings)
+        : runSettings.engine === 'modelscope' ? modelscopeModelApiSettings(runSettings) : runSettings;
+    // 参考图解析和素材检查也会发请求，不能等任务提交时才拒绝越界比例。
+    assertH3RunRatioBeforeReferences(imageSettings, outpaintSize, projectCanvas);
     const receipts = new Map();
     // Persistence replaces the canvas object even if the selected request did not change.
     const current = () => !canvasProjectDeleted() && (canvas?.project_id || canvas?.project || canvasId) === projectId && isCurrent();
@@ -16222,10 +16268,7 @@ async function prepareGenerationRequest(read, runSettings, isCurrent, {server=fa
     const select = value => selectedGenerationMedia(value.refs, runSettings);
     const fingerprint = value => generationRequestFingerprint(value, {refs:select(value), receipts});
     const media = select(request);
-    const imageSettings = runSettings.engine === 'runninghub' && runningHubSelectedModel(runSettings)
-        ? runningHubModelApiSettings(runSettings)
-        : runSettings.engine === 'modelscope' ? modelscopeModelApiSettings(runSettings) : runSettings;
-    canvasCore.assertBoundedImageReferenceLimit?.(imageSettings, media.length, canvas?.format === 'firefly-canvas-v1');
+    canvasCore.assertBoundedImageReferenceLimit?.(imageSettings, media.length, projectCanvas);
     await assertSavedGenerationMedia(media, {receipts, isCurrent:current});
     const expected = fingerprint(request);
     const verify = async () => {
@@ -16337,7 +16380,9 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
     const isCurrent = () => (canvas.project_id || canvas.project || canvasId) === projectAtClick
         && selectedNode()?.id === node.id && JSON.stringify(smartSettingsForNode(selectedNode())) === settingsAtClick;
     try {
-        request = await prepareGenerationRequest(read, runSettings, isCurrent, {server});
+        request = await prepareGenerationRequest(read, runSettings, isCurrent, {
+            server, outpaintSize:generationOutpaintSize(node)
+        });
         if(projectVideo && !isSmartGroupNode(node)){
             const prompt = request.prompt.trim();
             if(!prompt && smartRunNeedsPrompt(runSettings)){
@@ -16379,7 +16424,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
         toast(tr('smart.toastNeedPrompt'));
         return;
     }
-    const outpaintSize = validOutpaintSize(node);
+    const outpaintSize = generationOutpaintSize(node);
     if(outpaintSize && isApiLikeEngine(settings.engine) && settings.apiKind !== 'video'){
         // #187：扩图几何不能覆盖用户选择的分辨率档位。
         settings = {

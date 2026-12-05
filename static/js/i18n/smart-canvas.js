@@ -1219,6 +1219,8 @@
         "smart.networkInterrupted": { zh: "网络中断", en: "Network interrupted" },
         "smart.projectImageMissingResult": { zh: "项目生图缺少结果节点", en: "Project image generation has no result node" },
         "smart.imageSizeInvalid": { zh: "生图尺寸无效", en: "Invalid image generation size" },
+        "smart.imageSourceRatioOutOfRange": { zh: "{model} 只支持 1:{limit} 到 {limit}:1 的比例，当前原图比例 {ratio} 超出范围，请换一个比例。", en: "{model} supports ratios from 1:{limit} to {limit}:1. The source image ratio {ratio} is out of range; choose a different ratio." },
+        "smart.imageOutpaintRatioOutOfRange": { zh: "{model} 只支持 1:{limit} 到 {limit}:1 的比例，当前扩图比例 {ratio} 超出范围，请调整扩图区域。", en: "{model} supports ratios from 1:{limit} to {limit}:1. The outpaint ratio {ratio} is out of range; adjust the outpaint area." },
         "smart.imageReferenceLimitExceeded": { zh: "{model} 最多支持 {limit} 张参考图，当前有 {count} 张。", en: "{model} accepts up to {limit} reference images; {count} were selected." },
         "smart.refsNotInProject": { zh: "参考图尚未归入当前项目", en: "Reference images are not in the current project yet" },
         "smart.generationMediaNotSaved": { zh: "无法运行：引用「{name}」尚未保存到当前项目，或原文件已不可用。", en: "Cannot run: “{name}” is not saved in this project or its original file is unavailable." },

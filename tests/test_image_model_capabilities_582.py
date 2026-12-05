@@ -6,12 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from firefly_generation import (
-    ImageGenerationRequest,
-    ModelRoutingError,
-    normalize_image_model_capabilities,
-    route_image_generation,
-)
+from app.core import normalize_image_model_capabilities, route_image_generation
+from firefly_generation import ImageGenerationRequest, ModelRoutingError
 
 
 _H3_582 = (

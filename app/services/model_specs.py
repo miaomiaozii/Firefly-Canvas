@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from typing import Any, Dict, List, Optional
+
+from firefly_generation import match_bounded_image_model_spec
 
 # Path to model_specs.json
 _SPECS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 
@@ -63,21 +64,6 @@ def load_specs(force_reload: bool = False) -> Dict[str, Any]:
         raise ValueError(f"Invalid model_specs.json: {e}")
 
 
-def bounded_image_model_spec(model_id: str) -> Optional[tuple[str, Dict[str, Any]]]:
-    """Match a bounded image family without changing the provider's wire model ID."""
-    identifier = str(model_id or '').strip().casefold().rsplit('/', 1)[-1]
-    specs = load_specs().get('image_models', {})
-    candidates = []
-    for canonical, spec in specs.items():
-        if not spec.get('bounded_image_family'):
-            continue
-        prefix = canonical.casefold()
-        # A suffix must start at a token boundary; 5.50 and h3-imagery are unrelated models.
-        if re.match(rf'{re.escape(prefix)}(?:$|[-_:])', identifier):
-            candidates.append((canonical, spec))
-    return max(candidates, key=lambda item: len(item[0]), default=None)
-
-
 def get_model_spec(model_id: str) -> Optional[Dict[str, Any]]:
     """Get specification for a specific model.
     
@@ -98,9 +84,10 @@ def get_model_spec(model_id: str) -> Optional[Dict[str, Any]]:
             if mid.lower() == model_id_lower:
                 return spec
     
-    bounded = bounded_image_model_spec(model_id)
+    image_specs = specs.get('image_models', {})
+    bounded = match_bounded_image_model_spec(model_id, image_specs)
     if bounded:
-        return bounded[1]
+        return image_specs[bounded[0]]
 
     # Keep legacy partial lookup for other models. Applying a bounded spec to a
     # truncated ID here would bypass the router's family boundary.

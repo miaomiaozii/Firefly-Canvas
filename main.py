@@ -67,6 +67,7 @@ if (_os_boot.environ.get("FIREFLY_RUNTIME_ROOT", "").strip()
 import app.services as _svc  # W1c services layer
 from app.services import assets as _asset_services
 from app.services import *
+from app.core import route_configured_image_generation as route_image_generation
 from app.services import agent_host as _agent_host_boot
 
 # #279：sidecar 画布工具回连基址跟随实际监听端口——未显式设置

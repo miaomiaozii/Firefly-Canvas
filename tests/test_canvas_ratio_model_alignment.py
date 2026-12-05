@@ -228,7 +228,7 @@ console.log(JSON.stringify({{
         self.assertRegex(shared, r"runSettings = selectedSettings;\s*if\(!prepareImageRequest\) canvasCore\.alignRatioToModel\(runSettings\);")
         self.assertLess(project.index("prepareImageRequest?.(outpaintSize)"), project.index("sizeForRun(runSettings)"))
         self.assertIn("aspect_ratio:bounded?.aspectRatio ?? aspectRatioForRun(runSettings)", project)
-        self.assertLess(classic.index("prepareImageRequest?.()"), classic.index("sizeForRun(runSettings)"))
+        self.assertLess(classic.index("prepareImageRequest?.(validOutpaintSize(resultNode))"), classic.index("sizeForRun(runSettings)"))
 
     def test_changed_frontend_files_get_a_fresh_cache_buster(self):
         html = (REPO_ROOT / "static" / "smart-canvas.html").read_text(encoding="utf-8")

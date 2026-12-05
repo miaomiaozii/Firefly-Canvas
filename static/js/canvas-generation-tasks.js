@@ -174,7 +174,7 @@ function requireImageProviderSelection(runSettings){
 async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=null, runOptions={}){
     const selection = requireImageProviderSelection(runSettings);
     const projectCanvas = canvas?.format === 'firefly-canvas-v1';
-    // 经典画布没有自动路由；未固定模型时用当前服务商的第一个已勾选模型。
+    // 经典画布入口没有自动路由；未固定模型时用当前服务商的第一个已勾选模型。
     const model = selection.selectedModel || (projectCanvas ? '' : selection.models[0]);
     const imageRefs = imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX);
     const selectedSettings = {...runSettings, provider_id:selection.providerId, model};
@@ -196,7 +196,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             registrationQueued:true
         }));
     }
-    // 尺寸对齐不能改写节点保存的设置。
+    // 两条发送路径都按对齐后的副本计算尺寸，不能改写节点保存的设置。
     runSettings = selectedSettings;
     if(!prepareImageRequest) canvasCore.alignRatioToModel(runSettings);
     if(projectCanvas){
@@ -303,7 +303,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             activeSmartSubmissionRecoveries.delete(recoveryKey);
         }
     }
-    const bounded = prepareImageRequest?.();
+    const bounded = prepareImageRequest?.(validOutpaintSize(resultNode));
     const payload = {prompt, provider_id:runSettings.provider_id, model:runSettings.model, size:bounded?.size ?? sizeForRun(runSettings), quality:runSettings.quality || 'auto', n:1, reference_images:imageRefs};
     const tasks = await Promise.all(Array.from({length:count}, () => fetch('/api/canvas-image-tasks', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(async r => {
         if(!r.ok) throw new Error(await r.text());

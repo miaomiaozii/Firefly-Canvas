@@ -172,7 +172,9 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     loadHostFunctions(ctx, source, ['imageProviders', 'primaryProviderId', 'volcengineProvider', 'orderedProviderModels',
         'apiProviderById', 'imageProviderSelection', 'imageGenerationSelectionError', 'isApiLikeEngine',
         'selectedGenerationMedia', 'generationRequestFingerprint', 'generationMediaIdentity', 'assertSavedGenerationMedia',
-        'prepareGenerationRequest', 'liveNode', 'projectVideoFailure', 'applyApiVideoGenerationResult', 'resumeSavedProjectVideo']);
+        'apiImageBoundedCapability', 'boundedImageRatioPair', 'assertH3RunRatio', 'assertH3RunRatioBeforeReferences',
+        'generationOutpaintSize', 'prepareGenerationRequest', 'liveNode', 'projectVideoFailure',
+        'applyApiVideoGenerationResult', 'resumeSavedProjectVideo']);
     ctx.AbortSignal = AbortSignal;
     loadHostFunctions(ctx, readFileSync('static/js/canvas-media-history.js', 'utf8'), ['mediaReferenceSource']);
     ctx.apiProviders = [{id:'p1', image_models:['m1']}];

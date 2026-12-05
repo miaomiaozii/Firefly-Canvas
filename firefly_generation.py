@@ -2,6 +2,7 @@
 
 Routing selects an execution target and explains incompatibilities without
 consulting an upstream API. Adapters translate the approved request.
+This module deliberately has no HTTP, filesystem, or FastAPI dependencies.
 """
 
 from __future__ import annotations
@@ -367,18 +368,28 @@ def _image_ratio_within_bound(value: str, max_ratio: float) -> bool:
     return min(width, height) > 0 and max(width, height) <= max_ratio * min(width, height)
 
 
+def match_bounded_image_model_spec(
+    model: str, specs: Mapping[str, Mapping[str, Any]]
+) -> tuple[str, Mapping[str, Any]] | None:
+    identifier = str(model or "").strip().casefold().rsplit("/", 1)[-1]
+    # A suffix must start at a token boundary; 5.50 and h3-imagery are unrelated models.
+    matches = ((canonical, spec) for canonical, spec in specs.items() if spec.get("bounded_image_family")
+               and re.match(rf'{re.escape(canonical.casefold())}(?:$|[-_:])', identifier))
+    return max(matches, key=lambda item: len(item[0]), default=None)
+
+
 def normalize_image_model_capabilities(
     value: Any,
     models: Sequence[str],
     provider: Mapping[str, Any] | None = None,
+    *,
+    bounded_image_specs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return sanitized online-image capabilities, bounded by known family specs."""
-    from app.services.model_specs import bounded_image_model_spec
-
+    """Return sanitized online-image capabilities, using the caller's family specs."""
     source = value if isinstance(value, Mapping) else {}
     result: dict[str, dict[str, Any]] = {}
     for model in models:
-        bounded = bounded_image_model_spec(model)
+        bounded = match_bounded_image_model_spec(model, bounded_image_specs or {})
         raw = source.get(model)
         if raw is None and bounded:
             raw = next((item for key, item in source.items() if str(key).casefold() == model.casefold()), None)
@@ -615,6 +626,7 @@ def route_image_generation(
     *,
     provider_id: str = "",
     model: str = "",
+    bounded_image_specs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> GenerationRoute:
     """Choose a compatible online model without modifying request parameters."""
     pinned_provider = str(provider_id or "").strip().lower()
@@ -632,7 +644,8 @@ def route_image_generation(
         available_models = provider.get("available_models") or {}
         discovered_models = _string_list(available_models.get("image_models")) if isinstance(available_models, Mapping) else []
         known_models = list(dict.fromkeys([*models, *discovered_models]))
-        capabilities = normalize_image_model_capabilities(provider.get("image_model_capabilities"), known_models, provider)
+        capabilities = normalize_image_model_capabilities(provider.get("image_model_capabilities"), known_models, provider,
+                                                          bounded_image_specs=bounded_image_specs)
         resolution_tag = str(request_snapshot.get("resolution") or "").strip().lower()
         candidates_to_check: list[str] = []
         if pinned_model:

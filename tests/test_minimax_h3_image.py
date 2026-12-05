@@ -36,7 +36,8 @@ from PIL import Image
 import main
 from app.core import SUPPORTED_PROVIDER_PROTOCOLS, default_api_providers, model_spec_for, normalize_provider
 from app.services import generation
-from firefly_generation import ImageGenerationRequest, ModelRoutingError, route_image_generation
+from app.core import route_image_generation
+from firefly_generation import ImageGenerationRequest, ModelRoutingError
 from tests.provider_contract import ProviderContractCapture, load_provider_contract, normalize_captured_request
 
 PROVIDER_ID = 'minimax'

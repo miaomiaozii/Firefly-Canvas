@@ -69,7 +69,9 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
-from firefly_generation import ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_soon_gemini_native_image_model, normalize_image_model_capabilities, normalize_video_model_capabilities, route_image_generation, route_video_generation
+from firefly_generation import ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_soon_gemini_native_image_model, normalize_video_model_capabilities
+from firefly_generation import normalize_image_model_capabilities as _normalize_image_model_capabilities
+from firefly_generation import route_image_generation as _route_image_generation, route_video_generation
 from local_edit import as_rgba, composite_preserve, composite_rect, encode_png, rasterize_preserve_mask, selection_json
 QUIET_ACCESS_PATHS = {'/api/queue_status', '/api/canvases', '/api/canvases/trash'}
 QUIET_ACCESS_PREFIXES = ('/api/canvases/',)
@@ -739,8 +741,32 @@ def bearer_auth_value(value):
     token = strip_auth_scheme(value, 'Bearer')
     return f'Bearer {token}' if token else ''
 
+def _configured_bounded_image_specs():
+    # The application loads the catalog; the pure router consumes only its data.
+    from app.services.model_specs import load_specs
+
+    return load_specs().get('image_models', {})
+
+
+def normalize_configured_image_capabilities(value, models, provider=None):
+    return _normalize_image_model_capabilities(value, models, provider,
+                                               bounded_image_specs=_configured_bounded_image_specs())
+
+
+def route_configured_image_generation(request, providers, *, provider_id='', model=''):
+    return _route_image_generation(request, providers, provider_id=provider_id, model=model,
+                                   bounded_image_specs=_configured_bounded_image_specs())
+
+
+normalize_image_model_capabilities = normalize_configured_image_capabilities
+route_image_generation = route_configured_image_generation
+
+
 def minimax_default_provider():
-    # #330: keep editable endpoints; model limits come from the same registry as routing.
+    # #330：内置预设便于用户只填 Key；本地兼容口仍可通过 image_generation_endpoint /
+    # image_edit_endpoint 覆盖。H3 线上的 X:Y 各为 1–300 整数，比值 1:3–3:1；
+    # 1K/2K/4K 映射 area、最多 16 张参考图；size 恒为 auto，不透传画布像素。
+    # 能力与路由共用同一份目录，避免预设被合并或覆盖时放宽硬限制。
     minimax_image_models = list(MINIMAX_DEFAULT_IMAGE_MODELS)
     return {'id': 'minimax', 'name': 'MiniMax（海螺）', 'base_url': MINIMAX_DEFAULT_BASE_URL, 'protocol': 'minimax', 'image_request_mode': 'openai', 'image_generation_endpoint': '', 'image_edit_endpoint': '', 'enabled': True, 'primary': False, 'image_models': minimax_image_models, 'image_model_capabilities': normalize_image_model_capabilities({}, minimax_image_models), 'chat_models': [], 'video_models': [], 'ms_loras': [], 'ms_defaults_version': 0, 'volcengine_project_name': '', 'volcengine_region': ''}
 
@@ -4163,10 +4189,10 @@ def snap_size_to_multiple(size, multiple=16):
     return f'{snapped_w}x{snapped_h}'
 
 def clamp_size_to_spec(size, limits):
-    """Clamp explicit pixels while preserving proportions within the model's ratio bound.
+    """按模型硬约束换算像素；合法比例不因档位变化而改动（ADR 0006）。
 
-    #274 / ADR 0006: valid canvas tiers can exceed a generic adapter's pixel
-    limits; translate pixels here without turning a tier into a different ratio.
+    #274 MOSS 可用任意比例，但每边 256–2048、总像素 ≤2097152，且每边必须是 16 的倍数。
+    画布 4K（4096×2304）直接发会 400；通用适配器在发请求前把像素压到合法范围。
     """
     width, height = parse_size_pair(size)
     if not width or not height or not isinstance(limits, dict):
@@ -4214,6 +4240,7 @@ def clamp_size_to_spec(size, limits):
     if max_pixels and w * h > max_pixels:
         scale = math.sqrt(max_pixels / (w * h))
         w, h = w * scale, h * scale
+    # 旧通用档位向下取步进（宁小勿超硬上限），再等比回调保最短边 ≥ min_edge。
     def floor_step(v):
         return max(step, int(math.floor(v / step)) * step)
     w, h = floor_step(w), floor_step(h)

@@ -7,11 +7,11 @@
 import unittest
 
 import main
+from app.core import route_image_generation
 from firefly_generation import (
     ImageGenerationRequest,
     ModelRoutingError,
     _capability_option_match,
-    route_image_generation,
 )
 
 

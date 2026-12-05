@@ -2793,7 +2793,8 @@ def image_request_wire_spec(provider, model, size, quality, image_parameters=Non
             # 没有比例/档位参数时，也不能把超出服务商硬约束的像素直接发出去（如 4K 正方形 4096）。
             size = gpt_image_2_request_size(size)
     else:
-        # The legacy entry point also uses this adapter without project preflight.
+        # #274 / ADR 0006：H3/5.5 由项目路由预检区间；MOSS 等通用适配仍需在发送前
+        # 把档位压到合规像素，只缩分辨率、不改合法比例。经典入口也依靠这层约束。
         limits = (model_spec_for(model) or {}).get('limits') or {}
         if any(limits.get(key) for key in ('max_edge', 'max_pixels', 'min_pixels', 'max_ratio')):
             size = clamp_size_to_spec(size, limits)

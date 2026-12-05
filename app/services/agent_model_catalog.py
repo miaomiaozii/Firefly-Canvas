@@ -17,8 +17,6 @@ from firefly_generation import (
     ModelRoutingError,
     checked_image_model,
     checked_image_models,
-    normalize_image_model_capabilities,
-    route_image_generation,
     soon_gemini_native_model,
 )
 
@@ -110,7 +108,7 @@ def _agent_model_catalog_route_candidate(provider, model: str, caps: dict) -> bo
     request = ImageGenerationRequest(prompt='', size=size, width=None, height=None, aspect_ratio=None, resolution=None)
     pinned = {**provider, 'image_models': [model], 'image_model_capabilities': {model: caps}}
     try:
-        route_image_generation(request, [pinned], provider_id=provider['id'], model=model)
+        core.route_configured_image_generation(request, [pinned], provider_id=provider['id'], model=model)
     except ModelRoutingError:
         return False
     return True
@@ -153,7 +151,7 @@ def _agent_model_catalog_eligible_pairs():
             continue
         # The canvas does not admit models or variants merely present in the discovery list.
         checked = {key: value for key, value in provider.items() if key != 'available_models'}
-        capabilities = normalize_image_model_capabilities(checked.get('image_model_capabilities'), models, checked)
+        capabilities = core.normalize_configured_image_capabilities(checked.get('image_model_capabilities'), models, checked)
         for model in models:
             caps = capabilities[model]
             if not _agent_model_catalog_route_candidate(checked, model, caps):
