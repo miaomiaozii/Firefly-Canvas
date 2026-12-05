@@ -518,7 +518,7 @@ class ResultDownloads:
                     if project_id is not None else next(self._paths(history_id), None))
             if path is None or not path.exists():
                 raise FileNotFoundError(history_id)
-            if self.store.image_result_download_retirement_path(path.parent.parent.name, history_id).exists():
+            if self.store.is_image_result_download_retired(path.parent.parent.name, history_id):
                 raise FileNotFoundError(history_id)
             return json.loads(path.read_text(encoding='utf-8'))
 
@@ -575,7 +575,7 @@ class ResultDownloads:
         return None
 
     def _projects_identity(self):
-        return hashlib.sha256(str(self.app.FIREFLY_PROJECT_STORE.root.resolve()).casefold().encode()).hexdigest()
+        return self.store.image_result_download_projects_identity()
 
     def validate(self, queue, project_id, *, agent_recovery=False):
         if queue['project_id'] != project_id or queue.get('projects_identity') != self._projects_identity():
@@ -727,7 +727,7 @@ class ResultDownloads:
             raise InvalidMutation('原生成模型标识缺失')
         opened = await asyncio.to_thread(self.app.project_store_call, 'open_project', project_id)
         with self.guard:
-            if self.store.image_result_download_retirement_path(project_id, history_id).exists():
+            if self.store.is_image_result_download_retired(project_id, history_id):
                 raise InvalidMutation('原生成记录已删除')
             try:
                 queue = self.load(history_id, project_id)

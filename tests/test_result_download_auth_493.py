@@ -111,7 +111,7 @@ def auth(runtime, monkeypatch, tmp_path):
     app = types.SimpleNamespace(api_headers=ns['api_headers'], get_api_provider_required=lambda *a, **k: current[0],
         project_store_call=store_call, now_ms=lambda: int(time.time()*1000),
         FIREFLY_PROJECT_STORE=types.SimpleNamespace(root=tmp_path / 'projects', result_download_io=threading.RLock(),
-            image_result_download_retirement_path=lambda project, history: tmp_path / 'retired' / project / history))
+            is_image_result_download_retired=lambda project, history: (tmp_path / 'retired' / project / history).exists()))
     ns['_svc']._main = lambda name: {'provider_env_key_value': lambda pid: key[0],
         'get_api_provider_exact': lambda pid: current[0], 'get_api_provider_required': lambda pid: current[0],
         'api_headers': ns['api_headers'], 'run_provider_generation_with_backoff': ns['run_provider_generation_with_backoff'],

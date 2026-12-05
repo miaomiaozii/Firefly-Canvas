@@ -323,6 +323,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self.snapshot_delay = max(0.0, float(snapshot_delay))
         self._lock = threading.RLock()
         self.result_download_io = threading.RLock()
+        self._evicted_image_result_receipts: set[tuple[str, str]] = set()
         self._persisted_canvas_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
         self._canvases: Dict[str, Dict[str, Any]] = {}
         self._recovery_marks: Dict[str, Dict[str, Any]] = {}
@@ -2565,9 +2566,148 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             cls._merge_media_source(record, source_info)
         return record
 
+    _HISTORY_UNDO_LIMIT = 64
+    _HISTORY_UNDO_TTL_MS = 7 * 24 * 60 * 60 * 1000
+    _HISTORY_UNDO_NOT_FOUND = "生成历史撤销记录不存在或已过期（最多保留最近 64 条，最长 7 天）"
+
     def image_result_download_retirement_path(self, project_id, history_id):
         path = Path(self.image_result_download_queue_path(project_id, history_id))
         return self._safe_project_path(path.parent.parent, f"private-result-downloads/.deleted-{history_id}.json")
+
+    def _image_result_download_fence_path(self, project_id, history_id):
+        marker = self.image_result_download_retirement_path(project_id, history_id)
+        return self._safe_project_path(marker.parent.parent, f"private-result-downloads/.retired-{history_id}.json")
+
+    def is_image_result_download_retired(self, project_id, history_id):
+        project_id = _clean_project_id(project_id)
+        with self.result_download_io:
+            return ((project_id, history_id) in self._evicted_image_result_receipts
+                    or self.image_result_download_retirement_path(project_id, history_id).exists()
+                    or self._image_result_download_fence_path(project_id, history_id).exists())
+
+    def _result_download_history_by_id(self, project_dir):
+        path = self._safe_project_path(project_dir, "history.json")
+        # Unlike normal UI reads, missing or malformed history is not an empty authority.
+        rows = _read_project_document(path).get("records")
+        if not isinstance(rows, list):
+            raise ValueError("invalid history")
+        by_id = {}
+        for row in rows:
+            key = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(key, str) or not key.strip() or key in by_id:
+                raise ValueError("invalid history identity")
+            by_id[key] = row
+        return by_id
+
+    def _result_queue_matches(self, queue, project_id, history_id):
+        if not isinstance(queue, dict):
+            return False
+        embedded = queue.get("history")
+        generation = queue.get("generation")
+        task_id, node_id = queue.get("task_id"), queue.get("node_id")
+        if (queue.get("project_id") != project_id or queue.get("history_id") != history_id
+                or queue.get("projects_identity") != self.image_result_download_projects_identity()
+                or not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{32}", generation)
+                or not isinstance(task_id, str) or not task_id.strip()
+                or not isinstance(node_id, str) or not node_id.strip()
+                or not isinstance(embedded, dict)
+                or (embedded.get("id"), embedded.get("task_id"), embedded.get("result_node_id"))
+                    != (history_id, task_id, node_id)
+                or embedded.get("download_generation", generation) != generation):
+            return False
+        items = queue.get("items")
+        return isinstance(items, list) and bool(items) and all(
+            isinstance(item, dict) and isinstance(item.get("id"), str)
+            and re.fullmatch(r"[a-f0-9]{32}", item["id"]) for item in items
+        )
+
+    def image_result_download_projects_identity(self):
+        return hashlib.sha256(str(self.root.resolve()).casefold().encode()).hexdigest()
+
+    def _history_undo_receipts(self, project_id, folder):
+        for marker in folder.glob(".deleted-generation-*.json"):
+            history_id = marker.stem.removeprefix(".deleted-")
+            try:
+                if marker != self.image_result_download_retirement_path(project_id, history_id):
+                    continue
+                info = marker.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                receipt = _read_json(marker)
+                record, queue = receipt.get("record"), receipt.get("queue")
+                token = receipt.get("undo_id")
+                if (not isinstance(record, dict) or record.get("id") != history_id
+                        or any(not isinstance(record.get(key), str) or not record[key].strip()
+                               for key in ("task_id", "result_node_id"))
+                        or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)):
+                    continue
+                if queue is not None and (not self._result_queue_matches(queue, project_id, history_id)
+                        or (queue["task_id"], queue["node_id"], queue["generation"]) != (
+                            record.get("task_id"), record.get("result_node_id"), record.get("download_generation"))):
+                    continue
+                deleted_at = receipt.get("deleted_at", info.st_mtime_ns // 1_000_000)
+                if type(deleted_at) is not int or deleted_at <= 0:
+                    continue
+                yield marker, history_id, receipt, deleted_at, info.st_mtime_ns
+            except (OSError, ValueError, ProjectStoreError):
+                continue
+
+    @staticmethod
+    def _result_download_pending_tasks(canvas):
+        nodes = canvas.get("nodes")
+        if not isinstance(nodes, list):
+            raise ValueError("invalid canvas")
+        pending = set()
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(tasks := node.get("pendingTasks", []), list):
+                raise ValueError("invalid canvas pending tasks")
+            for task in tasks:
+                task_id = task.get("taskId") if isinstance(task, dict) else None
+                if not isinstance(task_id, str) or not task_id.strip():
+                    raise ValueError("invalid pending task identity")
+                pending.add(task_id)
+        return pending
+
+    def _read_result_download_pending_tasks(self, project_dir):
+        canvas = _read_project_document(self._safe_project_path(project_dir, "canvas.json"))
+        return self._result_download_pending_tasks(canvas)
+
+    def _prune_history_undo_receipts(self, project_id, receipts, history, *, startup=False):
+        committed = []
+        for marker, history_id, receipt, deleted_at, mtime in receipts:
+            if history_id in history or "restoring" in receipt:
+                continue
+            try:
+                if Path(self.image_result_download_queue_path(project_id, history_id)).exists():
+                    continue
+            except (OSError, ProjectStoreError):
+                continue
+            committed.append((deleted_at, mtime, marker, history_id, receipt["record"].get("task_id")))
+        cutoff = _now_ms() - self._HISTORY_UNDO_TTL_MS
+        pending = set()
+        pending_checked = False
+        for index, (deleted_at, _, marker, history_id, task_id) in enumerate(sorted(committed, reverse=True)):
+            if index < self._HISTORY_UNDO_LIMIT and deleted_at >= cutoff:
+                continue
+            if not pending_checked:
+                pending_checked = True
+                try:
+                    pending = self._read_result_download_pending_tasks(marker.parent.parent)
+                    if project_id in self._canvases:
+                        pending |= self._result_download_pending_tasks(self._canvases[project_id])
+                except (OSError, ValueError, ProjectStoreError):
+                    pending = None
+            try:
+                if pending is None or task_id in pending:
+                    # A paid pending task can outlive this process. Keep the fence but drop its undo data.
+                    fence = self._image_result_download_fence_path(project_id, history_id)
+                    _write_json_atomic(fence, {"task_id": task_id}, keep_backup=False)
+                marker.unlink()
+            except (OSError, ProjectStoreError):
+                continue
+            if not startup:
+                # A live callback can still hold the old lease after the undo payload is evicted.
+                self._evicted_image_result_receipts.add((project_id, history_id))
 
     @contextmanager
     def _retire_history_result(self, project_id, record):
@@ -2588,43 +2728,121 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise InvalidMutation("原取回记录身份不匹配")
             token = uuid.uuid4().hex
             # Keep the private lease fenced until the authoritative history commit is known.
-            receipt = {"undo_id": token, "record": record, "queue": queue}
+            receipt = {"undo_id": token, "record": record, "queue": queue, "deleted_at": _now_ms()}
             _write_json_atomic(marker, receipt, keep_backup=False)
             try:
                 yield token if queue else None
             except BaseException:
-                if any(row.get("id") == history_id for row in self._load_history(project_id, repair=False)):
-                    marker.unlink(missing_ok=True)
+                try:
+                    if history_id in self._result_download_history_by_id(marker.parent.parent):
+                        marker.unlink(missing_ok=True)
+                except (OSError, ValueError, ProjectStoreError):
+                    pass
                 raise
             else:
                 path.unlink(missing_ok=True)
+                try:
+                    history = self._result_download_history_by_id(marker.parent.parent)
+                    self._prune_history_undo_receipts(project_id, self._history_undo_receipts(project_id, marker.parent), history)
+                except (OSError, ValueError, ProjectStoreError):
+                    # Maintenance must not turn an already committed deletion into a failed request.
+                    pass
 
     def _recover_history_result_transitions(self):
-        for marker in self.root.glob("*/private-result-downloads/.deleted-generation-*.json"):
-            project_id = marker.parent.parent.name
+        for project_dir in self.root.iterdir() if self.root.is_dir() else ():
+            project_id = project_dir.name
             try:
-                receipt = _read_json(marker)
-                history_id = receipt["record"]["id"]
-                if marker != self.image_result_download_retirement_path(project_id, history_id):
+                project_dir = self._project_directory(project_id)
+                folder = self._safe_project_path(project_dir, "private-result-downloads")
+                if not folder.is_dir():
                     continue
-                path = Path(self.image_result_download_queue_path(project_id, history_id))
-                live = next((r for r in self._load_history(project_id, repair=False) if r.get("id") == history_id), None)
+                history = self._result_download_history_by_id(project_dir)
+            except (ProjectStoreError, OSError, ValueError):
+                continue
+            receipts = list(self._history_undo_receipts(project_id, folder))
+            for marker, history_id, receipt, _, _ in receipts:
+                live = history.get(history_id)
                 if live is None:
-                    path.unlink(missing_ok=True)
-                elif (restoring := receipt.get("restoring")) and live.get("download_generation") == restoring["generation"]:
-                    _write_json_atomic(path, restoring, keep_backup=False)
-                    marker.unlink()
-                elif (live.get("download_generation") == receipt["record"].get("download_generation")
-                      and live.get("task_id") == receipt["record"].get("task_id")):
-                    marker.unlink()
-            except (ProjectStoreError, OSError, ValueError, KeyError):
-                # An unreadable authority cannot prove either deletion or restoration.
+                    continue
+                try:
+                    path = Path(self.image_result_download_queue_path(project_id, history_id))
+                    if (restoring := receipt.get("restoring")) and self._result_queue_matches(
+                            restoring, project_id, history_id) and (
+                            live.get("download_generation"), live.get("task_id"), live.get("result_node_id")
+                            ) == (restoring["generation"], restoring["task_id"], restoring["node_id"]):
+                        _write_json_atomic(path, restoring, keep_backup=False)
+                        marker.unlink()
+                    elif ("restoring" not in receipt
+                          and live.get("download_generation") == receipt["record"].get("download_generation")
+                          and live.get("task_id") == receipt["record"].get("task_id")
+                          and live.get("result_node_id") == receipt["record"].get("result_node_id")):
+                        marker.unlink()
+                except (ProjectStoreError, OSError, ValueError):
+                    continue
+            self._cleanup_orphan_result_downloads(project_id, project_dir, folder, history, receipts)
+            self._cleanup_image_result_download_fences(project_id, project_dir, folder, history)
+            self._prune_history_undo_receipts(project_id, receipts, history, startup=True)
+
+    def _cleanup_image_result_download_fences(self, project_id, project_dir, folder, history):
+        pending = None
+        for fence in folder.glob(".retired-generation-*.json"):
+            history_id = fence.stem.removeprefix(".retired-")
+            try:
+                if (history_id in history or fence != self._image_result_download_fence_path(project_id, history_id)
+                        or not stat.S_ISREG(fence.lstat().st_mode)
+                        or self.image_result_download_retirement_path(project_id, history_id).exists()):
+                    continue
+                task_id = _read_json(fence).get("task_id")
+                if not isinstance(task_id, str) or not task_id.strip():
+                    continue
+                if pending is None:
+                    try:
+                        pending = self._read_result_download_pending_tasks(project_dir)
+                    except (OSError, ValueError, ProjectStoreError):
+                        return
+                if task_id not in pending:
+                    fence.unlink()
+            except (OSError, ValueError, ProjectStoreError):
+                continue
+
+    def _cleanup_orphan_result_downloads(self, project_id, project_dir, folder, history, receipts):
+        retired = {ident: receipt.get("queue") for _, ident, receipt, _, _ in receipts if "restoring" not in receipt}
+        pending = None
+        pending_checked = False
+        for path in folder.glob("generation-*.json"):
+            history_id = path.stem
+            if history_id in history:
+                continue
+            try:
+                if path != Path(self.image_result_download_queue_path(project_id, history_id)):
+                    continue
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    continue
+                queue = _read_json(path)
+                if not self._result_queue_matches(queue, project_id, history_id):
+                    continue
+                marker = self.image_result_download_retirement_path(project_id, history_id)
+                if marker.exists():
+                    if queue != retired.get(history_id):
+                        continue
+                else:
+                    # The queue precedes its history write; a pending task can still own it.
+                    if not pending_checked:
+                        pending_checked = True
+                        try:
+                            pending = self._read_result_download_pending_tasks(project_dir)
+                        except (OSError, ValueError, ProjectStoreError):
+                            pass
+                    if pending is None or queue["task_id"] in pending:
+                        continue
+                path.unlink()
+            except (ProjectStoreError, OSError, TypeError, ValueError):
                 continue
 
     def _reject_retired_image_result(self, project_id, history_id, task_id, generation=None):
-        if re.fullmatch(r"generation-[a-f0-9]{32}", str(history_id or "")):
-            if self.image_result_download_retirement_path(project_id, history_id).exists():
-                raise InvalidMutation("原生成记录已删除")
+        if (re.fullmatch(r"generation-[a-f0-9]{32}", str(history_id or ""))
+                and self.is_image_result_download_retired(project_id, history_id)):
+            raise InvalidMutation("原生成记录已删除")
         for record in self._histories.get(project_id, []):
             if record.get("task_id") == task_id and record.get("download_restored"):
                 if generation != record.get("download_generation"):
@@ -2633,21 +2851,21 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
     def restore_history_record(self, project_id, undo_id, *, base_revision):
         if not re.fullmatch(r"[a-f0-9]{32}", undo_id):
-            raise ProjectNotFound("生成历史撤销记录不存在")
+            raise ProjectNotFound(self._HISTORY_UNDO_NOT_FOUND)
         project_id = _clean_project_id(project_id)
         with self._project_operation_lock(project_id), self._lock, self.result_download_io:
             opened, revision = self._open_project_at_revision(project_id, base_revision)
             history = copy.deepcopy(self._history_for_update(project_id))
-            folder = self._project_directory(project_id) / "private-result-downloads"
-            for marker in folder.glob(".deleted-generation-*.json"):
-                try:
-                    receipt = _read_json(marker)
-                except (OSError, ValueError, ProjectStoreError):
-                    continue
-                if receipt.get("undo_id") == undo_id and receipt.get("queue"):
+            folder = self._safe_project_path(self._project_directory(project_id), "private-result-downloads")
+            receipts = list(self._history_undo_receipts(project_id, folder))
+            self._prune_history_undo_receipts(project_id, receipts, {row["id"] for row in history})
+            cutoff = _now_ms() - self._HISTORY_UNDO_TTL_MS
+            for marker, _, receipt, deleted_at, _ in receipts:
+                if (receipt["undo_id"] == undo_id and receipt.get("queue")
+                        and deleted_at >= cutoff and marker.exists()):
                     break
             else:
-                raise ProjectNotFound("生成历史撤销记录不存在")
+                raise ProjectNotFound(self._HISTORY_UNDO_NOT_FOUND)
             row, queue = copy.deepcopy(receipt["record"]), copy.deepcopy(receipt["queue"])
             history_id, task_id, node_id = row["id"], row["task_id"], row["result_node_id"]
             if (marker != self.image_result_download_retirement_path(project_id, history_id)
