@@ -175,7 +175,7 @@ class PreparedReference:
             self._frozen = False
             return
         self.passthrough = False
-        self.raw = raw
+        self.raw = raw  # 调用方传入的原图字节基线（不写回磁盘；阶梯只改发送副本）
         img = Image.open(io.BytesIO(raw))
         dims = reference_pixel_dimensions(*img.size, max_pixels)
         self.pixel_limited = dims != img.size
@@ -186,7 +186,7 @@ class PreparedReference:
                     'code': 'image_generation_reference_resize_unsupported',
                     'message': '参考动图超过尺寸上限，请缩小原图或改用静态参考图。',
                 })
-            raise AnimatedReference('animated reference not supported by budget ladder')
+            raise AnimatedReference('animated reference not supported by budget ladder')  # 诚实拒绝，不做静默取首帧
         img.load()
         self.source_format = img.format or 'PNG'
         self.from_width, self.from_height = img.width, img.height
@@ -259,7 +259,8 @@ class PreparedReference:
         if self.passthrough:
             return []
         edge = max(self._baseline.size)
-        # 透明 PNG 超字节预算才铺白底转 JPEG（#500）。
+        # 放得下就发原尺寸 PNG 保住透明；放不下铺白底走 JPEG 阶梯（用户 2026-11-25 裁定）。
+        # 透明 PNG 只靠缩尺寸降不下来：两张 1650px 压到底线仍各 9.4 MB，超过 Soon 整包上限。
         stages = [('PNG', None)] if self.has_alpha and self.source_format != 'PNG' and not self.pixel_limited else []
         qualities = _QUALITY_STEPS[1:] if self.pixel_limited and not self.has_alpha and self.source_format != 'PNG' else _QUALITY_STEPS
         stages.extend(('JPEG', q) for q in qualities)
