@@ -2711,7 +2711,8 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
         timeout=AI_REQUEST_TIMEOUT, target_url=h3.ORIGIN, direct=load_upstream_direct(),
     ) as client:
         try:
-            response = await client.post(submit_url, headers=headers, json=body, follow_redirects=False)
+            with openai_image_submit_boundary(prompt, provider):
+                response = await client.post(submit_url, headers=headers, json=body, follow_redirects=False)
         except httpx.HTTPError as exc:
             raise _fal_unknown_outcome() from exc
         if response.status_code >= 300:
