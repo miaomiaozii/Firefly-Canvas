@@ -8,6 +8,7 @@ from . import secret_store, write_guard  # noqa: E402
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client
 import logging
 from contextvars import ContextVar
+from io import StringIO
 from firefly_generation import is_soon_gemini_native_image_model
 from .image_request_budget import lookup_known_edit_file_limit
 
@@ -96,36 +97,46 @@ def _update_env_values_unlocked(updates):
     env_file = _svc._main('API_ENV_FILE')
     write_guard.ensure_writable_config(env_file)
     os.makedirs(os.path.dirname(env_file), exist_ok=True)
-    lines = []
-    if os.path.exists(env_file):
-        with open(env_file, 'r', encoding='utf-8-sig') as f:
-            lines = f.read().splitlines()
+    try:
+        with open(env_file, 'r', encoding='utf-8', newline='') as f:
+            original = f.read()
+    except FileNotFoundError:
+        original = ''
+    bom = '\ufeff' if original.startswith('\ufeff') else ''
+    encoded = {key: env_quote(secret_store.encrypt_env_value(value))
+               for key, value in updates.items() if value is not None}
     seen = set()
-    next_lines = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith('#') or '=' not in line:
+    next_lines = [bom]
+    # A removed slot is absent, not a blank assignment. Preserve the raw lines of
+    # unrelated slots, including their ciphertext, whitespace and line endings.
+    for line in StringIO(original[len(bom):], newline=''):
+        key, sep, _ = line.lstrip().partition('=')
+        key = key.strip()
+        if not sep or key.startswith('#') or key not in updates:
             next_lines.append(line)
-            continue
-        key = line.split('=', 1)[0].strip()
-        if key in updates:
-            next_lines.append(f'{key}={env_quote(secret_store.encrypt_env_value(updates[key]))}')
+        elif key in encoded:
+            end = line[len(line.rstrip('\r\n')):]
+            next_lines.append(f'{key}={encoded[key]}{end}')
             seen.add(key)
-        else:
-            next_lines.append(line)
-    for key, value in updates.items():
-        if key not in seen:
-            next_lines.append(f'{key}={env_quote(secret_store.encrypt_env_value(value))}')
-    content = '\n'.join(next_lines).rstrip() + '\n'
+    content = ''.join(next_lines)
+    additions = [f'{key}={value}\n' for key, value in encoded.items() if key not in seen]
+    if additions:
+        if content != bom and not content.endswith(('\r', '\n')):
+            content += '\n'
+        content += ''.join(additions)
     temporary = f"{env_file}.{uuid.uuid4().hex}.tmp"
     try:
-        with open(temporary, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, env_file)
+        if content != original:
+            with open(temporary, 'w', encoding='utf-8', newline='') as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, env_file)
         for key, value in updates.items():
-            os.environ[key] = str(value or '')
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(value or '')
     finally:
         try:
             os.remove(temporary)

@@ -198,7 +198,7 @@ def _provider_env_credentials_present(keys):
 
 def _sync_provider_legacy_credentials(updates):
     if _COMFLY_KEY_ENV in updates:
-        _svc.providers.AI_API_KEY = updates[_COMFLY_KEY_ENV]
+        _svc.providers.AI_API_KEY = updates[_COMFLY_KEY_ENV] or ''
     reload_env_globals()
 
 
@@ -229,14 +229,16 @@ def _apply_provider_settings(items: list[ApiProviderPayload]):
 
     raw = firefly_json_io.read_global_json(_app_main.API_PROVIDERS_FILE, list) or []
     inline_sources = {str(p.get('id') or '').strip().lower(): p for p in raw if isinstance(p, dict)}
-    previous, duplicates, saved_env_origins = {}, set(), {}
+    previous, duplicates, saved_env_origins, saved_slots = {}, set(), {}, {}
     for provider in _app_main.load_api_providers():
         provider_id = provider['id']
         if provider_id in previous:
             duplicates.add(provider_id)
         previous[provider_id] = provider
         origin = provider_origin(provider['base_url'])
+        # Legacy rows can repeat an ID with different protocols and credential slots.
         for key, _ in _provider_credential_slots(provider).values():
+            saved_slots.setdefault(provider_id, set()).add(key)
             saved_env_origins.setdefault(key, set()).add(origin)
     # The retired canonical RunningHub row can still identify a legacy shared wallet's origin.
     for row in raw:
@@ -246,9 +248,12 @@ def _apply_provider_settings(items: list[ApiProviderPayload]):
     effective = {p['id']: p for p in _app_main.merge_default_api_providers(providers.values(), inject_missing=False)}
     clears, requested_keys, receipts = {}, {}, {}
     env_origins = {}
+    deleted = previous.keys() - effective.keys()
     candidates = []
     for provider_id in dict.fromkeys([*previous, *effective]):
         old, new = previous.get(provider_id), effective.get(provider_id)
+        if new is None:
+            continue
         old_origin = provider_origin(old['base_url']) if old and provider_id not in duplicates else None
         new_origin = provider_origin(new['base_url']) if new else None
         same_origin = old_origin is not None and old_origin == new_origin
@@ -285,7 +290,15 @@ def _apply_provider_settings(items: list[ApiProviderPayload]):
             elif not same_origin and new is not None:
                 receipts.setdefault(provider_id, set()).add(field)
 
-    present = _provider_env_credentials_present({key for key, *_ in candidates})
+    # A slot shared with a remaining provider still belongs to it. Its existing
+    # #557 origin and explicit-clear checks above still apply independently.
+    removals = {key for provider_id in deleted for key in saved_slots[provider_id]} - env_origins.keys()
+    try:
+        present = _provider_env_credentials_present({key for key, *_ in candidates})
+    except (OSError, UnicodeError):
+        if not deleted:
+            raise
+        raise HTTPException(status_code=500, detail='无法删除本机保存的服务商密钥，服务商设置未保存。') from None
     for key, provider_id, field, report_clear in candidates:
         if key in present:
             clears[key] = ''
@@ -296,17 +309,36 @@ def _apply_provider_settings(items: list[ApiProviderPayload]):
 
     # Cut off old secrets before publishing new origins. Install replacements only after the
     # provider file and legacy base URL are published; failures leave the affected slot empty.
-    if clears:
-        _app_main.update_env_values(clears)
-        _sync_provider_legacy_credentials(clears)
-    save_api_providers(list(providers.values()))
-    if metadata:
-        _app_main.update_env_values(metadata)
-        reload_env_globals()
-    if encrypted_replacements:
-        _app_main.update_env_values(encrypted_replacements)
-        os.environ.update(replacements)
-        _sync_provider_legacy_credentials(replacements)
+    preclear = clears | dict.fromkeys(removals)
+    if preclear:
+        try:
+            _app_main.update_env_values(preclear)
+        except (OSError, UnicodeError):
+            if not deleted:
+                raise
+            raise HTTPException(status_code=500, detail='无法删除本机保存的服务商密钥，服务商设置未保存。') from None
+        _sync_provider_legacy_credentials(preclear)
+    try:
+        save_api_providers(list(providers.values()))
+    except (OSError, UnicodeError):
+        if not deleted:
+            raise
+        message = ('本机密钥已清除，但无法保存服务商设置，请重试保存。' if preclear
+                   else '无法保存服务商设置，平台删除未保存。')
+        raise HTTPException(status_code=500, detail=message) from None
+    try:
+        if metadata:
+            _app_main.update_env_values(metadata)
+            reload_env_globals()
+        if encrypted_replacements:
+            _app_main.update_env_values(encrypted_replacements)
+            os.environ.update(replacements)
+            _sync_provider_legacy_credentials(replacements)
+    except (OSError, UnicodeError):
+        if not deleted:
+            raise
+        # The committed revision has already changed; the caller must reload instead of repeating it.
+        raise HTTPException(status_code=500, detail='平台删除已保存，但未能完成其余设置，请重新加载后再试。') from None
     return [{'provider_id': provider_id, 'fields': sorted(receipts[provider_id])}
             for provider_id in effective if provider_id in receipts]
 

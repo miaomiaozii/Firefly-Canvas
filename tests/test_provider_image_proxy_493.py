@@ -42,7 +42,18 @@ def isolated_provider_app(tmp_path, monkeypatch):
     monkeypatch.setattr(providers.secret_store, 'decrypt_secret', forbidden)
     monkeypatch.setattr(providers.secret_store, 'encrypt_secret', forbidden)
     monkeypatch.setattr(providers.secret_store, 'decrypt_env_value', forbidden)
-    monkeypatch.setattr(main, 'update_env_values', forbidden)
+    update_env_values = main.update_env_values
+
+    def remove_empty_fixture_slots(updates):
+        # Replacing built-in providers may erase their slots, but this fixture owns no keys.
+        assert updates and all(value is None for value in updates.values())
+        env_file = tmp_path / 'API' / '.env'
+        assert main.API_ENV_FILE == str(env_file) and not env_file.exists()
+        assert all(key not in os.environ for key in updates)
+        update_env_values(updates)
+        assert not env_file.exists() and all(key not in os.environ for key in updates)
+
+    monkeypatch.setattr(main, 'update_env_values', remove_empty_fixture_slots)
     with patch.object(main, 'startup_event', side_effect=forbidden), \
          patch.object(main, 'codex_status_core', side_effect=forbidden), \
          patch.object(main, 'gemini_cli_status_core', side_effect=forbidden):
