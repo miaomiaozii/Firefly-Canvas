@@ -20,6 +20,7 @@ from fastapi import HTTPException
 import httpx
 import pytest
 
+from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.model_specs import load_specs
 from firefly_generation import (
     is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
@@ -43,7 +44,8 @@ def bind_poll_download_ast(path, names, ns):
 def ns():
     scope = dict(httpx=httpx, asyncio=asyncio, Path=Path, Dict=typing.Dict, Any=typing.Any,
                  Tuple=typing.Tuple, re=re, urllib=urllib, ipaddress=ipaddress, math=math,
-                 load_specs=load_specs, is_soon_provider=is_soon_provider,
+                 load_specs=load_specs, run_blocking_to_completion=run_blocking_to_completion,
+                 is_soon_provider=is_soon_provider,
                  is_comfly_image_provider=is_comfly_image_provider, match_seedream_image_spec=match_seedream_image_spec,
                  match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
                  load_upstream_direct=lambda: True,
@@ -73,15 +75,15 @@ def ns():
           '_soon_seedream_wire_profile', 'image_request_wire_spec', '_generate_ai_image_impl',
           '_extract_generation_image', '_split_image_reference_roles', '_require_image_reference_limit',
           '_raise_unavailable_image_reference',
-          # #493：发送副本阶梯接缝在 _generate_ai_image_impl 内被调用；助手与预算模块必须同步进 scope。
           'open_reference_preparation', 'record_reference_preparation', 'snapshot_reference_preparation', 'clear_reference_preparation',
-          '_budgeted_prepared_references', '_reference_report', '_budgeted_json_send'}, scope)
+          '_seedream_reference_pixel_limit', '_budgeted_prepared_references', '_prepare_json_image_references',
+          '_reference_report', '_budgeted_json_send'}, scope)
     import importlib.util as _ilu
     _bspec = _ilu.spec_from_file_location('image_request_budget_poll493', 'app/services/image_request_budget.py')
     _budget_mod = _ilu.module_from_spec(_bspec)
     sys.modules['image_request_budget_poll493'] = _budget_mod  # dataclass 后处理需要模块先在 sys.modules
     _bspec.loader.exec_module(_budget_mod)
-    scope.update(_BudgetPreparedReference=_budget_mod.PreparedReference,
+    scope.update(AnimatedReference=_budget_mod.AnimatedReference, _BudgetPreparedReference=_budget_mod.PreparedReference,
                  _lookup_known_body_limit=_budget_mod.lookup_known_body_limit,
                  _prepare_budgeted_request=_budget_mod.prepare_budgeted_request,
                  _reference_projection=_budget_mod.reference_projection,

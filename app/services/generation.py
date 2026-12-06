@@ -21,12 +21,14 @@ from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, cla
                                   provider_failure, redact_failure_detail, response_failure,
                                   retry_after_seconds, sensitive_provider_values)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
+from .agent_ops_async import run_blocking_to_completion
 from .model_specs import load_specs
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_reference_edit_provider, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
 from .image_transport import create_image_transport_client as _create_image_transport_client, image_response_json as _image_response_json, record_image_decode as _record_image_decode, _record_current_image_decode, _image_upload_retry_scope, image_upload_progress as _image_upload_progress
 from .multipart_edit_budget import MultipartReference, multipart_edit_budget, multipart_edit_budget_scope
-from .image_request_budget import (PreparedReference as _BudgetPreparedReference, lookup_known_body_limit as _lookup_known_body_limit,
+from .image_request_budget import (AnimatedReference, PreparedReference as _BudgetPreparedReference,
+                                   lookup_known_body_limit as _lookup_known_body_limit,
                                    lookup_known_edit_file_limit as _lookup_known_edit_file_limit,
                                    prepare_budgeted_request as _prepare_budgeted_request, reference_projection as _reference_projection,
                                    temporary_413_target as _temporary_413_target)
@@ -65,7 +67,13 @@ def snapshot_reference_preparation():
     return copy.deepcopy(report) if report else None
 
 
-def _budgeted_prepared_references(references):
+def _seedream_reference_pixel_limit(model):
+    match = match_seedream_image_spec(model, load_specs().get('image_models', {}))
+    limit = match[1].get('limits', {}).get('max_reference_pixels') if match else None
+    return limit if type(limit) is int and limit > 0 else None
+
+
+def _budgeted_prepared_references(references, *, max_pixels=None):
     prepared = []
     for index, ref in enumerate(references):
         raw_source = _generation_reference_value(ref)
@@ -82,11 +90,27 @@ def _budgeted_prepared_references(references):
         raw = base64.b64decode(_encoded, validate=True)
         mime = _header[5:].split(';', 1)[0]
         try:
-            prepared.append(_BudgetPreparedReference(index, raw=raw, mime_hint=mime))
-        except ValueError:
-            # 动图等无法阶梯副本：原 data URL 直通，不可压。
+            prepared.append(_BudgetPreparedReference(index, raw=raw, mime_hint=mime, max_pixels=max_pixels))
+        except AnimatedReference:
+            # 只允许已确认未超像素预算的动图原样发送。
+            prepared.append(_BudgetPreparedReference(index, passthrough_value=value))
+        except (OSError, ValueError) as exc:
+            if max_pixels is not None:
+                raise HTTPException(status_code=400, detail={
+                    'code': 'image_generation_reference_invalid',
+                    'message': '参考图无法按尺寸上限准备，请检查原图。',
+                }) from exc
+            if not isinstance(exc, ValueError):
+                raise
             prepared.append(_BudgetPreparedReference(index, passthrough_value=value))
     return prepared
+
+
+async def _prepare_json_image_references(model, references):
+    limit = _seedream_reference_pixel_limit(model) if references else None
+    if limit is not None:
+        return await run_blocking_to_completion(_budgeted_prepared_references, references, max_pixels=limit)
+    return _budgeted_prepared_references(references)
 
 
 def _reference_report(prepared, body_bytes, *, policy, resubmits=0, rejected_bodies=()):
@@ -119,7 +143,7 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit,
                 record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='known_cap', resubmits=1, rejected_bodies=rejected))
             else:
                 record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='known_cap', rejected_bodies=rejected))
-        elif outcome.changed:
+        elif outcome.changed or any(ref.pixel_limited for ref in prepared_refs):
             record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='known_cap'))
         return response, request
     request = build_request(prepared_refs)
@@ -146,8 +170,9 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit,
         request = outcome.request
         response = await send(request)
         resubmits += 1
-    if rejected_bodies:
-        record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy='unknown_cap_413', resubmits=resubmits, rejected_bodies=rejected_bodies))
+    if rejected_bodies or any(ref.pixel_limited for ref in prepared_refs):
+        policy = 'unknown_cap_413' if rejected_bodies else 'reference_pixels'
+        record_reference_preparation(_reference_report(prepared_refs, len(request.content), policy=policy, resubmits=resubmits, rejected_bodies=rejected_bodies))
     return response, request
 import logging
 logger = logging.getLogger(__name__)
@@ -3089,7 +3114,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 # holding one connection for the whole generation (observed 66s), which is easier to drop mid-way.
                 headers_json = {**headers_json, 'x-studio-channel-group': 'default', 'x-studio-request-model': model}
                 json_url = gen_url + ('&' if '?' in gen_url else '?') + 'async=true'
-            prepared_refs = _budgeted_prepared_references(image_refs)
+            prepared_refs = await _prepare_json_image_references(model, image_refs)
 
             def build_json_request(refs_list, _body=body, _extra=extra_body, _has_refs=bool(image_refs), _top=top_level_fields):
                 sent = dict(_body)
@@ -3114,7 +3139,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 body['aspect_ratio'] = fields['aspect_ratio']
             # #500：基线保留原图字节，未登记的体积上限由真实 413 决定；远程参考图不能压缩。
             headers_json = _svc._main('api_headers')(provider=provider, model=model)
-            prepared_refs = _budgeted_prepared_references(image_refs)
+            prepared_refs = await _prepare_json_image_references(model, image_refs)
 
             def build_apimart_request(refs_list, _body=body, _has_refs=bool(image_refs)):
                 sent = dict(_body)
@@ -3130,6 +3155,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         elif image_refs:
             limit = _lookup_known_edit_file_limit(edit_url)
+            max_reference_pixels = _seedream_reference_pixel_limit(model)
 
             def load_edit_files():
                 refs = []
@@ -3138,9 +3164,11 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                     if not path:
                         _raise_unavailable_image_reference(index)
                     try:
-                        optimized = _openai_edit_reference_upload(path, True) if inline_base64 and limit is None else None
+                        # #619: the WebP optimization must not replace an original or capped Seedream copy.
+                        optimize = inline_base64 and limit is None and max_reference_pixels is None
+                        optimized = _openai_edit_reference_upload(path, True) if optimize else None
                         refs.append(MultipartReference(index - 1, Path(path), content_type_for_path(path),
-                                                       optimized=optimized))
+                                                       optimized=optimized, max_pixels=max_reference_pixels))
                     except OSError:
                         _raise_unavailable_image_reference(index)
                 mask = None

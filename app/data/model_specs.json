@@ -1050,6 +1050,7 @@
         "max_pixels": 8294400,
         "max_ratio": 16,
         "max_reference_images": 10,
+        "max_reference_pixels": 35000000,
         "size_multiple": 1
       },
       "source": "BytePlus ModelArk / 火山引擎方舟官方 Seedream 5.5 图像生成参数；#582 离线通用能力，不代表 soon 端点实测"
@@ -1066,7 +1067,7 @@
         "size": {"type": "string"},
         "resolution": {"type": "enum", "options": ["1K", "1.5K", "2K"], "default": "2K"}
       },
-      "limits": {"custom_size": true, "min_pixels": 921600, "max_pixels": 4624220, "max_ratio": 16, "max_reference_images": 10},
+      "limits": {"custom_size": true, "min_pixels": 921600, "max_pixels": 4624220, "max_ratio": 16, "max_reference_images": 10, "max_reference_pixels": 35000000},
       "source": "https://www.volcengine.com/docs/82379/1541523 (Seedream 5.0 Pro / Flash; Soon geometry policy #584)"
     },
     "seedream-v4.5": {
@@ -1081,7 +1082,7 @@
         "size": {"type": "string"},
         "resolution": {"type": "enum", "options": ["2K", "4K"], "default": "2K"}
       },
-      "limits": {"custom_size": true, "min_pixels": 3686400, "max_pixels": 16777216, "max_ratio": 16, "max_reference_images": 14},
+      "limits": {"custom_size": true, "min_pixels": 3686400, "max_pixels": 16777216, "max_ratio": 16, "max_reference_images": 14, "max_reference_pixels": 35000000},
       "source": "https://web.archive.org/web/20260109041708/https://www.volcengine.com/docs/82379/1541523 (Volcengine Seedream 4.0–4.5 API; Soon geometry policy #584)"
     },
     "seedream-v4.0": {
@@ -1096,7 +1097,7 @@
         "size": {"type": "string"},
         "resolution": {"type": "enum", "options": ["1K", "2K", "4K"], "default": "2K"}
       },
-      "limits": {"custom_size": true, "min_pixels": 921600, "max_pixels": 16777216, "max_ratio": 16, "max_reference_images": 14},
+      "limits": {"custom_size": true, "min_pixels": 921600, "max_pixels": 16777216, "max_ratio": 16, "max_reference_images": 14, "max_reference_pixels": 35000000},
       "source": "https://www.volcengine.com/docs/82379/1541523 (Seedream 4.0; Soon geometry policy #584)"
     },
     "seedream-v5-pro": {

@@ -5,11 +5,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from fastapi import HTTPException
 from PIL import Image
 
 from .agent_ops_async import run_blocking_to_completion
 from .generation_failures import MultipartSizeFailure, has_image_acceptance_evidence, redact_failure_detail
-from .image_request_budget import PreparedReference, reference_projection, temporary_413_target
+from .image_request_budget import PreparedReference, reference_pixel_dimensions, reference_projection, temporary_413_target
 
 
 _BATCH = ContextVar('multipart_edit_budget', default=None)
@@ -36,9 +37,10 @@ def multipart_edit_budget(key, load_files, limit, sensitive, has_output):
 
 
 class MultipartReference:
-    def __init__(self, index, path, mime, *, optimized=None):
+    def __init__(self, index, path, mime, *, optimized=None, max_pixels=None):
         self.index = index
         self.path = path
+        self.max_pixels = max_pixels
         self.upload = optimized or (path.name, path, mime)
         self.size = len(optimized[1]) if optimized else path.stat().st_size
         self.prepared = None
@@ -48,20 +50,32 @@ class MultipartReference:
             with Image.open(path) as image:
                 self.exhausted = getattr(image, 'n_frames', 1) > 1
                 fmt = image.format
+                requires_resize = reference_pixel_dimensions(*image.size, max_pixels) != image.size
                 self.row.update(source_format=fmt, final_format='WEBP' if optimized else fmt,
                                 from_width=image.width, from_height=image.height,
                                 width=image.width, height=image.height, quality=None, lossless=bool(optimized))
-        except (OSError, ValueError, Image.DecompressionBombError):
-            # An opaque/animated legacy upload can still be sent as-is, but cannot enter the ladder.
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            if max_pixels is not None:
+                raise HTTPException(status_code=400, detail={
+                    'code': 'image_generation_reference_invalid',
+                    'message': '无法检查参考图的像素尺寸，请检查原图。',
+                }) from exc
+            # An opaque legacy upload can still be sent as-is, but cannot enter the ladder.
             self.exhausted = True
             return
-        if not self.exhausted and not optimized and fmt not in {'PNG', 'JPEG'}:
-            if self._prepare():
-                self._take_stage()
+        if requires_resize:
+            if not self._prepare():
+                raise HTTPException(status_code=400, detail={
+                    'code': 'image_generation_reference_invalid',
+                    'message': '超出尺寸上限的参考图无法缩小，请检查原图。',
+                })
+            self._take_stage()
+        elif max_pixels is None and not self.exhausted and not optimized and fmt not in {'PNG', 'JPEG'} and self._prepare():
+            self._take_stage()
 
     def _prepare(self):
         try:
-            self.prepared = PreparedReference(self.index, raw=self.path.read_bytes())
+            self.prepared = PreparedReference(self.index, raw=self.path.read_bytes(), max_pixels=self.max_pixels)
         except (OSError, ValueError, Image.DecompressionBombError):
             self.exhausted = True
             return False

@@ -134,6 +134,52 @@ class TestSingleRules:
         assert budget.prepare_budgeted_request([ref], build_request=lambda rs: FakeRequest(rs), local_bytes=10 ** 9).body_bytes > 0
 
 
+@pytest.mark.parametrize(('size', 'cap', 'expected'), [
+    ((7000, 5000), 35_000_000, (7000, 5000)),
+    ((7001, 5000), 35_000_000, (7000, 4999)),
+    ((3, 8500), 35_000_000, (2, 8192)),
+    ((8500, 1), 35_000_000, (8192, 1)),
+    ((4096, 4096), 35_000_000, (4096, 4096)),
+    ((8256, 5504), None, (8256, 5504)),
+])
+def test_reference_pixel_dimensions_619(size, cap, expected):
+    assert budget.reference_pixel_dimensions(*size, cap) == expected
+
+
+def test_pixel_cap_keeps_png_alpha_icc_orientation_and_immutable_ladder_619():
+    exif = Image.Exif()
+    exif[274] = 6
+    png = io.BytesIO()
+    with Image.new('RGBA', (240, 120), (90, 120, 180, 130)) as image:
+        image.save(png, 'PNG', icc_profile=b'fixture-color-profile', exif=exif)
+    raw = png.getvalue()
+    assert budget.PreparedReference(0, raw=raw, max_pixels=28_800).current_raw() == raw
+    reference = budget.PreparedReference(0, raw=raw, max_pixels=7200)
+    with Image.open(io.BytesIO(reference.current_raw())) as image:
+        assert image.format == 'PNG' and image.size == (120, 60)
+        assert image.getchannel('A').getextrema() == (130, 130)
+        assert image.info['icc_profile'] == b'fixture-color-profile'
+        assert image.getexif()[274] == 6
+    assert budget.report_note([budget.reference_projection(reference)]) == '参考图已缩小到 120×60'
+    while reference.has_next_stage():
+        reference.advance()
+        with Image.open(io.BytesIO(reference.current_raw())) as image:
+            assert image.size == (120, 60)
+    assert reference.raw == raw
+
+
+def test_reference_pixel_cap_never_flattens_an_animation_619():
+    animation = io.BytesIO()
+    with Image.new('RGB', (80, 40), 'red') as first, Image.new('RGB', (80, 40), 'blue') as second:
+        first.save(animation, 'GIF', save_all=True, append_images=[second], duration=250)
+    with pytest.raises(budget.AnimatedReference):
+        budget.PreparedReference(0, raw=animation.getvalue(), max_pixels=3200)
+    with pytest.raises(HTTPException) as exc:
+        budget.PreparedReference(0, raw=animation.getvalue(), max_pixels=1600)
+    assert exc.value.status_code == 400
+    assert exc.value.detail['code'] == 'image_generation_reference_resize_unsupported'
+
+
 class FakeRequest:
     def __init__(self, refs):
         parts = [f'"img{r.index}":"{r.data_url()}"' for r in refs]

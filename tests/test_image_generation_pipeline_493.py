@@ -34,6 +34,7 @@ from app.services.generation_failures import (
     UpstreamImageFailure, classify_generation_failure, has_image_acceptance_evidence, mark_accepted,
     openai_image_submit_boundary, provider_failure, response_failure, retry_after_seconds,
 )
+from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.model_specs import load_specs
 from firefly_generation import (
     is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
@@ -120,7 +121,7 @@ def pipeline(monkeypatch, tmp_path):
     budget_mod = importlib.util.module_from_spec(budget_spec)
     monkeypatch.setitem(sys.modules, '_budget493', budget_mod)  # dataclass 注解后处理需要模块在 sys.modules
     budget_spec.loader.exec_module(budget_mod)
-    ns.update(_BudgetPreparedReference=budget_mod.PreparedReference,
+    ns.update(AnimatedReference=budget_mod.AnimatedReference, _BudgetPreparedReference=budget_mod.PreparedReference,
               _lookup_known_body_limit=budget_mod.lookup_known_body_limit,
               lookup_known_edit_file_limit=budget_mod.lookup_known_edit_file_limit,
               _prepare_budgeted_request=budget_mod.prepare_budgeted_request,
@@ -129,7 +130,8 @@ def pipeline(monkeypatch, tmp_path):
               _REFERENCE_PREPARATION=ContextVar('refprep493', default=None), copy=_copy_mod)
     bodies('app/services/generation.py', {'clear_reference_preparation', 'snapshot_reference_preparation',
            'open_reference_preparation', 'record_reference_preparation',
-           '_budgeted_prepared_references', '_reference_report', '_budgeted_json_send'}, ns)
+           '_seedream_reference_pixel_limit', '_budgeted_prepared_references', '_prepare_json_image_references',
+           '_reference_report', '_budgeted_json_send'}, ns)
     bodies('app/core.py', {'gemini_image_config', 'validate_generated_image', 'bounded_seedream_size',
            'normalize_volcengine_size', '_configured_bounded_image_specs'}, ns)
     bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider',
@@ -138,7 +140,8 @@ def pipeline(monkeypatch, tmp_path):
            '_gemini_generation_reference_part', '_split_image_reference_roles', '_require_image_reference_limit', '_raise_unavailable_image_reference',
            '_extract_generation_image', '_soon_seedream_wire_profile', 'image_request_wire_spec',
            '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)
-    ns.update(math=math, load_specs=load_specs, is_soon_provider=is_soon_provider,
+    ns.update(math=math, load_specs=load_specs, run_blocking_to_completion=run_blocking_to_completion,
+              is_soon_provider=is_soon_provider,
               is_comfly_image_provider=is_comfly_image_provider, match_seedream_image_spec=match_seedream_image_spec,
               match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
               _GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,

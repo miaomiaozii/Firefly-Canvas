@@ -20,6 +20,7 @@ import io
 import re
 import struct
 from dataclasses import dataclass, field
+from math import isqrt
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
@@ -99,6 +100,16 @@ def _fit_edge(img: Image.Image, ceiling: int) -> Image.Image:
     return img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.LANCZOS)
 
 
+def reference_pixel_dimensions(width: int, height: int, max_pixels: Optional[int]) -> Tuple[int, int]:
+    if max_pixels is None or (max(width, height) <= 8192 and width * height <= max_pixels):
+        return width, height
+    # #619: floor both axes so rounding cannot cross the provider limit.
+    long_edge, short_edge = max(width, height), min(width, height)
+    edge = min(long_edge, 8192, max_pixels, isqrt(max_pixels * long_edge // short_edge))
+    other = max(1, edge * short_edge // long_edge)
+    return (edge, other) if width >= height else (other, edge)
+
+
 def _flatten_on_white(img: Image.Image) -> Image.Image:
     # 透明图超预算转 JPEG 时铺白底（用户 2026-11-25 裁定）；直接 convert('RGB') 会把透明区露成黑块或脏色。
     if img.mode in ('RGBA', 'LA', 'PA') or 'transparency' in img.info:
@@ -109,7 +120,7 @@ def _flatten_on_white(img: Image.Image) -> Image.Image:
     return img.convert('RGB')
 
 
-def encode_stage(img: Image.Image, stage: Tuple, *, icc_profile: Optional[bytes] = None, exif: Any = None) -> bytes:
+def encode_stage(img: Image.Image, stage: Tuple, *, icc_profile: Optional[bytes] = None, exif: Any = None, preserve_png_exif: bool = False) -> bytes:
     fmt = stage[0]
     quality = stage[-1]
     ceiling = stage[1] if len(stage) == 3 else None
@@ -125,18 +136,25 @@ def encode_stage(img: Image.Image, stage: Tuple, *, icc_profile: Optional[bytes]
         # 票面固定 4:4:4；ICC/EXIF 随档携带。
         _flatten_on_white(work).save(buf, 'JPEG', quality=int(quality), subsampling=0, **meta)
     else:
-        work.save(buf, 'PNG', optimize=False, **({'icc_profile': icc_profile} if icc_profile else {}))
+        if not preserve_png_exif:
+            meta.pop('exif', None)
+        work.save(buf, 'PNG', optimize=False, **meta)
     return buf.getvalue()
 
 
+class AnimatedReference(ValueError):
+    """An in-budget animation can pass through but cannot enter the byte ladder."""
+
+
 class PreparedReference:
-    """单张参考图的发送副本状态；基准 = 原图字节（#500：无 4096 预缩放）。
+    """单张发送副本；#619 需要缩小时，字节阶梯也从同一受限基准重新编码。
 
     远程 URL 引用用 passthrough_value 登记：字符串体积诚实计入请求体，
     但没有可压副本，阶梯上永不推进（不抓取、不改写）。"""
 
-    def __init__(self, index: int, raw: Optional[bytes] = None, passthrough_value: Optional[str] = None, mime_hint: Optional[str] = None):
+    def __init__(self, index: int, raw: Optional[bytes] = None, passthrough_value: Optional[str] = None, mime_hint: Optional[str] = None, *, max_pixels: Optional[int] = None):
         self.index = index
+        self.pixel_limited = False
         if passthrough_value is not None:
             self.passthrough = True
             self.raw = b''
@@ -157,10 +175,18 @@ class PreparedReference:
             self._frozen = False
             return
         self.passthrough = False
-        self.raw = raw  # 调用方传入的原图字节基线（不写回磁盘；阶梯只改发送副本）
+        self.raw = raw
         img = Image.open(io.BytesIO(raw))
+        dims = reference_pixel_dimensions(*img.size, max_pixels)
+        self.pixel_limited = dims != img.size
         if getattr(img, 'n_frames', 1) > 1:
-            raise ValueError('animated reference not supported by budget ladder')  # 诚实拒绝，不做静默取首帧
+            img.close()
+            if self.pixel_limited:
+                raise HTTPException(status_code=400, detail={
+                    'code': 'image_generation_reference_resize_unsupported',
+                    'message': '参考动图超过尺寸上限，请缩小原图或改用静态参考图。',
+                })
+            raise AnimatedReference('animated reference not supported by budget ladder')
         img.load()
         self.source_format = img.format or 'PNG'
         self.from_width, self.from_height = img.width, img.height
@@ -187,19 +213,40 @@ class PreparedReference:
                 self._exif = None
         elif _exif_raw is not None:
             self._exif = _exif_raw
+        if self.pixel_limited:
+            if img.mode in ('P', 'PA', 'LA') or 'transparency' in img.info:
+                resample = img.convert('RGBA' if self.has_alpha else 'RGB')
+            else:
+                resample = img
+            self._baseline = resample.resize(dims, Image.Resampling.LANCZOS)
+            if resample is not img:
+                resample.close()
+            img.close()
         self._stages = self._build_stages()
         self.stage = -1
         self.current_bytes = len(raw)
         # mime 以实际解码格式为准，不信扩展名推出的 mime_hint：标错的 mime 会让上游当成坏图忽略。
-        self.current_mime = _MIME_BY_FORMAT.get(self.source_format) or mime_hint or 'image/png'
+        source_mime = Image.MIME.get(self.source_format) if max_pixels is not None else None
+        self.current_mime = _MIME_BY_FORMAT.get(self.source_format) or source_mime or mime_hint or 'image/png'
         self.current_format = self.source_format
         self.quality: Optional[int] = None
         self.lossless = False
-        self.width, self.height = img.width, img.height
+        self.width, self.height = dims
         self._raw_current = raw
         self._data_url: Optional[str] = None
         self._frozen = False
-        if self.source_format not in _SENDABLE_FORMATS:
+        if self.pixel_limited:
+            fmt = 'PNG' if self.has_alpha or self.source_format == 'PNG' else 'JPEG'
+            quality = None if fmt == 'PNG' else _QUALITY_STEPS[0]
+            self._raw_current = encode_stage(self._baseline, (fmt, quality), icc_profile=self._icc,
+                                             exif=self._exif, preserve_png_exif=True)
+            self.current_format = fmt
+            self.current_mime = _MIME_BY_FORMAT[fmt]
+            self.current_bytes = len(self._raw_current)
+            self.lossless = fmt == 'PNG'
+            self.quality = quality
+        elif max_pixels is None and self.source_format not in _SENDABLE_FORMATS:
+            # #619 preserves in-budget Seedream bytes until the byte ladder is actually needed.
             self.advance()
 
     @property
@@ -211,16 +258,11 @@ class PreparedReference:
     def _build_stages(self) -> List[Tuple]:
         if self.passthrough:
             return []
-        edge = max(self.from_width, self.from_height)
-        if self.has_alpha:
-            # 放得下就发原尺寸 PNG 保住透明；放不下铺白底走 JPEG 阶梯（用户 2026-11-25 裁定）。
-            # 透明 PNG 只靠缩尺寸降不下来：两张 1650px 压到底线仍各 9.4 MB，超过 Soon 整包上限。
-            stages: List[Tuple] = [] if self.source_format == 'PNG' else [('PNG', None)]
-            stages.extend(('JPEG', q) for q in _QUALITY_STEPS)
-            stages.extend(('JPEG', ceiling, _FLOOR_QUALITY) for ceiling in _RESIZE_CEILINGS if ceiling < edge)
-            return stages
-        # 不透明 → JPEG（含不透明 PNG 源，重编码即 JPEG）。
-        stages = [('JPEG', q) for q in _QUALITY_STEPS]
+        edge = max(self._baseline.size)
+        # 透明 PNG 超字节预算才铺白底转 JPEG（#500）。
+        stages = [('PNG', None)] if self.has_alpha and self.source_format != 'PNG' and not self.pixel_limited else []
+        qualities = _QUALITY_STEPS[1:] if self.pixel_limited and not self.has_alpha and self.source_format != 'PNG' else _QUALITY_STEPS
+        stages.extend(('JPEG', q) for q in qualities)
         stages.extend(('JPEG', ceiling, _FLOOR_QUALITY) for ceiling in _RESIZE_CEILINGS if ceiling < edge)
         return stages
 
@@ -254,7 +296,7 @@ class PreparedReference:
 
     @property
     def changed(self) -> bool:
-        return self.stage >= 0
+        return self.pixel_limited or self.stage >= 0
 
     def current_raw(self) -> bytes:
         return getattr(self, '_raw_current', self.raw)
@@ -294,6 +336,7 @@ def reference_projection(ref: PreparedReference) -> Dict[str, Any]:
         'byte_count': ref.current_bytes,
         'stage': ref.stage,
         'changed': ref.changed,
+        **({'pixel_limited': True} if ref.pixel_limited else {}),
     }
 
 
@@ -429,5 +472,17 @@ def compression_label(projection: Dict[str, Any]) -> str:
 
 
 def report_note(report: Optional[List[Dict[str, Any]]]) -> str:
-    labels = [compression_label(item) for item in (report or []) if compression_label(item)]
-    return f"已为本次请求压缩：{'；'.join(labels)}" if labels else ''
+    notes = []
+    labels = []
+    for item in report or []:
+        if item.get('pixel_limited'):
+            width, height = item.get('width'), item.get('height')
+            if type(width) is int and type(height) is int and width > 0 and height > 0:
+                notes.append(f'参考图已缩小到 {width}×{height}')
+            if item.get('stage', -1) == -1:
+                continue
+        if label := compression_label(item):
+            labels.append(label)
+    if labels:
+        notes.append(f"已为本次请求压缩：{'；'.join(labels)}")
+    return '；'.join(dict.fromkeys(notes))
