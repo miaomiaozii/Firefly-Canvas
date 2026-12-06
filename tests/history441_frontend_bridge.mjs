@@ -79,9 +79,23 @@ assert.equal(history.find(record=>record.task_id === initial.successId).run_id, 
 assert.equal(node.failedGenerationTasks[0].taskId, initial.failedId);
 const originalOutput = fromContext(node.images[0]);
 assert.ok(originalOutput.output_id);
+let approveRetry, retryPosts = 0;
+const forwardRequest = ctx.fetch;
+ctx.fetch = (url, options = {})=>{
+    if(options.method === 'POST' && url.endsWith('/retry')) retryPosts++;
+    return forwardRequest(url, options);
+};
+ctx.ffDialog = {ask:({danger})=>{
+    assert.equal(danger, true);
+    return new Promise(resolve=>{ approveRetry = resolve; });
+}};
 let retrySettled = false;
 const retrying = globalFunction(ctx, 'retryFailedGeneration')('result').finally(()=>{ retrySettled = true; });
+await settle(()=>typeof approveRetry === 'function');
+assert.equal(retryPosts, 0);
+approveRetry(true);
 await settle(()=>retrySettled);
+assert.equal(retryPosts, 1);
 await retrying;
 assert.equal(evaluate(ctx, 'canvas.history').filter(record=>record.status === 'succeeded').length, 2);
 history = fromContext(evaluate(ctx, 'canvas.history'));

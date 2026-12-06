@@ -663,10 +663,10 @@ video.node-img { object-fit:cover; background:var(--panel); }
 /* #302: 失败态错误文案被 .node-body overflow:hidden 裁切——允许滚动并加高可见行数，不破坏 height:100% 布局规范 */
 .image-node.empty-node:has(.generation-failed) .node-body { overflow:auto; }
 .image-node.empty-node:has(.generation-failed) .generation-failed { min-height:100%; }
-/* #340 顺手：「手动填入 URL」按钮与「重新生成」同款（原零 CSS 浏览器默认外观，#347 FOLLOWUPS 待排项） */
 .generation-failed-retry,.generation-failed-url { display:inline-flex; align-items:center; gap:6px; margin-top:4px; padding:6px 14px; border-radius:8px; border:1px solid var(--line); background:var(--accent); color:var(--accent-text); font-size:12px; cursor:pointer; }
 .generation-failed-retry:hover,.generation-failed-url:hover { filter:brightness(1.08); }
 .generation-failed-retry:disabled,.generation-failed-url:disabled { opacity:.55; cursor:default; }
+.generation-failed-manual-url { display:inline-flex; align-items:center; gap:6px; padding:6px; background:var(--transparent); border:0; color:var(--text); font-size:12px; text-decoration:underline; cursor:pointer; }
 .project-video-receipt { display:grid; justify-items:start; gap:4px; max-width:100%; padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--text); font-size:12px; overflow-wrap:anywhere; }
 .project-video-receipt-overlay { position:absolute; top:8px; left:8px; z-index:8; max-width:calc(100% - 16px); }
 .image-submission-review { display:grid; gap:4px; max-height:100%; overflow:auto; }

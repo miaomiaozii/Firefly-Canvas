@@ -2813,6 +2813,62 @@ for(const partial of [false, true]) test(`#543 return5: a definitive retrieval f
     assert.deepEqual(harness.fetchLog.map(entry=>entry.url), [`${url}?recover=0`, `${url}?recover=1`]);
 });
 
+for(const [reason, safe, evidence] of [
+    ['服务商请求失败：HTTP 500：{"error":{"message":"secret-fixture https://private.invalid/run"}}', 'smart.confirmedImageProviderError'],
+    ['本机桩 图片接口返回非 JSON 响应（状态 200）：secret-fixture https://private.invalid/run', 'smart.confirmedImageInvalidResponse'],
+    ['生图接口没有返回图片数据', 'smart.confirmedImageEmptyResponse'],
+    ['生图任务失败：secret-fixture https://private.invalid/run', 'smart.confirmedImageProviderError',
+        {submission_unknown:false, bound_image_poll:true, upstream_task_id:'provider-closed'}],
+]) test(`#607: reload a confirmed image failure without exposing the provider response (${reason.split('：')[0]})`, async () => {
+    const taskId = 'project_img_confirmed';
+    const node = {id:'img', type:'smart-image', images:[]};
+    const history = [{id:'generation-confirmed', type:'online-image', task_id:taskId,
+        result_node_id:node.id, status:'failed', outputs:[], completed_at:800, error:reason, ...evidence}];
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history}});
+    const card = bindFailedImageCard(ctx, harness, node);
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    await tick();
+    const {html} = card();
+    assert.match(html, /generation-failed-panel/);
+    assert.ok(html.includes(safe), html);
+    assert.match(html, /smart\.confirmedImageNoResult/);
+    assert.match(html, /class="generation-failed-manual-url" data-image-task-url=/);
+    assert.doesNotMatch(html, /secret-fixture|private\.invalid|data-image-task-query/);
+    assert.equal(harness.fetchLog.length, 0, 'durable confirmed history needs no upstream or status request to display');
+});
+
+test('#607: known failure retries only the selected original after confirmation', async () => {
+    const node = {id:'img', type:'smart-image', images:[], failedGenerationTasks:[
+        {taskId:'project_img_confirmed', error:'provider failed'}]};
+    const payload = {result_node_id:'img', prompt:'original'};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const url = '/api/project-library/proj-1/image-generation-tasks/project_img_confirmed';
+    let consent = false;
+    let confirmations = 0;
+    ctx.ffDialog = {ask: async ({message, confirmText, danger}) => {
+        assert.equal(message, 'smart.retryConfirmedImageCharge');
+        assert.equal(confirmText, 'smart.retryUnknownConfirm');
+        assert.equal(danger, true);
+        confirmations++;
+        return consent;
+    }};
+    harness.fetchResponder = (requestUrl, options) => {
+        if(requestUrl === `${url}?recover=0`) return fakeResponse({data:{status:'failed', request_payload:payload}});
+        assert.equal(requestUrl, `${url}/retry`);
+        assert.equal(options.method, 'POST');
+        throw new Error('response lost');
+    };
+    const retry = globalFunction(ctx, 'retryFailedGeneration');
+    await retry(node.id, 'project_img_confirmed');
+    assert.equal(confirmations, 1);
+    assert.equal(harness.fetchLog.filter(entry => entry.options?.method === 'POST').length, 0);
+    consent = true;
+    await Promise.all([retry(node.id, 'project_img_confirmed'), retry(node.id, 'project_img_confirmed')]);
+    assert.equal(confirmations, 2);
+    assert.deepEqual(harness.fetchLog.filter(entry => entry.options?.method === 'POST').map(entry => entry.url), [`${url}/retry`]);
+});
+
 test('#438/#550: retry uses the registered request, even if the current graph has unsaved media', async () => {
     const failed = {taskId:'project_img_original', error:'provider failed'};
     const node = {id:'img', type:'smart-image', failedGenerationTasks:[failed],
@@ -2821,6 +2877,10 @@ test('#438/#550: retry uses the registered request, even if the current graph ha
         reference_asset_ids:['original-saved-asset']};
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
     const url = '/api/project-library/proj-1/image-generation-tasks/project_img_original';
+    ctx.ffDialog = {ask: async ({message}) => {
+        assert.equal(message, 'smart.retryConfirmedImageCharge');
+        return true;
+    }};
     let posts = 0;
     harness.fetchResponder = (requestUrl, options) => {
         if(requestUrl === `${url}?recover=0`) return fakeResponse({data:{status:'failed', request_payload:original}});

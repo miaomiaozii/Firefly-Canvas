@@ -696,6 +696,21 @@ function clearSmartFailedGenerationTasks(node){
     node.failedGenerationTasks = [];
 }
 
+function confirmedImageFailureReason(detail){
+    // A complete failure can display a category, never a provider's diagnostic payload.
+    if(/图片接口返回非 JSON 响应（状态 2\d{2}）/.test(detail || '')) return tr('smart.confirmedImageInvalidResponse');
+    if(/^生图接口没有返回图片数据[。.]?$/.test(detail || '')) return tr('smart.confirmedImageEmptyResponse');
+    return tr('smart.confirmedImageProviderError');
+}
+
+function isConfirmedImageFailure(task){
+    // Retaining the original ID does not imply a recoverable result after a bound terminal rejection.
+    return task.status === 'failed' && !task.termination_reason
+        && task.submission_unknown !== true && task.can_recover !== true
+        && ((!task.upstream_task_id && !task.bound_image_poll)
+            || (task.submission_unknown === false && task.bound_image_poll === true));
+}
+
 function resumeSmartProjectImageFailures(){
     const scope = canvas?.format === 'firefly-canvas-v1' ? projectImageFailureScope() : null;
     if(scope !== activeSmartImageHistoryScope){
@@ -714,14 +729,27 @@ function resumeSmartProjectImageFailures(){
         const taskId = smartHistoryTaskId(record);
         if(!owner || !taskId.startsWith('project_img_')) continue;
         const failed = ['failed', 'timeout'].includes(record.status);
-        if(!failed || record.submission_unknown !== true){
-            const tasks = scope.byNode.get(owner.id);
-            if((!failed || tasks?.get(taskId)?.fromHistory) && tasks?.delete(taskId)) removed = true;
+        const task = {nodeId:owner.id, taskId, error:record.error,
+            at:Number(record.completed_at || record.createdAt || record.created_at || 0)};
+        const current = scope.byNode.get(owner.id)?.get(taskId);
+        const pending = smartPendingTasks(owner).some(item => item.taskId === taskId);
+        // Typed server history is sufficient only when it proves a terminal failure without an original to retrieve.
+        if(!pending && record.type === 'online-image' && isConfirmedImageFailure(record)
+            && Array.isArray(record.outputs) && !record.outputs.length){
+            if(!current?.confirmedFailure){
+                projectImageFailureState(scope, owner.id).set(taskId, {
+                    ...task, error:confirmedImageFailureReason(record.error), confirmedFailure:true, fromHistory:true
+                });
+                scheduleSmartImageHistoryRender(scope);
+            }
             continue;
         }
-        if(smartPendingTasks(owner).some(item => item.taskId === taskId)) continue;
-        candidates.set(taskId, {nodeId:owner.id, taskId, error:record.error,
-            at:Number(record.completed_at || record.createdAt || record.created_at || 0)});
+        if(!failed || record.submission_unknown !== true || current?.confirmedFailure){
+            if((!failed || current?.fromHistory || current?.confirmedFailure) && scope.byNode.get(owner.id)?.delete(taskId)) removed = true;
+            if(current?.confirmedFailure && record.submission_unknown === true) scope.checked.delete(taskId);
+        }
+        if(!failed || record.submission_unknown !== true || pending) continue;
+        candidates.set(taskId, task);
     }
     scope.candidates = candidates;
     scope.queued = [...candidates.values()].filter(task => !scope.checked.has(task.taskId)).sort((a, b) => a.at - b.at);
@@ -976,15 +1004,22 @@ async function pollSmartCanvasTask(taskId){
             }
             if(task.status === 'failed'){
                 const failureResult = absorbProjectGenerationResult(task.result || {}, taskId);
-                const pendingHistoryRecorded = !failureResult?.history_recorded && failSmartPendingHistoryLog(taskId, task.error || tr('smart.errRunFailed'));
+                const history = failureResult?.history_record;
+                const hasOutputs = history?.outputs?.length || failureResult?.image_items?.length || failureResult?.images?.length;
+                const confirmedEmpty = String(taskId).startsWith('project_img_') && !hasOutputs
+                    && !history?.termination_reason && isConfirmedImageFailure(task)
+                    && (task.can_recover === false || history?.type === 'online-image');
+                const safeReason = confirmedEmpty ? confirmedImageFailureReason(task.error) : '';
+                const pendingHistoryRecorded = !failureResult?.history_recorded && failSmartPendingHistoryLog(taskId, safeReason || task.error || tr('smart.errRunFailed'));
                 const projectVideo = String(taskId).startsWith('project_vid_');
                 const paidRecovery = !projectVideo && (task.bound_image_poll || task.submission_unknown || task.can_recover === true);
-                const recoverTaskId = projectVideo || paidRecovery ? '' : (task.upstream_task_id || extractUpstreamTaskId(task.error || ''));
+                const recoverTaskId = projectVideo || paidRecovery || confirmedEmpty ? '' : (task.upstream_task_id || extractUpstreamTaskId(task.error || ''));
                 const error = recoverTaskId
                     ? new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id, kind:task.kind || 'image', message:task.error || tr('smart.errRunFailed')})
                     : new Error(task.error || tr('smart.errRunFailed'));
                 if(paidRecovery) error.canRecover = task.can_recover === true;
                 error.submissionUnknown = !projectVideo && task.submission_unknown === true;
+                if(safeReason && !recoverTaskId) error.confirmedImageFailure = safeReason;
                 // 服务端终态失败须保留失败卡和入口，不按网络问题重试。
                 error.providerFailure = true;
                 if(failureResult?.history_recorded || pendingHistoryRecorded) error.smartGenerationLogged = true;
@@ -1243,16 +1278,18 @@ async function resumeSmartPendingNode(node, logContext={}){
 
             if(isProviderFailure){
                 const at = nowMs();
-                if(typeof e.canRecover === 'boolean'){
+                const message = e.confirmedImageFailure || e.message || tr('smart.errRunFailed');
+                if(typeof e.canRecover === 'boolean' || e.confirmedImageFailure){
                     const scope = projectImageFailureScope();
                     scope.checked.add(task.taskId);
-                    projectImageFailureState(scope, node.id).set(task.taskId, {taskId:task.taskId,
-                        at, canRecover:e.canRecover, submissionUnknown:e.submissionUnknown === true, error:e.message});
+                    projectImageFailureState(scope, node.id).set(task.taskId, {taskId:task.taskId, at,
+                        canRecover:e.canRecover, submissionUnknown:e.submissionUnknown === true,
+                        confirmedFailure:Boolean(e.confirmedImageFailure), error:message});
                 }
                 // 服务端应用过快照也必须保留失败任务，否则会丢失重试入口。
                 node.failedGenerationTasks = Array.isArray(node.failedGenerationTasks) ? node.failedGenerationTasks : [];
                 if(!node.failedGenerationTasks.some(item => item.taskId === task.taskId)){
-                    node.failedGenerationTasks.push({taskId:task.taskId, error:String(e?.message || tr('smart.errRunFailed')).slice(0, 240),
+                    node.failedGenerationTasks.push({taskId:task.taskId, error:String(message).slice(0, 240),
                         at, ...(e.submissionUnknown ? {submissionUnknown:true} : {})});
                 }
                 if(!e?.projectNodeApplied){
@@ -1271,10 +1308,10 @@ async function resumeSmartPendingNode(node, logContext={}){
                     }
                 }
                 if(!e?.smartGenerationLogged){
-                    logTaskResult(task, [], e.message || tr('smart.errRunFailed'));
+                    logTaskResult(task, [], message);
                     if(logContext.run && e && typeof e === 'object') e.smartGenerationLogged = true;
                 }
-                toast(e.submissionUnknown ? tr('smart.submissionUnconfirmed') : (e.message || tr('smart.errRunFailed')).slice(0, 160));
+                toast(e.submissionUnknown ? tr('smart.submissionUnconfirmed') : String(message).slice(0, 160));
                 canvasCore.render();
                 canvasCore.scheduleSave();
                 return {failure:e};
@@ -1348,7 +1385,8 @@ async function retryFailedGeneration(nodeId, expectedTaskId){
 }
 
 async function retryFailedGenerationInner(node, expectedTaskId){
-    const [failedTask] = smartFailedGenerationTasks(node);
+    const latestFailure = item => smartFailedGenerationTasks(item)[0];
+    const failedTask = latestFailure(node);
     // 远端更新替换了失败卡时，旧按钮不能触发另一条任务的计费。
     if((expectedTaskId && failedTask?.taskId !== expectedTaskId) || failedTask?.statusUnavailable) return;
     const readProjectId = () => canvas.project_id || canvas.project || canvasCore.canvasId;
@@ -1399,20 +1437,23 @@ async function retryFailedGenerationInner(node, expectedTaskId){
         }
     }
     if(readProjectId() !== projectId) return;
-    if(unknownRetry){
+    if(canvas?.versionRestoreRequiresReload) return;
+    const retry = unknownRetry || (!unverifiedPaidTask && durableRetry);
+    if(retry){
         const confirmed = await window.ffDialog?.ask({
             activation: 'background',
             title: tr('smart.retryUnknownTitle'),
-            message: tr(unknownRetry.canRecover ? 'smart.retryUnknownChargeRecover' : 'smart.retryUnknownCharge'),
+            message: tr(unknownRetry
+                ? (unknownRetry.canRecover ? 'smart.retryUnknownChargeRecover' : 'smart.retryUnknownCharge')
+                : 'smart.retryConfirmedImageCharge'),
             confirmText: tr('smart.retryUnknownConfirm'),
             cancelText: tr('common.cancel'),
             danger: true,
         });
-        if(confirmed !== true || readProjectId() !== projectId) return;
-    }
-    if(canvas?.versionRestoreRequiresReload) return;
-    const retry = unknownRetry || (!unverifiedPaidTask && durableRetry);
-    if(retry){
+        const currentNode = canvasState.nodes.find(item => item.id === node.id);
+        if(confirmed !== true || readProjectId() !== projectId || !currentNode
+            || latestFailure(currentNode)?.taskId !== failedTask.taskId) return;
+        if(canvas?.versionRestoreRequiresReload) return;
         const {url, payload} = retry;
         try {
             // #438: 服务端按原任务去重；即使重试请求已落盘但响应丢失，再点也是同一次重试。
@@ -1422,8 +1463,9 @@ async function retryFailedGenerationInner(node, expectedTaskId){
             if(!response.ok || !task.task_id || !task.idempotency_key){
                 throw new Error(typeof task.detail === 'string' ? task.detail : tr('smart.recoverSubmitFailed'));
             }
-            if(readProjectId() !== projectId) return;
-            await resumeSmartGenerationSubmission(node, {
+            const registeredNode = canvasState.nodes.find(item => item.id === currentNode.id);
+            if(readProjectId() !== projectId || !registeredNode) return;
+            await resumeSmartGenerationSubmission(registeredNode, {
                 requestPayload:payload,
                 idempotencyKey:task.idempotency_key
             }, {task});

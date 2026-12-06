@@ -2018,6 +2018,14 @@ function smartHistoryDisplayLogs(logs){
     });
 }
 
+function smartHistoryFailureText(log){
+    if(log?.type === 'online-image' && log.status === 'failed' && !log.termination_reason){
+        if(log.submission_unknown === true) return tr('smart.submissionUnconfirmed');
+        if(Array.isArray(log.outputs) && !log.outputs.length) return tr('smart.confirmedImageProviderError');
+    }
+    return log?.error || '';
+}
+
 function smartHistoryLogCardHtml(log, historyIndex){
         const retrieval = window.canvasResultRetrieval;
         const retrievalGroup = retrieval?.historyGroup(log);
@@ -2056,6 +2064,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
             || '';
         const upstreamDeleted = Array.isArray(log.deletedReferenceTombstones) && log.deletedReferenceTombstones.length > 0;
         const failed = log.status === 'failed';
+        const errorMessage = smartHistoryFailureText(log);
         const cancelled = log.status === 'cancelled';
         const pending = log.status === 'pending';
         let thumbHtml = '';
@@ -2139,11 +2148,11 @@ function smartHistoryLogCardHtml(log, historyIndex){
                  ${promptPreview}
                  ${upstreamDeleted ? `<div class="log-reference-deleted" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>` : ''}
                  ${log.reference_note ? `<div class="log-reference-prepared" role="status"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(String(log.reference_note))}</span></div>` : ''}
-                 ${log.error ? `<button class="log-error long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(tr('smart.generationErrorFull'))}" aria-label="${escapeAttr(tr('smart.generationErrorFull'))}"><span>${escapeHtml(log.error)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
+                 ${errorMessage ? `<button class="log-error long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(tr('smart.generationErrorFull'))}" aria-label="${escapeAttr(tr('smart.generationErrorFull'))}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              </div>
              <div class="log-buttons">
                   ${pending && projectTask ? `<button type="button" data-history-cancel-task="${escapeAttr(taskId)}" title="${escapeAttr(tr('canvas.historyCancelTaskTitle'))}" aria-label="${escapeAttr(tr('canvas.historyCancelTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-square"/></svg><span>${escapeHtml(tr('canvas.historyCancelTask'))}</span></button>` : ''}
-                  ${failed && projectTask && !retrievalGroup ? `<button type="button" data-history-retry-task="${escapeAttr(taskId)}" title="${escapeAttr(tr('canvas.historyRetryTaskTitle'))}" aria-label="${escapeAttr(tr('canvas.historyRetryTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-redo-2"/></svg><span>${escapeHtml(tr('canvas.historyRetryTask'))}</span></button>` : ''}
+                  ${failed && projectTask && !retrievalGroup && log.submission_unknown !== true ? `<button type="button" data-history-retry-task="${escapeAttr(taskId)}" title="${escapeAttr(tr('canvas.historyRetryTaskTitle'))}" aria-label="${escapeAttr(tr('canvas.historyRetryTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-redo-2"/></svg><span>${escapeHtml(tr('canvas.historyRetryTask'))}</span></button>` : ''}
                   ${!pending && (!retrievalRow || log._retrievalFirst) && (imageOutputCount || (failed && log.kind !== 'video')) ? `<button type="button" data-history-send-all title="${escapeAttr(tr('canvas.sendToCanvas'))}" aria-label="${escapeAttr(tr('canvas.sendToCanvas'))}"><svg class="ico" aria-hidden="true"><use href="#i-send"/></svg><span>${escapeHtml(tr('canvas.sendToCanvas'))}</span></button>` : ''}
                   ${!pending && !originalDeleted && first?.asset_id && canvas?.format === 'firefly-canvas-v1' ? `<button type="button" class="danger" data-history-delete-original="${String(first.output_id || '').trim()}" data-history-delete-original-index="${first.outputIndex}" title="${escapeAttr(deleteOriginalLabel)}" aria-label="${escapeAttr(deleteOriginalLabel)}"><svg class="ico" aria-hidden="true"><use href="#i-unused"/></svg><span>${escapeHtml(deleteOriginalLabel)}</span></button>` : ''}
                   ${!pending && deletedOriginalAssetId ? `<button type="button" data-history-restore-original="${escapeAttr(deletedOriginalAssetId)}" data-deletion-id="${escapeAttr(deletedOriginalTombstone?.deletion_id || '')}" data-output-id="${escapeAttr(deletedOriginalTombstone?.deleted_output_id || '')}" title="${escapeAttr(tr('canvas.restoreOriginal'))}" aria-label="${escapeAttr(tr('canvas.restoreOriginal'))}"><svg class="ico" aria-hidden="true"><use href="#i-undo-2"/></svg><span>${escapeHtml(tr('canvas.restoreOriginal'))}</span></button>` : ''}
@@ -2285,7 +2294,7 @@ function bindLongContentHistoryTriggers(){
             const log = smartHistoryEntryById(historyId);
             const kind = button.dataset.longContentOpen;
             const isError = kind === 'history-error';
-            const text = String(isError ? log?.error || '' : log?.prompt || '');
+            const text = String(isError ? smartHistoryFailureText(log) : log?.prompt || '');
             if(!text) return;
             openLongContentReader({
                 title:tr(isError ? 'smart.generationErrorFull' : 'smart.historyPromptFull'),

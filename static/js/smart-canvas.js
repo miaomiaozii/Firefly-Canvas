@@ -9517,14 +9517,27 @@ async function purgeSmartProjectMediaTrash(){
     }
 }
 async function controlProjectImageTask(historyId, taskId, action, button=null){
-    if(!taskId || !['cancel', 'retry'].includes(action)) return;
+    if(!taskId || button?.disabled || !['cancel', 'retry'].includes(action)) return;
     const projectId = canvas?.project_id || canvas?.project || canvasId;
-    const sourceLog = smartHistoryEntryById(historyId);
+    const readSourceLog = () => smartHistoryEntryById(historyId);
+    const sourceLog = readSourceLog();
     if(button){
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
     }
     try {
+        if(action === 'retry' && String(taskId).startsWith('project_img_')){
+            if(sourceLog?.submission_unknown === true || (sourceLog?.outputs || []).length) return;
+            const confirmed = await window.ffDialog?.ask({
+                activation:'background', danger:true,
+                title:tr('smart.retryUnknownTitle'), message:tr('smart.retryConfirmedImageCharge'),
+                confirmText:tr('smart.retryUnknownConfirm'), cancelText:tr('common.cancel'),
+            });
+            const currentLog = readSourceLog();
+            if(confirmed !== true || (canvas?.project_id || canvas?.project || canvasId) !== projectId
+                || currentLog?.status !== 'failed' || String(currentLog.task_id || currentLog.taskId || '') !== taskId
+                || currentLog.submission_unknown === true || (currentLog.outputs || []).length) return;
+        }
         const response = await fetch(`${projectImageTaskUrl(taskId)}/${action}`, {method:'POST'});
         const data = await response.json().catch(() => ({}));
         if(!response.ok) throw new Error(apiErrorMessage(data, action === 'cancel' ? tr('smart.cancelTaskFailed') : tr('smart.retryTaskFailed')));
@@ -10557,10 +10570,11 @@ function failedGenerationBodyHtml(node, latest, layout, recoveries){
             <span class="generation-failed-icon"><svg class="ico" aria-hidden="true"><use href="#i-triangle-alert"/></svg></span>
             <span class="generation-failed-title">${escapeHtml(tr('smart.generationFailed'))}</span>
             <span class="generation-failed-error">${escapeHtml(error)}</span>
+            ${latest.confirmedFailure && !latest.submissionUnknown ? `<span class="generation-failed-error">${escapeHtml(tr('smart.confirmedImageNoResult'))}</span>` : ''}
             <div class="generation-failed-actions">
                 ${projectImageRecoveryActionsHtml(node, recoveries)}
                 ${latest.statusUnavailable ? '' : `<button type="button" class="generation-failed-retry" data-image-task-retry="${escapeAttr(node.id)}" data-task-id="${escapeAttr(latest.taskId || '')}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg><span>${escapeHtml(tr('smart.regenerate'))}</span></button>`}
-                <button type="button" class="generation-failed-url" data-image-task-url="${escapeAttr(node.id)}"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span>${escapeHtml(tr('smart.manualUrlFill'))}</span></button>
+                <button type="button" class="generation-failed-manual-url" data-image-task-url="${escapeAttr(node.id)}"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span>${escapeHtml(tr('smart.manualUrlFill'))}</span></button>
             </div>
         </div>
     </div>`;
@@ -16871,7 +16885,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
         if(extracted) restoreFromExtraction(node, extracted);
         delete pendingNode._runMetaTargetId;
         if(!e?.smartGenerationLogged) addSmartGenerationHistory({run:runLog, outputs:[], runMs:nowMs() - runLogStart, error:e.message || String(e)});
-        toast((e.message || tr('smart.errRunFailed')).slice(0, 160));
+        toast(e.confirmedImageFailure || (e.message || tr('smart.errRunFailed')).slice(0, 160));
     } finally {
         if(!apiConcurrentRun){
             clearNodeRunningState(pendingNode);
