@@ -68,8 +68,10 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         self.assertIn("\n    syncUndoRedoButtons();\n", cleanup.group("body"))
         sync = re.search(r"^function syncUndoRedoButtons\(\)\{(?P<body>.*?)^\}", SCRIPT, re.M | re.S)
         self.assertIsNotNone(sync)
-        self.assertIn("smartUndoButton.disabled = !undoStack.length;", sync.group("body"))
-        self.assertIn("smartRedoButton.disabled = !redoStack.length;", sync.group("body"))
+        # #612 labels both buttons with their top snapshot; an empty stack still disables its button.
+        self.assertIn("[[smartUndoButton, undoStack, 'undo'], [smartRedoButton, redoStack, 'redo']]", sync.group("body"))
+        self.assertIn("const snapshot = stack[stack.length - 1];", sync.group("body"))
+        self.assertIn("button.disabled = !snapshot;", sync.group("body"))
 
     def test_history_heading_and_prompt_are_two_pixels_larger(self):
         self.assertRegex(CANVAS_CSS, r"\.log-title\s*\{[^}]*font-size:16px[^}]*color:var\(--designer-accent-strong\)")
