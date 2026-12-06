@@ -1635,16 +1635,35 @@ test('agentNodeBodyHtml: #322 todo 工具卡渲染 checklist（☐/▶/☑），
 });
 
 // ── agent-task 只读卡 ───────────────────────────────────────────────
-test('agentTaskStatusText: 五种已知状态走 i18n，未知状态原样回显', () => {
+test('agentTaskStatusText: 七种已知状态和未知状态都走 i18n', () => {
     const { ctx } = loadAgentTuiModule();
     const text = fn(ctx, 'agentTaskStatusText');
     assert.deepEqual(
-        ['queued', 'running', 'succeeded', 'failed', 'uncertain'].map(s => fromContext(text(s))),
-        ['smart.stQueued', 'smart.stRunning', 'smart.stSucceeded', 'smart.failed', 'smart.stUncertain'],
+        ['queued', 'running', 'succeeded', 'failed', 'uncertain', 'cancelled', 'planned'].map(s => fromContext(text(s))),
+        ['smart.stQueued', 'smart.stRunning', 'smart.stSucceeded', 'smart.failed', 'smart.stUncertain', 'smart.stCancelled', 'smart.agentStatusPlanning'],
     );
-    // 未映射但已知的工作台状态走 tr；完全空的状态回显原值（agentTaskStatusText 末尾
-    // `status || tr(...)`，所以传 'weird' 会原样返回，必须传空才能进 tr 分支）。
-    assert.equal(fromContext(text('weird-state')), 'weird-state');
+    assert.equal(fromContext(text('weird-state')), 'smart.stUnknown');
+});
+
+test('#613 planned, cancelled and unknown keep a distinct neutral receipt even with retrieval history', () => {
+    const { ctx } = loadAgentTuiModule({canvasData:{history:[{}]}});
+    ctx.window.canvasResultRetrieval = {
+        historyGroup:() => ({task_id:'t1', node_id:'n9', items:[]}),
+        summaryHtml:() => '<span>past-result</span>', generatedText:() => 'retrieval-progress',
+    };
+    const card = fn(ctx, 'agentTaskNodeBodyHtml');
+    for(const [raw, shown, label, icon] of [
+        ['cancelled', 'cancelled', 'smart.stCancelled', 'x'],
+        ['planned', 'planned', 'smart.agentStatusPlanning', 'list-ordered'],
+        ['private-status', 'unknown', 'smart.stUnknown', 'info'],
+    ]){
+        const html = card({task_id:'t1', result_node_id:'n9', status:raw});
+        assert.match(html, new RegExp(`data-status="${shown}"[^>]*>.*#i-${icon}.*${label}`));
+        assert.match(html, /past-result/);
+        assert.doesNotMatch(html, /private-status|retrieval-progress/);
+    }
+    const succeeded = card({task_id:'t1', result_node_id:'n9', status:'succeeded'});
+    assert.match(succeeded, /retrieval-progress/);
 });
 
 test('agentTaskNodeBodyHtml: 结果节点链接/等待占位、错误块按有无 error 出现、文本全转义', () => {

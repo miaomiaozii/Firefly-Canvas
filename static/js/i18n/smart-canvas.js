@@ -1060,6 +1060,8 @@
         "smart.stRunning": { zh: "执行中", en: "Running" },
         "smart.stSucceeded": { zh: "已完成", en: "Completed" },
         "smart.stUncertain": { zh: "状态未知，需重试", en: "Status unknown — retry needed" },
+        "smart.stCancelled": { zh: "已取消", en: "Cancelled" },
+        "smart.stUnknown": { zh: "未知状态", en: "Unknown status" },
         "smart.agentStatusFailed": { zh: "执行失败", en: "Execution failed" },
         "smart.agentKindVideo": { zh: "在线视频", en: "Online video" },
         "smart.agentKindPrompt": { zh: "创建提示词节点", en: "Create prompt node" },
@@ -1402,6 +1404,9 @@
         "smart.stateCharged": { zh: "可能已扣费", en: "May have been charged" },
         "smart.stateFetching": { zh: "取回中 {p}%", en: "Retrieving {p}%" },
         "smart.stateRegen": { zh: "需重新生成", en: "Needs regeneration" },
+        "smart.stateOriginalDeleted": { zh: "原图已删除，可重新生成", en: "Original deleted — can regenerate" },
+        "smart.regenerateNewCharge": { zh: "重新生成会提交新请求，可能产生费用。不会恢复已删除的原图。", en: "Regenerating sends a new request and may incur a charge. It will not restore the deleted original." },
+        "smart.regenerateNewChargeGeneric": { zh: "重新生成会提交新请求，可能产生费用。", en: "Regenerating sends a new request and may incur a charge." },
         "smart.stateGenerating": { zh: "生成中 {done}/{total}", en: "Generating {done}/{total}" },
         "smart.stateFetchingShort": { zh: "取回中", en: "Retrieving" }
     });

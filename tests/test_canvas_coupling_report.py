@@ -223,12 +223,10 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
         self.assertEqual(rev["reverse_names"], 289)
-        # #597：data-state 判定在 smart-canvas.js:11121/11124 新增两处核心引用
-        # （canvasResultRetrieval、smartFailedGenerationTasks），合法调用，按 ADR 0020 同步精确计数；
-        # smartFailedGenerationTasks 因此变成核心占优（核心引用 2 > owner 1）。
-        self.assertEqual(rev["reverse_core_refs"], 1078)
+        # #613: Reuse the prompt builder and recovery state to bind consent to current inputs (ADR 0020).
+        self.assertEqual(rev["reverse_core_refs"], 1080)
         self.assertEqual(rev["core_dominant_names"], 193)
-        self.assertEqual(rev["core_dominant_core_refs"], 886)
+        self.assertEqual(rev["core_dominant_core_refs"], 887)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
@@ -237,7 +235,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 2, 1),
                                            ("clearSmartFailedGenerationTasks", 2, 2),
-                                           ("smartProjectImageRecoveries", 1, 0),
+                                           ("smartProjectImageRecoveries", 2, 0),
                                            ("savedImageSubmissionState", 1, 2),
                                            ("savedImageSubmissionReview", 2, 0),
                                            ("resolveSavedImageSubmission", 1, 0),
@@ -245,6 +243,8 @@ class CanvasCouplingReportTests(unittest.TestCase):
             row = rows[("canvas-generation-tasks.js", name)]
             self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
         self.assertEqual(rows[("canvas-generation-cascade.js", "composer")]["core_refs"], 67)
+        prompt = rows[("canvas-generation-cascade.js", "buildPromptRequestForNode")]
+        self.assertEqual((prompt["core_refs"], prompt["owner_refs"], prompt["category"]), (2, 2, "unclassified"))
         self.assertEqual(rows[("canvas-node-types.js", "NODE_TYPE_IMAGE")], {
             "name": "NODE_TYPE_IMAGE", "owner": "canvas-node-types.js",
             "core_refs": 19, "owner_refs": 1, "category": "unclassified",

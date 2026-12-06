@@ -4292,12 +4292,23 @@ function agentNodeBodyHtml(node) {
 }
 
 function agentTaskStatusText(status){
-    return status === 'queued' ? tr('smart.stQueued') : status === 'running' ? tr('smart.stRunning') : status === 'succeeded' ? tr('smart.stSucceeded') : status === 'failed' ? tr('smart.failed') : status === 'uncertain' ? tr('smart.stUncertain') : status || tr('smart.agentStatusPlanning');
+    switch(status){
+    case 'queued': return tr('smart.stQueued');
+    case 'running': return tr('smart.stRunning');
+    case 'succeeded': return tr('smart.stSucceeded');
+    case 'failed': return tr('smart.failed');
+    case 'uncertain': return tr('smart.stUncertain');
+    case 'cancelled': return tr('smart.stCancelled');
+    case 'planned': return tr('smart.agentStatusPlanning');
+    default: return tr('smart.stUnknown');
+    }
 }
 
 function agentTaskNodeBodyHtml(node){
     const taskId = String(node?.task_id || node?.id || '');
-    const status = String(node?.status || 'planned');
+    const rawStatus = String(node?.status || 'planned');
+    const status = ['queued', 'running', 'succeeded', 'failed', 'uncertain', 'cancelled', 'planned'].includes(rawStatus) ? rawStatus : 'unknown';
+    const statusIcon = status === 'cancelled' ? 'x' : status === 'planned' ? 'list-ordered' : status === 'unknown' ? 'info' : '';
     const kind = node?.kind === 'video' ? tr('smart.agentKindVideo') : node?.kind === 'prompt' ? tr('smart.agentKindPrompt') : tr('smart.agentKindImage');
     const params = node?.params && typeof node.params === 'object' ? node.params : {};
     const paramsText = JSON.stringify(params, null, 0);
@@ -4313,7 +4324,7 @@ function agentTaskNodeBodyHtml(node){
     return `<div class="agent-task-card agent-task-card-readonly" data-agent-task-card="${escapeAttr(taskId)}">
         <div class="agent-task-heading">
             <div><div class="agent-task-title">${escapeHtml(trf('smart.agentTaskTitle', {kind: kind}))}</div><div class="agent-task-id">${escapeHtml(taskId)}</div></div>
-            <span class="agent-task-status" data-agent-task-status="${escapeAttr(taskId)}" data-status="${escapeAttr(status)}" role="status">${escapeHtml(retrievalGroup ? retrieval.generatedText(retrievalGroup) : agentTaskStatusText(status))}</span>
+            <span class="agent-task-status" data-agent-task-status="${escapeAttr(taskId)}" data-status="${status}" role="status">${statusIcon ? `${ico(statusIcon)} ` : ''}${escapeHtml(retrievalGroup && !statusIcon ? retrieval.generatedText(retrievalGroup) : agentTaskStatusText(status))}</span>
         </div>
         <div class="agent-task-meta"><span>${escapeHtml(trf('smart.agentTaskModelCount', {m: node?.model_type || 'online', c: Math.max(1, Number(node?.count || 1))}))}</span></div>
         <div class="agent-task-prompt">${escapeHtml(node?.prompt || '')}</div>

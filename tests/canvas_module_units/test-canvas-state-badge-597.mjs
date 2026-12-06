@@ -46,6 +46,14 @@ test('#597 state badge label follows the language at call time', () => {
     assert.equal(label('charged', [], {}, false), entries.zh['smart.stateCharged']);
 });
 
+test('#613 only a known original deletion is labelled as deleted', () => {
+    const {label, setLang} = badge();
+    assert.equal(label('regen', [], {resultDeleted:true}, false), '原图已删除，可重新生成');
+    assert.equal(label('regen', [], {needsRegeneration:true}, false), '需重新生成');
+    setLang('en');
+    assert.equal(label('regen', [], {resultDeleted:true}, false), 'Original deleted — can regenerate');
+});
+
 test('#597 render() rebuilds the badge attribute and the language listener re-renders', () => {
     assert.match(smartCanvas, /const nodeStateLabel = nodeStateBadgeLabel\(nodeState, retrievalItems, node, isPending\);/);
     assert.match(smartCanvas, /data-state-label="\$\{escapeHtml\(nodeStateLabel\)\}"/);

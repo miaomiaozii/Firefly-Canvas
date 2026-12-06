@@ -2260,7 +2260,7 @@ function nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending){
         return percent === null ? tr('smart.stateFetchingShort') : tr('smart.stateFetching').replace('{p}', String(percent));
     }
     if(nodeState === 'charged') return tr('smart.stateCharged');
-    if(nodeState === 'regen') return tr('smart.stateRegen');
+    if(nodeState === 'regen') return tr(node?.resultDeleted === true ? 'smart.stateOriginalDeleted' : 'smart.stateRegen');
     if(isPending || node?.running){
         const total = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node?.pending) || 1));
         const done = Math.min(total, Array.isArray(node?.images) ? node.images.length : 0);
@@ -10564,6 +10564,13 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(img)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`).join('')}${emptySlotHtml}</div>`;
     }
     if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
+    if(isSmartImageNode(node) && (node.resultDeleted === true || node.needsRegeneration === true)){
+        const action = !recoveries.length && !smartNodeInFlight(node)
+            ? `<button type="button" class="generation-failed-url" data-regenerate-node>${ico('refresh-cw')}<span>${escapeHtml(tr('smart.regenerate'))}</span></button>` : '';
+        return `${recoveryOverlay}<div class="generation-failed-panel" data-regeneration-placeholder>
+            <span>${escapeHtml(nodeStateBadgeLabel('regen', [], node, false))}</span>${action}
+        </div>`;
+    }
     return `${recoveryOverlay}<div class="node-drop" data-upload-action="files">
         <span class="upload-node-main"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg></span>
         <span class="upload-node-title">${escapeHtml(tr('smart.createImportNode'))}</span>
@@ -12919,6 +12926,13 @@ function bindNodeEvents(){
                 e.preventDefault(); e.stopPropagation();
                 querySmartImageTaskNow(btn.dataset.imageTaskQuery, btn.dataset.taskId);
             });
+        });
+        const regenerate = el.querySelector('[data-regenerate-node]');
+        regenerate?.addEventListener('mousedown', event => event.stopPropagation());
+        regenerate?.addEventListener('keydown', suppressRepeatedRunKey);
+        regenerate?.addEventListener('click', event => {
+            event.stopPropagation();
+            void confirmDeletedResultRegeneration(id);
         });
         el.querySelectorAll('[data-image-task-retry]').forEach(btn => {
             btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
@@ -16558,6 +16572,41 @@ async function prepareGenerationRequest(read, runSettings, isCurrent, {server=fa
     if(hold) return {request, verify, isVerified:() => current() && (server ? read() === input : fingerprint(read()) === expected)};
     await verify();
     return request;
+}
+
+async function confirmDeletedResultRegeneration(nodeId){
+    if(confirmDeletedResultRegeneration.pending) return;
+    const view = canvas;
+    const projectId = canvas?.project_id || canvas?.project || canvasId;
+    const viewId = canvasId;
+    const current = () => {
+        if(!view || canvas !== view || canvasId !== viewId || canvas.versionRestoreRequiresReload
+            || (canvas.project_id || canvas.project || canvasId) !== projectId) return null;
+        const node = canvasState.nodes.find(item => item.id === nodeId);
+        return isSmartImageNode(node) && (node.resultDeleted === true || node.needsRegeneration === true)
+            && !smartNodeHasDisplayResult(node) && !smartNodeInFlight(node) && !runSubmissionIsBusy(node)
+            && !smartProjectImageRecoveries(node).length ? node : null;
+    };
+    const node = current();
+    if(!node) return;
+    const fingerprint = target => JSON.stringify([target.resultDeleted === true, smartSettingsForNode(target),
+        generationRequestFingerprint(buildPromptRequestForNode(target, null))]);
+    const expected = fingerprint(node);
+    confirmDeletedResultRegeneration.pending = true;
+    try {
+        const confirmed = await window.ffDialog?.ask({
+            activation:'background', danger:true,
+            title:tr('smart.regenerate'),
+            message:tr(node.resultDeleted === true ? 'smart.regenerateNewCharge' : 'smart.regenerateNewChargeGeneric'),
+            confirmText:tr('smart.retryUnknownConfirm'), cancelText:tr('common.cancel'),
+        });
+        if(confirmed !== true || current() !== node || fingerprint(node) !== expected) return;
+        // A deleted result has no retryable receipt; this is a fresh generation on the same card.
+        focusAndSelectNode(nodeId);
+        if(current() === node && selectedNode()?.id === nodeId && fingerprint(node) === expected) await runGeneration();
+    } finally {
+        confirmDeletedResultRegeneration.pending = false;
+    }
 }
 
 async function runGeneration(){
