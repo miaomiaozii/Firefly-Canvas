@@ -77,7 +77,11 @@ class Element {
     }
 }
 function documentFixture() {
-    const document = {createElement:tag => new Element(document, tag)};
+    const listeners = new Map();
+    const document = {
+        createElement: tag => new Element(document, tag),
+        addEventListener(type, listener) { listeners.set(type, listener); },
+    };
     document.body = document.createElement('body'); document.activeElement = document.body;
     document.getElementById = id => document.body.querySelectorAll('[id]').find(element => element.getAttribute('id') === id) || null;
     const html = read('static/smart-canvas.html');

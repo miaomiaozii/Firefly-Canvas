@@ -1394,12 +1394,14 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
         settings = originalSettings;
         canvasCore.promptInput.innerHTML = originalPromptHtml;
         canvasCore.scheduleSave();
-        toast(roundFailures.length
-            ? canvasCore.trf('smart.loopSomeRoundsFailed', {n:roundFailures.length, total:totalRounds,
-                index:roundFailures[0].index, message:roundFailures[0].message.slice(0, 100)})
-            : totalRounds > 1
-            ? canvasCore.trf(loopMode === 'parallel' ? 'smart.loopParallelRoundsDone' : 'smart.loopRunRoundsDone', {n:totalRounds})
-            : tr('smart.loopRunDone'));
+        if(roundFailures.length){
+            toast(canvasCore.trf('smart.loopSomeRoundsFailed', {n:roundFailures.length, total:totalRounds,
+                index:roundFailures[0].index, message:roundFailures[0].message.slice(0, 100)}));
+        }else{
+            toastSmartCascadeSuccess(totalRounds > 1
+                ? canvasCore.trf(loopMode === 'parallel' ? 'smart.loopParallelRoundsDone' : 'smart.loopRunRoundsDone', {n:totalRounds})
+                : tr('smart.loopRunDone'));
+        }
     } catch(e) {
         if(parallelLimit === 1 && canvasCore.smartLoopContext?.runState === runState) canvasCore.smartLoopContext = null;
         if(!canvas?.versionRestoreRequiresReload && (!projectCanvas || canvasCore.canvasId === projectId)){

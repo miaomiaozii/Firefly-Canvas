@@ -178,7 +178,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # cascade 里即梦相关发图路径引用，净 -1 核心引用（2026-10-29 实测，棘轮随之收紧）。
     # #465：API 复用走模型策略接口，其他引擎刷新输入面板，不从历史模块读取选择器内部状态。
     "canvas-media-history.js": 104,  # #551 binds archive completion to its original project.
-    "canvas-generation-tasks.js": 102,  # #576: bounded submit ownership and authoritative marker removal.
+    "canvas-generation-tasks.js": 106,  # #614: keep completion notices and deferred cascade copy in their original view (ADR 0020).
     # jimeng 发图/发视频/轮询/取回整块（-15 核心引用，2026-10-29 实测），棘轮随之收紧。
     # 101 -> 103：#237 stop≠error 中性终态在本模块新增 scheduleStateSave/scheduleSave/
     # render/trf 引用 +17，#236 合入后净 -15，结算 103（origin/main 实测 2026-10-29，

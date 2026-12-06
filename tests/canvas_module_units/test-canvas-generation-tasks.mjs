@@ -320,6 +320,139 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     return { ctx, harness, calls };
 }
 
+function observeImageCompletion(ctx, harness){
+    const messages = [];
+    ctx.StudioI18n = {t:key => {
+        if(key !== 'smart.generationCompletedImages') return key;
+        messages.push(key);
+        return '已生成 {n} 张';
+    }};
+    return {messages, toastEl:harness.element('toast')};
+}
+
+test('#614 image completion counts task slots after a broadcast and notifies only once off-node', async () => {
+    const taskId = 'project_img_same_asset';
+    const node = {id:'result', images:[], pending:8, pendingTasks:[{taskId, kind:'image', count:8}]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const {messages, toastEl} = observeImageCompletion(ctx, harness);
+    ctx.canvasState.selectedId = 'unrelated-node';
+    const url = '/api/project-library/proj-1/media/a';
+    const image = {url, asset_id:'a', kind:'image'};
+    const image_items = [
+        {...image, output_id:'a-first'}, {...image, output_id:'a-first'},
+        {...image, output_id:'a-second'},
+        {...image, output_order:0}, {...image, output_order:0}, {...image, output_order:1},
+    ];
+    const history_record = {id:'record', task_id:taskId, type:'online-image', status:'succeeded',
+        outputs:image_items.map(({url, ...slot}) => slot)};
+    const result = {image_items, images:image_items.map(slot => slot.url), history_record, history_recorded:true,
+        result_node_id:node.id, final_node:{images:[image, {url:'/old.png'}], pendingTasks:[]}};
+    harness.fetchResponder = () => fakeResponse({data:{status:'succeeded', type:'project-online-image', result}});
+    const poll = globalFunction(ctx, 'pollSmartCanvasTask');
+    const waiter = poll(taskId);
+    const secondWaiter = poll(taskId);
+    // A websocket snapshot can remove the pending card before the active owner's GET settles.
+    globalFunction(ctx, 'absorbProjectGenerationResult')(result, taskId);
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    assert.equal(toastEl.classList.contains('show'), false, 'snapshot adoption alone is silent');
+    harness.advanceTimers();
+    await Promise.all([waiter, secondWaiter]);
+    assert.equal(harness.fetchLog.length, 1);
+    assert.equal(ctx.canvasState.selectedId, 'unrelated-node');
+    assert.equal(toastEl.textContent, '已生成 4 张');
+    assert.equal(toastEl.classList.contains('show'), true);
+    const repeat = poll(taskId);
+    harness.advanceTimers();
+    await repeat;
+    assert.equal(messages.length, 1, 'a later repeat terminal cannot replay the toast');
+    assert.equal(toastEl.classList.contains('show'), false);
+});
+
+test('#614 opening a canvas with historical successful images is silent', async () => {
+    const taskId = 'project_img_historic';
+    const image = {asset_id:'old', kind:'image', url:'/api/project-library/proj-1/media/old'};
+    const node = {id:'result', images:[image]};
+    const history = [{id:'historic', task_id:taskId, type:'online-image', status:'succeeded', outputs:[image]}];
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1', project_id:'proj-1', history}});
+    const {messages, toastEl} = observeImageCompletion(ctx, harness);
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    harness.advanceTimers();
+    await tick();
+    assert.equal(harness.fetchLog.length, 0);
+    assert.equal(messages.length, 0);
+    assert.equal(toastEl.classList.contains('show'), false);
+});
+
+for(const recoverFirst of [true, false]) test(`#614 manual recovery and owner poll dedupe (recover first: ${recoverFirst})`, async () => {
+    const taskId = 'project_img_recovery_race';
+    const node = {id:'result', images:[], pending:1, pendingTasks:[{taskId, kind:'image', recoverTaskId:'upstream'}]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const {messages, toastEl} = observeImageCompletion(ctx, harness);
+    const result = {image_items:[{url:'/recovered.png', kind:'image'}]};
+    let respond;
+    harness.fetchResponder = url => url.endsWith('?recover=1') ? new Promise(resolve => { respond = resolve; })
+        : fakeResponse({data:{status:'succeeded', result}});
+    const pending = globalFunction(ctx, 'pollSmartCanvasTask')(taskId);
+    const recovered = globalFunction(ctx, 'querySmartImageTaskNow')(node.id, taskId);
+    const settleQuery = () => respond(fakeResponse({data:{status:'succeeded', result}}));
+    if(recoverFirst){
+        settleQuery();
+        await recovered;
+    }
+    harness.advanceTimers();
+    await pending;
+    if(!recoverFirst){
+        settleQuery();
+        await recovered;
+    }
+    assert.equal(toastEl.textContent, '已生成 1 张');
+    assert.equal(messages.length, 1);
+});
+
+for(const [name, taskId, status, result] of [
+    ['failed with retained result', 'project_img_failed', 'failed', {images:['/partial.png']}],
+    ['cancelled with retained result', 'project_img_cancelled', 'cancelled', {images:['/partial.png']}],
+    ['timed out with retained result', 'project_img_timeout', 'timeout', {images:['/partial.png']}],
+    ['video with image preview', 'project_vid_video', 'succeeded', {images:['/preview.png']}],
+    ['unverified slots and old node images', 'project_img_empty', 'succeeded', {
+        image_items:[{output_id:'missing'}, {url:' ', kind:'image'}, {url:'/result.mp4', kind:'video'}],
+        final_node:{images:[{url:'/previous.png'}]},
+    }],
+]) test(`#614 no image completion for ${name}`, async () => {
+    const {ctx, harness} = loadGenerationTasksModule();
+    const {messages, toastEl} = observeImageCompletion(ctx, harness);
+    harness.fetchResponder = () => fakeResponse({data:{status, result}});
+    const settled = globalFunction(ctx, 'pollSmartCanvasTask')(taskId);
+    harness.advanceTimers();
+    if(status === 'succeeded') await settled;
+    else await assert.rejects(settled);
+    assert.equal(messages.length, 0);
+    assert.equal(toastEl.classList.contains('show'), false);
+});
+
+test('#614 RunningHub App completion counts returned images but not generic video or opaque outputs', async () => {
+    const {ctx, harness} = loadGenerationTasksModule();
+    const {messages, toastEl} = observeImageCompletion(ctx, harness);
+    Object.assign(ctx, {
+        selectedRunningHubRef:()=>({id:'app', kind:'app'}), rhActiveFields:()=>['input'],
+        rhMediaForRun:()=>({}), rhBuildNodeInfoList:async()=>[],
+    });
+    const image_items = [
+        {url:'https://example.invalid/output.png', kind:'image'},
+        {url:'https://example.invalid/output.mp4?token=stub#video', kind:'image'},
+        {url:'https://example.invalid/opaque', kind:'image'},
+    ];
+    harness.fetchResponder = url => fakeResponse({data:url.endsWith('/submit')
+        ? {taskId:'app-task'} : {status:'SUCCESS', image_items, urls:image_items.map(item=>item.url)}});
+    const run = globalFunction(ctx, 'runRunningHubGeneration')('test', []);
+    await tick();
+    harness.advanceTimers();
+    const urls = await run;
+    assert.equal(urls.length, 3, 'feedback cannot change RunningHub writeback');
+    assert.equal(toastEl.textContent, '已生成 1 张');
+    assert.equal(messages.length, 1);
+});
+
 // Exercise the actual foreground caller with the real polling and resume functions.
 // The server responses are fixtures: they test frontend history ownership, not
 // whether the real server persists exactly one foreground history record.
@@ -895,7 +1028,9 @@ function loadCascadeResurrectionFixture(engine='api', kind='image'){
     const sourceNode = {id:'cascade-source', type:'smart-image', images:[]};
     const runSettings = {engine, apiKind:kind, count:1};
     const loaded = loadGenerationTasksModule({nodes:[sourceNode, node]});
-    const {ctx} = loaded;
+    const {ctx, harness} = loaded;
+    harness.element('composer');
+    harness.element('runBtn');
     loadModules(ctx, ['canvas-placement.js', 'canvas-generation-cascade.js']);
     const host = readFileSync('static/js/smart-canvas.js', 'utf8');
     loadHostFunctions(ctx, host, ['liveSmartNode', 'clearSmartNodeBusyState', 'markSmartNodeComplete']);
@@ -928,6 +1063,34 @@ function loadCascadeResurrectionFixture(engine='api', kind='image'){
     };
     return {...loaded, node, sourceNode, runSettings, run, settle, legacyLogs};
 }
+
+test('#614 successful cascade leaves image completion visible before the loop summary', async () => {
+    const {ctx, harness, node, sourceNode, settle} = loadCascadeResurrectionFixture();
+    const {messages, toastEl} = observeImageCompletion(ctx, harness);
+    Object.assign(ctx, {
+        canRunSmartCascade:()=>true, savePromptDraftForCurrent:()=>{}, resolveSmartCascadeLoop:()=>null,
+        smartCascadeAnyRunning:()=>false, scheduleConnectionLayerRefresh:()=>{},
+        smartCascadeGraphForTail:()=>({root:sourceNode, path:[sourceNode, node],
+            edges:[{key:`${sourceNode.id}->${node.id}`}], children:new Map([[sourceNode.id, [node]]])}),
+        upstreamLoopPromptNodesFor:()=>[], relayLoopPromptNodesForTarget:()=>[], relayLoopPromptNodesForEdge:()=>[],
+        defaultReferenceImagesFor:()=>[], cascadeRefsFromOutputs:()=>[],
+        smartCascadeRuns:new Map(), promptInput:harness.element('promptInput'),
+        updateComposer:()=>{}, syncRunButtonState:()=>{}, pushUndo:()=>{},
+    });
+    const output = {url:'/produced.png', kind:'image'};
+    harness.fetchResponder = () => fakeResponse({data:{status:'succeeded', result:{image_items:[output],
+        result_node_id:node.id, history_recorded:true, history_record:{id:'new', status:'succeeded'},
+        final_node:{id:node.id, images:[output]},
+    }}});
+    const run = globalFunction(ctx, 'runSmartCascade')(node, async()=>({prompt:'test', displayPrompt:'test', refs:[]}));
+    assert.equal((await settle(run)).error, undefined);
+    assert.deepEqual(fromContext(node.images), [output]);
+    assert.equal(toastEl.textContent, '已生成 1 张');
+    assert.equal(toastEl.classList.contains('show'), true);
+    assert.equal(messages.length, 1);
+    harness.advanceTimers();
+    assert.equal(toastEl.textContent, 'smart.loopRunDone');
+});
 
 for(const engine of ['api', 'modelscope', 'runninghub', 'video']) for(const mode of ['canonical B', 'canonical empty', 'node replaced']) for(const append of [false, true])
     test(`#491 cascade ${engine}: ${mode} is authoritative over stale A+B (append=${append})`, async () => {

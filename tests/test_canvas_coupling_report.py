@@ -223,14 +223,14 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
         self.assertEqual(rev["reverse_names"], 289)
-        # #613: Reuse the prompt builder and recovery state to bind consent to current inputs (ADR 0020).
-        self.assertEqual(rev["reverse_core_refs"], 1080)
+        # #614: Validate the clicked cancellation against the node's actual pending tasks (ADR 0020).
+        self.assertEqual(rev["reverse_core_refs"], 1081)
         self.assertEqual(rev["core_dominant_names"], 193)
-        self.assertEqual(rev["core_dominant_core_refs"], 887)
+        self.assertEqual(rev["core_dominant_core_refs"], 888)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
-        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 36)
+        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 37)
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 2, 1),

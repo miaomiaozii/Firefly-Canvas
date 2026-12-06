@@ -20,6 +20,130 @@ async function setup(group=dto()) {
     return {ctx,harness,calls,state,api};
 }
 
+async function openRetrievalPanel(api,harness) {
+    const badge = harness.element('smartRetrievalToggle');
+    const panel = harness.element('smartRetrievalPanel');
+    const close = harness.makeElement();
+    panel.querySelector = selector => selector === '[data-retrieval-close]' ? close : null;
+    await api.refresh();
+    badge.onclick();
+    return panel;
+}
+
+test('#614 Alt+R opens retrieval without editing or requesting any retrieval action', async () => {
+    const {api,ctx,harness,calls} = await setup();
+    const badge = harness.element('smartRetrievalToggle');
+    const panel = harness.element('smartRetrievalPanel');
+    const focused = [];
+    const close = harness.makeElement();
+    close.focus = () => focused.push('close');
+    badge.focus = () => focused.push('badge');
+    panel.querySelector = selector => selector === '[data-retrieval-close]' ? close : null;
+    await api.refresh();
+    assert.equal(badge.getAttribute('aria-keyshortcuts'),'Alt+R');
+    assert.match(badge.title,/Alt\+R/);
+    const press = (more={}) => {
+        let consumed = false;
+        const event = {key:'r',altKey:true,target:{},preventDefault(){consumed=true;},stopPropagation(){},...more};
+        for(const handler of harness.documentListeners.get('keydown') || []) handler(event);
+        return consumed;
+    };
+    assert.equal(press({isComposing:true}),false);
+    assert.equal(press({repeat:true}),false);
+    assert.equal(press({ctrlKey:true}),false);
+    assert.equal(press({target:{isContentEditable:true}}),false);
+    ctx.FireflyEscapeStack = {size:1};
+    assert.equal(press(),false);
+    ctx.FireflyEscapeStack = {size:0};
+    harness.querySelectorAll('dialog[open]', [harness.makeElement('dialog')]);
+    assert.equal(press(),false);
+    harness.querySelectorAll('dialog[open]', []);
+    api.configure({writeLocked:()=>true});
+    assert.equal(press(),false);
+    api.configure({writeLocked:()=>false});
+    assert.equal(press(),true);
+    assert.equal(panel.hidden,false);
+    assert.deepEqual(focused,['close']);
+    assert.equal(press(),true);
+    assert.equal(panel.hidden,true);
+    assert.deepEqual(focused,['close','badge']);
+    badge.hidden = true;
+    assert.equal(press(),false);
+    await tick();
+    assert.ok(calls.every(call=>!call.options.method));
+});
+
+function retrievalStatus(html,id) {
+    const match = new RegExp(`data-retrieval-slot="${id}"[^>]*>(?:<span>(?:<span aria-hidden="true">([^<]*)</span>)?)?<span role="status">([^<]*)</span>`).exec(html);
+    return match && (match[1] || '') + match[2];
+}
+const retrievalNode = (api,node={id:'n',images:[]}) => api.nodeHtml(node,{cols:2,thumb:192,gridHeight:300},()=>'<saved/>');
+
+test('#614 node and panel label sparse, mixed originals by their batch slots, not the presented order',async()=>{
+    const group=dto({total:4,items:[
+        {...dto().items[2],index:6,candidate_index:0,status:'retrying',can_retrieve:false},
+        dto().items[0],
+        {...dto().items[3],index:4,status:'unavailable',can_retrieve:false},
+        {...dto().items[1],index:2,output_id:'deleted'},
+    ]});
+    const {api,ctx,state,harness,calls}=await setup(group);
+    state.history=[{...log,deletedOutputTombstones:[{deleted_output_id:'deleted'}]}];
+    const other=dto({history_id:'other',node_id:'other-n',task_id:'other-t',items:[{...dto().items[2],index:0}]});
+    ctx.fetch=async(url,options={})=>{calls.push({url,options});return response({groups:[group,other]});};
+    const panel=await openRetrievalPanel(api,harness);
+    const nodeHtml=retrievalNode(api,{id:'n',images:[{output_id:'o0',output_order:0}]});
+    const [first,second]=Array.from(panel.innerHTML.matchAll(/<section[^>]*>(.*?)<\/section>/g),match=>match[1]);
+    for(const html of [nodeHtml,first]) {
+        assert.equal(retrievalStatus(html,'private-2'),'第 7 张原图 · 重试下载中');
+        assert.equal(retrievalStatus(html,'private-3'),'第 5 张原图 · 已确认无法取回');
+        assert.doesNotMatch(html,/private-1|总数未知|Total unknown|第 7 张原图\s*\//);
+    }
+    assert.match(nodeHtml,/<saved\/>/);
+    assert.equal(retrievalStatus(first,'private-0'),'第 1 张原图 · 已保存');
+    assert.equal(retrievalStatus(second,'private-2'),'第 1 张原图 · 取回失败，可重试');
+    assert.match(second,/重新取回<\/button>/);
+    assert.doesNotMatch(panel.innerHTML,/重新生成<\/button>/);
+    api.configure({writeLocked:()=>true});
+    await api.retrieve('h',['private-2']);
+    await api.retrieve('other',['private-2'],true);
+    assert.ok(calls.every(call=>!call.options.method));
+    await tick();
+});
+
+test('#614 missing or colliding ordinals keep truthful status even after a sibling is hidden',async()=>{
+    const group=dto({items:[
+        {...dto().items[1],index:undefined,result_index:0,output_index:1,candidate_index:2},
+        {...dto().items[2],index:4,status:'downloading',can_retrieve:false},
+        {...dto().items[3],index:4,output_id:'deleted'},
+        {...dto().items[0],index:8,status:'pending',can_retrieve:true},
+    ]});
+    const {api,state,harness}=await setup(group);
+    state.history=[{...log,deletedOutputTombstones:[{output_id:'deleted'}]}];
+    const panel=await openRetrievalPanel(api,harness);
+    for(const html of [panel.innerHTML,retrievalNode(api,{id:'n',images:[{output_id:'another',output_order:4}]})]) {
+        assert.equal(retrievalStatus(html,'private-1'),'取回失败，可重试');
+        assert.equal(retrievalStatus(html,'private-2'),'下载中');
+        assert.equal(retrievalStatus(html,'private-0'),'第 9 张原图 · 待取回');
+        assert.doesNotMatch(html,/private-3|第 5 张|原结果 NaN|总数未知/);
+    }
+    await tick();
+});
+
+test('#614 active grid cell indices cannot override the retrieval ordinal',async()=>{
+    const group=dto({items:[{...dto().items[1],index:0,candidate_index:3}]});
+    const {api,ctx}=await setup(group);
+    const listed=api.historyGroup(log);
+    const row=api.activeSlots({id:'n'},'t',4).rows.get(3);
+    const cell=api.slotHtml(listed,row.item,'width:192px;height:144px',3);
+    assert.equal(retrievalStatus(cell,'private-1'),'第 1 张原图 · 取回失败，可重试');
+    assert.match(cell,/aria-label="第 1 张原图"/);
+    ctx.StudioI18n={lang:()=> 'en',t:key=>({
+        'smart.retrievalOriginalOrdinal':'Source <{n}>',
+        'smart.retrievalStatusFailed':'Localized failure & retry',
+    })[key] || key};
+    assert.equal(retrievalStatus(api.slotHtml(listed,row.item),'private-1'),'Source &lt;1&gt; · Localized failure &amp; retry');
+});
+
 test('single slot sends only private queue ID, canonical adoption, no asset or node mutation',async()=>{
     const {api,calls,state}=await setup();
     const node={id:'n',pendingTasks:[{taskId:'t',download:{history_id:'h'}}],images:[{output_id:'o0',asset_id:'keep',output_order:0}]};
@@ -242,10 +366,12 @@ test('#606 retiring a local submission changes the badge without touching four s
     const badge=harness.element('smartRetrievalToggle');
     api.configure({getUnverifiedSubmissionLabel:()=>unverified});
     api.sync();
-    assert.equal(badge.title,'4 张待取回 · 1 笔提交待确认');
+    assert.equal(badge.getAttribute('aria-label'),'4 张待取回 · 1 笔提交待确认');
+    assert.equal(badge.title,'4 张待取回 · 1 笔提交待确认 · 取回面板（Alt+R）');
     unverified='';
     api.sync();
-    assert.equal(badge.title,'4 张待取回');
+    assert.equal(badge.getAttribute('aria-label'),'4 张待取回');
+    assert.equal(badge.title,'4 张待取回 · 取回面板（Alt+R）');
     assert.equal(badge.hidden,false);
     assert.ok(calls.every(call=>call.options?.method !== 'POST'));
 });

@@ -5,9 +5,25 @@ var canvasResultRetrieval = (function () {
     let groups = new Map(), pending = new Set(), chains = new Map(), notices = new Map();
     let listError = '', panelOpen = false, paintedKey = '', unverifiedLabel = '';
     const working = new Set(['downloading', 'retrying', 'recovering']);
+    const originalItems = new WeakMap();
+    const phaseCopy = new Map([
+        ['pending', ['StatusPending', '待取回', 'Pending retrieval']],
+        ['failed', ['StatusFailed', '取回失败，可重试', 'Retrieval failed']],
+        ['downloading', ['StatusDownloading', '下载中', 'Downloading']],
+        ['retrying', ['StatusRetrying', '重试下载中', 'Retrying download']],
+        ['recovering', ['StatusRecovering', '查询原结果中', 'Recovering original']],
+        ['expired', ['StatusExpired', '链接已过期', 'Link expired']],
+        ['unavailable', ['StatusUnavailable', '已确认无法取回', 'Confirmed unavailable']],
+        ['succeeded', ['StatusSaved', '已保存', 'Saved']],
+    ]);
     const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const en = () => window.StudioI18n?.lang() === 'en';
     const text = (zh, english) => en() ? english : zh;
+    function retrievalText(suffix, zh, english) {
+        const key = `smart.retrieval${suffix}`;
+        const translated = window.StudioI18n?.t?.(key);
+        return translated && translated !== key ? translated : text(zh, english);
+    }
     const task = log => String(log?.task_id || log?.taskId || log?.request?.task_id || '');
     const owner = log => String(log?.result_node_id || log?.nodeId || '');
     const key = (history, id) => `${history}:${id}`;
@@ -16,14 +32,24 @@ var canvasResultRetrieval = (function () {
         const group = groups.get(String(log?.id || ''));
         if (!group || group.project_id !== project || group.task_id !== task(log) || group.node_id !== owner(log)) return null;
         const deleted = new Set((log.deletedOutputTombstones || []).map(item => item.deleted_output_id || item.output_id).filter(Boolean));
-        return deleted.size ? {...group, items:group.items.filter(item => !deleted.has(item.output_id))} : group;
+        if (!deleted.size) return group;
+        const visible = {...group, items:group.items.filter(item => !deleted.has(item.output_id))};
+        originalItems.set(visible, group.items);
+        return visible;
     }
     function valid(group) {
         if (!group || group.project_id !== project || typeof group.history_id !== 'string' || !group.task_id || !group.node_id || !Array.isArray(group.items)) return false;
-        const ids = new Set(), indexes = new Set();
+        // A bad display index cannot invalidate siblings; item IDs still have to identify a unique action.
+        const ids = new Set();
         return group.items.every(item => item && typeof item.id === 'string' && item.id && !ids.has(item.id) && ids.add(item.id)
-            && Number.isInteger(item.index) && item.index >= 0 && !indexes.has(item.index) && indexes.add(item.index)
             && typeof item.can_retrieve === 'boolean' && typeof item.status === 'string');
+    }
+    function originalIndex(group, item) {
+        // #614: the queue's output index is independent of candidate cells and must stay unambiguous before tombstone filtering.
+        const {index} = item;
+        if (!Number.isSafeInteger(index) || index < 0 || index >= Number.MAX_SAFE_INTEGER) return null;
+        const items = originalItems.get(group) ?? group.items;
+        return items.some(sibling => sibling.id !== item.id && sibling.index === index) ? null : index;
     }
     function listedGroups() {
         const logs = services.getHistory?.() || [];
@@ -55,8 +81,9 @@ var canvasResultRetrieval = (function () {
             : text(`剩余 ${minutes} 分钟`, `${minutes} minute${minutes === 1 ? '' : 's'} remaining`);
     }
     function phase(group, item) {
-        if (pending.has(key(group.history_id, item.id)) && item.status !== 'succeeded' && !terminal(item) && !working.has(item.status)) return text('取回中', 'Retrieving');
-        return ({pending:text('待取回','Pending retrieval'),failed:text('取回失败，可重试','Retrieval failed'),downloading:text('下载中','Downloading'),retrying:text('重试下载中','Retrying download'),recovering:text('查询原结果中','Recovering original'),expired:item.can_retrieve ? text('链接已过期，仍可查询原结果','Link expired; original recoverable') : text('链接已过期','Link expired'),unavailable:text('已确认无法取回','Confirmed unavailable'),succeeded:text('已保存','Saved')})[item.status] || text('等待状态更新','Awaiting status');
+        if (pending.has(key(group.history_id, item.id)) && item.status !== 'succeeded' && !terminal(item) && !working.has(item.status)) return retrievalText('StatusRetrieving', '取回中', 'Retrieving');
+        if (item.status === 'expired' && item.can_retrieve) return retrievalText('StatusExpiredRecoverable', '链接已过期，仍可查询原结果', 'Link expired; original recoverable');
+        return retrievalText(...(phaseCopy.get(item.status) || ['StatusUnknown', '等待状态更新', 'Awaiting status']));
     }
     function actionHtml(button) {
         return `<span class="retrieval-action">${button}<span class="retrieval-no-charge">${text('不扣费','No charge')}</span></span>`;
@@ -64,10 +91,15 @@ var canvasResultRetrieval = (function () {
     function button(group, item) {
         return actionHtml(`<button type="button" data-retrieval-history="${esc(group.history_id)}" data-retrieval-item="${esc(item.id)}" ${actionable(group).includes(item) ? '' : 'disabled'} title="${text('只取回原结果，不会重新生成、不扣费','Retrieve original only; no generation or charge')}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>${text('重新取回','Retrieve again')}</button>`);
     }
-    function slotHtml(group, item, style = '', index = item.index) {
+    function slotHtml(group, item, style = '') {
+        const index = originalIndex(group,item);
+        const ordinal = index === null ? '' : retrievalText('OriginalOrdinal', '第 {n} 张原图', 'Original image {n}').replace('{n}', String(index + 1));
+        const label = ordinal || retrievalText('Original', '原结果', 'Original result');
+        // The group already names the ordinal, so live announcements only repeat a changed phase.
+        const status = `<span>${ordinal ? `<span aria-hidden="true">${esc(ordinal)} · </span>` : ''}<span role="status">${esc(phase(group,item))}</span></span>`;
         const mb = value => `${(Number(value) / (1024 * 1024)).toFixed(1)} MB`;
         const bytes = Number.isFinite(item.downloaded_bytes) ? `${mb(item.downloaded_bytes)}${Number.isFinite(item.total_bytes) ? ` / ${mb(item.total_bytes)}` : ''}` : '';
-        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" role="group" aria-label="${esc(text('原结果 ', 'Original result ') + (index + 1))}"><span role="status">${esc(phase(group,item))}</span>${terminal(item) || item.status === 'succeeded' ? '' : button(group,item)}<small>${esc(ttl(item))}</small>${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
+        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" role="group" aria-label="${esc(label)}">${status}${terminal(item) || item.status === 'succeeded' ? '' : button(group,item)}<small>${esc(ttl(item))}</small>${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
     }
     function batchHtml(group) {
         const n = remaining(group).length;
@@ -84,13 +116,15 @@ var canvasResultRetrieval = (function () {
     }
     function slots(group, outputs) {
         const used = new Set();
-        const result = group.items.flatMap(item => {
-            const index = outputs.findIndex((output, i) => !used.has(i) && (item.output_id ? output.output_id === item.output_id : Number.isInteger(output.output_order) && output.output_order === item.index));
-            if (index >= 0) { used.add(index); return [{index:item.index, output:outputs[index], outputIndex:index}]; }
-            return [{index:item.index, item}];
+        const result = group.items.map(item => {
+            const index = originalIndex(group,item);
+            const outputIndex = outputs.findIndex((output, i) => !used.has(i) && (item.output_id ? output.output_id === item.output_id : index !== null && output.output_order === index));
+            if (outputIndex < 0) return {index, item};
+            used.add(outputIndex);
+            return {index, output:outputs[outputIndex], outputIndex};
         });
         outputs.forEach((output, index) => { if (!used.has(index)) result.push({index:Number.isInteger(output.output_order) ? output.output_order : result.length, output, outputIndex:index}); });
-        return result.sort((a,b) => a.index - b.index);
+        return result.sort((a,b) => (a.index ?? Infinity) - (b.index ?? Infinity));
     }
     function activeSlots(node, taskId, total) {
         const group = nodeGroup(node, taskId);
@@ -103,7 +137,7 @@ var canvasResultRetrieval = (function () {
             return outputIndex < 0 ? null : {output:images[outputIndex], outputIndex};
         };
         // #581: a provable candidate index takes priority over arrival order and legacy aliases.
-        const items = [...(group?.items || []).map(item => ({record:item, fallback:item.index, item})),
+        const items = [...(group?.items || []).map(item => ({record:item, fallback:originalIndex(group,item), item})),
             ...(history?.outputs || []).map(output => ({record:output, fallback:output.output_order}))];
         const displayed = new Set();
         for(const explicit of [true, false]){
@@ -165,6 +199,27 @@ var canvasResultRetrieval = (function () {
         // Item IDs are only unique within a history; tuple encoding also avoids delimiter collisions.
         return JSON.stringify([history, item, kind]);
     }
+    function togglePanel(badge, focus) {
+        panelOpen = !panelOpen;
+        paintToolbar();
+        if(panelOpen){
+            if(focus) document.getElementById('smartRetrievalPanel')?.querySelector('[data-retrieval-close]')?.focus({preventScroll:true});
+            void refresh();
+        } else if(focus) badge.focus({preventScroll:true});
+    }
+    document.addEventListener('keydown', event => {
+        if(event.key?.toLowerCase() !== 'r' || !event.altKey || event.shiftKey || event.ctrlKey || event.metaKey
+            || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return;
+        const target = event.target;
+        if(target?.isContentEditable || target?.closest?.('input, textarea, select, [role="textbox"]')
+            || window.FireflyEscapeStack?.size || document.querySelector('dialog[open]') || services.writeLocked?.()) return;
+        const badge = document.getElementById('smartRetrievalToggle');
+        if(!badge || badge.hidden || badge.disabled || !project || !document.getElementById('smartRetrievalPanel')) return;
+        // Alt+R must not also arm the canvas's bare-R gesture.
+        event.preventDefault();
+        event.stopPropagation();
+        togglePanel(badge, true);
+    });
     function paintToolbar() {
         const badge = document.getElementById('smartRetrievalToggle');
         if (!badge) return;
@@ -183,9 +238,11 @@ var canvasResultRetrieval = (function () {
             badge.appendChild(count);
         }
         count.textContent = label;
-        badge.title = label; badge.setAttribute('aria-label',label);
+        badge.title = [label, retrievalText('ShortcutHint', '取回面板（Alt+R）', 'Retrieval panel (Alt+R)')].filter(Boolean).join(' · ');
+        badge.setAttribute('aria-label',label);
+        badge.setAttribute('aria-keyshortcuts','Alt+R');
         badge.setAttribute('aria-expanded', String(panelOpen));
-        badge.onclick = () => { panelOpen = !panelOpen; paintToolbar(); if(panelOpen) void refresh(); };
+        badge.onclick = () => togglePanel(badge, false);
         const panel = document.getElementById('smartRetrievalPanel');
         if (!panel) return;
         const focused = !panel.hidden && document.activeElement && panel.contains(document.activeElement) ? panelIdentity(document.activeElement) : null;

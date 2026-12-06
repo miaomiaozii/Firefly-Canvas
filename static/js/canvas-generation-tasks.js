@@ -6,6 +6,9 @@
 let transientSmartCloudLinks = [];
 
 const activeSmartTaskPolls = new Map();
+const notifiedSmartImageTasks = new Set();
+const SMART_IMAGE_COMPLETION_TOAST_MS = 1800;
+let smartImageCompletionToast = null;
 // #543：页面会话内按项目保留读状态和失败卡关闭记录，不参与画布保存、复制或 revision 合并。
 const smartProjectImageFailureScopes = new Map();
 const SMART_IMAGE_HISTORY_STATUS_LIMIT = 4;
@@ -365,7 +368,55 @@ async function runEachImageGeneration(refNodes, prompt, runSettings = {}){
     return {runs};
 }
 
+function notifySmartImageCompletion(taskKey, result, {genericMedia=false}={}){
+    if(canvas?.versionRestoreRequiresReload || notifiedSmartImageTasks.has(taskKey)) return;
+    // Read one task-scoped list. The other lists are aliases; final_node can contain earlier runs.
+    const items = result.image_items?.length ? result.image_items
+        : result.history_record?.outputs?.length ? result.history_record.outputs
+        : (genericMedia ? result.urls : result.images);
+    if(!Array.isArray(items)) return;
+    const slots = new Set();
+    for(const item of items){
+        const locator = typeof item === 'string' ? item : item?.url;
+        const url = typeof locator === 'string' ? locator.trim() : '';
+        const assetId = String(item?.asset_id || '').trim();
+        if(!assetId && !/^(?:https?:\/\/[^/\s]+|\/[^/\s]|data:image\/[^,]+,.+)/i.test(url)) continue;
+        const mime = String(item?.mime_type || '').toLowerCase();
+        const path = url.split(/[?#]/, 1)[0];
+        if((item?.kind && item.kind !== 'image') || /^(video|audio|text)\//.test(mime)
+            || /^data:(?!image\/)/i.test(url)
+            || /\.(mp4|webm|mov|m4v|avi|mkv|mp3|wav|m4a|aac|ogg|flac|txt|json|csv|srt|vtt|md|pdf)$/i.test(path)) continue;
+        // RunningHub App labels generic output URLs as images; only report confirmed image media.
+        if(genericMedia && !mime.startsWith('image/') && !/^data:image\//i.test(url)
+            && !/\.(png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif|svg|ico|jxl)$/i.test(path)
+            && !(item?.natural_w > 0 && item?.natural_h > 0)) continue;
+        // A committed occurrence can share its asset and URL with another successful slot.
+        slots.add(item?.output_id ? `id:${item.output_id}`
+            : item?.output_order != null ? `slot:${item.output_order}`
+            : assetId ? `asset:${assetId}` : `url:${url}`);
+    }
+    if(!slots.size) return;
+    notifiedSmartImageTasks.add(taskKey);
+    toast(trf('smart.generationCompletedImages', {n:slots.size}), SMART_IMAGE_COMPLETION_TOAST_MS);
+    smartImageCompletionToast = {timer:toast._timer, until:Date.now() + SMART_IMAGE_COMPLETION_TOAST_MS};
+}
+
+function toastSmartCascadeSuccess(text){
+    const remaining = smartImageCompletionToast?.until - Date.now();
+    if(!(remaining > 0) || smartImageCompletionToast.timer !== toast._timer){
+        toast(text);
+        return;
+    }
+    // The shared toast is a single surface: don't replace a just-completed image before it paints.
+    const timer = toast._timer;
+    const completionCanvasId = canvasCore.canvasId;
+    setTimeout(() => {
+        if(toast._timer === timer && canvasCore.canvasId === completionCanvasId && !canvas?.versionRestoreRequiresReload) toast(text);
+    }, remaining);
+}
+
 async function runRunningHubGeneration(prompt, refs, runSettings=settings){
+    const startCanvasId = canvasCore.canvasId;
     const ref = selectedRunningHubRef(runSettings);
     if(!ref) throw new Error(tr('smart.rhNeedConfig'));
     const fields = rhActiveFields(runSettings);
@@ -399,6 +450,7 @@ async function runRunningHubGeneration(prompt, refs, runSettings=settings){
         if(data.status === 'SUCCESS'){
             const urls = resultMediaUrls(data.image_items?.length ? data.image_items : (data.urls || []));
             if(!urls.length) throw new Error(tr('smart.rhOutputsEmpty'));
+            if(canvasCore.canvasId === startCanvasId) notifySmartImageCompletion(`runninghub:${taskId}`, data, {genericMedia:true});
             return urls;
         }
         if(data.status === 'FAILED') throw new Error(data.failReason || tr('smart.rhFailed'));
@@ -861,6 +913,7 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
     let saveOutputs = false;
     try {
         let data;
+        let completionResult;
         if(projectTask){
             // #234：项目任务用项目 GET 主动取回（?recover=1），成品以服务端画布/历史为准。
             const response = await fetch(`${taskUrl}?recover=1`);
@@ -892,6 +945,7 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
                         saveOutputs = true;
                     }
                     if(body.status === 'succeeded'){
+                        notifySmartImageCompletion(taskUrl, result);
                         paidTasks.delete(task.taskId);
                         if(target?.failedGenerationTasks) target.failedGenerationTasks = target.failedGenerationTasks.filter(item => item.taskId !== task.taskId);
                         return;
@@ -904,6 +958,7 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
                     ? tr('smart.submissionUnconfirmed') : paid.error.slice(0, 160));
                 return;
             }
+            completionResult = result;
             data = {
                 status: (body.recover && body.recover.status === 'running') ? 'running' : body.status,
                 images: result.images || [],
@@ -922,6 +977,9 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
             node.recoveredGenerationTasks = (node.recoveredGenerationTasks || []).filter(item => item.taskId !== task.taskId);
             if(!node.recoveredGenerationTasks.length) delete node.recoveredGenerationTasks;
             saveOutputs = true;
+            if((!task.kind || task.kind === 'image') && projectImageFailureScope() === scope){
+                notifySmartImageCompletion(taskUrl, completionResult || data);
+            }
             return;
         }
         if(data.status === 'failed'){
@@ -980,6 +1038,9 @@ async function pollSmartCanvasTask(taskId){
             if(task.status === 'succeeded'){
                 const result = task.result || {};
                 absorbProjectGenerationResult(result, taskId);
+                if(!String(taskId).startsWith('project_vid_') && (!task.kind || task.kind === 'image')){
+                    notifySmartImageCompletion(statusUrl, result);
+                }
                 return result;
             }
             if(task.status === 'cancelled'){
@@ -1498,8 +1559,10 @@ function savedImageSubmissionReview(node){
     const scope = savedImageSubmissions();
     const markers = smartGenerationSubmissions(node);
     const state = item => scope.states.get(savedImageSubmissionKey(node.id, item.idempotencyKey));
+    const waiting = markers.filter(item => state(item) === 'waiting');
     return {unverified:markers.filter(item => state(item) === 'unverified'),
-        waiting:markers.some(item => state(item) === 'waiting'), abandoned:scope.abandoned.has(node.id)};
+        waiting:waiting.length > 0, waitingUntil:Math.max(0, ...waiting.map(smartImageSubmitDeadline)),
+        abandoned:scope.abandoned.has(node.id)};
 }
 
 function currentSavedImageSubmission(scope, nodeId, key){

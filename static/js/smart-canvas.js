@@ -9553,9 +9553,18 @@ async function purgeSmartProjectMediaTrash(){
         smartHistoryPurgeTrash.setAttribute('aria-busy', 'false');
     }
 }
-async function controlProjectImageTask(historyId, taskId, action, button=null){
+const activeProjectTaskCancellations = new Set();
+async function controlProjectImageTask(historyId, taskId, action, button=null, cancelPrompt=''){
     if(!taskId || button?.disabled || !['cancel', 'retry'].includes(action)) return;
     const projectId = canvas?.project_id || canvas?.project || canvasId;
+    const current = () => !canvas?.versionRestoreRequiresReload && !canvasProjectGone
+        && (canvas?.project_id || canvas?.project || canvasId) === projectId;
+    if(!current()) return;
+    const cancellation = action === 'cancel' ? JSON.stringify([projectId, taskId]) : '';
+    if(cancellation){
+        if(activeProjectTaskCancellations.has(cancellation)) return;
+        activeProjectTaskCancellations.add(cancellation);
+    }
     const readSourceLog = () => smartHistoryEntryById(historyId);
     const sourceLog = readSourceLog();
     if(button){
@@ -9563,6 +9572,13 @@ async function controlProjectImageTask(historyId, taskId, action, button=null){
         button.setAttribute('aria-busy', 'true');
     }
     try {
+        if(cancellation && cancelPrompt){
+            const confirmed = await window.ffDialog?.ask({
+                title:tr('common.confirmTitle'), message:cancelPrompt, danger:true,
+                confirmText:tr('common.confirm'), cancelText:tr('common.cancel'),
+            });
+            if(confirmed !== true || !current()) return;
+        }
         if(action === 'retry' && String(taskId).startsWith('project_img_')){
             if(sourceLog?.submission_unknown === true || (sourceLog?.outputs || []).length) return;
             const confirmed = await window.ffDialog?.ask({
@@ -9571,16 +9587,25 @@ async function controlProjectImageTask(historyId, taskId, action, button=null){
                 confirmText:tr('smart.retryUnknownConfirm'), cancelText:tr('common.cancel'),
             });
             const currentLog = readSourceLog();
-            if(confirmed !== true || (canvas?.project_id || canvas?.project || canvasId) !== projectId
+            if(confirmed !== true || !current()
                 || currentLog?.status !== 'failed' || String(currentLog.task_id || currentLog.taskId || '') !== taskId
                 || currentLog.submission_unknown === true || (currentLog.outputs || []).length) return;
         }
         const response = await fetch(`${projectImageTaskUrl(taskId)}/${action}`, {method:'POST'});
         const data = await response.json().catch(() => ({}));
+        if(!current()) return;
+        if(cancellation && !response.ok && response.status === 409 && data.detail === '任务已结束，无法取消'){
+            toast(tr('smart.cancelTaskAlreadyFinished'));
+            return;
+        }
         if(!response.ok) throw new Error(apiErrorMessage(data, action === 'cancel' ? tr('smart.cancelTaskFailed') : tr('smart.retryTaskFailed')));
-        if(action === 'cancel'){
-            absorbProjectGenerationResult(data.result || {}, taskId);
-            toast(tr('smart.taskCancelled'));
+        if(cancellation){
+            if(data.task_id !== taskId) throw new Error(tr('smart.cancelTaskFailed'));
+            if(data.result) absorbProjectGenerationResult(data.result, taskId);
+            // Video can report an existing terminal result or a recoverable provider receipt instead of cancellation.
+            if(data.status === 'cancelled') toast(tr('smart.taskCancelled'));
+            else if(['succeeded','completed'].includes(data.status)) toast(tr('smart.cancelTaskAlreadyFinished'));
+            else toast(apiErrorMessage(data, tr('smart.cancelTaskFailed')));
             render();
             return;
         }
@@ -9622,8 +9647,9 @@ async function controlProjectImageTask(historyId, taskId, action, button=null){
             console.warn('[smart-canvas] 重排任务恢复失败', error);
         });
     } catch(error){
-        toast((error?.message || (action === 'cancel' ? tr('smart.cancelTaskFailed') : tr('smart.retryTaskFailed'))).slice(0, 160));
+        if(current()) toast((error?.message || (action === 'cancel' ? tr('smart.cancelTaskFailed') : tr('smart.retryTaskFailed'))).slice(0, 160));
     } finally {
+        if(cancellation) activeProjectTaskCancellations.delete(cancellation);
         if(button?.isConnected){
             button.disabled = false;
             button.removeAttribute('aria-busy');
@@ -10177,23 +10203,10 @@ function smartProjectTaskInfo(node){
 }
 async function cancelNodeGenerationTask(nodeId, button=null){
     const node = canvasState.nodes.find(item => String(item?.id || '') === String(nodeId || ''));
-    const info = node ? smartProjectTaskInfo(node) : null;
-    if(!info?.taskId) return;
-    // #347: 取消任务不可逆——原生 confirm 换应用内对话框
-    if(!(await window.ffDialog?.ask({
-        title: tr('common.confirmTitle'),
-        message: tr('smart.nodeCancelConfirm'),
-        confirmText: tr('common.confirm'),
-        cancelText: tr('common.cancel'),
-        danger: true,
-    }))) return;
-    if(button){ button.disabled = true; button.setAttribute('aria-busy', 'true'); }
-    try {
-        await controlProjectImageTask('', info.taskId, 'cancel', button);
-    } catch(err){
-        if(button){ button.disabled = false; button.removeAttribute('aria-busy'); }
-        toast(err?.message || tr('smart.nodeCancelFailed'));
-    }
+    const taskId = button?.dataset.nodeCancelTask || (node && smartProjectTaskInfo(node)?.taskId);
+    if(!taskId || !smartPendingTasks(node).some(task => task.taskId === taskId)) return;
+    // #347: Confirm the task named by the clicked control, not whichever task is first after a re-render.
+    await controlProjectImageTask('', taskId, 'cancel', button, tr('smart.nodeCancelConfirm'));
 }
 // #90：批量待出图格子 → 生成任务详情弹窗：展示当前节点全部任务
 //（任务 ID / 阶段 / 进度 / 已用时），支持取消指定任务。
@@ -10207,7 +10220,8 @@ function smartBatchTaskRows(node){
     return tasks.map((task, index) => {
         const taskId = String(task?.taskId || '');
         const log = (canvas?.history || []).find(item => smartHistoryTaskId(item) === taskId);
-        const status = log?.status === 'failed' ? 'failed' : log?.status === 'completed' ? 'completed' : 'active';
+        const status = log?.status === 'cancelled' ? 'cancelled' : log?.status === 'failed' ? 'failed'
+            : ['succeeded','completed'].includes(log?.status) ? 'completed' : 'active';
         const phaseKey = String(task?.progress?.phase || candidatePhases[index] || '');
         const phaseIndex = Math.max(0, GENERATION_PROGRESS_PHASES.findIndex(item => item[0] === phaseKey));
         const phaseLabel = GENERATION_PROGRESS_PHASES[phaseIndex]?.[1] || phaseKey || '';
@@ -10239,7 +10253,8 @@ function renderBatchTaskDetail(){
     listEl.innerHTML = rows.length
         ? rows.map((row, index) => {
             const activeCell = index === state.cellIndex;
-            const statusLabel = row.status === 'failed' ? tr('smart.failed') : row.status === 'completed' ? tr('smart.stSucceeded') : (row.phaseKey === 'queued' ? tr('smart.stQueued') : tr('smart.stRunning'));
+            const statusLabel = row.status === 'cancelled' ? tr('smart.stCancelled') : row.status === 'failed' ? tr('smart.failed')
+                : row.status === 'completed' ? tr('smart.stSucceeded') : (row.phaseKey === 'queued' ? tr('smart.stQueued') : tr('smart.stRunning'));
             const statusClass = row.status === 'active' ? (row.phaseKey === 'queued' ? 'is-queued' : 'is-running') : `is-${row.status}`;
             const shortId = row.taskId.length > 30 ? `${row.taskId.slice(0, 22)}…${row.taskId.slice(-6)}` : row.taskId;
             const cancelBtn = (row.status === 'active' && row.isProject)
@@ -10266,22 +10281,7 @@ function renderBatchTaskDetail(){
         btn.addEventListener('click', async e => {
             e.preventDefault(); e.stopPropagation();
             const taskId = btn.dataset.batchTaskCancel;
-            // #347: 原生 confirm 换应用内对话框
-            if(!(await window.ffDialog?.ask({
-                title: tr('common.confirmTitle'),
-                message: trf('smart.batchTaskCancelConfirm', {task: taskId}),
-                confirmText: tr('common.confirm'),
-                cancelText: tr('common.cancel'),
-                danger: true,
-            }))) return;
-            btn.disabled = true;
-            btn.setAttribute('aria-busy', 'true');
-            try {
-                await controlProjectImageTask('', taskId, 'cancel', btn);
-            } catch(err){
-                toast(err?.message || tr('smart.nodeCancelFailed'));
-                renderBatchTaskDetail();
-            }
+            await controlProjectImageTask('', taskId, 'cancel', btn, trf('smart.batchTaskCancelConfirm', {task: taskId}));
         });
     });
     const activeRow = listEl.querySelector('.batch-task-detail-row.is-active');
@@ -10328,6 +10328,10 @@ setInterval(() => {
         if(!since) return;
         const sec = Math.max(0, Math.floor((Date.now() - since) / 1000));
         el.textContent = sec < 60 ? tr('canvas.taskElapsedSec').replace('{n}', String(sec)) : sec < 3600 ? tr('canvas.taskElapsedMin').replace('{n}', String(Math.floor(sec / 60))) : tr('canvas.taskElapsedHour').replace('{n}', String(Math.floor(sec / 3600)));
+    });
+    document.querySelectorAll('[data-original-submission-deadline]').forEach(el => {
+        const copy = savedSubmissionCountdownText(Number(el.dataset.originalSubmissionDeadline));
+        if(el.textContent !== copy) el.textContent = copy;
     });
 }, 1000);
 function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId='', activeBatch=null){
@@ -10488,11 +10492,16 @@ async function cancelProjectVideoRecovery(taskId){
     }
 }
 
+function savedSubmissionCountdownText(deadline, now=nowMs()){
+    const n = Math.ceil((deadline - now) / 1000);
+    // Reaching zero is not a server verdict; keep the checking label until lookup settles.
+    return n > 0 ? trf('smart.savedSubmissionSecondsLeft', {n}) : '';
+}
 function unverifiedImageSubmissionsHtml(node, review, overlay){
-    const {unverified, waiting} = review;
+    const {unverified, waiting, waitingUntil} = review;
     if(!waiting && !unverified.length) return '';
     return `<div class="image-submission-review ${overlay ? 'image-submission-review-overlay' : ''}">
-        ${waiting ? `<span class="image-submission-waiting" role="status">${escapeHtml(tr('smart.savedSubmissionWaiting'))}</span>` : ''}
+        ${waiting ? `<div class="image-submission-waiting"><span role="status">${escapeHtml(tr('smart.savedSubmissionWaiting'))} ${escapeHtml(tr('smart.savedSubmissionWaitWithinMinute'))}</span> <span data-original-submission-deadline="${Number(waitingUntil) || 0}">${escapeHtml(savedSubmissionCountdownText(waitingUntil))}</span></div>` : ''}
         ${unverified.map(marker => `<div class="image-submission-review-card">
             <span role="status">${escapeHtml(tr('smart.submissionUnconfirmed'))}</span>
             <div>
@@ -11060,6 +11069,15 @@ function rememberInlineVideoActivations(){
         if(image && mediaKindForItem(image) === 'video') image._inlineVideoActive = true;
     });
 }
+function cancelledGenerationNodeIds(history){
+    const latest = new Map();
+    for(const record of history || []){
+        if(record?.type !== 'online-image' && record?.type !== 'online-video') continue;
+        const nodeId = String(record.result_node_id || record.nodeId || '');
+        if(nodeId && !latest.has(nodeId)) latest.set(nodeId, record.status);
+    }
+    return new Set([...latest].filter(([, status]) => status === 'cancelled').map(([nodeId]) => nodeId));
+}
 function render(){
     window.dispatchEvent(new CustomEvent('studio-canvas-selection-sync', {detail:{locate:focusRevealNode}}));
     window.canvasResultRetrieval?.sync();
@@ -11082,6 +11100,7 @@ function render(){
         const recoveryScroll = el.querySelector('[data-image-recovery-list][open] [data-thumb-scroll]');
         if(recoveryScroll) openRecoveryLists.set(el.dataset.id, recoveryScroll.scrollTop);
     });
+    const cancelledGenerationNodes = cancelledGenerationNodeIds(canvas?.history);
     const nodeHtmlEntries = canvasState.nodes
         .filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID)
         // #407 D1：停靠中的 Agent 节点不进 #world（由 syncAgentDock 渲染进停靠槽，不随画布缩放/平移）
@@ -11145,11 +11164,13 @@ function render(){
             : '';
         const missingRestoreMedia = Array.isArray(node.missingMediaAssetIds) ? node.missingMediaAssetIds : [];
         const archiveReasons = smartCanvasPendingState.current?.mediaFailures?.get(`nodes:${node.id}`);
-        const agentCardStatus = isAgent ? agentCardStatusHtml(node.id) : '';
+        const headStatus = isAgent ? agentCardStatusHtml(node.id)
+            : isImageNode && !isPending && cancelledGenerationNodes.has(node.id)
+                ? `<span class="agent-task-status" data-generation-cancelled role="status">${escapeHtml(tr('smart.stCancelled'))}</span>` : '';
         const titleKind = isAgent ? '<span class="agent-title-kind">Agent</span>' : '';
         const headActions = isAgent ? agentHeadActionButtonsHtml(node) : deleteBtn;
         const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}"${nodeStateAttr}${nodeStateLabelAttr} style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
-            <div class="node-head"><div class="node-title">${titleKind}${escapeHtml(title)}</div><div class="node-head-meta">${agentCardStatus}</div><div class="node-actions">${headActions}</div></div>
+            <div class="node-head"><div class="node-title">${titleKind}${escapeHtml(title)}</div><div class="node-head-meta">${headStatus}</div><div class="node-actions">${headActions}</div></div>
             ${!isAgent && !isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button></div>` : ''}
             ${smartGroupToolbarHtml(node)}
             ${runTimePillHtml(node)}
