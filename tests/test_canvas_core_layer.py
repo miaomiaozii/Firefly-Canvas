@@ -216,7 +216,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # pushUndo/undoStack，核心只调 renderAnnotationLayer/restorePersistedAnnotations 两处接线）。
     # 钉 3 是防未来出现真·smart-canvas.js 顶层名引用而漏计。
     "canvas-annotations.js": 3,
-    "canvas-undo.js": 11,  # #551 waits for the original archive before validating restored media.
+    "canvas-undo.js": 12,  # #611 reuses the restore latch at the authority boundary during media undo.
     "canvas-agent-tui.js": 37,  # #535 dock clicks no longer invoke canvas selection rendering.
     "canvas-agent-navigation.js": 0,  # #421 新模块，核心总引用实测为 0。
     "canvas-agent-activity.js": 0,  # #410 callback-only activity painter.

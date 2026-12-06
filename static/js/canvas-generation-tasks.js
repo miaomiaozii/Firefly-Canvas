@@ -53,6 +53,7 @@ const SMART_PENDING_ACTION_RETRY_BACKOFF_MS = [60000, 180000]; // retry 1 after 
 const smartGenerationRegistrationQueues = new Map();
 
 async function runPromptLLMNode(nodeId){
+    if(canvas?.versionRestoreRequiresReload) return;
     const node = canvasState.nodes.find(n => n.id === nodeId);
     if(!node || node.type !== NODE_TYPE_PROMPT) return;
     const projectId = canvas?.project_id || canvas?.project || canvasCore.canvasId || '';
@@ -86,6 +87,7 @@ async function runPromptLLMNode(nodeId){
             if(!r.ok) throw new Error(await r.text());
             return r.json();
         });
+        if(canvas?.versionRestoreRequiresReload) return;
         node.text = (result.text || '').trim();
         node.llmProvider = provider;
         node.llmModel = model;
@@ -137,6 +139,7 @@ function smartImageSubmitDeadline(submission){
 async function postProjectImageTaskWithReplay(projectId, payload, maxAttempts=2, deadline=0){
     let lastError = null;
     for(let attempt = 0; attempt < maxAttempts; attempt += 1){
+        if(canvas?.versionRestoreRequiresReload) break;
         const remaining = deadline ? Math.ceil(deadline - nowMs()) : 0;
         if(deadline && remaining <= 0) break;
         try {
@@ -427,7 +430,7 @@ async function postProjectVideoTask(projectId, payload, {acknowledged=false, con
     let mayAsk = !acknowledged;
     let deliveryRetry = false;
     while(true){
-        if(isCurrent && !isCurrent()) throw projectVideoNotSubmitted();
+        if(canvas?.versionRestoreRequiresReload || (isCurrent && !isCurrent())) throw projectVideoNotSubmitted();
         const body = JSON.stringify(acknowledged ? {...payload, acknowledge_possible_charge:true} : payload);
         let response;
         let data;
@@ -1131,6 +1134,7 @@ function finalizeSmartPendingTask(node, taskId, images, kind='image', completedC
 }
 
 async function resumeSmartPendingNode(node, logContext={}){
+    if(canvas?.versionRestoreRequiresReload) return;
     const scopedTaskIds = new Set(Array.isArray(logContext.taskIds) ? logContext.taskIds.filter(Boolean) : []);
     const tasks = smartPendingTasks(node).filter(task => !scopedTaskIds.size || scopedTaskIds.has(task.taskId));
     if(logContext.resolveNode){
@@ -1164,6 +1168,7 @@ async function resumeSmartPendingNode(node, logContext={}){
         if(task.failed && task.recoverTaskId) return;
         try {
             const result = await pollSmartCanvasTask(task.taskId);
+            if(canvas?.versionRestoreRequiresReload) return {};
             if(logContext.resolveNode) node = logContext.resolveNode();
             const resultItems = task.kind === 'video'
                 ? (result?.video_items?.length ? result.video_items : (result?.videos?.length ? result.videos : result))
@@ -1179,6 +1184,7 @@ async function resumeSmartPendingNode(node, logContext={}){
             canvasCore.scheduleSave();
             return {succeeded:true, completed:[{taskId:task.taskId, result}]};
         } catch(e) {
+            if(canvas?.versionRestoreRequiresReload) return {};
             if(logContext.resolveNode) node = logContext.resolveNode();
             // The server terminal is already merged into this node; no toast, retry or second history record.
             if(e?.taskSettledByServer) return {};
@@ -1329,6 +1335,7 @@ async function resumeSmartPendingNode(node, logContext={}){
 }
 
 async function retryFailedGeneration(nodeId, expectedTaskId){
+    if(canvas?.versionRestoreRequiresReload) return;
     const node = canvasState.nodes.find(item => String(item.id || '') === String(nodeId));
     if(!node || node._retryInFlight) return;
     // 防连点：旧提交标记的重发会生成新幂等键，不能并发执行。
@@ -1403,6 +1410,7 @@ async function retryFailedGenerationInner(node, expectedTaskId){
         });
         if(confirmed !== true || readProjectId() !== projectId) return;
     }
+    if(canvas?.versionRestoreRequiresReload) return;
     const retry = unknownRetry || (!unverifiedPaidTask && durableRetry);
     if(retry){
         const {url, payload} = retry;
@@ -1535,6 +1543,7 @@ async function lookupSavedImageSubmission(nodeId, key){
 }
 
 async function resolveSavedImageSubmission(nodeId, key, action){
+    if(canvas?.versionRestoreRequiresReload) return;
     const scope = savedImageSubmissions();
     const paint = () => canvasCore.render();
     if(action === 'dismiss'){
@@ -1599,6 +1608,7 @@ async function resolveSavedImageSubmission(nodeId, key, action){
 }
 
 async function resumeSmartGenerationSubmission(node, submission, registeredRetry, maxAttempts=2){
+    if(canvas?.versionRestoreRequiresReload) return;
     const nodeId = String(node?.id || '');
     const idempotencyKey = String(submission?.idempotencyKey || '');
     if(!nodeId || !idempotencyKey) return;
@@ -1617,7 +1627,7 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
         const payload = {...(submission.requestPayload || {}), idempotency_key:idempotencyKey, result_node_id:nodeId, base_revision:Number(canvas.revision || 0)};
         const task = registeredRetry?.task || await postProjectImageTaskWithReplay(projectId, payload, maxAttempts, smartImageSubmitDeadline(submission));
         if(task.task_id) rememberRegisteredSmartSubmission(recoveryKey);
-        if(savedImageSubmissions() !== scope) return;
+        if(canvas?.versionRestoreRequiresReload || savedImageSubmissions() !== scope) return;
         const pendingHistoryId = String(submission.pendingHistoryId || smartPendingHistoryId(task.task_id));
         const taskResult = {
             taskIds:[task.task_id].filter(Boolean),
@@ -1631,7 +1641,7 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
             idempotencyKey:task.idempotency_key || idempotencyKey
         };
         await canvasCore.acceptProjectGenerationRegistration(taskResult);
-        if(savedImageSubmissions() !== scope) return;
+        if(canvas?.versionRestoreRequiresReload || savedImageSubmissions() !== scope) return;
         const currentNode = canvasState.nodes.find(item => String(item.id || '') === nodeId);
         if(!currentNode) return;
         const taskIds = taskResult.taskIds;
@@ -1680,6 +1690,7 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
 }
 
 function resumeSmartPendingTasks(){
+    if(canvas?.versionRestoreRequiresReload) return;
     resumeSmartProjectImageFailures();
     for(const node of canvasState.nodes){
         for(const submission of smartGenerationSubmissions(node)){
@@ -1700,7 +1711,7 @@ function resumeSmartPendingTasks(){
 // the normal submit path are not in the set and self-register; replaying them here would
 // double-POST the same idempotency key on the happy path.
 function resumeSmartPersistencePendingTasks(canvasNodes){
-    if(!smartPendingPersistenceKeys.size) return;
+    if(canvas?.versionRestoreRequiresReload || !smartPendingPersistenceKeys.size) return;
     (canvasNodes || []).forEach(node => {
         smartGenerationSubmissions(node).filter(s => smartPendingPersistenceKeys.has(s.idempotencyKey)).forEach(submission => {
             const deadline = smartImageSubmitDeadline(submission);

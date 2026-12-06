@@ -727,6 +727,7 @@ async function importProjectMediaReference(item, attempt=null, batchDeadline=att
             };
             let taskId = attempt?.taskId;
             if(!taskId){
+                if(canvas?.versionRestoreRequiresReload) throw new Error(tr('smart.versionRestoreSaveStopped'));
                 const data = await request(endpoint, {
                     method:'POST', headers:{'Content-Type':'application/json'},
                     body:JSON.stringify({source_url:sourceUrl, source_locator:sourceLocator, name:item.name || item.filename || '', mime_type:item.mime || item.mime_type || '', expected_kind:expectedKind}),
@@ -5415,7 +5416,7 @@ function syncRunButtonState(node=selectedNode()){
             label.textContent = tr(key);
         }
     }
-    runBtn.disabled = !runnable || flightLocked || smartCascadeIsLoopRunning(node?.id) || missingPrompt || Boolean(selectionError);
+    runBtn.disabled = Boolean(canvas?.versionRestoreRequiresReload) || !runnable || flightLocked || smartCascadeIsLoopRunning(node?.id) || missingPrompt || Boolean(selectionError);
     if(selectionError || missingPrompt) runBtn.title = selectionError || tr('smart.toastNeedPrompt');
     else runBtn.removeAttribute('title');
 }
@@ -5783,6 +5784,7 @@ function smartCanvasAgentActivityBridge(){
             const count = canvasState.nodes.reduce((sum, node) => sum + savedImageSubmissionReview(node).unverified.length, 0);
             return count ? trf('smart.unverifiedSubmissionCount', {count}) : '';
         },
+        writeLocked: () => Boolean(canvas?.versionRestoreRequiresReload),
         adoptCanonical: (project, isCurrent) => mergeReloadCanvasNow(project, isCurrent),
         repaint: () => { render(); scheduleSmartHistoryWindowRender(true); },
     });
@@ -5807,9 +5809,11 @@ function smartCanvasAgentActivityBridge(){
     });
     return activity;
 }
-function handleCanvasUpdatedMessage(data={}){
+function handleCanvasUpdatedMessage(data={}, {localRestoreReceipt=false}={}){
     if(!data || data.type !== 'canvas_updated' || !canvasId || data.canvas_id !== canvasId) return;
-    if(canvas?.versionRestoreRequiresReload || (data.version_restore_revision && requireCanvasVersionReload(data.version_restore_revision))) return;
+    const versionId = localRestoreReceipt && data.source === 'version_restore' ? data.restored_version_id : null;
+    if(data.version_restore_revision && requireCanvasVersionReload(data.version_restore_revision, versionId)) return;
+    if(canvas?.versionRestoreRequiresReload) return;
     smartCanvasAgentActivityBridge()?.consumeCanvasUpdate(data);
     // Same-project Agent writes must retain legacy undo coalescing even when
     // self/timestamp/save guards suppress this particular authority fetch (#375).
@@ -5832,12 +5836,14 @@ function startCanvasMetaPoll(){
     canvasMetaPollTimer = setInterval(async () => {
         if(canvasProjectGone) return;  // #377：项目已经没了，不再每 8 秒去摸一个不存在的 id
         if(!canvasId || !canvas || canvas.versionRestoreRequiresReload) return;
-        if(canvasSyncInFlight || dragState || selectionState) return;
+        const project = canvas;
         try {
             const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}/meta`);
             if(!res.ok) return;
             const meta = await res.json();
+            if(canvas !== project) return;
             if(meta.version_restore_revision && requireCanvasVersionReload(meta.version_restore_revision)) return;
+            if(canvasSyncInFlight || dragState || selectionState) return;
             if(Number(meta.updated_at || 0) > Number(canvas.updated_at || 0)) mergeReloadCanvasNow();
         } catch(e) {
             // #348: 后台 8s 轮询兜底——单次失败记日志、等下一轮，不提示用户（避免网络抖动时弹窗打扰）
@@ -7578,11 +7584,12 @@ function markCanvasProjectGone(){
     return true;
 }
 function exportCanvasProjectSnapshot(){
-    // 另存：把当前画布（含未落库的本地修改）导成 JSON 文件，不依赖服务端。
     const storageCanvas = canvasForStorage();
     const blob = new Blob([JSON.stringify(storageCanvas, null, 2)], {type:'application/json'});
     const title = String(storageCanvas.title || tr('smart.title')).replace(/[\\/:*?"<>|]+/g, '_');
-    canvasSaveBlobAsFile(blob, `${title}.json`);
+    // The read-only input gate only lets the reload banner receive clicks (#611).
+    const notice = document.getElementById('canvasVersionRestoreNotice');
+    canvasSaveBlobAsFile(blob, `${title}.json`, undefined, notice || document.body);
     toast(tr('smart.projectGoneExported'));
 }
 function showCanvasGoneNotice(){
@@ -7607,13 +7614,53 @@ function showCanvasGoneNotice(){
     banner.append(text, exportButton, backButton);
     document.body.appendChild(banner);
 }
-function requireCanvasVersionReload(revision){
+function updateCanvasVersionRestoreNotice(){
+    const message = document.getElementById('canvasVersionRestoreNotice')?.children[0];
+    if(!message) return;
+    const versionId = canvas?.versionRestoreReceipt?.versionId;
+    message.textContent = versionId ? tr('smart.versionRestoreNamedNotice').replace('{id}', String(versionId)) : tr('smart.versionRestoreNotice');
+}
+function stopCanvasRestoreGestures(){
+    if(dragState?.preview?.size){
+        for(const [id, entry] of dragState.preview){
+            if(canvasState.nodes.find(node => node.id === id) === entry.node) applySmartNodeDragGeometry(entry.node, entry.base);
+        }
+    }
+    dragState = resizeState = llmInstructionResizeState = promptSplitResizeState = thumbDragState = null;
+    promptResizeState = portDragState = connectionEraseState = selectionState = cropDrag = null;
+    isRKeyDown = false;
+    discardPendingUndo();
+    cancelPendingMediaArchives();
+    closeCreateMenu();
+    clearPortDragVisual();
+    clearConnectionEraseTrail();
+    clearDropHighlight();
+    FireflySnapUI.clearGuides(world);
+    selectionBox.style.display = 'none';
+    shell.classList.remove('port-dragging', 'connection-erasing');
+    document.body.classList.remove('smart-node-drag', 'smart-node-resize', 'smart-llm-instr-resize', 'smart-prompt-split-resize');
+    render();
+}
+function requireCanvasVersionReload(revision, versionId=null){
     if(!Number.isSafeInteger(revision) || canvas?.format !== 'firefly-canvas-v1' || revision <= Number(canvas.revision || 0)) return false;
-    // This is a page-local latch, not canvas metadata. A rollback is an authority boundary, not a merge base.
+    const previous = canvas.versionRestoreReceipt;
+    if(previous && revision < previous.revision) return true;
+    const namedId = Number.isSafeInteger(versionId) && versionId > 0 ? versionId : null;
+    // The rollback's new canvas revision is not the historic snapshot ID. Only an exact receipt can name that snapshot.
+    if(!previous || revision > previous.revision || (namedId && !previous.versionId)){
+        Object.defineProperty(canvas, 'versionRestoreReceipt', {value:{revision, versionId:namedId}, configurable:true});
+    }
+    if(canvas.versionRestoreRequiresReload){
+        updateCanvasVersionRestoreNotice();
+        return true;
+    }
     Object.defineProperty(canvas, 'versionRestoreRequiresReload', {value:true, configurable:true});
     clearTimeout(debouncedSaveTimer);
     debouncedSaveTimer = null;
     setProjectSaveState('error', tr('smart.versionRestoreSaveStopped'));
+    window.ffDialog?.dismiss();
+    for(const dialog of document.querySelectorAll('dialog[open]')) dialog.close('');
+    closeSmartSettings();
     if(!document.getElementById('canvasVersionRestoreNotice')){
         const banner = document.createElement('div');
         banner.id = 'canvasVersionRestoreNotice';
@@ -7621,7 +7668,6 @@ function requireCanvasVersionReload(revision){
         banner.setAttribute('role', 'alert');
         const message = document.createElement('span');
         message.className = 'canvas-gone-notice-text';
-        message.textContent = tr('smart.versionRestoreNotice');
         const reload = document.createElement('button');
         reload.type = 'button';
         reload.className = 'canvas-gone-notice-button';
@@ -7634,8 +7680,23 @@ function requireCanvasVersionReload(revision){
         exportButton.addEventListener('click', exportCanvasProjectSnapshot);
         banner.append(message, reload, exportButton);
         document.body.appendChild(banner);
+        reload.focus({preventScroll:true});
     }
+    updateCanvasVersionRestoreNotice();
+    stopCanvasRestoreGestures();
+    syncRunButtonState();
     return true;
+}
+function blockRestoredCanvasInput(event){
+    if(!canvas?.versionRestoreRequiresReload) return;
+    const target = event.target;
+    if(target?.closest?.('#canvasVersionRestoreNotice')) return;
+    if((event.type === 'mousedown' || event.type === 'pointerdown')
+        && (target === shell || target === world || target?.closest?.('#minimap'))) return;
+    const key = event.type === 'keydown' ? event.key.toLowerCase() : '';
+    const browserChord = (event.ctrlKey || event.metaKey) && ['r', 'c', '+', '-', '0'].includes(key);
+    event.stopImmediatePropagation();
+    if(key !== 'tab' && key !== 'f5' && !browserChord) event.preventDefault();
 }
 function markContentDirty(){
     if(canvas?.format !== 'firefly-canvas-v1' || canvas.versionRestoreRequiresReload) return;
@@ -7656,6 +7717,7 @@ function scheduleDebouncedSave(){
     }, DEBOUNCED_SAVE_MS);
 }
 function scheduleSave(options={}){
+    if(canvas?.versionRestoreRequiresReload) return;
     finalizePendingCanvasUndo();
     observeSmartCanvasPending();
     // Content mutations start a coalescing window; later mutations keep its
@@ -10275,6 +10337,7 @@ function projectVideoFailure(nodeId, {ignoreUnsent=false}={}){
 }
 
 async function askProjectVideoCharge(nodeId, receipt){
+    if(canvas?.versionRestoreRequiresReload) return false;
     const dialog = document.getElementById('projectVideoChargeDialog');
     if(!dialog || dialog.open) return false;
     const projectId = canvasId;
@@ -10285,7 +10348,7 @@ async function askProjectVideoCharge(nodeId, receipt){
     const closed = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), {once:true}));
     dialog.showModal();
     const choice = await closed;
-    if(canvasId !== projectId || !canvasState.nodes.some(node => node.id === nodeId)) return false;
+    if(canvas?.versionRestoreRequiresReload || canvasId !== projectId || !canvasState.nodes.some(node => node.id === nodeId)) return false;
     if(choice === 'recover' && !recover.disabled) void recoverProjectVideo(nodeId, receipt.task_id);
     return choice === 'submit';
 }
@@ -12194,7 +12257,7 @@ function selectedLocalEditMedia(node){
 }
 async function assertSavedLocalEditMedia(node){
     const projectId = canvas?.project_id || canvas?.project || canvasId;
-    const current = () => !canvasProjectDeleted() && (canvas?.project_id || canvas?.project || canvasId) === projectId
+    const current = () => !canvasProjectDeleted() && !canvas?.versionRestoreRequiresReload && (canvas?.project_id || canvas?.project || canvasId) === projectId
         && canvasState.nodes.find(item => item.id === node.id);
     const input = live => ({refs:selectedLocalEditMedia(live), prompt:live.prompt, displayPrompt:JSON.stringify([
         live.localEditInputRoles, live.mode, live.aspect_ratio, live.generation_size, live.generation_resolution,
@@ -12244,7 +12307,7 @@ async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_
     const projectId = localEditProjectId();
     const key = localEditSubmissionKey(live.id);
     const nodeId = live.id;
-    const isCurrent = () => !canvasProjectDeleted() && key === localEditSubmissionKey(nodeId);
+    const isCurrent = () => !canvasProjectDeleted() && !canvas?.versionRestoreRequiresReload && key === localEditSubmissionKey(nodeId);
     const current = () => isCurrent() && canvasState.nodes.find(node => node.id === nodeId);
     if((options.projectId && options.projectId !== projectId) || !current() || localEditSubmissionBusy(live, options)) return false;
     submitLocalEditRequest.inFlight ??= new Set();
@@ -14891,6 +14954,7 @@ function setSmartDropCopyEffect(e, includeAsset=false){
     }
 }
 async function uploadFiles(files){
+    if(canvas?.versionRestoreRequiresReload) return [];
     const supported = [], rejected = [];
     for(const file of files || []){
         if(isSupportedUploadFile(file)) supported.push(file);
@@ -14919,6 +14983,7 @@ async function uploadFiles(files){
     } finally { report(); }
 }
 function appendImagesToSmartNode(uploaded, targetId='', opts={}){
+    if(canvas?.versionRestoreRequiresReload) return;
     const images = [...(uploaded || [])].filter(file => file?.url);
     if(!images.length) return null;
     if(targetId && !canvasState.nodes.some(node => node.id === targetId)){
@@ -14970,7 +15035,7 @@ async function handleFiles(files, targetId='', opts={}){
     } catch(e) { toast(e.message || tr('smart.toastUploadFail')); }
 }
 async function importSmartLocalImages(paths){
-    if(!paths?.length) return [];
+    if(canvas?.versionRestoreRequiresReload || !paths?.length) return [];
     const response = await fetch('/api/ai/import-local-image', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
@@ -14981,6 +15046,7 @@ async function importSmartLocalImages(paths){
     return data.files || [];
 }
 async function handleSmartImageDropPayload(payload, targetId='', opts={}){
+    if(canvas?.versionRestoreRequiresReload) return;
     try {
         if(payload.type === 'files') await handleFiles(payload.files, targetId, opts);
         else if(payload.type === 'localPaths') {
@@ -16370,6 +16436,7 @@ async function prepareGenerationRequest(read, runSettings, isCurrent, {server=fa
 }
 
 async function runGeneration(){
+    if(canvas?.versionRestoreRequiresReload) return;
     let node = selectedNode();
     if(!node || isSmartLayoutFrame(node)) return;
     const runSettings = smartSettingsForNode(node);
@@ -16448,7 +16515,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
         : () => buildPromptRequest(liveNode(node), null, true, smartLoopContext);
     // 异步读取期间图、编辑器或项目可能切换，不能把结果写入另一份状态。
     const projectAtClick = canvas.project_id || canvas.project || canvasId;
-    const isCurrent = () => (canvas.project_id || canvas.project || canvasId) === projectAtClick
+    const isCurrent = () => !canvas?.versionRestoreRequiresReload && (canvas.project_id || canvas.project || canvasId) === projectAtClick
         && selectedNode()?.id === node.id && JSON.stringify(smartSettingsForNode(selectedNode())) === settingsAtClick;
     try {
         request = await prepareGenerationRequest(read, runSettings, isCurrent, {
@@ -16484,6 +16551,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
         toast(error?.message || tr('smart.errRunFailed'));
         return;
     }
+    if(!isCurrent()) return;
     node = liveNode(node);
     if(smartNodeInFlight(node) && !smartNodeAllowsOverlappingRun(node)) return;
     const prompt = request.prompt.trim();
@@ -16848,7 +16916,7 @@ async function deleteCanvasNodeSelection(ids){
         title:tr('common.confirmTitle'), message:tr('smart.agentDeleteConfirm'),
         confirmText:tr('common.confirm'), cancelText:tr('common.cancel'), danger:true,
     })) return;
-    if(canvasId !== source || targets.some(node => !canvasState.nodes.includes(node))) return;
+    if(canvas?.versionRestoreRequiresReload || canvasId !== source || targets.some(node => !canvasState.nodes.includes(node))) return;
     if(targets.some(smartNodeInFlight)){
         toast(tr('smart.nodeDeleteBusy'));
         return;
@@ -17103,7 +17171,17 @@ shell.addEventListener('click', e => {
     if(nodeEl?.dataset?.id) exitZoomPreviewToNode(nodeEl.dataset.id);
     else exitZoomPreview(screenToWorld(e));
 }, true);
+['keydown','pointerdown','mousedown','click','dblclick','contextmenu','blur','focusout','beforeinput','input','change','dragstart','dragover','drop','paste','submit']
+    .forEach(type => document.addEventListener(type, blockRestoredCanvasInput, true));
 shell.onmousedown = e => {
+    if(canvas?.versionRestoreRequiresReload){
+        if(e.button !== 0 && e.button !== 1) return;
+        e.preventDefault();
+        didPan = false;
+        panState = {button:e.button, startX:e.clientX, startY:e.clientY, ox:viewport.x, oy:viewport.y};
+        shell.classList.add('panning');
+        return;
+    }
     if(zoomPreviewState && e.button === 0 && !e.target.closest('.composer,.smart-settings-modal,.smart-settings,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap')) return;
     // #317：中键平移对节点内部也生效（消息区起手 pan）；左键维持原逻辑：节点内不触发背景平移
     const inChrome = e.target.closest('.image-node,.composer,.smart-settings-modal,.smart-settings,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.log-modal,.shortcut-modal,.create-menu,.smart-minimap');
@@ -19246,7 +19324,7 @@ try {
             if(event.data.preferences?.language && window.StudioI18n) window.StudioI18n.set(event.data.preferences.language);
         }
         if(event.data?.type === 'asset_library_updated') handleAssetLibraryUpdatedMessage(event.data);
-        if(event.data?.type === 'canvas_updated') handleCanvasUpdatedMessage(event.data);
+        if(event.data?.type === 'canvas_updated') handleCanvasUpdatedMessage(event.data, {localRestoreReceipt:true});
     };
     } catch(e) { /* #348: BroadcastChannel 不可用（旧浏览器/被禁用）时静默降级——跨页同步仍有 window message 事件通道（下方 message 监听）兼底 */ }
 window.addEventListener('focus', () => {
@@ -19289,6 +19367,7 @@ window.addEventListener('message', event => {
     }
 });
 window.addEventListener('studio-lang-change', () => {
+    updateCanvasVersionRestoreNotice();
     const saveStateEl = document.getElementById('projectSaveState');
     if(saveStateEl && saveStateEl.dataset.state){
         const saveText = {importing: tr('smart.projectImporting'), saving: tr('smart.projectSaving'), saved: tr('smart.projectSaved'), dirty: tr('smart.projectDirty'), error: tr('smart.projectConflict')};
@@ -19344,7 +19423,7 @@ smartSaveButton?.addEventListener('click', event => {
 });
 setupSmartHistoryDrawer();
 window.FireflyChatCapture?.connect({
-    project: () => canvasLoadReady && !canvasProjectDeleted() ? smartProjectId() || null : null,
+    project: () => canvasLoadReady && !canvasProjectDeleted() && !canvas?.versionRestoreRequiresReload ? smartProjectId() || null : null,
     selectedImage: () => {
         const ids = selectedNodeIds();
         const node = ids.length === 1 ? canvasState.nodes.find(item => item.id === ids[0]) : null;

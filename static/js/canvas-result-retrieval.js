@@ -290,6 +290,7 @@ var canvasResultRetrieval = (function () {
         }
     }
     async function retrieve(historyId, ids, projectList = false, restore = null) {
+        if(services.writeLocked?.()) return;
         syncProject();
         const readLog=()=>(services.getHistory?.() || []).find(entry => entry.id === historyId);
         const log=readLog();
@@ -303,8 +304,9 @@ var canvasResultRetrieval = (function () {
         const previous=chains.get(historyId) || Promise.resolve();
         const run=previous.then(async () => {
             if(!current(p,e)) return;
-            const sameView = () => current(p,e) && (!restore || restore.isCurrent());
+            const sameView = () => !services.writeLocked?.() && current(p,e) && (!restore || restore.isCurrent());
             try {
+                if(!sameView()) return;
                 // A queued selection for a retired generation must not drive its replacement (#594).
                 if((log?.download_generation && readLog()?.download_generation !== log.download_generation) || (restore && !restore.restored())) return;
                 const result=await request(`${base(p)}/${encodeURIComponent(historyId)}/redownload`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_ids:selected})});

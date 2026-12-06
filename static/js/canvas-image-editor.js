@@ -2021,6 +2021,7 @@ function resizeCropFromDrag(dx, dy){
 }
 
 async function uploadCroppedBlob(blob, name){
+    if(typeof canvas !== 'undefined' && canvas?.versionRestoreRequiresReload) return null;
     const form = new FormData();
     form.append('files', blob, name);
     const res = await fetch('/api/ai/upload', {method:'POST', body:form});
@@ -2212,6 +2213,7 @@ async function applyImageGridSplit(){
         const order = String(i + 1).padStart(digits, '0');
         return {blob, name:`${base}_${order}_r${rect.row + 1}_c${rect.col + 1}.png`};
     }));
+    if(!liveImageEditTarget(editTarget)) return false;
     // Canvas.toBlob explicitly returns null when encoding fails. Do not drop
     // that tile and silently upload a partial grid with shifted cell indexes.
     if(blobs.some(item => item.blob === null)){
@@ -2607,7 +2609,7 @@ function captureImageToolSelection(nodeId, {primaryOnly=false}={}){
     return {scope, targets:nodes.map(item => captureImageToolTarget(scope, item, imageToolThumbnailIndex(item), {selected:selected.includes(item?.id)}))};
 }
 function assertImageToolCurrent(scope, targets){
-    if(!imageToolScopeIsCurrent(scope) || targets.some(target => {
+    if(canvas?.versionRestoreRequiresReload || !imageToolScopeIsCurrent(scope) || targets.some(target => {
         const {source, masks, peers} = target;
         const node = canvasState.nodes.find(item => item.id === target.nodeId);
         if(!imageToolNodeEditable(node) || !Array.isArray(node.images) || node.created_at !== target.createdAt) return true;
@@ -2918,6 +2920,7 @@ function captureImageEditTarget(){
     return imageEditTarget(node, index);
 }
 function liveImageEditTarget(target){
+    if(typeof canvas !== 'undefined' && canvas?.versionRestoreRequiresReload) return null;
     const node = canvasState.nodes.find(item => item.id === target.nodeId);
     // The upload boundary may outlive navigation, deletion, replacement or a
     // project switch. Match media identity, not the editor's current selection.

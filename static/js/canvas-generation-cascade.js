@@ -681,6 +681,7 @@ async function runCascadeStepIntoNode(sourceNode, targetNode, inputRefs, ctx=can
     let request = resolveImageRequest && await resolveImageRequest(requestNode, {ctx, runSettings, resultNode:targetNode, sourceNode,
         draftHtml:promptDraftHtmlForNode,
         selfSourceId:sourceNode?.type === NODE_TYPE_LOOP ? null : sourceNode.id, cascadeFallback:inputRefs || []});
+    throwIfSmartCascadeStopRequested(ctx?.runState);
     const previousSettings = cloneSmartSettings(settings);
     if(!request){
         const project = canvas;
@@ -701,6 +702,7 @@ async function runCascadeStepIntoNode(sourceNode, targetNode, inputRefs, ctx=can
                 && JSON.stringify(canvasCore.smartSettingsForNode(canvasCore.liveSmartNode(requestNode))) === nodeSettings)
             : assemble();
     }
+    throwIfSmartCascadeStopRequested(ctx?.runState);
     sourceNode = canvasCore.liveSmartNode(sourceNode);
     targetNode = canvasCore.liveSmartNode(targetNode);
     requestNode = sourceNode.type === NODE_TYPE_LOOP ? targetNode : sourceNode;
@@ -749,6 +751,7 @@ async function runCascadeStepIntoNode(sourceNode, targetNode, inputRefs, ctx=can
     settings = previousSettings;
     try {
         const result = await generateUrlsForCurrentSettings(outputNode, prompt, request.refs || [], runSettings);
+        throwIfSmartCascadeStopRequested(ctx?.runState);
         if(result.serverApplied){
             const currentNode = canvasState.nodes.find(item => item.id === outputNode.id);
             if(currentNode) delete currentNode._serverGenerationHistoryRecorded;
@@ -791,6 +794,7 @@ async function runCascadeStepIntoNode(sourceNode, targetNode, inputRefs, ctx=can
         return rememberRoundOutputs(ctx, outputNode, additions);
     } catch(e) {
         settings = previousSettings;
+        if(canvas?.versionRestoreRequiresReload) throw smartCascadeAbortError();
         outputNode.running = false;
         if(!e?.smartGenerationLogged) addSmartGenerationHistory({run:runLog, outputs:[], runMs:nowMs() - runLogStart, error:e.message || String(e)});
         canvasCore.render();
@@ -831,6 +835,7 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
     if(!loopNode || !rootNode || !outputSlot) return [];
     const startedProject = canvas?.format === 'firefly-canvas-v1' ? canvasCore.canvasId : null;
     const {request, runSettings} = prepared || await prepareLoopRoundRequest(loopNode, rootNode, ctx, resolveImageRequest, outputSlot);
+    throwIfSmartCascadeStopRequested(ctx?.runState);
     const projectId = canvasCore.isApiLikeEngine(runSettings.engine) && runSettings.apiKind !== 'video' ? startedProject : null;
     const slotId = outputSlot.id;
     const rootId = rootNode.id;
@@ -843,7 +848,10 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
         }
         return live;
     };
-    const refreshSlot = () => projectId !== null ? resolveSlot() : canvasCore.liveSmartNode(outputSlot);
+    const refreshSlot = () => {
+        throwIfSmartCascadeStopRequested(ctx?.runState);
+        return projectId !== null ? resolveSlot() : canvasCore.liveSmartNode(outputSlot);
+    };
     const edgeKey = `${rootId}->${slotId}`;
     outputSlot = refreshSlot();
     let taskHistoryOwned = false;
@@ -921,6 +929,7 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
                 outputSlot = refreshSlot();
                 if(!Array.isArray(taskResult?.taskIds) || !taskResult.taskIds.length) throw new Error(tr('smart.errRunFailed'));
             } catch(submitError) {
+                if(canvas?.versionRestoreRequiresReload) throw smartCascadeAbortError();
                 if(projectId !== null){
                     resolveSlot();
                     if(submitError?.smartSubmissionRejected) submitError.loopRoundFailed = true;
@@ -1020,6 +1029,7 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
                 }
                 taskHistoryOwned = true;
                 const generationOutcome = await resumeSmartPendingNode(outputSlot, {run:runLog, runLogStart});
+                throwIfSmartCascadeStopRequested(ctx?.runState);
                 if(generationOutcome?.cancelled && !generationOutcome.succeeded && !generationOutcome.failure){
                     outputSlot.queued = false;
                     return rememberRoundOutputs(ctx, outputSlot, (outputSlot.images || []).filter(img => img?.url));
@@ -1034,6 +1044,7 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
         } else {
             result = await generateUrlsForCurrentSettings(outputSlot, prompt, request.refs || [], runSettings);
         }
+        throwIfSmartCascadeStopRequested(ctx?.runState);
         if(!result.serverApplied && !result.urls?.length) throw new Error(result.kind === 'video' ? tr('smart.errNoOutVideos') : tr('smart.errNoOutImages'));
         if(!result.serverApplied && !canvasState.nodes.includes(outputSlot)){
             if(!taskHistoryOwned && !outputSlot._serverGenerationHistoryRecorded) addSmartGenerationHistory({run:{...runLog, kind:result.kind || logKind}, outputs:result.urls, runMs:nowMs() - runLogStart});
@@ -1118,7 +1129,7 @@ function smartCascadeAbortError(){
 }
 
 function throwIfSmartCascadeStopRequested(runState=null){
-    if(runState?.stopRequested) throw smartCascadeAbortError();
+    if(runState?.stopRequested || (typeof canvas !== 'undefined' && canvas?.versionRestoreRequiresReload)) throw smartCascadeAbortError();
 }
 
 function requestSmartCascadeStop(loopId=''){
@@ -1391,7 +1402,7 @@ async function runSmartCascade(targetNode=null, resolveImageRequest=null){
             : tr('smart.loopRunDone'));
     } catch(e) {
         if(parallelLimit === 1 && canvasCore.smartLoopContext?.runState === runState) canvasCore.smartLoopContext = null;
-        if(!projectCanvas || canvasCore.canvasId === projectId){
+        if(!canvas?.versionRestoreRequiresReload && (!projectCanvas || canvasCore.canvasId === projectId)){
             canvasState.selectedId = originalSelected;
             settings = originalSettings;
             canvasCore.promptInput.innerHTML = originalPromptHtml;

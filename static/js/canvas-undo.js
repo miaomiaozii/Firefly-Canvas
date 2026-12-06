@@ -259,7 +259,7 @@ function snapshotForUndo(){
 
 function pushUndo(extra=null){
     if(undoSuppressed) return;
-    if(!canvas) return;
+    if(!canvas || canvas.versionRestoreRequiresReload) return;
     finalizePendingCanvasUndo();
     // Settings history records only manual intent, never a node/native binding
     // snapshot. All other callers retain the original snapshot/delta path.
@@ -318,7 +318,7 @@ function canvasUndoRestoreContext(){
 }
 function canvasUndoRestoreIsCurrent(context, snap, direction){
     const stack = direction === 'backward' ? undoStack : redoStack;
-    return canvas && canvas.id === context.canvasId && undoStackProjectId() === context.projectId
+    return canvas && !canvas.versionRestoreRequiresReload && canvas.id === context.canvasId && undoStackProjectId() === context.projectId
         && undoHistoryEpoch === context.epoch && pendingUndoSnapshot === context.pending && stack[stack.length - 1] === snap;
 }
 
@@ -513,6 +513,7 @@ async function restoreAgentHostSettingsUndo(snap, direction){
 }
 
 async function performUndo(){
+    if(canvas?.versionRestoreRequiresReload) return;
     finalizePendingCanvasUndo();
     // #146: 撤销时取消所有待归档，避免撤销恢复的节点引用已归档资产 → 404。
     cancelPendingMediaArchives();
@@ -570,6 +571,7 @@ async function performUndo(){
 }
 
 async function performRedo(){
+    if(canvas?.versionRestoreRequiresReload) return;
     finalizePendingCanvasUndo();
     // #146: 重做时同样取消待归档（重做删除会让节点再次消失，归档应重新调度）。
     cancelPendingMediaArchives();
@@ -704,8 +706,10 @@ async function resolveCanvasUndoMedia(assetIds, projectId, current){
     const opened = await fetch(base);
     let authority = opened.ok ? (await opened.json()).canvas : null;
     const ownsRevision = server => server?.project_id === projectId && Number.isInteger(server.revision);
+    const stoppedByRestore = () => canvasCore.requireCanvasVersionReload?.(authority.version_restore_revision);
     if(!current()) return null;
     if(!ownsRevision(authority)) throw new Error('project revision unavailable');
+    if(stoppedByRestore()) return null;
     const recoverable = await recoverableIds();
     for(const assetId of recoverable){
         for(let retry = 0; retry < 2; retry++){
@@ -722,6 +726,7 @@ async function resolveCanvasUndoMedia(assetIds, projectId, current){
             }
             if(response.status === 409 && ownsRevision(data.detail?.canvas)){
                 authority = data.detail.canvas;
+                if(stoppedByRestore()) return null;
                 if(retry === 0 && (await recoverableIds()).has(assetId)) continue;
             }
             if([404,409].includes(response.status)) break;
@@ -731,6 +736,7 @@ async function resolveCanvasUndoMedia(assetIds, projectId, current){
     // A racing tab may have restored the same item first; a fresh catalog,
     // not a 409 or an optimistic receipt, decides what can enter the graph.
     const confirmed = await refresh();
+    if(!current()) return null;
     applyMergedServerCanvas(authority);
     return {missing:new Set([...missing].filter(id => !confirmed.has(id)))};
 }
@@ -830,6 +836,7 @@ function isCurrentUndoStackView(view){
 }
 
 function scheduleUndoStackPersist({provisional=false}={}){
+    if(canvas?.versionRestoreRequiresReload) return;
     undoHistoryEpoch += 1;
     const view = undoStackView();
     if(!view) return;
@@ -844,7 +851,7 @@ function scheduleUndoStackPersist({provisional=false}={}){
 async function persistUndoStackNow(projectId, {onlyIfDirty=false}={}){
     try {
         const view = undoStackView();
-        if(!view || view.projectId !== projectId) return;
+        if(!view || view.projectId !== projectId || canvas?.versionRestoreRequiresReload) return;
         // Some callers leave sealing to this timer. A sealed no-op cannot
         // make a clean stack writable or invalidate the same-view restore.
         finalizePendingCanvasUndo();

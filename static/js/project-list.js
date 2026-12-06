@@ -819,6 +819,24 @@
     versionsDiffMore.hidden = hiddenCount === 0;
     versionsDiffMore.textContent = tr('projectList.versionsMore').replace('{count}', String(hiddenCount));
   }
+  function publishVersionRestoreReceipt(projectId, versionId, data){
+    if(data?.project_id !== projectId || data.version_id !== versionId
+      || !Number.isSafeInteger(versionId) || versionId < 1
+      || !Number.isSafeInteger(data.revision) || data.revision < 1
+      || typeof BroadcastChannel !== 'function') return;
+    // The server's restore broadcast is authoritative; this adds its snapshot label for sibling tabs.
+    let channel;
+    try {
+      channel = new BroadcastChannel('studio-api');
+      channel.postMessage({type:'canvas_updated', canvas_id:projectId, source:'version_restore',
+        version_restore_revision:data.revision, restored_version_id:versionId});
+    } catch(error) {
+      // #348/#611: the server notice still locks the canvas if the optional label cannot cross tabs.
+      console.warn('[project-list] 无法广播回滚版本编号：', error);
+    } finally {
+      channel?.close();
+    }
+  }
   versionsRestoreButton.addEventListener('click', async () => {
     const session = versionsSession;
     const diff = session?.diff;
@@ -831,6 +849,7 @@
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(diff.restoreIntent),
       });
       const data = await response.json().catch(() => ({}));
+      if(response.ok) publishVersionRestoreReceipt(session.projectId, diff.versionId, data);
       if(!isCurrentVersionDiff(session, diff)) return;
       if(response.status === 409){
         diff.canRestore = false;

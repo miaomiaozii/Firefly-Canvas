@@ -75,12 +75,12 @@ function canvasDownloadSkipSummary(report){
 }
 
 // 触发浏览器下载。撤销只能排进延后定时器：下载还在飞的时候撤销 = 0 字节文件（#223）。
-function canvasSaveBlobAsFile(blob, filename, revokeDelayMs){
+function canvasSaveBlobAsFile(blob, filename, revokeDelayMs, container=document.body){
     const href = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = href;
     link.download = String(filename || 'download.zip');
-    document.body.appendChild(link);
+    container.appendChild(link);
     link.click();
     link.remove();
     setTimeout(() => { URL.revokeObjectURL(href); }, Number(revokeDelayMs) || canvasDownloadRevokeDelayMs(blob?.size));

@@ -253,6 +253,8 @@
     // #389：外部静默关闭当前对话框——故意不 settle promise（调用方必须保证其后续
     // 处理会被自身状态守卫短路，如 agent 确认卡的 state.confirm 守卫），否则
     // Promise 悬挂。用于服务端已把待决确认终结、模态不得再触发决议的场景。
-    close: function () { current?.close(); }
+    close: function () { current?.close(); },
+    // #611: release pending callers without accepting or rejecting an Agent approval.
+    dismiss: function () { if (current) current.finish(current.dismissed); }
   };
 })();

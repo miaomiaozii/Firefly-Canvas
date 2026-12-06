@@ -132,7 +132,9 @@ function openAnnotationEditor(nodeId, annoId, x, y){
     ta.focus();
     ta.setSelectionRange(ta.value.length, ta.value.length);
 
+    const mayWrite = () => annoProjectId() === projectId && !canvas?.versionRestoreRequiresReload;
     annoEditorSave = async () => {
+        if(!mayWrite()) return;
         const text = ta.value.trim();
         if(!text){ closeAnnotationEditor(); return; }
         // undo：先压快照（snapshotForUndo 已含当前 annotations），再改状态、发请求。
@@ -147,6 +149,7 @@ function openAnnotationEditor(nodeId, annoId, x, y){
                 });
                 if(!res.ok) throw new Error(`HTTP ${res.status}`);
                 saved = await res.json();
+                if(!mayWrite()) return;
                 const idx = annoState().findIndex(a => a.id === existing.id);
                 if(idx >= 0) annoState()[idx] = saved; else annoState().push(saved);
             } else {
@@ -157,13 +160,14 @@ function openAnnotationEditor(nodeId, annoId, x, y){
                 });
                 if(!res.ok) throw new Error(`HTTP ${res.status}`);
                 saved = await res.json();
+                if(!mayWrite()) return;
                 annoState().push(saved);
             }
             closeAnnotationEditor();
             renderAnnotationLayer();
         } catch(err){
+            if(!mayWrite()) return;
             console.warn('[canvas-annotations] 批注保存失败', err);
-            // 回滚：状态未改，把刚压的 no-op 快照弹掉，避免空撤销条目。
             undoStack.pop();
             syncUndoRedoButtons();
             toast(tr('smart.annoToastFail'));
@@ -179,7 +183,7 @@ function openAnnotationEditor(nodeId, annoId, x, y){
 
 async function deleteAnnotation(annoId){
     const projectId = annoProjectId();
-    if(!projectId || !canvas) return;
+    if(!projectId || !canvas || canvas.versionRestoreRequiresReload) return;
     const idx = annoState().findIndex(a => a.id === annoId);
     if(idx < 0) return;
     const before = JSON.parse(JSON.stringify(annoState()));
@@ -191,8 +195,8 @@ async function deleteAnnotation(annoId){
         const res = await fetch(annoApiUrl(projectId, String(annoId)), {method: 'DELETE'});
         if(!res.ok) throw new Error(`HTTP ${res.status}`);
     } catch(err){
+        if(annoProjectId() !== projectId || canvas?.versionRestoreRequiresReload) return;
         console.warn('[canvas-annotations] 批注删除失败', err);
-        // 回滚：恢复本地状态 + 弹掉刚压的快照。
         canvasState.annotations = before;
         undoStack.pop();
         syncUndoRedoButtons();

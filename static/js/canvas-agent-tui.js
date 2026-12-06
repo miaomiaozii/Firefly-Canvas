@@ -57,6 +57,7 @@ function getAgentTuiState(nodeId) {
     return agentTuiState.get(nodeId);
 }
 function agentIsReadonly(state) { return state.viewHost !== state.activeHost; }
+function agentCanvasWriteLocked() { return typeof canvas !== 'undefined' && Boolean(canvas?.versionRestoreRequiresReload); }
 function agentCompletionBridge() {
     const completion = window.canvasAgentCompletion;
     completion?.configure({
@@ -65,7 +66,7 @@ function agentCompletionBridge() {
         hasNode: id => canvasState.nodes.some(node => node.id === id && isSmartAgentNode(node)),
         refreshView: renderAgentNode,
         append: agentAppendMessage,
-        locked: state => agentParametersLocked(state) || !canvasState.nodes.some(node =>
+        locked: state => agentCanvasWriteLocked() || agentParametersLocked(state) || !canvasState.nodes.some(node =>
             agentTuiState.get(node.id) === state && agentNodeHost(node) === state.viewHost),
         ask: async message => Boolean(await window.ffDialog?.ask({title: window.StudioI18n?.t('smart.agentCompletionConfirmTitle'), message,
             confirmText: window.StudioI18n?.t('smart.agentCompletionConfirmButton'), cancelText: window.StudioI18n?.t('common.cancel')})),
@@ -334,6 +335,7 @@ function agentNodeRefsError(body, fallback) {
     return typeof detail === 'string' ? detail : (detail && detail.message) || fallback;
 }
 function agentNodeRefsTransport(nodeId, projectId, snapshot) {
+    if (agentCanvasWriteLocked()) return;
     const state = getAgentTuiState(nodeId);
     const body = { message: snapshot.message, request_id: snapshot.id };
     if (snapshot.labels.length) body.refs = snapshot.labels.map(ref => ({ node_id: ref.node_id }));
@@ -835,6 +837,7 @@ function agentReconnectDelayMs(failCount, baseMs = 1000, capMs = 30000) {
 
 // #280：安排一次退避重连（定时器到期直接尝试连接；失败后的下一次排程由 onclose 负责）。
 function scheduleAgentReconnect(state, nodeId, projectId) {
+    if (agentCanvasWriteLocked()) return;
     state.reconnectTimer = setTimeout(() => {
         state.reconnectTimer = null;
         openAgentWebSocket(nodeId, projectId);
@@ -858,7 +861,7 @@ function connectAgentWebSocket(nodeId, projectId, options = {}) {
     const state = getAgentTuiState(nodeId);
     // The session event can trigger history replay as soon as the socket opens (#318).
     state.projectId = projectId;
-    if (agentIsReadonly(state)) return null; // History browsing never starts a host.
+    if (agentCanvasWriteLocked() || agentIsReadonly(state)) return null; // Viewing cannot start a host.
     if (agentSocketInFlight(state)) {
         return state.socket;
     }
@@ -951,6 +954,7 @@ function agentRuntimeRequestOwner(nodeId, state) {
 }
 
 async function reconnectAgentRuntime(nodeId, projectId, state) {
+    if (agentCanvasWriteLocked()) return;
     if (agentSocketInFlight(state) || agentIsReadonly(state)) return;
     const owns = agentRuntimeRequestOwner(nodeId, state);
     const revision = state.runtimeRevision;
@@ -969,6 +973,7 @@ async function reconnectAgentRuntime(nodeId, projectId, state) {
 }
 
 async function restartAgentRuntime(nodeId, projectId, state) {
+    if (agentCanvasWriteLocked()) return;
     if (agentIsReadonly(state) || state.hostRunning !== false || state.restartPending || state.stopPending || state.confirm) return;
     const owns = agentRuntimeRequestOwner(nodeId, state);
     const host = state.activeHost;
@@ -977,7 +982,7 @@ async function restartAgentRuntime(nodeId, projectId, state) {
     let revision = state.runtimeRevision;
     try {
         const current = await agentFetchRuntimeStatus(projectId, nodeId, host);
-        if (!owns() || state.runtimeRevision !== revision || state.stopPending || state.confirm) return;
+        if (agentCanvasWriteLocked() || !owns() || state.runtimeRevision !== revision || state.stopPending || state.confirm) return;
         agentObserveRuntimeStatus(state, current);
         if (state.hostRunning !== false || current.is_busy === true) return;
         revision = state.runtimeRevision;
@@ -1004,6 +1009,7 @@ async function restartAgentRuntime(nodeId, projectId, state) {
 }
 
 function openAgentWebSocket(nodeId, projectId) {
+    if (agentCanvasWriteLocked()) return null;
     const state = getAgentTuiState(nodeId);
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1850,7 +1856,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
 }
 
 function sendAgentPrompt(nodeId, projectId, message, images = [], options = {}) {
-    if (agentIsReadonly(getAgentTuiState(nodeId))) return;
+    if (agentCanvasWriteLocked() || agentIsReadonly(getAgentTuiState(nodeId))) return;
     return sendAgentCommand(nodeId, projectId, 'prompt', {
         nodeRefsSubmission: agentNodeRefsPrepare(nodeId, 'prompt', message, images, options),
     });
@@ -1888,6 +1894,7 @@ async function handleAgentAttachments(nodeId, projectId, files) {
     if (agentIsReadonly(state)) return;
     if (!Array.isArray(state.pendingImages)) state.pendingImages = [];
     for (const file of files) {
+        if (agentCanvasWriteLocked()) return;
         const name = file.name || 'attachment';
         try {
             const mime = (file.type || '').toLowerCase();
@@ -1907,8 +1914,10 @@ async function handleAgentAttachments(nodeId, projectId, files) {
                 throw new Error(typeof body.detail === 'string' ? body.detail : `HTTP ${response.status}`);
             }
             const uploaded = await response.json();
+            if (agentCanvasWriteLocked()) return;
             if (mime.startsWith('image/')) {
                 const dataUrl = await readAsDataURL(file);
+                if (agentCanvasWriteLocked()) return;
                 state.pendingImages.push({ dataUrl, name, caption: '', attachmentId: uploaded.id });
             } else if (mime.startsWith('video/')) {
                 const body = await convertAgentMediaAttachment(file);
@@ -1936,7 +1945,7 @@ async function handleAgentAttachments(nodeId, projectId, files) {
 }
 
 function sendAgentCommand(nodeId, projectId, command, options = {}) {
-    if (agentIsReadonly(getAgentTuiState(nodeId))) return;
+    if (agentCanvasWriteLocked() || agentIsReadonly(getAgentTuiState(nodeId))) return;
     if (options.nodeRefsSubmission) return agentNodeRefsTransport(nodeId, projectId, options.nodeRefsSubmission);
     const state = getAgentTuiState(nodeId);
     const { body, wsPayload, optimistic, onSuccess, onFailure } = options;
@@ -1985,14 +1994,14 @@ function sendAgentCommand(nodeId, projectId, command, options = {}) {
 }
 
 function sendAgentSteer(nodeId, projectId, message, attachments = []) {
-    if (agentIsReadonly(getAgentTuiState(nodeId))) return;
+    if (agentCanvasWriteLocked() || agentIsReadonly(getAgentTuiState(nodeId))) return;
     return sendAgentCommand(nodeId, projectId, 'steer', {
         nodeRefsSubmission: agentNodeRefsPrepare(nodeId, 'steer', message, attachments),
     });
 }
 
 function sendAgentFollowUp(nodeId, projectId, message, attachments = [], options = {}) {
-    if (agentIsReadonly(getAgentTuiState(nodeId))) return;
+    if (agentCanvasWriteLocked() || agentIsReadonly(getAgentTuiState(nodeId))) return;
     return sendAgentCommand(nodeId, projectId, 'follow_up', {
         nodeRefsSubmission: agentNodeRefsPrepare(nodeId, 'follow_up', message, attachments, options),
     });
@@ -2099,6 +2108,7 @@ function receiveAgentSettingsResponse(nodeId, request, data, fields = []) {
 }
 
 async function setAgentModel(nodeId, projectId, model) {
+    if (agentCanvasWriteLocked()) return;
     const request = beginAgentSettingsRequest(nodeId);
     // #392：设置值只由权威画布接收器采用；不能让并行 autosave 保存未确认的值。
     renderAgentNode(nodeId);
@@ -2134,6 +2144,7 @@ async function setAgentModel(nodeId, projectId, model) {
 }
 
 async function setAgentAutonomy(nodeId, projectId, autonomy) {
+    if (agentCanvasWriteLocked()) return;
     const request = beginAgentSettingsRequest(nodeId);
     renderAgentNode(nodeId);
     try {
@@ -2158,6 +2169,7 @@ async function setAgentAutonomy(nodeId, projectId, autonomy) {
 }
 
 async function forkAgentSession(nodeId, projectId, entryId, name) {
+    if (agentCanvasWriteLocked()) return;
     const request = beginAgentSettingsRequest(nodeId, true);
     try {
         const response = await fetch(`/api/projects/${encodeURI(projectId)}/agent-nodes/${encodeURI(nodeId)}/fork`, {
@@ -2182,6 +2194,7 @@ async function forkAgentSession(nodeId, projectId, entryId, name) {
 }
 
 async function switchAgentBranch(nodeId, projectId, branchId) {
+    if (agentCanvasWriteLocked()) return;
     const request = beginAgentSettingsRequest(nodeId, true);
     try {
         const response = await fetch(`/api/projects/${encodeURI(projectId)}/agent-nodes/${encodeURI(nodeId)}/switch-branch`, {
@@ -2221,6 +2234,7 @@ function applyAgentHostSettingsAuthority(nodeId, data) {
 
 // #421/#424: one atomic settings request, one authoritative canvas adoption.
 async function setAgentHostSettings(nodeId, projectId, setting) {
+    if (agentCanvasWriteLocked()) return;
     const state = getAgentTuiState(nodeId);
     if (agentParametersLocked(state)) return false;
     const request = beginAgentSettingsRequest(nodeId);
@@ -2658,6 +2672,7 @@ function agentBatchViewOwner(nodeId, projectId, state) {
 }
 
 async function agentBatchRequest(projectId, path, body, signal) {
+    if (body !== undefined && agentCanvasWriteLocked()) throw new Error(tr('smart.versionRestoreSaveStopped'));
     const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/${path}`, {
         credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', signal, redirect: 'error',
         ...(body === undefined ? { method: 'GET', cache: 'no-store', headers: { 'X-Agent-Project': projectId } }
@@ -3221,7 +3236,7 @@ function agentDismissConfirmModal(state) {
 
 function agentOpenConfirmModal(nodeId, state, confirmation) {
     // Structured approvals must never fall through to a generic whole-batch modal (#412).
-    if (agentHasPreparedBatch(confirmation) || agentIsReadonly(state) || state._applyingReplay || !window.ffDialog?.askDecision
+    if (agentCanvasWriteLocked() || agentHasPreparedBatch(confirmation) || agentIsReadonly(state) || state._applyingReplay || !window.ffDialog?.askDecision
         || state.pendingConfirms.get(confirmation.confirm_id) !== confirmation || confirmation.sending
         || state.shownConfirms.has(confirmation.confirm_id)) return;
     const projectId = state.projectId;
@@ -3276,7 +3291,7 @@ function agentStopConfirmDecisions(state) {
 }
 
 function sendAgentVerifiedDecision(nodeId, projectId, state, confirmation, approved) {
-    if (confirmation.sending) return;
+    if (agentCanvasWriteLocked() || confirmation.sending) return;
     const confirmId = confirmation.confirm_id;
     const owned = agentBatchViewOwner(nodeId, projectId, state);
     const controller = new AbortController();
@@ -3375,6 +3390,7 @@ function agentAppendConfirmOutcome(state, confirmation, event, batch) {
 }
 
 function sendAgentConfirm(nodeId, projectId, approved, expected) {
+    if (agentCanvasWriteLocked()) return;
     const state = getAgentTuiState(nodeId);
     const confirmation = expected || state.confirm;
     if (agentIsReadonly(state) || !confirmation || state.pendingConfirms.get(confirmation.confirm_id) !== confirmation) return;
@@ -4250,7 +4266,7 @@ function agentTuiResetGrow(inputEl){
 }
 
 function agentTuiSendInput(inputEl, nodeId, projectId, kind) {
-    if (!inputEl) return;
+    if (!inputEl || agentCanvasWriteLocked()) return;
     const inputState = getAgentTuiState(nodeId);
     const pending = (inputState.pendingImages || []).slice();
     const message = inputEl.value.trim() || (pending.length ? tr('smart.agentAttachOnlyMessage') : '');
@@ -4569,6 +4585,7 @@ function agentPlanDirty(view) {
 }
 
 async function agentPlanAction(nodeId, projectId, state, epoch, message, action, ops = []) {
+    if (action !== 'read' && agentCanvasWriteLocked()) return;
     const map = state.planPreviews, view = agentPlanView(state, message), presentation = message.presentation;
     const planId = presentation.data.plan_id, host = state.viewHost, thread = agentPresentationThread(nodeId, state);
     const owns = agentPresentationOwner(nodeId, projectId, state, epoch, message, action === 'read');
@@ -4627,7 +4644,7 @@ async function agentPlanAction(nodeId, projectId, state, epoch, message, action,
             for (const id of view.drafts.keys()) if (!receipt.preview.tasks.some(task => task.task_id === id)) view.drafts.delete(id);
             view.notice = tr('smart.agentPlanSaved');
         }
-        if (action !== 'apply') return;
+        if (action !== 'apply' || agentCanvasWriteLocked()) return;
         if (receipt.generation !== generation) { view.drafts.clear(); view.notice = tr('smart.agentPlanChanged'); return; }
         if (!agentPlanCanRequestApply(view, nodeId)) throw new Error(tr('smart.agentPlanApplyUnavailable'));
         if (view.expired || view.application.state !== 'ready') return;
@@ -4813,7 +4830,7 @@ async function refreshReplayedAgentQuestion(nodeId, state) {
 
 async function answerAgentPresentation(nodeId, projectId, state, epoch, message, useChoices = false) {
     const owns = agentPresentationOwner(nodeId, projectId, state, epoch, message);
-    const current = () => owns() && !state.stopPending && !state.settingsPending;
+    const current = () => !agentCanvasWriteLocked() && owns() && !state.stopPending && !state.settingsPending;
     if (!current() || message.presentationReadonly
         || message.presentationSending || message.presentation.state !== 'pending') return;
     const id = message.presentation.id, version = message.presentationVersion || 0;
@@ -5640,6 +5657,7 @@ function prepareAgentDockContinuation(request){
 // 设置停靠侧（null=按钮取回原坐标）。最多一个 Agent 停靠；替换不改任何 x/y。
 // #314：目标或被取回者正在 IME 组合时，整次切换延后到阻塞者 compositionend。
 function agentDockSet(nodeId, dockSide, {actor=null}={}){
+    if (agentCanvasWriteLocked()) return;
     // Consume before validation/no-op exits so no actor can reach a later call.
     const continuation = agentDockContinuation;
     agentDockContinuation = null;

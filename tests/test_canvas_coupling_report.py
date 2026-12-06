@@ -222,10 +222,10 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        self.assertEqual(rev["reverse_names"], 288)
-        self.assertEqual(rev["reverse_core_refs"], 1068)
-        self.assertEqual(rev["core_dominant_names"], 190)
-        self.assertEqual(rev["core_dominant_core_refs"], 863)
+        self.assertEqual(rev["reverse_names"], 289)
+        self.assertEqual(rev["reverse_core_refs"], 1073)
+        self.assertEqual(rev["core_dominant_names"], 192)
+        self.assertEqual(rev["core_dominant_core_refs"], 880)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
