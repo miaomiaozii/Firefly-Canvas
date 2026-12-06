@@ -69,6 +69,15 @@ function trf(key, values={}){
     return Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), tr(key));
 }
 
+const browserImageFailureHints = new Map([
+    ['QUOTA_EXHAUSTED', 'smart.imageFailureHintQuota'],
+    ['INVALID_API_KEY', 'smart.imageFailureHintApiKey'],
+    ['CONTENT_REJECTED', 'smart.imageFailureHintContent'],
+    ['MODEL_UNAVAILABLE', 'smart.imageFailureHintModel'],
+    ['TRANSIENT', 'smart.imageFailureHintRetryLater'],
+    ['RATE_LIMITED', 'smart.imageFailureHintRetryLater'],
+]);
+
 function confirmedImageFailureReason(detail, failure){
     const message = typeof failure?.message === 'string' && failure.message.trim();
     if(!failure?.code || failure.code === 'UNKNOWN' || !message){
@@ -76,10 +85,11 @@ function confirmedImageFailureReason(detail, failure){
         if(/^生图接口没有返回图片数据[。.]?$/.test(detail || '')) return tr('smart.confirmedImageEmptyResponse');
         return tr('smart.confirmedImageProviderError');
     }
-    const hint = typeof failure.hint === 'string' && failure.hint.trim();
-    if(!hint) return message;
+    // The stored hint addresses Agent workflows; Browser advice is selected by category.
+    const hintKey = browserImageFailureHints.get(failure.code);
+    if(!hintKey) return message;
     const separator = /[。！？]$/.test(message) ? '' : /[.!?]$/.test(message) ? ' ' : /\p{Script=Han}/u.test(message) ? '。' : '. ';
-    return message + separator + hint;
+    return message + separator + tr(hintKey);
 }
 
 function uid(prefix){ return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`; }

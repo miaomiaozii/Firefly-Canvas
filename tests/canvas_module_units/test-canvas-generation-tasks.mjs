@@ -2817,7 +2817,7 @@ for(const [reason, safe, evidence] of [
     ['服务商请求失败：HTTP 500：{"error":{"message":"secret-fixture https://private.invalid/run"}}', 'smart.confirmedImageProviderError'],
     ['本机桩 图片接口返回非 JSON 响应（状态 200）：secret-fixture https://private.invalid/run', 'smart.confirmedImageInvalidResponse'],
     ['生图接口没有返回图片数据', 'smart.confirmedImageEmptyResponse'],
-    ['HTTP 402：{"message":"余额不足 secret-fixture"}', '服务商额度用尽。请充值或更换服务商。',
+    ['HTTP 402：{"message":"余额不足 secret-fixture"}', '服务商额度用尽。smart.imageFailureHintQuota',
         {failure:{code:'QUOTA_EXHAUSTED', message:'服务商额度用尽', hint:'请充值或更换服务商。'}}],
     ['生图任务失败：secret-fixture https://private.invalid/run', 'smart.confirmedImageProviderError',
         {submission_unknown:false, bound_image_poll:true, upstream_task_id:'provider-closed'}],

@@ -40,7 +40,7 @@ test('#607: history summary and explicit reason reader use separate fields', () 
         failure:{code:'INVALID_API_KEY', message:'服务商密钥无效', hint:'请检查服务商密钥。'}};
     const {ctx, harness} = loadMediaHistory({history:[record]});
     const summary = fn(ctx, 'smartHistoryFailureText');
-    assert.equal(summary(record), '服务商密钥无效。请检查服务商密钥。');
+    assert.equal(summary(record), '服务商密钥无效。smart.imageFailureHintApiKey');
     assert.equal(summary({...record, failure:undefined}), 'smart.confirmedImageProviderError');
     assert.equal(summary({...record, submission_unknown:true}), 'smart.submissionUnconfirmed');
     assert.equal(summary({...record, failure:{code:'UNKNOWN'}, error:'生图接口没有返回图片数据'}),
