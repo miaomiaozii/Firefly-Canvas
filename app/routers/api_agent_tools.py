@@ -3156,6 +3156,7 @@ async def request_confirmation_core(
     timeout_seconds: float = 60,
     *, allow_automatic: bool = True, transient_session=None, cancel_event=None, confirm_id=None,
     prepared_target_node_ids=None, decision_handler=None, waiting_guard=None, layout_approval=None,
+    guard_deadline=None, outer_deadline=None,
 ) -> dict:
     """Share live, replayable approvals between HTTP, MCP and batch workers."""
     if not node_id:
@@ -3167,7 +3168,8 @@ async def request_confirmation_core(
                              allow_automatic=allow_automatic, transient_session=transient_session,
                              cancel_event=cancel_event, confirm_id=confirm_id,
                              prepared_target_node_ids=prepared_target_node_ids, decision_handler=decision_handler,
-                             waiting_guard=waiting_guard, layout_approval=layout_approval)
+                             waiting_guard=waiting_guard, layout_approval=layout_approval,
+                             guard_deadline=guard_deadline, outer_deadline=outer_deadline)
     if decision.get('approved'):
         if layout_approval is not None and layout_approval.publish_result is not None:
             layout_approval.require_valid()

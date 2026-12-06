@@ -184,6 +184,7 @@ def _export_approval_message_570(preview):
 
 async def media_export_core(project_id: str, args: dict) -> dict:
     from app.routers import api_agent_tools as api
+    from app.services.agent_confirmation import GuardDeadline
     from app.services.agent_media_export_storage import (
         ExportCancelled, ExportQuotaExceeded, ExportSourceUnavailable, MediaExportStorageError,
         discard_project_media_export, write_project_media_export,
@@ -205,17 +206,12 @@ async def media_export_core(project_id: str, args: dict) -> dict:
     if not bound.entries:
         return {'success': False, 'entry_count': 0, 'total_bytes': 0, 'skipped': preview['skipped']}
 
-    deadline = time.monotonic() + EXPORT_APPROVAL_SECONDS
-
-    def still_waiting_570():
-        if time.monotonic() >= deadline:
-            raise _export_stale_570()
-
+    deadline = GuardDeadline(time.monotonic() + EXPORT_APPROVAL_SECONDS, time.monotonic)
     decision = await api.request_confirmation_core(
         project_id, context.agent_node_id, _EXPORT_TOOL,
         {'export_preview': preview}, _export_approval_message_570(preview),
         api.AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS, allow_automatic=False,
-        prepared_target_node_ids=list(bound.target_ids), waiting_guard=still_waiting_570,
+        prepared_target_node_ids=list(bound.target_ids), guard_deadline=deadline,
     )
     if not decision.get('approved'):
         if decision.get('reason') == 'pending':
@@ -223,7 +219,8 @@ async def media_export_core(project_id: str, args: dict) -> dict:
         if decision.get('reason') == 'rejected':
             raise agent_error(409, 'CONFIRM_REJECTED', 'User declined the export', retryable=False)
         raise _export_stale_570()
-    still_waiting_570()
+    if deadline.expired():
+        raise _export_stale_570()
     cancelled = threading.Event()
 
     def export_stopped_570():

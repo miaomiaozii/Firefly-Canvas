@@ -2280,7 +2280,7 @@ class AgentHostManager:
             # A native abort ACK isn't a terminal event. Watch the specific runtime,
             # without delaying HTTP/WS admission or killing a later replacement.
             session._pi_abort_watchdog = asyncio.create_task(
-                self._finish_pi_abort(session, session.process, session.generation))
+                self._finish_pi_abort(session, session.process, session.generation, session._current_turn_id))
         await self.send_command(session, {"type": "abort"})
 
     @staticmethod
@@ -2290,13 +2290,16 @@ class AgentHostManager:
             session._pi_abort_watchdog = None
             task.cancel()
 
-    async def _finish_pi_abort(self, session: AgentSession, process, generation: int) -> None:
+    async def _finish_pi_abort(self, session: AgentSession, process, generation: int,
+                               abort_turn_id: Optional[str]) -> None:
         try:
             await asyncio.sleep(PI_ABORT_GRACE_SECONDS)
             async with self.node_lock(session.project_id, session.node_id):
                 if (not self._runtime_matches(session, 'pi', generation) or session.process is not process
                         or session._stopping or not session.is_running):
                     return
+                # Capture before stop clears it; the same runtime may have admitted a later turn.
+                stopped_turn_id = session._current_turn_id
                 try:
                     await self.stop_session(session)
                     message = PI_ABORT_TIMEOUT_MESSAGE
@@ -2308,6 +2311,8 @@ class AgentHostManager:
                 session.last_error = message
                 event = {'type': 'error', 'code': 'PI_ABORT_TIMEOUT', 'message': message,
                          'runtime_stopped': message == PI_ABORT_TIMEOUT_MESSAGE}
+                if event['runtime_stopped'] and abort_turn_id and abort_turn_id == stopped_turn_id:
+                    event['turn_id'] = abort_turn_id
                 generation = session.generation
                 self._persist_event(session, event, host='pi', generation=generation)
             await self._broadcast_event(session, event, host='pi', generation=generation)

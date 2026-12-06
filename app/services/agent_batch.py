@@ -860,10 +860,13 @@ async def _run_paid_batch_retry(batch, row, gate, args, prepared, store):
     decide.audit_metadata = {**_recovery_metadata(batch), 'item_id': item_id}
     try:
         params, message = retry.retry_confirmation_content(caller, args, prepared)
-        decision = await asyncio.wait_for(api.request_confirmation_core(
+        window = api.AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS
+        if window <= 0:
+            return
+        decision = await api.request_confirmation_core(
             caller.project, actor, 'generate.retry', params, message, None,
             allow_automatic=False, transient_session=origin.session, cancel_event=batch.cancelled,
-            confirm_id=gate.id, decision_handler=decide), api.AGENT_WRITE_CONFIRM_TIMEOUT_SECONDS)
+            confirm_id=gate.id, decision_handler=decide, outer_deadline=loop.time() + window)
         if not decision.get('approved'):
             return
         # Once accepted, retain the result of this separate paid attempt without rewriting the original row.

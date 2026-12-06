@@ -9,6 +9,8 @@ import inspect
 import json
 import logging
 import secrets
+import time
+from typing import Callable
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -321,9 +323,22 @@ def target_node_ids(params, *, prepared=None, tool=None):
     return list(dict.fromkeys(value for value in candidates if isinstance(value, str) and value.strip())) if isinstance(candidates, list) else []
 
 
+@dataclass(frozen=True)
+class GuardDeadline:
+    at: float
+    clock: Callable[[], float]
+
+    def expired(self):
+        return self.clock() >= self.at
+
+    def wall_ms(self):
+        return int((time.time() + (self.at - self.clock())) * 1000)
+
+
 async def request(project, actor, tool, params, message, timeout, *, allow_automatic=True,
                   transient_session=None, cancel_event=None, confirm_id=None, prepared_target_node_ids=None,
-                  waiting_guard=None, decision_handler=None, layout_approval=None):
+                  waiting_guard=None, decision_handler=None, layout_approval=None,
+                  guard_deadline: GuardDeadline | None = None, outer_deadline: float | None = None):
     from app.services.agent_host import agent_host_manager as host, SAFETY_FLOOR_TOOLS
     store = _api()._app_main.FIREFLY_PROJECT_STORE
     canvas = store.canvas(project)
@@ -376,12 +391,17 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
     if strict:
         metadata.update(getattr(decision_handler, 'audit_metadata', {}))
     audited_resolution = None
+    resolution_saved = False
+    guard_expired = False
 
     def persist(event, following=None):
+        nonlocal resolution_saved
         # Resolving an old approval must remove its replay card after a host switch too.
         options = {'following': following} if following else {}
         persisted = host._persist_event(session, event, host=origin.host, generation=origin.generation,
                                         recovery=event['type'] == 'confirm_resolved', **options)
+        if persisted and event['type'] == 'confirm_resolved':
+            resolution_saved = True
         if strict and not persisted:
             raise agent_error(500, 'JOURNAL_WRITE_FAILED', 'Batch audit could not be saved',
                               'Read the current batch before deciding again; do not replay uncertain effects.',
@@ -398,29 +418,33 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
 
     waiting_guard = waiting_guard or getattr(decision_handler, 'waiting_guard', None)
 
-    def invalidated():
+    def invalidation():
         if cancel_event and cancel_event.is_set():
-            return True
-        # Opt-in guards reuse this waiter; stale human previews need no second task or user response.
+            return 'stopped'
+        if not origin.valid():
+            return 'session_ended'
         if waiting_guard is not None:
             try:
                 waiting_guard()
             except HTTPException:
-                return True
-        return False
+                return 'session_ended'
+        if guard_deadline is not None and guard_deadline.expired():
+            return 'timeout'
+        return None
 
     async def response(cid, approved):
+        nonlocal guard_expired
         if cid != confirm_id:
             if decision_handler is not None:
                 raise agent_error(409, 'CONFIRM_STALE', 'Decision belongs to another batch confirmation')
             return
         if decision_handler is not None:
-            if decision.done() or not origin.valid() or invalidated():
+            if decision.done() or invalidation():
                 raise agent_error(409, 'CONFIRM_STALE', 'Batch confirmation is no longer pending')
             result = decision_handler(approved)
             if inspect.isawaitable(result):
                 result = await result
-            if decision.done() or not origin.valid() or invalidated():
+            if decision.done() or invalidation():
                 raise agent_error(409, 'CONFIRM_STALE', 'Batch gate changed during decision validation')
             decision.set_result(result)
         elif layout_approval is not None:
@@ -429,15 +453,19 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
             layout_approval.require_valid()
             decision.set_result({'approved': approved, 'reason': None if approved else 'rejected'})
         elif type(approved) is bool and not decision.done():
-            valid = origin.valid() and not invalidated()
-            decision.set_result({'approved': approved and valid,
-                                 'reason': ('rejected' if not approved else None) if valid else 'session_ended'})
+            invalid = invalidation()
+            guard_expired = invalid == 'timeout'
+            decision.set_result({'approved': approved and not invalid,
+                                 'reason': 'session_ended' if invalid else (None if approved else 'rejected')})
 
     if layout_approval is not None:
         response.layout_confirm_id = confirm_id
 
-    async def publish_resolution(result):
-        await publish({'type': 'confirm_resolved', 'confirm_id': confirm_id, 'tool': tool, **result, **metadata})
+    async def publish_resolution(result, *, timed_out=False):
+        event = {'type': 'confirm_resolved', 'confirm_id': confirm_id, 'tool': tool, **result, **metadata}
+        if timed_out:
+            event['expiry_reason'] = 'timeout'
+        await publish(event)
 
     if strict:
         def audit(result):
@@ -461,7 +489,7 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
     if decision_handler is not None:
         response.batch_confirm_id = confirm_id
         response.batch_decision_token = secrets.token_urlsafe(32)
-        response.batch_pending = lambda: not decision.done() and origin.valid() and not invalidated()
+        response.batch_pending = lambda: not decision.done() and not invalidation()
 
         def prepare_replace(new_id, new_params, new_message, revision):
             old_event = {'type': 'confirm_resolved', 'confirm_id': confirm_id, 'tool': tool,
@@ -486,19 +514,23 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
     if initial is None:
         initial = {'type': 'confirm', 'confirm_id': confirm_id, 'tool': tool,
                    'params': deepcopy(params), 'message': message, **metadata}
+        # Shared audit metadata also builds replacement gates; deadlines belong only to this gate.
+        deadline = guard_deadline
+        if outer_deadline is not None:
+            deadline = GuardDeadline(outer_deadline, asyncio.get_running_loop().time)
+        if deadline is not None:
+            initial['expires_at_ms'] = deadline.wall_ms()
     if strict and not saved_initial:
         persist(initial)
     # A published gate must already accept decisions, but never before its audit exists.
     host.on_confirm(session, response)
-    if strict:
-        try:
-            await publish(initial, saved=True)
-        except BaseException:
-            if response in session.confirm_handlers:
-                session.confirm_handlers.remove(response)
-            raise
+
+    def detach():
+        if response in session.confirm_handlers:
+            session.confirm_handlers.remove(response)
 
     async def wait():
+        nonlocal guard_expired
         try:
             if not strict:
                 await publish(initial)
@@ -506,10 +538,10 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
             if ready is not None:
                 ready.set()
             while not decision.done():
-                reason = layout_approval.invalid_reason() if layout_approval is not None else None
-                if reason or not origin.valid() or invalidated():
-                    decision.set_result({'approved': False, 'reason': reason or (
-                        'stopped' if cancel_event and cancel_event.is_set() else 'session_ended')})
+                reason = (layout_approval.invalid_reason() if layout_approval is not None else None) or invalidation()
+                if reason:
+                    guard_expired = reason == 'timeout'
+                    decision.set_result({'approved': False, 'reason': 'session_ended' if guard_expired else reason})
                     break
                 await asyncio.wait((decision,), timeout=.1)
             result = decision.result()
@@ -519,15 +551,38 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
             elif strict and audited_resolution is not None:
                 await publish(audited_resolution, saved=True)
             else:
-                await publish_resolution(result)
+                await publish_resolution(result, timed_out=guard_expired)
             return result
         except asyncio.CancelledError:
-            await publish_resolution({'approved': False, 'reason': 'stopped'})
+            if outer_deadline is None and not resolution_saved:
+                await publish_resolution({'approved': False, 'reason': 'stopped'})
             raise
         finally:
-            if response in session.confirm_handlers:
-                session.confirm_handlers.remove(response)
+            detach()
 
+    if outer_deadline is not None:
+        # The retry worker already owns this lifetime. Only its timer may turn cancellation into timeout.
+        timer = asyncio.timeout_at(outer_deadline)
+        try:
+            try:
+                async with timer:
+                    if strict:
+                        await publish(initial, saved=True)
+                    return await wait()
+            finally:
+                detach()
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if not resolution_saved:
+                timed_out = isinstance(exc, TimeoutError) and timer.expired() and not invalidation()
+                await publish_resolution({'approved': False, 'reason': 'stopped'}, timed_out=timed_out)
+            raise
+
+    if strict:
+        try:
+            await publish(initial, saved=True)
+        except BaseException:
+            detach()
+            raise
     waiter = _api()._track_lifetime_task(asyncio.create_task(wait()))
     paid = tool in ('generate.trigger', 'generate.retry', 'canvas.edit_erase', 'canvas.batch_edit')
     duration = 0 if state and paid else timeout
