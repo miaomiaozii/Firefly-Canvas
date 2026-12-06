@@ -418,6 +418,7 @@ async def comfyui_test_connection(payload, api_key):
 
 @router.post('/api/providers/test-connection', dependencies=[Depends(_require_provider_diagnostic_origin)])
 async def test_provider_connection(payload: TestConnectionPayload):
+    """测试请求地址是否可用：调上游 /v1/models。验证通过时同时把模型清单按类别返回，避免再调一次拉取接口。"""
     return await _run_provider_diagnostic(payload, _test_provider_connection)
 
 
@@ -489,6 +490,8 @@ async def _test_provider_connection(payload, protocol, api_key):
 
 @router.post('/api/providers/probe-async', dependencies=[Depends(_require_provider_diagnostic_origin)])
 async def probe_async_endpoint(payload: TestConnectionPayload):
+    """验证异步协议：用假 task_id 请求 GET /v1/tasks/{fake_id}。
+    收到 400 Invalid task ID = 端点存在且 Key 有效；401/403 = Key 无效；404/连接失败 = 不支持异步端点。"""
     return await _run_provider_diagnostic(payload, _probe_async_endpoint)
 
 
@@ -656,6 +659,7 @@ def merge_fetched_models_with_saved(provider_id: str, fetched: dict) -> dict:
 
 @router.post('/api/providers/fetch-models', dependencies=[Depends(_require_provider_diagnostic_origin)])
 async def fetch_upstream_models_from_payload(payload: TestConnectionPayload):
+    """按页面当前表单值拉取模型，支持新增平台未保存时直接使用临时 Base URL / Key；已保存的 Key 只在同源地址上复用（#557 A）。"""
     return await _run_provider_diagnostic(payload, _fetch_diagnostic_models)
 
 

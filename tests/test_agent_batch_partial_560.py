@@ -14,7 +14,7 @@ import pytest
 import main
 from app import core
 from app.project_sessions import register_project_session, unregister_project_session
-from app.services import generation, image_transport
+from app.services import generation, image_transport, secret_store
 from app.services.agent_host import AgentSession, agent_host_manager
 from firefly_projects import ProjectStore
 from tests.test_agent_batch_400 import confirm, rest, status_until
@@ -29,7 +29,13 @@ def paid(tmp_path, monkeypatch):
     store = ProjectStore(root, snapshot_delay=0)
     monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', store)
     monkeypatch.setattr(main, 'API_PROVIDERS_FILE', str(tmp_path / 'providers.json'))
-    monkeypatch.setenv('API_PROVIDER_D560_KEY', 'fixture-only-560')
+    monkeypatch.setattr(main, 'API_ENV_FILE', str(tmp_path / 'API' / '.env'))
+    monkeypatch.setenv('API_PROVIDER_D560_KEY', '')
+    # Exercise the real credential store without making these transport tests depend on Windows DPAPI.
+    fixture_key = 'fixture-only-560'
+    ciphertext = b'fixture-dpapi-d560'
+    monkeypatch.setattr(secret_store, '_crypt_protect', {fixture_key.encode(): ciphertext}.__getitem__)
+    monkeypatch.setattr(secret_store, '_crypt_unprotect', {ciphertext: fixture_key.encode()}.__getitem__)
     posts, gets, responses, events, originals, get_failures = [], [], Queue(), Queue(), {}, set()
 
     def receive(request):
@@ -84,7 +90,7 @@ def paid(tmp_path, monkeypatch):
             revision = client.get('/api/providers').json()['revision']
             provider = client.put('/api/providers', json={'revision': revision, 'providers': [{
                 'id': 'd560', 'base_url': 'https://fixture-560.invalid/v1', 'enabled': True, 'primary': True,
-                'protocol': 'openai', 'image_request_mode': 'openai-json', 'image_models': ['synthetic-model-560'],
+                'api_key': fixture_key, 'protocol': 'openai', 'image_request_mode': 'openai-json', 'image_models': ['synthetic-model-560'],
                 'image_model_capabilities': {'synthetic-model-560': {
                     'arbitrary_size': True, 'resolutions': ['1k'], 'aspect_ratios': ['1:1'],
                 }},
