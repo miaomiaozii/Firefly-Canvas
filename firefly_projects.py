@@ -2758,6 +2758,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     continue
                 history = self._result_download_history_by_id(project_dir)
             except (ProjectStoreError, OSError, ValueError):
+                # An unreadable authority cannot prove either deletion or restoration.
                 continue
             receipts = list(self._history_undo_receipts(project_id, folder))
             for marker, history_id, receipt, _, _ in receipts:
