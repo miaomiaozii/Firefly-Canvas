@@ -2248,6 +2248,26 @@ shell.addEventListener('pointerout', event => {
     video.pause();
     try { video.currentTime = 0; } catch(error) { /* #348: 防御性——复位播放位置失败不影响 hover 试播状态清理 */ }
 });
+// #597：低缩放钩子只在跨过 0.75 阈值时写 DOM（12px 有效字号 × 0.75 = 9px），其余视口变化不碰 classList。
+let canvasLowZoomApplied = null;
+// #597：节点状态徽标文案。纯函数：每次调用都取 i18n 当前语言；render() 会在 studio-lang-change 时重跑，所以切换语言会刷新。
+function nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending){
+    if(nodeState === 'fetch'){
+        const fetchItem = (retrievalItems || []).find(item => ['downloading','retrying','recovering'].includes(item?.status));
+        const percent = Number.isFinite(fetchItem?.downloaded_bytes) && Number(fetchItem?.total_bytes) > 0
+            ? Math.min(100, Math.round(Number(fetchItem.downloaded_bytes) / Number(fetchItem.total_bytes) * 100))
+            : null;
+        return percent === null ? tr('smart.stateFetchingShort') : tr('smart.stateFetching').replace('{p}', String(percent));
+    }
+    if(nodeState === 'charged') return tr('smart.stateCharged');
+    if(nodeState === 'regen') return tr('smart.stateRegen');
+    if(isPending || node?.running){
+        const total = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node?.pending) || 1));
+        const done = Math.min(total, Array.isArray(node?.images) ? node.images.length : 0);
+        return tr('smart.stateGenerating').replace('{done}', String(done)).replace('{total}', String(total));
+    }
+    return '';
+}
 function applyViewport(){
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
     schedulePreviewLodRefresh();
@@ -2258,6 +2278,13 @@ function applyViewport(){
     // 缩小时位图被降采样 → 组件发虚。缩放态下关闭这些 backdrop-filter（底色本身已接近不透明，
     // 观感几乎无差），让卡片随矢量重新栅格化，保持清晰。
     world.classList.toggle('canvas-scaled', Math.abs(viewport.scale - 1) > 0.001);
+    const lowZoom = viewport.scale < 0.75;
+    // 记忆变量缺失时（单测 harness 只抽顶层 function 声明）退回读 DOM 现状，同样只在跨阈值时写。
+    const lowZoomApplied = typeof canvasLowZoomApplied === 'boolean' ? canvasLowZoomApplied : world.classList.contains('canvas-low-zoom');
+    if(lowZoomApplied !== lowZoom){
+        canvasLowZoomApplied = lowZoom;
+        world.classList.toggle('canvas-low-zoom', lowZoom);
+    }
     shell.style.backgroundSize = '24px 24px';
     shell.style.backgroundPosition = '0 0';
     renderMinimap();
@@ -11089,6 +11116,19 @@ function render(){
             <span role="status">${escapeHtml(tr('smart.abandonedSubmissionNote'))}</span>
             <button type="button" class="mini-x" data-image-submission-dismiss="${escapeAttr(node.id)}" aria-label="${escapeAttr(tr('common.close'))}">×</button>
         </div>` : '';
+        // #597：节点状态钩子，三态互斥且同一节点只输出一个，供 CSS 状态环/徽标使用，不改结构与选择器。
+        // 取回中以取回模块的 working 状态为准（本地在飞 POST 未导出，不猜）；可能已扣费只认未确认提交与失败任务的 submissionUnknown。
+        const retrievalItems = window.canvasResultRetrieval?.nodeGroup?.(node)?.items || [];
+        const nodeState = retrievalItems.some(item => ['downloading','retrying','recovering'].includes(item?.status))
+            ? 'fetch'
+            : ((reviewState?.unverified?.length > 0) || reviewState?.abandoned === true || smartFailedGenerationTasks(node).some(task => task?.submissionUnknown === true))
+                ? 'charged'
+                : (node.needsRegeneration === true || node.resultDeleted === true)
+                    ? 'regen'
+                    : '';
+        const nodeStateAttr = nodeState ? ` data-state="${nodeState}"` : '';
+        const nodeStateLabel = nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending);
+        const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
         const body = (reviewInBody && review ? review : nodeBodyHtml(node, layout, smartProjectImageRecoveries(node))) + abandoned;
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
         const hint = isLayoutFrame ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
@@ -11101,7 +11141,7 @@ function render(){
         const agentCardStatus = isAgent ? agentCardStatusHtml(node.id) : '';
         const titleKind = isAgent ? '<span class="agent-title-kind">Agent</span>' : '';
         const headActions = isAgent ? agentHeadActionButtonsHtml(node) : deleteBtn;
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}" style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
+        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}"${nodeStateAttr}${nodeStateLabelAttr} style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
             <div class="node-head"><div class="node-title">${titleKind}${escapeHtml(title)}</div><div class="node-head-meta">${agentCardStatus}</div><div class="node-actions">${headActions}</div></div>
             ${!isAgent && !isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button></div>` : ''}
             ${smartGroupToolbarHtml(node)}

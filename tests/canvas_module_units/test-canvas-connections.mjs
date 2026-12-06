@@ -406,12 +406,13 @@ test('renderConnections: flow geometry anchors, 45% control handles, colors, hit
     assert.ok(Math.abs(c1y - fy) < 1e-9, '控制柄 1 与起点同高');
     assert.ok(Math.abs(c2x - (tx - dx)) < 1e-9, '控制柄 2 对称');
     assert.ok(Math.abs(c2y - ty) < 1e-9, '控制柄 2 与终点同高');
-    // 视觉属性：flow 的默认色/线宽，命中层 14px 透明加宽，端点圆在 (tx,ty)，剪断手柄在中点。
-    assert.ok(svg.includes('stroke="var(--connection)" stroke-width="1.6"'), 'flow 默认色与线宽');
-    assert.ok(svg.includes('<path class="conn-hit" data-conn-index="0" d="') && svg.includes('stroke="transparent" stroke-width="14"'), '命中层');
-    assert.ok(svg.includes('<circle class="conn-end" data-conn-index="0" cx="1000" cy="55" r="3.5"'), '端点圆');
-    assert.ok(svg.includes('<g class="conn-cut" data-conn-index="0" transform="translate(590 55)">'), '剪断手柄在中点');
-    assert.ok(svg.includes('class=" conn-line"'), '无任何状态时 class 前缀为空串');
+    // #597：颜色/线宽/透明度全部交给 CSS，标记里只留几何属性与语义类名。
+    assert.ok(svg.includes('<path class="conn-line" data-conn-index="0" d="'), '默认 flow 线不带 tone 类');
+    assert.ok(svg.includes('<path class="conn-hit" data-conn-index="0" d="') && svg.includes('fill="none">'), '命中层几何与 fill 保留');
+    assert.ok(svg.includes('<circle class="conn-end" data-conn-index="0" cx="1000" cy="55" r="3.5"></circle>'), '端点圆');
+    assert.ok(svg.includes('<g class="conn-cut" data-conn-index="0" transform="translate(590 55)"><circle class="conn-cut-disc" r="8"></circle><path class="conn-cut-mark" d="M-3 -3 L3 3 M3 -3 L-3 3" stroke-linecap="round"></path></g>'), '剪断手柄在中点');
+    assert.ok(svg.includes('class="conn-line"'), '无任何状态时只有 conn-line');
+    assert.doesNotMatch(svg, /stroke="|stroke-width="|opacity="/, '连线标记不再写 stroke/stroke-width/opacity 属性');
 });
 
 test('renderConnections: input kind color/width, pending opacity, selection class', () => {
@@ -422,9 +423,10 @@ test('renderConnections: input kind color/width, pending opacity, selection clas
     });
     const svg = globalFunction(ctx, 'renderConnections')();
 
-    assert.ok(svg.includes('class="conn-pending conn-selected conn-line"'), 'pending+selected 两个状态 class 同时生效');
-    assert.ok(svg.includes('stroke="var(--connection-input)" stroke-width="1.9"'), 'input kind 的颜色与更粗线宽');
-    assert.ok(svg.includes('opacity=".82"'), 'pending 线半透明');
+    assert.ok(svg.includes('class="conn-pending conn-selected conn-tone-input conn-wide conn-line"'), 'pending+selected 两个状态 class 同时生效');
+    assert.ok(svg.includes('<circle class="conn-tone-input conn-end"'), 'input tone 传到端点圆');
+    assert.ok(svg.includes('<g class="conn-tone-input conn-cut"'), 'input tone 传到剪切标记');
+    assert.doesNotMatch(svg, /stroke="|stroke-width="|opacity="/, 'input/pending 也不写视觉属性');
     // 无选中时不出现 conn-selected。
     const { ctx: ctx2 } = loadConnectionsModule({
         nodes: [{ id: 'A', x: 0, y: 0 }, { id: 'B', x: 1000, y: 0 }],
@@ -444,12 +446,13 @@ test('renderConnections: cascade state classes (active/done) and green color fro
     };
 
     const activeSvg = load('active');
-    assert.ok(activeSvg.includes('class="conn-cascade conn-cascade-wait conn-cascade-active conn-line"'), 'active 三件套 class');
-    assert.ok(activeSvg.includes('stroke="var(--connection-cascade)"'), '级联线绿色');
+    assert.ok(activeSvg.includes('class="conn-cascade conn-cascade-wait conn-cascade-active conn-tone-cascade conn-line"'), 'active 三件套 class');
+    assert.ok(activeSvg.includes('<circle class="conn-tone-cascade conn-end"'), '级联 tone 传到端点圆');
+    assert.doesNotMatch(activeSvg, /stroke="|stroke-width="|opacity="/, '级联线不写视觉属性');
 
     const doneSvg = load('done');
-    assert.ok(doneSvg.includes('class="conn-cascade conn-cascade-done conn-line"'), 'done 只有 cascade-done');
-    assert.ok(doneSvg.includes('stroke="var(--connection-cascade)"'), 'done 仍是级联绿色');
+    assert.ok(doneSvg.includes('class="conn-cascade conn-cascade-done conn-tone-cascade conn-line"'), 'done 只有 cascade-done');
+    assert.ok(doneSvg.includes('<g class="conn-tone-cascade conn-cut"'), 'done 仍是级联 tone');
 });
 
 test('renderConnections: merges connections to compact members and hides ordinary internal edges', () => {

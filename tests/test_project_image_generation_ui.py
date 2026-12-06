@@ -336,10 +336,23 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertNotIn("if(node.pending && imgs.length === 0){", self.source)
         self.assertIn("generation-placeholder", self.source)
         self.assertIn(".generation-placeholder-copy", self.styles)
-        self.assertIn("@keyframes generation-placeholder-spin", self.styles)
+        # #597：生成中不再用无限循环动画，改成静态标识：spinner 元素仍在，
+        # 状态环仍是独立的 --run，整份画布样式里没有无限循环动画。
+        self.assertIn(".generation-placeholder-spinner", self.styles)
+        self.assertIn("generation-placeholder-spinner", self.source)
+        self.assertIn("border-top-color:var(--run)", self.styles)
+        self.assertNotIn("@keyframes generation-placeholder-spin", self.styles)
+        self.assertNotIn("infinite", self.styles)
         self.assertIn("function animateSmartGenerationResult(node){", self.source)
         self.assertIn("generation-result-enter", self.source)
-        self.assertIn(".image-node.node-pending .node-body::after", self.styles)
+        # #597：原来的 node-body::after 遮罩边框换成状态环：1px 边框 + 1px 外环共 2px --run；
+        # 空闲节点默认 --line，两者选择器不同。
+        self.assertNotIn(".image-node.node-pending .node-body::after", self.styles)
+        self.assertIn("--ring-color: var(--line);", self.styles)
+        self.assertIn(".image-node.node-pending {", self.styles)
+        self.assertIn("--ring-color: var(--run);", self.styles)
+        self.assertIn("--ring-outer: 0 0 0 1px var(--run);", self.styles)
+        self.assertIn("box-shadow: var(--ring-outer), var(--select-outer);", self.styles)
         self.assertIn("@keyframes generation-result-enter", self.styles)
 
     def test_history_is_sorted_newest_first_at_every_server_boundary(self):
@@ -363,7 +376,11 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("delete node._pendingHistoryId;", self.source)
         self.assertIn("log-history-placeholder", self.source)
         self.assertIn(".log-item.pending", self.styles)
-        self.assertIn("@keyframes log-history-placeholder-pulse", self.styles)
+        # #597：历史占位卡不再用无限循环动画，改成静态 spinner 与进度条；元素仍在。
+        self.assertIn(".log-history-placeholder-spinner", self.styles)
+        self.assertIn(".log-history-placeholder .generation-stage-progress", self.styles)
+        self.assertNotIn("@keyframes log-history-placeholder-pulse", self.styles)
+        self.assertNotIn("@keyframes log-history-placeholder-shimmer", self.styles)
 
     def test_node_and_history_pending_cards_share_honest_six_stage_progress(self):
         self.assertIn("function generationStageProgressHtml(progress={}){", self.source)

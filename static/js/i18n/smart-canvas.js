@@ -1396,4 +1396,13 @@
         "smart.projectGoneBack": { zh: "返回列表", en: "Back to list" },
         "smart.projectGoneExported": { zh: "画布已导出为 JSON 文件", en: "Canvas exported as a JSON file" }
     });
+
+    // #597 节点状态徽标（短文案，供状态环/铭牌使用）
+    window.StudioI18n.register({
+        "smart.stateCharged": { zh: "可能已扣费", en: "May have been charged" },
+        "smart.stateFetching": { zh: "取回中 {p}%", en: "Retrieving {p}%" },
+        "smart.stateRegen": { zh: "需重新生成", en: "Needs regeneration" },
+        "smart.stateGenerating": { zh: "生成中 {done}/{total}", en: "Generating {done}/{total}" },
+        "smart.stateFetchingShort": { zh: "取回中", en: "Retrieving" }
+    });
 })();

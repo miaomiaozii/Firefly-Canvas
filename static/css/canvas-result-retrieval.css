@@ -1,23 +1,30 @@
 /* #493 uses the existing theme tokens and slot geometry, not a second thumbnail scale. */
+/* #597: 取回卡片只用 fetch/card/soft 一组语义色；不新增动画与 backdrop-filter，也不改槽位几何。 */
 .smart-top-left > .retrieval-toggle { width:auto; min-width:30px; max-width:170px; gap:4px; padding:0 6px; }
 .smart-top-left > .retrieval-toggle .retrieval-count { display:inline; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .retrieval-panel { position:fixed; top:70px; left:16px; z-index:190; width:min(420px,calc(100vw - 32px)); max-height:calc(100dvh - 100px); overflow:auto; padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:inherit; }
 .retrieval-panel header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .retrieval-panel h3 { font:inherit; overflow-wrap:anywhere; color:var(--muted); }
 .retrieval-panel section + section { border-top:1px solid var(--line); margin-top:12px; padding-top:8px; }
-.retrieval-slot { box-sizing:border-box; flex:none; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:5px; border:1px dashed var(--designer-accent,var(--line)); border-radius:10px; background:var(--soft); color:var(--text); text-align:center; overflow:auto; font:inherit; }
+.retrieval-slot { box-sizing:border-box; flex:none; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:5px; border:1px dashed var(--designer-accent,var(--line)); border-radius:10px; background:var(--fetch-bg); color:var(--text); text-align:center; overflow:auto; font:inherit; }
 .retrieval-slot > span, .retrieval-slot small { max-width:100%; overflow-wrap:anywhere; }
 .retrieval-slot small { color:var(--muted); }
+/* #597: 字节进度是槽位里第二个 small（TTL 在前）；等宽数字对齐，不改字号。 */
+.retrieval-slot small + small { color:var(--text); font-variant-numeric:tabular-nums; }
 .retrieval-action { display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px; max-width:100%; }
-.retrieval-no-charge { white-space:nowrap; color:var(--muted); }
+.retrieval-no-charge { white-space:nowrap; color:var(--fetch); }
 .retrieval-slot details { max-width:100%; font:inherit; }
 .retrieval-slot details span { display:block; overflow-wrap:anywhere; }
 .retrieval-slot button, .retrieval-summary button, .retrieval-panel button { box-sizing:border-box; min-height:32px; flex-shrink:0; display:inline-flex; gap:4px; align-items:center; justify-content:center; padding:4px 8px; border:1px solid var(--designer-accent,var(--line)); border-radius:8px; background:var(--card); color:var(--text); font:inherit; white-space:nowrap; cursor:pointer; }
 .retrieval-slot button:disabled, .retrieval-summary button:disabled { opacity:.6; cursor:default; }
+/* #597: 面板的关闭/刷新属于取消类动作，降为文字按钮（次按钮权重），不占实心主按钮。 */
+.retrieval-panel button[data-retrieval-close], .retrieval-panel button[data-retrieval-refresh] { border-color:var(--transparent); background:var(--transparent); color:var(--muted); }
 .retrieval-slot button:focus-visible, .retrieval-summary button:focus-visible, .retrieval-toggle:focus-visible, .retrieval-panel button:focus-visible { outline:2px solid var(--designer-accent,var(--text)); outline-offset:2px; }
 .retrieval-summary { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; color:var(--text); }
 .retrieval-summary small, .retrieval-summary [role="alert"] { flex-basis:100%; color:var(--muted); overflow-wrap:anywhere; }
-.retrieval-node { min-height:0; overflow:hidden; }
+.retrieval-node { min-height:0; overflow:hidden; background:var(--card); }
+/* #597: 取回中的槽位用 1px fetch 实线描边（边框宽度不变，不挤槽位几何）；卡片外框的状态环归 smart-canvas.css。 */
+
 .retrieval-node > .thumb-grid { flex:1 1 auto; min-height:0; overflow:auto; padding-right:0; }
 /* Generated originals are not empty upload nodes; only retrieval owns their footer and padding. */
 .image-node:has(> .node-body > .retrieval-node:not(.retrieval-single):not(.retrieval-frame)) { box-sizing:border-box; padding:20px; border-width:0; }

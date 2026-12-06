@@ -434,10 +434,11 @@ test('D7 public diff API uses authoritative op IDs only and emits reveal ONLY fr
     assert.equal(m.api.setDiffMarks('project',[mark]),false);
 });
 
-test('static CSS preserves selection, has a 2.4s flow, 1.5px dashed ink, 2px danger and visible reduced-motion edges', () => {
+test('static CSS preserves selection, static run flow, 1.5px dashed ink, 2px danger and visible reduced-motion edges', () => {
     const css=readFileSync(path.join(ROOT,'static/css/smart-canvas.css'),'utf8');
     const activity=css.slice(css.indexOf('/* Independent edges'));
-    assert.match(activity,/animation:canvas-agent-flow 2\.4s linear infinite/);
+    assert.match(activity,/is-generating \.canvas-agent-activity-flow \{[^}]*stroke:var\(--run\)/);
+    assert.doesNotMatch(activity,/animation:canvas-agent-flow/);
     assert.match(activity,/is-modifying[^}]+stroke:var\(--ink, var\(--text\)\); stroke-width:1\.5px; stroke-dasharray:5 4/);
     assert.match(activity,/activity-edge rect \{[^}]*stroke-width:2px/);
     assert.match(activity,/is-failed \.canvas-agent-activity-status \{ stroke:var\(--danger\)/);
@@ -446,5 +447,34 @@ test('static CSS preserves selection, has a 2.4s flow, 1.5px dashed ink, 2px dan
     const reduced=activity.slice(activity.indexOf('@media (prefers-reduced-motion:reduce)'));
     assert.match(reduced,/is-generating[^}]+animation:none; stroke-dasharray:none; stroke-width:2px/);
     assert.match(reduced,/is-ending[^}]+animation:none; opacity:1/s);
-    assert.doesNotMatch(activity.replace(/\/\*[\s\S]*?\*\//g,''),/\.selected|innerHTML|#[0-9a-f]{3,8}\b/i);
+    // #597：状态环/徽标/连线块追加在文件末尾，不属于 Agent 活动这一节，断言只覆盖本节。
+    const scopedEnd = activity.indexOf('/* #597 状态环');
+    const scoped = scopedEnd > 0 ? activity.slice(0, scopedEnd) : activity;
+    assert.doesNotMatch(scoped.replace(/\/\*[\s\S]*?\*\//g,''),/\.selected|innerHTML|#[0-9a-f]{3,8}\b/i);
+});
+
+test('#597 applyViewport toggles canvas-low-zoom only when crossing the 0.75 threshold', () => {
+    const {ctx, harness} = editor([actor(), target('a')]);
+    // applyViewport 的其余副作用在本用例里不需要，桩掉后只观察 #world 上的低缩放类。
+    Object.assign(ctx, {
+        shell: harness.makeElement(), canvasLowZoomApplied: null,
+        schedulePreviewLodRefresh(){}, isProjectCanvasData:()=>false, persistProjectViewport(){},
+        renderMinimap(){}, scheduleSmartNodeFloatingMenuPosition(){},
+    });
+    const apply = globalFunction(ctx, 'applyViewport');
+    const toggles = [];
+    const toggle = ctx.world.classList.toggle;
+    ctx.world.classList.toggle = (name, force) => { toggles.push(String(name)); return toggle(name, force); };
+    const lowZoom = () => ctx.world.classList.contains('canvas-low-zoom');
+
+    ctx.viewport.scale = 0.74; apply();
+    assert.equal(lowZoom(), true, '0.74 → 低缩放类');
+    ctx.viewport.scale = 0.76; apply();
+    assert.equal(lowZoom(), false, '0.76 → 无低缩放类');
+    assert.deepEqual(toggles.filter(name => name === 'canvas-low-zoom'), ['canvas-low-zoom', 'canvas-low-zoom'], '只在跨阈值时写 DOM');
+
+    ctx.viewport.scale = 0.5; apply();
+    ctx.viewport.scale = 0.6; apply();
+    assert.equal(lowZoom(), true, '阈值同侧重复缩放保持低缩放');
+    assert.equal(toggles.filter(name => name === 'canvas-low-zoom').length, 3, '同侧变化不再写 DOM');
 });

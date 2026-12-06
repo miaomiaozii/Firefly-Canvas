@@ -214,10 +214,19 @@ function renderConnections(){
             isHistory ? 'conn-history' : '',
             isSelectedLine ? 'conn-selected' : ''
         ].filter(Boolean).join(' ');
-        const color = isCascade ? 'var(--connection-cascade)' : isHistory ? 'var(--connection-history)' : kind === 'input' ? 'var(--connection-input)' : 'var(--connection)';
+        // #597：颜色/线宽/透明度改由 CSS 决定，JS 只输出语义类名；tone 三件套（线/端点/剪切标记）共用，
+        // 状态类（conn-pending 等）仍只挂在连线上，避免污染端点与剪切标记的配色。
+        const tone = isCascade ? 'conn-tone-cascade' : isHistory ? 'conn-tone-history' : kind === 'input' ? 'conn-tone-input' : '';
         const enabled = item.managed?.enabled === true;
-        const opacity = item.managed ? (enabled ? '1' : '.45') : isPendingLine ? '.82' : '1';
-        const width = kind === 'input' ? '1.9' : '1.6';
+        const lineCls = [
+            cls,
+            tone,
+            kind === 'input' ? 'conn-wide' : '',
+            item.managed ? (enabled ? 'conn-managed' : 'conn-managed conn-managed-off') : '',
+            'conn-line'
+        ].filter(Boolean).join(' ');
+        const endCls = [tone, 'conn-end'].filter(Boolean).join(' ');
+        const cutCls = [tone, 'conn-cut'].filter(Boolean).join(' ');
         // Only allowlisted roles and validated orders enter SVG markup.
         const role = ['product','detail','layout','scene_style','general'].includes(item.managed?.role) ? item.managed.role : 'general';
         const order = item.managed ? managedAgentReferenceOrder(item.managed) : Infinity;
@@ -227,7 +236,7 @@ function renderConnections(){
         const attrs = item.managed ? ` role="img" aria-label="${label}" data-agent-ref-role="${role}" data-agent-ref-enabled="${enabled}" data-agent-ref-order="${number}" stroke-dasharray="${enabled ? '8 3' : '3 5'}"` : '';
         const title = item.managed ? `<title>${label}</title>` : '';
         const badge = item.managed ? `<text x="${mx + 11}" y="${my + 4}" fill="var(--strong)" stroke="var(--card)" stroke-width="3" paint-order="stroke" font-size="11" pointer-events="none" aria-hidden="true">${caption}</text>` : '';
-        return `<path class="${cls} conn-line" data-conn-index="${dataIndex}"${attrs} d="${curve}" stroke="${color}" stroke-width="${width}" fill="none" opacity="${opacity}"></path><path class="conn-hit" data-conn-index="${dataIndex}" d="${curve}" stroke="transparent" stroke-width="14" fill="none">${title}</path><circle class="conn-end" data-conn-index="${dataIndex}" cx="${tx}" cy="${ty}" r="3.5" fill="${color}" opacity=".66"></circle><g class="conn-cut" data-conn-index="${dataIndex}" transform="translate(${mx} ${my})"><circle r="8" fill="var(--card)" stroke="${color}" stroke-width="1.4"></circle><path d="M-3 -3 L3 3 M3 -3 L-3 3" stroke="${color}" stroke-width="1.5" stroke-linecap="round"></path></g>${badge}`;
+        return `<path class="${lineCls}" data-conn-index="${dataIndex}"${attrs} d="${curve}" fill="none"></path><path class="conn-hit" data-conn-index="${dataIndex}" d="${curve}" fill="none">${title}</path><circle class="${endCls}" data-conn-index="${dataIndex}" cx="${tx}" cy="${ty}" r="3.5"></circle><g class="${cutCls}" data-conn-index="${dataIndex}" transform="translate(${mx} ${my})"><circle class="conn-cut-disc" r="8"></circle><path class="conn-cut-mark" d="M-3 -3 L3 3 M3 -3 L-3 3" stroke-linecap="round"></path></g>${badge}`;
     };
     const motionClass = reduceMotion ? 'conn-reduce-motion' : '';
     const layer = (paths, managed=false) => `<svg class="connection-layer ${motionClass}${managed ? ' agent-reference-layer' : ''}"${managed ? ' style="z-index:1"' : ''} width="6000" height="4000" viewBox="0 0 6000 4000" xmlns="http://www.w3.org/2000/svg">${paths}</svg>`;
