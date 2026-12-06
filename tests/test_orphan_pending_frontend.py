@@ -87,6 +87,8 @@ class OrphanPendingFrontendTests(unittest.TestCase):
             "function failSmartPendingHistoryLog(){ return false; }",
             "function extractUpstreamTaskId(){ return ''; }",
             "function tr(k){ return k; }",
+            # #614: successful polls report completion; this harness only checks polling.
+            "function notifySmartImageCompletion(){}",
             "globalThis.fetch = async () => { fetches += 1; return {ok: true, json: async () => ({status: fetches < 3 ? 'download_failed' : 'succeeded', result: {}})}; };",
             *functions,
             f"pollSmartCanvasTask({json.dumps(ORPHAN_ID)}).then(",
