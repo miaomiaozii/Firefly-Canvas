@@ -623,7 +623,9 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .node-port:hover, .node-port.is-active { background:var(--strong); transform:translateY(-50%) scale(1.22); box-shadow:0 6px 14px color-mix(in srgb, var(--shadow-color) 26%, var(--transparent)); }
 .image-node.dragging .node-port { opacity:0 !important; pointer-events:none !important; }
 .shell.port-dragging { cursor:crosshair !important; }
-.image-node.drop-target { outline:2px dashed var(--strong); outline-offset:4px; border-radius:16px; }
+.image-node.drop-target,.image-node.canvas-file-drop-node { outline:2px dashed var(--strong); outline-offset:4px; border-radius:16px; }
+.shell.canvas-file-drop-target::after { content:""; position:absolute; inset:6px; z-index:18; border:2px dashed var(--strong); border-radius:12px; pointer-events:none; }
+.smart-selection-count:not([hidden]) { position:absolute; top:72px; left:50%; transform:translateX(-50%); z-index:19; padding:4px 10px; border:1px solid var(--line); border-radius:999px; background:var(--panel); color:var(--text); font-size:12px; pointer-events:none; }
 .image-node.drag-out { opacity:.5; }
 .run-time-pill { position:absolute; right:41px; top:8px; z-index:7; height:26px; padding:0 8px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:var(--accent); color:var(--accent-text); font-size:10px; font-weight:800; font-variant-numeric:tabular-nums; box-shadow:0 8px 18px color-mix(in srgb, var(--shadow-color) 18%, var(--transparent)); pointer-events:none; }
 /* 批量占位节点与完成后的 group-node 保持同一套 16px 内边距，

@@ -1173,6 +1173,13 @@ function clearImageClickTimer(){
 }
 let smartSelectionUiNodeIds = new Set();
 let smartSelectionUiImage = {nodeId:'', index:-1};
+function syncSmartSelectionCount(count){
+    const badge = document.getElementById('smartSelectionCount');
+    if(!badge) return;
+    const label = count > 1 ? tr('smart.selectionCount').replace('{count}', String(count)) : '';
+    badge.hidden = !label;
+    if(badge.textContent !== label) badge.textContent = label;
+}
 function syncSelectionUi(){
     const ids = selectedNodeIds();
     const nextIds = new Set(ids);
@@ -1180,6 +1187,7 @@ function syncSelectionUi(){
     if(smartSelectionUiImage.nodeId) touchedIds.add(smartSelectionUiImage.nodeId);
     if(canvasState.selectedImage.nodeId) touchedIds.add(canvasState.selectedImage.nodeId);
     world.classList.toggle('smart-multi-selected', ids.length > 1);
+    syncSmartSelectionCount(ids.length);
     if(smartArrangeBtn) smartArrangeBtn.disabled = ids.length < 2;
     if(smartBatchRenameBtn) smartBatchRenameBtn.disabled = ids.length < 2;
     smartNodeElementsByIds(touchedIds).forEach(el => {
@@ -7657,6 +7665,7 @@ function requireCanvasVersionReload(revision, versionId=null){
         return true;
     }
     Object.defineProperty(canvas, 'versionRestoreRequiresReload', {value:true, configurable:true});
+    clearSmartExternalDropHighlight();
     clearTimeout(debouncedSaveTimer);
     debouncedSaveTimer = null;
     setProjectSaveState('error', tr('smart.versionRestoreSaveStopped'));
@@ -10999,7 +11008,9 @@ function render(){
     normalizeAgentDockNodes(canvasState.nodes); // #407：旧多 dock 必须在 world 过滤前取回其它节点
     syncCanvasEmptyState();
     rememberInlineVideoActivations();
-    world.classList.toggle('smart-multi-selected', selectedNodeIds().length > 1);
+    const selectionCount = selectedNodeIds().length;
+    world.classList.toggle('smart-multi-selected', selectionCount > 1);
+    syncSmartSelectionCount(selectionCount);
     const composerEl = composer;
     const mediaStates = captureMediaPlaybackStates();
     // 用户正在提示词框(contenteditable)输入时,本次重渲染不要移动 composer:
@@ -11739,7 +11750,10 @@ function handlePortDrop(drag, e){
     })();
     if(targetId){
         const compatible = (drag.fromPort === 'out' && targetPort === 'in') || (drag.fromPort === 'in' && targetPort === 'out');
-        if(!compatible){ discardPendingUndo(); render(); return; }
+        if(!compatible){
+            toast(tr('smart.connectIncompatiblePorts'));
+            discardPendingUndo(); render(); return;
+        }
         const fromId = drag.fromPort === 'out' ? drag.fromId : targetId;
         const toId = drag.fromPort === 'out' ? targetId : drag.fromId;
         const toNode = canvasState.nodes.find(n => n.id === toId);
@@ -11747,6 +11761,16 @@ function handlePortDrop(drag, e){
         const rewiresOriginal = isLocalEditOriginalPort(toNode);
         const imageIndex = canvasState.selectedImage?.nodeId === fromId && canvasState.selectedImage.index >= 0 ? canvasState.selectedImage.index : null;
         const pin = rewiresOriginal && fromNode ? localEditOriginalRewirePin(fromNode, toNode, imageIndex) : undefined;
+        const localEdit = toNode?.type === NODE_TYPE_LOCAL_EDIT;
+        const role = localEdit ? toNode.localEditActiveRole : '';
+        // An existing edge can still select a different original asset on that same source (#612).
+        const duplicate = (pin === undefined || (typeof pin === 'string' && pin === toNode?.source_media_id))
+            && (!localEdit || role) && (canvas?.connections || []).some(conn =>
+                !isManagedAgentReference(conn) && conn.kind === 'input' && conn.from === fromId && conn.to === toId && (conn.role || '') === role);
+        if(duplicate){
+            toast(tr('smart.connectAlreadyExists'));
+            discardPendingUndo(); render(); return;
+        }
         const action = beginSmartNodeInputEdit([toNode], rewiresOriginal ? ['source_media_id','original_asset_id','selection','_leSelectionAsset'] : []);
         if(pin !== false && connectInputNode(fromId, toId)){
             if(rewiresOriginal) applyLocalEditOriginalRewirePin(toNode, pin);
@@ -11760,7 +11784,7 @@ function handlePortDrop(drag, e){
             if(toNode && !c8Handled){
                 if(pin === false){
                     toast(tr('smart.localEditPickOriginalThumbnail'));
-                } else if(toNode.type === NODE_TYPE_LOCAL_EDIT && !toNode.localEditActiveRole){
+                } else if(localEdit && !role){
                     toast(tr('smart.connectLocalEditNoRole'));
                 } else if(toNode.type === NODE_TYPE_LOOP && !toNode.imageInput && !toNode.showPrompt){
                     toast(tr('smart.connectLoopNoInput'));
@@ -13157,7 +13181,7 @@ function bindNodeEvents(){
             e.preventDefault();
             e.stopPropagation();
             const payload = await resolveSmartImageDropPayload(e.dataTransfer);
-            if(payload.type === 'none') return;
+            if(payload.type === 'none') return reportUnsupportedSmartDrop(e.dataTransfer);
             await handleSmartImageDropPayload(payload, id, isSmartLayoutFrame(nodeForControls) ? {point:screenToWorld(e)} : {});
         };
     });
@@ -14947,6 +14971,38 @@ function hasSmartAssetDrag(dataTransfer){
 }
 function hasSmartInputThumbDrag(dataTransfer){
     return smartDropDataTypes(dataTransfer).includes('application/x-smart-input-thumb');
+}
+function isExternalSmartFileDrag(dataTransfer){
+    if(!dataTransfer || hasSmartAssetDrag(dataTransfer) || hasSmartInputThumbDrag(dataTransfer)) return false;
+    return smartDropDataTypes(dataTransfer).some(type => /^files?$/i.test(type))
+        || [...(dataTransfer.items || [])].some(item => item.kind === 'file')
+        || Boolean(dataTransfer.files?.length);
+}
+function reportUnsupportedSmartDrop(dataTransfer){
+    if(isExternalSmartFileDrag(dataTransfer) || (!hasSmartAssetDrag(dataTransfer) && !hasSmartInputThumbDrag(dataTransfer) && hasSmartImageDropData(dataTransfer))){
+        toast(tr('smart.unsupportedCanvasDrop'));
+    }
+}
+let smartExternalDropNode = null;
+function clearSmartExternalDropHighlight(){
+    smartExternalDropNode?.classList.remove('canvas-file-drop-node');
+    smartExternalDropNode = null;
+    shell.classList.remove('canvas-file-drop-target');
+}
+function updateSmartExternalDropHighlight(event){
+    if(canvas?.versionRestoreRequiresReload || !isExternalSmartFileDrag(event.dataTransfer)) return;
+    if(event.target.closest('.composer,.history-drawer,.asset-panel,.smart-toolbar,.smart-settings-modal,.smart-minimap,dialog')){
+        clearSmartExternalDropHighlight();
+        return;
+    }
+    const node = event.target.closest('.image-node[data-id]');
+    if(node && node === smartExternalDropNode) return;
+    if(!node && shell.classList.contains('canvas-file-drop-target')) return;
+    clearSmartExternalDropHighlight();
+    if(node){
+        node.classList.add('canvas-file-drop-node');
+        smartExternalDropNode = node;
+    } else shell.classList.add('canvas-file-drop-target');
 }
 function setSmartDropCopyEffect(e, includeAsset=false){
     e.preventDefault();
@@ -17209,9 +17265,20 @@ shell.onmousedown = e => {
     if(e.button !== 0 && e.button !== 1) return;
     e.preventDefault();
     didPan = false;
-    panState = {button:e.button, startX:e.clientX, startY:e.clientY, ox:viewport.x, oy:viewport.y};
+    panState = {button:e.button, startX:e.clientX, startY:e.clientY, ox:viewport.x, oy:viewport.y, showMarqueeHint:e.button === 0};
     shell.classList.add('panning');
 };
+const SMART_MARQUEE_HINT_KEY = 'firefly.canvas.marqueeHintShown';
+let smartMarqueeHintShown = false;
+function showSmartMarqueeHintOnce(){
+    if(smartMarqueeHintShown) return;
+    smartMarqueeHintShown = true;
+    try {
+        if(localStorage.getItem(SMART_MARQUEE_HINT_KEY) === '1') return;
+        localStorage.setItem(SMART_MARQUEE_HINT_KEY, '1');
+    } catch(error){ /* #348: storage restrictions must not prevent panning or the in-page one-shot hint. */ }
+    toast(tr('smart.marqueePanHint'));
+}
 shell.oncontextmenu = e => {
     if((e.ctrlKey || e.metaKey) || isRKeyDown){
         e.preventDefault();
@@ -17723,7 +17790,10 @@ window.onmousemove = e => {
     if(panState){
         const dx = e.clientX - panState.startX;
         const dy = e.clientY - panState.startY;
-        if(Math.abs(dx) + Math.abs(dy) > 3) didPan = true;
+        if(Math.abs(dx) + Math.abs(dy) > 3){
+            if(!didPan && panState.showMarqueeHint) showSmartMarqueeHintOnce();
+            didPan = true;
+        }
         viewport.x = panState.ox + dx;
         viewport.y = panState.oy + dy;
         applyViewport();
@@ -18126,9 +18196,15 @@ shell.ondrop = async e => {
         } catch { /* #348: 拖拽载荷 JSON 解析失败——继续走下方通用图片拖拽路径 */ }
     }
     const payload = await resolveSmartImageDropPayload(e.dataTransfer);
-    if(payload.type === 'none') return;
+    if(payload.type === 'none') return reportUnsupportedSmartDrop(e.dataTransfer);
     await handleSmartImageDropPayload(payload, '', {point:p, forceNew:true});
 };
+shell.addEventListener('dragover', updateSmartExternalDropHighlight, true);
+shell.addEventListener('dragleave', e => {
+    if(!e.relatedTarget || !shell.contains(e.relatedTarget)) clearSmartExternalDropHighlight();
+}, true);
+document.addEventListener('drop', clearSmartExternalDropHighlight, true);
+document.addEventListener('dragend', clearSmartExternalDropHighlight, true);
 window.addEventListener('paste', e => {
     const data = e.clipboardData;
     if(e.defaultPrevented || !data) return;

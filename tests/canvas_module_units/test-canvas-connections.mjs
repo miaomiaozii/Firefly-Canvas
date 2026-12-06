@@ -56,6 +56,7 @@ import { declarations } from './smart-human-handlers-harness-392.mjs';
 // 运行期才按名解析，同样成立）。
 function loadConnectionsModule({ nodes = [], connections = [], selectedId = '', selectedIds = [] } = {}) {
     const { ctx, harness } = createCanvasContext();
+    harness.element('toast');
     const calls = [];
     // 数据驱动注册表：测试显式喂数据，桩零逻辑（防「第二套假核心」）。
     harness.rectOverlapCalls = [];

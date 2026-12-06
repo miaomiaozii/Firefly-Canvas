@@ -95,9 +95,40 @@ window.addEventListener('studio-canvas-selection-sync', event => {
 document.getElementById('agentUndoNoticeClose')?.addEventListener('click', dismissAgentUndoNotice);
 document.getElementById('agentUndoNoticeSettings')?.addEventListener('click', () => { void openAgentUndoNoticeSettings(); });
 
+function undoActionLabel(snapshot){
+    if(snapshot?.agentHostSettingsEdit) return tr('smart.undoActionAgentSettings');
+    if(snapshot?.projectOriginalDelete) return tr('smart.undoActionOriginal');
+    // The delta keeps its original direction on both stacks, even after reload (#612).
+    const changes = snapshot?.actionDelta?.changes;
+    if(!Array.isArray(changes) || !changes.length) return '';
+    const count = (collection, added) => changes.filter(change => change.path?.length === 2
+        && change.path[0] === collection && change.beforePresent === !added && change.afterPresent === added).length;
+    const removed = count('nodes', false), added = count('nodes', true);
+    if(removed && !added) return tr('smart.undoActionDeleteNodes').replace('{count}', String(removed));
+    if(added && !removed) return tr('smart.undoActionAddNodes').replace('{count}', String(added));
+    const removedEdges = count('connections', false), addedEdges = count('connections', true);
+    if(!added && !removed){
+        if(removedEdges && !addedEdges) return tr('smart.undoActionDisconnect');
+        if(addedEdges && !removedEdges) return tr('smart.undoActionConnect');
+    }
+    if(changes.every(change => change.path?.[0] === 'annotations')) return tr('smart.undoActionAnnotation');
+    if(changes.every(change => change.path?.[0] === 'nodes' && change.path.length > 2)){
+        const fields = new Set(changes.map(change => change.path[2]));
+        fields.delete('userTouchedAt');
+        if(fields.size && [...fields].every(field => ['x','y','w','h'].includes(field))) return tr('smart.undoActionLayout');
+        if(fields.has('title') && [...fields].every(field => ['title','titleTouched'].includes(field))) return tr('smart.undoActionRename');
+    }
+    return tr('smart.undoActionCanvasEdit');
+}
+
 function syncUndoRedoButtons(){
-    if(smartUndoButton) smartUndoButton.disabled = !undoStack.length;
-    if(smartRedoButton) smartRedoButton.disabled = !redoStack.length;
+    for(const [button, stack, direction] of [[smartUndoButton, undoStack, 'undo'], [smartRedoButton, redoStack, 'redo']]){
+        if(!button) continue;
+        const snapshot = stack[stack.length - 1];
+        button.disabled = !snapshot;
+        const action = snapshot && (undoActionLabel(snapshot) || tr('smart.undoActionCanvasEdit'));
+        button.title = action ? tr(`smart.${direction}ActionTitle`).replace('{action}', action) : tr(`smart.${direction}Shortcut`);
+    }
 }
 
 function canvasUndoDeltaTools(){

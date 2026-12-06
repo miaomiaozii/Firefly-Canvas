@@ -347,6 +347,7 @@ function disconnectConnections(spec){
     canvasCore.finishSmartHumanEdit(action, canvasState.nodes);
     canvasCore.render();
     canvasCore.scheduleSave();
+    toast(tr('smart.connectionDisconnected'));
 }
 
 function connectionIndexSpecFromPoint(clientX, clientY){
@@ -386,6 +387,7 @@ function finishConnectionErase(){
     canvasCore.finishSmartHumanEdit(action, canvasState.nodes);
     connectionEraseState.indices.clear();
     canvasCore.render();
+    toast(tr('smart.connectionDisconnected'));
     return true;
 }
 
