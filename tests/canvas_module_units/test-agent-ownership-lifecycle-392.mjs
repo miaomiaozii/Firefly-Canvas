@@ -48,7 +48,7 @@ function editor(initial=seed()){
         render(){},applyViewport(){},setSmartTitleText(){},scheduleConnectionLayerRefresh(){},
         scheduleSmartHistoryWindowRender(){},resumeSmartPendingTasks(){},resumeSmartPersistencePendingTasks(){},
         resumeSmartPendingActionResumes(){},rebuildMarkedAssetIdsFromNodes(){},updateSmartMarkedBadge(){},
-        savePromptDraftForCurrent(){},toast(message){harness.toasts.push(String(message));},
+        savePromptDraftForCurrent(){},clearSmartExternalDropHighlight(){},toast(message){harness.toasts.push(String(message));},
     });
     evaluate(ctx,`canvas=${JSON.stringify(initial)}; canvasState.nodes=canvas.nodes;`);
     ctx.persistedCoreSnapshot=ctx.FireflyProjectCanvasMutations.snapshotFromCanvas(initial);

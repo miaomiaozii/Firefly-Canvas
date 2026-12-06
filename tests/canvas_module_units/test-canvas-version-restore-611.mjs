@@ -7,6 +7,7 @@ test('rollback label uses only the current exact project receipt, not a canvas r
     const {ctx,harness} = editor([{id:'prompt', type:'smart-prompt', text:'draft'}]);
     ctx.stopCanvasRestoreGestures = () => {};
     ctx.closeSmartSettings = () => {};
+    ctx.clearSmartExternalDropHighlight = () => {};
     const getElementById = ctx.document.getElementById.bind(ctx.document);
     ctx.document.getElementById = id => ctx.document.body.children.find(el => el.id === id) || getElementById(id);
     evaluate(ctx, 'canvas.revision = 10');
