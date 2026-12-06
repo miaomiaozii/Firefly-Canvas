@@ -142,7 +142,8 @@ export async function lateCautiousSelection({ page, expect }) {
     const intercept = async route => { accepted = await route.fetch(); await held; await route.fulfill({ response: accepted }); };
     await page.route(pattern, intercept, { times: 1 });
     try {
-        await expect(approve(card)).toHaveText('确认所选 1 张');
+        await expect(card.getByText('确认所选 1 张', {exact: true})).toBeVisible();
+        await expect(approve(card)).toHaveText('同意');
         await approve(card).click();
         await expect.poll(async () => {
             const value = await api(page, actor, `agent-nodes/{actor}/batches/${batch.batch_id}/preview`);
@@ -160,7 +161,8 @@ export async function lateCautiousSelection({ page, expect }) {
         await expect(page.locator('[data-id="cautious"] .agent-tui-msg-system').filter({ hasText: '✅ 已批准' })).toHaveCount(0);
         const paidResponse = page.waitForResponse(r => r.url().endsWith('/agent-nodes/cautious/confirm'));
         await expect(card.getByRole('heading')).toHaveText('逐项生成确认');
-        await expect(approve(card)).toHaveText('生成 1 张');
+        await expect(card.getByText('生成 1 张', {exact: true})).toBeVisible();
+        await expect(approve(card)).toHaveText('同意');
         await approve(card).click();
         const paid = await paidResponse;
         assert.equal(paid.status(), 200);
@@ -302,7 +304,8 @@ export async function editThenApproveSubset({ page, expect, capture = async () =
         await row.getByText('最终提示词').click();
         await expect(row.locator('pre')).toHaveText(first.final_prompt);
         await card.locator(`[data-agent-batch-select="${second.item_id}"]`).uncheck();
-        await expect(approve(card)).toHaveText('生成 1 张');
+        await expect(card.getByText('生成 1 张', {exact: true})).toBeVisible();
+        await expect(approve(card)).toHaveText('同意');
         await card.locator(`[data-agent-batch-select="${first.item_id}"]`).uncheck();
         await expect(approve(card)).toBeDisabled();
         await card.locator(`[data-agent-batch-select="${first.item_id}"]`).check();
@@ -327,7 +330,8 @@ export async function editThenApproveSubset({ page, expect, capture = async () =
         assert.deepEqual(revised.preflight.items[0].refs, first.refs);
         await expect(dialog).toHaveCount(0);
         await expect(row.locator('pre')).toHaveText(revised.preflight.items[0].final_prompt);
-        await expect(approve(card)).toHaveText('生成 1 张');
+        await expect(card.getByText('生成 1 张', {exact: true})).toBeVisible();
+        await expect(approve(card)).toHaveText('同意');
         await expect(card.locator(`[data-agent-batch-select="${second.item_id}"]`)).not.toBeChecked();
         const settled = page.waitForResponse(r => r.url().endsWith('/agent-nodes/actor/confirm'));
         await approve(card).click();
@@ -482,7 +486,7 @@ export async function batchRecovery501({ page, expect, fixture, capture = async 
         await capture('retry-dialog', dialog);
 
         // Fence the mock transport and provider independently: a decision is not an audit or a result.
-        const approved = dialog.getByRole('button', { name: '批准', exact: true });
+        const approved = dialog.getByRole('button', { name: '同意', exact: true });
         await fixture.beforeRetryDecision?.();
         const retryDecision = { confirm_id: retryReceipt.confirm_id, approved: true };
         const decisionResponse = responseFor(confirmPath);

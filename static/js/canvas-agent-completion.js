@@ -3,8 +3,8 @@
 /** @typedef {{present: boolean, value?: any}} AgentDiffState */
 /** @typedef {{entity: string, id: string, path: string[], before: AgentDiffState, after: AgentDiffState}} AgentDiff */
 /** @typedef {{op_id: string, turn_id: string | null, agent_node_id: string, tool: string, before: any[], after: any[], touched_node_ids: string[], irreversible_effects: any[], undone: boolean}} AgentDiffOperation */
-/** @typedef {{turnId: string | null, operations: AgentDiffOperation[], phase: string, notice: string, conflictDetails?: string, capped: boolean, foreign: boolean, request: number, expanded: Set<string>, busy: boolean}} AgentCompletionCard */
-/** @typedef {{getProjectId: () => string, getView: (id: string) => any, getViews: () => [string, any][], hasNode: (id: string) => boolean, refreshView: (id: string) => void, append: (state: any, message: any) => void, locked: (state: any) => boolean, ask: (text: string) => Promise<boolean>, reload: (project: string) => Promise<boolean>, revealRow: (state: any, body: HTMLElement, row: Element) => void, marks: (project: string, marks: any[]) => void}} AgentCompletionDependencies */
+/** @typedef {{turnId: string | null, stopped?: boolean, operations: AgentDiffOperation[], phase: string, notice: string, conflictDetails?: string, capped: boolean, foreign: boolean, request: number, expanded: Set<string>, busy: boolean}} AgentCompletionCard */
+/** @typedef {{getProjectId: () => string, getView: (id: string) => any, getViews: () => [string, any][], hasNode: (id: string) => boolean, nodeLabels: () => Map<string, string>, refreshView: (id: string) => void, append: (state: any, message: any) => void, locked: (state: any) => boolean, ask: (text: string) => Promise<boolean>, reload: (project: string) => Promise<boolean>, revealRow: (state: any, body: HTMLElement, row: Element) => void, marks: (project: string, marks: any[]) => void}} AgentCompletionDependencies */
 
 var canvasAgentCompletion = (function () {
     /** @type {Partial<AgentCompletionDependencies>} */
@@ -178,20 +178,22 @@ var canvasAgentCompletion = (function () {
     }
 
     /** @param {string} nodeId @param {any} state @param {any} event */
-    function complete(nodeId, state, event) {
-        if (event.type !== 'agent_end' || event.willRetry === true || (event.host || 'pi') !== state.viewHost
+    function complete(nodeId, state, event, nativeAborted = false) {
+        const watchdog = event.type === 'error' && event.code === 'PI_ABORT_TIMEOUT' && event.runtime_stopped === true;
+        if ((!watchdog && event.type !== 'agent_end') || event.willRetry === true || (event.host || 'pi') !== state.viewHost
             || (event.node_id && event.node_id !== nodeId) || (event.project_id && event.project_id !== state.projectId)) return;
+        const stopped = watchdog || nativeAborted;
         const turnId = identity(event.turn_id);
         let card = turnId && state.messages.find((/** @type {any} */ message) => message.completion?.turnId === turnId)?.completion;
         if (!card) {
             /** @type {AgentCompletionCard} */
-            const next = {turnId, operations: [], phase: turnId ? 'idle' : 'legacy', notice: '', capped: false, foreign: false,
+            const next = {turnId, stopped, operations: [], phase: turnId ? 'idle' : 'legacy', notice: '', capped: false, foreign: false,
                 request: 0, expanded: new Set(), busy: false};
             card = next;
             deps.append?.(state, {role: 'completion', text: '', completion: card});
-        }
+        } else if (stopped) card.stopped = true;
         // Older-page reducers have no project context. They may create rows, never issue effects.
-        if (state.projectId) void load(nodeId, state, card);
+        if (state.projectId && turnId) void load(nodeId, state, card);
     }
 
     /** @param {any} state @param {AgentCompletionCard} card */
@@ -306,6 +308,37 @@ var canvasAgentCompletion = (function () {
         return body + `<p class="agent-completion-limits">${safe(limits.join(' '))}</p>`;
     }
 
+    /** @param {AgentCompletionCard} card */
+    function renderStoppedActions(card) {
+        const liveNames = deps.nodeLabels?.();
+        const localWindow = /** @type {Window & {StudioI18n?: {t: (key: string) => string}}} */ (window);
+        let items = '';
+        for (const op of card.operations) {
+            const key = `smart.agentToolLabel.${op.tool}`;
+            const localized = localWindow.StudioI18n?.t(key);
+            const action = localized && localized !== key ? localized : op.tool;
+            /** @type {Map<string, {id: string, entity: string, label?: string}>} */
+            const targets = new Map();
+            for (const {entity, id, path, before, after} of deltas(op)) {
+                const key = JSON.stringify([entity, id]);
+                const target = targets.get(key) || {id, entity};
+                if (entity === 'node') {
+                    if (!path.length) target.label ??= identity(after.value?.label) || identity(after.value?.title)
+                        || identity(before.value?.label) || identity(before.value?.title) || undefined;
+                    else if (path.length === 1 && (path[0] === 'label' || path[0] === 'title')) {
+                        target.label ??= identity(after.value) || identity(before.value) || undefined;
+                    }
+                }
+                targets.set(key, target);
+            }
+            for (const {entity, id, label} of targets.values()) {
+                const name = label || (entity === 'node' && liveNames?.get(id)) || id;
+                items += `<li data-completion-stopped-action="${safe(op.op_id)}">${safe(name)} · ${safe(action)}${op.undone ? ` · ${safe(t('Undone'))}` : ''}</li>`;
+            }
+        }
+        return items ? `<ul aria-label="${safe(t('StoppedChanges'))}">${items}</ul>` : '';
+    }
+
     /** @param {AgentCompletionCard} card @param {any} state */
     function html(card, state) {
         const ready = card.phase === 'ready';
@@ -313,17 +346,18 @@ var canvasAgentCompletion = (function () {
         const hasDetails = ready && (card.operations.length > 0 || partial);
         const expanded = card.expanded.has('card');
         const disabled = canWrite(state, card) ? '' : ' disabled';
-        const summary = ready ? hasDetails ? t(partial ? 'PartialCount' : 'Count', {count: card.operations.length}) : t('Empty')
-            : card.phase === 'legacy' ? t('Legacy') : card.phase === 'error' ? card.notice : t('Loading');
+        const result = ready ? hasDetails ? t(partial ? 'PartialCount' : 'Count', {count: card.operations.length}) : t('Empty')
+            : card.phase === 'legacy' ? t(card.stopped ? 'StoppedUnknown' : 'Legacy') : card.phase === 'error' ? card.notice : t('Loading');
+        const summary = card.stopped ? `${t('Stopped')} · ${result}` : result;
         const undoTurn = ready && !partial && card.operations.some(op => !op.undone)
             ? `<button type="button" data-completion-turn${disabled}>${safe(t('UndoTurn'))}</button>` : '';
         const disclosure = hasDetails ? `<button type="button" data-completion-disclosure aria-expanded="${expanded}">${safe(t(expanded ? 'Collapse' : 'Expand'))}</button>` : '';
         const refresh = card.turnId ? `<button type="button" data-completion-refresh title="${safe(t('Refresh'))}" aria-label="${safe(t('Refresh'))}"><svg class="ico" aria-hidden="true"><use href="#i-refresh-cw"/></svg></button>` : '';
         const status = card.notice && card.phase !== 'error' ? `<p role="status">${safe(card.notice)}</p>` : '';
         const conflicts = status && card.conflictDetails ? `<details data-completion-conflicts><summary>${safe(t('ConflictDetails'))}</summary><pre>${safe(card.conflictDetails)}</pre></details>` : '';
-        return `<section class="agent-completion" data-agent-completion="${safe(card.turnId || '')}" aria-label="${safe(t('Label'))}">`
+        return `<section class="agent-completion" data-agent-completion="${safe(card.turnId || '')}" aria-label="${safe(t(card.stopped ? 'StoppedChanges' : 'Label'))}">`
             + `<div class="agent-completion-row"><span class="agent-completion-summary" title="${safe(summary)}">${safe(summary)}</span>${undoTurn}${disclosure}${refresh}</div>`
-            + (ready ? renderExports(card, state) : '')
+            + (ready && card.stopped ? renderStoppedActions(card) : '') + (ready ? renderExports(card, state) : '')
             + (hasDetails ? `<div data-completion-body${expanded ? '' : ' hidden'}>${renderChanges(card, disabled)}</div>` : '') + status + conflicts + '</section>';
     }
 

@@ -139,12 +139,20 @@
     message.className = "ff-dialog-message";
     message.id = "ff-dialog-message";
     message.textContent = String(opts.message || ""); // textContent：内容可能含用户输入/文件名
+    if (opts.statusText) {
+      var status = document.createElement("span");
+      status.setAttribute("data-ff-dialog-status", "");
+      status.setAttribute("role", "timer");
+      status.textContent = String(opts.statusText);
+      if (message.textContent) message.appendChild(document.createElement("br"));
+      message.appendChild(status);
+    }
     if (opts.scrollMessage) {
       message.style.maxHeight = '55vh';
       message.style.overflowY = 'auto';
       message.tabIndex = 0;
     }
-    if (message.textContent) {
+    if (message.textContent || opts.statusText) {
       card.setAttribute("aria-describedby", message.id);
       card.appendChild(message);
     }

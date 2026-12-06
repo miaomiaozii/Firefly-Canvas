@@ -68,6 +68,56 @@ function sectionFixture(f, card = f.card()) {
     return {root, section, body, op, turn, refresh, group, row, details, disclosure, click};
 }
 
+test('#609 a stopped turn names both recorded actions and keeps the existing turn-undo target', async () => {
+    const f = setup();
+    f.ctx.canvasState.nodes[1].label = 'Later live user name';
+    f.ctx.canvasState.nodes.push({id:'second',type:'smart-prompt',title:'Prompt <2>'});
+    f.ops([
+        operation('move', [change('user1', ['x'], present(1), present(5)), change('user1', ['label'], present('Prior'), present('Name <from log>'))], {tool:'canvas.move_node'}),
+        operation('edit', [change('second', ['text'], present('a'), present('b'))], {tool:'canvas.update_node'}),
+    ]);
+    f.ctx.applyAgentEventBody('agent1', {type:'turn_end',host:'pi',message:{stopReason:'aborted'}});
+    f.end(); await flush();
+    const markup = f.api.html(f.card(), f.state);
+    assert.match(markup, /本轮已中断/);
+    assert.equal((markup.match(/data-completion-stopped-action=/g) || []).length, 2);
+    assert.match(markup, /Name &lt;from log&gt;/);
+    assert.match(markup, /Prompt &lt;2&gt;.*更新节点/s);
+    assert.doesNotMatch(markup, /Later live user name/);
+    assert.match(markup, /data-completion-turn/);
+    assert.deepEqual(f.calls.map(call => call.url), ['/api/projects/project1/ops?turn_id=logical1&limit=1000']);
+});
+
+test('#609 asking to stop does not relabel a normally completed turn', async () => {
+    const f = setup();
+    f.state._aborted = true;
+    f.ctx.applyAgentEventBody('agent1', {type:'turn_end',host:'pi',message:{stopReason:'stop'}});
+    f.end(); await flush();
+    const markup = f.api.html(f.card(), f.state);
+    assert.match(markup, /data-completion-turn/);
+    assert.doesNotMatch(markup, /本轮已中断|data-completion-stopped-action/);
+});
+
+test('#609 watchdog names an exact turn or declines to invent ownership', async () => {
+    const f = setup();
+    const watchdog = {type:'error', code:'PI_ABORT_TIMEOUT', host:'pi', runtime_stopped:true};
+    f.ctx.applyAgentEventBody('agent1', {...watchdog, runtime_stopped:false, turn_id:'not-stopped'});
+    assert.equal(f.card(), undefined);
+    f.ctx.applyAgentEventBody('agent1', watchdog);
+    const unknown = f.card();
+    assert.ok(unknown, 'an uncorrelated stopped runtime is not a verified completion');
+    assert.match(f.api.html(unknown, f.state), /未能核对本轮改动/);
+    assert.doesNotMatch(f.api.html(unknown,f.state), /data-completion-turn|data-completion-refresh/);
+    assert.equal(f.calls.length, 0);
+    f.ctx.applyAgentEventBody('agent1', {...watchdog, turn_id:'logical1'});
+    await flush();
+    f.end(); await flush();
+    assert.equal(f.state.messages.filter(row => row.completion?.turnId === 'logical1').length, 1);
+    const exact = f.state.messages.find(row => row.completion?.turnId === 'logical1').completion;
+    assert.match(f.api.html(exact,f.state), /本轮已中断.*data-completion-turn/s);
+    assert(f.calls.every(call => call.url.includes('turn_id=logical1')));
+});
+
 test('presentation and completion share one operation identity without a second undo executor', async () => {
     const f = setup();
     const op = operation();

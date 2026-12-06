@@ -1068,6 +1068,53 @@ function layoutHistory531(events, lastSeq = events.at(-1)?.[0] ?? 0) {
     }) };
 }
 
+test('#609 only an authoritative deadline displays a changing clock; zero is not expiry', async t => {
+    const h = layoutUi531(); t.after(h.clean);
+    const socket = h.connect(); h.session(socket); await h.state._replayPromise;
+    let now = 1000000000000;
+    h.ctx.Date = class extends Date { static now() { return now; } };
+    const confirm = {...layoutGate531('timer'), confirm_id:'export-609', tool:'media.export', expires_at_ms: now + 61000};
+    h.receive(socket, confirm);
+    assert.match(h.body(), /data-agent-approval-countdown[^>]*>剩余 1:01/);
+    assert.equal(h.dialogs[0].options.statusText, '剩余 1:01');
+    assert.equal(h.dialogs[0].options.confirmText, '同意');
+    assert.equal(h.dialogs[0].options.cancelText, '拒绝');
+    const status = {isConnected:true, textContent:h.dialogs[0].options.statusText};
+    fn(h.ctx, 'agentTrackConfirmCountdown')(status, confirm, () => h.state.pendingConfirms.has(confirm.confirm_id));
+    now += 2000;
+    h.harness.advanceTimers();
+    assert.equal(status.textContent, '剩余 0:59');
+    now += 59000;
+    h.harness.advanceTimers();
+    assert.equal(status.textContent, '等待服务端确认结果');
+    assert.match(h.body(), /等待服务端确认结果/);
+    assert.doesNotMatch(h.body(), /已过期/);
+    assert.match(h.body(), /data-agent-confirm-approve="export-609">同意/);
+    assert.equal(h.state.pendingConfirms.size, 1);
+    h.receive(socket, {type:'confirm_resolved', confirm_id:confirm.confirm_id, tool:confirm.tool, approved:false, reason:'session_ended', expiry_reason:'timeout'});
+    assert.match(h.body(), /已过期，未执行 · 导出媒体/);
+    assert.equal(h.state.pendingConfirms.size, 0);
+});
+
+test('#609 replay shows a server-confirmed timeout with or without a retained pending row, never a layout or ordinary fake clock', async t => {
+    const h = layoutUi531(); t.after(h.clean);
+    const socket = h.connect(); h.session(socket); await h.state._replayPromise;
+    const gate = layoutGate531('untimed');
+    h.receive(socket, {...gate, expires_at_ms:Date.now()+60000});
+    h.receive(socket, {...gate, confirm_id:'normal-609', tool:'generate.trigger', expires_at_ms:Date.now()+90000});
+    assert.doesNotMatch(h.body(), /data-agent-approval-countdown/);
+    assert.match(h.body(), /仅本轮有效/);
+    assert.match(h.body(), /等待你的答复/);
+    const terminal = {type:'confirm_resolved', confirm_id:'retry-history-609', tool:'generate.retry', approved:false, reason:'stopped', expiry_reason:'timeout'};
+    const reduce = fn(h.ctx, 'applyAgentEventBody');
+    h.state._applyingReplay = true;
+    reduce('n1', terminal); reduce('n1', terminal);
+    h.state._applyingReplay = false;
+    assert.equal(h.state.messages.filter(row => /已过期/.test(row.text)).length, 1);
+    h.receive(socket, {...terminal, confirm_id:'normal-609', tool:'generate.trigger', reason:'session_ended'});
+    assert.match(h.state.messages.at(-1).text, /会话已结束/);
+});
+
 test('#531 only scoped layout copy ties the card and modal to the original response', async t => {
     const h = layoutUi531(); t.after(h.clean);
     const socket = h.connect(); h.session(socket); await h.state._replayPromise;

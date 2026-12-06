@@ -26,7 +26,7 @@ function createAgentHostView() {
         pendingRerender: false, scrollState: null, inputFocus: null, nodeRefsDraft: null,
         thinking: [], timeline: null, timelineMessages: null, timelineTools: null, timelineSeq: 0,
         timelineSourceMessages: null, timelineSourceTools: null, toolGroupExpanded: {}, thoughtExpanded: {},
-        _timelineContent: null, _turnTextMessage: null, _turnSeq: 0, _turnFailed: false, _aborted: false,
+        _timelineContent: null, _turnTextMessage: null, _turnSeq: 0, _turnFailed: false, _aborted: false, _nativeTurnAborted: false,
         lastSeq: 0, _replayBuffer: [], _replayInFlight: false, _applyingReplay: false,
         historyLoaded: false, historyCursor: null, historyHasMore: false, historyLoadingOlder: false,
         historyBlocked: false, historyRetry: '', olderPageSerial: 0, _batchHistory: false,
@@ -64,6 +64,7 @@ function agentCompletionBridge() {
         getView: id => agentTuiState.get(id),
         getViews: () => Array.from(agentTuiState.entries()),
         hasNode: id => canvasState.nodes.some(node => node.id === id && isSmartAgentNode(node)),
+        nodeLabels: () => new Map(canvasState.nodes.map(node => [node.id, node.label || node.title || ''])),
         refreshView: renderAgentNode,
         append: agentAppendMessage,
         locked: state => agentCanvasWriteLocked() || agentParametersLocked(state) || !canvasState.nodes.some(node =>
@@ -1158,6 +1159,7 @@ function replayAgentEvents(nodeId, state) {
             state.historyPruned = false;
             state._nativeTextRows = state._nativeThoughtRows = null;
             state._nativeReplyReplayed = false;
+            state._nativeTurnAborted = false;
             state.historyLoaded = true;
         }
         const liveRuntime = {status: state.status, stopPending: state.stopPending, stopStatusError: state.stopStatusError,
@@ -1551,6 +1553,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             state._turnTextMessage = null;
             state._turnFailed = false;
             state._aborted = false;
+            state._nativeTurnAborted = false;
             state.lastHistoryError = null;
             if (!state._applyingReplay) {
                 state.stopStatusError = '';
@@ -1579,7 +1582,8 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             } else if (!['crashed', 'failed', 'error'].includes(state.status) || event.willRetry === true) {
                 state.status = event.willRetry === true ? 'retrying' : 'idle';
             }
-            agentCompletionBridge()?.complete(nodeId, state, event);
+            agentCompletionBridge()?.complete(nodeId, state, event, state._nativeTurnAborted === true);
+            if (event.willRetry !== true) state._nativeTurnAborted = false;
             break;
         case 'turn_start':
             finalizeAgentStreamingTurn(state);
@@ -1591,7 +1595,11 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         case 'turn_end': {
             if (!state.stopPending && !['busy', 'retrying'].includes(state.status)) state.status = 'idle';
             const msg = event.message || {};
-            if (msg.stopReason === 'aborted') state._aborted = true;
+            if (msg.stopReason === 'aborted') {
+                state._aborted = true;
+                // A local Stop click is not proof that the native turn was interrupted.
+                state._nativeTurnAborted = true;
+            }
             const content = msg.content || [];
             const text = content
                 .filter(c => c && c.type === 'text')
@@ -1772,10 +1780,11 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
         }
         case 'confirm_resolved': {
             const scopedLayout = agentIsLayoutConfirmId(event.confirm_id);
-            // A fresh history page rebuilds rows but keeps tombstones against stale pending events.
-            if (scopedLayout && state.resolvedConfirms.has(event.confirm_id)
-                && (!state._applyingReplay || state.messages.some(row => row.layoutConfirmId === event.confirm_id))) break;
             const confirmation = state.pendingConfirms.get(event.confirm_id);
+            const expired = agentConfirmTimedOut(event, confirmation);
+            // Terminal-only history pages can rebuild these outcomes, not their pending gates.
+            if ((scopedLayout || expired) && state.resolvedConfirms.has(event.confirm_id)
+                && (!state._applyingReplay || state.messages.some(row => (row.layoutConfirmId || row.expiredConfirmId) === event.confirm_id))) break;
             const batch = agentBatchSnapshot(confirmation);
             if (event.approved === true && (event.tool || confirmation?.tool) === 'generate.request_batch') {
                 agentTrackBatchRecovery(nodeId, state, event, batch);
@@ -1783,9 +1792,8 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             if ((event.tool || confirmation?.tool) === 'generate.retry') agentObserveBatchRetry(nodeId, state, event, confirmation);
             if (batch && event.reason !== 'replaced') state.batchDrafts.delete(batch.id);
             const wasPending = agentResolveConfirmation(state, event.confirm_id);
-            // The terminal layout record carries its own label when the pending record is on an older page.
-            if ((wasPending || scopedLayout) && event.reason !== 'replaced') {
-                agentAppendConfirmOutcome(state, confirmation || event, event, batch);
+            if ((wasPending || scopedLayout || expired) && event.reason !== 'replaced') {
+                agentAppendConfirmOutcome(state, confirmation || event, event, batch, expired);
             }
             agentOfferPendingConfirmModal(nodeId, state);
             break;
@@ -1815,6 +1823,8 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
                 }
                 state._turnFailed = true;
                 finalizeAgentStreamingTurn(state);
+                agentCompletionBridge()?.complete(nodeId, state, event);
+                if (event.runtime_stopped === true) state._nativeTurnAborted = false;
                 break;
             }
             // Spawn failures arrive without assistant content and must remain visible and retryable (#280).
@@ -2772,24 +2782,25 @@ function agentBatchCard(nodeId, state, confirmation, batch) {
     }).join('');
     const waiting = batch.stage === 'select';
     const title = paidItem ? '逐项生成确认' : '批量生成确认';
-    const primary = total === null ? tr(waiting ? 'smart.agentApprovalImageSpecSelect' : 'smart.agentApprovalImageSpecGenerate')
-        : waiting ? `确认所选 ${total} 张` : `生成 ${total} 张`;
+    const action = total === null ? tr(waiting ? 'smart.agentApprovalImageSpecSelect' : 'smart.agentApprovalImageSpecGenerate')
+        : trf(waiting ? 'smart.agentApprovalImageSpecSelectCount' : 'smart.agentApprovalImageSpecGenerateCount', { count: total });
     const selection = total === null ? tr('smart.agentApprovalImageSpecUnknownTotal') : `已选 ${total} 张`;
     const warnings = new Set(Array.isArray(batch.preview.warnings) ? batch.preview.warnings.map(row => row.code) : []);
     return `<section class="agent-tui-confirm agent-batch-card" data-agent-confirm="${id}">
-        <h4>${title}</h4><ul class="agent-batch-list">${rows}</ul>
+        <h4>${title}</h4><div>${escapeHtml(agentConfirmPendingCopy(confirmation))}</div><ul class="agent-batch-list">${rows}</ul>
         <div class="agent-batch-summary"><strong>${escapeHtml(selection)}</strong>${models.length ? ` · ${escapeHtml(models.join('、'))}` : ''}
         <div>备选模型：${fallbacks.length ? escapeHtml(fallbacks.join('、')) : '无'}</div>
-        ${waiting ? '<div>本步不消耗额度；所选项还需逐项确认。</div>' : '<div>批准后消耗外部生成额度。</div>'}</div>
+        <div>${escapeHtml(action)}</div>
+        <div>${escapeHtml(tr(waiting ? 'smart.agentApprovalBatchSelectImpact' : 'smart.agentApprovalBatchPaidImpact'))}</div></div>
         ${warnings.has('BUDGET_EXCEEDED') ? '<p class="agent-batch-notice">全选超出会话张数上限，请检查所选张数。</p>' : ''}
         ${warnings.has('COPY_IN_PROMPT') ? '<p class="agent-batch-notice">提示词可能包含上图文字，请在生成前核对。</p>' : ''}
         ${warnings.has('REFS_MANY') ? '<p class="agent-batch-notice">有项目使用较多参考图，请在生成前核对。</p>' : ''}
         ${draft.error ? `<p class="agent-batch-notice" role="alert">${escapeHtml(draft.error)}</p>` : ''}
         ${draft.stale ? '<p class="agent-batch-notice" role="status">此次确认已失效，请等待新卡或重新预检。</p>' : ''}
         <div class="agent-tui-confirm-buttons">
-            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${id}"${locked || !selected.length ? ' disabled' : ''}>${escapeHtml(primary)}</button>
+            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-approve" data-agent-confirm-approve="${id}"${locked || !selected.length ? ' disabled' : ''}>${escapeHtml(tr('smart.agentApprovalApprove'))}</button>
             ${paidItem ? '' : `<button type="button" class="agent-tui-confirm-btn" data-agent-batch-edit${disabled}>改一下</button>`}
-            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-reject" data-agent-confirm-reject="${id}"${disabled}>取消</button>
+            <button type="button" class="agent-tui-confirm-btn agent-tui-confirm-reject" data-agent-confirm-reject="${id}"${disabled}>${escapeHtml(tr('smart.agentApprovalReject'))}</button>
         </div></section>`;
 }
 
@@ -3189,9 +3200,61 @@ function agentIsLayoutConfirmId(id) {
     return typeof id === 'string' && id.startsWith('layout-confirm-');
 }
 
+const AGENT_TIMED_CONFIRM_TOOLS = new Set(['media.export', 'generate.retry']);
+const agentApprovalClocks = new Map();
+let agentApprovalClockTimer = null;
+
+function agentConfirmDeadline(confirmation) {
+    const value = confirmation.expires_at_ms;
+    return !agentIsLayoutConfirmId(confirmation.confirm_id) && AGENT_TIMED_CONFIRM_TOOLS.has(confirmation.tool)
+        && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function agentConfirmTimedOut(event, confirmation) {
+    return event.approved === false && event.expiry_reason === 'timeout'
+        && typeof event.confirm_id === 'string' && Boolean(event.confirm_id)
+        && !agentIsLayoutConfirmId(event.confirm_id) && AGENT_TIMED_CONFIRM_TOOLS.has(confirmation?.tool || event.tool);
+}
+
+function agentCountdownCopy(deadline, now = Date.now()) {
+    const seconds = Math.ceil((deadline - now) / 1000);
+    // A local clock can reach zero before the server resolves the gate. It cannot resolve it.
+    if (seconds <= 0) return tr('smart.agentApprovalAwaitingOutcome');
+    return trf('smart.agentApprovalTimeRemaining', { time: `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` });
+}
+
 function agentConfirmPendingCopy(confirmation) {
-    if (confirmation.tool === 'media.export') return tr('smart.agentApprovalExportPending');
-    return tr(agentIsLayoutConfirmId(confirmation.confirm_id) ? 'smart.agentApprovalLayoutPending' : 'smart.agentApprovalNoDeadline');
+    if (agentIsLayoutConfirmId(confirmation.confirm_id)) return tr('smart.agentApprovalLayoutPending');
+    const deadline = agentConfirmDeadline(confirmation);
+    return deadline ? agentCountdownCopy(deadline) : tr('smart.agentApprovalNoDeadline');
+}
+
+function agentTrackConfirmCountdown(element, confirmation, current) {
+    const deadline = agentConfirmDeadline(confirmation);
+    if (!element || !deadline) return;
+    const update = now => {
+        if (!element.isConnected || !current()) return false;
+        const next = agentCountdownCopy(deadline, now);
+        if (element.textContent !== next) element.textContent = next;
+        return now < deadline;
+    };
+    if (!update(Date.now())) return;
+    agentApprovalClocks.set(element, update);
+    if (agentApprovalClockTimer !== null) return;
+    const tick = () => {
+        const now = Date.now();
+        for (const [el, run] of agentApprovalClocks) if (!run(now)) agentApprovalClocks.delete(el);
+        agentApprovalClockTimer = agentApprovalClocks.size ? setTimeout(tick, 1000) : null;
+    };
+    agentApprovalClockTimer = setTimeout(tick, 1000);
+}
+
+function agentBindConfirmCountdowns(root, state) {
+    root.querySelectorAll('[data-agent-approval-countdown]').forEach(element => {
+        const id = element.getAttribute('data-agent-approval-countdown');
+        const pending = state.pendingConfirms.get(id);
+        if (pending) agentTrackConfirmCountdown(element, pending, () => state.pendingConfirms.get(id) === pending);
+    });
 }
 
 const AGENT_EXPORT_SKIP_REASONS = new Map([
@@ -3250,16 +3313,24 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
         ...(preview.names.length ? [tr('smart.agentApprovalExportExamples'), ...preview.names] : []),
         preview.skippedCount, ...preview.skips] : [];
     const imageSpecs = agentOrdinaryImageSpecLines(confirmation);
+    const timed = agentConfirmDeadline(confirmation) !== null;
+    const presence = agentConfirmPendingCopy(confirmation);
+    const exportImpact = confirmation.tool === 'media.export' ? tr('smart.agentApprovalExportImpact') : '';
     const decision = window.ffDialog.askDecision({
         // Live approval rendering can replace the focused composer while the dialog is open.
         restoreFocus: inputWasFocused ? () => owned() ? agentNodeRefsInput(nodeId) : null : undefined,
         title: tr('smart.agentApprovalTitle'),
-        message: [agentConfirmLabel(confirmation), confirmation.message, ...previewLines, ...imageSpecs, agentConfirmPendingCopy(confirmation)].filter(Boolean).join('\n'),
+        message: [agentConfirmLabel(confirmation), confirmation.message, ...previewLines, ...imageSpecs, exportImpact, timed ? '' : presence].filter(Boolean).join('\n'),
+        statusText: timed ? presence : undefined,
         scrollMessage: imageSpecs.length > 0 || ['plan.apply', 'generate.request_batch', 'generate.retry', 'media.export'].includes(confirmation.tool),
         confirmText: tr('smart.agentApprovalApprove'), cancelText: tr('smart.agentApprovalReject'), danger: true,
     });
     const backdrop = document.body?.children[document.body.children.length - 1];
-    if (backdrop?.className === 'ff-dialog-backdrop') owner.backdrop = backdrop;
+    if (backdrop?.className === 'ff-dialog-backdrop') {
+        owner.backdrop = backdrop;
+        if (timed) agentTrackConfirmCountdown(backdrop.querySelector('[data-ff-dialog-status]'), confirmation,
+            () => state.confirmModalOwner === owner && state.pendingConfirms.get(owner.id) === confirmation);
+    }
     decision.then(value => {
         if (state.confirmModalOwner !== owner) return;
         state.confirmModalOwner = null;
@@ -3374,19 +3445,20 @@ const AGENT_LAYOUT_APPROVAL_END = Object.freeze({
     turn_ended: 'smart.agentApprovalTurnEnded', canvas_changed: 'smart.agentApprovalCanvasChanged',
 });
 
-function agentAppendConfirmOutcome(state, confirmation, event, batch) {
+function agentAppendConfirmOutcome(state, confirmation, event, batch, expired = false) {
     const approvedKey = batch?.stage === 'select' ? 'smart.agentApprovalSelected' : 'smart.agentApprovalApproved';
     const reason = typeof event.reason === 'string' ? event.reason : '';
     const scopedLayout = agentIsLayoutConfirmId(confirmation.confirm_id);
     const reasons = scopedLayout && Object.hasOwn(AGENT_LAYOUT_APPROVAL_END, reason)
         ? AGENT_LAYOUT_APPROVAL_END : AGENT_APPROVAL_END;
     const known = Object.hasOwn(reasons, reason);
-    const key = event.approved === true ? approvedKey : known ? reasons[reason]
+    const key = event.approved === true ? approvedKey : expired ? 'smart.agentApprovalExpired' : known ? reasons[reason]
         : !reason && event.approved === false ? 'smart.agentApprovalRejected' : 'smart.agentApprovalEnded';
     const label = agentConfirmLabel(confirmation, { expiredLayout: key === AGENT_LAYOUT_APPROVAL_END.turn_ended });
     agentAppendMessage(state, { role: 'system', text: [tr(key), label].filter(Boolean).join(' · '),
-        confirmReason: event.approved !== true && !known ? reason : '',
-        ...(scopedLayout ? { layoutConfirmId: event.confirm_id } : {}) });
+        confirmReason: event.approved !== true && !known && !expired ? reason : '',
+        ...(scopedLayout ? { layoutConfirmId: event.confirm_id } : {}),
+        ...(expired ? { expiredConfirmId: event.confirm_id } : {}) });
 }
 
 function sendAgentConfirm(nodeId, projectId, approved, expected) {
@@ -3583,8 +3655,10 @@ function agentApprovalBadge(nodeId) {
 
 function agentPendingConfirmationHtml(nodeId, state, c, readonly) {
     const batch = agentBatchSnapshot(c);
+    const timer = agentConfirmDeadline(c) ? ` data-agent-approval-countdown="${escapeAttr(c.confirm_id)}" role="timer"` : '';
     const label = `<div class="agent-approval-label"><strong>${escapeHtml(agentConfirmLabel(c))}</strong>
-        <span>${escapeHtml(agentConfirmPendingCopy(c))}</span></div>`;
+        <span${timer}>${escapeHtml(agentConfirmPendingCopy(c))}</span>
+        ${c.tool === 'media.export' ? `<span>${escapeHtml(tr('smart.agentApprovalExportImpact'))}</span>` : ''}</div>`;
     const body = batch ? agentBatchCard(nodeId, state, c, batch)
         : agentHasPreparedBatch(c) ? '<div class="agent-tui-confirm" role="status">缺少有效的批量预检快照，请重新预检。</div>'
             : agentOrdinaryConfirmationHtml(nodeId, c, readonly);
@@ -5259,6 +5333,7 @@ function bindAgentNodeControls(el, node){
     });
 
     bindAgentScroll(el, initialState);
+    agentBindConfirmCountdowns(el, initialState);
     agentCompletionBridge()?.bind(el, nodeId, initialState);
 }
 
