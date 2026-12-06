@@ -2445,6 +2445,14 @@ class _AgentImageLifecycle:
             return self.reconcile_projection(opened, durable), durable
 
         opened, durable = await run_blocking_to_completion(reconcile)
+        if cancelled and durable and durable['status'] == 'cancelled':
+            with CANVAS_TASK_LOCK:
+                live = CANVAS_TASKS.get(self.task_id) or {}
+                receipt = live.get('image_poll') if live.pop('explicit_h3_cancel', False) else None
+            if receipt:
+                from app.routers.api_project_library import cancel_bound_h3_image_requests
+                provider_id = durable['provider_id'] or (durable.get('route') or {}).get('provider_id')
+                await cancel_bound_h3_image_requests(self.project_id, provider_id, receipt)
         if self.context:
             if not await _generation_finish(self.store, self.project_id, self.task_id, self.guarded, self.event):
                 raise _JournalUnsettled('Generation journal not settled')
@@ -2606,6 +2614,10 @@ async def cancel_shared_agent_image_task(project_id, task_id):
             return {'task_id': task_id, 'status': 'cancelled', 'result': task.get('result')}
         if task['status'] not in {'queued', 'running'} or future is None:
             raise HTTPException(status_code=409, detail='任务已结束，无法取消')
+        if any(slot.get('soon_h3') for slot in (task.get('image_poll') or {}).get('slots', {}).values()):
+            if task.get('explicit_h3_cancel'):
+                raise HTTPException(status_code=409, detail='任务已在取消中')
+            task['explicit_h3_cancel'] = True
         future.cancel()
     # The supervisor owns the terminal CAS; a cancelled HTTP waiter must not interrupt it.
     while future is not None:

@@ -1,0 +1,156 @@
+"""The verified Soon H3 Fal contract, separate from legacy Fal and native MiniMax."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from fractions import Fraction
+from math import ceil
+
+import httpx
+from fastapi import HTTPException
+
+from app.core import clamp_size_to_spec, effective_image_request_mode, effective_protocol, extract_images, parse_size_pair
+
+from .generation_failures import UpstreamImageFailure, has_image_acceptance_evidence, redact_failure_detail
+
+ORIGIN = 'https://api.soonstudio.ai'
+QUEUE = '/fal/minimax/h3-image'
+ENDPOINTS = {'minimax/h3-image/text-to-image', 'minimax/h3-image/edit'}
+LIMITS = {'min_edge': 468, 'max_edge': 7745, 'min_pixels': 655360, 'max_pixels': 20000000,
+          'max_ratio': 3, 'size_multiple': 1}
+REFERENCE_LIMIT = 16
+
+
+def matches(provider, model):
+    if str(model or '').strip().casefold() != 'minimax-h3-image':
+        return False
+    try:
+        url = httpx.URL(str(provider.get('base_url') or '').strip().rstrip('/'))
+    except httpx.InvalidURL:
+        return False
+    return (url.scheme == 'https' and url.host == 'api.soonstudio.ai' and url.port is None
+            and url.raw_path in (b'/', b'/v1') and not (url.userinfo or url.fragment)
+            and not any(str(provider.get(key) or '').strip() for key in ('image_generation_endpoint', 'image_edit_endpoint'))
+            and effective_protocol(provider, model) == 'openai'
+            and effective_image_request_mode(provider, model) == 'openai')
+
+
+def image_size(size, parameters):
+    def invalid():
+        return HTTPException(status_code=400, detail='Soon H3 输出要求每边 468–7745 像素、总面积 655360–20000000 像素、宽高比 1:3–3:1。')
+
+    width, height = parameters.get('width'), parameters.get('height')
+    size = str(size or '').strip()
+    ratio = str(parameters.get('aspect_ratio') or '').strip().lower()
+    parts = re.fullmatch(r'([0-9]{1,9})\s*:\s*([0-9]{1,9})', ratio)
+    target = Fraction(1)
+    if ratio not in ('', 'auto'):
+        if not parts or not all(map(int, parts.groups())):
+            raise invalid()
+        target = Fraction(*map(int, parts.groups()))
+        if not Fraction(1, 3) <= target <= 3:
+            raise invalid()
+    if size and size.lower() != 'auto':
+        pair = parse_size_pair(size)
+        if not all(pair) or any(value is not None and value != parsed
+                                for value, parsed in zip((width, height), pair)):
+            raise invalid()
+        width, height = pair
+    if width is None and height is None:
+        edge = {'1k': 1024, '2k': 2048, '4k': 4096}.get(str(parameters.get('resolution') or '').lower(), 1024)
+        width, height = ((edge, ceil(edge / target)) if target >= 1 else (ceil(edge * target), edge))
+    if (not isinstance(width, int) or not isinstance(height, int) or min(width, height) <= 0
+            or max(width, height) > 3 * min(width, height)):
+        raise invalid()
+    # Keep exact valid dimensions; the output bounds, not a 16-pixel grid, govern Fal snapping.
+    if not (468 <= min(width, height) and max(width, height) <= 7745 and 655360 <= width * height <= 20000000):
+        width, height = parse_size_pair(clamp_size_to_spec(f'{width}x{height}', LIMITS))
+    if not (468 <= min(width, height) and max(width, height) <= 7745
+            and 655360 <= width * height <= 20000000 and max(width, height) <= 3 * min(width, height)):
+        raise invalid()
+    return {'width': width, 'height': height}
+
+
+def request_url(value, request_id, action):
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
+        return ''
+    try:
+        url = httpx.URL(value)
+    except httpx.InvalidURL:
+        return ''
+    if url.host != 'api.soonstudio.ai' or url.userinfo or url.fragment:
+        return ''
+    if url.scheme == 'http' and url.port in (None, 443):
+        url = url.copy_with(scheme='https', port=None)
+    if url.scheme != 'https' or url.port is not None:
+        return ''
+    suffix = '/' + action if action in ('status', 'cancel') else ''
+    # Only the original task's queue resource can receive credentials or a cancellation.
+    path = url.raw_path.partition(b'?')[0]
+    if not any(path == f'{QUEUE}{endpoint}/requests/{request_id}{suffix}'.encode()
+               for endpoint in ('', '/text-to-image', '/edit')):
+        return ''
+    return str(url)
+
+
+def wire_fields(size, parameters):
+    output_format = str(parameters.get('output_format') or 'png').lower()
+    if output_format == 'jpg':
+        output_format = 'jpeg'
+    if output_format not in {'png', 'jpeg', 'webp'}:
+        raise HTTPException(status_code=400, detail='Soon H3 仅支持 PNG、JPEG、WebP 输出。')
+    return {'image_size': image_size(size, parameters), 'output_format': output_format}
+
+
+def receipt_digest(fal):
+    return hashlib.sha256(json.dumps(fal, sort_keys=True).encode()).hexdigest()
+
+
+def receipt_urls(submitted, request_id):
+    return {action: request_url(value, request_id, action) for action, value in (
+        ('status', submitted.get('status_url')),
+        ('result', submitted.get('response_url') or submitted.get('result_url')),
+        ('cancel', submitted.get('cancel_url')),
+    )}
+
+
+def result_payload(payload, request_id):
+    images = payload.get('images') if isinstance(payload, dict) else None
+    # Ignore URLs elsewhere in the payload, such as echoed reference inputs or diagnostic links.
+    outputs = {'images': images, 'request_id': request_id}
+    return outputs if isinstance(images, list) and extract_images(outputs) else None
+
+
+def h3_rejection(response, *, sensitive=(), stage, confirmed=False):
+    """Render structured messages only; Fal validation details can echo input and signed URLs."""
+    # Auth, lookup, and admission errors do not prove that an accepted job failed.
+    if confirmed and response.status_code not in (400, 413, 415, 422):
+        return None
+    if not 400 <= response.status_code < 500 or response.status_code in (408, 425, 429):
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or (not confirmed and has_image_acceptance_evidence(body)):
+        return None
+    detail = body.get('detail')
+    fields = {'image_size', 'width', 'height', 'prompt', 'image_urls', 'output_format', 'sync_mode', 'num_images'}
+    messages = []
+    for item in detail[:4] if isinstance(detail, list) else [detail]:
+        msg = item.get('msg') if isinstance(item, dict) else item
+        if not isinstance(msg, str) or not msg.strip():
+            continue
+        loc = item.get('loc') if isinstance(item, dict) else None
+        name = '.'.join(part for part in loc if isinstance(part, str) and part in fields) if isinstance(loc, list) else ''
+        messages.append((f'{name}: ' if name else '') + redact_failure_detail(msg, sensitive=sensitive))
+    if not messages:
+        return None
+    error = UpstreamImageFailure(
+        f'Soon H3 Fal {stage}失败（HTTP {response.status_code}）：' + '；'.join(messages),
+        status=response.status_code, code='invalid_params', sensitive=sensitive,
+    )
+    error.provider_confirmed_failure = confirmed
+    error.submission_unknown = False
+    return error

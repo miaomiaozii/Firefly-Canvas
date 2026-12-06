@@ -13,6 +13,12 @@ from app.services.providers import _soon_url_auto_provider
 def agent_image_wire_fields(provider, model, size, quality, image_parameters, *, has_images=False, has_masks=False) -> dict | None:
     if not provider:
         return None
+    if str(model or '').strip().casefold() == 'minimax-h3-image':
+        from app.services import soon_h3_fal as h3
+        if h3.matches(provider, model):
+            fields = h3.wire_fields(size, image_parameters or {})
+            dimensions = fields['image_size']
+            return {'size': f"{dimensions['width']}x{dimensions['height']}", 'output_format': fields['output_format']}
     provider = _soon_url_auto_provider(provider, model)
     if provider.get('id') == 'modelscope':
         width, height = parse_size_pair(size)

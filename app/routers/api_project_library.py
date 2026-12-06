@@ -809,11 +809,9 @@ def _image_poll_route_digest(provider, task_id, model):
     return hashlib.sha256(image_task_url_for_provider(provider, task_id, model=model).encode()).hexdigest()
 
 
-async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt, *, manual=False):
+async def _bound_image_poll_profile(project_id, provider_id, history_id, index, receipt):
     model = receipt['model']
     task_id = receipt['task_id']
-    if not manual and receipt['deadline'] <= time.time():
-        raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
     try:
         provider = _app_main.get_api_provider_exact(provider_id)
     except HTTPException as exc:
@@ -837,23 +835,71 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
         if not isinstance(fal, dict) or any(not isinstance(fal.get(key), str)
                                             for key in ('endpoint', 'prefix', 'status', 'result')):
             raise _ImageOutcomeUnknown('原查询地址已不可用。' + _IMAGE_UNKNOWN)
-        spec = _image_generation.fal_request_spec(provider, model)
-        if (
-            _image_generation.effective_image_request_mode(provider, model) != 'fal'
-            or (spec['endpoint'] or model) != fal['endpoint']
-            or spec['path_prefix'] != fal['prefix']
-            or not all(_image_generation.fal_same_origin(provider.get('base_url'), fal[key])
-                       for key in ('status', 'result'))
-        ):
-            raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
+        if receipt.get('soon_h3'):
+            from app.services import soon_h3_fal as h3
+            if (not h3.matches(provider, model) or fal['endpoint'] not in h3.ENDPOINTS or fal['prefix'] != 'fal'
+                    or receipt.get('fal_digest') != h3.receipt_digest(fal)
+                    or any(fal.get(action) and h3.request_url(fal[action], task_id, action) != fal[action]
+                           for action in ('status', 'result', 'cancel'))):
+                raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
+        else:
+            spec = _image_generation.fal_request_spec(provider, model)
+            if (
+                _image_generation.effective_image_request_mode(provider, model) != 'fal'
+                or (spec['endpoint'] or model) != fal['endpoint']
+                or spec['path_prefix'] != fal['prefix']
+                or not all(_image_generation.fal_same_origin(provider.get('base_url'), fal[key])
+                           for key in ('status', 'result'))
+            ):
+                raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
     try:
-        headers = _app_main.api_headers(provider=provider, model=fal['endpoint'] if fal is not None else model)
+        headers = _app_main.api_headers(provider=provider, model=fal['endpoint'] if fal and not receipt.get('soon_h3') else model)
     except HTTPException as exc:
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED) from exc
     if provider_identity(provider, headers, model=model) != receipt['identity']:
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
     if 'route_digest' in receipt and receipt['route_digest'] != _image_poll_route_digest(provider, task_id, model):
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
+    return provider, headers, fal
+
+
+async def cancel_bound_h3_image_requests(project_id, provider_id, receipt):
+    """Use only the already committed local cancel's bound receipt; never retry or promise a refund."""
+    indexes = [index for index, slot in (receipt.get('slots') or {}).items()
+               if slot.get('soon_h3') and slot.get('task_id')]
+    if not indexes:
+        return
+    for index in indexes:
+        slot = receipt['slots'][index]
+        if not _image_slot_unresolved(slot):
+            continue
+        try:
+            async with asyncio.timeout(5):
+                provider, headers, fal = await _bound_image_poll_profile(
+                    project_id, provider_id, receipt['history_id'], index, slot)
+                if not fal or not fal.get('cancel'):
+                    continue
+                async with _image_generation._create_image_transport_client(
+                    provider, client_factory=httpx.AsyncClient, target_url=fal['cancel'], direct=load_upstream_direct(),
+                    phase_tag='poll', max_upload_retries=0, timeout=5,
+                ) as client:
+                    await client.put(fal['cancel'], headers=headers, follow_redirects=False)
+        except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, TimeoutError):
+            logger.warning('Soon H3 原任务取消未能确认；本地取消不代表退款')
+    await _retire_private_image_polls(project_id, receipt, indexes)
+
+
+async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt, *, manual=False, before_poll=None):
+    model = receipt['model']
+    task_id = receipt['task_id']
+    if not manual and receipt['deadline'] <= time.time():
+        raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
+    provider, headers, fal = await _bound_image_poll_profile(project_id, provider_id, history_id, index, receipt)
+    soon_h3 = bool(receipt.get('soon_h3'))
+    if soon_h3:
+        from app.services import soon_h3_fal as h3
+        if not fal or not (fal['status'] and fal['result']):
+            raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
     urls = (fal['status'], fal['result']) if fal is not None else image_task_url_for_provider(provider, task_id, model=model)
     async with _image_generation._create_image_transport_client(
         provider, client_factory=httpx.AsyncClient, target_url=urls, direct=load_upstream_direct(),
@@ -867,8 +913,16 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
                 if outcome != 'completed':
                     return outcome, None
                 response = await client.get(fal['result'], headers=headers, follow_redirects=False)
+                if soon_h3 and response.status_code >= 300:
+                    error = h3.h3_rejection(response, sensitive=tuple(headers.values()), stage='结果拉取', confirmed=True)
+                    if error is not None:
+                        return 'failed', {'error': error.detail, 'provider_confirmed_failure': True}
                 response.raise_for_status()
                 raw = response.json()
+                if soon_h3:
+                    raw = h3.result_payload(raw, task_id)
+                    if raw is None:
+                        raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
             else:
                 raw = await _image_generation.fetch_image_task_payload(
                     client, task_id, provider, model=model, single_attempt=True, headers=headers)
@@ -877,7 +931,9 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
                     return outcome, None
             return 'completed', raw
         elif fal is not None:
-            raw = await _image_generation.poll_fal_image_queue(client, provider, task_id, fal, headers)
+            raw = await _image_generation.poll_fal_image_queue(
+                client, provider, task_id, fal, headers,
+                **({'soon_h3': True, 'sensitive': tuple(headers.values()), 'before_poll': before_poll} if soon_h3 else {}))
         else:
             raw = await wait_for_image_task(client, task_id, provider, model=model, headers=headers)
     return extract_image(raw), raw
@@ -906,7 +962,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     metadata = hooks.metadata if hooks else {}
     classify = hooks and hooks.failure_policy
     batch_item = bool(classify and metadata.get('retry_batch_id'))
-    agent_poll = batch_item and bool(metadata.get('op_id') and metadata.get('source_node_id'))
+    h3_route = False
+    if str(route.model or '').strip().casefold() == 'minimax-h3-image':
+        from app.services import soon_h3_fal as h3
+        selected = (getattr(hooks, 'approved_provider', None) if hooks else None) or get_api_provider(route.provider_id)
+        h3_route = bool(selected and h3.matches(selected, route.model))
+        if restart:
+            h3_route = h3_route or any(slot.get('soon_h3') for slot in restart['receipt']['slots'].values())
+    agent_poll = (batch_item or h3_route) and bool(metadata.get('op_id') and metadata.get('source_node_id'))
     provider_errors = {}
     received_output = False
     retry_missing_count = 0
@@ -995,7 +1058,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise
                     if attempt:
                         logger.warning('[gen-task %s] provider receipt persistence unavailable', task_id[:8])
-                        if agent_poll or slot.get('soon_reference_edit'):
+                        if agent_poll or slot.get('soon_reference_edit') or slot.get('soon_h3'):
                             raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
             raise_if_project_image_task_cancelled(task_id)
     with CANVAS_TASK_LOCK:
@@ -1056,7 +1119,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 accepted_token = AGENT_IMAGE_ACCEPTED.set(False)
                 slot = receipt['slots'].get(str(candidate_index), {})
 
-                async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None, soon_reference_edit=False):
+                async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None,
+                                     soon_reference_edit=False, soon_h3=False):
                     # Persist before the first GET, including when it never returns.
                     if fal is not None:
                         poll_timeout = _image_generation.RESPONSES_POLL_MAX_SECONDS
@@ -1072,10 +1136,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         'deadline': min(deadline, time.time() + poll_timeout),
                         # A no-reference or legacy job can share this model but use a different auth profile.
                         **({'soon_reference_edit': True} if soon_reference_edit else {}),
+                        **({'soon_h3': True, 'fal_digest': h3.receipt_digest(fal)} if soon_h3 else {}),
                         **({'fal': True} if fal is not None else
                            {'route_digest': _image_poll_route_digest(provider, upstream_id, model)}
                            if agent_poll or soon_reference_edit else {}),
                     }, fal=fal, observed=True)
+                    if soon_h3:
+                        return lambda: raise_if_project_image_task_cancelled(task_id)
 
                 receipt_token = IMAGE_POLL_RECEIPT.set(checkpoint if not restart and (not hooks or agent_poll) else None)
                 try:
@@ -1091,7 +1158,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             raise ProjectStoreError('服务重启前未提交这张图片')
                         async with asyncio.timeout(max(0.0, slot['deadline'] - time.time())):
                             image_data, raw = await _reopen_image_poll(
-                                project_id, route.provider_id, receipt['history_id'], candidate_index, slot)
+                                project_id, route.provider_id, receipt['history_id'], candidate_index, slot,
+                                **({'before_poll': lambda: raise_if_project_image_task_cancelled(task_id)}
+                                   if slot.get('soon_h3') else {}))
                         if isinstance(raw, dict):
                             raw = {**raw, 'task_id': slot['task_id']}
                     else:
@@ -1135,6 +1204,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         no_replay=AGENT_IMAGE_ACCEPTED.get() or bool(getattr(exc, 'upstream_task_id', '')),
                         sensitive=hooks.failure_secrets(executed_prompt) if classify else (executed_prompt, payload.prompt),
                         agent_batch=bool(classify))
+                    if h3_route and getattr(exc, 'provider_confirmed_failure', False):
+                        policy = provider_errors[exc]
+                        policy.update(replay_safe=False, automatic_retry=False)
+                        policy['failure'] = {**policy['failure'], 'message': browser_failure_description(exc)[1]}
                     raise exc
                 finally:
                     IMAGE_POLL_RECEIPT.reset(receipt_token)
@@ -1497,6 +1570,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if isinstance(cause, ImageSubmitNotSent) and not unknown:
             public_failure = describe_failure(cause, route.provider_id)
             failure_record.update(failure=public_failure['failure'], details=public_failure['details'])
+        if h3_route and not unknown and getattr(cause, 'provider_confirmed_failure', False):
+            failure_record['provider_confirmed_failure'] = True
         store_reference_reports(failure_record)
         if unresolved:
             failure_record['image_poll'] = {**receipt, 'slots': {**_image_slot_outcomes(receipt['slots']), **unresolved}}
@@ -1958,6 +2033,8 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
     """
     if task_id.startswith('agent_img_'):
         return None  # Late retrieval cannot safely adopt an already-undone operation.
+    if task.get('provider_confirmed_failure'):
+        return None
     if task.get('bound_image_poll') or task.get('submission_unknown'):
         # A bound request can only be queried explicitly, using its own account and task ID.
         return await _recover_bound_image_once(project_id, task_id, task) if recover == 1 else None
@@ -2174,7 +2251,10 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                         outcome, raw = await _reopen_image_poll(
                             project_id, task['provider_id'], history_id, index, slot, manual=True)
                         if outcome == 'failed':
-                            slots[index] = {'failure': '服务商明确返回任务失败。'}
+                            slots[index] = {'failure': ((raw or {}).get('error') if slot.get('soon_h3') else '')
+                                                        or '服务商明确返回任务失败。'}
+                            if slot.get('soon_h3'):
+                                slots[index]['provider_confirmed_failure'] = True
                         elif outcome == 'completed':
                             for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
                                 expected.add(ordinal)
@@ -2202,6 +2282,9 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
         succeeded = not outstanding and written == total
         error = (_IMAGE_UNKNOWN if outstanding else '' if succeeded
                  else f'图片未全部写回画布（{written}/{total} 已写回画布）')
+        h3_failures = [slot['failure'] for slot in slots.values() if slot.get('provider_confirmed_failure')]
+        if h3_failures and not outstanding:
+            error = _image_failure_summary([('服务商生成失败', detail) for detail in h3_failures], written, total)
         outputs = _history_output_entries(retained, 'image')
         record = {**prior, **receipt['agent_owner'], 'id': history_id, 'task_id': task_id,
                   'result_node_id': task['result_node_id'], 'type': 'online-image',
@@ -2215,6 +2298,7 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                   'submission_unknown': bool(outstanding), 'bound_image_poll': bool(outstanding),
                   'failure': {'code': 'IMAGE_SUBMISSION_UNKNOWN' if outstanding else 'GENERATION_FAILED',
                               'message': error} if error else None,
+                  **({'provider_confirmed_failure': True} if h3_failures and not outstanding else {}),
                   'partial_generation': bool(error and (outputs or prior.get('outputs'))),
                   'replay_safe': False, 'automatic_retry': False,
                   'image_poll': {**receipt, 'slots': {**_image_slot_outcomes(slots), **outstanding}} if outstanding else None}
@@ -2322,8 +2406,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 outcomes[index] = {'settled': True}
         diagnostics = {}
         changed = False
-        confirmed_error = '服务商明确返回任务失败。'
         for index, slot in bound:
+            confirmed_error = '服务商明确返回任务失败。'
             try:
                 outcome, raw = await _reopen_image_poll(
                     project_id, snapshot.get('provider_id') or (snapshot.get('route') or {}).get('provider_id'),
@@ -2331,6 +2415,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 if outcome not in {'completed', 'failed'}:
                     diagnostics.setdefault(outcome, '服务商仍在生成。' if outcome == 'running' else _IMAGE_UNKNOWN)
                     continue
+                if slot.get('soon_h3') and outcome == 'failed':
+                    confirmed_error = (raw or {}).get('error') or confirmed_error
                 recovered = []
                 if outcome == 'completed':
                     if not isinstance(raw, dict):
@@ -2361,7 +2447,10 @@ async def _recover_bound_image_once(project_id, task_id, task):
                           'upstream_task_id': next((item['task_id'] for item in outstanding.values()
                                                     if item.get('task_id')), slot['task_id']),
                           'status': 'succeeded' if succeeded else 'failed',
-                          'submission_unknown': bool(outstanding), 'bound_image_poll': not succeeded,
+                          'submission_unknown': bool(outstanding),
+                          'bound_image_poll': not succeeded,
+                          **({'provider_confirmed_failure': True}
+                             if slot.get('soon_h3') and outcome == 'failed' and not outstanding else {}),
                           'recovered': bool(recovered) or prior.get('recovered', False),
                           'error': error,
                           'image_poll': {**receipt, 'slots': {**updated_outcomes, **outstanding}} if outstanding else None,
@@ -2439,6 +2528,10 @@ async def _recover_project_image_result_link(queue, item):
     model = queue.get('model') or original.get('actual_model') or (original.get('route') or {}).get('model') or original.get('model')
     if not isinstance(model, str) or not model.strip():
         raise ResultLinkExpired(EXPIRED)
+    if model.strip().casefold() == 'minimax-h3-image':
+        from app.services import soon_h3_fal as h3
+        if h3.matches(provider, model):
+            raise ResultLinkExpired(EXPIRED)  # The generic endpoint is not this Fal task's result address.
     headers = _app_main.api_headers(provider=provider, model=model)
     if queue.get('model_identity') and provider_identity(provider, headers, model=model) != queue['model_identity']:
         raise ResultLinkExpired(EXPIRED)
@@ -2798,6 +2891,9 @@ async def cancel_project_image_task(project_id: str, task_id: str, request: Requ
             return {'task_id': task_id, 'status': 'cancelled'}
         if current.get('status') not in {'queued', 'running'}:
             raise HTTPException(status_code=409, detail='任务已结束，无法取消')
+        if current.get('cancel_requested') and any(
+                slot.get('soon_h3') for slot in (current.get('image_poll') or {}).get('slots', {}).values()):
+            raise HTTPException(status_code=409, detail='任务已在取消中')
         current['cancel_requested'] = True
         task = copy.deepcopy(current)
 
@@ -2929,9 +3025,15 @@ async def cancel_project_image_task(project_id: str, task_id: str, request: Requ
             current.pop('cancel_requested', None)
             current.pop('image_poll', None)
         future = PROJECT_IMAGE_GENERATION_FUTURES.get(str(task_id))
-    await _retire_private_image_polls(project_id, receipt, slots)
+    h3_slots = {index for index, slot in slots.items() if slot.get('soon_h3')}
+    if h3_slots:
+        if future is not None:
+            future.cancel()
+        await asyncio.shield(cancel_bound_h3_image_requests(
+            project_id, route.get('provider_id') or task.get('provider_id'), receipt))
+    await _retire_private_image_polls(project_id, receipt, set(slots) - h3_slots)
     update_project_image_task_progress(task_id, 'cancelled')
-    if future is not None:
+    if not h3_slots and future is not None:
         future.cancel()
     try:
         await cleanup_project_generation_orphans(project_id)
