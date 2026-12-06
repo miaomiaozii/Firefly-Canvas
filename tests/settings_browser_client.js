@@ -116,6 +116,9 @@
         addProvider.click();
         const added = await waitFor(() => frameDoc.querySelectorAll('#providerList .provider-card').length === providerCount + 1);
         frameDoc.querySelector('#providerList .provider-card:last-child .remove-provider')?.click();
+        const removeConfirm = await waitFor(() => setting('#settingsConfirmDialog')?.open);
+        assertion('provider removal requires a confirmed dialog', removeConfirm, setting('#settingsConfirmMessage')?.textContent);
+        setting('#settingsConfirmDialog [value="confirm"]')?.click();
         const removed = await waitFor(() => frameDoc.querySelectorAll('#providerList .provider-card').length === providerCount);
         assertion('provider add and remove controls keep the registry editable', added && removed, frameDoc.querySelectorAll('#providerList .provider-card').length);
         setting('#saveProviders')?.click();
@@ -139,6 +142,9 @@
         assertion('non-empty project library switch requires explicit confirmation', blockedSwitch && /confirm|确认/i.test(setting('#pageStatus')?.textContent || ''), setting('#pageStatus')?.textContent || '');
         moveExisting.checked = true;
         libraryForm.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true}));
+        const switchConfirm = await waitFor(() => setting('#settingsConfirmDialog')?.open);
+        assertion('project-library migration also requires a confirmed dialog', switchConfirm, setting('#settingsConfirmMessage')?.textContent);
+        setting('#settingsConfirmDialog [value="confirm"]')?.click();
         const switched = await waitFor(() => setting('#pageStatus')?.dataset.kind === 'success' && (setting('#librarySummary')?.textContent || '').includes(switchPath), 20000);
         const afterSwitch = await fetchSettings();
         assertion('confirmed project library migration completes and updates the summary', switched && afterSwitch.project_library?.path === switchPath, {

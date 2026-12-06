@@ -56,7 +56,7 @@
       <section id="preferencesPanel" class="settings-section" data-settings-panel aria-labelledby="preferencesTitle">
         <div class="section-heading">
           <h2 id="preferencesTitle" tabindex="-1" data-i18n="globalSettings.preferences">外观与保存</h2>
-          <button id="savePreferences" class="primary-button" type="button" data-i18n="globalSettings.savePreferences">保存偏好</button>
+          <button id="savePreferences" class="primary-button" type="button" disabled data-i18n="globalSettings.savePreferences">保存偏好</button>
         </div>
         <p class="section-note subtitle" data-i18n="globalSettings.subtitle">跨项目共享的在线服务、项目库与应用偏好。</p>
         <div class="settings-card preference-list">
@@ -71,7 +71,7 @@
           <h2 id="providersTitle" tabindex="-1" data-i18n="globalSettings.providers">在线服务商与模型</h2>
           <div class="heading-actions">
             <button id="addProvider" class="quiet-button" type="button" data-i18n="globalSettings.addProvider">添加服务商</button>
-            <button id="saveProviders" class="primary-button" type="button" data-i18n="globalSettings.saveProviders">保存服务商</button>
+            <button id="saveProviders" class="primary-button" type="button" disabled data-i18n="globalSettings.saveProviders">保存服务商</button>
           </div>
         </div>
         <p class="section-note" data-i18n="globalSettings.keyNote">Key 写入本机全局 API/.env；页面只显示脱敏尾号，留空不会覆盖已有 Key。</p>
@@ -192,6 +192,16 @@
       </section>
     </main>
   </div>
+  <dialog id="settingsConfirmDialog" class="settings-confirm" aria-labelledby="settingsConfirmTitle" aria-describedby="settingsConfirmMessage">
+    <form method="dialog">
+      <h2 id="settingsConfirmTitle"></h2>
+      <p id="settingsConfirmMessage"></p>
+      <div class="settings-confirm-actions">
+        <button class="quiet-button" value="cancel" autofocus data-i18n="common.cancel">取消</button>
+        <button class="danger-button" value="confirm" data-i18n="common.confirm">确定</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/static/js/chat-dock-client.js?v=20261206.060600"></script>
   <script src="/static/js/global-settings.js?v=20261206.060600"></script>
 </body>

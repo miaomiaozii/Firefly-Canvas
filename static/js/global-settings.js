@@ -19,6 +19,7 @@
     // #602: a live theme change updates the displayed value, not an unsaved selection.
     if(themeSelect.value === appliedTheme) themeSelect.value = theme;
     appliedTheme = theme;
+    updateWriteControls();
   });
   const upstreamDirect = document.getElementById('upstreamDirect');
   const addProvider = document.getElementById('addProvider');
@@ -35,6 +36,8 @@
   let providerRevision = null;
   let providerDraftCount = 0;
   let providerBaseline = '';
+  let providerPayloadBaseline = '';
+  let allowSettingsNavigation = false;
   let lockSettings = false;
   let lockedControls = [];
   let loading = false;
@@ -268,8 +271,24 @@
       console.warn('[global-settings] 通知画布失败（opener 通道）', error);
     }
   }
+  const settingsConfirmDialog = document.getElementById('settingsConfirmDialog');
+  let settingsConfirmationPending = false;
+
+  function confirmSettingsAction(title, message){
+    if(settingsConfirmationPending) return Promise.resolve(false);
+    settingsConfirmationPending = true;
+    document.getElementById('settingsConfirmTitle').textContent = tr(title);
+    document.getElementById('settingsConfirmMessage').textContent = tr(message);
+    settingsConfirmDialog.returnValue = '';
+    settingsConfirmDialog.showModal();
+    return new Promise(resolve => settingsConfirmDialog.addEventListener('close', () => {
+      settingsConfirmationPending = false;
+      resolve(settingsConfirmDialog.returnValue === 'confirm');
+    }, {once:true}));
+  }
+
   function waitForCanvasReadyForLibrarySwitch(){
-    if(!embedded || !window.parent || window.parent === window) return Promise.resolve(true);
+    if(!embedded || !window.parent || window.parent === window) return Promise.resolve('ready');
     const requestId = `settings-library-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     return new Promise(resolve => {
       let settled = false;
@@ -283,13 +302,18 @@
       const onMessage = event => {
         if(event.origin !== window.location.origin || event.source !== window.parent) return;
         if(event.data?.type === 'settings-project-library-ready' && event.data.requestId === requestId){
-          finish(event.data.ok === true);
+          if(event.data.ok === true) finish('ready');
+          if(event.data.ok === false) finish('unsaved');
         }
       };
-      const timeout = setTimeout(() => finish(false), 8000);
+      const timeout = setTimeout(() => finish('timeout'), 8000);
       window.addEventListener('message', onMessage);
       try { window.parent.postMessage({type:'settings-prepare-project-library', requestId, source:'global-settings'}, window.location.origin); }
-      catch(error) { finish(false); }
+      catch(error) {
+        // The parent may be gone; absence of a reply is not an unsaved-canvas receipt.
+        console.warn('[global-settings] Request for canvas readiness failed', error);
+        finish('timeout');
+      }
     });
   }
 
@@ -371,10 +395,13 @@
       input?.addEventListener(input.type === 'checkbox' || field === 'protocol' ? 'change' : 'input', () => invalidateProviderTest(card));
     }
     card.querySelector('[data-field="name"]').addEventListener('input', () => updateProviderHead(card));
-    card.querySelector('.remove-provider').addEventListener('click', () => {
+    card.querySelector('.remove-provider').addEventListener('click', async () => {
+      if(!(await confirmSettingsAction('globalSettings.removeProviderTitle', 'globalSettings.removeProviderMessage'))) return;
+      if(!providerList.contains(card) || lockSettings || pendingWrites.has(saveProviders) || pendingWrites.has(reloadProviders)) return;
       const next = card.nextElementSibling || card.previousElementSibling;
       card.remove();
       renderIssues();
+      updateWriteControls();
       (next?.querySelector('.provider-toggle') || document.getElementById('addProvider')).focus();
     });
     card.querySelector('[data-provider-action="test"]').addEventListener('click', () => testProvider(card));
@@ -440,10 +467,16 @@
       return card;
     }));
     providerBaseline = providerDraft();
+    providerPayloadBaseline = providerPayloadSignature();
   }
 
   function readProviders(){
     return [...providerList.querySelectorAll('.provider-card')].map(providerPayload);
+  }
+
+  function providerPayloadSignature(){
+    return JSON.stringify(readProviders(), (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
   }
 
   function providerDraft(){
@@ -542,7 +575,10 @@
     try {
       const data = await requestJson(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
       if(lockSettings || !providerList.contains(card) || revision !== card._testRevision) return;
-      if(data.ok !== false) applyFetchedModels(card, data);
+      if(data.ok !== false){
+        applyFetchedModels(card, data);
+        updateWriteControls();
+      }
       if(action === 'test' && data.ok === false && card.querySelector('[data-field="enabled"]').checked){
         // Only an explicit test receipt describes this endpoint draft, not provider health.
         card._testFailed = true;
@@ -787,11 +823,27 @@
       `Could not read configuration: ${names.join(', ')}. Original data was preserved; restore a valid configuration before saving.`);
   }
 
+  function providerSettingsDirty(){
+    return providerPayloadSignature() !== providerPayloadBaseline;
+  }
+
+  function preferenceSettingsDirty(){
+    // #602: the backend's default theme need not be the theme applied in this browser.
+    return themeSelect.value !== appliedTheme || upstreamDirect.checked !== savedDirect(state.preferences);
+  }
+
+  function settingsDirty(){
+    // Diagnostic state, search inputs and migration consent are not settings edits.
+    return Boolean(state && (preferenceSettingsDirty() || providerSettingsDirty()
+      || libraryPath.value.trim() !== savedLibraryPath(state.project_library)));
+  }
+
   function updateWriteControls(){
     refreshAll.disabled = loading || pendingWrites.size > 0;
     const blocked = lockSettings || !state || loading;
     for(const button of writeButtons) button.disabled = blocked || pendingWrites.has(button);
-    saveProviders.disabled ||= !providerRevision || !providerConflict.hidden || pendingWrites.has(reloadProviders);
+    savePreferences.disabled ||= !state || !preferenceSettingsDirty();
+    saveProviders.disabled ||= !providerRevision || !providerConflict.hidden || pendingWrites.has(reloadProviders) || !providerSettingsDirty();
     reloadProviders.disabled ||= providerConflict.hidden || pendingWrites.has(saveProviders);
     addProvider.disabled = blocked || pendingWrites.has(saveProviders) || pendingWrites.has(reloadProviders);
     updateChatDockControls();
@@ -857,17 +909,44 @@
   }
 
   const backButton = document.getElementById('backButton');
-  function returnToCanvas(){
+
+  async function settingsCloseDecision(){
+    if(settingsConfirmationPending || pendingWrites.size) return 'cancel';
+    if(!settingsDirty()) return 'close';
+    if(!(await confirmSettingsAction('globalSettings.discardTitle', 'globalSettings.discardMessage'))) return 'cancel';
+    // The explicit decision covers this navigation, not later attempts if the page remains open.
+    allowSettingsNavigation = true;
+    setTimeout(() => { allowSettingsNavigation = false; }, 1500);
+    return 'discard';
+  }
+
+  if(embedded) window.FireflySettingsCloseDecision = settingsCloseDecision;
+  window.addEventListener('beforeunload', event => {
+    if(allowSettingsNavigation || !settingsDirty()) return;
+    event.preventDefault();
+    event.returnValue = true;
+  });
+  window.addEventListener('pageshow', () => { allowSettingsNavigation = false; });
+
+  async function returnToCanvas(){
     if(embedded){ notifyCanvas('close-settings'); return; }
+    if(await settingsCloseDecision() === 'cancel') return;
     if(window.opener && !window.opener.closed){ window.close(); return; }
     history.length > 1 ? history.back() : location.assign('/');
   }
   backButton.addEventListener('click', returnToCanvas);
   if(embedded) document.addEventListener('keydown', event => {
-    if(event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+    if(event.key !== 'Escape' || event.defaultPrevented || event.isComposing || settingsConfirmationPending) return;
     event.preventDefault();
-    returnToCanvas();
+    void returnToCanvas();
   });
+  for(const type of ['input', 'change']){
+    providerList.addEventListener(type, event => {
+      if(event.target.matches('[data-field], [data-models], [data-model-choice]')) updateWriteControls();
+    });
+  }
+  themeSelect.addEventListener('change', updateWriteControls);
+  upstreamDirect.addEventListener('change', updateWriteControls);
   refreshAll.addEventListener('click', async () => {
     await load();
     void loadChatDockFolder();
@@ -879,6 +958,7 @@
     const card = providerCard({id:makeId(), enabled:true, protocol:'openai', has_key:false});
     providerList.append(card);
     setProviderExpanded(card, true);
+    updateWriteControls();
     card.querySelector('[data-field="name"]').focus();
   });
   saveProviders.addEventListener('click', async () => {
@@ -936,8 +1016,11 @@
         [...providerList.querySelectorAll('.provider-card')].forEach(card => invalidateProviderTest(card, false));
         renderIssues();
       }
-      window.StudioTheme?.set(theme);
+      const draftTheme = themeSelect.value;
       state.preferences = saved.preferences;
+      // The receipt applies the submitted theme without replacing a newer selection.
+      window.StudioTheme?.set(theme);
+      themeSelect.value = draftTheme;
       notifyCanvas('preferences-changed', {preferences:state.preferences});
       setStatus(localText('外观已保存', 'Appearance saved'), 'success');
     } catch(error) { setStatus(error.message || localText('偏好保存失败', 'Failed to save preferences'), 'error'); }
@@ -1002,10 +1085,12 @@
     const move = moveExisting.checked;
     const projectCount = Number(state?.project_library?.project_count || 0);
     if(projectCount && !move){ setStatus(localText('当前库有项目，请勾选显式移动确认', 'The current library has projects; confirm the explicit move'), 'error'); return; }
+    if(switchLibrary.disabled || !(await confirmSettingsAction('globalSettings.switchLibraryTitle', 'globalSettings.switchLibraryMessage'))) return;
     if(!startWrite(switchLibrary)) return;
     setStatus(localText('正在复制并完整校验项目库，请勿关闭应用…', 'Copying and fully verifying the project library; keep the app open…'));
     try {
-      if(!(await waitForCanvasReadyForLibrarySwitch())) throw new Error(localText('画布尚有未保存修改，项目库切换已取消', 'The canvas still has unsaved changes; the library switch was cancelled'));
+      const ready = await waitForCanvasReadyForLibrarySwitch();
+      if(ready !== 'ready') throw new Error(tr(ready === 'unsaved' ? 'globalSettings.libraryCanvasUnsaved' : 'globalSettings.libraryCanvasTimeout'));
       const result = await requestJson('/api/global-settings/project-library', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path, move_existing:move})});
       state.project_library = result.project_library;
       if(libraryPath.value === draft && moveExisting.checked === move){

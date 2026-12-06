@@ -1,0 +1,591 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { createCanvasContext, JS_DIR, ROOT } from './harness.mjs';
+
+const markup = readFileSync(join(ROOT, 'static/global-settings.html'), 'utf8');
+const settingsScript = readFileSync(join(JS_DIR, 'global-settings.js'), 'utf8');
+const canvasScript = readFileSync(join(JS_DIR, 'smart-canvas.js'), 'utf8');
+const settingsUrl = '/api/global-settings';
+const providersUrl = '/api/providers';
+const preferencesUrl = `${settingsUrl}/preferences`;
+const libraryUrl = `${settingsUrl}/project-library`;
+const startingPath = '/library/current';
+const newPath = '/library/new';
+const provider = {
+    id: 'test-provider', name: 'Test provider', protocol: 'openai', base_url: 'https://provider.example',
+    has_key: true, key_preview: '••••1234', image_models: ['model-a'], model_selection_version: 1,
+    available_models: { image_models: ['model-a', 'model-b'] },
+};
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+
+// Only these DOM operations are needed by the settings page. Use its actual markup and
+// handlers so form wiring, dynamically rendered pickers and dialog actions are covered.
+function settingsDom(ctx, harness) {
+    const { document: doc } = ctx;
+    const handlers = new WeakMap();
+    const listeners = owner => {
+        if (!handlers.has(owner)) handlers.set(owner, new Map());
+        return handlers.get(owner);
+    };
+    function wire(owner) {
+        owner.addEventListener = (type, fn, options) => {
+            const entry = { fn, once: options?.once };
+            listeners(owner).set(type, [...(listeners(owner).get(type) || []), entry]);
+        };
+        owner.removeEventListener = (type, fn) => listeners(owner).set(type, (listeners(owner).get(type) || []).filter(entry => entry.fn !== fn));
+    }
+    function fire(target, type, props = {}, bubbles = false) {
+        const event = { type, target, defaultPrevented: false, ...props };
+        let stopped = false;
+        event.preventDefault = () => { event.defaultPrevented = true; };
+        event.stopPropagation = () => { stopped = true; };
+        for (let current = target; current; current = bubbles && !stopped && current.parentNode) {
+            event.currentTarget = current;
+            for (const { fn, once } of [...(listeners(current).get(type) || [])]) {
+                if (once) current.removeEventListener(type, fn);
+                fn.call(current, event);
+            }
+        }
+        return event;
+    }
+    function matches(el, selector) {
+        if (selector.endsWith(':checked')) return el.checked && matches(el, selector.slice(0, -8));
+        const [simple, attribute, expected] = /^(.*?)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector).slice(1);
+        if (attribute && (!el.hasAttribute(attribute) || (expected !== undefined && el.getAttribute(attribute) !== expected))) {
+            // dataset updates must be visible to selectors on dynamically created controls.
+            const key = attribute.startsWith('data-') && attribute.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+            if (!key || !(key in el.dataset) || (expected !== undefined && el.dataset[key] !== expected)) return false;
+        }
+        return !simple || (simple.startsWith('.') ? el.classList.contains(simple.slice(1)) : el.tagName.toLowerCase() === simple);
+    }
+    function query(root, selectors) {
+        const descendants = el => el.children.flatMap(child => [child, ...descendants(child)]);
+        return descendants(root).filter(el => selectors.split(',').some(selector => {
+            const parts = selector.trim().split(/\s+/);
+            return matches(el, parts.at(-1)) && (parts.length === 1 || Boolean(el.parentNode?.closest(parts[0])));
+        }));
+    }
+    function mount(root, html) {
+        const stack = [root];
+        for (const match of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-z][\w-]*)\b([^>]*)>|([^<]+)/gi)) {
+            const [, closing, tag, attrs, literal] = match;
+            const parent = stack.at(-1);
+            if (literal) { if (literal.trim()) parent.appendText(literal); continue; }
+            if (!tag) continue;
+            if (closing) { if (stack.length > 1) stack.pop(); continue; }
+            const el = make(tag);
+            for (const [, name, quoted] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) {
+                el.setAttribute(name, quoted ?? '');
+                if (name === 'id') harness.elementsById.set(quoted, el);
+                else if (name === 'class') el.className = quoted;
+                else if (['value', 'type'].includes(name)) el[name] = quoted;
+                else if (['checked', 'disabled', 'hidden'].includes(name)) el[name] = true;
+            }
+            parent.append(el);
+            if (!['input', 'img', 'br', 'hr', 'link', 'meta'].includes(tag) && !attrs.endsWith('/')) stack.push(el);
+        }
+    }
+    function make(tag = 'div', el = harness.makeElement(tag)) {
+        wire(el);
+        let text = '';
+        Object.defineProperties(el, {
+            innerHTML: { set(html) { el.replaceChildren(); mount(el, html); } },
+            textContent: { get: () => text + el.children.map(child => child.textContent).join(''), set: value => { text = value; } },
+            className: { get: () => el.classList.toString(), set(value) {
+                el.classList.toString().split(/\s+/).forEach(name => el.classList.remove(name));
+                value.split(/\s+/).forEach(name => el.classList.add(name));
+            } },
+            options: { get: () => el.children },
+        });
+        el.appendText = value => { text += value; };
+        el.matches = selectors => selectors.split(',').some(selector => matches(el, selector.trim()));
+        el.closest = selector => el.matches(selector) ? el : el.parentNode?.closest?.(selector) ?? null;
+        el.querySelectorAll = selectors => query(el, selectors);
+        el.querySelector = selectors => query(el, selectors)[0] ?? null;
+        el.replaceChildren = (...children) => { el.children = []; text = ''; el.append(...children); };
+        el.remove = () => el.parentNode?.removeChild(el);
+        el.focus = () => { doc.activeElement = el; };
+        el.showModal = () => { el.open = true; el.querySelector('[autofocus]')?.focus(); };
+        el.close = (value = el.returnValue) => { el.open = false; el.returnValue = value; fire(el, 'close'); };
+        el.click = () => {
+            if (el.disabled) return;
+            const event = fire(el, 'click', {}, true);
+            const form = el.closest('form[method="dialog"]');
+            if (!event.defaultPrevented && form && el.tagName === 'BUTTON' && el.type !== 'button') el.closest('dialog').close(el.value);
+        };
+        return el;
+    }
+    wire(doc);
+    wire(ctx);
+    doc.createElement = make;
+    doc.body = make('body');
+    doc.body.parentNode = doc;
+    doc.querySelector = selector => doc.body.querySelector(selector);
+    doc.querySelectorAll = selector => doc.body.querySelectorAll(selector);
+    doc.activeElement = doc.body;
+    mount(doc.body, markup.split('<body')[1].replace(/^[^>]*>/, '').split('</body>')[0]);
+    return fire;
+}
+
+async function setup({ embedded = false, savedTheme = 'dark', initialAppliedTheme = 'dark' } = {}) {
+    const { ctx, harness } = createCanvasContext();
+    const fire = settingsDom(ctx, harness);
+    const el = id => ctx.document.getElementById(id);
+    const active = { path: startingPath, project_count: 3 };
+    const preferences = { theme: savedTheme ?? 'light', upstream_direct: true };
+    let appliedTheme = initialAppliedTheme;
+    const applyTheme = theme => {
+        appliedTheme = theme;
+        fire(ctx, 'studio-theme-change', { detail: { theme } });
+    };
+    ctx.StudioTheme = { getApplied: () => appliedTheme, set: applyTheme };
+    const providerSnapshot = { revision: 'rev-1', providers: [provider] };
+    const timeline = [];
+    const writes = [];
+    const messages = [];
+    const navigation = [];
+    let receiveParentMessage = () => {};
+    const parent = { postMessage(data, origin) {
+        timeline.push(data.type);
+        messages.push({ data, origin });
+        receiveParentMessage(data, origin);
+    } };
+    ctx.self = ctx;
+    ctx.top = ctx.parent = embedded ? parent : ctx;
+    ctx.location.assign = path => navigation.push(path);
+    ctx.history = { length: 1, back: () => navigation.push('back') };
+    ctx.StudioI18n = { lang: () => 'en', t: key => key };
+    ctx.scrollTo = () => {};
+    ctx.fetch = async (url, options = {}) => {
+        if (options.method) return new Promise(resolve => {
+            timeline.push(options.method);
+            writes.push({ url, method: options.method, body: JSON.parse(options.body), resolve });
+        });
+        if (url === settingsUrl) return response({ project_library: active, preferences });
+        if (url === preferencesUrl) return response({ preferences, theme_saved: savedTheme !== null });
+        if (url === providersUrl) return response(providerSnapshot);
+        if (url === `${settingsUrl}/chat-dock`) return response({ available: false });
+        if (url.startsWith('/api/global-tasks?') || url === '/api/config/data-diagnostics') return response({});
+        throw new Error(`Unexpected fetch: ${url}`);
+    };
+    const end = settingsScript.lastIndexOf('})();');
+    vm.runInContext(`${settingsScript.slice(0, end)}
+        window.guardTest = {
+            settingsDirty: typeof settingsDirty === 'function' && settingsDirty,
+            settingsCloseDecision: typeof settingsCloseDecision === 'function' && settingsCloseDecision,
+            waitForCanvasReadyForLibrarySwitch,
+            clearProviderRevision: () => { providerRevision = null; updateWriteControls(); },
+        };
+    ${settingsScript.slice(end)}`, ctx, { filename: 'static/js/global-settings.js' });
+    await turn();
+    assert.equal(el('pageStatus').dataset.kind, 'success', el('pageStatus').textContent);
+    const card = () => el('providerList').querySelector('.provider-card');
+    const update = (control, value, type = 'input') => {
+        control[typeof value === 'boolean' ? 'checked' : 'value'] = value;
+        fire(control, type, {}, true);
+    };
+    const currentPrepare = () => messages.filter(({ data }) => data.type === 'settings-prepare-project-library').at(-1);
+    const ready = (ok, { origin = ctx.location.origin, source = parent, requestId = currentPrepare()?.data.requestId } = {}) => {
+        assert.ok(requestId, 'the canvas must first receive a prepare request');
+        fire(ctx, 'message', { origin, source, data: { type: 'settings-project-library-ready', requestId, ok } });
+    };
+    const dialog = () => el('settingsConfirmDialog');
+    const dialogButton = approve => {
+        assert.equal(dialog()?.open, true, 'a native settings confirmation must be open');
+        const buttons = dialog().querySelectorAll('button');
+        assert.equal(buttons.length, 2);
+        return buttons[approve ? 1 : 0];
+    };
+    return {
+        ctx, harness, el, card, update, applyTheme, writes, timeline, navigation, currentPrepare, ready, dialog, dialogButton,
+        connectParent: receive => { receiveParentMessage = receive; },
+        dirty: () => ctx.guardTest.settingsDirty(), closeDecision: () => ctx.guardTest.settingsCloseDecision(),
+        prepare: () => ctx.guardTest.waitForCanvasReadyForLibrarySwitch(),
+        unload: () => fire(ctx, 'beforeunload').defaultPrevented,
+        dismissDialog: () => { if (!fire(dialog(), 'cancel').defaultPrevented) dialog().close(); },
+        submitLibrary: () => fire(el('libraryForm'), 'submit', {}, true),
+        respond: async (index, data, status) => {
+            assert.ok(writes[index], `expected write #${index + 1}`);
+            writes[index].resolve(response(data, status));
+            await turn();
+        },
+    };
+}
+
+test('#610 normalized edits and reverts independently gate the two Save buttons', async () => {
+    const page = await setup();
+    const { el, update } = page;
+    const providerSave = el('saveProviders');
+    const preferenceSave = el('savePreferences');
+    const name = page.card().querySelector('[data-field="name"]');
+    const models = page.card().querySelector('[data-models="image_models"]');
+    const secret = page.card().querySelector('[data-field="api_key"]');
+    assert.equal(providerSave.disabled, true);
+    assert.equal(preferenceSave.disabled, true);
+    assert.equal(page.dirty(), false);
+
+    update(name, `  ${provider.name}  `);
+    update(models, '  model-a, \n  ');
+    update(secret, '  ');
+    assert.equal(page.dirty(), false);
+    assert.equal(providerSave.disabled, true);
+    update(secret, 'fake-draft-key');
+    assert.equal(page.dirty(), true);
+    assert.equal(providerSave.disabled, false);
+    assert.equal(preferenceSave.disabled, true);
+    update(secret, '');
+    assert.equal(providerSave.disabled, true);
+
+    update(el('themeSelect'), 'light', 'change');
+    assert.equal(page.dirty(), true);
+    assert.equal(preferenceSave.disabled, false);
+    assert.equal(providerSave.disabled, true);
+    update(el('upstreamDirect'), false, 'change');
+    update(el('themeSelect'), 'dark', 'change');
+    assert.equal(preferenceSave.disabled, false);
+    update(el('upstreamDirect'), true, 'change');
+    assert.equal(preferenceSave.disabled, true);
+
+    update(el('moveExisting'), true, 'change');
+    update(el('libraryPath'), ` ${startingPath} `);
+    assert.equal(page.dirty(), false);
+    update(el('libraryPath'), newPath);
+    assert.equal(page.dirty(), true);
+    update(el('libraryPath'), startingPath);
+    assert.equal(page.dirty(), false);
+    assert.equal(page.writes.length, 0);
+});
+
+test('#610 an unsaved server theme fallback does not make the applied browser theme dirty', async () => {
+    const page = await setup({ savedTheme: null, initialAppliedTheme: 'dark' });
+    const select = page.el('themeSelect');
+    const save = page.el('savePreferences');
+    assert.equal(select.value, 'dark');
+    assert.equal(save.disabled, true);
+    assert.equal(page.unload(), false);
+    assert.equal(await page.closeDecision(), 'close');
+    assert.equal(page.dialog().open, false);
+    assert.deepEqual(page.writes, []);
+
+    page.update(select, 'light', 'change');
+    assert.equal(save.disabled, false);
+    assert.equal(page.unload(), true);
+    page.applyTheme('light');
+    assert.equal(save.disabled, true, 'an applied-theme change can settle the draft');
+    assert.equal(page.unload(), false);
+    page.applyTheme('dark');
+    assert.equal(select.value, 'dark');
+    assert.equal(save.disabled, true);
+});
+
+test('#610 expanding and searching model pickers is passive, selecting a model is not', async () => {
+    const page = await setup();
+    const card = page.card();
+    card.querySelector('.provider-toggle').click();
+    const picker = card.querySelector('[data-model-picker="image_models"]');
+    page.update(picker.querySelector('.model-picker-search'), 'MODEL-B');
+    assert.equal(Boolean(picker.querySelector('.model-option').hidden), true);
+    assert.equal(page.dirty(), false);
+    assert.equal(page.el('saveProviders').disabled, true);
+    assert.equal(page.unload(), false);
+
+    const second = picker.querySelectorAll('[data-model-choice]')[1];
+    page.update(second, true, 'change');
+    assert.equal(card.querySelector('[data-models="image_models"]').value, 'model-a\nmodel-b');
+    assert.equal(page.dirty(), true);
+    assert.equal(page.el('saveProviders').disabled, false);
+    page.update(second, false, 'change');
+    assert.equal(page.dirty(), false);
+    assert.equal(page.el('saveProviders').disabled, true);
+});
+
+test('#610 beforeunload and close decisions distinguish untouched, pending, cancelled and discarded edits', async () => {
+    const page = await setup();
+    const { el, update } = page;
+    assert.equal(page.unload(), false);
+    assert.equal(await page.closeDecision(), 'close');
+    update(el('themeSelect'), 'light', 'change');
+    assert.equal(page.unload(), true);
+    const cancelled = page.closeDecision();
+    const cancelButton = page.dialogButton(false);
+    assert.equal(page.ctx.document.activeElement, cancelButton, 'focus defaults to the safe action');
+    cancelButton.click();
+    assert.equal(await cancelled, 'cancel');
+    assert.equal(page.dirty(), true);
+
+    el('savePreferences').click();
+    assert.equal(el('savePreferences').disabled, true);
+    assert.equal(await page.closeDecision(), 'cancel');
+    assert.equal(page.dialog().open, false);
+    assert.equal(page.unload(), true);
+    await page.respond(0, { detail: 'failed preference write' }, 500);
+    assert.equal(page.dirty(), true);
+    assert.equal(el('savePreferences').disabled, false);
+    assert.equal(page.unload(), true);
+    const discarded = page.closeDecision();
+    page.dialogButton(true).click();
+    assert.equal(await discarded, 'discard');
+});
+
+test('#610 standalone Back does not navigate until discard is confirmed', async () => {
+    const page = await setup();
+    page.update(page.el('themeSelect'), 'light', 'change');
+    page.el('backButton').click();
+    assert.deepEqual(page.navigation, []);
+    assert.equal(page.dialog().open, true);
+    page.dismissDialog();
+    await turn();
+    assert.deepEqual(page.navigation, []);
+    assert.equal(page.dirty(), true);
+    page.el('backButton').click();
+    page.dialogButton(true).click();
+    await turn();
+    assert.deepEqual(page.navigation, ['/']);
+    assert.equal(page.unload(), false, 'the confirmed navigation does not prompt again');
+});
+
+test('#610 successful preference receipt records the value sent, not a newer edit', async () => {
+    const page = await setup();
+    const { el, update } = page;
+    update(el('themeSelect'), 'light', 'change');
+    el('savePreferences').click();
+    await turn();
+    assert.deepEqual(page.writes[0].body, { theme: 'light', upstream_direct: true });
+    assert.equal(page.writes[0].url, preferencesUrl);
+    update(el('themeSelect'), 'dark', 'change');
+    await page.respond(0, { preferences: { theme: 'light', upstream_direct: true } });
+    assert.equal(page.dirty(), true);
+    assert.equal(el('savePreferences').disabled, false);
+    el('savePreferences').click();
+    await turn();
+    assert.deepEqual(page.writes[1].body, { theme: 'dark', upstream_direct: true });
+    await page.respond(1, { preferences: { theme: 'dark', upstream_direct: true } });
+    assert.equal(page.dirty(), false);
+    assert.equal(el('savePreferences').disabled, true);
+    assert.equal(page.unload(), false);
+});
+
+test('#610 provider failures preserve the draft, and a conflict or missing revision still gates Save', async () => {
+    const page = await setup();
+    const { el, update } = page;
+    const save = el('saveProviders');
+    const name = page.card().querySelector('[data-field="name"]');
+    update(name, 'Provider draft');
+    save.click();
+    assert.equal(page.writes[0].url, providersUrl);
+    assert.equal(page.writes[0].body.revision, 'rev-1');
+    await page.respond(0, { detail: 'failed provider write' }, 500);
+    assert.equal(page.dirty(), true);
+    assert.equal(save.disabled, false);
+    save.click();
+    await page.respond(1, { detail: 'stale provider revision' }, 409);
+    assert.equal(name.value, 'Provider draft');
+    assert.equal(page.dirty(), true);
+    assert.equal(save.disabled, true);
+    assert.equal(el('reloadProviders').disabled, false);
+    save.click();
+    assert.equal(page.writes.length, 2);
+
+    const noRevision = await setup();
+    noRevision.ctx.guardTest.clearProviderRevision();
+    noRevision.update(noRevision.card().querySelector('[data-field="name"]'), 'Unsavable draft');
+    assert.equal(noRevision.el('saveProviders').disabled, true);
+    assert.equal(noRevision.dirty(), true);
+});
+
+test('#610 provider receipt advances the revision and resets only the provider baseline', async () => {
+    const page = await setup();
+    const save = page.el('saveProviders');
+    page.update(page.el('themeSelect'), 'light', 'change');
+    page.update(page.card().querySelector('[data-field="name"]'), 'Saved name');
+    save.click();
+    await page.respond(0, { revision: 'rev-2', providers: [{ ...provider, name: 'Saved name' }] });
+    assert.equal(save.disabled, true);
+    assert.equal(page.el('savePreferences').disabled, false);
+    assert.equal(page.dirty(), true);
+    page.update(page.el('themeSelect'), 'dark', 'change');
+    assert.equal(page.dirty(), false);
+    page.update(page.card().querySelector('[data-field="name"]'), 'New draft');
+    save.click();
+    assert.equal(page.writes[1].body.revision, 'rev-2');
+    await page.respond(1, { revision: 'rev-3', providers: [{ ...provider, name: 'New draft' }] });
+});
+
+test('#610 canvas readiness is tied to the parent, exact origin and current request ID', async () => {
+    const standalone = await setup();
+    assert.equal(await standalone.prepare(), 'ready');
+    const page = await setup({ embedded: true });
+    let result = 'pending';
+    const waiting = page.prepare().then(value => { result = value; });
+    const { data, origin } = page.currentPrepare();
+    assert.equal(origin, page.ctx.location.origin);
+    assert.equal(data.source, 'global-settings');
+    page.ready(true, { origin: 'https://elsewhere.example' });
+    page.ready(true, { source: {} });
+    page.ready(true, { requestId: `${data.requestId}-stale` });
+    page.ready('true');
+    await turn();
+    assert.equal(result, 'pending');
+    page.ready(false);
+    await waiting;
+    assert.equal(result, 'unsaved');
+    assert.equal(page.harness.advanceTimers(), 0);
+
+    const timeout = page.prepare();
+    assert.notEqual(page.currentPrepare().data.requestId, data.requestId);
+    page.ready(true, { requestId: data.requestId });
+    assert.equal(page.harness.advanceTimers(), 1);
+    assert.equal(await timeout, 'timeout');
+});
+
+function draftLibrary(page) {
+    page.update(page.el('libraryPath'), `  ${newPath}  `);
+    page.update(page.el('moveExisting'), true, 'change');
+    page.submitLibrary();
+}
+
+test('#610 library cancellation is safe and acceptance precedes canvas preparation and POST', async () => {
+    const page = await setup({ embedded: true });
+    page.update(page.el('libraryPath'), newPath);
+    page.submitLibrary();
+    assert.equal(page.dialog().open, false, 'moving a populated library requires the explicit checkbox');
+    assert.deepEqual(page.timeline, []);
+    draftLibrary(page);
+    assert.deepEqual(page.timeline, []);
+    const cancelButton = page.dialogButton(false);
+    assert.equal(page.ctx.document.activeElement, cancelButton);
+    cancelButton.click();
+    await turn();
+    assert.deepEqual(page.timeline, []);
+    assert.equal(page.el('libraryPath').value, `  ${newPath}  `);
+    assert.equal(page.dirty(), true);
+
+    page.submitLibrary();
+    assert.deepEqual(page.timeline, []);
+    page.dialogButton(true).click();
+    await turn();
+    assert.deepEqual(page.timeline, ['settings-prepare-project-library']);
+    page.ready(true);
+    await turn();
+    assert.deepEqual(page.timeline, ['settings-prepare-project-library', 'POST']);
+    assert.equal(page.writes[0].url, libraryUrl);
+    assert.deepEqual(page.writes[0].body, { path: newPath, move_existing: true });
+    const originalSummary = page.el('librarySummary').textContent;
+    await page.respond(0, { detail: 'migration not committed' }, 500);
+    assert.equal(page.el('librarySummary').textContent, originalSummary);
+    assert.equal(page.el('libraryPath').value, `  ${newPath}  `);
+    assert.equal(page.dirty(), true);
+
+    page.submitLibrary();
+    page.dialogButton(true).click();
+    await turn();
+    page.ready(true);
+    await turn();
+    await page.respond(1, { project_library: { path: newPath, project_count: 3 }, migration: { file_count: 12 } });
+    assert.equal(page.dirty(), false);
+    assert.equal(page.el('libraryPath').value, newPath);
+});
+
+test('#610 canvas refusal and timeout never POST and surface different failures', async () => {
+    async function refused(timedOut) {
+        const page = await setup({ embedded: true });
+        draftLibrary(page);
+        page.dialogButton(true).click();
+        await turn();
+        if (timedOut) page.harness.advanceTimers();
+        else page.ready(false);
+        await turn();
+        assert.deepEqual(page.timeline, ['settings-prepare-project-library']);
+        assert.equal(page.el('pageStatus').dataset.kind, 'error');
+        assert.equal(page.dirty(), true);
+        return page.el('pageStatus').textContent;
+    }
+    assert.match(await refused(false), /globalSettings\.libraryCanvasUnsaved/);
+    assert.match(await refused(true), /globalSettings\.libraryCanvasTimeout/);
+});
+
+test('#610 provider removal waits for explicit confirmation and defaults to Cancel', async () => {
+    const page = await setup();
+    const card = page.card();
+    card.querySelector('.provider-toggle').click();
+    const remove = card.querySelector('.remove-provider');
+    remove.click();
+    const cancelButton = page.dialogButton(false);
+    assert.equal(page.ctx.document.activeElement, cancelButton);
+    cancelButton.click();
+    await turn();
+    assert.equal(page.card(), card);
+    assert.equal(page.dirty(), false);
+    remove.click();
+    page.dialogButton(true).click();
+    await turn();
+    assert.equal(page.card(), null);
+    assert.equal(page.dirty(), true);
+    assert.equal(page.writes.length, 0);
+});
+
+function canvasSettingsParent(page) {
+    const { ctx, harness } = createCanvasContext();
+    const modal = harness.element('smartSettingsModal');
+    const opener = harness.element('smartSettingsLink', 'button');
+    const frame = harness.element('smartSettingsFrame', 'iframe');
+    const closeButton = harness.element('smartSettingsClose', 'button');
+    const src = '/static/global-settings.html?embedded=1';
+    frame.setAttribute('src', src);
+    frame.contentWindow = page.ctx;
+    frame.contentDocument = page.ctx.document;
+    modal.classList.add('open');
+    let releases = 0;
+    let focusRestores = 0;
+    opener.focus = () => { focusRestores++; };
+    Object.assign(ctx, {
+        smartSettingsModal: modal, smartSettingsLink: opener, smartSettingsFrame: frame, smartSettingsClose: closeButton,
+        smartSettingsLastFocus: opener, smartSettingsClosePending: false,
+        releaseSmartSettingsEscape: () => { releases++; },
+    });
+    const overlayStart = canvasScript.indexOf('function openSmartSettings(');
+    const overlayEnd = canvasScript.indexOf('function positionSmartCanvasShortcuts(', overlayStart);
+    const messageStart = canvasScript.lastIndexOf("window.addEventListener('message',", canvasScript.indexOf("'settings-prepare-project-library'"));
+    const messageEnd = canvasScript.indexOf('\n});', messageStart) + '\n});'.length;
+    vm.runInContext(`${canvasScript.slice(overlayStart, overlayEnd)}\n${canvasScript.slice(messageStart, messageEnd)}\nsetupSmartSettingsOverlay();`, ctx,
+        { filename: 'static/js/smart-canvas.js (settings overlay and message handler)' });
+    const deliver = (data, origin = ctx.location.origin, source = frame.contentWindow) => {
+        for (const receive of harness.windowListeners.get('message')) receive({ data, origin, source });
+    };
+    page.connectParent(deliver);
+    return { modal, src, opener, frame, closeButton, deliver, releases: () => releases, focusRestores: () => focusRestores };
+}
+
+test('#610 parent keeps the overlay, iframe and focus intact until the active frame accepts discard', async () => {
+    const page = await setup({ embedded: true });
+    const parent = canvasSettingsParent(page);
+    page.update(page.el('themeSelect'), 'light', 'change');
+    parent.deliver({ type: 'close-settings' }, page.ctx.location.origin, {});
+    parent.deliver({ type: 'close-settings' }, 'https://elsewhere.example');
+    assert.equal(page.dialog().open, false, 'unrelated messages do not trigger a close decision');
+
+    page.el('backButton').click();
+    parent.closeButton.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+    assert.equal(parent.modal.classList.contains('open'), true);
+    assert.equal(parent.frame.getAttribute('src'), parent.src);
+    assert.equal(parent.releases(), 0);
+    assert.equal(parent.focusRestores(), 0);
+    page.dialogButton(false).click();
+    await turn();
+    assert.equal(parent.modal.classList.contains('open'), true);
+    assert.equal(parent.frame.getAttribute('src'), parent.src);
+    assert.equal(page.el('themeSelect').value, 'light');
+
+    parent.modal.dispatchEvent({ type: 'click', target: parent.modal, stopPropagation() {} });
+    assert.equal(parent.modal.classList.contains('open'), true);
+    page.dialogButton(true).click();
+    await turn();
+    assert.equal(parent.modal.classList.contains('open'), false);
+    assert.equal(parent.frame.getAttribute('src'), null);
+    assert.equal(parent.releases(), 1);
+    assert.equal(parent.focusRestores(), 1);
+});

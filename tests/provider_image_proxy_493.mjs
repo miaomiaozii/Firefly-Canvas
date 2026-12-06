@@ -75,13 +75,16 @@ class Element {
     addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
     async fire(name, event = {}) {
         if (this.disabled && name === 'click') return;
-        for (const fn of this.listeners[name] || []) await fn({target: this, preventDefault() {}, ...event});
+        const dispatched = {target: this, preventDefault() {}, ...event};
+        for (const fn of this.listeners[name] || []) await fn(dispatched);
+        if (name === 'input' || name === 'change') await this.parentNode?.fire(name, dispatched);
     }
     remove() {
         this.parentNode.children = this.parentNode.children.filter(child => child !== this);
         this.parentNode = null;
     }
     matches(selector) {
+        if (selector.includes(',')) return selector.split(',').some(part => this.matches(part.trim()));
         if (selector.startsWith('#')) return this.id === selector.slice(1);
         if (selector.startsWith('.')) return this.className.split(' ').includes(selector.slice(1));
         const attribute = selector.match(/^\[data-([\w-]+)(?:="([^"]*)")?\](:checked)?$/);
@@ -365,7 +368,9 @@ test('#557 reloads the saved list after a conflict without merging or losing the
     assert.equal(oldCard.querySelector('[data-field="api_key"]').value, 'synthetic-draft-key');
     assert.equal(oldCard.querySelector('[data-models="image_models"]').value, 'local-model');
 
-    card('old').querySelector('[data-field="name"]').value = 'New edit on saved list';
+    const newName = card('old').querySelector('[data-field="name"]');
+    newName.value = 'New edit on saved list';
+    await newName.fire('input');
     await elements.saveProviders.fire('click');
     assert.equal(puts().length, 2);
     assert.equal(puts()[1].body.revision, 'rev-2');
@@ -558,8 +563,11 @@ test('#504: storage recovery leaves category navigation and embedded return usab
     assert.deepEqual(messages.map(message => message.type), ['close-settings', 'close-settings']);
     delete receipts.recovery;
     await elements.refreshAll.fire('click');
-    assert.equal(elements.savePreferences.disabled, false);
+    assert.equal(elements.savePreferences.disabled, true);
     assert.equal(elements.themeSelect.disabled, false);
+    elements.themeSelect.value = elements.themeSelect.value === 'dark' ? 'light' : 'dark';
+    await elements.themeSelect.fire('change');
+    assert.equal(elements.savePreferences.disabled, false);
 });
 
 const dockFolder = {available: true, version: '0.10.0', directory: 'D:/portable/env/chat-dock'};
@@ -685,6 +693,8 @@ test('#520: stored Chat Dock preferences are not read or edited by the settings 
         const {elements, calls, messages, nav, preferenceReads} = await boot('en', receipts);
         elements.themeSelect.value = 'light';
         elements.upstreamDirect.checked = false;
+        await elements.themeSelect.fire('change');
+        await elements.upstreamDirect.fire('change');
         await nav('chatDockPanel').fire('click');
         await settle();
         assert.match(elements.chatDockState.textContent, /installed$/);
@@ -706,6 +716,7 @@ test('#520: stored Chat Dock preferences are not read or edited by the settings 
         assert.equal(messages[0].preferences.autosave_interval_minutes, 5);
         receipts.preferenceError = true;
         elements.themeSelect.value = 'dark';
+        await elements.themeSelect.fire('change');
         await elements.savePreferences.fire('click');
         assert.equal(elements.pageStatus.dataset.kind, 'error');
         assert.equal(messages.length, 1);

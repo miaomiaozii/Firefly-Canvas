@@ -35,6 +35,19 @@ button, input, select, textarea { font-family: inherit; }
   white-space: nowrap;
 }
 
+.settings-confirm {
+  width: min(420px, calc(100% - var(--space-24)));
+  padding: var(--space-16);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.settings-confirm::backdrop { background: var(--modal-backdrop); }
+.settings-confirm h2 { margin: 0; }
+.settings-confirm-actions { display: flex; justify-content: flex-end; gap: var(--space-8); }
+
 .settings-shell {
   display: grid;
   grid-template-columns: var(--settings-sidebar-width) minmax(0, 1fr);

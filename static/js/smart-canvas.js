@@ -119,6 +119,7 @@ const smartSettingsModal = document.getElementById('smartSettingsModal');
 const smartSettingsFrame = document.getElementById('smartSettingsFrame');
 const smartSettingsClose = document.getElementById('smartSettingsClose');
 let smartSettingsLastFocus = null;
+let smartSettingsClosePending = false;
 let releaseSmartSettingsEscape = () => {}; // #249：Escape 栈登记释放（openSmartSettings push，closeSmartSettings release）
 const selectionBox = document.getElementById('selectionBox');
 const assetToggle = document.getElementById('assetToggle');
@@ -9527,13 +9528,23 @@ function openSmartSettings(panel = ''){
     closeCreateMenu();
     requestAnimationFrame(() => smartSettingsClose?.focus({preventScroll:true}));
 }
-function closeSmartSettings(){
-    if(!smartSettingsModal) return;
+async function closeSmartSettings(){
+    if(!smartSettingsModal?.classList.contains('open') || smartSettingsClosePending) return;
+    const frame = smartSettingsFrame;
+    if(frame?.contentWindow && !frame.contentDocument) return;
+    smartSettingsClosePending = true;
+    let decision;
+    try {
+        // Let the current same-origin frame inspect its own draft rather than sending secrets or snapshots to canvas.
+        decision = await (frame?.contentWindow?.FireflySettingsCloseDecision?.() ?? 'close');
+    } finally { smartSettingsClosePending = false; }
+    if(decision !== 'close' && decision !== 'discard') return;
     releaseSmartSettingsEscape();
     releaseSmartSettingsEscape = () => {};
     smartSettingsModal.classList.remove('open');
     smartSettingsModal.setAttribute('aria-hidden', 'true');
     smartSettingsLink?.setAttribute('aria-expanded', 'false');
+    if(decision === 'discard') frame?.removeAttribute('src');
     if(smartSettingsLastFocus && typeof smartSettingsLastFocus.focus === 'function') smartSettingsLastFocus.focus({preventScroll:true});
 }
 function setupSmartSettingsOverlay(){
@@ -19226,7 +19237,6 @@ window.addEventListener('studio-theme-change', event => applyTheme(event.detail?
 try {
     const apiChannel = new BroadcastChannel('studio-api');
     apiChannel.onmessage = async event => {
-        if(event.data?.type === 'close-settings') closeSmartSettings();
         if(event.data?.type === 'providers-changed'){
             await refreshSmartConfigFromSettings();
         }
@@ -19245,6 +19255,7 @@ window.addEventListener('focus', () => {
 window.addEventListener('message', event => {
     if(event.origin && event.origin !== location.origin) return;
     if(event.data?.type === 'settings-prepare-project-library'){
+        if(event.origin !== location.origin || event.source !== smartSettingsFrame?.contentWindow) return;
         const requestId = event.data.requestId;
         const source = event.source;
         void (async () => {
@@ -19260,7 +19271,10 @@ window.addEventListener('message', event => {
         })();
         return;
     }
-    if(event.data?.type === 'close-settings') closeSmartSettings();
+    if(event.data?.type === 'close-settings'){
+        if(event.origin === location.origin && event.source === smartSettingsFrame?.contentWindow) void closeSmartSettings();
+        return;
+    }
     if(event.data?.type === 'studio-theme') applyTheme(event.data.theme || 'light');
     if(event.data?.type === 'providers-changed') refreshSmartConfigFromSettings();
     if(event.data?.type === 'preferences-changed'){
