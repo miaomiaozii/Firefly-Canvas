@@ -176,7 +176,11 @@ class ProjectEntryUiTests(unittest.TestCase):
         self.assertIn("/${encodeURIComponent(project.id)}/duplicate`, 'POST', 'projectList.duplicateFailed'", script)
         duplicate = script[script.index("const duplicateButton"):script.index("const deleteButton")]
         self.assertIn("await load()", duplicate)
-        self.assertIn("status.textContent = error.message", duplicate)
+        self.assertIn("status.textContent = reportFailure(error, 'projectList.duplicateFailed')", duplicate)
+        feedback = script[script.index("function reportFailure"):script.index("function responseError")]
+        self.assertIn("const message = dataError(error, fallback)", feedback)
+        self.assertIn("window.ffToast?.error(message)", feedback)
+        self.assertIn("return message", feedback)
         self.assertRegex(duplicate, r"finally\s*\{\s*duplicateButton.disabled = false")
 
     def test_core_canvas_sends_node_and_edge_diffs_to_incremental_endpoint(self):

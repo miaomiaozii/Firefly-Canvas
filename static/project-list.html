@@ -7,15 +7,15 @@
   <link rel="icon" href="/static/img/firefly-logo.ico" type="image/x-icon" sizes="16x16 32x32 48x48 256x256">
   <link rel="icon" href="/static/img/firefly-logo.svg" type="image/svg+xml" sizes="any">
   <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png" sizes="180x180">
-  <script src="/static/js/theme.js?v=20261206.114200"></script>
+  <script src="/static/js/theme.js?v=20261206.104500"></script>
   <!-- #348：统一 toast，所有后续脚本可用 window.ffToast -->
-  <script src="/static/js/ui-toast.js?v=20261206.114200"></script>
-  <script src="/static/js/ui-dialog.js?v=20261206.114200"></script>
-  <script src="/static/js/i18n.js?v=20261206.114200"></script>
-  <script src="/static/js/global-preferences.js?v=20261206.114200"></script>
-  <script src="/static/js/service-version.js?v=20261206.114200"></script>
-  <link rel="stylesheet" href="/static/css/studio-foundation.css?v=20261206.114200">
-  <link rel="stylesheet" href="/static/css/project-list.css?v=20261206.114200">
+  <script src="/static/js/ui-toast.js?v=20261206.104500"></script>
+  <script src="/static/js/ui-dialog.js?v=20261206.104500"></script>
+  <script src="/static/js/i18n.js?v=20261206.104500"></script>
+  <script src="/static/js/global-preferences.js?v=20261206.104500"></script>
+  <script src="/static/js/service-version.js?v=20261206.104500"></script>
+  <link rel="stylesheet" href="/static/css/studio-foundation.css?v=20261206.104500">
+  <link rel="stylesheet" href="/static/css/project-list.css?v=20261206.104500">
 </head>
 <body>
   <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -52,7 +52,10 @@
   </header>
 
   <main class="project-shell">
-    <p id="importHint" class="import-hint" role="status" hidden></p>
+    <div class="project-transfer">
+      <p id="importHint" class="import-hint" role="status" hidden></p>
+      <progress id="transferProgress" aria-labelledby="importHint" hidden></progress>
+    </div>
     <p id="status" class="status" role="status" data-i18n="projectList.loading">正在读取项目库…</p>
     <section id="projectLibrary" aria-labelledby="projectsTitle">
       <div class="project-heading">
@@ -70,9 +73,12 @@
     <section id="trashPanel" hidden aria-labelledby="trashTitle">
       <div class="project-heading trash-head">
         <h1 id="trashTitle"><span data-i18n="projectList.trashShort">回收站</span><span id="trashSummary" class="project-summary" role="status"></span></h1>
-        <button id="closeTrash" class="button secondary" type="button"><svg class="project-icon" aria-hidden="true"><use href="#i-arrow-left"/></svg><span data-i18n="projectList.backToAll">返回全部项目</span></button>
+        <div class="trash-head-actions">
+          <button id="clearTrash" class="button danger" type="button" data-i18n="projectList.clearTrash" disabled>清空回收站</button>
+          <button id="closeTrash" class="button secondary" type="button"><svg class="project-icon" aria-hidden="true"><use href="#i-arrow-left"/></svg><span data-i18n="projectList.backToAll">返回全部项目</span></button>
+        </div>
       </div>
-      <p class="project-note trash-note" data-i18n="projectList.trashNote">删除会移动整个项目；恢复会原样放回，永久删除才释放磁盘空间。</p>
+      <p class="project-note trash-note" data-i18n="projectList.trashNote">回收站里的项目会一直保留，直到你手动永久删除或清空。</p>
       <div id="trashGrid" class="project-grid"></div>
       <p id="trashEmpty" class="project-note" hidden data-i18n="projectList.trashEmpty">项目回收站是空的。</p>
     </section>
@@ -139,6 +145,6 @@
       </div>
     </div>
   </dialog>
-  <script src="/static/js/project-list.js?v=20261206.114200"></script>
+  <script src="/static/js/project-list.js?v=20261206.104500"></script>
 </body>
 </html>

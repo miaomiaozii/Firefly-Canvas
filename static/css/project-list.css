@@ -504,6 +504,12 @@ input:focus-visible {
   align-items: center;
 }
 
+.trash-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
 .trash-head .project-summary {
   font-size: var(--font-body);
   font-weight: var(--weight-regular);
@@ -530,10 +536,19 @@ input:focus-visible {
   border-block-start: var(--space-1) solid var(--line);
 }
 
+.project-transfer {
+  text-align: end;
+}
+
 .import-hint {
+  margin-block-end: var(--space-4);
   color: var(--muted);
   font-size: var(--font-body);
-  text-align: right;
+}
+
+.project-transfer progress {
+  width: min(100%, var(--layout-dialog-compact));
+  accent-color: var(--accent);
 }
 
 .create-dialog {

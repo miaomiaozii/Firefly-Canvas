@@ -17,6 +17,9 @@
   const nameInput = document.getElementById('projectName');
   const createError = document.getElementById('createError');
   const importFile = document.getElementById('importFile');
+  const importButton = document.getElementById('importProject');
+  const transferHint = document.getElementById('importHint');
+  const transferProgress = document.getElementById('transferProgress');
   const trashPanel = document.getElementById('trashPanel');
   const trashGrid = document.getElementById('trashGrid');
   const trashCount = document.getElementById('trashCount');
@@ -25,6 +28,7 @@
   const trashEmpty = document.getElementById('trashEmpty');
   const showTrash = document.getElementById('showTrash');
   const closeTrash = document.getElementById('closeTrash');
+  const clearTrash = document.getElementById('clearTrash');
   const cleanupDialog = document.getElementById('cleanupPreviewDialog');
   const cleanupProject = document.getElementById('cleanupPreviewProject');
   const cleanupCount = document.getElementById('cleanupCandidateCount');
@@ -52,8 +56,22 @@
   let projects = null;
   let projectRequest = 0;
   let trashRequest = 0;
+  let trashedProjects = null;
+  let trashBusy = false;
+  let transferBusy = false;
   let openMenu = null;
   const tr = key => window.StudioI18n?.t?.(key) || key;
+  const trf = (key, fields) => tr(key).replace(/\{(\w+)\}/g, (token, name) => fields[name] ?? token);
+  function reportFailure(error, fallback){
+    const message = dataError(error, fallback);
+    window.ffToast?.error(message);
+    return message;
+  }
+  function responseError(code, data){
+    const detail = data?.detail;
+    const reason = typeof detail === 'string' ? detail : detail?.message;
+    return new Error(reason || trf('projectList.httpError', {code}));
+  }
   function syncDockLabels(){
     document.getElementById('projectDock').setAttribute('aria-label', tr('projectList.tools'));
     trashLabel.textContent = trashCount.hidden ? tr('projectList.trashShort') :
@@ -99,7 +117,7 @@
       );
       const data = await response.json().catch(() => ({}));
       if(!isCurrentCleanup(session)) return;
-      if(!response.ok) throw new Error(data.detail || tr('projectList.cleanupFailed'));
+      if(!response.ok) throw responseError(response.status, data);
       const preview = data.preview || {};
       const candidates = Array.isArray(preview.candidates) ? preview.candidates : [];
       cleanupCount.textContent = String(preview.candidate_count || 0);
@@ -146,7 +164,7 @@
     } catch(error) {
       if(!isCurrentCleanup(session)) return;
       cleanupCount.textContent = '0';
-      cleanupError.textContent = error.message || tr('projectList.cleanupFailed');
+      cleanupError.textContent = reportFailure(error, 'projectList.cleanupFailed');
       session.confirmation = null;
       cleanupConfirmButton.hidden = true;
       cleanupConfirmArea.hidden = true;
@@ -156,7 +174,7 @@
     if(!cleanupDialog.open || cleanupConfirmButton.hidden || cleanupConfirmButton.disabled) return;
     const session = cleanupSession;
     if(!session?.confirmation || !isCurrentCleanup(session)){
-      cleanupConfirmError.textContent = tr('projectList.cleanupRepreview');
+      cleanupConfirmError.textContent = reportFailure(null, 'projectList.cleanupRepreview');
       return;
     }
     cleanupConfirmButton.disabled = true;
@@ -179,6 +197,7 @@
         cleanupConfirmError.textContent = expired
           ? tr('projectList.cleanupRepreview')
           : (detail || tr('projectList.cleanupConfirmFailed'));
+        window.ffToast?.error(cleanupConfirmError.textContent);
         // 确认已失效：保持禁用，用户必须重新预览。
         cleanupConfirmButton.disabled = expired;
         return;
@@ -202,10 +221,11 @@
       }
       cleanupConfirmError.textContent = tr('projectList.cleanupPartial')
         .replace('{count}', String(result.deleted_count || 0));
+      window.ffToast?.error(cleanupConfirmError.textContent);
       cleanupConfirmButton.disabled = false;
     } catch(error) {
       if(!isCurrentCleanup(session)) return;
-      cleanupConfirmError.textContent = error.message || tr('projectList.cleanupConfirmFailed');
+      cleanupConfirmError.textContent = reportFailure(error, 'projectList.cleanupConfirmFailed');
       cleanupConfirmButton.disabled = false;
     } finally {
       if(isCurrentCleanup(session) && !cleanupConfirmButton.hidden) cleanupConfirmButton.textContent = tr('projectList.cleanupConfirm');
@@ -343,6 +363,7 @@
       <button class="tool-button tool-icon project-more" type="button" aria-expanded="false">⋯</button>
       <div class="project-menu" role="group" hidden>
         <button class="project-action project-versions" type="button"></button>
+        <button class="project-action project-rename" type="button"></button>
         <button class="project-action project-duplicate" type="button"></button>
         <a class="project-action project-export" download></a>
         <button class="project-action project-cleanup-preview" type="button"></button>
@@ -365,6 +386,9 @@
     const versionsButton = card.querySelector('.project-versions');
     versionsButton.textContent = tr('projectList.versions');
     versionsButton.addEventListener('click', () => showVersions(project));
+    const renameButton = card.querySelector('.project-rename');
+    renameButton.textContent = tr('projectList.rename');
+    renameButton.addEventListener('click', () => renameFromCard(project, renameButton));
     const cleanupButton = card.querySelector('.project-cleanup-preview');
     if(project.cleanup_preview_available){
       cleanupButton.textContent = tr('projectList.cleanupPreview');
@@ -375,6 +399,10 @@
     const exportLink = card.querySelector('.project-export');
     exportLink.href = `/api/project-library/${encodeURIComponent(project.id)}/export`;
     exportLink.textContent = tr('projectList.export');
+    exportLink.addEventListener('click', event => {
+      event.preventDefault();
+      exportFromCard(project, exportLink.href);
+    });
     const duplicateButton = card.querySelector('.project-duplicate');
     duplicateButton.textContent = tr('projectList.duplicate');
     duplicateButton.addEventListener('click', async () => {
@@ -383,7 +411,7 @@
         await requestProjectMutation(`/api/project-library/${encodeURIComponent(project.id)}/duplicate`, 'POST', 'projectList.duplicateFailed');
         await load();
       } catch(error) {
-        status.textContent = error.message;
+        status.textContent = reportFailure(error, 'projectList.duplicateFailed');
       } finally {
         duplicateButton.disabled = false;
       }
@@ -406,13 +434,13 @@
                 await restoreProject(project);
                 window.ffToast?.success(tr('projectList.restoredToast').replace('{name}', () => project.name));
               } catch(error) {
-                window.ffToast?.error(error.message);
+                reportFailure(error, 'projectList.restoreFailed');
               }
             }
           }
         });
       } catch(error) {
-        status.textContent = error.message;
+        status.textContent = reportFailure(error, 'projectList.deleteFailed');
       } finally {
         deleteButton.disabled = false;
       }
@@ -444,8 +472,47 @@
   async function requestProjectMutation(url, method, failureKey){
     const response = await fetch(url, {method}).catch(() => { throw new Error(tr(failureKey)); });
     const data = await response.json().catch(() => ({}));
-    if(!response.ok) throw new Error(data.detail || tr(failureKey));
+    if(!response.ok) throw responseError(response.status, data);
     return data;
+  }
+  async function renameFromCard(project, button){
+    if(button.disabled) return;
+    button.disabled = true;
+    try {
+      const input = await window.ffDialog?.input({
+        title: tr('projectList.rename'), label: tr('projectList.projectName'), value: project.name,
+        okText: tr('projectList.rename'), cancelText: tr('common.cancel'),
+      });
+      if(typeof input !== 'string') return;
+      const title = input.trim();
+      if(!title) return;
+      if(title.length > 60) throw new Error(tr('projectList.renameTooLong'));
+      if(title === project.name) return;
+      const url = `/api/project-library/${encodeURIComponent(project.id)}`;
+      const opened = await requestProjectMutation(url, 'GET', 'projectList.renameFailed');
+      const revision = opened.canvas?.revision;
+      if(!Number.isSafeInteger(revision)) throw new Error(tr('projectList.renameFailed'));
+      // The canvas title is the source of the project name. Do not overwrite a title changed while the dialog was open.
+      if(opened.canvas.title !== project.name) throw new Error(tr('projectList.renameConflict'));
+      const response = await fetch(`${url}/canvas`, {
+        method:'PATCH', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({base_revision:revision, mutations:[{op:'set_canvas_meta', title}]}),
+      });
+      const result = await response.json().catch(() => ({}));
+      if(response.status === 409) throw new Error(tr('projectList.renameConflict'));
+      if(!response.ok) throw responseError(response.status, result);
+      if(result.saved === false){
+        const flushed = await requestProjectMutation(`${url}/flush`, 'POST', 'projectList.renameFailed');
+        if(flushed.saved === false || Number(flushed.revision) < Number(result.revision)){
+          throw new Error(tr('projectList.renameNotSaved'));
+        }
+      }
+      await load();
+    } catch(error) {
+      status.textContent = reportFailure(error, 'projectList.renameFailed');
+    } finally {
+      button.disabled = false;
+    }
   }
   async function restoreProject(project){
     const {project: restored} = await requestProjectMutation(`/api/project-library/trash/${encodeURIComponent(project.id)}/restore`, 'POST', 'projectList.restoreFailed');
@@ -469,20 +536,19 @@
     const purge = card.querySelector('.purge');
     restore.textContent = tr('projectList.restore');
     purge.textContent = tr('projectList.purge');
-    let busy = false;
-    const act = callback => async () => {
-      if(busy) return;
-      busy = true;
+    const act = (callback, failureKey) => async () => {
+      if(trashBusy) return;
+      setTrashBusy(true);
       status.textContent = '';
       try {
         await callback();
       } catch(error) {
-        status.textContent = error.message;
+        status.textContent = reportFailure(error, failureKey);
       } finally {
-        busy = false;
+        setTrashBusy(false);
       }
     };
-    restore.addEventListener('click', act(() => restoreProject(project)));
+    restore.addEventListener('click', act(() => restoreProject(project), 'projectList.restoreFailed'));
     purge.addEventListener('click', act(async () => {
       // #347：永久删除无法撤销，必须先确认。
       const confirmKey = project.metadata_missing ? 'projectList.purgeMetadataMissingConfirm' : 'projectList.purgeConfirm';
@@ -493,19 +559,68 @@
         cancelText: tr('common.cancel'),
         danger: true,
       }))) return;
-      await requestProjectMutation(`/api/project-library/trash/${encodeURIComponent(project.id)}`, 'DELETE', 'projectList.purgeFailed');
+      await permanentlyDeleteProject(project);
       await loadTrash();
-    }));
+    }, 'projectList.purgeFailed'));
     return card;
   }
+  function permanentlyDeleteProject(project){
+    return requestProjectMutation(`/api/project-library/trash/${encodeURIComponent(project.id)}`, 'DELETE', 'projectList.purgeFailed');
+  }
+  function setTrashBusy(busy){
+    trashBusy = busy;
+    if(clearTrash) clearTrash.disabled = busy || !trashedProjects?.length;
+    trashGrid.querySelectorAll('.trash-actions button').forEach(button => { button.disabled = busy; });
+  }
+  clearTrash?.addEventListener('click', async () => {
+    if(trashBusy || trashPanel.hidden || !trashedProjects?.length) return;
+    // Both approvals apply to this list only; projects added later must not be deleted by it.
+    const targets = trashedProjects.slice();
+    status.textContent = '';
+    setTrashBusy(true);
+    let next = 0;
+    let deleting = false;
+    try {
+      const fields = {count: targets.length};
+      for(const key of ['projectList.clearTrashConfirm', 'projectList.clearTrashConfirmAgain']){
+        const approved = await window.ffDialog?.ask({
+          title: tr('projectList.clearTrash'), message: trf(key, fields), danger: true,
+          confirmText: tr('projectList.purge'), cancelText: tr('common.cancel'),
+        });
+        if(approved !== true || trashPanel.hidden) return;
+      }
+      deleting = true;
+      for(; next < targets.length; next++) await permanentlyDeleteProject(targets[next]);
+      await loadTrash();
+      window.ffToast?.success(trf('projectList.clearTrashDone', fields));
+    } catch(error) {
+      // Re-read after a failed response: the server may have removed the project before the connection broke.
+      if(deleting) await loadTrash();
+      const stillInTrash = trashedProjects && new Set(trashedProjects.map(project => project.id));
+      const remaining = targets.slice(next).filter(project => !stillInTrash || stillInTrash.has(project.id));
+      const names = remaining.map(project => project.name || project.id).join(tr('projectList.listSeparator'));
+      status.textContent = trf(stillInTrash ? 'projectList.clearTrashStopped' : 'projectList.clearTrashUnverified', {
+        reason: dataError(error, 'projectList.purgeFailed'), count: remaining.length, names,
+      });
+      window.ffToast?.error(status.textContent);
+    } finally {
+      setTrashBusy(false);
+      if(!trashPanel.hidden && document.activeElement === document.body){
+        (clearTrash.disabled ? closeTrash : clearTrash).focus({preventScroll:true});
+      }
+    }
+  });
   async function loadTrash(){
     const request = ++trashRequest;
+    trashedProjects = null;
+    setTrashBusy(trashBusy);
     try {
       const response = await fetch('/api/project-library/trash');
       const data = await response.json().catch(() => ({}));
       if(request !== trashRequest) return;
-      if(!response.ok) throw new Error(data.detail || tr('projectList.trashFailed'));
+      if(!response.ok) throw responseError(response.status, data);
       const trashed = data.projects || [];
+      trashedProjects = trashed;
       const active = document.activeElement;
       const focusedCard = active.closest('#trashGrid .trash-card');
       trashCount.textContent = String(trashed.length);
@@ -513,29 +628,30 @@
       syncDockLabels();
       trashGrid.replaceChildren(...trashed.map(trashCard));
       trashEmpty.hidden = trashed.length !== 0;
+      setTrashBusy(trashBusy);
       if(focusedCard) focusCard(trashGrid, focusedCard.dataset.projectId, active.matches('.purge') ? '.purge' : '.restore', closeTrash);
     } catch(error) {
       if(request !== trashRequest) return;
       trashCount.hidden = true;
       syncDockLabels();
-      if(!trashPanel.hidden) status.textContent = dataError(error, 'projectList.trashFailed');
+      if(!trashPanel.hidden) status.textContent = reportFailure(error, 'projectList.trashFailed');
     }
   }
   function dataError(error, fallback){
-    return error instanceof TypeError ? tr(fallback) : error.message || tr(fallback);
+    return error instanceof TypeError ? tr(fallback) : error?.message || tr(fallback);
   }
   async function load(){
     const request = ++projectRequest;
     try {
       const response = await fetch('/api/project-library');
-      if(!response.ok) throw new Error(tr('projectList.readFailed'));
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
+      if(!response.ok) throw responseError(response.status, data);
       if(request !== projectRequest) return;
       projects = data.projects || [];
       status.textContent = '';
       render();
     } catch(error) {
-      if(request === projectRequest) status.textContent = dataError(error, 'projectList.readFailed');
+      if(request === projectRequest) status.textContent = reportFailure(error, 'projectList.readFailed');
     }
   }
   function refreshLibrary(){
@@ -555,7 +671,7 @@
       focusCard(grid, session.projectId, '.project-more', gridCreate.hidden ? search : gridCreate);
     }
   });
-  document.getElementById('importProject').addEventListener('click', () => importFile.click());
+  importButton.addEventListener('click', () => importFile.click());
   function closeTrashPanel(){
     trashPanel.hidden = true;
     library.hidden = false;
@@ -597,37 +713,111 @@
     showTrash.focus();
   });
   search.addEventListener('input', render);
+  function showTransferProgress(key, event){
+    const measurable = event?.lengthComputable && event.total > 0;
+    transferHint.textContent = measurable
+      ? trf('projectList.transferPercent', {stage: tr(key), percent: Math.min(100, Math.floor(100 * event.loaded / event.total))})
+      : tr(key);
+    if(measurable){
+      transferProgress.max = event.total;
+      transferProgress.value = event.loaded;
+    } else {
+      transferProgress.removeAttribute('value');
+    }
+  }
+  async function withProjectTransfer(startKey, failureKey, run){
+    if(transferBusy) return;
+    transferBusy = true;
+    importButton.disabled = true;
+    transferHint.hidden = transferProgress.hidden = false;
+    showTransferProgress(startKey);
+    try {
+      await run();
+    } catch(error) {
+      const action = tr(failureKey);
+      const reason = dataError(error, failureKey);
+      status.textContent = reason === action ? action : trf('projectList.operationFailed', {action, reason});
+      window.ffToast?.error(status.textContent);
+    } finally {
+      transferHint.hidden = transferProgress.hidden = true;
+      transferBusy = false;
+      importButton.disabled = false;
+    }
+  }
+  function transferProject(method, url, body, responseType, observe){
+    // XHR provides browser-observed upload bytes and can receive the download as a Blob.
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open(method, url);
+      request.responseType = responseType;
+      observe(request);
+      request.addEventListener('load', () => resolve(request), {once:true});
+      request.addEventListener('error', () => reject(new Error(tr('projectList.transferNetworkError'))), {once:true});
+      request.addEventListener('abort', () => reject(new Error(tr('projectList.transferAborted'))), {once:true});
+      request.send(body);
+    });
+  }
+  function saveExportBlob(blob, request, name){
+    const disposition = request.getResponseHeader('Content-Disposition') || '';
+    let filename = disposition.match(/(?:^|;)\s*filename="([^"]+)"/i)?.[1] || `${name}.fly`;
+    const encoded = disposition.match(/(?:^|;)\s*filename\*=UTF-8''([^;]+)/i)?.[1];
+    if(encoded){
+      try { filename = decodeURIComponent(encoded); } catch { /* Keep the plain fallback for a malformed header. */ }
+    }
+    const href = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    // Let the browser acquire the object URL before releasing it.
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+  }
+  function exportFromCard(project, url){
+    return withProjectTransfer('projectList.exportPreparing', 'projectList.exportFailed', async () => {
+      const result = await transferProject('GET', url, null, 'blob', request => {
+        request.addEventListener('progress', event => showTransferProgress('projectList.exporting', event));
+      });
+      if(result.status < 200 || result.status >= 300){
+        let data;
+        if(result.response?.size < 65536) data = await result.response.text().then(JSON.parse).catch(() => null);
+        throw responseError(result.status, data);
+      }
+      if(!result.response?.size) throw new Error(tr('projectList.exportEmpty'));
+      saveExportBlob(result.response, result, project.name);
+    });
+  }
   importFile.addEventListener('change', async () => {
     const file = importFile.files?.[0];
+    importFile.value = '';
     if(!file) return;
-    const hint = document.getElementById('importHint');
-    hint.hidden = false;
-    hint.textContent = tr('projectList.importing');
-    const body = new FormData();
-    body.append('file', file, file.name);
-    try {
-      const response = await fetch('/api/project-library/import', {method:'POST', body});
-      const data = await response.json().catch(() => ({}));
-      if(!response.ok) throw new Error(data.detail || tr('projectList.importFailed'));
-      openProject(data.project);
-    } catch(error) {
-      hint.textContent = error.message || tr('projectList.importFailed');
-      importFile.value = '';
-    }
+    await withProjectTransfer('projectList.importing', 'projectList.importFailed', async () => {
+      const body = new FormData();
+      body.append('file', file, file.name);
+      const result = await transferProject('POST', '/api/project-library/import', body, 'json', request => {
+        request.upload.addEventListener('progress', event => showTransferProgress('projectList.importing', event));
+        request.upload.addEventListener('load', () => showTransferProgress('projectList.importProcessing'), {once:true});
+      });
+      if(result.status < 200 || result.status >= 300) throw responseError(result.status, result.response);
+      if(!result.response?.project?.id || !result.response.project.canvas_id) throw new Error(tr('projectList.importBadResponse'));
+      openProject(result.response.project);
+    });
   });
   form.addEventListener('submit', async event => {
     event.preventDefault();
     createError.textContent = '';
     const name = nameInput.value.trim();
-    if(!name){ createError.textContent = tr('projectList.enterName'); return; }
+    if(!name){ createError.textContent = reportFailure(null, 'projectList.enterName'); return; }
     try {
       const response = await fetch('/api/project-library', {
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name}),
       });
-      if(!response.ok) throw new Error(tr('projectList.createFailed'));
-      openProject((await response.json()).project);
+      const data = await response.json().catch(() => ({}));
+      if(!response.ok) throw responseError(response.status, data);
+      openProject(data.project);
     } catch(error) {
-      createError.textContent = error.message || tr('projectList.createFailed');
+      createError.textContent = reportFailure(error, 'projectList.createFailed');
     }
   });
   // ── 版本历史 / diff 确认 / 回滚（issue #257；先存当前再回滚，ADR 0018 语义）────────
@@ -683,7 +873,7 @@
     } catch(error){
       if(!isCurrent()) return;
       versionsList.replaceChildren();
-      versionsError.textContent = error.message || tr('projectList.versionsFailed');
+      versionsError.textContent = reportFailure(error, 'projectList.versionsFailed');
     }
   }
   function renderVersionsList(session, versions){
@@ -780,7 +970,7 @@
       }
     } catch(error){
       if(!isCurrentVersionDiff(session, diff)) return;
-      versionsDiffSummary.textContent = error.message || tr('projectList.versionsDiffFailed');
+      versionsDiffSummary.textContent = reportFailure(error, 'projectList.versionsDiffFailed');
     }
   }
   function renderVersionDiff(data){
@@ -870,7 +1060,7 @@
       await Promise.all([loadVersionsList(session), load()]);
     } catch(error){
       if(!isCurrentVersionDiff(session, diff)) return;
-      versionsRestoreError.textContent = error.message || tr('projectList.versionsRestoreFailed');
+      versionsRestoreError.textContent = reportFailure(error, 'projectList.versionsRestoreFailed');
     } finally {
       if(isCurrentVersionDiff(session, diff) && !versionsRestoreButton.hidden){
         versionsRestoreButton.disabled = false;
