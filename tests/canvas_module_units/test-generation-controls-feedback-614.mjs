@@ -72,11 +72,33 @@ test('#614 Cancel reports the authoritative already-finished outcome, never canc
 test('#614 only latest same-node generation history can announce cancellation', () => {
     const {ctx} = feedbackFixture();
     const ids = fromContext([...ctx.cancelledGenerationNodeIds([
-        {type:'online-image',result_node_id:'same',status:'succeeded'},
-        {type:'online-image',result_node_id:'same',status:'cancelled'},
+        {type:'online-image',result_node_id:'same',status:'succeeded',completed_at:2000},
+        {type:'online-image',result_node_id:'same',status:'cancelled',completed_at:1000},
         {type:'online-image',result_node_id:'result',status:'cancelled'},
         {type:'online-video',result_node_id:'different',status:'failed'},
         {type:'other',result_node_id:'not-generation',status:'cancelled'},
     ])]);
     assert.deepEqual(ids,['result']);
+});
+
+for(const ordering of ['oldest first', 'newest first', 'mixed']){
+    test(`#614 cancellation uses the latest receipt with history ${ordering}`, () => {
+        const {ctx} = feedbackFixture();
+        const oldCancel = {type:'online-image',result_node_id:'rerun',status:'cancelled',created_at:1000};
+        const newSuccess = {type:'online-image',result_node_id:'rerun',status:'succeeded',completed_at:2000,created_at:500};
+        const oldSuccess = {type:'online-video',nodeId:'stopped',status:'succeeded',createdAt:900};
+        const newCancel = {type:'online-video',nodeId:'stopped',status:'cancelled',createdAt:2100};
+        const rows = ordering === 'oldest first' ? [oldSuccess,oldCancel,newSuccess,newCancel]
+            : ordering === 'newest first' ? [newCancel,newSuccess,oldCancel,oldSuccess]
+            : [oldCancel,newCancel,oldSuccess,newSuccess];
+        assert.deepEqual(fromContext([...ctx.cancelledGenerationNodeIds(rows)]), ['stopped']);
+    });
+}
+
+test('#614 last stored receipt wins when completion timestamps tie', () => {
+    const {ctx} = feedbackFixture();
+    const cancelled = {type:'online-image',result_node_id:'rerun',status:'cancelled',completed_at:2000,created_at:1500};
+    const succeeded = {type:'online-image',result_node_id:'rerun',status:'succeeded',created_at:2000};
+    assert.deepEqual(fromContext([...ctx.cancelledGenerationNodeIds([cancelled,succeeded])]), []);
+    assert.deepEqual(fromContext([...ctx.cancelledGenerationNodeIds([succeeded,cancelled])]), ['rerun']);
 });

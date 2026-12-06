@@ -11074,9 +11074,13 @@ function cancelledGenerationNodeIds(history){
     for(const record of history || []){
         if(record?.type !== 'online-image' && record?.type !== 'online-video') continue;
         const nodeId = String(record.result_node_id || record.nodeId || '');
-        if(nodeId && !latest.has(nodeId)) latest.set(nodeId, record.status);
+        if(!nodeId) continue;
+        const at = Number(record.completed_at || record.created_at || record.createdAt || 0) || 0;
+        const previous = latest.get(nodeId);
+        // #614: History may be reordered; equal timestamps use the later stored receipt.
+        if(!previous || at >= previous.at) latest.set(nodeId, {at, status:record.status});
     }
-    return new Set([...latest].filter(([, status]) => status === 'cancelled').map(([nodeId]) => nodeId));
+    return new Set([...latest].filter(([, record]) => record.status === 'cancelled').map(([nodeId]) => nodeId));
 }
 function render(){
     window.dispatchEvent(new CustomEvent('studio-canvas-selection-sync', {detail:{locate:focusRevealNode}}));
