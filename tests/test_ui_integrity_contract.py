@@ -123,7 +123,7 @@ class UiIntegrityContractTests(unittest.TestCase):
 
     def test_key_overlay_close_controls_use_compact_geometry(self):
         self.assertIn(
-            ".smart-settings-head .preview-icon-btn,\n.shortcut-head .preview-icon-btn { border-radius:8px; }",
+            ".smart-settings-head .preview-icon-btn,\n.shortcut-head .preview-icon-btn { border-radius:var(--radius-utility); }",
             STYLES,
         )
 

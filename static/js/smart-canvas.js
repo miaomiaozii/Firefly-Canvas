@@ -19737,7 +19737,39 @@ function enterSmartChatDock(){
     if(debouncedSaveTimer || canvasSyncInFlight) return;
     void window.FireflyChatDockClient?.enterDock();
 }
+// #598 工具栏按类别分组（导航 / 内容 / 标记与整理 / 工具 / 保存），组间插分隔线。
+// 只调整 DOM 顺序与层级，不改按钮功能；分组容器不加 aria-label：文案要新增 i18n key，超出本票文件范围。
+const SMART_TOOLBAR_GROUPS = [
+    // 撤销/重做用 class 选择器：写 id 会给 canvas-undo.js 的 smartUndoButton/smartRedoButton 加上核心引用。
+    ['.smart-back', '.smart-undo', '.smart-redo'],
+    ['#smartHistoryToggle', '#assetToggle', '#smartSearchToggle', '#smartChatDockOpen', '#smartRetrievalToggle'],
+    ['#smartMarkedToggle', '#smartArrangeBtn', '#smartBatchRenameBtn', '#smartExcelExportBtn', '#smartAgentFollowToggle'],
+    ['#smartShortcutToggle', '#smartSettingsLink'],
+    ['#smartSaveButton'],
+];
+function groupSmartToolbar(){
+    const nav = document.querySelector('.smart-top-left.smart-toolbar');
+    if(!nav || nav.dataset.toolbarGrouped === '1') return;
+    const directButtons = [...nav.children].filter(child => child.tagName === 'BUTTON');
+    const groups = SMART_TOOLBAR_GROUPS.map(selectors => selectors.map(selector => nav.querySelector(selector)).filter(Boolean)).filter(group => group.length > 0);
+    if(groups.length === 0 || groups.flat().length !== directButtons.length) return;
+    nav.dataset.toolbarGrouped = '1';
+    groups.forEach((group, index) => {
+        if(index > 0){
+            const divider = document.createElement('span');
+            divider.className = 'smart-toolbar-divider';
+            divider.setAttribute('aria-hidden', 'true');
+            nav.appendChild(divider);
+        }
+        const box = document.createElement('div');
+        box.className = 'smart-toolbar-group';
+        box.setAttribute('role', 'group');
+        group.forEach(button => box.appendChild(button));
+        nav.appendChild(box);
+    });
+}
 window.onload = async () => {
+    groupSmartToolbar();
     applyTheme(localStorage.getItem('studio_theme') || localStorage.getItem('canvas_theme') || 'light');
     loadPromptPresets();
     loadPromptTemplateGroups();

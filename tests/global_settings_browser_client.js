@@ -161,7 +161,7 @@
     const selectHeight = providerSelect ? px(getComputedStyle(providerSelect).height) : 0;
     const textareaHeight = providerTextarea ? px(getComputedStyle(providerTextarea).minHeight) : 0;
     const checkboxStyle = providerCheckbox ? getComputedStyle(providerCheckbox) : null;
-    record('form control heights preserve native checks and textarea', Math.abs(inputHeight - 34) < 0.25 && Math.abs(selectHeight - 34) < 0.25 && textareaHeight >= 90 && px(checkboxStyle?.width) <= 20 && px(checkboxStyle?.height) <= 20, `input=${inputHeight} select=${selectHeight} textareaMin=${textareaHeight} checkbox=${checkboxStyle?.width || 'missing'}x${checkboxStyle?.height || 'missing'}`);
+    record('form control heights preserve native checks and textarea', Math.abs(inputHeight - 32) < 0.25 && Math.abs(selectHeight - 32) < 0.25 && textareaHeight >= 90 && px(checkboxStyle?.width) <= 20 && px(checkboxStyle?.height) <= 20, `input=${inputHeight} select=${selectHeight} textareaMin=${textareaHeight} checkbox=${checkboxStyle?.width || 'missing'}x${checkboxStyle?.height || 'missing'}`);
 
     const radii = {
       section: section ? px(getComputedStyle(section).borderRadius) : 0,
@@ -169,12 +169,22 @@
       input: providerInput ? px(getComputedStyle(providerInput).borderRadius) : 0,
       button: savePrefs ? px(getComputedStyle(savePrefs).borderRadius) : 0,
     };
-    record('settings radius scale is mapped', radii.section === 12 && radii.editor === 8 && radii.input === 8 && radii.button === 6, JSON.stringify(radii));
+    record('settings radius scale is mapped', radii.section === 12 && radii.editor === 10 && radii.input === 6 && radii.button === 6, JSON.stringify(radii));
     const buttonHeights = [...categories, savePrefs, saveProviders].map(el => px(getComputedStyle(el).height));
-    record('settings uses 30px toolbar buttons', buttonHeights.every(height => height === 30), buttonHeights);
+    record('settings uses 32px toolbar buttons', buttonHeights.every(height => height === 32), buttonHeights);
 
     const sectionStyle = section ? getComputedStyle(section) : null;
-    record('settings uses the dotted workspace and solid grouped cards', getComputedStyle(document.body).backgroundImage.startsWith('radial-gradient(') && sectionStyle?.backgroundImage === 'none', getComputedStyle(document.body).backgroundImage);
+    record('settings uses a plain workspace and solid grouped cards', getComputedStyle(document.body).backgroundImage === 'none' && sectionStyle?.backgroundImage === 'none', getComputedStyle(document.body).backgroundImage);
+
+    if (innerWidth > 760) {
+      // #598：内容列 720px 居中（plan 4.4）——宽度与左右留白都要实测，窄屏走单列不适用。
+      const mainRect = document.querySelector('.settings-main').getBoundingClientRect();
+      const sidebarRect = document.querySelector('.settings-sidebar').getBoundingClientRect();
+      const shellRect = document.querySelector('.settings-shell').getBoundingClientRect();
+      const leftGap = mainRect.left - sidebarRect.right;
+      const rightGap = shellRect.right - mainRect.right;
+      record('settings content column is 720px and centered', Math.abs(mainRect.width - 720) < 1 && Math.abs(leftGap - rightGap) < 1, `width=${mainRect.width} leftGap=${leftGap} rightGap=${rightGap}`);
+    }
 
     const interactive = [...document.querySelectorAll('button, select, textarea, input:not([type="checkbox"]):not([type="radio"]), .model-option')];
     const undersized = interactive.filter(el => px(getComputedStyle(el).fontSize) < 12);

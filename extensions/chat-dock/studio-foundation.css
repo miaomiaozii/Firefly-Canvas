@@ -78,7 +78,9 @@
   --shadow-node: none;
   --shadow-control: 0 1px 2px var(--shadow);
   --shadow-overlay: 0 8px 24px var(--shadow), 0 0 0 1px var(--line);
-  --modal-backdrop: rgba(0, 0, 0, .7);
+  /* #598：对话框阴影与遮罩（plan 3.3/3.4）；遮罩由 --shadow-color 调出，不新增颜色字面量。 */
+  --shadow-modal: 0 24px 64px var(--shadow), 0 0 0 1px var(--line);
+  --modal-backdrop: color-mix(in srgb, var(--shadow-color) 60%, var(--transparent));
   --shadow-color: #000000;
   --transparent: transparent;
   --icon-ink: currentColor;
@@ -96,10 +98,14 @@
   --line-2: var(--line);
   --text-main: var(--text);
 
-  --radius-panel: 12px;
-  --radius-card: 8px;
-  --radius-input: 8px;
+  /* #598：圆角按 plan 3.3 统一——chip 4 / 按钮·输入 6 / 节点卡 10 / 节点内图片 8 / 面板 12 / 对话框 16。 */
+  --radius-chip: 4px;
   --radius-utility: 6px;
+  --radius-input: 6px;
+  --radius-image: 8px;
+  --radius-card: 10px;
+  --radius-panel: 12px;
+  --radius-dialog: 16px;
   --radius-pill: 999px;
 
   --space-1: 1px;
@@ -111,11 +117,16 @@
   --space-12: 12px;
   --space-16: 16px;
   --space-24: 24px;
+  --space-32: 32px;
+  --space-48: 48px;
 
-  --height-utility: 30px;
-  --height-control: 34px;
-  --height-input: 34px;
+  /* #598：控件高度按 plan 3.4 统一——按钮/输入 32、密集行 28、标签/徽标 22。 */
+  --height-utility: 32px;
+  --height-control: 32px;
+  --height-input: 32px;
   --height-composer: 32px;
+  --height-dense: 28px;
+  --height-label: 22px;
   --min-height-textarea: 90px;
   --size-icon: 14px;
   --layout-wide: 1280px;
@@ -191,4 +202,5 @@ html.studio-theme-dark {
   --shadow-node: none;
   --shadow-control: 0 1px 2px var(--shadow);
   --shadow-overlay: 0 8px 24px var(--shadow), 0 0 0 1px var(--line);
+  --shadow-modal: 0 24px 64px var(--shadow), 0 0 0 1px var(--line);
 }

@@ -164,10 +164,10 @@
     }
     checkCenteredGrid(document.querySelector('#projectGrid'), pageTitle, 'project');
     check('cards use the shared panel radius', px(getComputedStyle(visibleSeed).borderRadius) === tokenPx('--radius-panel'));
-    check('placeholder is a decorative 16:10 dot matrix', (() => {
+    check('placeholder is a neutral 16:10 frame', (() => {
       const thumb = visibleSeed.querySelector('.project-thumb');
       const bounds = thumb.getBoundingClientRect();
-      return thumb.getAttribute('aria-hidden') === 'true' && getComputedStyle(thumb).backgroundImage.startsWith('radial-gradient') && Math.abs(bounds.width / bounds.height - 1.6) < 0.01;
+      return thumb.getAttribute('aria-hidden') === 'true' && getComputedStyle(thumb).backgroundImage === 'none' && Math.abs(bounds.width / bounds.height - 1.6) < 0.01;
     })());
 
     const initialTheme = document.documentElement.classList.contains('studio-theme-dark') ? 'dark' : 'light';
@@ -193,7 +193,7 @@
     document.querySelector('#gridCreate').click();
     check('create tile opens the new project dialog', Boolean(dialog?.open));
     const dialogInputStyle = getComputedStyle(document.querySelector('#projectName'));
-    check('create dialog form uses shared control typography', Math.abs(px(dialogInputStyle.height) - 34) < 0.25 && px(dialogInputStyle.fontSize) === 12 && px(dialogInputStyle.borderRadius) === 8 && px(getComputedStyle(dialog).borderRadius) === 12, `input=${dialogInputStyle.height}/${dialogInputStyle.fontSize}/${dialogInputStyle.borderRadius} dialog=${getComputedStyle(dialog).borderRadius}`);
+    check('create dialog form uses shared control typography', Math.abs(px(dialogInputStyle.height) - 32) < 0.25 && px(dialogInputStyle.fontSize) === 12 && px(dialogInputStyle.borderRadius) === 6 && px(getComputedStyle(dialog).borderRadius) === 16, `input=${dialogInputStyle.height}/${dialogInputStyle.fontSize}/${dialogInputStyle.borderRadius} dialog=${getComputedStyle(dialog).borderRadius}`);
     document.querySelector('#projectName').value = '';
     document.querySelector('#createForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     check('empty project name is rejected', Boolean(document.querySelector('#createError')?.textContent));

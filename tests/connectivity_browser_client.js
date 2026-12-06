@@ -404,8 +404,13 @@
         const toolbar = document.querySelector('.smart-toolbar');
         const minimap = document.getElementById('minimap');
         const shellBackground = getComputedStyle(shell).backgroundImage;
-        assertion('workspace keeps one dot background layer', (shellBackground.match(/radial-gradient/g) || []).length === 1 && !/linear-gradient|ellipse/i.test(shellBackground), shellBackground);
-        assertion('workspace chrome remains one toolbar plus visible minimap', toolbar?.children.length === 11 && [...document.querySelectorAll('.smart-back,.smart-undo,.smart-redo,.smart-settings,.smart-save,.smart-shortcut-toggle,.smart-log-toggle,.asset-toggle,#smartArrangeBtn,#smartExcelExportBtn,#smartMarkedToggle')].every(control => control.closest('.smart-toolbar') === toolbar) && getComputedStyle(minimap).display !== 'none', {toolbar:toolbar?.children.length, minimap:getComputedStyle(minimap).display});
+        // #598：画布去点阵，背景只剩 --page 底色。
+        assertion('workspace keeps a flat page background', shellBackground === 'none', shellBackground);
+        const toolbarChildren = [...(toolbar?.children || [])];
+        const toolbarGroups = toolbarChildren.filter(child => child.classList.contains('smart-toolbar-group'));
+        const toolbarDividers = toolbarChildren.filter(child => child.classList.contains('smart-toolbar-divider'));
+        // #598：工具栏直接子元素只剩分组容器与分隔线（分隔线 = 组数 - 1）。
+        assertion('workspace chrome remains one toolbar plus visible minimap', toolbarGroups.length >= 1 && toolbarDividers.length === toolbarGroups.length - 1 && toolbarChildren.every(child => child.classList.contains('smart-toolbar-group') || child.classList.contains('smart-toolbar-divider')) && [...document.querySelectorAll('.smart-back,.smart-undo,.smart-redo,.smart-settings,.smart-save,.smart-shortcut-toggle,.smart-log-toggle,.asset-toggle,#smartArrangeBtn,#smartExcelExportBtn,#smartMarkedToggle')].every(control => control.closest('.smart-toolbar') === toolbar) && getComputedStyle(minimap).display !== 'none', {toolbar:toolbarChildren.length, groups:toolbarGroups.length, minimap:getComputedStyle(minimap).display});
 
         const composer = document.getElementById('composer');
         const composerRect = composer.getBoundingClientRect();

@@ -584,7 +584,7 @@ def inspect_scene(
           }});
           const unnamedIconButtons=iconButtons.filter(button=>!String(button.getAttribute('aria-label')||'').trim()).map(button=>button.id||button.className);
           const untitledIconButtons=iconButtons.filter(button=>!String(button.getAttribute('title')||'').trim()).map(button=>button.id||button.className);
-          const compact=[...document.querySelectorAll('.smart-top-left > button,.preview-icon-btn,.log-buttons button,.composer-view-btn,.smart-log-detail-actions button')].filter(visible).map(button=>{{const style=getComputedStyle(button);return {{radius:parseFloat(style.borderRadius)||0,border:parseFloat(style.borderTopWidth)||0}};}});
+          const compact=[...document.querySelectorAll('.smart-top-left button,.preview-icon-btn,.log-buttons button,.composer-view-btn,.smart-log-detail-actions button')].filter(visible).map(button=>{{const style=getComputedStyle(button);return {{radius:parseFloat(style.borderRadius)||0,border:parseFloat(style.borderTopWidth)||0}};}});
           const dynamic=document.querySelector('#dynamicParams');
           const history=document.querySelector('#smartHistoryList');
           const createGrid=document.querySelector('#createMenu .create-menu-grid');

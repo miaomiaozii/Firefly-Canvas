@@ -91,34 +91,46 @@
     const shellStyle = getComputedStyle(shell);
     const shellBackground = shellStyle.backgroundImage;
     const shellBefore = getComputedStyle(shell, '::before');
-    check('画布背景只有一层均匀点阵', (shellBackground.match(/radial-gradient/g) || []).length === 1 && !/linear-gradient|ellipse/i.test(shellBackground), shellBackground);
-    check('画布点阵间距为 24-26px', /^2[4-6]px\s+2[4-6]px$/.test(shellStyle.backgroundSize), shellStyle.backgroundSize);
+    // #598：画布去点阵（plan-final 3.4），背景只留 --page 底色。
+    check('画布背景没有点阵', shellBackground === 'none', shellBackground);
     check('画布没有 ambient 伪元素 band', shellBefore.content === 'none' && shellBefore.backgroundImage === 'none', `${shellBefore.content} / ${shellBefore.backgroundImage}`);
 
     const toolbar = document.querySelector('.smart-toolbar[role="toolbar"]');
-    const toolbarControls = toolbar ? [...toolbar.children] : [];
+    // #598：按钮移进 5 个 .smart-toolbar-group，组间 4 条 .smart-toolbar-divider。
+    const toolbarGroups = toolbar ? [...toolbar.children].filter(child => child.classList.contains('smart-toolbar-group')) : [];
+    const toolbarDividers = toolbar ? [...toolbar.children].filter(child => child.classList.contains('smart-toolbar-divider')) : [];
+    const toolbarControls = toolbar ? [...toolbar.querySelectorAll('button')] : [];
+    // #598：按 review 848 批准的五组顺序重排（导航 / 内容 / 标记与整理 / 工具 / 保存）。
     const toolbarOrder = [
       toolbarControls[0]?.matches('.smart-back'),
       toolbarControls[1]?.id === 'smartUndoButton',
       toolbarControls[2]?.id === 'smartRedoButton',
-      toolbarControls[3]?.id === 'smartSettingsLink',
-      toolbarControls[4]?.id === 'smartShortcutToggle',
-      toolbarControls[5]?.id === 'smartHistoryToggle',
-      toolbarControls[6]?.id === 'assetToggle',
-      toolbarControls[7]?.id === 'smartSaveButton',
+      toolbarControls[3]?.id === 'smartHistoryToggle',
+      toolbarControls[4]?.id === 'assetToggle',
+      toolbarControls[5]?.id === 'smartSearchToggle',
+      toolbarControls[6]?.id === 'smartChatDockOpen',
+      toolbarControls[7]?.id === 'smartRetrievalToggle',
+      toolbarControls[8]?.id === 'smartMarkedToggle',
+      toolbarControls[9]?.id === 'smartArrangeBtn',
+      toolbarControls[10]?.id === 'smartBatchRenameBtn',
+      toolbarControls[11]?.id === 'smartExcelExportBtn',
+      toolbarControls[12]?.id === 'smartAgentFollowToggle',
+      toolbarControls[13]?.id === 'smartShortcutToggle',
+      toolbarControls[14]?.id === 'smartSettingsLink',
+      toolbarControls[15]?.id === 'smartSaveButton',
     ];
     // #172：工具栏控件集合随产品功能增长（整理选中 / 导出选中结果 / 已标记），
     // 规范约束的是「唯一工具栏 + 规范控件的相对顺序」，不是控件总数。
-    const canonicalToolbarSelectors = ['.smart-back', '#smartUndoButton', '#smartRedoButton', '#smartSettingsLink', '#smartShortcutToggle', '#smartHistoryToggle', '#assetToggle', '#smartSaveButton'];
+    const canonicalToolbarSelectors = ['.smart-back', '#smartUndoButton', '#smartRedoButton', '#smartHistoryToggle', '#assetToggle', '#smartSearchToggle', '#smartChatDockOpen', '#smartRetrievalToggle', '#smartMarkedToggle', '#smartArrangeBtn', '#smartBatchRenameBtn', '#smartExcelExportBtn', '#smartAgentFollowToggle', '#smartShortcutToggle', '#smartSettingsLink', '#smartSaveButton'];
     const canonicalIndices = canonicalToolbarSelectors.map(selector => toolbarControls.findIndex(control => control.matches(selector)));
-    check('画布控件位于唯一工具栏并保持规范顺序', canonicalIndices.every(index => index >= 0) && canonicalIndices.every((index, order) => order === 0 || index > canonicalIndices[order - 1]) && toolbarControls.every(control => control.tagName === 'BUTTON'), toolbarControls.map(control => control.id || control.className).join(' > '));
+    check('画布控件位于唯一工具栏并保持规范顺序', canonicalIndices.every(index => index >= 0) && canonicalIndices.every((index, order) => order === 0 || index > canonicalIndices[order - 1]) && toolbarControls.length === canonicalToolbarSelectors.length && toolbarControls.every(control => control.tagName === 'BUTTON') && toolbarGroups.length === 5 && toolbarDividers.length === 4 && toolbarGroups.every(group => group.getAttribute('role') === 'group'), toolbarControls.map(control => control.id || control.className).join(' > '));
     const allChromeControls = [...document.querySelectorAll('.smart-back,.smart-undo,.smart-redo,.smart-settings,.smart-save,.smart-shortcut-toggle,.smart-log-toggle,.asset-toggle')];
     check('顶部右侧没有第二工具栏', allChromeControls.length === 8 && allChromeControls.every(control => control.closest('.smart-toolbar') === toolbar), allChromeControls.length);
     const toolbarRect = toolbar?.getBoundingClientRect();
     const controlRects = toolbarControls.map(control => control.getBoundingClientRect());
     const controlStyles = toolbarControls.map(control => getComputedStyle(control));
     const toolbarStyle = toolbar && getComputedStyle(toolbar);
-    check('工具栏控件共享 30px 几何与 12px 字号', controlRects.length >= 8 && controlRects.every((rect, index) => Math.abs(Number.parseFloat(controlStyles[index].height) - 30) <= 0.5 && Math.abs(rect.top - controlRects[0].top) <= 0.5) && controlStyles.every(style => style.fontSize === '12px'), JSON.stringify(controlRects.map((rect, index) => ({renderedHeight: rect.height, cssHeight: controlStyles[index]?.height, top: rect.top, font: controlStyles[index]?.fontSize}))));
+    check('工具栏控件共享 32px 几何与 12px 字号', controlRects.length >= 8 && controlRects.every((rect, index) => Math.abs(Number.parseFloat(controlStyles[index].height) - 32) <= 0.5 && Math.abs(rect.top - controlRects[0].top) <= 0.5) && controlStyles.every(style => style.fontSize === '12px'), JSON.stringify(controlRects.map((rect, index) => ({renderedHeight: rect.height, cssHeight: controlStyles[index]?.height, top: rect.top, font: controlStyles[index]?.fontSize}))));
     check('工具栏使用左上安全边距', Boolean(toolbarStyle) && Number.parseFloat(toolbarStyle.left) >= 12 && Number.parseFloat(toolbarStyle.left) <= 16.5 && Number.parseFloat(toolbarStyle.top) >= 12 && Number.parseFloat(toolbarStyle.top) <= 16.5, toolbarStyle && JSON.stringify({left: toolbarStyle.left, top: toolbarStyle.top}));
     check('所有图标工具控件有可访问名称', toolbarControls.every(control => Boolean(control.getAttribute('aria-label') || control.textContent.trim())), toolbarControls.map(control => control.getAttribute('aria-label') || '').join('|'));
     const toolbarLabelsHidden = toolbarControls.every(control => getComputedStyle(control.querySelector('span')).display === 'none');
