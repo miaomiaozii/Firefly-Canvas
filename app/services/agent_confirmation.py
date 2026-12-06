@@ -423,6 +423,7 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
             return 'stopped'
         if not origin.valid():
             return 'session_ended'
+        # Opt-in guards reuse this waiter; stale human previews need no second task or user response.
         if waiting_guard is not None:
             try:
                 waiting_guard()

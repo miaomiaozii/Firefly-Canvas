@@ -1792,6 +1792,7 @@ function applyAgentEventBody(nodeId, event, recordedAt) {
             if ((event.tool || confirmation?.tool) === 'generate.retry') agentObserveBatchRetry(nodeId, state, event, confirmation);
             if (batch && event.reason !== 'replaced') state.batchDrafts.delete(batch.id);
             const wasPending = agentResolveConfirmation(state, event.confirm_id);
+            // The terminal layout record carries its own label when the pending record is on an older page.
             if ((wasPending || scopedLayout || expired) && event.reason !== 'replaced') {
                 agentAppendConfirmOutcome(state, confirmation || event, event, batch, expired);
             }
