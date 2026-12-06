@@ -51,7 +51,7 @@ from app.services.generation import (
     snapshot_reference_preparation as _snapshot_reference_preparation,
 )
 from app.services.image_request_budget import report_note as _report_note
-from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, MultipartSizeFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
+from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, MultipartSizeFailure, UpstreamImageFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
 from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.core import SAME_ORIGIN_DETAIL, _reserve_project_video_under_lifecycle_lock, is_registered_conversation_user_message
 from app.project_activity import (
@@ -926,6 +926,16 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             notes = (_report_note(report.get('references')) for report in reports)
             record['reference_note'] = '；'.join(dict.fromkeys(note for note in notes if note))
 
+    def browser_upstream_cause(cause):
+        # Browser adapters may wrap a typed HTTP/transport cause in HTTPException.
+        seen = set()
+        while cause is not None and cause not in seen:
+            if provider_failure(cause) is not None:
+                return cause
+            seen.add(cause)
+            cause = cause.__cause__
+        return None
+
     def browser_failure_description(failure):
         cause = failure.cause if isinstance(failure, _CandidateWriteFailure) else failure
         if isinstance(cause, MultipartSizeFailure):
@@ -934,14 +944,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                     sensitive=(payload.prompt, project_image_executed_prompt(payload)))
         if isinstance(failure, _CandidateWriteFailure):
             return '下载或归档失败', raw
-        if cause in provider_errors:
-            # Browser adapters may wrap a typed HTTP/transport cause in HTTPException.
-            seen = set()
+        if cause in provider_errors and (cause := browser_upstream_cause(cause)) is not None:
             upstream = provider_failure(cause)
-            while upstream is None and cause.__cause__ is not None and cause not in seen:
-                seen.add(cause)
-                cause = cause.__cause__
-                upstream = provider_failure(cause)
             if upstream is not None:
                 if upstream.upstream_status is not None:
                     policy = describe_failure(cause, route.provider_id, sensitive=(payload.prompt, project_image_executed_prompt(payload)))
@@ -1116,8 +1120,16 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         exc = _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
                     if getattr(exc, 'submission_unknown', False):
                         uncertain_dispatches.add(str(candidate_index))
+                    policy_cause = exc
+                    if not hooks and not isinstance(exc, MultipartSizeFailure):
+                        typed_cause = browser_upstream_cause(exc)
+                        if typed_cause is not None:
+                            policy_cause = typed_cause
+                        elif getattr(exc, 'provider_confirmed_failure', False):
+                            # The task's rejection, not the synthetic HTTP status of its wrapper, is evidence.
+                            policy_cause = UpstreamImageFailure(getattr(exc, 'detail', None) or str(exc), uncertain=True)
                     provider_errors[exc] = describe_failure(
-                        exc, route.provider_id,
+                        policy_cause, route.provider_id,
                         no_replay=AGENT_IMAGE_ACCEPTED.get() or bool(getattr(exc, 'upstream_task_id', '')),
                         sensitive=hooks.failure_secrets(executed_prompt) if classify else (executed_prompt, payload.prompt))
                     raise exc
@@ -1492,6 +1504,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                           'replay_safe': False, 'automatic_retry': False}
             detail = policy['failure']['message']
             failure_record.update(policy, error=detail)
+        elif not hooks and resolved_status == 'failed' and not unknown and not failed_outputs:
+            # Browser history shares the display category, not the Agent's replay or batch policy.
+            failure_record['failure'] = (provider_errors.get(exc) or describe_failure(None, route.provider_id))['failure']
         if partial_generation:
             failure_record['partial_generation'] = True
             if retry_missing_count and not retry_download_slots and not upstream_task_id:

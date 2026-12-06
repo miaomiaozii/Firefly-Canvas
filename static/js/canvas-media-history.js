@@ -2021,7 +2021,7 @@ function smartHistoryDisplayLogs(logs){
 function smartHistoryFailureText(log){
     if(log?.type === 'online-image' && log.status === 'failed' && !log.termination_reason){
         if(log.submission_unknown === true) return tr('smart.submissionUnconfirmed');
-        if(Array.isArray(log.outputs) && !log.outputs.length) return tr('smart.confirmedImageProviderError');
+        if(Array.isArray(log.outputs) && !log.outputs.length) return confirmedImageFailureReason(log.error, log.failure);
     }
     return log?.error || '';
 }
@@ -2294,7 +2294,10 @@ function bindLongContentHistoryTriggers(){
             const log = smartHistoryEntryById(historyId);
             const kind = button.dataset.longContentOpen;
             const isError = kind === 'history-error';
-            const text = String(isError ? smartHistoryFailureText(log) : log?.prompt || '');
+            // The card shows the category; only this explicit action reveals the server-sanitized diagnostic.
+            const value = isError ? (log?.type === 'online-image' && log.submission_unknown === true
+                ? smartHistoryFailureText(log) : log?.error) : log?.prompt;
+            const text = String(value || '');
             if(!text) return;
             openLongContentReader({
                 title:tr(isError ? 'smart.generationErrorFull' : 'smart.historyPromptFull'),

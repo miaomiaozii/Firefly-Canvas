@@ -19,6 +19,7 @@ const HEX_ID = '3f2a9c8b7d6e5f4a3b2c1d0e9f8a7b6c3f2a9c8b7d6e5f4a3b2c1d0e9f8a7b6c
 
 function loadMediaHistory({ history = [], nodes = [], marked = [] } = {}) {
     const { ctx, harness } = createCanvasContext();
+    harness.element('smartHistoryList');
     // 不设 StudioI18n：走 canvas-core.js 的真实回退分支（tr 返回 key 本身）。
     loadModules(ctx, [
         'canvas-node-types.js',
@@ -32,6 +33,28 @@ function loadMediaHistory({ history = [], nodes = [], marked = [] } = {}) {
 }
 
 const fn = (ctx, name) => globalFunction(ctx, name);
+
+test('#607: history summary and explicit reason reader use separate fields', () => {
+    const record = {id:'failure-607', type:'online-image', status:'failed', outputs:[],
+        error:'HTTP 401：{"message":"鉴权失败；token=[redacted]"}',
+        failure:{code:'INVALID_API_KEY', message:'服务商密钥无效', hint:'请检查服务商密钥。'}};
+    const {ctx, harness} = loadMediaHistory({history:[record]});
+    const summary = fn(ctx, 'smartHistoryFailureText');
+    assert.equal(summary(record), '服务商密钥无效。请检查服务商密钥。');
+    assert.equal(summary({...record, failure:undefined}), 'smart.confirmedImageProviderError');
+    assert.equal(summary({...record, submission_unknown:true}), 'smart.submissionUnconfirmed');
+    assert.equal(summary({...record, failure:{code:'UNKNOWN'}, error:'生图接口没有返回图片数据'}),
+        'smart.confirmedImageEmptyResponse');
+    const trigger = {dataset:{longContentOpen:'history-error'}, closest:() => ({dataset:{canvasHistoryId:record.id}})};
+    harness.element('smartHistoryList').querySelectorAll = () => [trigger];
+    const opened = [];
+    ctx.openLongContentReader = options => opened.push(options);
+    fn(ctx, 'bindLongContentHistoryTriggers')();
+    assert.equal(opened.length, 0, 'full diagnostic stays hidden until activation');
+    trigger.onclick({preventDefault(){}, stopPropagation(){}});
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].text, record.error);
+});
 
 // --- 显示名优先级 ------------------------------------------------------
 test('markedItemDisplayName: 有 name 用 name，中文/空格名原样保留', () => {

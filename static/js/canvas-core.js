@@ -69,6 +69,19 @@ function trf(key, values={}){
     return Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), tr(key));
 }
 
+function confirmedImageFailureReason(detail, failure){
+    const message = typeof failure?.message === 'string' && failure.message.trim();
+    if(!failure?.code || failure.code === 'UNKNOWN' || !message){
+        if(/图片接口返回非 JSON 响应（状态 2\d{2}）/.test(detail || '')) return tr('smart.confirmedImageInvalidResponse');
+        if(/^生图接口没有返回图片数据[。.]?$/.test(detail || '')) return tr('smart.confirmedImageEmptyResponse');
+        return tr('smart.confirmedImageProviderError');
+    }
+    const hint = typeof failure.hint === 'string' && failure.hint.trim();
+    if(!hint) return message;
+    const separator = /[。！？]$/.test(message) ? '' : /[.!?]$/.test(message) ? ' ' : /\p{Script=Han}/u.test(message) ? '。' : '. ';
+    return message + separator + hint;
+}
+
 function uid(prefix){ return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`; }
 
 // #380：图标统一 SVG sprite（<symbol> 内联在 smart-canvas.html 顶部），id = i-<总表 key>。

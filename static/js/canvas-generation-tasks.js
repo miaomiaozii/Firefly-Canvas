@@ -696,13 +696,6 @@ function clearSmartFailedGenerationTasks(node){
     node.failedGenerationTasks = [];
 }
 
-function confirmedImageFailureReason(detail){
-    // A complete failure can display a category, never a provider's diagnostic payload.
-    if(/图片接口返回非 JSON 响应（状态 2\d{2}）/.test(detail || '')) return tr('smart.confirmedImageInvalidResponse');
-    if(/^生图接口没有返回图片数据[。.]?$/.test(detail || '')) return tr('smart.confirmedImageEmptyResponse');
-    return tr('smart.confirmedImageProviderError');
-}
-
 function isConfirmedImageFailure(task){
     // Retaining the original ID does not imply a recoverable result after a bound terminal rejection.
     return task.status === 'failed' && !task.termination_reason
@@ -736,9 +729,10 @@ function resumeSmartProjectImageFailures(){
         // Typed server history is sufficient only when it proves a terminal failure without an original to retrieve.
         if(!pending && record.type === 'online-image' && isConfirmedImageFailure(record)
             && Array.isArray(record.outputs) && !record.outputs.length){
-            if(!current?.confirmedFailure){
+            const reason = confirmedImageFailureReason(record.error, record.failure);
+            if(!current?.confirmedFailure || current.error !== reason){
                 projectImageFailureState(scope, owner.id).set(taskId, {
-                    ...task, error:confirmedImageFailureReason(record.error), confirmedFailure:true, fromHistory:true
+                    ...task, error:reason, confirmedFailure:true, fromHistory:true
                 });
                 scheduleSmartImageHistoryRender(scope);
             }
@@ -1009,7 +1003,7 @@ async function pollSmartCanvasTask(taskId){
                 const confirmedEmpty = String(taskId).startsWith('project_img_') && !hasOutputs
                     && !history?.termination_reason && isConfirmedImageFailure(task)
                     && (task.can_recover === false || history?.type === 'online-image');
-                const safeReason = confirmedEmpty ? confirmedImageFailureReason(task.error) : '';
+                const safeReason = confirmedEmpty ? confirmedImageFailureReason(history?.error || task.error, history?.failure) : '';
                 const pendingHistoryRecorded = !failureResult?.history_recorded && failSmartPendingHistoryLog(taskId, safeReason || task.error || tr('smart.errRunFailed'));
                 const projectVideo = String(taskId).startsWith('project_vid_');
                 const paidRecovery = !projectVideo && (task.bound_image_poll || task.submission_unknown || task.can_recover === true);
