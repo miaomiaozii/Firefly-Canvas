@@ -96,6 +96,13 @@ class UpstreamImageFailure(HTTPException):
         self.sensitive = sensitive
 
 
+class SoonH3SubmitRejected(UpstreamImageFailure):
+    def __init__(self, detail, *, status, balance_rejection, sensitive=()):
+        super().__init__(detail, status=status, sensitive=sensitive)
+        self.balance_rejection = balance_rejection
+        self.submission_unknown = False
+
+
 class MultipartSizeFailure(HTTPException):
     def __init__(self, message):
         super().__init__(status_code=413, detail=message)
@@ -237,6 +244,16 @@ def describe_failure(exc, provider, *, no_replay=False, sensitive=(), agent_batc
     if isinstance(exc, MultipartSizeFailure):
         return {'failure': Failure('REFERENCE_TOO_LARGE', exc.detail, '请换小一点的参考图。').public(),
                 'replay_safe': False, 'automatic_retry': False}
+    if isinstance(exc, SoonH3SubmitRejected):
+        if exc.balance_rejection or exc.upstream_status == 402:
+            result = Failure('QUOTA_EXHAUSTED', '服务商额度用尽', '已暂停剩余生成；请充值或更换服务商。')
+        elif exc.upstream_status in (401, 403):
+            result = Failure('INVALID_API_KEY', '服务商密钥无效', '已暂停剩余生成；请检查服务商密钥。')
+        else:
+            result = Failure('INVALID_PARAMS', '服务商不支持生成参数', '请检查模型支持的比例或尺寸。')
+        raw = redact_failure_detail(exc.detail, sensitive=(*sensitive, *exc.sensitive))
+        return {'failure': result.public(), 'details': {'raw': raw}, 'replay_safe': False,
+                'automatic_retry': False, 'pause_batch': result.code in {'INVALID_API_KEY', 'QUOTA_EXHAUSTED'}}
     upstream = provider_failure(exc)
     if upstream is None:
         return {'failure': _UNKNOWN.public(), 'replay_safe': False, 'automatic_retry': False}

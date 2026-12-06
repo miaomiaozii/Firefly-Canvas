@@ -51,7 +51,7 @@ from app.services.generation import (
     snapshot_reference_preparation as _snapshot_reference_preparation,
 )
 from app.services.image_request_budget import report_note as _report_note
-from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, ImageSubmitNotSent, MultipartSizeFailure, UpstreamImageFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
+from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
 from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.core import SAME_ORIGIN_DETAIL, _reserve_project_video_under_lifecycle_lock, is_registered_conversation_user_message
 from app.project_activity import (
@@ -1005,6 +1005,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             return '未发出', cause.detail
         if isinstance(cause, MultipartSizeFailure):
             return '参考图太大', cause.detail
+        if isinstance(cause, SoonH3SubmitRejected):
+            return '服务商拒绝提交', cause.detail
         raw = redact_failure_detail(getattr(cause, 'detail', None) or str(cause),
                                     sensitive=(payload.prompt, project_image_executed_prompt(payload)))
         if isinstance(failure, _CandidateWriteFailure):
@@ -1549,7 +1551,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         upstream_task_id = str(getattr(cause, 'upstream_task_id', '') or
                                next((slot['task_id'] for slot in unresolved.values() if slot.get('task_id')),
                                     next((slot['task_id'] for slot in accepted.values()), '')))
-        if not upstream_task_id and not classify and not bound_poll:
+        # Rejection diagnostics can echo an ID; that does not establish a provider receipt.
+        if not upstream_task_id and not classify and not bound_poll and not isinstance(cause, SoonH3SubmitRejected):
             upstream_task_id = extract_task_id_from_text(str(recovery_detail))
         failure_time = _app_main.now_ms()
         fail_project_image_task_progress(task_id)
@@ -1565,7 +1568,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         partial_generation = bool(batch_item and failed_outputs and resolved_status == 'failed')
         failure_record = {'id': receipt['history_id'] if partial_generation or (agent_poll and bound_poll) else f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
-        if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure)):
+        if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected)):
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
         if isinstance(cause, ImageSubmitNotSent) and not unknown:
             public_failure = describe_failure(cause, route.provider_id)

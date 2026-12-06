@@ -12,7 +12,9 @@ from fastapi import HTTPException
 
 from app.core import clamp_size_to_spec, effective_image_request_mode, effective_protocol, extract_images, parse_size_pair
 
-from .generation_failures import UpstreamImageFailure, has_image_acceptance_evidence, redact_failure_detail
+from .generation_failures import (
+    SoonH3SubmitRejected, UpstreamImageFailure, has_image_acceptance_evidence, redact_failure_detail,
+)
 
 ORIGIN = 'https://api.soonstudio.ai'
 QUEUE = '/fal/minimax/h3-image'
@@ -122,6 +124,58 @@ def result_payload(payload, request_id):
     return outputs if isinstance(images, list) and extract_images(outputs) else None
 
 
+def _h3_fal_detail_messages(detail, sensitive):
+    # Fal validation items can echo the submitted input; keep only known field names and redacted messages.
+    fields = {'image_size', 'width', 'height', 'prompt', 'image_urls', 'output_format', 'sync_mode', 'num_images'}
+    messages = []
+    for item in detail[:4] if isinstance(detail, list) else [detail]:
+        msg = item.get('msg') if isinstance(item, dict) else item
+        if not isinstance(msg, str) or not msg.strip():
+            continue
+        loc = item.get('loc') if isinstance(item, dict) else None
+        name = '.'.join(part for part in loc if isinstance(part, str) and part in fields) if isinstance(loc, list) else ''
+        messages.append((f'{name}: ' if name else '') + redact_failure_detail(msg, sensitive=sensitive))
+    return messages
+
+
+def h3_submit_rejection(response, *, sensitive=()):
+    """Only before acceptance, a definitive HTTP rejection can rule out a dispatch."""
+    status = response.status_code
+    if not 400 <= status < 500 or status in (408, 425, 429):
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if has_image_acceptance_evidence(body):
+        return None
+    messages = []
+    gateway = []
+    codes = ()
+    if isinstance(body, dict):
+        messages = _h3_fal_detail_messages(body.get('detail'), sensitive)
+        error = body.get('error')
+        fields = [body.get('message'), error]
+        codes = (body.get('code'), error)
+        if isinstance(error, dict):
+            codes = (body.get('code'), error.get('code'), error.get('type'))
+            fields.extend((error.get('message'), *codes[1:]))
+        gateway = [redact_failure_detail(value.strip(), sensitive=sensitive)
+                   for value in fields if isinstance(value, str) and value.strip()]
+    reason = '；'.join(messages or gateway[:1]) or '服务商拒绝了提交。'
+    # Match known gateway codes before redaction, which can hide a long code like insufficient_balance.
+    balance_codes = {'insufficient_balance', 'insufficient_funds', 'insufficient_credits', 'insufficient_quota',
+                     'quota_exhausted', 'quota_exceeded', 'payment_required', 'no_funds'}
+    balance = any(isinstance(code, str) and code.strip().lower() in balance_codes for code in codes)
+    balance |= any(re.search(r'\b(?:quota|(?:insufficient|not enough)[ _-]+(?:balance|funds|credits)|'
+                             r'balance[ _-]+(?:insufficient|exhausted)|saldo)\b|余额不足|额度用尽|配额不足',
+                             message, re.I) for message in (*messages, *gateway))
+    return SoonH3SubmitRejected(
+        f'Soon H3 Fal 任务提交失败（HTTP {status}）：{reason}', status=status,
+        balance_rejection=balance, sensitive=sensitive,
+    )
+
+
 def h3_rejection(response, *, sensitive=(), stage, confirmed=False):
     """Render structured messages only; Fal validation details can echo input and signed URLs."""
     # Auth, lookup, and admission errors do not prove that an accepted job failed.
@@ -135,16 +189,7 @@ def h3_rejection(response, *, sensitive=(), stage, confirmed=False):
         return None
     if not isinstance(body, dict) or (not confirmed and has_image_acceptance_evidence(body)):
         return None
-    detail = body.get('detail')
-    fields = {'image_size', 'width', 'height', 'prompt', 'image_urls', 'output_format', 'sync_mode', 'num_images'}
-    messages = []
-    for item in detail[:4] if isinstance(detail, list) else [detail]:
-        msg = item.get('msg') if isinstance(item, dict) else item
-        if not isinstance(msg, str) or not msg.strip():
-            continue
-        loc = item.get('loc') if isinstance(item, dict) else None
-        name = '.'.join(part for part in loc if isinstance(part, str) and part in fields) if isinstance(loc, list) else ''
-        messages.append((f'{name}: ' if name else '') + redact_failure_detail(msg, sensitive=sensitive))
+    messages = _h3_fal_detail_messages(body.get('detail'), sensitive)
     if not messages:
         return None
     error = UpstreamImageFailure(

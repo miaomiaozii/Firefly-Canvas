@@ -2716,7 +2716,10 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
         except httpx.HTTPError as exc:
             raise _fal_unknown_outcome() from exc
         if response.status_code >= 300:
-            error = h3.h3_rejection(response, sensitive=sensitive, stage='任务提交')
+            # Some gateways echo the credential without the Authorization scheme.
+            submit_secrets = (*sensitive, *(strip_auth_scheme(value) for name, value in headers.items()
+                                            if name.lower() == 'authorization'))
+            error = h3.h3_submit_rejection(response, sensitive=submit_secrets)
             if error is not None:
                 raise error
             raise _fal_unknown_outcome()
