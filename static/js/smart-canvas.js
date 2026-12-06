@@ -7587,6 +7587,7 @@ function exportCanvasProjectSnapshot(){
     const storageCanvas = canvasForStorage();
     const blob = new Blob([JSON.stringify(storageCanvas, null, 2)], {type:'application/json'});
     const title = String(storageCanvas.title || tr('smart.title')).replace(/[\\/:*?"<>|]+/g, '_');
+    // 另存：把当前画布（含未落库的本地修改）导成 JSON 文件，不依赖服务端。
     // The read-only input gate only lets the reload banner receive clicks (#611).
     const notice = document.getElementById('canvasVersionRestoreNotice');
     canvasSaveBlobAsFile(blob, `${title}.json`, undefined, notice || document.body);
@@ -7643,6 +7644,7 @@ function stopCanvasRestoreGestures(){
 }
 function requireCanvasVersionReload(revision, versionId=null){
     if(!Number.isSafeInteger(revision) || canvas?.format !== 'firefly-canvas-v1' || revision <= Number(canvas.revision || 0)) return false;
+    // This is a page-local latch, not canvas metadata. A rollback is an authority boundary, not a merge base.
     const previous = canvas.versionRestoreReceipt;
     if(previous && revision < previous.revision) return true;
     const namedId = Number.isSafeInteger(versionId) && versionId > 0 ? versionId : null;

@@ -168,6 +168,7 @@ function openAnnotationEditor(nodeId, annoId, x, y){
         } catch(err){
             if(!mayWrite()) return;
             console.warn('[canvas-annotations] 批注保存失败', err);
+            // 回滚：状态未改，把刚压的 no-op 快照弹掉，避免空撤销条目。
             undoStack.pop();
             syncUndoRedoButtons();
             toast(tr('smart.annoToastFail'));
@@ -197,6 +198,7 @@ async function deleteAnnotation(annoId){
     } catch(err){
         if(annoProjectId() !== projectId || canvas?.versionRestoreRequiresReload) return;
         console.warn('[canvas-annotations] 批注删除失败', err);
+        // 回滚：恢复本地状态 + 弹掉刚压的快照。
         canvasState.annotations = before;
         undoStack.pop();
         syncUndoRedoButtons();
