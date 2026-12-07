@@ -531,6 +531,33 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .theme-dark .thumb-grid::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--soft) 36%, var(--transparent)); }
 .thumb-item { position:relative; width:var(--thumb-w, var(--thumb-size, 96px)); height:var(--thumb-h, var(--thumb-size, 96px)); display:flex; align-items:center; justify-content:center; justify-self:center; overflow:hidden; border:1px solid var(--line); border-radius:var(--radius-image); background:var(--soft); transition:border-color .12s ease, box-shadow .14s ease; cursor:pointer; }
 .thumb-empty-slot { position:relative; width:var(--thumb-w, var(--thumb-size, 96px)); height:var(--thumb-h, var(--thumb-size, 96px)); justify-self:center; border:1px dashed color-mix(in srgb, var(--muted) 42%, transparent); border-radius:12px; background:transparent; pointer-events:none; }
+.partial-batch-slot {
+    display:flex;
+    flex-direction:column;
+    justify-content:safe center;
+    align-items:stretch;
+    gap:6px;
+    padding:5px;
+    overflow:auto;
+    overflow-wrap:anywhere;
+    text-align:center;
+    background:var(--panel);
+    color:var(--muted);
+    font-size:var(--font-micro, 10px);
+    pointer-events:auto;
+}
+.partial-batch-actions { display:flex; justify-content:center; flex-wrap:wrap; flex:none; gap:4px; }
+.partial-batch-actions button {
+    border:1px solid var(--line);
+    border-radius:6px;
+    padding:3px 5px;
+    background:var(--panel);
+    color:var(--text);
+    font:inherit;
+    cursor:pointer;
+}
+.partial-batch-actions button:disabled { opacity:.55; cursor:default; }
+.partial-batch-thumb > img, .partial-batch-thumb > .media-thumb img { object-fit:contain; }
 .thumb-item:hover { z-index:1; }
 .thumb-item.image-selected { z-index:2; }
 .thumb-item img { width:100%; height:100%; object-fit:cover; object-position:center; border-radius:0; background:var(--soft); display:block; }
@@ -5032,6 +5059,24 @@ button.agent-tui-more:hover,
 .log-chip.status-failed { color: var(--fail); background: var(--fail-bg); border-color: color-mix(in srgb, var(--fail) 28%, var(--line)); }
 .log-chip.status-deleted { color: var(--warn); background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 30%, var(--line)); }
 .log-chip.status-pending { color: var(--run); background: var(--run-bg); border-color: color-mix(in srgb, var(--run) 28%, var(--line)); }
+.log-chip.status-partial { color:var(--warn); background:var(--warn-bg); border-color:color-mix(in srgb, var(--warn) 30%, var(--line)); }
+/* Preserve the rail's fixed card geometry: media gives up space before the status, reason or actions. */
+.log-item.partial .log-thumb-square { flex:1 1 168px; min-height:80px; height:auto; }
+.log-item.partial .log-main { flex:0 1 auto; min-height:20px; }
+.log-item.partial .log-meta { flex:none; align-items:center; min-height:20px; max-height:none; }
+.log-item.partial .log-meta > .log-chip:first-child {
+    flex:none; max-width:none; height:auto; padding:1px 4px; line-height:16px; overflow:visible;
+}
+.log-item.partial .log-chip:not(.resolution-chip) { min-width:0; }
+.log-partial-reason {
+    flex:none; display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; gap:4px;
+    min-width:0; width:100%; padding:3px 5px; border:1px solid var(--line); border-radius:6px;
+    background:var(--panel); color:var(--muted); text-align:left; font:inherit;
+    font-size:var(--font-caption, 11px); line-height:1.35; cursor:pointer;
+}
+.log-partial-reason-lines { display:grid; overflow-wrap:anywhere; }
+.log-partial-reason-more { color:var(--faint); }
+.log-partial-reason svg { width:11px; height:11px; }
 /* #597 失败卡按钮权重：重试是主按钮，查看错误是次按钮。 */
 .generation-failed-retry { border-color: var(--accent); background: var(--accent); color: var(--accent-text); }
 

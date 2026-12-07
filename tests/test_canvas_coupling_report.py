@@ -223,17 +223,16 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
         # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
-        # #637 C: 出图后的自然比例分支复用同一批批量几何常量与 batchHeight（ADR 0020）；
-        # 做法 2 的只缩不放分支同样用内边距常量反算框尺寸，再各增一次核心引用。
-        self.assertEqual(rev["reverse_names"], 290)
-        self.assertEqual(rev["reverse_core_refs"], 1094)
+        # #637 / #641: share batch geometry; project partial slots and settle pending tasks (ADR 0020).
+        self.assertEqual(rev["reverse_names"], 292)
+        self.assertEqual(rev["reverse_core_refs"], 1097)
         self.assertEqual(rev["core_dominant_names"], 194)
-        self.assertEqual(rev["core_dominant_core_refs"], 900)
+        self.assertEqual(rev["core_dominant_core_refs"], 901)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
-        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 37)
+        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 38)
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 2, 1),
@@ -242,7 +241,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
                                            ("savedImageSubmissionState", 1, 2),
                                            ("savedImageSubmissionReview", 2, 0),
                                            ("resolveSavedImageSubmission", 1, 0),
-                                           ("rememberRemovedImageSubmissions", 1, 0)):
+                                           ("rememberRemovedImageSubmissions", 1, 0),
+                                           ("smartPartialBatch", 1, 1),
+                                           ("actOnSmartPartialBatch", 1, 0)):
             row = rows[("canvas-generation-tasks.js", name)]
             self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
         self.assertEqual(rows[("canvas-generation-cascade.js", "composer")]["core_refs"], 67)

@@ -1951,11 +1951,11 @@ function imageLayout(images, scale=1, node=null){
         return {cols:1, rows:1, width:Math.round(Number(node.w) || smartLoopWidth(node)), height:Math.round(Math.max(Number(node.h) || 0, smartLoopHeight(node))), thumb:96, single:true};
     }
     const count = (images || []).length;
+    const partialBatch = smartPartialBatch(node);
     const s = node?.type === NODE_TYPE_IMAGE || !node?.type ? mediaNodeDefaultScale(node) : (Number.isFinite(scale) && scale > 0 ? scale : 1);
     const pending = Number(node?.pending) > 0 || Boolean(node?.queued);
-    if(count === 0 || pending){
-        // 生成中（含逐张写回期间）：使用统一布局计算，占位图与完成图尺寸一致。
-        // node.pending 会随任务完成递减，以提交时固化的 _batchTotal 为准，保证写回期间网格几何稳定。
+    if(!partialBatch && (count === 0 || pending)){
+        // 生成中的布局不随 pending 递减，避免已写回的图在网格中跳动。
         const total = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node?.pending) || count || 1));
         const aspect = resolveImageAspect(node);
         
@@ -2010,7 +2010,7 @@ function imageLayout(images, scale=1, node=null){
             pendingLock:true
         };
     }
-    if(count === 1 && !(Number(node?._batchTotal) > 1)) return {...singleImageLayout(images[0], node, s), ...frameMemberSize};
+    if(count === 1 && !partialBatch && !(Number(node?._batchTotal) > 1)) return {...singleImageLayout(images[0], node, s), ...frameMemberSize};
     const thumb = Math.round(MEDIA_GROUP_THUMB_BASE * s);
     const cell = thumb + 8;
     const PAD = 32; // group-node has 16px padding on each side
@@ -2034,7 +2034,8 @@ function imageLayout(images, scale=1, node=null){
     // 占位数不一致而溢出 / 浮出外框。占位 → 逐张写回期间锁 4:3 批量缩略图规范；完成态改按
     // 实际输出图宽高比自适应（#637 C），见下方 settled 分支。
     const genAspect = node?._generationAspect;
-    const batchTotal = Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
+    const batchTotal = partialBatch ? partialBatch.slots.length + count - partialBatch.used.size
+        : Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
     const isBatchGenNode = batchTotal > 1 || (Number(genAspect?.w) > 0 && Number(genAspect?.h) > 0);
     if(isBatchGenNode){
         const gridCount = Math.max(2, batchTotal > 1 ? batchTotal : count);
@@ -2042,27 +2043,26 @@ function imageLayout(images, scale=1, node=null){
         const genBoxW = genGrid.gridW + BATCH_NODE_PAD_H;
         const genBoxH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, genGrid)) || savedSmartNodeSize(node)?.height || genGrid.gridH + BATCH_NODE_PAD_V;
         const genVisibleRows = Math.min(SMART_GROUP_MAX_VISIBLE_ROWS, genGrid.rows);
-        // #637 C：出图完成后按实际输出图宽高比自适应，不再锁 4:3；排版框成员与智能分组内成员
-        // 尺寸由外框决定，不参与自适应；图片自然尺寸未就绪时先保持 4:3，尺寸到位后由
-        // updateNodeElementDuringResize 重排，避免未加载完成就跳变。
-        const settled = !frameMemberSize && !layoutFrame && !smartGroupContainingNode(node?.id) && !smartNodeInFlight(node) && batchImagesSized(images);
+        const geometryImages = partialBatch ? [...partialBatch.slotImages, ...images.filter((_, i) => !partialBatch.used.has(i))] : images;
+        // Frames and smart groups own their bounds. Match the completed #637
+        // layout elsewhere, using original slot sizes through the retry (#641).
+        const settled = !frameMemberSize && !layoutFrame && !smartGroupContainingNode(node?.id) && (partialBatch || !smartNodeInFlight(node)) && batchImagesSized(geometryImages);
+        const partialLayout = partialBatch ? {partialBatch} : {};
         if(settled){
             const gap = BATCH_THUMB.GAP;
             const saved = savedSmartNodeSize(node);
             let thumb = BATCH_THUMB.WIDTH;
-            let natural = batchNaturalGrid(images, genGrid.cols, genVisibleRows, thumb, gap);
+            let natural = batchNaturalGrid(geometryImages, genGrid.cols, genVisibleRows, thumb, gap);
             const naturalW = natural.gridW + BATCH_NODE_PAD_H;
-            const naturalH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, {...genGrid, gridH:natural.gridHeight})) || natural.gridHeight + BATCH_NODE_PAD_V;
-            // 用户 2026-12-07 裁定（#637 C）：尺寸确实来自旧自动排版（没存过尺寸，或存的就是 4:3 批量框）
-            // 的节点整体按自然比例改框；历史项目里来源无法辨认的旧框「只缩不放」——先把内容缩进原框，
-            // 再按自然比例收掉一边、另一边保持原值，宽和高都不超过原尺寸（不会压到旁边节点）；
-            // 用户手动拖过的（_userSized）保持原框不动。
-            const legacyAutoH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, genGrid)) || genGrid.gridH + BATCH_NODE_PAD_V;
+            const naturalH = (!partialBatch && window.canvasResultRetrieval?.batchHeight(node, {...genGrid, gridH:natural.gridHeight})) || natural.gridHeight + BATCH_NODE_PAD_V;
+            // Only auto-sized nodes may grow. Keep user dimensions; shrink
+            // unknown legacy bounds rather than move or overlap neighbors.
+            const legacyAutoH = (!partialBatch && window.canvasResultRetrieval?.batchHeight(node, genGrid)) || genGrid.gridH + BATCH_NODE_PAD_V;
             const autoSized = !saved || (Math.round(saved.width) === genBoxW && Math.round(saved.height) === legacyAutoH);
             const userSized = node?._userSized === true;
             const growBlocked = Boolean(saved) && (naturalW > saved.width || naturalH > saved.height) && nodeGrowthBlocked(node, naturalW, naturalH);
             if(!saved || (autoSized && !growBlocked)){
-                return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:naturalW, height:naturalH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
+                return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:naturalW, height:naturalH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true, ...partialLayout};
             }
             // 内容必须落在框内：按内框反算缩略图上限，多轮收敛避免四舍五入后仍溢出被裁。
             for(let pass = 0; pass < 4; pass++){
@@ -2071,13 +2071,13 @@ function imageLayout(images, scale=1, node=null){
                 const next = Math.max(28, Math.round(thumb * fit));
                 if(next === thumb) break;
                 thumb = next;
-                natural = batchNaturalGrid(images, genGrid.cols, genVisibleRows, thumb, gap);
+                natural = batchNaturalGrid(geometryImages, genGrid.cols, genVisibleRows, thumb, gap);
             }
             const boxW = userSized || autoSized ? saved.width : Math.min(saved.width, Math.round(natural.gridW + BATCH_NODE_PAD_H));
             const boxH = userSized || autoSized ? saved.height : Math.min(saved.height, Math.round(natural.gridHeight + BATCH_NODE_PAD_V));
-            return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:boxW, height:boxH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
+            return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:boxW, height:boxH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true, ...partialLayout};
         }
-        return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:savedSmartNodeSize(node)?.width || genBoxW, height:genBoxH, thumb:BATCH_THUMB.WIDTH, gridHeight:genGrid.gridH, ...layoutFrameBatchGrid(genGrid, frameMemberSize)};
+        return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:savedSmartNodeSize(node)?.width || genBoxW, height:genBoxH, thumb:BATCH_THUMB.WIDTH, gridHeight:genGrid.gridH, ...layoutFrameBatchGrid(genGrid, frameMemberSize), ...partialLayout};
     }
     const cols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(count))));
     const rows = Math.ceil(count / cols);
@@ -5569,11 +5569,18 @@ function terminalSmartGenerationTaskIds(...logLists){
     logLists.flat().forEach(log => {
         const receiptKey = smartGenerationReceiptKey(log);
         if(receiptKey) terminal.add(receiptKey);
-        if(!log || !['succeeded', 'failed', 'cancelled'].includes(String(log.status || ''))) return;
+        if(!log || !['succeeded', 'partial_failed', 'failed', 'cancelled'].includes(String(log.status || ''))) return;
         const taskId = String(log.task_id || log.request?.task_id || log.request?.taskId || '');
         if(taskId) terminal.add(taskId);
     });
     return terminal;
+}
+function pruneSettledSmartPendingTasks(node, terminalTaskIds){
+    const tasks = smartPendingTasks(node);
+    const remaining = tasks.filter(task => !terminalTaskIds.has(task.taskId));
+    if(remaining.length === tasks.length) return;
+    node.pendingTasks = remaining;
+    node.pending = remaining.reduce((n, task) => n + Math.max(1, Number(task.count) || 1), 0);
 }
 function mergeSmartPendingTaskLists(local, remote, terminalTaskIds=new Set()){
     const merged = new Map();
@@ -5782,6 +5789,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     canvasState.nodes.forEach(node => {
         // A still-pending journal entry may contain the marker that preceded the receipt.
         pruneRegisteredSmartSubmissions(node, terminalTaskIds);
+        pruneSettledSmartPendingTasks(node, terminalTaskIds);
         if(smartPendingTasks(node).length){
             createdRemoteTaskCards = ensureSmartPendingHistoryLogs(node, smartPendingTasks(node)) || createdRemoteTaskCards;
         }
@@ -7472,6 +7480,7 @@ async function loadCanvas(){
         const terminalTaskIds = terminalSmartGenerationTaskIds(canvas.history);
         canvasState.nodes.forEach(n => {
             pruneRegisteredSmartSubmissions(n, terminalTaskIds);
+            pruneSettledSmartPendingTasks(n, terminalTaskIds);
             const pendingTasks = smartPendingTasks(n);
             if(pendingTasks.length){
                 n.pending = Math.max(pendingTasks.length, Number(n.pending || 0) || pendingTasks.length);
@@ -10733,13 +10742,15 @@ function nodeBodyHtml(node, layout, recoveries=[]){
     if(node.type === NODE_TYPE_LOOP) return smartLoopBodyHtml(node);
     if(node.type === NODE_TYPE_LOCAL_EDIT) return localEditBodyHtml(node);
     const imgs = (node.images || []).map(imageForDisplay);
+    const partialBatch = layout.partialBatch;
+    if(partialBatch) recoveries = recoveries.filter(task => task.taskId !== partialBatch.taskId);
     const videoFailure = projectVideoFailure(node.id);
     const showVideoFailure = videoFailure?.status === 'failed' && (!smartNodeHasDisplayResult(node)
         || videoFailure.can_recover === true || videoFailure.code === 'video_registration_unsent');
     const videoCard = showVideoFailure ? projectVideoFailureHtml(node, videoFailure) : '';
     const recoveryOverlay = videoCard + (recoveries.length ? projectImageRecoveryActionsHtml(node, recoveries, true) : '');
     if(videoCard && !imgs.length && !node.pending) return recoveryOverlay;
-    const retrievalBody = window.canvasResultRetrieval?.nodeHtml(node, layout, (source, index, style) => {
+    const retrievalBody = !partialBatch && window.canvasResultRetrieval?.nodeHtml(node, layout, (source, index, style) => {
         const img = imageForDisplay(source);
         return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
     });
@@ -10754,7 +10765,7 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         const queuedProgress = smartPendingTasks(node).find(task => task?.progress)?.progress || {};
         return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, queuedProgress, [], [], smartProjectTaskInfo(node), node.id);
     }
-    if(node.pending){
+    if(node.pending && !partialBatch){
         // 按提交时固化的 _batchTotal 渲染占位格，写回期间格子数和几何不变，已写回的图按候选位置填入。
         const count = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node.pending) || 1));
         const taskInfo = smartProjectTaskInfo(node);
@@ -10763,15 +10774,11 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         const activeBatch = taskInfo?.kind === 'image' ? window.canvasResultRetrieval?.activeSlots(node, taskInfo.taskId, count) : null;
         return recoveryOverlay + generationPlaceholderHtml(layout, count, false, progress, imgs, progress.candidate_phases, taskInfo, node.id, activeBatch);
     }
-    if(imgs.length > 1 || (imgs.length === 1 && Number(node?._batchTotal) > 1)){
+    if(partialBatch || imgs.length > 1 || (imgs.length === 1 && Number(node?._batchTotal) > 1)){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
         const maxHeight = Number(layout.gridHeight) || mediaGroupGridHeight(imgs, layout.cols, visibleRows, layout.thumb);
-        // 固化比例（_generationAspect）存在时，缩略格尺寸锁定为 thumb×cellH，
-        // 图在格内 contain 居中——行高不再由图片自身比例决定，卡片尺寸与占位阶段一致。
-        // 批量节点没有固化比例时（旧数据），按批量缩略格规范 4:3 兑底。
+        // #637: preserve the active/frame cell cap; settled grids use measured media sizes.
         const fixedAspect = node?._generationAspect || (Number(node?._batchTotal) > 1 ? {w:BATCH_THUMB.ASPECT.w, h:BATCH_THUMB.ASPECT.h} : null);
-        // 批量结果格与占位格共用几何；历史抽屉不共享这套尺寸。
-        // #637 C：完成态自然比例（naturalBatch）不锁 4:3，格子按每张图自身比例，列宽取 layout.colWidths。
         const isBatchSpec = !layout.naturalBatch && (Boolean(layout.batchThumbHeight) || Number(layout.thumb) === BATCH_THUMB.WIDTH && (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0));
         const fixedCellH = layout.naturalBatch ? 0 : isBatchSpec ? (layout.batchThumbHeight || BATCH_THUMB.HEIGHT) : (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0) ? Math.round(layout.thumb * Number(fixedAspect.h) / Math.max(1, Number(fixedAspect.w))) : 0;
         const thumbItemStyleFor = img => fixedCellH > 0 ? `--thumb-w:${layout.thumb}px;--thumb-h:${fixedCellH}px` : thumbItemStyle(img, layout.thumb);
@@ -10781,11 +10788,14 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         // 批量生图终态（未运行中）若只成功部分张数：补齐缺失的格子为虚线空位，
         // 让网格几何与占位/生图阶段完全一致，避免 3/8 时只浮 3 张图、框内大片空白。
         const batchSlots = !node.pending && Number(node?._batchTotal) > 1 ? Math.min(8, Number(node._batchTotal)) : 0;
-        const missingSlots = (isBatchSpec && fixedCellH > 0) || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
-        // 自然比例下空位沿用第一张图的格子尺寸，网格几何不因缺图而变。
-        const emptySlotSize = fixedCellH > 0 ? {width:layout.thumb, height:fixedCellH} : thumbDisplaySize(imgs[0], layout.thumb);
-        const emptySlotHtml = Array.from({length: missingSlots}).map(() => `<div class="thumb-empty-slot" style="--thumb-w:${emptySlotSize.width}px;--thumb-h:${emptySlotSize.height}px" aria-hidden="true"></div>`).join('');
-        return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(img)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`).join('')}${emptySlotHtml}</div>`;
+        const missingSlots = isBatchSpec && fixedCellH > 0 || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
+        const emptySlotHtml = Array.from({length:missingSlots}, () => `<div class="thumb-empty-slot" style="${thumbItemStyleFor(imgs[0])}" aria-hidden="true"></div>`).join('');
+        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
+        const slots = partialBatch ? partialBatch.slots.map(slot => slot.imageIndex >= 0
+            ? thumbHtml(imgs[slot.imageIndex], slot.imageIndex, partialBatch.slotImages[slot.index])
+            : smartPartialBatchSlotHtml(partialBatch, slot, thumbItemStyleFor(partialBatch.slotImages[slot.index]))).join('') : '';
+        const otherImages = imgs.map((img, i) => partialBatch?.used.has(i) ? '' : thumbHtml(img, i)).join('');
+        return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${slots}${otherImages}${partialBatch ? '' : emptySlotHtml}</div>`;
     }
     if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
     if(isSmartImageNode(node) && (node.resultDeleted === true || node.needsRegeneration === true)){
@@ -10801,6 +10811,25 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         <span class="upload-node-sub">${escapeHtml(tr('smart.uploadNodeHint'))}</span>
     </div>`;
 }
+function smartPartialBatchSlotHtml(batch, slot, style){
+    const {row} = slot;
+    const reason = row?.status === 'not_sent' ? 'smart.partialNotSent'
+        : row?.status === 'failed' && row.possible_charge === false ? 'smart.partialFailed'
+        : batch.unknown ? 'smart.partialUnknown' : 'smart.partialMissing';
+    const label = tr(batch.abandoned ? 'smart.partialAbandoned' : batch.busy ? 'smart.partialWorking' : reason);
+    const button = (action, text, disabled=false, title=text) => `<button type="button" data-partial-batch-action="${action}" data-task-id="${escapeAttr(batch.taskId)}" title="${escapeAttr(title)}"${disabled ? ' disabled' : ''}>${escapeHtml(text)}</button>`;
+    const canRecover = batch.recovery?.canRecover === true || batch.recovery?.statusUnavailable === true;
+    let actions = '';
+    if(!batch.busy && !batch.abandoned && batch.unknown){
+        actions = button('recover', tr('smart.partialRecover'), !canRecover || batch.recovery?.querying,
+            tr(canRecover ? 'smart.recoverImageResult' : 'smart.partialNoRecovery'))
+            + button('abandon', tr('smart.savedSubmissionAbandon'), batch.recovery?.querying);
+    }else if(!batch.busy && batch.retryCount && slot.retryEligible){
+        actions = button('retry', trf('smart.partialRetryCount', {n:batch.retryCount}));
+    }
+    return `<div class="thumb-empty-slot partial-batch-slot" data-partial-batch-slot="${slot.index}" style="${style}"><span title="${escapeAttr(row?.reason || label)}">${escapeHtml(label)}</span>${actions ? `<div class="partial-batch-actions">${actions}</div>` : ''}</div>`;
+}
+
 function smartRecoverableImageTask(node){
     const fromPending = smartPendingTasks(node).find(task => task.failed && task.recoverTaskId) || null;
     if(fromPending) return fromPending;
@@ -11330,13 +11359,14 @@ function render(){
         .sort((a, b) => (isSmartGroupNode(a) ? 0 : 1) - (isSmartGroupNode(b) ? 0 : 1))
         .map(node => {
         const imgs = node.images || [];
+        const layout = imageLayout(imgs, nodeScale(node), node);
+        // The batch grid must keep the group inset and header when a missing slot fills.
+        const hasImageGroup = imgs.length > 1 || Boolean(layout.partialBatch);
         // Keep persisted titles raw until the final text interpolation.  The
         // Agent/group/conversation titles can be user-controlled; escaping
         // here and again in the template would render entities literally.
         const promptTitle = (node.chatSourceDomain && node.title) || 'Prompt';
-        const title = node.type === NODE_TYPE_LOCAL_EDIT ? (node.title || tr('smart.localEditTitle')) : node.type === NODE_TYPE_GROUP ? (node.title === '万能分组' ? tr('smart.groupTitleSmart') : (node.title || tr('smart.groupTitleSmart'))) : node.type === NODE_TYPE_CONVERSATION ? (node.title || 'Conversation') : node.type === NODE_TYPE_AGENT ? (node.title || 'Agent') : node.type === NODE_TYPE_TASK ? 'Agent Task' : node.type === NODE_TYPE_PROMPT ? promptTitle : node.type === NODE_TYPE_LOOP ? 'Loop' : (imgs.length > 1 ? 'Group' : imgs.length ? 'Image' : tr('smart.createImportNode'));
-        const scale = nodeScale(node);
-        const layout = imageLayout(imgs, scale, node);
+        const title = node.type === NODE_TYPE_LOCAL_EDIT ? (node.title || tr('smart.localEditTitle')) : node.type === NODE_TYPE_GROUP ? (node.title === '万能分组' ? tr('smart.groupTitleSmart') : (node.title || tr('smart.groupTitleSmart'))) : node.type === NODE_TYPE_CONVERSATION ? (node.title || 'Conversation') : node.type === NODE_TYPE_AGENT ? (node.title || 'Agent') : node.type === NODE_TYPE_TASK ? 'Agent Task' : node.type === NODE_TYPE_PROMPT ? promptTitle : node.type === NODE_TYPE_LOOP ? 'Loop' : (hasImageGroup ? 'Group' : imgs.length ? 'Image' : tr('smart.createImportNode'));
         const isPrompt = node.type === NODE_TYPE_PROMPT;
         const isLoop = node.type === NODE_TYPE_LOOP;
         const isConversation = isSmartConversationNode(node);
@@ -11352,7 +11382,7 @@ function render(){
         const isQueued = Boolean(node.queued && imgs.length === 0 && !node.pending);
         const isEmpty = isImageNode && imgs.length === 0 && !node.pending && !isQueued;
         const isHistory = isHistoryGroupNode(node);
-        const isGroup = isImageNode && imgs.length > 1;
+        const isGroup = isImageNode && hasImageGroup;
         const isPending = Boolean(node.pending || isQueued);
         const reviewInBody = isImageNode && !imgs.length && !smartPendingTasks(node).length;
         const reviewState = isImageNode ? savedImageSubmissionReview(node) : null;
@@ -11373,7 +11403,7 @@ function render(){
         const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
         const body = (reviewInBody && review ? review : nodeBodyHtml(node, layout, smartProjectImageRecoveries(node))) + abandoned;
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
-        const hint = isLayoutFrame ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
+        const hint = isLayoutFrame ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (hasImageGroup ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
         const deletedInputCount = Array.isArray(node.deletedInputTombstones) ? node.deletedInputTombstones.length : 0;
         const deletedInputMarker = deletedInputCount
             ? `<div class="node-upstream-deleted-marker" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>`
@@ -13170,6 +13200,14 @@ function bindNodeEvents(){
         regenerate?.addEventListener('click', event => {
             event.stopPropagation();
             void confirmDeletedResultRegeneration(id);
+        });
+        el.querySelectorAll('[data-partial-batch-action]').forEach(btn => {
+            btn.addEventListener('mousedown', event => event.stopPropagation());
+            btn.addEventListener('keydown', suppressRepeatedRunKey);
+            btn.addEventListener('click', event => {
+                event.stopPropagation();
+                void actOnSmartPartialBatch(id, btn.dataset.taskId, btn.dataset.partialBatchAction);
+            });
         });
         el.querySelectorAll('[data-image-task-retry]').forEach(btn => {
             btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
@@ -17179,7 +17217,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
                 scheduleSave();
                 return;
             }
-            if(!(completedImageNode.images || []).length) throw new Error(tr('smart.errNoOutImages'));
+            if(!(completedImageNode.images || []).length && !outcome?.partial) throw new Error(tr('smart.errNoOutImages'));
             if(outpaintSize) delete node.outpaintSize;
             if(sourceVisualState) restoreSourceVisualState(node, sourceVisualState);
             delete completedImageNode._serverGenerationHistoryRecorded;

@@ -436,7 +436,7 @@ function smartHistoryTaskId(log){
 
 function mergeSmartHistoryRecordLists(localLogs, remoteLogs){
     // Deleting an original changes an already finished record, not the task lifecycle.
-    const terminalStatuses = ['succeeded', 'failed', 'cancelled', 'original_deleted'];
+    const terminalStatuses = ['succeeded', 'partial_failed', 'failed', 'cancelled', 'original_deleted'];
     const merged = new Map();
     [...(localLogs || []), ...(remoteLogs || [])].forEach(log => {
         if(!log || typeof log !== 'object') return;
@@ -1874,19 +1874,20 @@ function smartHistoryPreviewNode(url, kind='image', context={}){
 function smartHistoryContextForImage(node, imageIndex){
     const source = node?.images?.[imageIndex];
     const item = canvasCore.imageForDisplay(source) || source;
+    const outputId = String(source?.output_id || item?.output_id || '');
     const assetId = String(source?.asset_id || item?.asset_id || '');
     const url = String(item?.url || source?.url || '');
-    if(!assetId && !url) return null;
+    if(!outputId && !assetId && !url) return null;
     const logs = Array.isArray(canvas?.history) ? canvas.history : [];
     for(const log of logs){
-        if(!log || typeof log !== 'object' || !String(log?.id || '')) continue;
-        const outputs = smartHistoryImageOutputs(log);
-        const outputIndex = outputs.findIndex(output => {
-            if(assetId && String(output?.asset_id || '') === assetId) return true;
-            if(!assetId && url && String(output?.url || '') === url) return true;
-            return false;
+        if(!log || typeof log !== 'object' || !String(log.id || '')) continue;
+        // Retry and parent occurrences may share the same asset without sharing history ownership.
+        const output = smartHistoryImageOutputs(log).find(output => {
+            if(outputId) return output.outputId === outputId;
+            if(assetId) return String(output.asset_id || '') === assetId;
+            return output.url === url;
         });
-        if(outputIndex >= 0) return {historyId:String(log.id || ''), outputIndex};
+        if(output) return {historyId:String(log.id), outputIndex:output.outputIndex};
     }
     return null;
 }
@@ -2048,6 +2049,32 @@ function shortHistoryTaskId(taskId){
     return value.length > head ? `${value.slice(0, head)}…` : value;
 }
 
+function smartHistoryPartialReasons(log){
+    if(!Array.isArray(log.candidate_outcomes)) return [];
+    return log.candidate_outcomes.filter(row => Number.isInteger(row?.candidate_index) && row.candidate_index >= 0
+        && row.possible_charge === false && (row.status === 'not_sent' || row.status === 'failed'))
+        .sort((a, b) => a.candidate_index - b.candidate_index)
+        .map(row => ({
+            label:canvasCore.trf('smart.historyPartialSlot', {
+                n:row.candidate_index + 1,
+                status:tr(row.status === 'not_sent' ? 'smart.partialNotSent' : 'smart.partialFailed'),
+            }),
+            reason:typeof row.reason === 'string' ? row.reason : '',
+        }));
+}
+
+function smartHistoryHasCompletedRetry(log){
+    const parentTaskId = smartHistoryTaskId(log);
+    const nodeId = log.result_node_id;
+    if(!parentTaskId || !nodeId) return false;
+    const retryKey = `retry:${parentTaskId}`;
+    return (canvas?.history || []).some(child => {
+        if(child?.status !== 'succeeded' || child.idempotency_key !== retryKey || child.result_node_id !== nodeId) return false;
+        const childTaskId = smartHistoryTaskId(child);
+        return childTaskId && childTaskId !== parentTaskId;
+    });
+}
+
 function smartHistoryLogCardHtml(log, historyIndex){
         const retrieval = window.canvasResultRetrieval;
         const retrievalGroup = retrieval?.historyGroup(log);
@@ -2086,9 +2113,26 @@ function smartHistoryLogCardHtml(log, historyIndex){
             || '';
         const upstreamDeleted = Array.isArray(log.deletedReferenceTombstones) && log.deletedReferenceTombstones.length > 0;
         const failed = log.status === 'failed';
-        const errorMessage = smartHistoryFailureText(log);
+        const errorMessage = log.status === 'partial_failed' ? '' : smartHistoryFailureText(log);
         const cancelled = log.status === 'cancelled';
         const pending = log.status === 'pending';
+        const partial = log.status === 'partial_failed' && !originalDeleted;
+        const repaired = partial && smartHistoryHasCompletedRetry(log);
+        const partialReasons = partial ? smartHistoryPartialReasons(log) : [];
+        const partialReasonTitle = partialReasons.length ? tr('smart.historyPartialReasonFull') : '';
+        const statusClass = partial ? (repaired ? 'status-ok' : 'status-partial')
+            : failed ? 'status-failed' : cancelled ? 'status-deleted' : pending ? 'status-pending' : originalDeleted ? 'status-deleted' : 'status-ok';
+        let statusText;
+        if(partial){
+            // The retry only changes the badge. Each immutable history record still owns its outputs.
+            const outcomes = Array.isArray(log.candidate_outcomes) ? log.candidate_outcomes : [];
+            const total = outcomes.length;
+            const done = repaired ? total : outcomes.filter(row => row?.status === 'succeeded').length;
+            statusText = canvasCore.trf(repaired ? 'smart.historyPartialCompleted' : 'smart.historyPartial', {done, total});
+        } else {
+            statusText = retrievalGroup ? retrieval.generatedText(retrievalGroup) : failed ? tr('canvas.failed')
+                : cancelled ? tr('canvas.historyCancelled') : pending ? tr('canvas.generating') : originalDeleted ? tr('canvas.originalDeleted') : tr('canvas.success');
+        }
         let thumbHtml = '';
         if(originalDeleted){
             thumbHtml = `<div class="log-thumb-square log-thumb-deleted"><div class="log-deleted-media"><svg class="ico" aria-hidden="true"><use href="#i-image-off"/></svg><span>${escapeHtml(tr('canvas.originalDeleted'))}</span></div></div>`;
@@ -2155,13 +2199,13 @@ function smartHistoryLogCardHtml(log, historyIndex){
             ? tr('canvas.deleteSelectedOriginal')
             : tr('canvas.deleteOriginal');
         const cellId = retrievalRow ? JSON.stringify([log.id, retrievalRow.output?.output_id || retrievalRow.item?.id]) : String(log.id || '');
-        return `<div class="log-item ${retrievalRow ? 'retrieval-history-cell ' : ''}${failed ? 'failed' : cancelled ? 'cancelled' : pending ? 'pending' : ''}" data-canvas-history-id="${escapeAttr(log.id || '')}" data-history-cell="${escapeAttr(cellId)}" data-history-index="${historyIndex}">
+        return `<div class="log-item ${retrievalRow ? 'retrieval-history-cell ' : ''}${partial ? 'partial' : failed ? 'failed' : cancelled ? 'cancelled' : pending ? 'pending' : ''}" data-canvas-history-id="${escapeAttr(log.id || '')}" data-history-cell="${escapeAttr(cellId)}" data-history-index="${historyIndex}">
             ${thumbHtml}
             <div class="log-prompt-data" hidden data-prompt="${escapeAttr(log.prompt || '')}"></div>
             <div class="log-main">
                 ${!retrievalRow || log._retrievalFirst ? retrievalSummary : ''}
                 <div class="log-meta">
-                    <span class="log-chip ${failed ? 'status-failed' : cancelled ? 'status-deleted' : pending ? 'status-pending' : originalDeleted ? 'status-deleted' : 'status-ok'}">${escapeHtml(retrievalGroup ? retrieval.generatedText(retrievalGroup) : failed ? tr('canvas.failed') : cancelled ? tr('canvas.historyCancelled') : pending ? tr('canvas.generating') : originalDeleted ? tr('canvas.originalDeleted') : tr('canvas.success'))}</span>
+                    <span class="log-chip ${statusClass}">${escapeHtml(statusText)}</span>
                     <span class="log-chip">${escapeHtml(log.platform || log.actual_provider_name || '-')}</span>
                     ${modelMeta.label ? `<span class="log-chip model-chip" title="${escapeAttr(modelMeta.raw)}">${escapeHtml(modelMeta.label)}</span>` : ''}
                     ${resolutionTier ? `<span class="log-chip resolution-chip">${escapeHtml(resolutionTier)}</span>` : ''}
@@ -2172,6 +2216,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                  ${log.reference_note ? `<div class="log-reference-prepared" role="status"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(String(log.reference_note))}</span></div>` : ''}
                  ${errorMessage ? `<button class="log-error long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(tr('smart.generationErrorFull'))}" aria-label="${escapeAttr(tr('smart.generationErrorFull'))}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              </div>
+             ${partialReasons.length ? `<button class="log-partial-reason long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(partialReasonTitle)}" aria-label="${escapeAttr(partialReasonTitle)}"><span class="log-partial-reason-lines">${partialReasons.slice(0, 2).map(row => `<span>${escapeHtml(row.label)}</span>`).join('')}${partialReasons.length > 2 ? `<span class="log-partial-reason-more">${escapeHtml(canvasCore.trf('smart.historyPartialReasonMore', {count:partialReasons.length - 2}))}</span>` : ''}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              <div class="log-buttons">
                   ${pending && projectTask ? `<button type="button" data-history-cancel-task="${escapeAttr(taskId)}" title="${escapeAttr(tr('canvas.historyCancelTaskTitle'))}" aria-label="${escapeAttr(tr('canvas.historyCancelTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-square"/></svg><span>${escapeHtml(tr('canvas.historyCancelTask'))}</span></button>` : ''}
                   ${failed && projectTask && !retrievalGroup && log.submission_unknown !== true ? `<button type="button" data-history-retry-task="${escapeAttr(taskId)}" title="${escapeAttr(tr('canvas.historyRetryTaskTitle'))}" aria-label="${escapeAttr(tr('canvas.historyRetryTaskTitle'))}"><svg class="ico" aria-hidden="true"><use href="#i-redo-2"/></svg><span>${escapeHtml(tr('canvas.historyRetryTask'))}</span></button>` : ''}
@@ -2316,15 +2361,22 @@ function bindLongContentHistoryTriggers(){
             const log = smartHistoryEntryById(historyId);
             const kind = button.dataset.longContentOpen;
             const isError = kind === 'history-error';
-            // The card shows the category; only this explicit action reveals the server-sanitized diagnostic.
-            const value = isError ? (log?.type === 'online-image' && log.submission_unknown === true
-                ? smartHistoryFailureText(log) : log?.error) : log?.prompt;
-            const message = String(value || '');
-            const raw = isError && log?.failure?.code === 'IMAGE_SUBMIT_NOT_SENT' ? log.details?.raw : null;
-            const text = message && typeof raw === 'string' && raw ? `${message}\n\n${raw}` : message;
+            let title = isError ? 'smart.generationErrorFull' : 'smart.historyPromptFull';
+            let text;
+            if(isError && log?.status === 'partial_failed'){
+                // The partial contract exposes only per-slot, server-sanitized reasons in this reader.
+                title = 'smart.historyPartialReasonFull';
+                text = smartHistoryPartialReasons(log).map(({label, reason}) => reason ? `${label}\n${reason}` : label).join('\n\n');
+            } else {
+                const value = isError ? (log?.type === 'online-image' && log.submission_unknown === true
+                    ? smartHistoryFailureText(log) : log?.error) : log?.prompt;
+                const message = String(value || '');
+                const raw = isError && log?.failure?.code === 'IMAGE_SUBMIT_NOT_SENT' ? log.details?.raw : null;
+                text = message && typeof raw === 'string' && raw ? `${message}\n\n${raw}` : message;
+            }
             if(!text) return;
             openLongContentReader({
-                title:tr(isError ? 'smart.generationErrorFull' : 'smart.historyPromptFull'),
+                title:tr(title),
                 text,
                 trigger:button,
                 triggerIdentity:{kind, historyId}

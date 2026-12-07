@@ -123,6 +123,71 @@ test('placeholder, filled and missing result slots use identical 192x144 cells a
     assert.match(text,/loadingGrid.style.gap = `\$\{layout.batchGap \?\? BATCH_THUMB.GAP\}px`/);
 });
 
+const partialTask = 'project_img_partial_geometry';
+function partialFixture(width, height, nodeFields = {}, owners = []) {
+    const first = {...image(1), width, height, output_id:'original', candidate_index:1};
+    const second = {...image(0), width:height, height:width, output_id:'retry', candidate_index:0};
+    const original = {task_id:partialTask, id:partialTask, type:'online-image', status:'partial_failed',
+        result_node_id:'card', request_payload:{n:2}, retry_missing_count:1, outputs:[first], candidate_outcomes:[
+            {candidate_index:0,status:'not_sent',possible_charge:false,retry_eligible:true,output_ids:[]},
+            {candidate_index:1,status:'succeeded',output_ids:['original']}
+        ]};
+    const child = {id:'project_img_child', type:'online-image', status:'succeeded', result_node_id:'card', idempotency_key:`retry:${partialTask}`, outputs:[second]};
+    const e = fixture([...owners,{id:'card',type:'smart-image',_batchTotal:2,_generationAspect:{w:4,h:3},x:88,y:99,images:[first],...nodeFields}]);
+    evaluate(e.ctx, `canvas.history=${JSON.stringify([original])}`);
+    const card = e.node('card');
+    const layout = () => e.ctx.imageLayout(card.images,1,card);
+    const retry = () => evaluate(e.ctx, `canvas.history.push(${JSON.stringify(child)});canvasState.nodes.find(n => n.id === 'card').images=${JSON.stringify([second, first])}`);
+    return {e,card,layout,retry};
+}
+
+for(const [width,height,cellW,cellH] of [[512,1024,96,192],[1024,512,192,96]]) {
+    test(`#641 ${width}×${height} slot inherits the saved cell through an opposite-aspect retry`, () => {
+        const {e,card,layout,retry} = partialFixture(width,height);
+        const before = layout();
+        const bounds = l => [l.width,l.height,l.gridHeight,...l.colWidths];
+        assert.equal(before.naturalBatch,true);
+        assert.deepEqual(bounds(before),[2*cellW+52,cellH+80,cellH,cellW,cellW]);
+        const html = e.ctx.nodeBodyHtml(card,before);
+        const cellStyle = `--thumb-w:${cellW}px;--thumb-h:${cellH}px`;
+        assert.match(html, new RegExp(`data-partial-batch-slot="0" style="${cellStyle}"`));
+        assert.match(html, new RegExp(`data-output-id="original"[^>]+style="${cellStyle}"`));
+        retry();
+        const after = layout();
+        assert.deepEqual(bounds(after),bounds(before));
+        const repaired = e.ctx.nodeBodyHtml(card,after);
+        assert.match(repaired, new RegExp(`data-output-id="retry"[^>]+style="${cellStyle}"`));
+        assert.ok(repaired.indexOf('data-output-id="retry"') < repaired.indexOf('data-output-id="original"'));
+        assert.doesNotMatch(repaired,/data-partial-batch-slot|data-partial-batch-action/);
+        assert.deepEqual([card.x,card.y],[88,99]);
+    });
+}
+
+test('#641 preserves frame membership and #637 saved-size rules through a retry', () => {
+    const frame = {id:'frame',type:'smart-group',layoutFrame:true,items:['card'],x:0,y:0,w:1000,h:500};
+    const group = {...frame,id:'group',layoutFrame:false};
+    for(const [owners,fields] of [[[frame],{w:313,h:325}], [[group],{}], [[],{w:313,h:230,_userSized:true}], [[],{w:313,h:230}]]) {
+        const {e,card,layout,retry} = partialFixture(512,1024,fields,owners);
+        const before = layout();
+        if(owners.length) {
+            const legacy = e.ctx.imageLayout(card.images,1,{...card,images:[]});
+            assert.deepEqual([before.width,before.height,before.naturalBatch],[legacy.width,legacy.height,undefined]);
+        } else if(fields._userSized) {
+            assert.deepEqual([before.width,before.height],[313,230]);
+        } else {
+            assert.ok(before.width <= 313 && before.height <= 230 && (before.width < 313 || before.height < 230));
+        }
+        if(before.naturalBatch) {
+            assert.ok(before.colWidths.reduce((sum,w)=>sum+w,0)+before.batchGap+40 <= before.width);
+            assert.ok(before.gridHeight+80 <= before.height);
+        }
+        retry();
+        const after = layout();
+        assert.deepEqual([after.width,after.height,after.gridHeight],[before.width,before.height,before.gridHeight]);
+        assert.deepEqual([card.w,card.h],[fields.w,fields.h]);
+    }
+});
+
 test('new batch output placement uses enlarged existing boxes without moving any node', () => {
     const e=fixture([{id:'source',type:'smart-prompt',x:0,y:0,w:316,h:240},
         {id:'previous',type:'smart-image',x:396,y:0,pending:4,_batchTotal:4,images:[]},

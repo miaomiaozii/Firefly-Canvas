@@ -748,6 +748,124 @@ function clearSmartFailedGenerationTasks(node){
     node.failedGenerationTasks = [];
 }
 
+function smartPartialBatch(node){
+    const images = node?.images || [];
+    if(!images.length) return null;
+    const history = canvas?.history || [];
+    const record = history.find(log => log?.result_node_id === node.id && log.type === 'online-image'
+        && (log.status === 'partial_failed' || (log.status === 'failed' && log.submission_unknown === true && log.partial_generation === true))
+        && Array.isArray(log.outputs) && log.outputs.some(item => item?.output_id && images.some(image => image?.output_id === item.output_id)));
+    if(!record) return null;
+    const taskId = smartHistoryTaskId(record);
+    const retryKey = `retry:${taskId}`;
+    const count = Number(record.request_payload?.n ?? record.candidate_outcomes?.length);
+    if(!taskId.startsWith('project_img_') || !Number.isInteger(count) || count < 2 || count > 8) return null;
+    const scope = projectImageFailureScope();
+    const child = history.find(log => log?.result_node_id === node.id && log.idempotency_key === retryKey);
+    const pending = smartPendingTasks(node);
+    const isRetry = task => task.idempotencyKey === retryKey || (child && task.taskId === smartHistoryTaskId(child));
+    const retryActive = pending.some(isRetry) || child?.status === 'pending';
+    if(node.queued || pending.some(task => !isRetry(task)) || (node.pending && !retryActive)) return null;
+
+    const unknown = record.submission_unknown === true;
+    const rows = Array.isArray(record.candidate_outcomes) ? record.candidate_outcomes : [];
+    const byIndex = new Map(rows.map(row => [row?.candidate_index, row]));
+    const indexes = new Map(images.flatMap((item, index) => item?.output_id ? [[item.output_id, index]] : []));
+    const slots = Array.from({length:count}, (_, index) => ({index, imageIndex:-1, row:byIndex.get(index)}));
+    const used = new Set();
+    function place(index, id){
+        const slot = slots[index];
+        const imageIndex = indexes.get(id);
+        if(slot?.imageIndex === -1 && imageIndex !== undefined && !used.has(imageIndex)){
+            slot.imageIndex = imageIndex;
+            used.add(imageIndex);
+        }
+    }
+    for(const slot of slots){
+        if(Array.isArray(slot.row?.output_ids)) for(const id of slot.row.output_ids) place(slot.index, id);
+    }
+    for(const item of [...record.outputs, ...(Array.isArray(child?.outputs) ? child.outputs : [])]){
+        if(Number.isInteger(item?.candidate_index)) place(item.candidate_index, item.output_id);
+    }
+    // An uncertain legacy record may lack reliable positions. Keep the recorded order for its saved images.
+    if(unknown) for(const item of record.outputs){
+        if(!Number.isInteger(item?.candidate_index)) place(slots.find(slot => slot.imageIndex === -1)?.index, item?.output_id);
+    }
+    const eligible = slot => slot.imageIndex < 0 && ['not_sent', 'failed'].includes(slot.row?.status)
+        && slot.row.possible_charge === false && slot.row.retry_eligible === true
+        && Array.isArray(slot.row.output_ids) && !slot.row.output_ids.length;
+    for(const slot of slots) slot.retryEligible = eligible(slot);
+    const missing = slots.filter(slot => slot.retryEligible).length;
+    const retryCount = !unknown && !child && missing > 0 && missing === record.retry_missing_count ? missing : 0;
+    const busy = retryActive || scope.partialActions?.has(taskId) === true;
+    const abandoned = unknown && scope.dismissed.has(taskId);
+    const recovery = scope.byNode.get(node.id)?.get(taskId);
+    // The first surviving original output owns the vacant cells' geometry even
+    // after a retry fills them with results of a different aspect ratio.
+    const originalIds = new Set(record.outputs.map(item => item?.output_id).filter(Boolean));
+    const firstSaved = images.find(image => originalIds.has(image?.output_id));
+    const slotImages = slots.map(slot => {
+        const image = images[slot.imageIndex];
+        return originalIds.has(image?.output_id) ? image : firstSaved;
+    });
+    return {taskId, retryKey, slots, slotImages, used, retryCount, busy, unknown, abandoned, recovery};
+}
+
+async function actOnSmartPartialBatch(nodeId, taskId, action){
+    const scope = projectImageFailureScope();
+    const live = () => canvasState.nodes.find(node => node.id === nodeId);
+    const current = () => {
+        if(canvas?.versionRestoreRequiresReload || projectImageFailureScope() !== scope) return null;
+        const batch = smartPartialBatch(live());
+        return batch?.taskId === taskId ? batch : null;
+    };
+    const batch = current();
+    if(!batch || batch.busy) return;
+    if(action === 'recover'){
+        if(batch.unknown && !batch.abandoned) await querySmartImageTaskNow(nodeId, taskId);
+        return;
+    }
+    const abandon = action === 'abandon';
+    if(abandon ? !batch.unknown || batch.abandoned : (action !== 'retry' || !batch.retryCount)) return;
+    const actions = scope.partialActions ||= new Set();
+    actions.add(taskId);
+    try {
+        const approved = await window.ffDialog?.ask({
+            title:tr(abandon ? 'smart.abandonUnknownTitle' : 'smart.partialRetryTitle'),
+            message:abandon ? tr('smart.partialAbandonCharge') : canvasCore.trf('smart.partialRetryCharge', {n:batch.retryCount}),
+            confirmText:abandon ? tr('smart.savedSubmissionAbandon') : canvasCore.trf('smart.partialRetryCount', {n:batch.retryCount}),
+            cancelText:tr('common.cancel'),
+            danger:true,
+        });
+        const next = current();
+        if(approved !== true || !next) return;
+        if(abandon){
+            // Abandon the local follow-up, not the original provider charge, history or saved images.
+            if(next.unknown) scope.dismissed.add(taskId);
+            return;
+        }
+        if(next.retryCount !== batch.retryCount) return;
+        const url = projectImageTaskUrl(taskId);
+        const response = await fetch(`${url}/retry`, {method:'POST'});
+        const task = await response.json();
+        if(!response.ok || !task.task_id || task.idempotency_key !== batch.retryKey){
+            throw new Error(tr('smart.recoverSubmitFailed'));
+        }
+        if(!current()) return;
+        if(['succeeded', 'partial_failed', 'failed', 'timeout', 'cancelled'].includes(task.status)){
+            // Idempotent replay may return a terminal receipt with no pending marker to adopt.
+            await pollSmartCanvasTask(task.task_id);
+        }else{
+            await resumeSmartGenerationSubmission(live(), {idempotencyKey:batch.retryKey, count:batch.retryCount}, {task, reconnect:true});
+        }
+    } catch (error) {
+        if(current()) toast((error?.message || tr('smart.recoverSubmitFailed')).slice(0, 160));
+    } finally {
+        actions.delete(taskId);
+        if(projectImageFailureScope() === scope) canvasCore.render();
+    }
+}
+
 function isConfirmedImageFailure(task){
     // Retaining the original ID does not imply a recoverable result after a bound terminal rejection.
     return task.status === 'failed' && !task.termination_reason
@@ -944,8 +1062,8 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
                         applyResultReferenceNote(target, result);
                         saveOutputs = true;
                     }
-                    if(body.status === 'succeeded'){
-                        notifySmartImageCompletion(taskUrl, result);
+                    if(['succeeded', 'partial_failed'].includes(body.status)){
+                        if(body.status === 'succeeded') notifySmartImageCompletion(taskUrl, result);
                         paidTasks.delete(task.taskId);
                         if(target?.failedGenerationTasks) target.failedGenerationTasks = target.failedGenerationTasks.filter(item => item.taskId !== task.taskId);
                         return;
@@ -970,14 +1088,16 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
         } else {
             data = await fetchImageTaskQuery(providerIdForSmartTask(node, task), recoverTaskId);
         }
-        if(data.status === 'succeeded'){
+        if(['succeeded', 'partial_failed'].includes(data.status)){
             task.failed = false;
-            finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(data.image_items?.length ? data.image_items : (data.images?.length ? data.images : data)), task.kind || 'image');
+            const partial = data.status === 'partial_failed';
+            const applied = partial && absorbProjectGenerationResult(completionResult, task.taskId)?.project_node_applied;
+            if(!applied) finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(data.image_items?.length ? data.image_items : (data.images?.length ? data.images : data)), task.kind || 'image');
             if(data.reference_note) node.reference_note = String(data.reference_note);
             node.recoveredGenerationTasks = (node.recoveredGenerationTasks || []).filter(item => item.taskId !== task.taskId);
             if(!node.recoveredGenerationTasks.length) delete node.recoveredGenerationTasks;
             saveOutputs = true;
-            if((!task.kind || task.kind === 'image') && projectImageFailureScope() === scope){
+            if(!partial && (!task.kind || task.kind === 'image') && projectImageFailureScope() === scope){
                 notifySmartImageCompletion(taskUrl, completionResult || data);
             }
             return;
@@ -1035,10 +1155,10 @@ async function pollSmartCanvasTask(taskId){
             });
             if(projectImageTaskUrl(taskId) !== statusUrl) throw new Error(tr('smart.generationInputChanged'));
             applySmartTaskProgress(taskId, task.progress);
-            if(task.status === 'succeeded'){
+            if(task.status === 'succeeded' || task.status === 'partial_failed'){
                 const result = task.result || {};
                 absorbProjectGenerationResult(result, taskId);
-                if(!String(taskId).startsWith('project_vid_') && (!task.kind || task.kind === 'image')){
+                if(task.status === 'succeeded' && !String(taskId).startsWith('project_vid_') && (!task.kind || task.kind === 'image')){
                     notifySmartImageCompletion(statusUrl, result);
                 }
                 return result;
@@ -1157,7 +1277,7 @@ function absorbProjectGenerationResult(result, taskId=''){
         }
         if(revision > 0 && resultNodeId) smartGenerationNodeRevisions.set(resultNodeId, revision);
         result.project_node_applied = true;
-        if(Array.isArray(resultNode.images) && resultNode.images.length && result.history_record?.status === 'succeeded'){
+        if(Array.isArray(resultNode.images) && resultNode.images.length && ['succeeded', 'partial_failed'].includes(result.history_record?.status)){
             requestSmartEdgeReveal(resultNode);
         }
     } else if(resultNode && !nodeSnapshotCurrent && taskId){
@@ -1178,7 +1298,7 @@ function absorbProjectGenerationResult(result, taskId=''){
             persistedCoreSnapshot.nodes[String(result.final_node.id)] = JSON.stringify(window.FireflyProjectCanvasMutations.nodeForPersistence(result.final_node));
         }
     }
-    if(resultNode && result.history_record?.status === 'succeeded') resultNode._serverGenerationHistoryRecorded = true;
+    if(resultNode && ['succeeded', 'partial_failed'].includes(result.history_record?.status)) resultNode._serverGenerationHistoryRecorded = true;
     return result;
 }
 
@@ -1272,7 +1392,7 @@ async function resumeSmartPendingNode(node, logContext={}){
             }
             canvasCore.render();
             canvasCore.scheduleSave();
-            return {succeeded:true, completed:[{taskId:task.taskId, result}]};
+            return {succeeded:true, partial:result?.history_record?.status === 'partial_failed', completed:[{taskId:task.taskId, result}]};
         } catch(e) {
             if(canvas?.versionRestoreRequiresReload) return {};
             if(logContext.resolveNode) node = logContext.resolveNode();
@@ -1422,6 +1542,7 @@ async function resumeSmartPendingNode(node, logContext={}){
         cancelled:outcomes.some(outcome => outcome?.cancelled),
         recoverable:outcomes.some(outcome => outcome?.recoverable),
         succeeded:outcomes.some(outcome => outcome?.succeeded),
+        ...(outcomes.some(outcome => outcome?.partial) ? {partial:true} : {}),
         ...(logContext.resolveNode ? {completed:outcomes.flatMap(outcome => outcome?.completed || [])} : {})
     };
 }
@@ -1462,6 +1583,11 @@ async function retryFailedGenerationInner(node, expectedTaskId){
                 const task = await response.json();
                 if(readProjectId() !== projectId) return;
                 const outputs = Array.isArray(task?.result?.history_record?.outputs) ? task.result.history_record.outputs : [];
+                if(task.status === 'partial_failed' || (task.submission_unknown === true && outputs.length)){
+                    absorbProjectGenerationResult(task.result, failedTask.taskId);
+                    canvasCore.render();
+                    return;
+                }
                 if((task.status === 'succeeded' || task.status === 'failed') && outputs.length){
                     const base = `/api/project-library/${encodeURIComponent(projectId)}/media/`;
                     const images = outputs.map(item => ({url: base + encodeURIComponent(item.asset_id || ''), kind: item.kind || 'image'}));

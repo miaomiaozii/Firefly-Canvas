@@ -3307,6 +3307,115 @@ test('pollSmartCanvasTask: terminal state transitions (cancelled/failed+recover/
     });
 });
 
+for (const missingStatus of ['not_sent', 'failed']) test(`#641 ${missingStatus}: a partial image task settles in one poll and keeps its saved result`, async () => {
+    const taskId = 'project_img_partial';
+    const image = {url:'/api/project-library/proj-1/media/asset-ok', kind:'image', output_id:'output-ok'};
+    const node = {id:'partial-node', type:'smart-image', running:true, pending:2, images:[], pendingTasks:[{taskId,count:2}]};
+    const record = {id:'generation-partial', type:'online-image', status:'partial_failed', task_id:taskId,
+        result_node_id:node.id, partial_generation:true, outputs:[image], retry_missing_count:1, candidate_outcomes:[
+            {candidate_index:0, status:missingStatus, reason:'Rejected locally', possible_charge:false, retry_eligible:true, output_ids:[]},
+            {candidate_index:1, status:'succeeded', possible_charge:false, retry_eligible:false, output_ids:['output-ok']},
+        ]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    harness.fetchResponder = () => fakeResponse({data:{status:'partial_failed', kind:'image', result:{
+        history_recorded:true, history_record:record, result_node_id:node.id,
+        final_node:{id:node.id, images:[image], pending:0, running:false},
+    }}});
+    let settled = false;
+    const resumed = globalFunction(ctx, 'resumeSmartPendingNode')(node);
+    resumed.then(() => { settled = true; }, () => { settled = true; });
+    harness.advanceTimers();
+    await tick();
+    assert.ok(settled, 'a partial result is terminal, not another poll');
+    await resumed;
+    assert.equal(harness.fetchLog.length, 1);
+    assert.equal(node.pending, 0);
+    assert.equal(node.running, false);
+    assert.equal(node.failedGenerationTasks, undefined);
+    assert.equal(harness.failHistoryCalls.length, 0);
+    assert.deepEqual(node.images, [image]);
+    assert.deepEqual(fromContext(evaluate(ctx, 'canvas.history')), [record]);
+});
+
+function partial641Setup(unknown=false){
+    const taskId = 'project_img_partial';
+    const kept = {kind:'image', url:'/api/project-library/proj-1/media/shared', output_id:'kept', candidate_index:1};
+    const node = {id:'result', images:[kept]};
+    const record = {id:'partial', type:'online-image', task_id:taskId, result_node_id:node.id,
+        status:unknown ? 'failed' : 'partial_failed', submission_unknown:unknown,
+        partial_generation:true, request_payload:{n:2}, outputs:[kept], ...(unknown ? {} : {
+            retry_missing_count:1, candidate_outcomes:[
+                {candidate_index:0, status:'not_sent', reason:'Skipped before dispatch', possible_charge:false, retry_eligible:true, output_ids:[]},
+                {candidate_index:1, status:'succeeded', possible_charge:false, retry_eligible:false, output_ids:['kept']}
+            ]
+        })};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    ctx.partial641Record = record;
+    evaluate(ctx, 'canvas.history = [partial641Record]');
+    return {ctx,harness,taskId,node,record,kept};
+}
+
+test('#641 confirmed remainder sends one original retry and keeps both occurrence positions on reopen', async () => {
+    const {ctx,harness,taskId,node,record,kept} = partial641Setup();
+    const describe = globalFunction(ctx, 'smartPartialBatch');
+    const action = globalFunction(ctx, 'actOnSmartPartialBatch');
+    const retry = {...kept, output_id:'added', candidate_index:0};
+    const childId = 'project_img_retry';
+    const retryKey = `retry:${taskId}`;
+    const child = {id:'retry-history', type:'online-image', status:'succeeded', task_id:childId,
+        result_node_id:node.id, idempotency_key:retryKey, outputs:[retry]};
+    let accept;
+    let dialogs = 0;
+    ctx.window.ffDialog = {ask:() => { dialogs++; return new Promise(resolve => {accept = resolve;}); }};
+    const requests = [];
+    harness.fetchResponder = (url, options={}) => {
+        requests.push([url, options.method || 'GET']);
+        return url.endsWith('/retry')
+            ? fakeResponse({data:{status:'succeeded', task_id:childId, idempotency_key:retryKey}})
+            : fakeResponse({data:{status:'succeeded', result:{history_recorded:true, history_record:child,
+                result_node_id:node.id, final_node:{id:node.id, images:[retry,kept], pending:0}}}});
+    };
+    assert.deepEqual(fromContext(describe(node).slots.map(slot => slot.imageIndex)), [-1,0]);
+    const first = action(node.id,taskId,'retry');
+    await action(node.id,taskId,'retry');
+    assert.equal(dialogs, 1);
+    assert.deepEqual(requests, []);
+    accept(true);
+    await tick();
+    harness.advanceTimers();
+    await first;
+    assert.deepEqual(requests, [
+        [`/api/project-library/proj-1/image-generation-tasks/${taskId}/retry`, 'POST'],
+        [`/api/project-library/proj-1/image-generation-tasks/${childId}`, 'GET'],
+    ]);
+    assert.deepEqual(fromContext(node.images), [retry, kept]);
+    assert.equal(describe(node).retryCount, 0);
+    assert.deepEqual(fromContext(describe(node).slots.map(slot => slot.imageIndex)), [0,1]);
+    const reopened = loadGenerationTasksModule({nodes:[node]}).ctx;
+    reopened.histories641 = [child,record];
+    evaluate(reopened, 'canvas.history = histories641');
+    const result = globalFunction(reopened, 'smartPartialBatch')(node);
+    assert.deepEqual(fromContext(result.slots.map(slot => slot.imageIndex)), [0,1]);
+    assert.equal(result.retryCount, 0);
+});
+
+test('#641 possibly charged remainder never offers or sends a retry; abandonment keeps receipt and image', async () => {
+    const {ctx,harness,taskId,node,record,kept} = partial641Setup(true);
+    const action = globalFunction(ctx, 'actOnSmartPartialBatch');
+    const describe = globalFunction(ctx, 'smartPartialBatch');
+    assert.equal(describe(node).retryCount, 0);
+    let prompts = 0;
+    ctx.window.ffDialog = {ask:async () => { prompts++; return true; }};
+    await action(node.id, taskId, 'retry');
+    assert.equal(prompts, 0);
+    await action(node.id, taskId, 'abandon');
+    assert.equal(prompts, 1);
+    assert.equal(describe(node).abandoned, true);
+    assert.deepEqual(fromContext(evaluate(ctx, 'canvas.history')), [record]);
+    assert.deepEqual(fromContext(node.images), [kept]);
+    assert.equal(harness.fetchLog.length, 0);
+});
+
 // #237 停止语义精修（stop≠error、即时响应、partial 成品保留）：
 // 用户主动停止后，轮询拿到 cancelled 终态快照（final_node + 含 partial outputs 的
 // 取消历史 + cancelled_by_user 标记）——resumeSmartPendingNode 必须走中性终态：
