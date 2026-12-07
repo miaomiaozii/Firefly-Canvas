@@ -5425,3 +5425,14 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
   z-index: 6;
   animation: smart-generation-pending 1.2s ease-in-out infinite;
 }
+/* #637 D（返工）：进度线外环（.canvas-agent-activity，inset -4px）已经是唯一一圈金色边框；
+   节点根不再重复画线，只留呼吸光晕（不透明度动画照旧播放），避免出现两圈金环（review 949「只保留一圈」）。 */
+.image-node:has(> .canvas-agent-activity.is-generating) { --ring-color: var(--line); }
+.image-node.node-pending:has(> .canvas-agent-activity.is-generating)::before,
+.image-node.node-running:has(> .canvas-agent-activity.is-generating)::before,
+.image-node[data-state="fetch"]:has(> .canvas-agent-activity.is-generating)::before {
+  border-color: var(--transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, var(--transparent)), inset 0 0 26px color-mix(in srgb, var(--accent) 10%, var(--transparent));
+}
+/* #637 D（返工）：选中时节点外圈已经有选中环，进度线的整圈轨道让位，只留流动的那一段（review 949「只保留一圈」）。 */
+.image-node.selected:has(> .canvas-agent-activity.is-generating) .canvas-agent-activity-status { stroke: var(--transparent); }
