@@ -2119,7 +2119,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                 const salvagePreview = smartPreviewImgHtml(salvageItem, 512, `alt="${escapeAttr(salvageLabel || tr('canvas.originalImage'))}" draggable="false"`);
                 thumbHtml = `<div class="log-thumb-square log-thumb-partial-failed"><div class="log-output-gallery" role="group" aria-label="${escapeAttr(tr('canvas.originalImage'))}">${salvagePreview}</div>${outputs.length > 1 ? `<span class="log-count-badge">×${outputs.length}</span>` : ''}<div class="log-failed-flag"><svg class="ico" aria-hidden="true"><use href="#i-triangle-alert"/></svg><span>${escapeHtml(tr('canvas.failed'))}</span></div></div>`;
             } else {
-            thumbHtml = `<div class="log-thumb-square"><div class="log-thumb-placeholder log-history-failed-placeholder">${ico(cancelled ? 'x' : 'image-off')}${log.progress ? generationStageProgressHtml({...log.progress, failed}) : ''}</div></div>`;
+                thumbHtml = `<div class="log-thumb-square"><div class="log-thumb-placeholder log-history-failed-placeholder">${ico(cancelled ? 'x' : 'image-off')}${log.progress ? generationStageProgressHtml({...log.progress, failed}, log) : ''}</div></div>`;
             }
         }
         const promptPreview = prompt

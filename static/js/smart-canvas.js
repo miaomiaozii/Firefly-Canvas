@@ -9231,7 +9231,7 @@ function generationProgressBytes(value){
     if(bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
     return `${Math.round(bytes)} B`;
 }
-function generationStageProgressHtml(progress={}){
+function generationStageProgressHtml(progress={}, terminalRecord=null){
     const phase = String(progress?.phase || 'queued');
     const failed = Boolean(progress?.failed);
     const configuredIndex = Number(progress?.phase_index);
@@ -9240,8 +9240,22 @@ function generationStageProgressHtml(progress={}){
     const phaseLabel = String(progress?.label || GENERATION_PROGRESS_PHASES[phaseIndex]?.[1] || tr('smart.phaseQueued'));
     const label = failed ? trf('smart.phaseFailed', {label: phaseLabel}) : phaseLabel;
     const startedAt = Number(progress?.started_at || 0);
-    const elapsedMs = startedAt > 0 ? Math.max(Number(progress?.elapsed_ms || 0), Date.now() - startedAt) : Math.max(0, Number(progress?.elapsed_ms || 0));
-    const elapsed = formatRunDuration(elapsedMs) || '0s';
+    const recordedElapsed = progress?.elapsed_ms;
+    let elapsedMs;
+    if(terminalRecord || failed){
+        // A history redraw can happen long after settlement; the wall clock is only for live work.
+        const start = [progress?.started_at, terminalRecord?.created_at, terminalRecord?.createdAt]
+            .find(time => Number.isFinite(time) && time > 0);
+        const end = [terminalRecord?.completed_at, terminalRecord?.failed_at, terminalRecord?.completedAt,
+            progress?.completed_at, progress?.failed_at].find(time => Number.isFinite(time) && time >= start);
+        if(end !== undefined) elapsedMs = end - start;
+        else if(Number.isFinite(recordedElapsed) && recordedElapsed >= 0) elapsedMs = recordedElapsed;
+    } else {
+        const reported = Number(recordedElapsed || 0);
+        elapsedMs = startedAt > 0 ? Math.max(reported, Date.now() - startedAt) : Math.max(0, reported);
+    }
+    const elapsed = elapsedMs === undefined ? '' : formatRunDuration(elapsedMs);
+    const ariaLabel = elapsed ? `${label} · ${elapsed}` : label;
     const bytesDone = Number(progress?.bytes_done || 0);
     const bytesTotal = Number(progress?.bytes_total || 0);
     const bytesText = bytesTotal > 0 ? `${generationProgressBytes(bytesDone)} / ${generationProgressBytes(bytesTotal)}` : '';
@@ -9250,7 +9264,7 @@ function generationStageProgressHtml(progress={}){
     const stepText = current > 0 && total > 0 ? `${current} / ${total}` : '';
     const detailText = stepText || bytesText || elapsed;
     const segments = GENERATION_PROGRESS_PHASES.map(([key, title], index) => `<span class="generation-stage-segment${index < phaseIndex ? ' done' : index === phaseIndex ? ' active' : ''}" title="${escapeAttr(title)}" aria-label="${escapeAttr(title)}" data-stage="${escapeAttr(key)}"></span>`).join('');
-    return `<div class="generation-stage-progress${failed ? ' is-failed' : ''}" data-phase="${escapeAttr(phase)}" data-phase-index="${phaseIndex}" role="status" aria-label="${escapeAttr(`${label} · ${elapsed}`)}"><div class="generation-stage-copy"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(detailText)}</span></div><div class="generation-stage-track" aria-hidden="true">${segments}</div><div class="generation-stage-labels" aria-hidden="true">${GENERATION_PROGRESS_PHASES.map(([, title]) => `<span>${escapeHtml(title)}</span>`).join('')}</div></div>`;
+    return `<div class="generation-stage-progress${failed ? ' is-failed' : ''}" data-phase="${escapeAttr(phase)}" data-phase-index="${phaseIndex}" role="status" aria-label="${escapeAttr(ariaLabel)}"><div class="generation-stage-copy"><strong>${escapeHtml(label)}</strong>${detailText ? `<span>${escapeHtml(detailText)}</span>` : ''}</div><div class="generation-stage-track" aria-hidden="true">${segments}</div><div class="generation-stage-labels" aria-hidden="true">${GENERATION_PROGRESS_PHASES.map(([, title]) => `<span>${escapeHtml(title)}</span>`).join('')}</div></div>`;
 }
 // #260 Upscale 菜单的重采样通道：长边贴齐 maxEdge（允许 >1 的插值放大）。
 // 注意：“增强放大”（走服务商真放大，ADR 0004）不在这条路径上，见 issue #260。
