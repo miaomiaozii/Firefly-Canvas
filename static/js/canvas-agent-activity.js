@@ -28,9 +28,13 @@ var canvasAgentActivity = (function () {
     function updateFollowButton() {
         const button = dependencies?.followButton;
         if (!button) return;
+        const localWindow = /** @type {Window & {StudioI18n?: {t: (key: string) => string}}} */ (window);
+        const label = localWindow.StudioI18n?.t(following ? 'smart.toolbarFollowOn' : 'smart.toolbarFollowOff') || `跟随 Agent 视角：${following ? '开' : '关'}`;
+        const hint = localWindow.StudioI18n?.t('smart.toolbarFollowNewOnly') || '仅跟随新的操作';
         button.setAttribute('aria-pressed', String(following));
-        button.setAttribute('aria-label', `跟随 Agent 视角：${following ? '开' : '关'}`);
-        button.setAttribute('title', `跟随 Agent 视角：${following ? '开' : '关'}（仅跟随新的操作）`);
+        const description = `${label} · ${hint}`;
+        button.setAttribute('aria-label', description);
+        button.setAttribute('title', description);
     }
 
     function currentProject() {
@@ -258,5 +262,6 @@ var canvasAgentActivity = (function () {
         return true;
     }
 
+    window.addEventListener('studio-lang-change', updateFollowButton);
     return {configure, sync, consumeCanvasUpdate, consumeConfirmation, setFollowing, setDiffMarks};
 })();

@@ -5322,6 +5322,12 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 /* #598 工具栏分组：按钮移进 .smart-toolbar-group 后旧绝对定位规则会复活，这里统一复位。 */
 .smart-top-left .smart-toolbar-group { display: flex; align-items: center; gap: 2px; }
 .smart-top-left .smart-toolbar-divider { flex: 0 0 1px; width: 1px; height: 18px; margin: 0 4px; background: var(--line); }
+.smart-toolbar-tooltip {
+    position:fixed; z-index:110; box-sizing:border-box; pointer-events:none;
+    padding:var(--space-4) var(--space-8); border:1px solid var(--control-line);
+    border-radius:var(--radius-chip); background:var(--panel); color:var(--text);
+    box-shadow:var(--shadow-overlay); font-size:var(--font-caption); line-height:1.4; overflow-wrap:anywhere;
+}
 .smart-top-left .smart-back,
 .smart-top-left .smart-settings,
 .smart-top-left .smart-undo,

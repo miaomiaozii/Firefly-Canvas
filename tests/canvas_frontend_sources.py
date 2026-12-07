@@ -56,6 +56,7 @@ CANVAS_SCRIPTS: tuple[str, ...] = (
     # #324：跨项目搜索面板（顶栏搜索 + 结果列表）。
     "canvas-search.js",
     "canvas-chat-capture.js",
+    "canvas-toolbar-tooltips.js",
     "smart-canvas.js",
 )
 

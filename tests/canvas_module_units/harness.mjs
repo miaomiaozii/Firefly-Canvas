@@ -75,6 +75,7 @@ export const HTML_SCRIPT_ORDER = [
     // #324（ADR-0026）：跨项目搜索面板（static/js/canvas-search.js，IIFE 自挂载）。
     'canvas-search.js',
     'canvas-chat-capture.js',
+    'canvas-toolbar-tooltips.js',
     'smart-canvas.js',
 ];
 

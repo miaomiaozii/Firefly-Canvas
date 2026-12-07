@@ -20025,10 +20025,14 @@ function groupSmartToolbar(){
     const nav = document.querySelector('.smart-top-left.smart-toolbar');
     if(!nav || nav.dataset.toolbarGrouped === '1') return;
     const directButtons = [...nav.children].filter(child => child.tagName === 'BUTTON');
-    const groups = SMART_TOOLBAR_GROUPS.map(selectors => selectors.map(selector => nav.querySelector(selector)).filter(Boolean)).filter(group => group.length > 0);
-    if(groups.length === 0 || groups.flat().length !== directButtons.length) return;
+    const keys = ['Navigation', 'Content', 'Organize', 'Tools', 'Save'];
+    const groups = SMART_TOOLBAR_GROUPS.map((selectors, index) => ({
+        key:`smart.toolbarGroup${keys[index]}`,
+        buttons:selectors.map(selector => nav.querySelector(selector)).filter(Boolean),
+    })).filter(group => group.buttons.length > 0);
+    if(groups.length === 0 || groups.flatMap(group => group.buttons).length !== directButtons.length) return;
     nav.dataset.toolbarGrouped = '1';
-    groups.forEach((group, index) => {
+    groups.forEach(({key, buttons}, index) => {
         if(index > 0){
             const divider = document.createElement('span');
             divider.className = 'smart-toolbar-divider';
@@ -20038,7 +20042,9 @@ function groupSmartToolbar(){
         const box = document.createElement('div');
         box.className = 'smart-toolbar-group';
         box.setAttribute('role', 'group');
-        group.forEach(button => box.appendChild(button));
+        box.setAttribute('data-toolbar-label', key);
+        box.setAttribute('aria-label', tr(key));
+        buttons.forEach(button => box.appendChild(button));
         nav.appendChild(box);
     });
 }
