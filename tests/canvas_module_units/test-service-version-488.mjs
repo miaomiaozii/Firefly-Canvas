@@ -9,7 +9,14 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const id = value => 'sha256:' + value.repeat(64);
 const matching = {backend:{schema:1,loaded:id('a'),source:id('a'),restart_required:false}};
 const stale = {backend:{schema:1,loaded:id('a'),source:id('b'),restart_required:true}};
-function setup(stored = [], denyStorage = false) {
+const appInfo = '/api/app-info';
+const preflight = '/api/service/restart/preflight';
+const restartService = '/api/service/restart';
+const idleCounts = {generation:0,retrieval:0,agent:0,upload:0};
+const busyCounts = {generation:2,retrieval:3,agent:4,upload:5};
+const supported = counts => ({supported:true,counts});
+const running = instance => ({backend:{...stale.backend,instance:instance.repeat(32)}});
+function setup(stored = [], denyStorage = false, realDialog = false) {
     const {ctx,harness} = createCanvasContext();
     for (const [key,value] of stored) harness.store.set(key,value);
     if (denyStorage) {
@@ -18,8 +25,14 @@ function setup(stored = [], denyStorage = false) {
     ctx.AbortController = AbortController;
     let now = 0;
     let reloads = 0;
+    let navigations = 0;
     ctx.performance = {now: () => now};
-    ctx.window.location.reload = () => { reloads++; };
+    ctx.window.location.reload = () => {
+        reloads++;
+        const event = {defaultPrevented:false, preventDefault() { this.defaultPrevented = true; }};
+        for (const listener of harness.windowListeners.get('beforeunload') || []) listener(event);
+        if (!event.defaultPrevented) navigations++;
+    };
     const create = ctx.document.createElement;
     ctx.document.createElement = tag => {
         const el = create(tag);
@@ -27,21 +40,35 @@ function setup(stored = [], denyStorage = false) {
             el.children = [];
             children.forEach(child => el.appendChild(child));
         };
+        el.focus = () => { ctx.document.activeElement = el; };
+        el.remove = () => el.parentNode?.removeChild(el);
         return el;
     };
     const calls = [];
+    const dialogs = [];
+    if (!realDialog) ctx.window.ffDialog = {ask: options => new Promise(resolve => dialogs.push({options,resolve}))};
     ctx.fetch = (url,options) => new Promise((resolve,reject) => calls.push({url,options,resolve,reject}));
-    for (const file of ['i18n-core.js','i18n/common.js','service-version.js']) {
+    const files = ['i18n-core.js','i18n/common.js','service-version.js'];
+    if (realDialog) files.unshift('ui-dialog.js');
+    for (const file of files) {
         vm.runInContext(readFileSync(path.join(JS_DIR,file),'utf8'),ctx,{filename:file});
     }
     const notice = () => ctx.document.body.children.find(el => el.id === 'serviceVersionNotice');
-    const text = () => notice()?.children.map(el => el.textContent).join('\n') || '';
-    const reply = async (data,status=200) => {
-        calls.at(-1).resolve({ok:status === 200,status,json:async()=>data}); await flush();
+    const elements = () => notice()?.children.flatMap(el => [el,...el.children]) || [];
+    const text = () => elements().map(el => el.textContent).join('\n');
+    const request = url => calls.find(call => call.url === url && !call.settled);
+    const reply = async (data,status=200,url=appInfo) => {
+        const call = request(url);
+        assert.ok(call, `expected request for ${url}`);
+        call.settled = true;
+        call.resolve({ok:status >= 200 && status < 300,status,json:async()=>data}); await flush();
     };
     const focus = () => harness.windowListeners.get('focus').forEach(listener=>listener(new ctx.Event('focus')));
-    const fail = async () => {
-        calls.at(-1).reject(new Error('offline'));
+    const fail = async (url=appInfo,error=new Error('offline')) => {
+        const call = request(url);
+        assert.ok(call, `expected request for ${url}`);
+        call.settled = true;
+        call.reject(error);
         await flush();
     };
     const advance = (time, ms) => {
@@ -51,8 +78,11 @@ function setup(stored = [], denyStorage = false) {
         timer.fired = true;
         timer.fn(...timer.args);
     };
-    const button = () => notice()?.children.find(el => el.tagName === 'BUTTON');
-    return {ctx,harness,calls,notice,text,reply,focus,fail,advance,button,reloads:()=>reloads};
+    const buttons = () => elements().filter(el => el.tagName === 'BUTTON');
+    const button = () => buttons().find(el => el.textContent === '刷新页面');
+    const restartButton = () => buttons().find(el => el.textContent === '重启服务');
+    return {ctx,harness,calls,dialogs,notice,text,request,reply,focus,fail,advance,buttons,button,restartButton,
+        reloads:()=>reloads,navigations:()=>navigations};
 }
 
 test('#593 a new process with the same source prompts for native reload', async()=>{
@@ -129,6 +159,7 @@ test('matching service has no notice and probes only its own origin',async()=>{
 for(const [name,payload,status] of [['stale',stale,200],['old endpoint',{},404],['old fields',{version:'old'},200]]){
     test(`${name}: restart notice persists, reload/offline retains it, matching clears it`,async()=>{
         const h=setup(); await h.reply(payload,status);
+        if (h.request(preflight)) await h.reply(null,404,preflight);
         assert.equal(h.notice().hidden,false);
         assert.match(h.text(),/服务需要重启/);
         assert.match(h.text(),/重启服务/); assert.match(h.text(),/run.bat/);
@@ -137,7 +168,7 @@ for(const [name,payload,status] of [['stale',stale,200],['old endpoint',{},404],
         assert.equal(h.harness.timers.filter(timer=>!timer.cancelled).length,0,'no auto-dismiss timer');
         const reload=setup(h.harness.store);
         assert.match(reload.text(),/服务需要重启/);
-        reload.calls[0].reject(new Error('offline')); await flush();
+        await reload.fail();
         assert.match(reload.text(),/服务需要重启/);
         reload.focus(); await reload.reply(matching);
         assert.equal(reload.notice().hidden,true);
@@ -148,7 +179,7 @@ test('unrelated errors are unverified, not proof of an update, and retry automat
     for(const outcome of ['network','503','malformed','partial']){
         const h=setup();
         const reject = async () => {
-            if(outcome==='network'){ h.calls.at(-1).reject(new Error('<img src=x onerror=alert(1)>')); await flush(); }
+            if(outcome==='network') await h.fail(appInfo,new Error('<img src=x onerror=alert(1)>'));
             else await h.reply(outcome==='partial'?{backend:{schema:1}}:[],outcome==='503'?503:200);
         };
         await reject();
@@ -181,4 +212,203 @@ test('a timed out probe stays unverified and periodic probes detect later source
     assert.equal(h.harness.timers.filter(t => t.ms === 3000 && !t.cancelled && !t.fired).length,0);
     h.harness.intervals[0].fn(); await h.reply(stale);
     assert.match(h.text(),/后端已更新，需要重启服务/);
+});
+
+async function allowRestart(h, info=running('a')) {
+    await h.reply(info);
+    await h.reply(supported(idleCounts),200,preflight);
+    assert.deepEqual(h.buttons().map(el => el.textContent),['重启服务','刷新页面']);
+    assert.doesNotMatch(h.text(),/run\.bat/,'manual fallback is reserved for unavailable in-page restart');
+}
+
+function assertPost(h, confirmed) {
+    const post = h.request(restartService);
+    assert.ok(post, 'expected restart POST');
+    assert.equal(post.options.method,'POST');
+    assert.equal(post.options.headers['Content-Type'],'application/json');
+    assert.equal(post.options.headers.Origin,undefined,'the browser supplies the same-origin POST Origin');
+    assert.deepEqual(JSON.parse(post.options.body),{confirmed});
+}
+
+test('#642 an idle service restarts once, and only the initiating tab reloads',async()=>{
+    const h=setup(), other=setup();
+    await allowRestart(h); await allowRestart(other);
+    const click = h.restartButton();
+    click.click(); click.click();
+    const probe = h.request(preflight);
+    assert.ok(probe, 'always recheck counts on click');
+    assert.ok(!probe.options.method || probe.options.method === 'GET');
+    assert.equal(probe.options.cache,'no-store');
+    assert.equal(probe.options.headers?.Origin,undefined);
+    assert.equal(h.calls.filter(call => call.url === preflight).length,2);
+    assert.equal(h.button().disabled,true);
+    await h.reply(supported(idleCounts),200,preflight);
+    assert.equal(h.dialogs.length,0);
+    assertPost(h,false);
+    await h.reply({accepted:true},202,restartService);
+    assert.match(h.text(),/正在重启服务…/);
+    assert.ok(h.buttons().every(button => button.disabled));
+    click.click(); h.button().click();
+    assert.equal(h.reloads(),0);
+    assert.equal(h.calls.filter(call => call.url === restartService).length,1);
+    assert.deepEqual([...h.harness.store],[['firefly.backendRestartNotice.v1','stale']]);
+    await h.reply(running('a'));
+    assert.equal(h.reloads(),0,'same process is not recovery');
+    h.advance(1000,1000); await h.fail();
+    assert.match(h.text(),/正在重启服务…/);
+    const fresh={backend:{...matching.backend,instance:'b'.repeat(32)}};
+    let unsaved = true;
+    h.ctx.window.addEventListener('beforeunload', event => { if (unsaved) event.preventDefault(); });
+    h.advance(2000,1000); await h.reply(fresh);
+    assert.equal(h.reloads(),1,'use ordinary location.reload, including the native unload guard');
+    assert.equal(h.navigations(),0,'the native guard can block the automatic reload');
+    assert.match(h.text(),/服务已更新/,'manual refresh is still available if unload is canceled');
+    h.focus(); await h.reply(fresh);
+    assert.equal(h.reloads(),1,'do not retry the protected reload');
+    unsaved = false;
+    h.button().click();
+    assert.equal(h.navigations(),1,'the user can save and refresh manually');
+    other.focus(); await other.reply(fresh);
+    assert.equal(other.reloads(),0);
+    assert.equal(other.restartButton(),undefined);
+    assert.equal(other.button().textContent,'刷新页面');
+});
+
+test('#642 preflight confirmation reports each work category, and cancel makes no POST',async()=>{
+    const h=setup(); await allowRestart(h);
+    h.restartButton().click();
+    await h.reply(supported(busyCounts),200,preflight);
+    assert.equal(h.dialogs.length,1);
+    const {message,confirmText} = h.dialogs[0].options;
+    assert.equal(confirmText,'重启服务');
+    for (const [label,count] of [['生成',2],['取回',3],['Agent',4],['上传',5]]) {
+        assert.match(message,new RegExp(`${label}[^\\n]*${count}`));
+    }
+    assert.match(message,/任务号.*付费任务/);
+    assert.match(message,/不会重复提交/);
+    h.dialogs[0].resolve(false); await flush();
+    assert.equal(h.calls.some(call => call.url === restartService),false);
+    assert.equal(h.restartButton().disabled,false);
+    h.restartButton().click();
+    await h.reply(supported(busyCounts),200,preflight);
+    h.dialogs[1].resolve(true); await flush();
+    assertPost(h,true);
+});
+
+test('#642 the bundled ffDialog opens a named modal and gates accidental confirmation',async()=>{
+    const h=setup([],false,true); await allowRestart(h);
+    h.restartButton().click();
+    await h.reply(supported(busyCounts),200,preflight);
+    const backdrop = h.ctx.document.body.children.find(el => el.className === 'ff-dialog-backdrop');
+    const [card] = backdrop.children;
+    const [title, message, actions] = card.children;
+    const [cancel, approve] = actions.children;
+    assert.equal(card.getAttribute('role'),'alertdialog');
+    assert.equal(card.getAttribute('aria-modal'),'true');
+    assert.equal(title.textContent,'重启服务？');
+    assert.match(message.textContent,/Agent 运行：4 项/);
+    assert.equal(h.ctx.document.activeElement,cancel);
+    approve.click(); await flush();
+    assert.equal(h.request(restartService),undefined);
+    h.advance(400,400);
+    approve.click(); await flush();
+    assertPost(h,true);
+    assert.ok(!h.ctx.document.body.children.includes(backdrop));
+});
+
+test('#642 work arriving after preflight requires fresh confirmation of the server counts',async()=>{
+    const h=setup(); await allowRestart(h);
+    h.restartButton().click();
+    await h.reply(supported(idleCounts),200,preflight);
+    assertPost(h,false);
+    await h.reply({detail:{code:'RESTART_CONFIRMATION_REQUIRED',counts:busyCounts}},409,restartService);
+    assert.equal(h.dialogs.length,1);
+    assert.match(h.dialogs[0].options.message,/上传[^\n]*5/);
+    assert.equal(h.calls.filter(call => call.url === restartService).length,1);
+    h.dialogs[0].resolve(true); await flush();
+    assertPost(h,true);
+    await h.reply({accepted:true},202,restartService);
+    await h.reply({backend:{...matching.backend,loaded:id('b'),source:id('b')}});
+    assert.equal(h.reloads(),1,'changed loaded digest also proves restart');
+});
+
+test('#642 unsupported, forbidden and legacy missing endpoints leave manual instructions',async()=>{
+    for (const [info,infoStatus,data,status] of [[running('a'),200,{supported:false,counts:idleCounts},200],
+            [running('a'),200,{},403],[{},404,{},404]]) {
+        const h=setup();
+        await h.reply(info,infoStatus);
+        await h.reply(data,status,preflight);
+        assert.equal(h.restartButton(),undefined);
+        assert.equal(h.button().textContent,'刷新页面');
+        assert.match(h.text(),/托盘菜单.*Ctrl\+C.*run\.bat/);
+        assert.equal(h.calls.some(call => call.url === restartService),false);
+    }
+    const h=setup(); await allowRestart(h);
+    h.restartButton().click(); await h.reply(supported(idleCounts),200,preflight);
+    await h.reply({detail:{code:'RESTART_UNSUPPORTED'}},409,restartService);
+    assert.equal(h.restartButton(),undefined);
+    assert.match(h.text(),/托盘菜单.*run\.bat/);
+});
+
+test('#642 a competing restart is not an acknowledgment and cannot auto-reload this page',async()=>{
+    const h=setup(); await allowRestart(h);
+    h.restartButton().click(); await h.reply(supported(idleCounts),200,preflight);
+    await h.reply({detail:{code:'RESTART_IN_PROGRESS'}},409,restartService);
+    assert.match(h.text(),/另一请求已启动重启/);
+    assert.ok(h.buttons().every(button => button.disabled));
+    await h.reply({backend:{...matching.backend,instance:'b'.repeat(32)}});
+    assert.equal(h.reloads(),0);
+    assert.match(h.text(),/服务已更新/);
+    assert.equal(h.button().disabled,false);
+    assert.equal(h.calls.filter(call => call.url === restartService).length,1);
+});
+
+test('#642 an unacknowledged restart fails safely with manual instructions',async()=>{
+    const h=setup(); await allowRestart(h);
+    h.restartButton().click(); await h.reply(supported(idleCounts),200,preflight);
+    await h.fail(restartService);
+    assert.match(h.text(),/未能确认重启/);
+    assert.match(h.text(),/托盘菜单.*run\.bat/);
+    assert.equal(h.restartButton(),undefined);
+    h.focus(); await h.reply({backend:{...matching.backend,instance:'b'.repeat(32)}});
+    assert.equal(h.reloads(),0,'a missing acknowledgment never grants automatic reload');
+    assert.match(h.text(),/服务已更新/);
+});
+
+test('#642 an app-info probe started before acknowledgment does not authorize reloading',async()=>{
+    const h=setup(); await allowRestart(h);
+    h.restartButton().click(); await h.reply(supported(idleCounts),200,preflight);
+    h.focus();
+    const fresh={backend:{...matching.backend,instance:'b'.repeat(32)}};
+    await h.reply({accepted:true},202,restartService);
+    await h.reply(fresh);
+    assert.equal(h.reloads(),0);
+    h.advance(0,0);
+    await h.reply(fresh);
+    assert.equal(h.reloads(),1);
+});
+
+test('#642 restart times out after 60 seconds even if a probe is outstanding; late recovery is manual',async()=>{
+    const h=setup(); await allowRestart(h);
+    h.restartButton().click(); await h.reply(supported(idleCounts),200,preflight);
+    await h.reply({accepted:true},202,restartService);
+    assert.ok(h.request(appInfo));
+    h.advance(60000,60000);
+    assert.match(h.text(),/60 秒/);
+    assert.match(h.text(),/托盘菜单.*Ctrl\+C.*run\.bat/);
+    assert.doesNotMatch(h.text(),/正在重启服务/);
+    assert.equal(h.restartButton(),undefined);
+    await h.reply({backend:{...matching.backend,instance:'b'.repeat(32)}});
+    assert.equal(h.reloads(),0);
+    assert.match(h.text(),/服务已更新/);
+    assert.equal(h.button().disabled,false);
+});
+
+test('#642 matching and unknown states do not preflight or show a restart action',async()=>{
+    const h=setup(); await h.reply(matching);
+    h.focus(); await h.fail();
+    h.advance(12000,3000); await h.fail();
+    assert.match(h.text(),/服务版本未确认/);
+    assert.equal(h.restartButton(),undefined);
+    assert.ok(h.calls.every(call => call.url === appInfo));
 });

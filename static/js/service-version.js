@@ -1,23 +1,39 @@
 // @ts-check
 (() => {
     const storageKey = 'firefly.backendRestartNotice.v1';
+    const recoveryLimit = 60000;
+    const workTypes = /** @type {const} */ (['generation', 'retrieval', 'agent', 'upload']);
+    /** @typedef {{loaded: string, instance: string}} BackendIdentity */
+    /** @typedef {Record<typeof workTypes[number], number>} WorkCounts */
+    /** @typedef {{title: string, message: string, confirmText: string, cancelText: string, danger: boolean}} DialogOptions */
     /** @type {'stale' | 'legacy' | null} */
     let restart = null;
     /** @type {HTMLElement | null} */
     let notice = null;
     let checking = false;
     let available = false;
-    let loadedAtOpen = '';
-    let instanceAtOpen = '';
+    let backendIdentity = {loaded: '', instance: ''};
+    /** @type {BackendIdentity | null} */
+    let backendAtOpen = null;
     let updated = false;
+    let discovering = false;
+    /** @type {boolean | null} */
+    let restartSupported = null;
+    let requestingRestart = false;
+    /** @type {{baseline: BackendIdentity, deadline: number, timer: number, autoReload: boolean} | null} */
+    let recovery = null;
+    /** @type {'requestFailed' | 'timedOut' | null} */
+    let restartFailure = null;
+    /** @type {'unknown' | 'unreadable' | null} */
+    let diagnostic = null;
     /** @type {number | null} */
     let failedSince = null;
     /** @type {number | undefined} */
     let retryTimer;
     let lastRendered = '';
     // The UI is Chinese-only (#365); entries avoids t()'s storage write when storage is denied.
-    const i18n = /** @type {{StudioI18n: {entries: () => {zh: Record<string, string>}}}} */ (/** @type {unknown} */ (window)).StudioI18n;
-    const messages = i18n.entries().zh;
+    const page = /** @type {{StudioI18n: {entries: () => {zh: Record<string, string>}}, ffDialog?: {ask: (opts: DialogOptions) => Promise<boolean>}}} */ (/** @type {unknown} */ (window));
+    const messages = page.StudioI18n.entries().zh;
     const tr = (/** @type {string} */ key) => messages[key];
     try {
         const saved = localStorage.getItem(storageKey);
@@ -27,9 +43,14 @@
         console.warn('[service-version] Cannot read saved notice', error);
     }
 
-    function render(/** @type {'unknown' | 'unreadable' | null} */ diagnostic = null) {
-        const state = restart || diagnostic || (updated ? 'updated' : null);
-        const key = `${state}:${available}:${diagnostic}`;
+    function canRestart() {
+        return restart && available && restartSupported && page.ffDialog && !restartFailure && !requestingRestart && !recovery;
+    }
+
+    function render() {
+        const phase = recovery ? 'restarting' : requestingRestart ? 'checking' : restartFailure;
+        const state = phase || restart || diagnostic || (updated ? 'updated' : null);
+        const key = `${state}:${available}:${diagnostic}:${restartSupported}:${recovery?.autoReload}`;
         if (key === lastRendered) return;
         lastRendered = key;
         if (!state) {
@@ -44,23 +65,152 @@
             document.body.appendChild(notice);
         }
         const title = document.createElement('strong');
-        title.textContent = tr(restart ? 'serviceVersion.restartTitle' : state === 'updated'
-            ? 'serviceVersion.updatedTitle' : 'serviceVersion.unknownTitle');
+        title.textContent = tr(phase ? `serviceVersion.${phase}Title`
+            : restart ? 'serviceVersion.restartTitle' : state === 'updated'
+                ? 'serviceVersion.updatedTitle' : 'serviceVersion.unknownTitle');
         const message = document.createElement('span');
-        message.textContent = tr(`serviceVersion.${state}`);
-        if (restart && diagnostic) message.textContent += ` ${tr(`serviceVersion.${diagnostic}`)}`;
-        // Only localized text is rendered; endpoint/error/storage content is never HTML.
-        if (available) {
+        message.textContent = tr(recovery?.autoReload === false ? 'serviceVersion.alreadyRestarting' : `serviceVersion.${state}`);
+        if (restartFailure || (!phase && restart && !canRestart())) {
+            message.textContent += ` ${tr('serviceVersion.manualRestart')}`;
+        }
+        if (!phase && restart && diagnostic) message.textContent += ` ${tr(`serviceVersion.${diagnostic}`)}`;
+        const actions = document.createElement('div');
+        actions.className = 'service-version-actions';
+        const busy = requestingRestart || Boolean(recovery);
+        if (busy || canRestart()) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'service-version-restart';
+            button.textContent = tr('serviceVersion.restartAction');
+            button.disabled = busy;
+            button.addEventListener('click', () => { void requestRestart(); });
+            actions.appendChild(button);
+        }
+        if (available || busy) {
             const refresh = document.createElement('button');
             refresh.type = 'button';
             refresh.textContent = tr('serviceVersion.refresh');
-            // Native reload must pass through the canvas #546 beforeunload guard.
-            refresh.addEventListener('click', () => { if (available) window.location.reload(); });
-            notice.replaceChildren(title, message, refresh);
-        } else {
-            notice.replaceChildren(title, message);
+            refresh.disabled = busy;
+            refresh.addEventListener('click', () => {
+                if (!refresh.disabled && available && !requestingRestart && !recovery) window.location.reload();
+            });
+            actions.appendChild(refresh);
         }
+        notice.replaceChildren(title, message, actions);
         notice.hidden = false;
+    }
+
+    function readCounts(/** @type {unknown} */ value) {
+        if (!value || typeof value !== 'object') throw new Error('restart_invalid_counts');
+        const counts = /** @type {WorkCounts} */ (value);
+        if (!workTypes.every(type => Number.isSafeInteger(counts[type]) && counts[type] >= 0)) {
+            throw new Error('restart_invalid_counts');
+        }
+        return counts;
+    }
+
+    async function restartRequest(/** @type {boolean | undefined} */ confirmed = undefined) {
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 4000);
+        try {
+            const options = {cache: /** @type {const} */ ('no-store'), signal: controller.signal};
+            const response = confirmed === undefined
+                ? await fetch('/api/service/restart/preflight', options)
+                : await fetch('/api/service/restart', {...options, method: 'POST',
+                    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({confirmed})});
+            const {status} = response;
+            const data = status === 200 || status === 202 || status === 409 ? await response.json() : null;
+            return {status, data};
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+
+    async function preflight() {
+        const {status, data} = await restartRequest();
+        if (status === 403 || status === 404 || status === 405) return null;
+        if (status !== 200 || typeof data?.supported !== 'boolean') throw new Error('restart_preflight_failed');
+        return data.supported ? readCounts(data.counts) : null;
+    }
+
+    async function discoverRestart() {
+        if (!restart || !available || !page.ffDialog || restartSupported !== null || discovering || requestingRestart || recovery || restartFailure) return;
+        discovering = true;
+        const baseline = backendIdentity;
+        try {
+            const counts = await preflight();
+            if (baseline === backendIdentity) restartSupported = counts !== null;
+        } catch (error) {
+            // #348: a background capability probe cannot authorize restart and can be retried on the next check.
+            console.warn('[service-version] Restart capability unverified', error);
+        } finally {
+            discovering = false;
+            if (baseline !== backendIdentity) void discoverRestart();
+            render();
+        }
+    }
+
+    function askToRestart(/** @type {WorkCounts} */ counts) {
+        const summary = workTypes.map(type => tr(`serviceVersion.work.${type}`).replace('{count}', String(counts[type])));
+        return page.ffDialog?.ask({title: tr('serviceVersion.confirmTitle'),
+            message: [tr('serviceVersion.confirmIntro'), ...summary, '', tr('serviceVersion.confirmRecovery')].join('\n'),
+            confirmText: tr('serviceVersion.restartAction'), cancelText: tr('common.cancel'), danger: true});
+    }
+
+    async function requestRestart() {
+        if (!canRestart()) return;
+        const baseline = backendIdentity;
+        const sameService = () => available && restart && baseline === backendIdentity;
+        requestingRestart = true;
+        render();
+        try {
+            const counts = await preflight();
+            if (!sameService()) return;
+            if (!counts) {
+                restartSupported = false;
+                return;
+            }
+            const confirmed = workTypes.some(type => counts[type] > 0);
+            if (confirmed && !await askToRestart(counts)) return;
+            if (!sameService()) return;
+            let {status, data} = await restartRequest(confirmed);
+            if (status === 409 && data?.detail?.code === 'RESTART_CONFIRMATION_REQUIRED' && !confirmed && sameService()) {
+                // Work can start after preflight. Only a new decision based on the server's counts can authorize the retry.
+                if (!await askToRestart(readCounts(data.detail.counts)) || !sameService()) return;
+                ({status, data} = await restartRequest(true));
+            }
+            if (status === 409 && data?.detail?.code === 'RESTART_UNSUPPORTED') {
+                if (baseline === backendIdentity) restartSupported = false;
+            } else if (status === 202 && data?.accepted === true) {
+                startRecovery(baseline, true);
+            } else if (status === 409 && data?.detail?.code === 'RESTART_IN_PROGRESS') {
+                startRecovery(baseline, false);
+            } else {
+                throw new Error('restart_request_failed');
+            }
+        } catch (error) {
+            console.warn('[service-version] In-page restart not acknowledged', error);
+            if (baseline === backendIdentity) restartFailure = 'requestFailed';
+        } finally {
+            requestingRestart = false;
+            render();
+            void discoverRestart();
+        }
+    }
+
+    function expireRecovery() {
+        if (!recovery) return;
+        clearTimeout(recovery.timer);
+        recovery = null;
+        restartFailure = 'timedOut';
+        render();
+    }
+
+    function startRecovery(/** @type {BackendIdentity} */ baseline, /** @type {boolean} */ autoReload) {
+        // Reload consent belongs to the page that received 202, not competing requests or shared notices.
+        const timer = window.setTimeout(expireRecovery, recoveryLimit);
+        recovery = {baseline, deadline: performance.now() + recoveryLimit, timer, autoReload};
+        void check();
     }
 
     function persist() {
@@ -77,18 +227,31 @@
         return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
     }
 
+    function changedBackend(/** @type {BackendIdentity} */ previous, /** @type {BackendIdentity} */ next) {
+        return previous.loaded !== next.loaded || Boolean(previous.instance && next.instance && previous.instance !== next.instance);
+    }
+
+    function setBackendIdentity(/** @type {BackendIdentity} */ next) {
+        if (backendIdentity.loaded === next.loaded && backendIdentity.instance === next.instance) return;
+        backendIdentity = next;
+        restartSupported = null;
+        restartFailure = null;
+    }
+
     function failed(/** @type {'unknown' | 'unreadable'} */ kind) {
         available = false;
         const now = performance.now();
         failedSince ??= now;
-        render(now - failedSince >= 10000 ? kind : null);
-        retryTimer = window.setTimeout(() => { void check(); }, 3000);
+        diagnostic = now - failedSince >= 10000 ? kind : null;
+        render();
     }
 
     async function check() {
         if (checking) return;
         checking = true;
         clearTimeout(retryTimer);
+        const wait = recovery;
+        let reload = false;
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 4000);
         try {
@@ -112,15 +275,32 @@
                     restart = backend.loaded !== backend.source || backend.restart_required ? 'stale' : null;
                     const instance = typeof backend.instance === 'string' && /^[0-9a-f]{32}$/.test(backend.instance)
                         ? backend.instance : '';
-                    if (!loadedAtOpen) loadedAtOpen = backend.loaded;
-                    if (!instanceAtOpen) instanceAtOpen = instance;
-                    updated ||= loadedAtOpen !== backend.loaded || Boolean(instance && instanceAtOpen !== instance);
+                    // Background timer throttling must not extend the automatic reload window.
+                    if (recovery && performance.now() >= recovery.deadline) expireRecovery();
+                    setBackendIdentity({loaded: backend.loaded, instance});
+                    if (wait && wait === recovery && changedBackend(wait.baseline, backendIdentity)) {
+                        clearTimeout(wait.timer);
+                        recovery = null;
+                        reload = wait.autoReload;
+                        updated = true;
+                    }
+                }
+            }
+            if (restart === 'legacy') {
+                setBackendIdentity({loaded: '', instance: ''});
+            } else {
+                backendAtOpen ??= backendIdentity;
+                updated ||= changedBackend(backendAtOpen, backendIdentity);
+                if (!backendAtOpen.instance && backendIdentity.instance) {
+                    backendAtOpen = {...backendAtOpen, instance: backendIdentity.instance};
                 }
             }
             available = true;
             failedSince = null;
+            diagnostic = null;
             persist();
             render();
+            void discoverRestart();
         } catch (error) {
             // #348: an unavailable check is not evidence of changed code; keep prior evidence.
             console.warn('[service-version] Backend version unverified', error);
@@ -128,7 +308,14 @@
         } finally {
             clearTimeout(timeout);
             checking = false;
+            if (recovery || !available) {
+                // Only an app-info request started after acceptance can prove recovery.
+                const delay = !recovery ? 3000 : wait === recovery ? 1000 : 0;
+                retryTimer = window.setTimeout(() => { void check(); }, delay);
+            }
         }
+        // Native reload preserves the #546 beforeunload guard; if canceled, leave manual refresh available.
+        if (reload) window.location.reload();
     }
 
     function start() {

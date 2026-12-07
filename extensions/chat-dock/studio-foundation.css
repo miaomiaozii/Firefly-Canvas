@@ -11,7 +11,8 @@
   position: fixed;
   top: 64px;
   right: 16px;
-  z-index: 10001;
+  /* #642: the restart confirmation must cover the notice's controls. */
+  z-index: 9998;
   display: grid;
   gap: 8px;
   max-width: min(560px, calc(100vw - 32px));
@@ -26,8 +27,13 @@
   font: 400 13px/1.55 var(--font-sans);
 }
 .service-version-notice strong { color: var(--danger); }
+.service-version-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.service-version-actions:empty { display: none; }
 .service-version-notice button {
-  justify-self: start;
   padding: 4px 10px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-utility);
@@ -35,6 +41,15 @@
   color: var(--text);
   font: inherit;
   cursor: pointer;
+}
+.service-version-notice .service-version-restart {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+}
+.service-version-notice button:disabled {
+  opacity: .55;
+  cursor: default;
 }
 
 :root {
