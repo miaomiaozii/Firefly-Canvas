@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from urllib.request import parse_http_list
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -167,7 +168,7 @@ async def _stream_original(client, url, resolve, range_headers, before_request):
             if response.status_code not in _REDIRECTS:
                 if response.status_code in {403, 404}:
                     raise ResultLinkExpired(EXPIRED)
-                yield response
+                yield response, current
                 return
             location = response.headers.get('location')
             if not location or redirects == 5:
@@ -238,6 +239,13 @@ class _ReadWindow:
         return added
 
 
+def _clear_result_prefix(path, state, save):
+    path.unlink(missing_ok=True)
+    state.pop('immutable_url_sha256', None)
+    state.update(etag='', encoding='identity', total_bytes=None, downloaded_bytes=0)
+    save()
+
+
 async def _read_segment(client, url, resolve, part, start, end, total, etag, progress, before_request):
     window = _ReadWindow()
     length = end - start + 1
@@ -250,7 +258,7 @@ async def _read_segment(client, url, resolve, part, start, end, total, etag, pro
         low = start + count
         headers = {'Range': f'bytes={low}-{end}', 'If-Range': etag}
         try:
-            async with _stream_original(client, url, resolve, headers, before_request) as response:
+            async with _stream_original(client, url, resolve, headers, before_request) as (response, _):
                 if response.status_code not in {200, 206, 412, 416}:
                     response.raise_for_status()
                 try:
@@ -329,7 +337,7 @@ async def _read_segments(client, url, resolve, path, state, save, before_request
 
 
 async def stream_result(url, path, state, save, *, client_factory=None, resolve=None, before_request=None):
-    """Resume only the same strong-ETag representation, never append unproved bytes."""
+    """Resume only a validated representation; immutable responses can use a serial range without an ETag."""
     from app.services.image_transport import create_image_transport_client
     if resolve is None:
         from app.core import ensure_public_generation_target
@@ -363,38 +371,46 @@ async def stream_result(url, path, state, save, *, client_factory=None, resolve=
                     break
                 except _InvalidSegment:
                     _clear_segments(path, state)
-                    path.unlink(missing_ok=True)
-                    state.update(etag='', encoding='identity', total_bytes=None, downloaded_bytes=0)
-                    save()
+                    _clear_result_prefix(path, state, save)
                     allow_segments = False
                     continue
-            resumable = bool(offset and _strong_etag(etag) and state.get('encoding', 'identity') == 'identity')
-            headers = {'Range': f'bytes={offset}-', 'If-Range': etag} if resumable else {}
+            immutable_url = state.get('immutable_url_sha256')
+            identity = state.get('encoding', 'identity') == 'identity'
+            resume_etag = bool(offset and identity and _strong_etag(etag))
+            resume_immutable = bool(identity and not etag and immutable_url and type(total) is int
+                                    and 0 < offset < total <= MAX_BYTES)
+            resumable = resume_etag or resume_immutable
+            headers = {'Range': f'bytes={offset}-'} if resumable else {}
+            if resume_etag:
+                headers['If-Range'] = etag
             try:
-                async with _stream_original(client, url, resolve, headers, before_request) as response:
+                async with _stream_original(client, url, resolve, headers, before_request) as (response, final_url):
                     if response.status_code == 416 and resumable:
-                        path.unlink(missing_ok=True)
-                        state.update(etag='', downloaded_bytes=0)
-                        save()
+                        _clear_result_prefix(path, state, save)
                         raise ProjectStoreError('结果续传范围已失效')
                     response.raise_for_status()
                     encoding = response.headers.get('content-encoding', 'identity').lower()
                     declared = _content_length(response)
                     new_etag = response.headers.get('etag', '')
+                    new_immutable_url = None
                     if response.status_code == 206:
                         match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)',
                                              response.headers.get('content-range', ''))
-                        if not resumable or not match or encoding != 'identity' or new_etag != etag:
-                            path.unlink(missing_ok=True)
-                            state.update(etag='', encoding='identity', downloaded_bytes=0)
-                            save()
+                        # A redirect may pick a different object. An immutable receipt covers only its final URL.
+                        same_source = (resume_etag and new_etag == etag) or (
+                            resume_immutable and not new_etag
+                            and hashlib.sha256(final_url.encode()).hexdigest() == immutable_url)
+                        if not same_source or not match or encoding != 'identity':
+                            _clear_result_prefix(path, state, save)
                             raise ProjectStoreError('结果续传校验失败')
                         start, end, new_total = map(int, match.groups())
                         if (start != offset or end < start or end != new_total - 1
                                 or (total is not None and new_total != total)
                                 or (declared is not None and declared != end - start + 1)):
-                            path.unlink(missing_ok=True)
+                            _clear_result_prefix(path, state, save)
                             raise ProjectStoreError('结果续传范围不匹配')
+                        if resume_immutable:
+                            new_immutable_url = immutable_url
                     elif response.status_code == 200:
                         # An ignored Range is a full replacement, never an append.
                         was_resuming = resumable
@@ -406,10 +422,15 @@ async def stream_result(url, path, state, save, *, client_factory=None, resolve=
                                 and state.get('expected_bytes') in (None, new_total)):
                             _clear_segments(path, state)
                             path.unlink(missing_ok=True)
+                            state.pop('immutable_url_sha256', None)
                             state.update(etag=new_etag, encoding='identity', total_bytes=new_total,
                                          downloaded_bytes=0, segments='v1')
                             save()
                             continue
+                        if (new_etag == '' and accept_ranges and new_total is not None and 0 < new_total <= MAX_BYTES
+                                and any(directive.lower() == 'immutable' for directive in
+                                        parse_http_list(response.headers.get('cache-control', '')))):
+                            new_immutable_url = hashlib.sha256(final_url.encode()).hexdigest()
                     else:
                         raise ProjectStoreError('结果下载响应状态无效')
                     if ((new_total is not None and new_total > MAX_BYTES)
@@ -418,13 +439,17 @@ async def stream_result(url, path, state, save, *, client_factory=None, resolve=
                     if offset == 0:
                         # Commit the new representation only after truncating any old partial.
                         path.write_bytes(b'')
+                    if new_immutable_url:
+                        state['immutable_url_sha256'] = new_immutable_url
+                    else:
+                        state.pop('immutable_url_sha256', None)
                     state.update(etag=new_etag, encoding=encoding, total_bytes=new_total, downloaded_bytes=offset)
                     save()
                     progress = _download_progress(state, lambda: path.stat().st_size, save, new_total)
 
                     try:
                         added = await window.consume(response, path, offset, new_total or MAX_BYTES, progress,
-                            resumable=_strong_etag(new_etag) and encoding == 'identity')
+                            resumable=bool(new_immutable_url) or (_strong_etag(new_etag) and encoding == 'identity'))
                     finally:
                         state['downloaded_bytes'] = path.stat().st_size
                         save()
@@ -884,10 +909,8 @@ class ResultDownloads:
                         if item.get('sha256') and digest != item['sha256']:
                             raise ProjectStoreError('结果 SHA256 校验失败')
                     except ProjectStoreError:
-                        path.unlink(missing_ok=True)
                         _clear_segments(path, item)
-                        item['etag'] = ''
-                        save()
+                        _clear_result_prefix(path, item, save)
                         raise
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
@@ -909,10 +932,9 @@ class ResultDownloads:
                         verify_lease()
                         with _capture_image_transport(observe):
                             replacement = await refresh(queue, item)
-                        item.update(replacement, refreshed=True, etag='', total_bytes=None, downloaded_bytes=0)
-                        path.unlink(missing_ok=True)
+                        item.update(replacement, refreshed=True)
                         _clear_segments(path, item)
-                        save()
+                        _clear_result_prefix(path, item, save)
                     except ResultLinkExpired:
                         item.update(status='unavailable', error=EXPIRED)
                         save()
