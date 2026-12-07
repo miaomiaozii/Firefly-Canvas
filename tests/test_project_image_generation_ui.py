@@ -345,8 +345,11 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("infinite", self.styles)
         self.assertIn("function animateSmartGenerationResult(node){", self.source)
         self.assertIn("generation-result-enter", self.source)
-        # #637 A：生成中的呼吸环回到 .node-body::after（#597 把它换成了状态环边框）。
-        self.assertIn(".image-node.node-pending .node-body::after", self.styles)
+        # #637 D：节点里只保留一圈边框（review 949），生成中的呼吸环从 .node-body::after
+        # 挪到节点根 ::before，内部不再套第二圈。
+        self.assertIn("animation: smart-generation-pending 1.2s ease-in-out infinite;", self.styles)
+        self.assertIn(".image-node.node-pending:not(:has(.image-wrap > img", self.styles)
+        self.assertNotIn(".image-node.node-pending .node-body::after", self.styles)
         self.assertIn("--ring-color: var(--line);", self.styles)
         self.assertIn(".image-node.node-pending {", self.styles)
         self.assertIn("--ring-color: var(--accent);", self.styles)

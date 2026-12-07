@@ -4810,7 +4810,8 @@ button.agent-tui-more:hover,
 .canvas-agent-activity.is-failed .canvas-agent-activity-status { stroke:var(--danger); }
 .canvas-agent-activity.is-failed .canvas-agent-activity-flow,
 .canvas-agent-activity.is-confirming .canvas-agent-activity-flow { visibility:hidden; }
-.image-node.node-pending:has(> .canvas-agent-activity.is-generating) > .node-body::after { content:none; }
+.image-node.node-pending:has(> .canvas-agent-activity.is-generating)::before,
+.image-node.node-running:has(> .canvas-agent-activity.is-generating)::before { content:none; }
 .canvas-agent-activity.is-modifying .canvas-agent-activity-modifying { stroke:var(--ink, var(--text)); stroke-width:1.5px; stroke-dasharray:5 4; }
 .canvas-agent-activity.is-ending .canvas-agent-activity-modifying,
 .canvas-agent-activity.is-ending:not(.is-failed):not(.is-confirming) .canvas-agent-activity-label { animation:canvas-agent-end 1.2s ease-out forwards; }
@@ -4891,14 +4892,12 @@ button.agent-tui-more:hover,
   --ring-extra: 0px;
   --ring-outer: 0 0 0 0 var(--transparent);
   --select-outer: 0 0 0 0 var(--transparent);
+  /* #637 C：25% 缩放下 1px 画布线不足 1 个屏幕像素，环线宽按 --canvas-scale 补偿到至少 1 屏幕像素。 */
+  --ring-px: max(1px, calc(1px / var(--canvas-scale, 1)));
 }
 .image-node .image-wrap > img,
 .image-node .image-wrap > .node-img,
 .image-node .image-wrap > .media-video-card,
-.image-node > .node-body > .loading-cell,
-.image-node > .node-body > .generation-failed,
-.image-node > .node-body > .pending-batch-stack,
-.image-node > .node-body > .retrieval-node,
 .image-node.empty-node,
 .image-node.group-node,
 .image-node.history-group-node,
@@ -4908,7 +4907,7 @@ button.agent-tui-more:hover,
 .image-node.smart-group-member-node,
 .image-node.smart-group-node,
 .image-node.local-edit-node {
-  border-width: 1px;
+  border-width: var(--ring-px);
   border-color: var(--ring-color);
   border-style: var(--ring-style);
   box-shadow: var(--ring-outer), var(--select-outer);
@@ -5336,17 +5335,6 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 }
 @keyframes canvas-agent-flow { to { stroke-dashoffset:-100; } }
 
-.image-node.node-pending .node-body::after {
-    content:"";
-    position:absolute;
-    inset:0;
-    z-index:6;
-    border:2px solid color-mix(in srgb, var(--accent) 72%, var(--transparent));
-    border-radius:12px;
-    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 14%, var(--transparent)), inset 0 0 26px color-mix(in srgb, var(--accent) 10%, var(--transparent));
-    pointer-events:none;
-    animation:smart-generation-pending 1.2s ease-in-out infinite;
-}
 .loading-cell {
     background:linear-gradient(90deg, var(--soft) 0%, var(--card) 50%, var(--soft) 100%);
     background-size:200% 100%;
@@ -5375,7 +5363,7 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 .canvas-agent-activity.is-generating .canvas-agent-activity-flow { animation:canvas-agent-flow 2.4s linear infinite; }
 
 @media (prefers-reduced-motion:reduce) {
-    .image-node.node-pending .node-body::after,
+    .image-node.node-running::before, .image-node.node-pending::before, .image-node[data-state="fetch"]::before,
     .loading-cell,
     .generation-placeholder::after,
     .generation-placeholder-spinner,
@@ -5413,3 +5401,27 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 /* #637 B: 连线回到 121ce2c3 的中性墨色，等待态保持静态（7 6 虚线），进行中靠流动区分。 */
 .connection-layer .conn-line.conn-pending, .connection-layer .conn-line.conn-cascade-wait, .connection-layer .conn-line.conn-cascade-active { stroke: color-mix(in srgb, var(--muted) 62%, var(--transparent)); }
 .connection-layer .conn-line.conn-cascade-wait { stroke-dasharray: 7 6; }
+
+/* #637 D：节点里只保留一圈边框，画在节点根上（review 949）。
+   内层的占位格 / 失败面板 / 批次堆栈 / 取回卡片回到各自的中性描边，不再吃 --ring-*；
+   没有图片框的普通图片节点由根画选中环，状态由下面的呼吸环表达，内部不再套第二圈。 */
+.image-node:not(.empty-node):not(.group-node):not(.history-group-node):not(.prompt-smart-node):not(.loop-smart-node):not(.conversation-smart-node):not(.smart-group-member-node):not(.smart-group-node):not(.local-edit-node):not(.agent-smart-node):not(.agent-task-node):not(.smart-layout-frame-node):not(:has(.image-wrap > img, .image-wrap > .node-img, .image-wrap > .media-video-card)) {
+  box-shadow: var(--ring-outer), var(--select-outer);
+}
+/* 生成中 / 取回中且节点里没有图片框时，唯一一圈状态边框由根的呼吸环承担；
+   有图片框时状态色已经由图片框的 border-color 表达，不再叠第二圈。 */
+.image-node.node-running:not(:has(.image-wrap > img, .image-wrap > .node-img, .image-wrap > .media-video-card))::before,
+.image-node.node-pending:not(:has(.image-wrap > img, .image-wrap > .node-img, .image-wrap > .media-video-card))::before,
+.image-node[data-state="fetch"]:not(:has(.image-wrap > img, .image-wrap > .node-img, .image-wrap > .media-video-card))::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: auto;
+  height: auto;
+  border: var(--ring-px) solid var(--ring-color);
+  border-radius: inherit;
+  background: none;
+  pointer-events: none;
+  z-index: 6;
+  animation: smart-generation-pending 1.2s ease-in-out infinite;
+}

@@ -1823,6 +1823,54 @@ function freezeIndependentSmartGroupGeometry(node, rect){
     const {x,y,width,height} = rect || nodeRect(node);
     Object.assign(node, {x,y,w:width,h:height});
 }
+// #637 C：出图完成后组框按实际输出图的宽高比自适应（review 947 / 954）。
+// 手动拖过尺寸的节点（_userSized）保持用户尺寸，只在框内缩小并居中；自动尺寸的节点直接
+// 采用自然比例，放大时若会压到别的节点则保持原尺寸（交付里列出）。
+function batchNaturalGrid(images, cols, visibleRows, thumb, gap){
+    const list = (images || []).filter(Boolean);
+    const columnCount = Math.max(1, Number(cols) || 1);
+    const rowCount = Math.max(1, Number(visibleRows) || 1);
+    // 缺图的列 / 行（失败或尚未写回）沿用第一张图的格子尺寸：部分失败只留空格，不改变框尺寸。
+    const fallback = list.length ? thumbDisplaySize(list[0], thumb) : {width:thumb, height:thumb};
+    const colWidths = Array.from({length:columnCount}, (_, column) => {
+        const width = list.reduce((max, img, i) => (i % columnCount === column ? Math.max(max, thumbDisplaySize(img, thumb).width) : max), 0);
+        return width > 0 ? width : fallback.width;
+    });
+    let gridHeight = 0;
+    for(let row = 0; row < rowCount; row += 1){
+        const items = list.slice(row * columnCount, (row + 1) * columnCount);
+        gridHeight += (items.length ? Math.max(...items.map(img => thumbDisplaySize(img, thumb).height)) : fallback.height) + (row > 0 ? gap : 0);
+    }
+    return {colWidths, gridW:colWidths.reduce((sum, width) => sum + width, 0) + Math.max(0, columnCount - 1) * gap, gridHeight};
+}
+function batchImagesSized(images){
+    // 只认真实尺寸字段：preview_w / preview_h 是占位尺寸，拿它当自然尺寸会让组框在图片
+    // 加载完成前先跳一次，尺寸到位后再跳一次（#516 单测里只有 preview 的图必须留在 4:3）。
+    const list = images || [];
+    return list.length > 0 && list.every(img => Number(img?.natural_w || img?.width || img?.w || img?.layout_w || 0) > 0 && Number(img?.natural_h || img?.height || img?.h || img?.layout_h || 0) > 0);
+}
+function nodeGrowthBlocked(node, width, height){
+    const x = Number(node?.x) || 0;
+    const y = Number(node?.y) || 0;
+    return (canvasState.nodes || []).some(other => {
+        if(!other || other.id === node?.id || other.hidden === true) return false;
+        const otherX = Number(other.x) || 0;
+        const otherY = Number(other.y) || 0;
+        const otherW = Number(other.w) || 0;
+        const otherH = Number(other.h) || 0;
+        if(!(otherW > 0 && otherH > 0)) return false;
+        return x < otherX + otherW && x + width > otherX && y < otherY + otherH && y + height > otherY;
+    });
+}
+// #637 E：节点状态钩子（review 949）。取回中以取回模块的 working 状态为准；进行中
+// （生成中 / 排队中）不再输出 charged 与 regen，避免与运行中的金色环同时出现两种状态。
+function nodeStateFor(node, retrievalItems, reviewState, inProgress){
+    if((retrievalItems || []).some(item => ['downloading','retrying','recovering'].includes(item?.status))) return 'fetch';
+    if(inProgress) return '';
+    if((reviewState?.unverified?.length > 0) || reviewState?.abandoned === true || smartFailedGenerationTasks(node).some(task => task?.submissionUnknown === true)) return 'charged';
+    if(node?.needsRegeneration === true || node?.resultDeleted === true) return 'regen';
+    return '';
+}
 function imageLayout(images, scale=1, node=null){
     if(node?.type === NODE_TYPE_GROUP){
         const frame = isSmartLayoutFrame(node);
@@ -1981,10 +2029,10 @@ function imageLayout(images, scale=1, node=null){
         const gridHeight = mediaGroupGridHeight(images, cols, visibleRows, thumb);
         return {cols, rows, visibleRows, width:Math.max(Math.round(226*s), cols * cell + PAD), height:gridHeight + PAD, thumb, gridHeight};
     }
-    // 批量生图节点（提交时固化了 _batchTotal / _generationAspect）：完成阶段强制使用
-    // 批量缩略图网格规范，且网格行列以提交时固化的 _batchTotal 为准（而非当前图片数）——
-    // 占位 → 逐张写回 → 完成三个阶段几何恒定；部分失败只留空格不改变框尺寸，
-    // 也不会因图片数与占位数不一致而溢出 / 浮出外框。
+    // 批量生图节点（提交时固化了 _batchTotal / _generationAspect）：网格行列以提交时固化的
+    // _batchTotal 为准（而非当前图片数），部分失败只留空格不改变框尺寸，也不会因图片数与
+    // 占位数不一致而溢出 / 浮出外框。占位 → 逐张写回期间锁 4:3 批量缩略图规范；完成态改按
+    // 实际输出图宽高比自适应（#637 C），见下方 settled 分支。
     const genAspect = node?._generationAspect;
     const batchTotal = Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
     const isBatchGenNode = batchTotal > 1 || (Number(genAspect?.w) > 0 && Number(genAspect?.h) > 0);
@@ -1993,7 +2041,35 @@ function imageLayout(images, scale=1, node=null){
         const genGrid = getBatchThumbGridSize(gridCount);
         const genBoxW = genGrid.gridW + BATCH_NODE_PAD_H;
         const genBoxH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, genGrid)) || savedSmartNodeSize(node)?.height || genGrid.gridH + BATCH_NODE_PAD_V;
-        return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:Math.min(SMART_GROUP_MAX_VISIBLE_ROWS, genGrid.rows), width:savedSmartNodeSize(node)?.width || genBoxW, height:genBoxH, thumb:BATCH_THUMB.WIDTH, gridHeight:genGrid.gridH, ...layoutFrameBatchGrid(genGrid, frameMemberSize)};
+        const genVisibleRows = Math.min(SMART_GROUP_MAX_VISIBLE_ROWS, genGrid.rows);
+        // #637 C：出图完成后按实际输出图宽高比自适应，不再锁 4:3；排版框成员与智能分组内成员
+        // 尺寸由外框决定，不参与自适应；图片自然尺寸未就绪时先保持 4:3，尺寸到位后由
+        // updateNodeElementDuringResize 重排，避免未加载完成就跳变。
+        const settled = !frameMemberSize && !layoutFrame && !smartGroupContainingNode(node?.id) && !smartNodeInFlight(node) && batchImagesSized(images);
+        if(settled){
+            const gap = BATCH_THUMB.GAP;
+            const saved = savedSmartNodeSize(node);
+            let thumb = BATCH_THUMB.WIDTH;
+            let natural = batchNaturalGrid(images, genGrid.cols, genVisibleRows, thumb, gap);
+            const naturalW = natural.gridW + BATCH_NODE_PAD_H;
+            const naturalH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, {...genGrid, gridH:natural.gridHeight})) || natural.gridHeight + BATCH_NODE_PAD_V;
+            // 只有尺寸确实来自旧自动排版（没有存过尺寸，或存的就是 4:3 批量框）的节点才改框；
+            // 用户手动拖过的（_userSized）、以及历史项目里来源无法辨认的尺寸一律保持原框，
+            // 只在框内缩小并居中——旧数据没有「谁改的尺寸」标记，误判会把用户排好的版面改掉。
+            const legacyAutoH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, genGrid)) || genGrid.gridH + BATCH_NODE_PAD_V;
+            const autoSized = !saved || (Math.round(saved.width) === genBoxW && Math.round(saved.height) === legacyAutoH);
+            const keepSaved = Boolean(saved) && (node?._userSized === true || !autoSized || ((naturalW > saved.width || naturalH > saved.height) && nodeGrowthBlocked(node, naturalW, naturalH)));
+            if(keepSaved){
+                const fit = Math.min((saved.width - BATCH_NODE_PAD_H) / Math.max(1, natural.gridW), (saved.height - BATCH_NODE_PAD_V) / Math.max(1, natural.gridHeight), 1);
+                if(fit < 1){
+                    thumb = Math.max(28, Math.round(thumb * fit));
+                    natural = batchNaturalGrid(images, genGrid.cols, genVisibleRows, thumb, gap);
+                }
+                return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:saved.width, height:saved.height, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
+            }
+            return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:naturalW, height:naturalH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
+        }
+        return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:savedSmartNodeSize(node)?.width || genBoxW, height:genBoxH, thumb:BATCH_THUMB.WIDTH, gridHeight:genGrid.gridH, ...layoutFrameBatchGrid(genGrid, frameMemberSize)};
     }
     const cols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(count))));
     const rows = Math.ceil(count / cols);
@@ -2278,6 +2354,8 @@ function applyViewport(){
     // 缩小时位图被降采样 → 组件发虚。缩放态下关闭这些 backdrop-filter（底色本身已接近不透明，
     // 观感几乎无差），让卡片随矢量重新栅格化，保持清晰。
     world.classList.toggle('canvas-scaled', Math.abs(viewport.scale - 1) > 0.001);
+    // #637 C：25% 缩放下 1px 画布线不足 1 个屏幕像素，状态环与选中环按缩放补偿线宽（见 --ring-px）。
+    world.style.setProperty('--canvas-scale', String(Math.max(0.05, Number(viewport.scale) || 1)));
     const lowZoom = viewport.scale < 0.75;
     // 记忆变量缺失时（单测 harness 只抽顶层 function 声明）退回读 DOM 现状，同样只在跨阈值时写。
     const lowZoomApplied = typeof canvasLowZoomApplied === 'boolean' ? canvasLowZoomApplied : world.classList.contains('canvas-low-zoom');
@@ -10667,17 +10745,20 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         // 批量节点没有固化比例时（旧数据），按批量缩略格规范 4:3 兑底。
         const fixedAspect = node?._generationAspect || (Number(node?._batchTotal) > 1 ? {w:BATCH_THUMB.ASPECT.w, h:BATCH_THUMB.ASPECT.h} : null);
         // 批量结果格与占位格共用几何；历史抽屉不共享这套尺寸。
-        const isBatchSpec = Boolean(layout.batchThumbHeight) || Number(layout.thumb) === BATCH_THUMB.WIDTH && (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0);
-        const fixedCellH = isBatchSpec ? (layout.batchThumbHeight || BATCH_THUMB.HEIGHT) : (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0) ? Math.round(layout.thumb * Number(fixedAspect.h) / Math.max(1, Number(fixedAspect.w))) : 0;
+        // #637 C：完成态自然比例（naturalBatch）不锁 4:3，格子按每张图自身比例，列宽取 layout.colWidths。
+        const isBatchSpec = !layout.naturalBatch && (Boolean(layout.batchThumbHeight) || Number(layout.thumb) === BATCH_THUMB.WIDTH && (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0));
+        const fixedCellH = layout.naturalBatch ? 0 : isBatchSpec ? (layout.batchThumbHeight || BATCH_THUMB.HEIGHT) : (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0) ? Math.round(layout.thumb * Number(fixedAspect.h) / Math.max(1, Number(fixedAspect.w))) : 0;
         const thumbItemStyleFor = img => fixedCellH > 0 ? `--thumb-w:${layout.thumb}px;--thumb-h:${fixedCellH}px` : thumbItemStyle(img, layout.thumb);
-        const gridGapStyle = isBatchSpec ? `; gap:${layout.batchGap ?? BATCH_THUMB.GAP}px` : '';
+        const gridGapStyle = (isBatchSpec || layout.batchGap) ? `; gap:${layout.batchGap ?? BATCH_THUMB.GAP}px` : '';
         // 自然比例列宽必须与 imageLayout 的实际列宽一致；固化比例使用等宽列。
         const gridColStyle = (fixedCellH > 0 || !Array.isArray(layout.colWidths) || layout.colWidths.length !== layout.cols) ? '' : `grid-template-columns:${layout.colWidths.map(w => `${Math.round(w)}px`).join(' ')};`;
         // 批量生图终态（未运行中）若只成功部分张数：补齐缺失的格子为虚线空位，
         // 让网格几何与占位/生图阶段完全一致，避免 3/8 时只浮 3 张图、框内大片空白。
         const batchSlots = !node.pending && Number(node?._batchTotal) > 1 ? Math.min(8, Number(node._batchTotal)) : 0;
-        const missingSlots = isBatchSpec && fixedCellH > 0 ? Math.max(0, batchSlots - imgs.length) : 0;
-        const emptySlotHtml = Array.from({length: missingSlots}).map(() => `<div class="thumb-empty-slot" style="--thumb-w:${layout.thumb}px;--thumb-h:${fixedCellH}px" aria-hidden="true"></div>`).join('');
+        const missingSlots = (isBatchSpec && fixedCellH > 0) || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
+        // 自然比例下空位沿用第一张图的格子尺寸，网格几何不因缺图而变。
+        const emptySlotSize = fixedCellH > 0 ? {width:layout.thumb, height:fixedCellH} : thumbDisplaySize(imgs[0], layout.thumb);
+        const emptySlotHtml = Array.from({length: missingSlots}).map(() => `<div class="thumb-empty-slot" style="--thumb-w:${emptySlotSize.width}px;--thumb-h:${emptySlotSize.height}px" aria-hidden="true"></div>`).join('');
         return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(img)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`).join('')}${emptySlotHtml}</div>`;
     }
     if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
@@ -11256,14 +11337,9 @@ function render(){
         </div>` : '';
         // #597：节点状态钩子，三态互斥且同一节点只输出一个，供 CSS 状态环/徽标使用，不改结构与选择器。
         // 取回中以取回模块的 working 状态为准（本地在飞 POST 未导出，不猜）；可能已扣费只认未确认提交与失败任务的 submissionUnknown。
+        // #637 E：进行中（生成中 / 排队中）不输出 charged 与 regen，判定收进纯函数 nodeStateFor。
         const retrievalItems = window.canvasResultRetrieval?.nodeGroup?.(node)?.items || [];
-        const nodeState = retrievalItems.some(item => ['downloading','retrying','recovering'].includes(item?.status))
-            ? 'fetch'
-            : ((reviewState?.unverified?.length > 0) || reviewState?.abandoned === true || smartFailedGenerationTasks(node).some(task => task?.submissionUnknown === true))
-                ? 'charged'
-                : (node.needsRegeneration === true || node.resultDeleted === true)
-                    ? 'regen'
-                    : '';
+        const nodeState = nodeStateFor(node, retrievalItems, reviewState, Boolean(node.pending || node.running || isQueued));
         const nodeStateAttr = nodeState ? ` data-state="${nodeState}"` : '';
         // 用户 2026-12-07 裁定：主体已经显示「原图已删除 / 需要重新生成」面板时，不再在外面挂同一句话的状态药丸。
         const regenPanelShown = nodeState === 'regen' && isSmartImageNode(node) && imgs.length === 0;
@@ -17785,6 +17861,8 @@ function updateImageHandleResize(node, state, shiftKey){
         node.w = w;
         node.h = h;
         node.scale = 1;
+        // #637 C：用户手动拖过尺寸的节点不再自动改尺寸，自动适配只在框内缩小并居中。
+        node._userSized = true;
     }
     state.moved = true;
     updateNodeElementDuringResize(node);
@@ -17910,6 +17988,8 @@ window.onmousemove = e => {
         const dy = (e.clientY - resizeState.startY) / viewport.scale;
         if(dx === 0 && dy === 0 && !resizeState.moved) return;
         resizeState.moved = true;
+        // #637 C：用户手动拖过尺寸的节点不再自动改尺寸（见 batchNaturalGrid 的 keepSaved 分支）。
+        node._userSized = true;
         const minW = node.type === NODE_TYPE_PROMPT ? 260 : node.type === NODE_TYPE_LOOP ? 252 : node.type === NODE_TYPE_AGENT ? 330 : node.type === NODE_TYPE_TASK ? 280 : node.type === NODE_TYPE_LOCAL_EDIT ? 360 : node.type === NODE_TYPE_GROUP ? SMART_GROUP_MIN_WIDTH : 48;
         // 拖拽预览阶段就用内容最小高度钳制，使拖拽中即不低于 min，松手后尺寸与拖拽末态一致（不跳变）
         const minH = node.type === NODE_TYPE_PROMPT ? promptNodeMinHeight(node) : node.type === NODE_TYPE_LOOP ? smartLoopHeight(node) : node.type === NODE_TYPE_AGENT ? 270 : node.type === NODE_TYPE_TASK ? 210 : node.type === NODE_TYPE_LOCAL_EDIT ? 360 : node.type === NODE_TYPE_GROUP ? SMART_GROUP_MIN_HEIGHT : 48;
