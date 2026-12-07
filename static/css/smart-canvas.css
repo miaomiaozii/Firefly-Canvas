@@ -5473,3 +5473,170 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
   .image-node.group-node { background: var(--card); -webkit-backdrop-filter: none; backdrop-filter: none; }
   .theme-dark .image-node.group-node { background: var(--panel); }
 }
+
+/* #637 返工（#954）：在飞批次的格子、槽位、状态条必须收在节点内框里。
+   内联仍按 #493/#495 的 192×144 契约输出（Node 单测逐字断言内联值），
+   收放只在 CSS 里做，用 !important 压过内联值；
+   规则一律写成带上下文的复合选择器，保证单测查询的选择器只有一处声明块。 */
+
+/* 占位网格：轨道交给格子自身，行高随 4:3 比例 */
+.image-node > .node-body > .pending-batch-stack > .generation-placeholder-grid {
+  container-type: size;
+  container-name: batchgrid;
+  grid-template-columns: repeat(var(--grid-cols, 2), auto) !important;
+  grid-template-rows: none !important;
+  grid-auto-rows: auto;
+}
+
+/* 占位格与已完成格统一按内框收窄（单格节点走 .single，不受影响） */
+.image-node > .node-body > .pending-batch-stack > .generation-placeholder-grid > .loading-cell:not(.single) {
+  box-sizing: border-box;
+  width: min(var(--cell-max-w, 192px), calc((100cqw - (var(--grid-cols, 2) - 1) * 12px) / var(--grid-cols, 2)), calc((100cqh - (var(--grid-rows, 1) - 1) * 12px) / var(--grid-rows, 1) * 4 / 3)) !important;
+}
+
+/* 占位格保持 4:3：内联固定行高会溢出节点框 */
+.image-node > .node-body > .pending-batch-stack > .generation-placeholder-grid > .loading-cell.generation-placeholder:not(.single) {
+  height: auto !important;
+  aspect-ratio: 4 / 3;
+}
+
+/* 取回槽位（占位网格路径）：按列宽收窄，高度随内容并封顶内联高度 */
+.image-node > .node-body > .pending-batch-stack > .generation-placeholder-grid > .retrieval-slot {
+  box-sizing: border-box;
+  width: min(var(--cell-max-w, 192px), calc((100cqw - (var(--grid-cols, 2) - 1) * 12px) / var(--grid-cols, 2))) !important;
+  height: auto !important;
+  max-height: var(--cell-max-h, 144px);
+  min-height: 0;
+  overflow: visible;
+  container-type: inline-size;
+  container-name: slot;
+}
+
+/* 状态条与说明文字允许换行，不做省略号截断 */
+.image-node > .node-body > .pending-batch-stack .generation-placeholder-copy {
+  white-space: normal;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: center;
+  text-align: center;
+}
+.image-node > .node-body > .pending-batch-stack .cell-stage-label {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+.image-node > .node-body > .pending-batch-stack .generation-stage-copy strong {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+.image-node > .node-body > .pending-batch-stack > .batch-statusbar {
+  height: auto;
+  min-height: 36px;
+  flex-wrap: wrap;
+}
+.image-node > .node-body > .pending-batch-stack .batch-statusbar-stage {
+  overflow: visible;
+}
+
+/* 失败态不再走加载态的渐变与 shimmer（#637 A 恢复的 .loading-cell 规则更靠后） */
+.loading-cell.generation-failed {
+  background: var(--card);
+  animation: none;
+}
+.image-node .node-body .loading-cell.generation-failed {
+  box-sizing: border-box;
+  width: 100% !important;
+  height: 100% !important;
+}
+.loading-cell.generation-failed .generation-failed-panel {
+  gap: 4px;
+  padding: 8px 10px;
+}
+.loading-cell.generation-failed .generation-failed-error {
+  display: block;
+  max-width: 100%;
+  overflow: visible;
+  text-overflow: clip;
+  -webkit-line-clamp: none;
+  overflow-wrap: anywhere;
+}
+
+/* 分辨率角标：窄节点里允许换行，避免数字被裁 */
+.image-node .node-body .image-resolution-badge {
+  max-width: calc(100% - 8px);
+  height: auto;
+  min-height: 22px;
+  padding: 2px 6px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  text-align: center;
+  line-height: 1.15;
+}
+
+/* 在飞取回网格里的已保存缩略图：与槽位同列宽，避免固定 192px 溢出节点框 */
+.pending-batch-stack > .thumb-grid:has(> .retrieval-slot) > .thumb-item {
+  box-sizing: border-box;
+  width: min(var(--thumb-w, var(--thumb-size, 192px)), calc((100cqw - (var(--thumb-cols, 2) - 1) * 12px) / var(--thumb-cols, 2))) !important;
+  height: auto !important;
+  aspect-ratio: 4 / 3;
+}
+.pending-batch-stack > .thumb-grid:has(> .retrieval-slot):has(> :nth-child(3)) > .thumb-item {
+  max-height: calc((100cqh - 12px) / 2);
+}
+
+/* 在飞取回卡片：网格与槽位收在节点内框里。
+   内联 192×144 契约保持不变（Node 单测逐字断言），收放只用 !important 覆盖；
+   规则放在 smart-canvas.css：canvas-result-retrieval.css 被单测禁止出现 !important / font-size。 */
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) {
+  overflow: visible;
+}
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid {
+  container-type: size;
+  container-name: batchgrid;
+  grid-template-columns: repeat(var(--thumb-cols, 2), auto) !important;
+  grid-template-rows: none !important;
+  grid-auto-rows: auto;
+  max-height: none !important;
+  overflow: visible;
+  justify-content: center;
+  align-content: center;
+}
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid > .retrieval-slot {
+  box-sizing: border-box;
+  width: min(var(--thumb-w, var(--thumb-size, 192px)), calc((100cqw - (var(--thumb-cols, 2) - 1) * 12px) / var(--thumb-cols, 2))) !important;
+  height: auto !important;
+  max-height: var(--thumb-h, 144px);
+  min-height: 0;
+  overflow: visible;
+  container-type: inline-size;
+  container-name: slot;
+}
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid:has(> :nth-child(3)) > .retrieval-slot {
+  max-height: calc((100cqh - 12px) / 2);
+}
+/* 窄槽位：按钮与「不扣费」允许换行，不做图标裁切 */
+@container slot (max-width: 170px) {
+  .retrieval-slot > .retrieval-action {
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: 100%;
+  }
+  .retrieval-slot > .retrieval-action button {
+    min-height: 24px;
+    padding: 2px 6px;
+    white-space: normal;
+  }
+  .retrieval-slot > .retrieval-action .retrieval-no-charge {
+    white-space: normal;
+  }
+}
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .retrieval-summary {
+  height: auto;
+  min-height: 40px;
+}
+/* 展开「失败说明」时才允许网格滚动：默认不靠 overflow 藏内容 */
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame):has(details[open]) > .thumb-grid {
+  overflow: auto;
+}

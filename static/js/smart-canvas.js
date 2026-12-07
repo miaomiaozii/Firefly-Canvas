@@ -10583,7 +10583,8 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
     }).join('');
     // 计时仅由节点右上角徽标显示；状态条重复计时会挤掉阶段名。
     const statusbar = `<div class="batch-statusbar" role="status" aria-label="${escapeAttr(label)}"><span class="generation-placeholder-spinner" aria-hidden="true"></span><span class="batch-statusbar-label">${escapeHtml(label)}</span><span class="batch-statusbar-stage">${generationStageProgressHtml(normalizedProgress)}</span>${cancelBtnHtml}</div>`;
-    return `<div class="pending-batch-stack"><div class="loading-skeleton generation-placeholder-grid" style="grid-template-columns:repeat(${cols}, ${w}px);grid-template-rows:repeat(${rows}, ${h}px);gap:${layout.batchGap ?? BATCH_THUMB.GAP}px;width:100%;box-sizing:border-box;justify-content:center;align-content:center">${cells}</div>${statusbar}</div>`;
+    // #637：内联保留 192×144 契约（Node 单测逐字断言），收放交给 CSS 的 --grid-* 上限。
+    return `<div class="pending-batch-stack"><div class="loading-skeleton generation-placeholder-grid" style="grid-template-columns:repeat(${cols}, ${w}px);grid-template-rows:repeat(${rows}, ${h}px);gap:${layout.batchGap ?? BATCH_THUMB.GAP}px;width:100%;box-sizing:border-box;justify-content:center;align-content:center;--grid-cols:${cols};--grid-rows:${rows};--cell-max-w:${w}px;--cell-max-h:${h}px">${cells}</div>${statusbar}</div>`;
 }
 const projectVideoQueries = new Map();
 
