@@ -83,21 +83,25 @@ button, select, .dock-open {
   height: var(--height-utility);
   color: var(--text);
   background: var(--card);
-  border: var(--space-1) solid var(--line);
+  /* plan 3.3/3.4：控件底色与面板同值，只能靠描边区分，所以描边用 --control-line（非文字 ≥3:1）。 */
+  border: var(--space-1) solid var(--control-line);
   border-radius: var(--radius-utility);
   font: inherit;
 }
 button, .dock-open { display: inline-grid; place-items: center; cursor: pointer; }
 button { flex: 0 0 auto; width: var(--height-utility); padding: 0; }
-button:hover, .dock-open:hover, select:hover { background: var(--raised); }
+/* 悬停必须留反馈：底色升到 --raised、描边升到 --line-strong。按下态规则在后面，权重相同，
+   琥珀描边不会被悬停覆盖。 */
+button:hover, .dock-open:hover, select:hover { background: var(--raised); border-color: var(--line-strong); }
 button[aria-pressed="true"] {
   background: var(--accent-soft);
   color: var(--accent);
   border-color: var(--accent);
 }
 button:focus-visible, select:focus-visible, .dock-open:focus-visible, #dock-divider:focus-visible {
-  outline: var(--space-2) solid var(--accent);
-  outline-offset: calc(-1 * var(--space-2));
+  /* plan 3.4：焦点环 2px 外扩。外扩 2px 落在标题栏/控制栏 6–8px 内边距里，不被面板的 overflow: hidden 裁掉。 */
+  outline: var(--space-2) solid var(--select);
+  outline-offset: var(--space-2);
 }
 button svg, .dock-open svg { width: var(--size-icon); height: var(--size-icon); fill: none; stroke: var(--icon-ink); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .dock-open {
@@ -106,11 +110,12 @@ button svg, .dock-open svg { width: var(--size-icon); height: var(--size-icon); 
   gap: var(--space-4);
   padding-inline: var(--space-6);
   text-decoration: none;
-  font-size: var(--font-caption);
+  font-size: var(--font-body);
   white-space: nowrap;
 }
 .dock-modes { display: flex; flex: 0 0 auto; gap: var(--space-3); }
-#chat-site { flex: 1 1 auto; min-inline-size: 0; padding-inline: var(--space-6); }
+/* plan 3.4：下拉是输入控件，底色用 --soft；按钮保持 --card。 */
+#chat-site { flex: 1 1 auto; min-inline-size: 0; padding-inline: var(--space-6); background: var(--soft); }
 #chat-view { display: flex; flex: 1 1 auto; flex-direction: column; min-block-size: 0; background: var(--card); overflow: auto; }
 #chat-view iframe { flex: 1 1 auto; height: auto; min-height: 0; }
 #chat-unavailable { margin: var(--space-24) var(--space-16); color: var(--muted); }
