@@ -1724,21 +1724,6 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .direct-option[data-unadapted] { opacity:0.75; }
 .model-adapt-badge { margin-left:6px; font-size:var(--font-caption); color:var(--warn, #d97706); border:1px solid currentColor; border-radius:8px; padding:0 4px; white-space:nowrap; }
 
-/* Designer canvas system mapped to the shared canvas accent. */
-:root {
-    --designer-accent:var(--accent);
-    --designer-accent-strong:var(--accent);
-    --designer-accent-soft:var(--accent-soft);
-    --designer-ink:var(--text);
-    --designer-radius:14px;
-}
-.theme-dark {
-    --strong:var(--accent);
-    --strong-text:var(--accent-text);
-    --designer-accent:var(--accent);
-    --designer-accent-strong:var(--accent);
-    --designer-accent-soft:var(--accent-soft);
-}
 body {
     letter-spacing:-.005em;
 }
@@ -2597,16 +2582,16 @@ body {
 }
 
 /* Designer workspace v2: a single graphite instrument, not a collection of pills. */
+/* Designer canvas system mapped to the shared canvas accent; one declaration site for every --designer-* token (#600). */
 :root {
     --designer-accent:var(--accent);
     --designer-accent-strong:var(--accent);
     --designer-accent-soft:var(--accent-soft);
+    --designer-ink:var(--text);
     --designer-state:var(--danger);
     --designer-state-line:var(--line);
     --designer-state-soft:var(--soft);
     --designer-radius:12px;
-    --strong:var(--accent);
-    --strong-text:var(--accent-text);
 }
 body { color:var(--text); background:var(--page); }
 .shell {
@@ -3331,7 +3316,7 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
 .smart-log-detail-output:hover,.smart-log-detail-output:focus-visible { border-color:var(--accent); }
 .smart-log-detail-output.is-selected { border-color:var(--designer-accent-strong); box-shadow:0 0 0 2px color-mix(in srgb, var(--designer-accent-strong) 30%, transparent); }
 .smart-log-detail-output img { display:block; width:100%; height:100%; object-fit:cover; pointer-events:none; }
-.smart-log-detail-output span { position:absolute; left:3px; bottom:3px; min-width:15px; padding:1px 4px; border-radius:4px; background:color-mix(in srgb, var(--panel) 78%, var(--transparent)); color:#fff; font-size:9px; font-weight:850; line-height:13px; }
+.smart-log-detail-output span { position:absolute; left:3px; bottom:3px; min-width:16px; padding:0 4px; border-radius:4px; background:color-mix(in srgb, var(--panel) 78%, var(--transparent)); color:var(--text); font-size:var(--font-caption); font-weight:850; line-height:15px; }
 .smart-log-detail-prompt-wrap { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; gap:8px; }
 .smart-log-detail-prompt-wrap h3 { margin:0; font-size:13px; }
 .smart-log-detail-prompt { flex:1 1 auto; min-height:96px; overflow:auto; padding:12px; border:1px solid var(--line); border-radius:9px; background:var(--soft); color:var(--text); font-size:14px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; scrollbar-gutter:stable; }
@@ -3360,7 +3345,7 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
 button.prompt-flow-context-image { cursor:pointer; }
 .prompt-flow-context-image img { display:block; width:100%; height:100%; object-fit:contain; background:color-mix(in srgb, var(--soft) 72%, transparent); }
 .prompt-flow-context-image span,
-.prompt-flow-context-image figcaption { position:absolute; left:5px; bottom:5px; max-width:calc(100% - 10px); margin:0; padding:2px 5px; overflow:hidden; border-radius:4px; background:color-mix(in srgb, var(--panel) 72%, var(--transparent)); color:#fff; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }
+.prompt-flow-context-image figcaption { position:absolute; left:5px; bottom:5px; max-width:calc(100% - 10px); margin:0; padding:2px 5px; overflow:hidden; border-radius:4px; background:color-mix(in srgb, var(--panel) 72%, var(--transparent)); color:var(--text); font-size:var(--font-caption); text-overflow:ellipsis; white-space:nowrap; }
 .prompt-flow-context-empty { margin:auto; color:var(--faint); font-size:var(--font-caption); }
 .composer.prompt-flow .prompt-row { flex:1 1 auto; min-height:180px; }
 .composer.prompt-flow .prompt-input { padding:24px 28px; font-size:17px; line-height:1.68; }
@@ -3644,7 +3629,7 @@ button.prompt-flow-context-image { cursor:pointer; }
 .smart-marked-item .smart-marked-unmark { color:#b45309; background:color-mix(in srgb, #f59e0b 14%, transparent); }
 .smart-marked-item .smart-marked-unmark i, .smart-marked-item .smart-marked-unmark svg { fill:#f59e0b; color:#f59e0b; }
 .smart-marked-item .smart-marked-unmark:hover { color:#92400e; background:color-mix(in srgb, #f59e0b 26%, transparent); border-color:color-mix(in srgb, #f59e0b 45%, transparent); }
-.smart-marked-count { display:inline-block; min-width:14px; padding:0 4px; margin-left:2px; border-radius:7px; background:var(--accent); color:var(--accent-text); font-size:9px; font-weight:700; line-height:14px; text-align:center; }
+.smart-marked-count { display:inline-block; min-width:14px; padding:0 4px; margin-left:2px; border-radius:7px; background:var(--accent); color:var(--accent-text); font-size:var(--font-caption); font-weight:700; line-height:14px; text-align:center; }
 
 /* #89 第四轮：生成详情面板工具排（预览/裁剪/扩图/遮笔/画笔/缩放/宫格切分） */
 .smart-log-detail-modes { display:flex; flex-wrap:wrap; gap:6px; padding:10px 14px 4px; border-top:1px solid var(--line); }
@@ -3722,8 +3707,6 @@ button.prompt-flow-context-image { cursor:pointer; }
     --ink:var(--text);
     --ink-2:var(--muted);
     --ink-3:var(--faint);
-    --strong:var(--accent);
-    --strong-text:var(--accent-text);
     --glow:var(--accent);
     color-scheme:light;
 }
@@ -5194,7 +5177,7 @@ button.agent-tui-more:hover,
   transform: none;
 }
 .smart-top-left .smart-shortcut-toggle { position:relative; }
-.shortcut-key-hint { position:absolute; right:2px; bottom:1px; min-width:11px; border-radius:4px; background:var(--panel); color:var(--text); font-size:9px; line-height:11px; text-align:center; pointer-events:none; }
+.shortcut-key-hint { position:absolute; right:2px; bottom:1px; min-width:12px; border-radius:4px; background:var(--panel); color:var(--text); font-size:var(--font-caption); line-height:12px; text-align:center; pointer-events:none; }
 .smart-top-left .retrieval-toggle { width: auto; min-width: 32px; max-width: 170px; gap: 4px; padding: 0 6px; }
 .smart-top-left .retrieval-toggle .retrieval-count { display: inline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* #623: 字节进度（槽位里第二个 small）不低于 12px。font-size 只能写在 smart-canvas.css：
