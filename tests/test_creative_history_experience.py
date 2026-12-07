@@ -22,7 +22,8 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         self.assertNotIn("beginSmartHistoryDrawerResize", SCRIPT)
         self.assertNotIn("--history-drawer-height", CANVAS_CSS)
         self.assertIn("/* Creative history: fixed, image-first rail. */", CANVAS_CSS)
-        self.assertRegex(CANVAS_CSS, r"\.log-modal\s*\{[^}]*height:min\(324px, calc\(100dvh - 32px\)\)")
+        self.assertRegex(CANVAS_CSS, r"--history-rail-expanded:\s*clamp\(46px, calc\(100dvh - 176px\), 324px\);")
+        self.assertRegex(CANVAS_CSS, r"\.log-modal\s*\{[^}]*height:\s*var\(--history-rail-expanded\)")
         self.assertRegex(CANVAS_CSS, r"\.log-thumb-square\s*\{[^}]*height:168px")
 
     def test_history_card_has_one_image_overlay_action(self):

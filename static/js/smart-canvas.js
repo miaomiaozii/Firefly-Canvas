@@ -4718,7 +4718,7 @@ function openPromptPresetPanel(nodeId='', presetId='', options={}){
     const left = rect ? Math.min(maxLeft, Math.max(18, rect.right - shellRect.left + 12)) : 80;
     const top = rect ? Math.min(maxTop, Math.max(18, rect.top - shellRect.top)) : 80;
     promptPresetPanel.style.left = `${left}px`;
-    promptPresetPanel.style.top = `${top}px`;
+    promptPresetPanel.style.setProperty('--prompt-preset-anchor-top', `${top}px`);
     promptPresetPanel.classList.add('open');
     refreshIcons();
 }
@@ -6022,7 +6022,6 @@ function setAssetLibraryFromResponse(data, options={}){
 }
 function toggleAssetLibrary(open=!assetLibraryOpen){
     if(!assetPanel || !assetToggle) return;
-    if(open && smartHistoryModal?.classList.contains('open')) closeSmartCanvasLog();
     assetLibraryOpen = !!open;
     assetPanel.classList.toggle('open', assetLibraryOpen);
     assetToggle?.classList.toggle('active', assetLibraryOpen);
@@ -9763,7 +9762,7 @@ function setupSmartSettingsOverlay(){
 }
 function positionSmartCanvasShortcuts(){
     if(!smartShortcutModal?.classList.contains('open') || !shell) return;
-    smartShortcutModal.style.removeProperty('top');
+    smartShortcutModal.style.removeProperty('--shortcut-anchor-top');
     const panel = smartShortcutModal.getBoundingClientRect();
     const toolbar = document.querySelector('.smart-toolbar')?.getBoundingClientRect();
     const title = document.querySelector('.smart-title')?.getBoundingClientRect();
@@ -9786,7 +9785,7 @@ function positionSmartCanvasShortcuts(){
             return {top, score:overlap + (top - safeTop) * .01};
         })
         .sort((a, b) => a.score - b.score)[0]?.top ?? safeTop;
-    smartShortcutModal.style.top = `${Math.round(bestTop)}px`;
+    smartShortcutModal.style.setProperty('--shortcut-anchor-top', `${Math.round(bestTop)}px`);
 }
 let smartShortcutOpener = null;
 function filterSmartCanvasShortcuts(){
@@ -9822,7 +9821,7 @@ function closeSmartCanvasShortcuts(){
     shell?.classList.remove('shortcut-panel-open');
     const toggle = document.getElementById('smartShortcutToggle');
     toggle?.setAttribute('aria-expanded', 'false');
-    smartShortcutModal?.style.removeProperty('top');
+    smartShortcutModal?.style.removeProperty('--shortcut-anchor-top');
     if(hadFocus){
         const opener = smartShortcutOpener instanceof HTMLElement && smartShortcutOpener.isConnected && smartShortcutOpener !== document.body ? smartShortcutOpener : toggle;
         opener?.focus({preventScroll:true});

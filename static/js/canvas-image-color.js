@@ -533,7 +533,9 @@
             const rightEdge = leftEdge - 2 * gap + (visualWindow?.width ?? window.innerWidth);
             const bottomEdge = topEdge - 2 * gap + (visualWindow?.height ?? window.innerHeight);
             panel.style.maxWidth = `${Math.max(0, rightEdge - leftEdge)}px`;
-            panel.style.maxHeight = `${Math.max(0, bottomEdge - topEdge)}px`;
+            // Measure from the viewport edge rather than an old, possibly rail-limited anchor.
+            panel.style.setProperty('--image-color-anchor-top', `${topEdge}px`);
+            panel.style.setProperty('--image-color-visible-bottom', `${bottomEdge}px`);
             const { width, height } = panel.getBoundingClientRect();
             const roomRight = rect.right + gap + width <= rightEdge, roomLeft = rect.left - gap - width >= leftEdge;
             const x = roomRight ? rect.right + gap : roomLeft ? rect.left - gap - width : rect.left;
@@ -543,7 +545,7 @@
                 else if (rect.top - gap - height >= topEdge) y = rect.top - gap - height;
             }
             panel.style.left = `${clamp(x, leftEdge, rightEdge - width)}px`;
-            panel.style.top = `${clamp(y, topEdge, bottomEdge - height)}px`;
+            panel.style.setProperty('--image-color-anchor-top', `${clamp(y, topEdge, bottomEdge - height)}px`);
         }
 
         /** @param {CloseReason} reason */

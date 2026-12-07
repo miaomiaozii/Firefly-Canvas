@@ -222,9 +222,8 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
         self.assertEqual(rev["reverse_names"], 290)
-        self.assertEqual(rev["reverse_core_refs"], 1084)
+        self.assertEqual(rev["reverse_core_refs"], 1083)
         self.assertEqual(rev["core_dominant_names"], 194)
         self.assertEqual(rev["core_dominant_core_refs"], 889)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}

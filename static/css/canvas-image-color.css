@@ -1,12 +1,14 @@
 .canvas-image-color {
   position: fixed;
   z-index: 210;
-  inset: var(--space-8) auto auto var(--space-8);
+  --image-color-top: var(--image-color-anchor-top, var(--space-8));
+  --image-color-bottom: var(--image-color-visible-bottom, calc(100dvh - var(--space-8)));
+  inset: var(--image-color-top) auto auto var(--space-8);
   box-sizing: border-box;
   display: grid;
   width: 280px;
   max-width: calc(100vw - 2 * var(--space-8));
-  max-height: calc(100dvh - 2 * var(--space-8));
+  max-height: max(0px, calc(var(--image-color-bottom) - var(--image-color-top)));
   overflow: auto;
   overscroll-behavior: contain;
   gap: var(--space-8);
@@ -18,6 +20,12 @@
   color-scheme: light;
   box-shadow: var(--shadow-overlay);
   font: var(--weight-regular) var(--font-control)/var(--line-compact) var(--font-sans);
+}
+
+:root:has(.log-modal.open) .canvas-image-color {
+  --image-color-top: clamp(var(--space-8), var(--image-color-anchor-top, var(--space-8)),
+    max(var(--space-8), calc(var(--floating-panel-end) - 156px)));
+  --image-color-bottom: min(var(--image-color-visible-bottom, 100dvh), var(--floating-panel-end));
 }
 
 html.studio-theme-dark .canvas-image-color { color-scheme: dark; }

@@ -2969,7 +2969,6 @@ function smartOutputAtPreservedPosition(outputs, preservedOutputId, fallbackPosi
 }
 function openSmartCanvasLog(){
     if(!canvas) return;
-    if(assetLibraryOpen) toggleAssetLibrary(false);
     renderSmartCanvasHistory();
     smartHistoryModal.classList.add('open');
     updateSmartHistoryDrawerCollapseUi();

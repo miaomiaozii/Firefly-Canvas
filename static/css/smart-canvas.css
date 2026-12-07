@@ -1288,8 +1288,7 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .log-head-actions { display:flex; align-items:center; gap:4px; }
 .log-title { font-size:14px; font-weight:900; color:var(--text); }
 .shortcut-modal { position:absolute; left:16px; right:auto; top:124px; z-index:57; width:360px; max-width:calc(100vw - 32px); max-height:min(560px, calc(100dvh - 140px)); min-height:0; display:flex; flex-direction:column; border:1px solid var(--line); border-radius:var(--radius-panel); background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); overflow:hidden; opacity:0; visibility:hidden; pointer-events:none; transform:translateY(-8px); transition:opacity .16s ease, transform .16s ease, visibility .16s ease; cursor:default; }
-.theme-dark .shortcut-modal { background:color-mix(in srgb, var(--panel) 94%, var(--transparent)); border-color:var(--line); }
-.shortcut-modal.open { opacity:1; visibility:visible; pointer-events:auto; transform:translateY(0); transition-property:opacity, transform; }
+.shortcut-modal.open { opacity:1; visibility:visible; pointer-events:auto; transform:translateY(0); transition-property:transform; }
 @media (min-width:901px) {
   .shell.shortcut-panel-open .world { pointer-events:none; }
 }
@@ -3152,8 +3151,19 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
     white-space:nowrap;
 }
 
+/* Share the drawer geometry with panels; collapsing must release the reserved lane. */
+:root {
+    --history-rail-inset:16px;
+    --history-rail-expanded:clamp(46px, calc(100dvh - 176px), 324px);
+    --history-rail-collapsed:46px;
+}
+@media (max-width:759px) { :root { --history-rail-inset:12px; } }
+.log-modal { bottom:var(--history-rail-inset); height:var(--history-rail-expanded); }
+.log-modal.collapsed { height:var(--history-rail-collapsed); }
+/* Once the lane is released, the outgoing drawer must not paint over its occupants. */
+.log-modal:not(.open) .log-panel { transition-duration:0s; }
+
 /* Creative history: fixed, image-first rail. */
-.log-modal { height:min(324px, calc(100dvh - 32px)); }
 .log-head { flex-basis:36px; min-height:36px; height:36px; }
 .log-title { font-size:16px; letter-spacing:-.01em; color:var(--designer-accent-strong); }
 .log-hint { font-size:12px; }
@@ -5132,6 +5142,59 @@ button.agent-tui-more:hover,
   backdrop-filter: none;
 }
 .asset-panel { width: 320px; }
+
+/* #638: Keep floating tools mounted and their contents scrollable above history.
+   The full-height Agent dock already reserves a separate horizontal lane. */
+:root:has(.log-modal.open) {
+    --history-rail-occupied:var(--history-rail-expanded);
+    --floating-panel-end:calc(100dvh - var(--history-rail-inset) - var(--history-rail-occupied) - 8px);
+}
+:root:has(.log-modal.open.collapsed) { --history-rail-occupied:var(--history-rail-collapsed); }
+
+.shortcut-modal,
+.asset-panel,
+.prompt-template-panel,
+.smart-marked-panel { z-index:85; }
+.asset-panel.open,
+.prompt-template-panel.open { transition-property:transform; }
+.shortcut-modal { top:var(--shortcut-anchor-top, 124px); }
+.prompt-preset-panel { top:var(--prompt-preset-anchor-top, 80px); }
+
+:root:has(.log-modal.open) :where(.shortcut-modal, .smart-marked-panel, .asset-panel,
+    .canvas-search-panel, .retrieval-panel, .prompt-preset-panel) {
+    max-height:min(var(--floating-panel-max, 100dvh),
+        max(0px, calc(var(--floating-panel-end) / var(--floating-panel-zoom, 1) - var(--floating-panel-top))));
+}
+:root:has(.log-modal.open) .shortcut-modal {
+    --floating-panel-top:clamp(64px, var(--shortcut-anchor-top, 124px),
+        max(64px, calc(var(--floating-panel-end) - 156px)));
+    --floating-panel-max:560px;
+    top:var(--floating-panel-top);
+}
+.shortcut-head { flex:0 0 54px; }
+.smart-marked-panel { --floating-panel-top:62px; --floating-panel-max:480px; }
+.asset-panel { --floating-panel-top:72px; }
+html[data-studio-scale="off"].studio-scale-managed .asset-panel {
+    --floating-panel-zoom:var(--studio-ui-scale, 1);
+}
+.canvas-search-panel { --floating-panel-top:64px; --floating-panel-max:70vh; }
+.retrieval-panel { --floating-panel-top:70px; }
+@media (max-width:900px) { .retrieval-panel { --floating-panel-top:60px; } }
+
+:root:has(.log-modal.open) .prompt-preset-panel {
+    --floating-panel-top:clamp(62px, var(--prompt-preset-anchor-top, 80px),
+        max(62px, calc(var(--floating-panel-end) - 300px)));
+    top:var(--floating-panel-top);
+}
+:root:has(.log-modal.open) .prompt-template-panel {
+    bottom:max(140px, calc(100dvh - var(--floating-panel-end)));
+}
+:root:has(.log-modal.open) .agent-chat-panel { bottom:calc(100dvh - var(--floating-panel-end)); }
+:root:has(.log-modal.open) :where(.asset-panel, .smart-marked-panel, .prompt-preset-panel, .prompt-template-panel) {
+    overflow:auto;
+}
+:root:has(.log-modal.open) :where(.asset-grid, .smart-marked-list, .prompt-template-body) { min-height:96px; }
+
 .smart-settings-panel,
 .image-edit-panel,
 .asset-dialog,
