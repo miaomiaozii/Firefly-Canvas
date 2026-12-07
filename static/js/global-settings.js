@@ -1298,12 +1298,16 @@
   consoleAutoRefresh.addEventListener('change', startConsoleTimer);
   renderChatDock();
   void loadChatDockFolder();
-  if(new URLSearchParams(location.search).get('panel') === 'chat-dock') selectPanel('chatDockPanel');
-  else void pollChatDock();
+  const requestedPanel = new URLSearchParams(location.search).get('panel');
+  if(requestedPanel === 'chat-dock') selectPanel('chatDockPanel');
+  else {
+    if(requestedPanel === 'providers') selectPanel('providersPanel');
+    void pollChatDock();
+  }
   if(embedded) window.addEventListener('message', event => {
-    if(event.source === window.parent && event.origin === location.origin && event.data?.type === 'settings-open-chat-dock'){
-      selectPanel('chatDockPanel');
-    }
+    if(event.source !== window.parent || event.origin !== location.origin) return;
+    if(event.data?.type === 'settings-open-chat-dock') selectPanel('chatDockPanel');
+    if(event.data?.type === 'settings-open-providers') selectPanel('providersPanel');
   });
   window.addEventListener('focus', () => { void pollChatDock(); });
   document.addEventListener('visibilitychange', () => { void pollChatDock(); });

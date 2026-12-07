@@ -1628,6 +1628,39 @@ test('normal image run button requires a nonblank prompt and clears its disabled
     assert.equal(runBtn.title, undefined);
 });
 
+test('#615 Run with no image provider offers settings without submitting or touching the node', async () => {
+    const node = {id:'img-615', runSettings:{engine:'api', apiKind:'image'}};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    ctx.apiProviders = [];
+    const source = readFileSync('static/js/smart-canvas.js', 'utf8');
+    const start = source.indexOf('async function runGeneration(');
+    const end = source.indexOf('\nfunction suppressRepeatedRunKey(', start);
+    assert.ok(start >= 0 && end > start);
+    evaluate(ctx, source.slice(start, end));
+    loadHostFunctions(ctx, source, ['smartRunNeedsPrompt', 'syncRunButtonState']);
+    const routes = [];
+    const notices = [];
+    const runBtn = harness.element('runBtn');
+    Object.assign(ctx, {runBtn, selectedNode:()=>node, isSmartRunnableNode:()=>true,
+        smartSettingsForNode:n=>n.runSettings, smartNodeInFlight:()=>false, smartCascadeIsLoopRunning:()=>false,
+        buildPromptRequestForNode:()=>({prompt:'Ready'}), openSmartSettings:panel=>routes.push(panel)});
+    ctx.window.ffToast = {info:(message, options)=>notices.push({message, options})};
+    const before = structuredClone(node);
+    ctx.syncRunButtonState();
+    assert.equal(runBtn.disabled, false);
+    assert.equal(runBtn.title, 'smart.imageProviderRequired');
+    await globalFunction(ctx, 'runGeneration')();
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].message, 'smart.imageProviderRequired');
+    assert.equal(notices[0].options.action.label, 'smart.configureImageProvider');
+    assert.deepEqual(routes, []);
+    notices[0].options.action.run();
+    assert.deepEqual(routes, ['providers']);
+    assert.deepEqual(node, before);
+    assert.equal(harness.fetchLog.length, 0);
+    assert.equal(harness.pendingHistoryLogs.length, 0);
+});
+
 for(const [saved, error] of [
     [{provider_id:'p1', model:'old'}, 'smart.imageModelSwitchProvider'],
     [{provider_id:'empty'}, 'smart.imageProviderNoModels'],

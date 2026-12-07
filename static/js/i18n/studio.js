@@ -19,6 +19,8 @@
         "projectList.loading": { zh: "正在读取项目库…", en: "Loading project library…" },
         "projectList.emptyTitle": { zh: "从第一张画布开始", en: "Start with your first canvas" },
         "projectList.emptyBody": { zh: "项目库现在是空的。新建项目后会直接打开它唯一的画布。", en: "Your project library is empty. Create a project to open its canvas." },
+        "projectList.emptyProviderHint": { zh: "生成前还需要在设置里配置服务商。", en: "Before generating, configure a provider in Settings." },
+        "projectList.openSettings": { zh: "打开设置", en: "Open settings" },
         "projectList.canvasBadge": { zh: "唯一画布", en: "Single canvas" },
         "projectList.justCreated": { zh: "刚刚创建", en: "Just created" },
         "projectList.region": { zh: "项目列表", en: "Project list" },

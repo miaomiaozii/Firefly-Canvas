@@ -61,6 +61,22 @@ test('#465 unbound image shows a provider selection prompt; no default or primar
     assert.deepEqual(fromContext(e.node().runSettings), before);
 });
 
+test('#615 zero-provider notice gives a direct settings action without binding an implicit provider', () => {
+    const e = fixture({model:'old'}, []);
+    const {ctx, harness} = e;
+    const before = fromContext(e.node().runSettings);
+    ctx.renderDynamicParams();
+    assert.match(ctx.dynamicParams.innerHTML, /<button [^>]*data-configure-image-provider[^>]*>去配置服务商<\/button>/);
+    const routes = [];
+    ctx.openSmartSettings = panel => routes.push(panel);
+    const button = harness.makeElement();
+    ctx.dynamicParams = e.form({'[data-configure-image-provider]':[button]});
+    ctx.bindDynamicParams();
+    button.onclick(event(button));
+    assert.deepEqual(routes, ['providers']);
+    assert.deepEqual(fromContext(e.node().runSettings), before);
+});
+
 test('#465 only a deliberate selection fixes the model; changing to a matching provider keeps the old model', () => {
     const e = fixture({provider_id:'soon', model:'old'});
     const clickOption = (param, value) => {

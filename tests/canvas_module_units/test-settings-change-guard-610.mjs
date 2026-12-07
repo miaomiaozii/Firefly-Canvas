@@ -131,7 +131,7 @@ function settingsDom(ctx, harness) {
     return fire;
 }
 
-async function setup({ embedded = false, savedTheme = 'dark', initialAppliedTheme = 'dark' } = {}) {
+async function setup({ embedded = false, savedTheme = 'dark', initialAppliedTheme = 'dark', search = '' } = {}) {
     const { ctx, harness } = createCanvasContext();
     const fire = settingsDom(ctx, harness);
     const el = id => ctx.document.getElementById(id);
@@ -156,6 +156,7 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
     } };
     ctx.self = ctx;
     ctx.top = ctx.parent = embedded ? parent : ctx;
+    ctx.location.search = search;
     ctx.location.assign = path => navigation.push(path);
     ctx.history = { length: 1, back: () => navigation.push('back') };
     ctx.StudioI18n = { lang: () => 'en', t: key => key };
@@ -203,6 +204,7 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
     return {
         ctx, harness, el, card, update, applyTheme, writes, timeline, navigation, currentPrepare, ready, dialog, dialogButton,
         connectParent: receive => { receiveParentMessage = receive; },
+        receive: (data, origin = ctx.location.origin, source = parent) => fire(ctx, 'message', {data, origin, source}),
         dirty: () => ctx.guardTest.settingsDirty(), closeDecision: () => ctx.guardTest.settingsCloseDecision(),
         prepare: () => ctx.guardTest.waitForCanvasReadyForLibrarySwitch(),
         unload: () => fire(ctx, 'beforeunload').defaultPrevented,
@@ -528,6 +530,21 @@ test('#610 provider removal waits for explicit confirmation and defaults to Canc
     assert.equal(page.writes.length, 0);
 });
 
+test('#615 providers deep link selects the real panel at startup and on a same-origin iframe message', async () => {
+    const standalone = await setup({ search:'?panel=providers' });
+    assert.equal(standalone.el('providersPanel').hidden, false);
+    assert.equal(standalone.el('preferencesPanel').hidden, true);
+    const embedded = await setup({embedded:true});
+    assert.equal(embedded.el('providersPanel').hidden, true);
+    embedded.receive({type:'settings-open-providers'}, 'https://elsewhere.example');
+    embedded.receive({type:'settings-open-providers'}, embedded.ctx.location.origin, {});
+    assert.equal(embedded.el('providersPanel').hidden, true);
+    embedded.receive({type:'settings-open-providers'});
+    assert.equal(embedded.el('providersPanel').hidden, false);
+    assert.equal(embedded.el('preferencesPanel').hidden, true);
+    assert.equal(embedded.writes.length, 0);
+});
+
 function canvasSettingsParent(page) {
     const { ctx, harness } = createCanvasContext();
     const modal = harness.element('smartSettingsModal');
@@ -545,7 +562,7 @@ function canvasSettingsParent(page) {
     Object.assign(ctx, {
         smartSettingsModal: modal, smartSettingsLink: opener, smartSettingsFrame: frame, smartSettingsClose: closeButton,
         smartSettingsLastFocus: opener, smartSettingsClosePending: false,
-        releaseSmartSettingsEscape: () => { releases++; },
+        closeCreateMenu: () => {}, releaseSmartSettingsEscape: () => { releases++; },
     });
     const overlayStart = canvasScript.indexOf('function openSmartSettings(');
     const overlayEnd = canvasScript.indexOf('function positionSmartCanvasShortcuts(', overlayStart);
@@ -557,8 +574,32 @@ function canvasSettingsParent(page) {
         for (const receive of harness.windowListeners.get('message')) receive({ data, origin, source });
     };
     page.connectParent(deliver);
-    return { modal, src, opener, frame, closeButton, deliver, releases: () => releases, focusRestores: () => focusRestores };
+    return { modal, src, opener, frame, closeButton, deliver, open: panel => ctx.openSmartSettings(panel),
+        releases: () => releases, focusRestores: () => focusRestores };
 }
+
+test('#615 canvas opens the providers panel in a cold, loaded or still-loading settings iframe', async () => {
+    const page = await setup({embedded:true});
+    const parent = canvasSettingsParent(page);
+    const posted = [];
+    parent.frame.contentWindow.postMessage = (data, origin) => posted.push([data.type, origin]);
+    parent.modal.classList.remove('open');
+    parent.frame.removeAttribute('src');
+    parent.open('providers');
+    assert.equal(parent.frame.getAttribute('src'), `${parent.src}&panel=providers`);
+    assert.deepEqual(posted, []);
+
+    parent.frame.contentDocument.readyState = 'complete';
+    parent.open('providers');
+    assert.deepEqual(posted, [['settings-open-providers', page.ctx.location.origin]]);
+    assert.equal(parent.frame.getAttribute('src'), `${parent.src}&panel=providers`);
+    parent.frame.contentDocument.readyState = 'loading';
+    parent.open('providers');
+    assert.equal(posted.length, 1);
+    parent.frame.dispatchEvent({type:'load'});
+    parent.frame.dispatchEvent({type:'load'});
+    assert.deepEqual(posted, Array(2).fill(['settings-open-providers', page.ctx.location.origin]));
+});
 
 test('#610 parent keeps the overlay, iframe and focus intact until the active frame accepts discard', async () => {
     const page = await setup({ embedded: true });

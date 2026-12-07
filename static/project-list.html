@@ -67,7 +67,11 @@
           <span class="project-create-icon" aria-hidden="true">＋</span><span data-i18n="projectList.create">新建项目</span>
         </button>
       </div>
-      <p id="emptyState" class="project-note" hidden data-i18n="projectList.emptyBody">项目库现在是空的。新建项目后会直接打开它唯一的画布。</p>
+      <div id="emptyState" class="project-note" hidden>
+        <p data-i18n="projectList.emptyBody">项目库现在是空的。新建项目后会直接打开它唯一的画布。</p>
+        <p data-i18n="projectList.emptyProviderHint">生成前还需要在设置里配置服务商。</p>
+        <a class="button secondary" href="/static/global-settings.html?panel=providers" data-i18n="projectList.openSettings">打开设置</a>
+      </div>
       <p id="searchEmpty" class="project-note" hidden data-i18n="projectList.searchEmpty">没有符合搜索条件的项目。</p>
     </section>
     <section id="trashPanel" hidden aria-labelledby="trashTitle">

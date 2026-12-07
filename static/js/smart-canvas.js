@@ -3292,6 +3292,7 @@ function renderApiParams(){
     const volcengine = settings.engine === 'volcengine';
     const providers = volcengine ? [volcengineProvider()] : imageProviders();
     const notices = [selection.missingProvider, selection.staleModel, selection.noModels].filter(Boolean);
+    const configureProvider = notices.length && !imageProviders().length;
     // Size/ratio rendering normalizes its inputs. Use a view-only copy so
     // neither a refresh nor opening the node changes its saved selection.
     const savedSettings = settings;
@@ -3313,7 +3314,8 @@ function renderApiParams(){
                     ${volcengine ? '' : renderOutputFormatControl()}
                 </div>
             </div>
-            ${notices.length ? `<div class="image-provider-notice" role="status">${notices.map(text => `<div>${escapeHtml(text)}</div>`).join('')}</div>` : ''}
+            ${notices.length ? `<div class="image-provider-notice" role="status">${notices.map(text => `<div>${escapeHtml(text)}</div>`).join('')}
+                ${configureProvider ? `<button type="button" class="generation-failed-url" data-configure-image-provider>${escapeHtml(tr('smart.configureImageProvider'))}</button>` : ''}</div>` : ''}
         `;
     } finally {
         settings = savedSettings;
@@ -4224,6 +4226,12 @@ function markControlInteracting(el){
     if(ctrl && !ctrl.classList.contains('pinned')) ctrl.classList.add('interacting');
 }
 function bindDynamicParams(){
+    dynamicParams.querySelectorAll('[data-configure-image-provider]').forEach(button => {
+        button.onclick = event => {
+            event.stopPropagation();
+            openSmartSettings('providers');
+        };
+    });
     dynamicParams.querySelectorAll('.smart-control').forEach(ctrl => {
         // 悬浮态的多选：鼠标移出整个控件（含上方弹层，弹层是 DOM 子节点）才解除，途中点参数不收起。
         ctrl.onmouseleave = () => ctrl.classList.remove('interacting');
@@ -5461,7 +5469,9 @@ function syncRunButtonState(node=selectedNode()){
             label.textContent = tr(key);
         }
     }
-    runBtn.disabled = Boolean(canvas?.versionRestoreRequiresReload) || !runnable || flightLocked || smartCascadeIsLoopRunning(node?.id) || missingPrompt || Boolean(selectionError);
+    // With no usable provider, Run can explain how to configure one without registering a task.
+    const blockedSelection = selectionError && imageProviders().length > 0;
+    runBtn.disabled = Boolean(canvas?.versionRestoreRequiresReload) || !runnable || flightLocked || smartCascadeIsLoopRunning(node?.id) || missingPrompt || Boolean(blockedSelection);
     if(selectionError || missingPrompt) runBtn.title = selectionError || tr('smart.toastNeedPrompt');
     else runBtn.removeAttribute('title');
 }
@@ -9680,13 +9690,20 @@ function closeSmartCanvasLog(){
 }
 function openSmartSettings(panel = ''){
     if(!smartSettingsModal) return;
-    smartSettingsLastFocus = document.activeElement;
+    panel = panel === 'chat-dock' || panel === 'providers' ? panel : '';
+    const alreadyOpen = smartSettingsModal.classList.contains('open');
+    if(!alreadyOpen) smartSettingsLastFocus = document.activeElement;
+    openSmartSettings.pendingPanel = '';
     if(smartSettingsFrame && !smartSettingsFrame.getAttribute('src')){
         const settingsURL = '/static/global-settings.html?embedded=1';
-        smartSettingsFrame.setAttribute('src', panel === 'chat-dock' ? `${settingsURL}&panel=chat-dock` : settingsURL);
-    } else if(panel === 'chat-dock'){
-        smartSettingsFrame?.contentWindow?.postMessage({type:'settings-open-chat-dock'}, location.origin);
+        smartSettingsFrame.setAttribute('src', panel ? `${settingsURL}&panel=${panel}` : settingsURL);
+    } else if(panel){
+        // A warm but still-loading frame may not have registered its message listener.
+        const page = smartSettingsFrame?.contentDocument;
+        if(page?.URL !== 'about:blank' && page?.readyState === 'complete') syncSmartSettingsPanel(panel);
+        else openSmartSettings.pendingPanel = panel;
     }
+    if(alreadyOpen) return;
     smartSettingsModal.classList.add('open');
     // #249：Escape 栈——设置弹窗打开期间 Escape 只关它，不再连带关 popover/穿透画布。
     releaseSmartSettingsEscape = window.FireflyEscapeStack?.push(() => closeSmartSettings(), 'settings') || (() => {});
@@ -9714,7 +9731,15 @@ async function closeSmartSettings(){
     if(decision === 'discard') frame?.removeAttribute('src');
     if(smartSettingsLastFocus && typeof smartSettingsLastFocus.focus === 'function') smartSettingsLastFocus.focus({preventScroll:true});
 }
+function syncSmartSettingsPanel(panel){
+    smartSettingsFrame?.contentWindow?.postMessage({type:`settings-open-${panel}`}, location.origin);
+}
 function setupSmartSettingsOverlay(){
+    smartSettingsFrame?.addEventListener('load', () => {
+        const panel = openSmartSettings.pendingPanel;
+        openSmartSettings.pendingPanel = '';
+        if(panel && smartSettingsModal?.classList.contains('open')) syncSmartSettingsPanel(panel);
+    });
     smartSettingsLink?.addEventListener('click', event => {
         event.preventDefault();
         event.stopPropagation();
@@ -16684,7 +16709,14 @@ async function runGeneration(){
         return;
     }
     const selectionError = imageGenerationSelectionError(runSettings);
-    if(selectionError){ toast(selectionError); return; }
+    if(selectionError){
+        if(!imageProviders().length && window.ffToast?.info){
+            window.ffToast.info(selectionError, {timeoutMs:8000, action:{
+                label:tr('smart.configureImageProvider'), run:() => openSmartSettings('providers')
+            }});
+        } else toast(selectionError);
+        return;
+    }
     const submissions = runGeneration.submissions ??= new Map();
     const submission = {until:performance.now() + 600, waiting:true};
     submissions.set(key, submission);
