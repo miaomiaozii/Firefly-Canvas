@@ -74,6 +74,7 @@
             message.textContent += ` ${tr('serviceVersion.manualRestart')}`;
         }
         if (!phase && restart && diagnostic) message.textContent += ` ${tr(`serviceVersion.${diagnostic}`)}`;
+        // Only localized text is rendered; endpoint/error/storage content is never HTML.
         const actions = document.createElement('div');
         actions.className = 'service-version-actions';
         const busy = requestingRestart || Boolean(recovery);
