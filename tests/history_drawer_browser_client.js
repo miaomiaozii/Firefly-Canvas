@@ -210,8 +210,10 @@
         const drawerRect = drawer.getBoundingClientRect();
         const minimapRect = minimap.getBoundingClientRect();
         const arrangeRect = arrange.getBoundingClientRect();
-        const defaultHeight = Math.min(324, shell.clientHeight - 32);
-        assertion('drawer uses the fixed image-first height contract', Math.abs(drawerRect.height - defaultHeight) <= 1, {actual:drawerRect.height, expected:defaultHeight});
+        // #631（review 1010）：抽屉高度按 review 932 的裁定改成 min(460px, calc(100dvh - 32px))，断言跟着改；100dvh 在无头 Chrome 里就是 innerHeight，两种视口高度各断言一次。
+        const viewportHeight = window.innerHeight;
+        const defaultHeight = Math.min(460, viewportHeight - 32);
+        assertion('drawer uses the fixed image-first height contract', Math.abs(drawerRect.height - defaultHeight) <= 1, {actual:drawerRect.height, expected:defaultHeight, viewportHeight, shellHeight:shell.clientHeight});
         assertion('drawer stays attached to the bottom rail of the canvas', Math.abs((shellRect.bottom - drawerRect.bottom) - 16) <= 1, {drawerBottom:drawerRect.bottom, shellBottom:shellRect.bottom, gutter:shellRect.bottom - drawerRect.bottom});
         const drawerSideGutter = shell.clientWidth <= 620 ? 12 : 16;
         assertion('drawer spans the bottom rail with symmetric safe gutters', Math.abs(drawerRect.left - drawerSideGutter) <= 1 && Math.abs((shellRect.right - drawerRect.right) - drawerSideGutter) <= 1, {left:drawerRect.left, rightGap:shellRect.right - drawerRect.right, expected:drawerSideGutter});
