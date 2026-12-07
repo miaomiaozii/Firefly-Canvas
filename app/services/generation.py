@@ -4084,9 +4084,9 @@ async def generate_lingjing_openai_video(client, payload, provider, base_url, re
 _SOON_PENDING = {'pending', 'in_progress', ''}
 
 
-def _soon_video_body(payload, requested_model, references):
+def _soon_video_body(payload, request_model, references):
     # 请求体用 OpenRouter 自己的模型名（实测带 openrouter/ 前缀回 400 "does not exist"）。
-    body = {'model': requested_model.split('/', 1)[1], 'prompt': str(payload.prompt or ''), 'duration': int(payload.duration), 'generate_audio': bool(payload.generate_audio)}
+    body = {'model': request_model, 'prompt': str(payload.prompt or ''), 'duration': int(payload.duration), 'generate_audio': bool(payload.generate_audio)}
     if payload.aspect_ratio:
         body['aspect_ratio'] = payload.aspect_ratio
     if payload.resolution:
@@ -4129,7 +4129,7 @@ async def generate_soon_openrouter_video(client, payload, provider, base_url, re
         _svc.reference_to_data_url({'url': getattr(ref, 'url', '')}, max_size=2048),
         str(getattr(ref, 'role', '') or '').strip(),
     ) for ref in payload.images or [])
-    body = _soon_video_body(payload, requested_model, references)
+    body = _soon_video_body(payload, requested_model.split('/', 1)[1], references)
     response = await _soon_video_submit(client, root, headers, body)
     _raise_video_submit_status(response, provider, payload.prompt)
     raw = response.json()
@@ -4289,7 +4289,7 @@ async def _execute_agent_soon_video(payload, provider, plan: AgentVideoPlan, on_
         exc.definitely_not_sent = True
         raise
     references = ((frame_url, 'first_frame'),) if frame_url else ()
-    body = _soon_video_body(current, current.model, references)
+    body = _soon_video_body(current, route.request_model, references)
     async with _create_upstream_async_client(AGENT_VIDEO_SUBMIT_URL, direct=load_upstream_direct(),
                                             timeout=VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
         try:

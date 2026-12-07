@@ -23,10 +23,13 @@ from app.core import PROJECT_MEDIA_ADAPTER_SCHEME, CanvasVideoRequest, provider_
 AGENT_VIDEO_MODEL = 'openrouter/google/veo-3.1'
 SOON_VIDEO_CHANNEL = 'openrouter'
 SOON_VIDEO_CHANNEL_HEADER = 'x-studio-channel-group'
+SOON_VIDEO_REQUEST_MODEL_HEADER = 'x-studio-request-model'
 _SOON_HOST = 'https://api.soonstudio.ai'
 _SOON_BASES = frozenset(f'{_SOON_HOST}{port}{path}' for port in ('', ':443') for path in ('', '/', '/v1', '/v1/'))
-_PROFILE = 'agent-soon-v1'
+_PROFILE = 'agent-soon-v2'
 _BINDING = re.compile(fr'{_PROFILE}:[0-9a-f]{{64}}')
+_LEGACY_RECEIPT_PROFILE = 'agent-soon-v1'
+_LEGACY_RECEIPT_BINDING = re.compile(fr'{_LEGACY_RECEIPT_PROFILE}:[0-9a-f]{{64}}')
 _FIRST_FRAME_MAX_BYTES = 10 * 1024 * 1024
 _FIRST_FRAME_MAX_PIXELS = 24_000_000
 _VIDEO_SIZES = {'720p': {'16:9': (1280, 720), '9:16': (720, 1280)}}
@@ -105,16 +108,26 @@ class _AgentVideoRoute:
     authorization: str = field(repr=False)
 
     @property
+    def request_model(self) -> str:
+        # The catalog ID includes the channel; the model sent to Soon does not.
+        return self.model.split('/', 1)[1]
+
+    @property
     def headers(self) -> dict[str, str]:
         return {'Accept': 'application/json', 'Content-Type': 'application/json',
-                'Authorization': self.authorization, SOON_VIDEO_CHANNEL_HEADER: SOON_VIDEO_CHANNEL}
+                'Authorization': self.authorization, SOON_VIDEO_CHANNEL_HEADER: SOON_VIDEO_CHANNEL,
+                SOON_VIDEO_REQUEST_MODEL_HEADER: self.request_model}
 
-    def _bind(self, purpose: str, fields: object) -> str:
+    def _bind(self, purpose: str, fields: object, *, legacy_receipt: bool = False) -> str:
         # Domain-separate the approval plan and receipt, and never persist the bearer itself.
-        message = json.dumps([_PROFILE, purpose, self.provider_id, self.model, self.configured_base,
-                              AGENT_VIDEO_SUBMIT_URL, SOON_VIDEO_CHANNEL_HEADER, SOON_VIDEO_CHANNEL,
-                              fields], ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode('ascii')
-        return f'{_PROFILE}:' + hmac.new(self.authorization.encode('ascii'), message, hashlib.sha256).hexdigest()
+        profile = _LEGACY_RECEIPT_PROFILE if legacy_receipt else _PROFILE
+        identity = [profile, purpose, self.provider_id, self.model, self.configured_base,
+                    AGENT_VIDEO_SUBMIT_URL, SOON_VIDEO_CHANNEL_HEADER, SOON_VIDEO_CHANNEL]
+        if not legacy_receipt:
+            identity.extend((SOON_VIDEO_REQUEST_MODEL_HEADER, self.request_model))
+        message = json.dumps([*identity, fields], ensure_ascii=True, separators=(',', ':'),
+                             sort_keys=True).encode('ascii')
+        return f'{profile}:' + hmac.new(self.authorization.encode('ascii'), message, hashlib.sha256).hexdigest()
 
     def plan_binding(self, payload: CanvasVideoRequest, first_frame: AgentVideoFirstFrame | None) -> str:
         return self._bind('plan', [payload.prompt, payload.duration, payload.aspect_ratio, payload.resolution,
@@ -124,10 +137,13 @@ class _AgentVideoRoute:
     def task_url(self, task_id: str) -> str:
         return soon_video_status_url(AGENT_VIDEO_SUBMIT_URL, task_id)
 
-    def receipt(self, task_id: str) -> dict[str, str]:
+    def _receipt_binding(self, task_id: str, *, legacy: bool = False) -> str:
         status_url = self.task_url(task_id)
-        binding = self._bind('receipt', [task_id, status_url, f'{status_url}/content?index=0'])
-        return {'provider_id': self.provider_id, 'model': self.model, 'task_id': task_id, 'binding': binding}
+        return self._bind('receipt', [task_id, status_url, f'{status_url}/content?index=0'], legacy_receipt=legacy)
+
+    def receipt(self, task_id: str) -> dict[str, str]:
+        return {'provider_id': self.provider_id, 'model': self.model, 'task_id': task_id,
+                'binding': self._receipt_binding(task_id)}
 
     def valid_task_id(self, task_id: object) -> bool:
         return (isinstance(task_id, str) and bool(_TASK_ID.fullmatch(task_id))
@@ -233,13 +249,16 @@ def _open_agent_video_receipt(provider: Mapping, receipt: Mapping, model: str) -
         task_id = receipt.get('task_id')
         binding = receipt.get('binding')
         if (receipt.get('provider_id') == route.provider_id and receipt.get('model') == route.model
-                and route.valid_task_id(task_id) and isinstance(binding, str) and _BINDING.fullmatch(binding)
-                and hmac.compare_digest(route.receipt(task_id)['binding'], binding)):
-            return route, task_id
+                and route.valid_task_id(task_id) and isinstance(binding, str)):
+            # An authentic v1 receipt can still read its original result; a bad v2 never falls back.
+            legacy = bool(_LEGACY_RECEIPT_BINDING.fullmatch(binding))
+            if (legacy or _BINDING.fullmatch(binding)) and hmac.compare_digest(
+                    route._receipt_binding(task_id, legacy=legacy), binding):
+                return route, task_id
     raise _unavailable('无法核验 Agent 视频原回执、通道或账号。', code='agent_video_receipt_mismatch')
 
 
 def validate_agent_video_receipt(provider: Mapping, receipt: Mapping, model: str) -> bool:
-    """Fail closed on a legacy, changed, or unauthenticated receipt without sending a GET."""
+    """Verify the original receipt without sending a GET."""
     _open_agent_video_receipt(provider, receipt, model)
     return True
