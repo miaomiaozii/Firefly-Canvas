@@ -17494,6 +17494,11 @@ shell.addEventListener('click', e => {
 }, true);
 ['keydown','pointerdown','mousedown','click','dblclick','contextmenu','blur','focusout','beforeinput','input','change','dragstart','dragover','drop','paste','submit']
     .forEach(type => document.addEventListener(type, blockRestoredCanvasInput, true));
+document.addEventListener('mousedown', event => {
+    if(!event.isTrusted || event.button !== 0 || window.parent === window || document.hasFocus() || !shell.contains(event.target)) return;
+    // #635: Chromium leaves focus in the sibling frame when a canvas gesture cancels mousedown.
+    window.focus();
+}, true);
 shell.onmousedown = e => {
     if(canvas?.versionRestoreRequiresReload){
         if(e.button !== 0 && e.button !== 1) return;
