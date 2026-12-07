@@ -7,6 +7,7 @@ import hmac
 import json
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -21,7 +22,7 @@ from app.services.agent_errors import agent_error
 from app.services.agent_host import agent_host_manager as host
 from app.services.agent_video_quota import AgentVideoQuota, AgentVideoQuotaStorageError
 from app.services.agent_video_wire import (
-    AGENT_VIDEO_MODEL, AgentVideoFirstFrame, prepare_agent_video_plan,
+    AGENT_VIDEO_MODEL, AgentVideoFirstFrame, agent_video_profile_available, prepare_agent_video_plan,
 )
 from firefly_generation import ModelRoutingError
 from firefly_projects import ProjectStoreError
@@ -29,7 +30,6 @@ from firefly_projects import ProjectStoreError
 
 TOOLS = ('video.preflight', 'video.generate', 'video.status', 'video.cancel')
 CONFIRM_PREFIX = 'video-confirm-'
-PROVIDER = 'soon'
 _TTL = 120
 _MAX_PLANS = 256
 
@@ -109,22 +109,28 @@ def _quota_error(quota):
                        details={'used': quota.used, 'limit': quota.limit})
 
 
-def _catalog(provider):
-    from app.services.agent_video_wire import agent_video_profile_available
-    if not provider or not agent_video_profile_available(provider, AGENT_VIDEO_MODEL):
+def resolve_agent_video_provider(providers):
+    eligible = [row for row in providers if isinstance(row, Mapping)
+                and agent_video_profile_available(row, AGENT_VIDEO_MODEL)]
+    if len(eligible) > 1:
+        raise agent_error(409, 'AGENT_VIDEO_ROUTE_AMBIGUOUS', '有多个平台符合 Agent 视频首发路线，未选择平台。',
+                          '请只保留一个符合条件的已启用平台，再重新预检。', retryable=False)
+    if not eligible or not eligible[0].get('id'):
         raise _video_route_unavailable()
-    return provider
+    return eligible[0]
 
 
 def model_catalog(providers):
-    chosen = next((p for p in providers if p.get('id') == PROVIDER and AGENT_VIDEO_MODEL in (p.get('video_models') or [])), None)
     try:
-        provider = _catalog(chosen)
-    except HTTPException:
-        return []
-    return [{'provider_id': PROVIDER, 'provider_name': provider.get('name') or 'Soon', 'model': AGENT_VIDEO_MODEL,
-             'input_modes': ['text', 'first_frame'], 'duration': [4, 6, 8], 'resolutions': ['720p'],
-             'aspect_ratios': ['16:9', '9:16'], 'max_count': 1}]
+        provider = resolve_agent_video_provider(providers)
+    except HTTPException as exc:
+        # An ambiguous video route must not take the unrelated image catalog offline.
+        return {'video_error': exc.detail} if exc.status_code == 409 else {}
+    return {'video_models': [{
+        'provider_id': provider['id'], 'provider_name': provider.get('name') or 'Soon', 'model': AGENT_VIDEO_MODEL,
+        'input_modes': ['text', 'first_frame'], 'duration': [4, 6, 8], 'resolutions': ['720p'],
+        'aspect_ratios': ['16:9', '9:16'], 'max_count': 1,
+    }]}
 
 
 def _video_frame_assets(graph, target, frame):
@@ -158,7 +164,7 @@ def _video_frame_assets(graph, target, frame):
             raise agent_refs.invalid('Only one explicitly selected project first frame is supported')
 
 
-def _build_video_plan(caller, node_id, frame, key):
+def _build_video_plan(caller, node_id, frame, key, *, requested_provider=None):
     router = _router()
     store = _video_store()
     canvas = store.canvas(caller.project)
@@ -168,7 +174,10 @@ def _build_video_plan(caller, node_id, frame, key):
     if (not target or target.get('type') != NODE_TYPE_IMAGE
             or not isinstance(settings, dict) or settings.get('apiKind') != 'video'):
         raise agent_refs.invalid('Select a saved project video target')
-    if (settings.get('videoProvider') not in (None, '', PROVIDER)
+    provider = resolve_agent_video_provider(router._app_main.load_api_providers(read_only=True))
+    provider_id = provider['id']
+    if (requested_provider not in (None, provider_id)
+            or settings.get('videoProvider') not in (None, '', provider_id)
             or settings.get('videoModel') not in (None, '', AGENT_VIDEO_MODEL)):
         raise _video_route_unavailable()
     if any(settings.get(name) for name in ('videoMultimodal', 'videoTrustedAsset', 'videoReturnLastFrame',
@@ -184,8 +193,6 @@ def _build_video_plan(caller, node_id, frame, key):
     if frame:
         frame = agent_refs.validate_asset_id(frame)
         agent_refs.media_image(store, caller.project, frame, reference=True)
-    chosen = next((p for p in router._app_main.load_api_providers(read_only=True) if p.get('id') == PROVIDER), None)
-    provider = _catalog(chosen)
     aspect = settings.get('videoAspect') or '16:9'
     resolution = settings.get('videoResolution') or '720p'
     size = {'16:9': '1280x720', '9:16': '720x1280'}.get(aspect) if isinstance(aspect, str) else None
@@ -200,7 +207,7 @@ def _build_video_plan(caller, node_id, frame, key):
         raise agent_refs.invalid('Save a video prompt and supported video settings first')
     owner = {'actor': caller.actor, 'session': session_id}
     payload = router.AgentVideoAdmission(
-        provider_id=PROVIDER, model=AGENT_VIDEO_MODEL, routing_mode='manual', prompt=prompt,
+        provider_id=provider_id, model=AGENT_VIDEO_MODEL, routing_mode='manual', prompt=prompt,
         result_node_id=node_id, base_revision=canvas['revision'], idempotency_key=key,
         size=size, aspect_ratio=aspect, resolution=resolution.lower(), duration=seconds, seed=seed,
         generate_audio=settings.get('videoGenerateAudio') is True,
@@ -217,13 +224,13 @@ def _build_video_plan(caller, node_id, frame, key):
         if len(content) > 10 * 1024 * 1024:
             raise agent_refs.invalid('First frame is too large')
         first_frame = AgentVideoFirstFrame(refs[0]['adapter_url'], hashlib.sha256(content).hexdigest())
-    wire = router.agent_project_video_wire(snapshot, PROVIDER, AGENT_VIDEO_MODEL, refs)
+    wire = router.agent_project_video_wire(snapshot, provider_id, AGENT_VIDEO_MODEL, refs)
     token = router.PROJECT_MEDIA_ADAPTER_PROJECT.set(caller.project)
     try:
         approved = prepare_agent_video_plan(wire, provider, first_frame=first_frame)
     finally:
         router.PROJECT_MEDIA_ADAPTER_PROJECT.reset(token)
-    route = router._app_main.route_video_generation(snapshot, [provider], provider_id=PROVIDER, model=AGENT_VIDEO_MODEL,
+    route = router._app_main.route_video_generation(snapshot, [provider], provider_id=provider_id, model=AGENT_VIDEO_MODEL,
              adapter_incompatible_parameters=partial(router.project_video_adapter_incompatible_parameters, references=refs))
     latest = next((row for row in reversed(canvas.get('history') or [])
                    if isinstance(row, dict) and row.get('type') == 'online-video'
@@ -401,15 +408,17 @@ async def call_agent_video(tool, caller, args):
         if tool == 'video.preflight':
             args = agent_refs.require_object(args, 'video preflight', required=('node_id',),
                 optional=('provider_id', 'model', 'first_frame_asset_id'))
-            if args.get('provider_id', PROVIDER) != PROVIDER or args.get('model', AGENT_VIDEO_MODEL) != AGENT_VIDEO_MODEL:
+            if args.get('model', AGENT_VIDEO_MODEL) != AGENT_VIDEO_MODEL:
                 raise _video_route_unavailable()
+            requested_provider = (agent_refs.identifier(args['provider_id'], 'provider_id') if 'provider_id' in args else None)
             node_id = agent_refs.identifier(args['node_id'], 'node_id')
             frame = args.get('first_frame_asset_id')
             if 'first_frame_asset_id' in args:
                 frame = agent_refs.validate_asset_id(frame)
             origin = _video_origin(caller) if caller.hosted else None
             key = uuid.uuid4().hex
-            state = await asyncio.to_thread(_build_video_plan, caller, node_id, frame, key)
+            state = await asyncio.to_thread(_build_video_plan, caller, node_id, frame, key,
+                                            requested_provider=requested_provider)
             if state[0] is not store or state[1] != session_id:
                 raise _video_preflight_stale()
             _forget_expired()

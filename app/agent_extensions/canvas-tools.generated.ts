@@ -259,7 +259,7 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
     {
         name: "video.preflight",
         description: "只读预检已保存的 Agent 视频节点。仅 Soon × Veo 3.1、文生或一张明确选择的项目首帧；不提交任务或计费。",
-        parameters: Type.Object({ node_id: Type.String(), first_frame_asset_id: Type.Optional(Type.String()), provider_id: Type.Optional(Type.Union([Type.Literal("soon")])), model: Type.Optional(Type.Union([Type.Literal("openrouter/google/veo-3.1")])) }),
+        parameters: Type.Object({ node_id: Type.String(), first_frame_asset_id: Type.Optional(Type.String()), provider_id: Type.Optional(Type.String()), model: Type.Optional(Type.Union([Type.Literal("openrouter/google/veo-3.1")])) }),
     },
     {
         name: "video.generate",

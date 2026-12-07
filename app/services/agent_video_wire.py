@@ -17,10 +17,9 @@ from fastapi import HTTPException
 from PIL import Image, ImageOps
 
 import app.services as _svc
-from app.core import PROJECT_MEDIA_ADAPTER_SCHEME, CanvasVideoRequest, effective_protocol
+from app.core import PROJECT_MEDIA_ADAPTER_SCHEME, CanvasVideoRequest, provider_protocol
 
 
-AGENT_VIDEO_PROVIDER = 'soon'
 AGENT_VIDEO_MODEL = 'openrouter/google/veo-3.1'
 SOON_VIDEO_CHANNEL = 'openrouter'
 SOON_VIDEO_CHANNEL_HEADER = 'x-studio-channel-group'
@@ -81,18 +80,16 @@ def _unavailable(message: str, *, code: str = 'agent_video_adapter_unavailable')
 
 
 def agent_video_profile_available(provider: Mapping, model: str) -> bool:
-    provider_id = provider.get('id')
     configured_models = provider.get('video_models')
     capabilities = provider.get('video_model_capabilities')
     capability = capabilities.get(model) if isinstance(capabilities, Mapping) else None
     base = provider.get('base_url')
     return (
         model == AGENT_VIDEO_MODEL
-        and provider_id == AGENT_VIDEO_PROVIDER
         and provider.get('enabled', True) is True
         and isinstance(configured_models, (list, tuple)) and model in configured_models
         and isinstance(base, str) and base in _SOON_BASES
-        and effective_protocol(provider, model) == 'openai'
+        and provider_protocol(provider) == 'openai'
         and not provider.get('video_generation_endpoint')
         and not (isinstance(capability, Mapping) and 'adapter_schema' in capability)
         and not any(isinstance(overrides := provider.get(key), Mapping) and model in overrides
@@ -138,7 +135,7 @@ class _AgentVideoRoute:
 
 
 def _route(provider: Mapping, model: str) -> _AgentVideoRoute:
-    if not agent_video_profile_available(provider, model):
+    if not provider.get('id') or not agent_video_profile_available(provider, model):
         raise _unavailable('此平台或模型不符合 Agent 视频首发配置。')
     try:
         authorization = httpx.Headers(_svc._main('api_headers')(provider=provider, model=model)).get('Authorization', '')

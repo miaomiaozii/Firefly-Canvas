@@ -4383,8 +4383,17 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
     try:
         generated_items = await _find_agent_video_archive(project_id, task_id) if agent_owner else []
         # A committed local archive wins over retrying any provider query, even if the account has since changed.
-        provider = ({} if generated_items else
-                    await asyncio.to_thread(_app_main.get_api_provider_exact, provider_id))
+        if generated_items:
+            provider = {}
+        elif agent_owner:
+            from app.services.agent_video import resolve_agent_video_provider
+
+            configured = await asyncio.to_thread(_app_main.load_api_providers, read_only=True)
+            provider = resolve_agent_video_provider(configured)
+            if provider['id'] != provider_id:
+                raise ProjectStoreError('Agent 视频原平台已变更。')
+        else:
+            provider = await asyncio.to_thread(_app_main.get_api_provider_exact, provider_id)
         if not provider_task_id:
             raise ProjectStoreError('没有记录到服务商任务 ID，无法查询原任务')
         if not model:

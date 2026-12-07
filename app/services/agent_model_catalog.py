@@ -230,11 +230,7 @@ def list_agent_model_catalog() -> dict:
 
     # Image and video must use the same read-only provider snapshot.
     configured = _load_agent_model_catalog_providers(core._app_main())
-    result = {'models': list_agent_image_models(configured=configured)}
-    videos = model_catalog(configured)
-    if videos:
-        result['video_models'] = videos
-    return result
+    return {'models': list_agent_image_models(configured=configured), **model_catalog(configured)}
 
 
 def _agent_model_catalog_near_matches(pairs, provider_id: str, model: str) -> list[dict]:
