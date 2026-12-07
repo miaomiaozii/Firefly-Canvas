@@ -534,6 +534,8 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .thumb-item:hover { z-index:1; }
 .thumb-item.image-selected { z-index:2; }
 .thumb-item img { width:100%; height:100%; object-fit:cover; object-position:center; border-radius:0; background:var(--soft); display:block; }
+/* .has-outside-image-name 为了让文件名画在格子外面关掉了 overflow 裁切，直角图片会从圆角边框的四角露出来；图片自己按边框内径切圆角。 */
+.thumb-item > img, .thumb-item > video, .thumb-item > .media-thumb { border-radius:calc(var(--radius-image) - 1px); }
 .image-wrap { border-radius:var(--radius-image); transition:box-shadow .14s ease; }
 .image-wrap > img, .image-wrap > .media-video-card { border:1px solid var(--line); transition:border-color .12s ease; }
 .theme-dark .thumb-item { border-color:color-mix(in srgb, var(--muted) 30%, var(--transparent)); }
@@ -4943,7 +4945,8 @@ button.agent-tui-more:hover,
 .image-node .image-wrap.image-selected > .node-img,
 .image-node .image-wrap.image-selected > .media-video-card {
   border-color: var(--select);
-  box-shadow: 0 0 0 1px var(--select-halo), 0 0 0 3px var(--select);
+  /* 用户 2026-12-07 裁定：选中的小图只画一道 2px 琥珀边（边框加紧贴的 1px 外环），不要中间隔一道暗缝的双层框。 */
+  box-shadow: 0 0 0 1px var(--select);
 }
 /* #597 状态徽标：8px 状态色点 + 文案（JS 写 data-state-label，走 i18n）。
    #620：位置从节点左下外侧移到节点内部左上方（节点根相对 left:10px; top:70px，色点 left:18px; top:77px）。
@@ -4955,8 +4958,7 @@ button.agent-tui-more:hover,
 .image-node[data-state]::before,
 .image-node.node-running::before,
 .image-node.node-pending::before,
-.image-node:has(> .node-body > .generation-failed)::before,
-.image-node[data-selected-label]:not([data-state-label]).selected::before {
+.image-node:has(> .node-body > .generation-failed)::before {
   content: "";
   position: absolute;
   left: 18px;
@@ -4968,8 +4970,7 @@ button.agent-tui-more:hover,
   pointer-events: none;
   z-index: 9;
 }
-.image-node[data-state-label]::after,
-.image-node[data-selected-label]:not([data-state-label]).selected::after {
+.image-node[data-state-label]::after {
   content: attr(data-state-label);
   position: absolute;
   left: 10px;
@@ -4994,24 +4995,6 @@ button.agent-tui-more:hover,
 .image-node[data-state="regen"]::before { background: var(--page); }
 /* 主体已显示重新生成面板时 JS 不写 data-state-label，色点也一起去掉，只留节点外环。 */
 .image-node[data-state="regen"]:not([data-state-label])::before { content: none; }
-/* #620 选中态铭牌「已选中」：与状态药丸同盒显示（plan-final 3.5）。
-   选择变化只切 .selected 类、不触发整棵画布重绘，所以 data-selected-label 由 render() 写入，
-   是否显示由 .selected 决定（否则取消选中后会残留「已选中」）。
-   返工：render() 只给主体是图片/视频的节点写这个属性——其他节点在这个位置下面是正文、输入框、
-   按钮或状态栏，写上去就是遮挡；它们只靠选中外环。
-   只有选中时用 --select 色；状态与选中同时成立时两者都显示。 */
-.image-node[data-selected-label]:not([data-state-label]).selected::after {
-  content: attr(data-selected-label);
-  color: var(--select);
-  background: color-mix(in srgb, var(--select) 12%, var(--card));
-  border-color: color-mix(in srgb, var(--select) 28%, var(--line));
-}
-.image-node[data-selected-label]:not([data-state-label]).selected:not(.node-running):not(.node-pending):not(:has(> .node-body > .generation-failed))::before {
-  background: var(--select);
-}
-.image-node[data-state-label][data-selected-label].selected::after {
-  content: attr(data-state-label) " · " attr(data-selected-label);
-}
 /* #597 低缩放：有效字号 < 9px（12px × 0.75）时淡出文字，只留状态色点与环。 */
 .image-node .image-name-badge,
 .image-node .node-hint,
@@ -5019,8 +5002,7 @@ button.agent-tui-more:hover,
 .canvas-low-zoom .image-node .image-name-badge,
 .canvas-low-zoom .image-node .node-hint,
 .canvas-low-zoom .image-node .run-time-pill,
-.canvas-low-zoom .image-node[data-state-label]::after,
-.canvas-low-zoom .image-node[data-selected-label]::after { opacity: 0; }
+.canvas-low-zoom .image-node[data-state-label]::after { opacity: 0; }
 .canvas-low-zoom .image-node .node-title,
 .canvas-low-zoom .image-node .node-head-meta { visibility: hidden; }
 /* #597 连线：颜色/线宽/透明度改由 CSS 决定（JS 只输出类名）；状态类写在色调类之后，优先级相同故后者生效。 */
