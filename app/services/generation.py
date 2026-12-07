@@ -22,6 +22,11 @@ from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, cla
                                   retry_after_seconds, sensitive_provider_values)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
 from .agent_ops_async import run_blocking_to_completion
+from .agent_video_wire import (
+    AGENT_VIDEO_SUBMIT_URL, AgentVideoPlan, SOON_VIDEO_CHANNEL, SOON_VIDEO_CHANNEL_HEADER,
+    _open_agent_video_receipt, _prepare_agent_video_execution,
+    soon_video_status_url, soon_video_submit_url,
+)
 from .model_specs import load_specs
 from .providers import _AGENT_BATCH_QUOTA_AUTH, _soon_reference_edit_provider, _soon_url_auto_provider, load_upstream_direct
 from .upstream_http import create_upstream_async_client as _create_upstream_async_client, create_upstream_client as _create_upstream_client
@@ -3565,7 +3570,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
     await asyncio.to_thread(store.prewarm_project_cover, project_id, record['asset_id'])
     return {'asset_id': record['asset_id'], 'kind': 'image', 'name': record.get('name') or filename, 'natural_w': width, 'natural_h': height}
 
-async def archive_project_generated_video(project_id: str, video_data: Dict[str, Any], index: int, *, store_io=asyncio.to_thread) -> Dict[str, Any]:
+async def archive_project_generated_video(project_id: str, video_data: Dict[str, Any], index: int, *, store_io=asyncio.to_thread, source_locator=None) -> Dict[str, Any]:
     """Verify and atomically archive one online-video result as project media."""
     kind = str(video_data.get('type') or 'url')
     declared_mime = str(video_data.get('mime_type') or 'video/mp4')
@@ -3592,8 +3597,8 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
             _width, _height, verified_mime = validate_generated_video(local_path)
             suffix = mimetypes.guess_extension(verified_mime) or '.mp4'
             filename = f'generated-{index + 1}{suffix}'
-            record = await store_io(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': value})
-        elif value.startswith(('http://', 'https://')):
+            record = await store_io(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': source_locator or value})
+        elif not source_locator and value.startswith(('http://', 'https://')):
             descriptor, temporary_name = tempfile.mkstemp(prefix='firefly-generated-video-', suffix='.tmp')
             os.close(descriptor)
             temporary_path = Path(temporary_name)
@@ -4076,13 +4081,10 @@ async def generate_lingjing_openai_video(client, payload, provider, base_url, re
     local_urls = [await _svc._main('save_remote_video_to_output')(url) for url in urls]
     return {'videos': local_urls, 'task_id': task_id, 'raw': result}
 
-async def generate_soon_openrouter_video(client, payload, provider, base_url, requested_model):
-    """soon 的 openrouter/* 视频：POST /openrouter/v1/videos → 轮询 /openrouter/v1/videos/{id} → completed 后取结果。
+_SOON_PENDING = {'pending', 'in_progress', ''}
 
-    格式来自 soon 模型页 bundle（ModelDetailPage）与 OpenRouter 视频 API 文档；提交、查询、下载都要带同一渠道分组头。
-    """
-    root = f'{base_url}/openrouter/v1/videos'
-    headers = {**_svc._main('api_headers')(provider=provider), 'x-studio-channel-group': 'openrouter'}
+
+def _soon_video_body(payload, requested_model, references):
     # 请求体用 OpenRouter 自己的模型名（实测带 openrouter/ 前缀回 400 "does not exist"）。
     body = {'model': requested_model.split('/', 1)[1], 'prompt': str(payload.prompt or ''), 'duration': int(payload.duration), 'generate_audio': bool(payload.generate_audio)}
     if payload.aspect_ratio:
@@ -4092,12 +4094,10 @@ async def generate_soon_openrouter_video(client, payload, provider, base_url, re
     if payload.seed is not None:
         body['seed'] = payload.seed
     frame_images, input_references = [], []
-    for ref in payload.images or []:
-        url = _svc.reference_to_data_url({'url': getattr(ref, 'url', '')}, max_size=2048)
+    for url, role in references:
         if not url:
             continue
         item = {'type': 'image_url', 'image_url': {'url': url}}
-        role = str(getattr(ref, 'role', '') or '').strip()
         if role in {'first_frame', 'last_frame'}:
             frame_images.append({**item, 'frame_type': role})
         else:
@@ -4106,23 +4106,45 @@ async def generate_soon_openrouter_video(client, payload, provider, base_url, re
         body['frame_images'] = frame_images
     if input_references:
         body['input_references'] = input_references
-    response = await client.post(root, headers=headers, json=body)
+    return body
+
+
+async def _soon_video_submit(client, root, headers, body, *, strict=False):
+    options = {'follow_redirects': False} if strict else {}
+    return await client.post(root, headers=headers, json=body, **options)
+
+
+async def _soon_video_get_status(client, job_url, headers, *, strict=False):
+    options = {'follow_redirects': False} if strict else {}
+    response = await client.get(job_url, headers=headers, **options)
+    response.raise_for_status()
+    return response.json()
+
+
+async def generate_soon_openrouter_video(client, payload, provider, base_url, requested_model):
+    # 格式来自 soon 模型页 bundle（ModelDetailPage）与 OpenRouter 视频 API 文档；提交、查询、下载都要带同一渠道分组头。
+    root = soon_video_submit_url(base_url)
+    headers = {**_svc._main('api_headers')(provider=provider), SOON_VIDEO_CHANNEL_HEADER: SOON_VIDEO_CHANNEL}
+    references = ((
+        _svc.reference_to_data_url({'url': getattr(ref, 'url', '')}, max_size=2048),
+        str(getattr(ref, 'role', '') or '').strip(),
+    ) for ref in payload.images or [])
+    body = _soon_video_body(payload, requested_model, references)
+    response = await _soon_video_submit(client, root, headers, body)
     response.raise_for_status()
     raw = response.json()
     job_id = str(raw.get('id') or '').strip()
     if not job_id:
         raise HTTPException(status_code=502, detail=f'soon 视频接口没有返回任务 ID：{raw}')
-    job_url = f"{root}/{urllib.parse.quote(job_id, safe='')}"
+    job_url = soon_video_status_url(root, job_id)
     deadline = time.monotonic() + VIDEO_POLL_TIMEOUT
     delay = 5.0
-    while str(raw.get('status') or '').lower() in {'pending', 'in_progress', ''}:
+    while str(raw.get('status') or '').lower() in _SOON_PENDING:
         if time.monotonic() >= deadline:
             raise HTTPException(status_code=504, detail=f'soon 视频生成任务超时：{job_id}')
         await asyncio.sleep(delay)
         delay = min(delay * 1.35, 12)
-        poll = await client.get(job_url, headers=headers)
-        poll.raise_for_status()
-        raw = poll.json()
+        raw = await _soon_video_get_status(client, job_url, headers)
     if str(raw.get('status')).lower() != 'completed':
         raise HTTPException(status_code=502, detail=humanize_video_task_failure(raw.get('error') or f"任务状态 {raw.get('status')}"))
     # urls 是免 Key 的签名地址，可直接走通用下载；只有 unsigned_urls 时必须带 Key 和分组头从 /content 取。
@@ -4139,6 +4161,192 @@ async def generate_soon_openrouter_video(client, payload, provider, base_url, re
             handle.write(content.content)
         local_urls = [_svc.output_url_for(filename, 'output')]
     return {'videos': local_urls, 'task_id': job_id, 'raw': raw}
+
+
+_AGENT_SOON_PENDING = _SOON_PENDING | {'queued', 'submitted', 'accepted', 'processing', 'running'}
+_AGENT_SOON_REPORTED_ACCEPTANCE = (_AGENT_SOON_PENDING - {''}) | {'completed'}
+_AGENT_SOON_REJECTED_HTTP = {400, 401, 403, 404, 405, 413, 415, 422, 429}
+_AGENT_SOON_TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504}
+
+
+def _agent_soon_status(raw):
+    status = raw.get('status')
+    return status.strip().lower() if isinstance(status, str) else ''
+
+
+def _agent_soon_failure(status):
+    return status.upper() in VIDEO_TASK_FAILURE_STATUSES
+
+
+def _agent_soon_acceptance_evidence(raw):
+    return any((
+        item.get('urls') or item.get('unsigned_urls') or item.get('polling_url')
+        or any(item.get(key) for key in ('id', 'task_id', 'taskId', 'submit_id', 'video_id', 'videoId'))
+        or _agent_soon_status(item) in _AGENT_SOON_REPORTED_ACCEPTANCE
+        or str(item.get('task_status') or '').strip().lower() in _AGENT_SOON_REPORTED_ACCEPTANCE
+    ) for item in _video_reply_envelopes(raw)) or bool(video_output_urls(raw))
+
+
+async def _poll_agent_soon_video(client, route, task_id, raw=None, *, single_round=False):
+    job_url = route.task_url(task_id)
+    headers = route.headers
+    delay = 5.0 if raw is not None else 0.0
+    budget = asyncio.timeout(VIDEO_POLL_TIMEOUT)
+    try:
+        async with budget:
+            while True:
+                if isinstance(raw, dict):
+                    status = _agent_soon_status(raw)
+                    observed_id = raw.get('id', task_id)
+                    if observed_id != task_id:
+                        raise VideoPollUnknown('视频查询回执与原任务不匹配。')
+                    if status == 'completed':
+                        return raw
+                    if _agent_soon_failure(status):
+                        raise VideoTaskFailed(status_code=502, detail='Soon 明确报告视频任务失败。')
+                    if status not in _AGENT_SOON_PENDING:
+                        raise VideoPollUnknown('Soon 视频任务状态无法核验。')
+                if delay:
+                    await asyncio.sleep(delay)
+                try:
+                    raw = await _soon_video_get_status(client, job_url, headers, strict=True)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in _AGENT_SOON_TRANSIENT_HTTP:
+                        raise VideoPollUnknown('Soon 拒绝了原视频任务查询。') from None
+                    raw = None
+                except (httpx.RequestError, ValueError):
+                    raw = None
+                except Exception:
+                    raise VideoPollUnknown('无法安全查询原 Soon 视频任务。') from None
+                if single_round and (not isinstance(raw, dict) or _agent_soon_status(raw) in _AGENT_SOON_PENDING):
+                    raise VideoPollUnknown('本次查询未取回视频。')
+                delay = min(max(delay * 1.35, 5.0), 12.0)
+    except TimeoutError:
+        if not budget.expired():
+            raise
+    raise VideoPollUnknown('查询 Soon 视频任务超时。', status_code=504)
+
+
+async def _save_agent_soon_video(client, url, *, headers, params=None):
+    # Only verified video bytes become a local result; never return a signed/provider URL.
+    output_dir = Path(_svc.output_path_for('', 'output'))
+    fd, name = tempfile.mkstemp(prefix='.agent-video-', suffix='.tmp', dir=output_dir)
+    path = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            total = 0
+            limit = _svc._main('PROJECT_GENERATED_VIDEO_MAX_BYTES')
+            async with asyncio.timeout(VIDEO_POLL_TIMEOUT):
+                async with client.stream('GET', url, params=params,
+                                         headers={**headers, 'Accept-Encoding': 'identity'}, follow_redirects=False) as response:
+                    response.raise_for_status()
+                    if (response.status_code != 200 or response.headers.get('content-encoding', 'identity').lower() != 'identity'):
+                        raise ValueError
+                    async for chunk in response.aiter_bytes(1024 * 1024):
+                        total += len(chunk)
+                        if total > limit:
+                            raise ValueError
+                        handle.write(chunk)
+        _width, _height, mime_type = validate_generated_video(path)
+        suffix = {'video/mp4': '.mp4', 'video/webm': '.webm', 'video/x-msvideo': '.avi'}[mime_type]
+        filename = f'video_{uuid.uuid4().hex}{suffix}'
+        local_url = _svc.output_url_for(filename, 'output')
+        path.replace(output_dir / filename)
+        return local_url
+    finally:
+        path.unlink(missing_ok=True)
+
+
+async def _agent_soon_result(client, route, task_id, raw=None, *, single_round=False):
+    raw = await _poll_agent_soon_video(client, route, task_id, raw, single_round=single_round)
+    try:
+        signed = [] if raw.get('urls') is None else raw['urls']
+        unsigned = [] if raw.get('unsigned_urls') is None else raw['unsigned_urls']
+        if not isinstance(signed, list) or not isinstance(unsigned, list) or len(signed) > 1 or len(unsigned) > 1:
+            raise ValueError
+        # Ignore all response URLs. Only this account-, channel-, and receipt-bound content path can deliver bytes.
+        local_url = await _save_agent_soon_video(client, f'{route.task_url(task_id)}/content',
+                                                 headers=route.headers, params={'index': 0})
+    except Exception:
+        raise VideoPollUnknown('无法安全下载原 Soon 视频任务的唯一结果。') from None
+    return {'videos': [local_url], 'task_id': task_id}
+
+
+def _agent_video_not_sent(status_code, code, message):
+    error = HTTPException(status_code=status_code, detail={'code': code, 'message': message})
+    error.definitely_not_sent = True
+    return error
+
+
+async def _execute_agent_soon_video(payload, provider, plan: AgentVideoPlan, on_provider_task, before_submit):
+    if not callable(before_submit):
+        raise _agent_video_not_sent(400, 'agent_video_dispatch_required', 'Agent 视频必须先取得持久提交许可。')
+    if not callable(on_provider_task):
+        raise _agent_video_not_sent(400, 'agent_video_receipt_required', 'Agent 视频必须能持久化原任务回执。')
+    try:
+        current, route, frame_url = await asyncio.to_thread(_prepare_agent_video_execution, payload, provider, plan)
+    except HTTPException as exc:
+        exc.definitely_not_sent = True
+        raise
+    references = ((frame_url, 'first_frame'),) if frame_url else ()
+    body = _soon_video_body(current, current.model, references)
+    async with _create_upstream_async_client(AGENT_VIDEO_SUBMIT_URL, direct=load_upstream_direct(),
+                                            timeout=VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+        try:
+            permitted = await before_submit()
+        except HTTPException as exc:
+            exc.definitely_not_sent = True
+            raise
+        except Exception:
+            permitted = False
+        if permitted is not True:
+            raise _agent_video_not_sent(409, 'agent_video_dispatch_refused', '未取得 Agent 视频持久提交许可。')
+        # This is the only Agent submit call; no redirect, transport retry or alternate route.
+        try:
+            response = await _soon_video_submit(client, AGENT_VIDEO_SUBMIT_URL, route.headers, body, strict=True)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise _agent_video_not_sent(502, 'agent_video_not_sent', '未建立到 Soon 的提交连接；没有自动重新提交。') from None
+        except Exception:
+            raise VideoPollUnknown('Soon 视频提交连接异常。') from None
+        malformed = False
+        try:
+            raw = response.json()
+        except ValueError:
+            raw = None
+            malformed = response.content.lstrip().startswith((b'{', b'['))
+        except Exception:
+            raise VideoPollUnknown('Soon 的视频提交回应无法安全解析。') from None
+        task_id = raw.get('id') if isinstance(raw, dict) else None
+        status = _agent_soon_status(raw) if isinstance(raw, dict) else ''
+        try:
+            accepted = _agent_soon_acceptance_evidence(raw)
+        except Exception:
+            raise VideoPollUnknown('Soon 的视频提交回应无法安全核验。') from None
+        if not route.valid_task_id(task_id) or (not response.is_success and status not in _AGENT_SOON_REPORTED_ACCEPTANCE):
+            if not accepted and not malformed and (
+                    response.status_code in _AGENT_SOON_REJECTED_HTTP or (response.is_success and _agent_soon_failure(status))):
+                raise HTTPException(status_code=response.status_code if not response.is_success else 502, detail={
+                    'code': 'agent_video_submit_rejected', 'message': 'Soon 明确拒绝了视频提交；没有自动重新提交。',
+                })
+            raise VideoPollUnknown('Soon 未返回可核验的原视频任务回执。')
+        try:
+            persisted = await on_provider_task(route.receipt(task_id))
+        except Exception:
+            persisted = False
+        if persisted is not True:
+            raise VideoPollUnknown('原 Soon 视频回执未能持久化，未开始查询或下载。')
+        if not response.is_success:
+            raise VideoPollUnknown('Soon 返回了相互矛盾的提交状态，未开始查询。')
+        return await _agent_soon_result(client, route, task_id, raw)
+
+
+async def recover_agent_video(provider: Mapping[str, Any], receipt: Mapping[str, Any], model: str, *, single_round=False):
+    """Read the original Agent video via exact GETs, never a new generation request."""
+    route, task_id = await asyncio.to_thread(_open_agent_video_receipt, provider, receipt, model)
+    async with _create_upstream_async_client(route.task_url(task_id), direct=load_upstream_direct(),
+                                            timeout=VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+        return await _agent_soon_result(client, route, task_id, single_round=single_round)
+
 
 async def generate_yuli_openai_video(client, payload, provider, base_url, requested_model):
     """玉玉API veo3.1 走 OpenAI multipart 格式 /v1/videos，支持 seconds 时长控制。"""
@@ -4576,7 +4784,15 @@ def _video_submit_reason(response, raw, envelopes, sensitive):
     return redact_failure_detail(reason, sensitive=sensitive)
 
 
-async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[str, Any], on_provider_task=None):
+_BROWSER_VIDEO = object()
+
+
+async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[str, Any], on_provider_task=None,
+                               *, agent_video_plan=_BROWSER_VIDEO, before_submit=None):
+    if agent_video_plan is not _BROWSER_VIDEO:
+        return await _execute_agent_soon_video(payload, provider, agent_video_plan, on_provider_task, before_submit)
+    if before_submit is not None:
+        raise _agent_video_not_sent(400, 'agent_video_dispatch_without_plan', 'Agent 视频提交许可不能用于浏览器分支。')
     incompatible = video_adapter_incompatible_parameters(payload, provider)
     if incompatible:
         message = str(provider.get('name') or provider['id']) + ' 不支持请求的参数'

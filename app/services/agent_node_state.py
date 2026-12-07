@@ -196,8 +196,23 @@ def count_projected_group_images(group: dict) -> int:
     return sum(1 for _ in _project_group_image_occurrences(group))
 
 
+def project_agent_video_node(node: dict) -> dict:
+    tasks = node.get('pendingTasks')
+    if not isinstance(tasks, list):
+        return node
+    public = [
+        {key: value for key, value in task.items() if key not in {'provider_task', 'requestPayload', 'video_submission_state'}}
+        if isinstance(task, dict) and task.get('kind') == 'video'
+        and isinstance(task.get('requestPayload'), dict) and task['requestPayload'].get('agent_video_owner')
+        else task
+        for task in tasks
+    ]
+    return {**node, 'pendingTasks': public}
+
+
 def project_group_node_detail(node: dict) -> dict:
     """Disclose only asset IDs from group images without adding an absent field (#558)."""
+    node = project_agent_video_node(node)
     if node.get("type") != NODE_TYPE_GROUP or "images" not in node:
         return node
     return {**node, "images": [

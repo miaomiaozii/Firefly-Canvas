@@ -15,6 +15,7 @@ MCP_URL = "http://127.0.0.1:3198/api/mcp?project=p&node=n"
 PI_TOOLS = {
     "canvas.*", "generate.*", "media.*", "viewport.*", "agent.*",
     "plan.*", "ops.*", "chat.*", "read", "write", "edit",
+    "video.preflight", "video.generate", "video.status", "video.cancel",
 }
 
 

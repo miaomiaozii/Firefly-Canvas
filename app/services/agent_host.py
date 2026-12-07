@@ -566,7 +566,8 @@ AUTONOMY_SYSTEM_PROMPT_SUFFIXES = {
 # Node/edge exceptions require journal ownership; caller-provided labels are not authority.
 # Batch prompt approval remains mandatory even in autonomous mode (#398).
 SAFETY_FLOOR_TOOLS = frozenset({"canvas.delete_node", "canvas.disconnect", "canvas.delete_edge", "media.delete",
-                               "canvas.batch_prompt_edit", "canvas.batch_edit", "media.export"})
+                               "canvas.batch_prompt_edit", "canvas.batch_edit", "media.export",
+                               "video.generate", "video.quota.reset"})
 
 
 # The full status vocabulary for AgentSession.status (stable, ordered).

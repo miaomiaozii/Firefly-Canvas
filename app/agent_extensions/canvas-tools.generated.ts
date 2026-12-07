@@ -257,6 +257,26 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         parameters: Type.Object({ task_id: Type.String(), timeout_seconds: Type.Optional(Type.Number({description: "1..600，默认 120", minimum: 1, maximum: 600})) }),
     },
     {
+        name: "video.preflight",
+        description: "只读预检已保存的 Agent 视频节点。仅 Soon × Veo 3.1、文生或一张明确选择的项目首帧；不提交任务或计费。",
+        parameters: Type.Object({ node_id: Type.String(), first_frame_asset_id: Type.Optional(Type.String()), provider_id: Type.Optional(Type.Union([Type.Literal("soon")])), model: Type.Optional(Type.Union([Type.Literal("openrouter/google/veo-3.1")])) }),
+    },
+    {
+        name: "video.generate",
+        description: "对原视频预检请求人工批准；所有自主档均须批准。一旦批准由原任务续跑，同键勿重发。",
+        parameters: Type.Object({ preflight_id: Type.String() }),
+    },
+    {
+        name: "video.status",
+        description: "查询同一 Agent 会话的原视频任务；recover=true 只取回原收据，不提交新任务。",
+        parameters: Type.Object({ task_id: Type.String(), recover: Type.Optional(Type.Boolean()) }),
+    },
+    {
+        name: "video.cancel",
+        description: "仅停止本地等待，不向服务商发送取消；已经提交的任务可能仍在生成并计费。",
+        parameters: Type.Object({ task_id: Type.String() }),
+    },
+    {
         name: "media.upload",
         description: "单独导入项目媒体：file_path 为服务器本机路径；或使用 attachment_id 将已发送的会话图片在浏览器批准后明确归档。仅传其中一项。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ file_path: Type.Optional(Type.String()), attachment_id: Type.Optional(Type.String({description: "已发送到当前 Agent 会话的附件 ID，不是文件路径或 asset_id", minLength: 32, maxLength: 32})) }),

@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
 from app.core import ensure_agent_same_origin, ensure_same_origin_request, origin_from_url
+from starlette.responses import JSONResponse
+
 from app.constants import NODE_TYPE_AGENT
 from app.services.agent_host import (
     agent_host_manager, InvalidEventsCursor, StaleEventsCursor, CorruptEventsLog,
@@ -684,6 +686,24 @@ async def mutate_agent_batch_preview(project_id: str, node_id: str, batch_id: st
     return await human_mutate(project_id, node_id, batch_id, body, request.url.path.rsplit('/', 1)[-1])
 
 
+def _require_human_video_request(request: Request, project_id: str):
+    _require_human_batch_request(request, project_id)
+    # Local sidecars may call ordinary tools without browser context; never give them a decision token.
+    if (request.headers.get('sec-fetch-site') != 'same-origin'
+            or request.headers.get('sec-fetch-mode') != 'same-origin'
+            or request.headers.get('sec-fetch-dest') != 'empty'):
+        raise agent_error(403, 'CONFIRM_BROWSER_REQUIRED', '请在当前应用页面确认视频操作。')
+
+
+@router.get("/{node_id}/confirm/{confirm_id}/token")
+async def get_agent_video_decision_token(project_id: str, node_id: str, confirm_id: str, request: Request):
+    from app.services.agent_video import human_token
+
+    _require_human_video_request(request, project_id)
+    return JSONResponse({'decision_token': human_token(project_id, node_id, confirm_id)},
+                        headers={'Cache-Control': 'no-store'})
+
+
 @router.post("/{node_id}/confirm")
 async def post_agent_node_confirm(
     project_id: str,
@@ -699,8 +719,15 @@ async def post_agent_node_confirm(
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        raise agent_error(400, 'INVALID_ARGUMENT', 'Expected a JSON object')
     confirm_id = str(body.get("confirm_id", ""))
     approved = body.get("approved", False)
+    if confirm_id.startswith('video-confirm-'):
+        from app.services.agent_video import human_decide
+
+        _require_human_video_request(request, project_id)
+        return await human_decide(project_id, node_id, body)
     if type(approved) is not bool:
         raise agent_error(400, 'INVALID_ARGUMENT', 'approved must be a boolean')
 
@@ -915,6 +942,10 @@ async def agent_event_stream(
             elif cmd_type == "confirm":
                 from app.services.agent_batch import HUMAN_RETRY_PREFIX, websocket_confirm
                 confirm_id = command.get("confirm_id", "")
+                if isinstance(confirm_id, str) and confirm_id.startswith('video-confirm-'):
+                    error = agent_error(403, 'CONFIRM_BROWSER_REQUIRED', '请在当前应用页面确认视频操作。')
+                    await websocket.send_json({'type': 'error', 'status': 403, **translate_detail(403, error.detail)})
+                    continue
                 if (isinstance(confirm_id, str) and confirm_id.startswith(('batch-confirm-', HUMAN_RETRY_PREFIX))
                         or any(key in command for key in ('approved_item_ids', 'snapshot_sha256', 'decision_token'))):
                     try:

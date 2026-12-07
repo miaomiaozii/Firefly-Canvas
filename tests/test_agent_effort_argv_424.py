@@ -40,7 +40,7 @@ def _pi_prefix(session_dir):
     return [
         PI_CLI, "--mode", "rpc", "--no-extensions", "-e", TOOLS_PATH,
         # 原生 --tools 也过滤扩展；#445 只允许共享业务命名空间和受限文件工具。
-        "--no-builtin-tools", "--tools", "canvas.*,generate.*,media.*,viewport.*,agent.*,plan.*,ops.*,chat.*,read,write,edit",
+        "--no-builtin-tools", "--tools", "canvas.*,generate.*,media.*,viewport.*,agent.*,plan.*,ops.*,chat.*,video.preflight,video.generate,video.status,video.cancel,read,write,edit",
         "--session-dir", session_dir, "--name", "firefly-agent-node-123",
     ]
 

@@ -83,7 +83,7 @@ from app.routers.api_agent_tools import (
     view_media_core,
     wait_for_task_core,
 )
-from app.services import agent_batch, agent_plan
+from app.services import agent_batch, agent_plan, agent_video
 from app.services.agent_node_state import ownership_fields
 from app.services.agent_ops_context import agent_ops_scope
 from app.services.canvas_view import VIEW_SLOW_TIMEOUT_S
@@ -732,6 +732,7 @@ for _name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.duplicate', '
 
 TOOL_IMPLS.update({name: partial(plan_core, tool=name) for name in PLAN_TOOLS})
 TOOL_IMPLS.update({name: partial(agent_batch.call, name) for name in agent_batch.TOOLS})
+TOOL_IMPLS.update({name: partial(agent_video.call_agent_video, name) for name in agent_video.TOOLS})
 
 
 # ---------------------------------------------------------------------------
@@ -783,7 +784,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         params = {}
     name = str(params.get("name") or "")
     args = params.get("arguments", params.get("args", {}))
-    if name not in LAYOUT_TOOLS | PLAN_TOOLS | agent_batch.TOOLS | _NEW_READ_TOOLS | {"agent.present", "canvas.batch_prompt_edit", "chat.history", "chat.search", "viewport.focus", "viewport.zoom", "viewport.state"} and not isinstance(args, dict):
+    if name not in LAYOUT_TOOLS | PLAN_TOOLS | agent_batch.TOOLS | set(agent_video.TOOLS) | _NEW_READ_TOOLS | {"agent.present", "canvas.batch_prompt_edit", "chat.history", "chat.search", "viewport.focus", "viewport.zoom", "viewport.state"} and not isinstance(args, dict):
         args = params.get("args")
         if not isinstance(args, dict):
             args = {}
@@ -807,6 +808,20 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
     try:
         if (name in _NEW_READ_TOOLS or name in ('chat.history', 'chat.search', 'viewport.focus', 'viewport.zoom', 'viewport.state')) and not isinstance(args, dict):
             raise agent_error(400, 'INVALID_ARGUMENT', 'Tool arguments must be a JSON object')
+        if name in agent_video.TOOLS:
+            actor = str(request.query_params.get('node') or '')
+            if (not explicit_project or not actor or caller not in (None, 'hosted', 'external')
+                    or request.query_params.get('turn_id') is not None):
+                raise agent_error(400, 'INVALID_ARGUMENT', 'Video tools require an explicit project and Agent binding')
+            if request.headers.getlist('X-Agent-Project') not in ([], [explicit_project]):
+                raise agent_error(403, 'PROJECT_MISMATCH', 'X-Agent-Project does not match the requested project')
+            if caller == 'hosted':
+                binding = agent_video.Caller(explicit_project, actor, hosted=True)
+            else:
+                carrier = agent_batch.external_caller(explicit_project, actor, request.headers.get(SESSION_HEADER))
+                binding = agent_video.Caller(explicit_project, actor, mcp_session=carrier.client)
+            result = await TOOL_IMPLS[name](binding, args)
+            return _rpc_response(200, msg_id, sid, result={'content': _tool_result_content_blocks(result), 'isError': False})
         writes = name in WRITE_TOOLS
         if name == "canvas.batch_prompt_edit":
             from app.services.agent_batch_prompt import parse

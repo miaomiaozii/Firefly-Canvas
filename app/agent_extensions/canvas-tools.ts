@@ -346,6 +346,18 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
     "generate.retry": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/generate/retry${gateQuery()}`, "POST", params)),
 
+    "video.preflight": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/video/preflight${gateQuery()}`, "POST", params), true),
+
+    "video.generate": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/video/generate${gateQuery()}`, "POST", params), true),
+
+    "video.status": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/video/status${gateQuery()}`, "POST", params), true),
+
+    "video.cancel": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/video/cancel${gateQuery()}`, "POST", params), true),
+
     "generate.preflight": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/generate/preflight${gateQuery()}`, "POST", params), true),
 

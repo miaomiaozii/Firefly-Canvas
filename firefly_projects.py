@@ -987,10 +987,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if not isinstance(tasks, list):
                 continue
             kept = [task for task in tasks if not (
-                isinstance(task, dict) and isinstance(task.get("provider_task"), dict)
-                and (task["provider_task"].get("kind") == "image-poll-v1"
-                     and (terminal_ids is None or str(task.get("taskId") or "") in terminal_ids)
-                     or task["provider_task"].get("kind") == "video-poll-v1" and terminal_ids is None)
+                isinstance(task, dict) and (
+                    terminal_ids is None and task.get("kind") == "video"
+                    and isinstance(task.get("requestPayload"), dict) and task["requestPayload"].get("agent_video_owner")
+                    or isinstance(task.get("provider_task"), dict)
+                    and (task["provider_task"].get("kind") == "image-poll-v1"
+                         and (terminal_ids is None or str(task.get("taskId") or "") in terminal_ids)
+                         or task["provider_task"].get("kind") == "video-poll-v1" and terminal_ids is None)
+                )
             )]
             if len(kept) == len(tasks):
                 continue
@@ -1009,9 +1013,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 continue
             if record.get("type") == "online-image":
                 record.pop("image_poll", None)
-            if record.get("type") == "online-video" and record.pop("video_poll", None):
-                record.pop("bound_video_poll", None)
-                record.pop("can_recover", None)
+            if record.get("type") == "online-video":
+                record.pop("agent_video_owner", None)
+                if record.pop("video_poll", None):
+                    record.pop("bound_video_poll", None)
+                    record.pop("can_recover", None)
 
     def export_fly_to(self, project_id: str, target: Path | str) -> Dict[str, Any]:
         def encode_metadata(path: str, payload: Dict[str, Any]) -> bytes:
@@ -3937,6 +3943,27 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         self.flush(project_id)
                         return True
             return False
+
+    def claim_agent_video_dispatch(self, project_id, task_id, claim, *args, expected_store, expected_revision, **kwargs):
+        if self is not expected_store:
+            return None
+        with self._lock:
+            canvas = self._project_canvas_for_persistence(self.open_project(project_id)["canvas"])
+            # The just-verified approval may not survive another canvas edit before the claim.
+            if canvas["revision"] != expected_revision:
+                return None
+            for node in canvas.get("nodes") or []:
+                for entry in node.get("pendingTasks") or []:
+                    if (isinstance(entry, dict) and entry.get("taskId") == task_id and entry.get("kind") == "video"
+                            and entry.get("video_submission_state") == "registered"
+                            and (entry.get("requestPayload") or {}).get("agent_video_owner")):
+                        # Arm the reservation before the ledger claim. The claim is the paid boundary;
+                        # the Store lock orders it against cancellation, even if the process dies here.
+                        entry["video_submission_state"] = "agent_dispatch_armed"
+                        self._canvases[project_id] = canvas
+                        self.flush(project_id)
+                        return claim(*args, **kwargs)
+            return None
 
     def checkpoint_recovered_video_batch(
         self, project_id: str, task_id: str, history_id: str, batch: Dict[str, Any],

@@ -25,12 +25,13 @@ class PiAdapter(HostAdapter):
 
         # Pi 1.5.1 的 --tools 也过滤扩展注册；只列业务命名空间和受限文件工具，
         # 保留 --no-builtin-tools，不能把同名裸内置工具或进程工具开放给模型（#445）。
+        # 视频只列已审查的工具；不能用命名空间通配符开放未来的付费操作（#572）。
         args = [
             "--mode", "rpc",
             "--no-extensions",
             "-e", params.tools_path,
             "--no-builtin-tools",
-            "--tools", "canvas.*,generate.*,media.*,viewport.*,agent.*,plan.*,ops.*,chat.*,read,write,edit",
+            "--tools", "canvas.*,generate.*,media.*,viewport.*,agent.*,plan.*,ops.*,chat.*,video.preflight,video.generate,video.status,video.cancel,read,write,edit",
             "--session-dir", params.session_dir,
             "--name", f"firefly-agent-{params.node_id[:8]}",
         ]

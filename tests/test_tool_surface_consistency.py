@@ -602,6 +602,20 @@ class DualPathEquivalenceTests(unittest.TestCase):
                                  f"{name}: 两路画布终态不一致")
             return run
 
+        def video_scope_pair(name, args):
+            def run():
+                client, store, pid_a, pid_b = self._fixture()
+                before = [store.canvas(pid) for pid in (pid_a, pid_b)]
+                tool = f"video.{name}"
+                a = self._mcp_call(client, pid_a, tool, args)
+                b = self._rest(client, "POST", f"/api/projects/{pid_b}/video/{name}",
+                               {**args, "agent_node_id": self.ACTOR}, {"X-Agent-Project": pid_b})
+                self._assert_pair(a, b, tool)
+                self.assertFalse(a["ok"], a)
+                self.assertEqual(a["error"]["code"], "AGENT_SESSION_REQUIRED")
+                self.assertEqual([store.canvas(pid) for pid in (pid_a, pid_b)], before)
+            return run
+
         def media_ref_validation(name, args, expected_code):
             def run():
                 client, store, pid_a, pid_b = self._fixture()
@@ -884,6 +898,10 @@ class DualPathEquivalenceTests(unittest.TestCase):
             **{f"generate.{name}": pair(f"generate.{name}", {}, "POST",
                                           f"/generate/{name}?agent_node_id={self.ACTOR}", {})
                for name in ("preflight", "request_batch", "batch_status", "stop_batch")},
+            "video.preflight": video_scope_pair("preflight", {"node_id": "image-1"}),
+            "video.generate": video_scope_pair("generate", {"preflight_id": "video-test"}),
+            "video.status": video_scope_pair("status", {"task_id": "video-test"}),
+            "video.cancel": video_scope_pair("cancel", {"task_id": "video-test"}),
             "media.upload": tmp_upload_run,
             "media.list": pair("media.list", {}, "GET", "/media/list"),
             "media.star": pair("media.star", {"items": []}, "POST", "/media/star", {"items": []},

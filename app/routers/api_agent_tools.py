@@ -50,6 +50,7 @@ from firefly_projects import ProjectNotFound, ProjectStoreError, InvalidMutation
 router = APIRouter(prefix="/api/projects/{project_id}/canvas", tags=["agent-tools"], dependencies=[Depends(ensure_agent_same_origin)])
 
 generate_router = APIRouter(prefix="/api/projects/{project_id}/generate", tags=["agent-generate"], dependencies=[Depends(ensure_agent_same_origin)])
+video_router = APIRouter(prefix="/api/projects/{project_id}/video", tags=["agent-video"], dependencies=[Depends(ensure_agent_same_origin)])
 
 media_router = APIRouter(prefix="/api/projects/{project_id}/media", tags=["agent-media"], dependencies=[Depends(ensure_agent_same_origin)])
 
@@ -608,12 +609,12 @@ async def list_nodes_core(project_id: str, group_id=None, fields=None, created_b
 
 
 async def agent_models_read_core(project_id: str, args: dict) -> dict:
-    from app.services.agent_model_catalog import list_agent_image_models
+    from app.services.agent_model_catalog import list_agent_model_catalog
 
     if args:
         raise agent_error(400, 'INVALID_ARGUMENT', 'models.list accepts no arguments')
     await asyncio.to_thread(_read_agent_project_snapshot, project_id)
-    return {'models': await asyncio.to_thread(list_agent_image_models)}
+    return await asyncio.to_thread(list_agent_model_catalog)
 
 
 async def agent_prompts_read_core(project_id: str, args: dict) -> dict:
@@ -1706,6 +1707,35 @@ async def generation_batch_tool(project_id: str, request: Request):
         raise agent_refs.invalid('Expected a JSON object') from exc
     tool = 'generate.' + request.url.path.rsplit('/', 1)[1]
     return await agent_batch.call(tool, agent_batch.Caller(project_id, actor), args)
+
+
+@video_router.post('/preflight', dependencies=_AGENT_WRITE)
+@video_router.post('/generate', dependencies=_AGENT_WRITE)
+@video_router.post('/status', dependencies=_AGENT_WRITE)
+@video_router.post('/cancel', dependencies=_AGENT_WRITE)
+async def agent_video_tool(project_id: str, request: Request):
+    from app.services import agent_video
+
+    if request.headers.getlist('X-Agent-Project') != [project_id]:
+        raise agent_error(403, 'PROJECT_MISMATCH', 'Agent context does not match the project')
+    try:
+        args = await request.json()
+    except ValueError:
+        raise agent_refs.invalid('Expected a JSON object') from None
+    if not isinstance(args, dict) or request.query_params.keys() - {'agent_node_id'}:
+        raise agent_refs.invalid('Expected video arguments and an existing Agent node')
+    args = dict(args)
+    actors = request.query_params.getlist('agent_node_id')
+    if len(actors) > 1:
+        raise agent_refs.invalid('Provide Agent identity only once')
+    actor = actors[0] if actors else None
+    if 'agent_node_id' in args:
+        if actor is not None:
+            raise agent_refs.invalid('Provide Agent identity only once')
+        actor = args.pop('agent_node_id')
+    actor = agent_refs.identifier(actor, 'agent_node_id')
+    tool = 'video.' + request.url.path.rsplit('/', 1)[1]
+    return await agent_video.call_agent_video(tool, agent_video.Caller(project_id, actor, hosted=True), args)
 
 
 def _paid_rest_actor(request):

@@ -172,6 +172,12 @@ post('canvas.edit_erase', '/canvas/edit_erase', { node_id: NODE, rect: RECT, pro
 post('generate.trigger', '/generate/trigger', { node_id: NODE });
 post('generate.retry', '/generate/retry', { task_id: TASK, model: 'fixture-model', use_snapshot: false }, ACTOR_QUERY, 'retry by task');
 post('generate.retry', '/generate/retry', { node_id: NODE }, ACTOR_QUERY, 'retry by node');
+post('video.preflight', '/video/preflight', {
+    node_id: NODE, first_frame_asset_id: ASSET, provider_id: 'soon', model: 'openrouter/google/veo-3.1',
+}, ACTOR_QUERY, 'approved-plan inputs');
+post('video.generate', '/video/generate', { preflight_id: 'a'.repeat(32) }, ACTOR_QUERY, 'original plan selector');
+post('video.status', '/video/status', { task_id: TASK, recover: true }, ACTOR_QUERY, 'explicit original receipt lookup');
+post('video.cancel', '/video/cancel', { task_id: TASK }, ACTOR_QUERY, 'local stop');
 post('generate.preflight', '/generate/preflight', { group_id: GROUP }, ACTOR_QUERY, 'group scope');
 post('generate.preflight', '/generate/preflight', { node_ids: [NODE, PEER] }, ACTOR_QUERY, 'node scope');
 post('generate.request_batch', '/generate/request_batch', { preflight_id: 'preflight-555', fallback_models: ['fixture-model'], max_retries: 0 });

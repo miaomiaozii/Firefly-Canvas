@@ -1440,6 +1440,7 @@ app.include_router(_r_api_codex.router)
 from app.routers import api_agent_tools as _r_api_agent_tools
 app.include_router(_r_api_agent_tools.router)
 app.include_router(_r_api_agent_tools.generate_router)
+app.include_router(_r_api_agent_tools.video_router)
 app.include_router(_r_api_agent_tools.media_router)
 app.include_router(_r_api_agent_tools.viewport_router)
 app.include_router(_r_api_agent_tools.confirm_router)

@@ -122,13 +122,18 @@ def _agent_model_catalog_public_label(value: str, private: set[str]) -> bool:
     return not any(folded == secret or (len(secret) >= 8 and secret in folded) for secret in private)
 
 
-def _agent_model_catalog_eligible_pairs():
-    main = core._app_main()
+def _load_agent_model_catalog_providers(main):
     try:
-        configured = main.load_api_providers(read_only=True)
+        return main.load_api_providers(read_only=True)
     except (HTTPException, OSError, ValueError, TypeError):
         raise agent_error(503, 'SERVER_NOT_READY', '无法读取生图服务商配置。',
                           '请在全局设置检查服务商配置后重试。') from None
+
+
+def _agent_model_catalog_eligible_pairs(configured=None):
+    main = core._app_main()
+    if configured is None:
+        configured = _load_agent_model_catalog_providers(main)
     account_keys = {provider_id: core.strip_auth_scheme(main.provider_env_key_value(provider_id))
                     for provider_id in dict.fromkeys(provider['id'] for provider in configured)}
     private = {core.provider_key_env(provider_id) for provider_id in account_keys}
@@ -211,13 +216,25 @@ def _agent_model_catalog_public_capabilities(provider, model: str, caps: dict) -
     return {**capabilities, 'unknown_fields': {key: _UNKNOWN[key] for key, value in capabilities.items() if not value}}
 
 
-def list_agent_image_models() -> list[dict]:
+def list_agent_image_models(*, configured=None) -> list[dict]:
     """List locally eligible checked pairs without probing upstream health or accounts."""
     rows = []
-    for provider, model, caps in _agent_model_catalog_eligible_pairs():
+    for provider, model, caps in _agent_model_catalog_eligible_pairs(configured):
         rows.append({'provider_id': provider['id'], 'provider_name': provider['name'],
                      'model': model, **_agent_model_catalog_public_capabilities(provider, model, caps)})
     return rows
+
+
+def list_agent_model_catalog() -> dict:
+    from app.services.agent_video import model_catalog
+
+    # Image and video must use the same read-only provider snapshot.
+    configured = _load_agent_model_catalog_providers(core._app_main())
+    result = {'models': list_agent_image_models(configured=configured)}
+    videos = model_catalog(configured)
+    if videos:
+        result['video_models'] = videos
+    return result
 
 
 def _agent_model_catalog_near_matches(pairs, provider_id: str, model: str) -> list[dict]:

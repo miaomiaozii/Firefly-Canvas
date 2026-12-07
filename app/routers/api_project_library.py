@@ -1687,7 +1687,53 @@ def _build_video_history_record(task_id: str, payload: ProjectVideoGenerationReq
         record['error'] = str(error)
     return record
 
-async def run_project_video_task(task_id: str, project_id: str, payload: ProjectVideoGenerationRequest, request_snapshot: VideoGenerationRequest, route, registered_revision: int, references: Optional[List[Dict[str, Any]]]=None, provider: Optional[Mapping[str, Any]]=None):
+async def _execute_agent_project_video(project_id, task_id, request_snapshot, route, references, provider, plan, receive, claim):
+    async def before_submit():
+        if project_video_task_cancel_requested(task_id):
+            raise asyncio.CancelledError
+        async def enter_dispatch(write, *args, **kwargs):
+            return await _video_store_io(_app_main.project_store_call, 'claim_agent_video_dispatch',
+                                         project_id, task_id, write, *args, **kwargs)
+
+        await claim(enter_dispatch)
+        if project_video_task_cancel_requested(task_id):
+            raise asyncio.CancelledError
+        return True
+
+    token = PROJECT_MEDIA_ADAPTER_PROJECT.set(project_id)
+    try:
+        wire = agent_project_video_wire(request_snapshot, route.provider_id, route.model, references)
+        raw = await _image_generation.execute_canvas_video(wire, provider, on_provider_task=receive,
+                                                           agent_video_plan=plan, before_submit=before_submit)
+    finally:
+        PROJECT_MEDIA_ADAPTER_PROJECT.reset(token)
+    return _agent_video_candidates(raw), raw
+
+
+def _agent_video_archive_locator(task_id):
+    return f'agent-video-task:{task_id}'
+
+
+async def _find_agent_video_archive(project_id, task_id):
+    locator = _agent_video_archive_locator(task_id)
+    assets = await _video_store_io(_app_main.project_store_call, 'list_media', project_id)
+    matches = [asset for asset in assets if asset.get('kind') == 'video' and any(
+        source.get('type') == 'online_generation' and source.get('locator') == locator
+        for source in asset.get('sources') or [] if isinstance(source, dict)
+    )]
+    if len(matches) > 1:
+        raise ProjectStoreError('无法确认原 Agent 视频的唯一归档。')
+    return [{key: asset[key] for key in ('asset_id', 'kind', 'name', 'mime_type')} for asset in matches]
+
+
+def _agent_video_candidates(raw):
+    urls = raw.get('videos') or []
+    if len(urls) != 1:
+        raise ProjectStoreError('原视频任务未返回唯一结果')
+    return [{'type': 'url', 'value': urls[0], 'mime_type': 'video/mp4'}]
+
+
+async def run_project_video_task(task_id: str, project_id: str, payload: ProjectVideoGenerationRequest, request_snapshot: VideoGenerationRequest, route, registered_revision: int, references: Optional[List[Dict[str, Any]]]=None, provider: Optional[Mapping[str, Any]]=None, *, agent_plan=None, agent_claim=None):
     started_at = _app_main.now_ms()
     generated_items = []
     references_seen: List[Dict[str, Any]] = []
@@ -1715,15 +1761,18 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
             attached = await _video_store_io(_app_main.project_store_call, 'attach_media_generation_provider_task', project_id, task_id, copy.deepcopy(info))
             if attached is not None:
                 await _video_store_io(_app_main.project_store_call, 'flush', project_id)
+                return True
         except Exception:
-            # Do not abandon a known paid task, or include credentials from a persistence exception.
+            # Browser keeps its best-effort polling; the strict adapter requires a positive receipt write.
             logger.warning('Video provider receipt persistence unavailable for local task %s', task_id)
+        return False
 
     try:
         preexisting_asset_ids = {item.get('asset_id') for item in await asyncio.to_thread(_app_main.project_store_call, 'list_media', project_id) if item.get('asset_id')}
         references = copy.deepcopy(references) if references is not None else await asyncio.to_thread(project_video_all_references, project_id, payload)
         references_seen = references
-        dispatch_missing = not await _video_store_io(_app_main.project_store_call, 'mark_video_generation_dispatching', project_id, task_id)
+        if agent_plan is None:
+            dispatch_missing = not await _video_store_io(_app_main.project_store_call, 'mark_video_generation_dispatching', project_id, task_id)
         if dispatch_missing:
             if project_video_task_cancel_requested(task_id):
                 return
@@ -1736,15 +1785,20 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
                 registered_revision, timeout_seconds,
             )
             return
+        attempt = (
+            _execute_agent_project_video(project_id, task_id, request_snapshot, route, references, provider,
+                                         agent_plan, on_provider_task, agent_claim)
+            if agent_plan is not None else
+            _app_main.execute_project_video_generation(project_id, request_snapshot, route, references, provider, on_provider_task=on_provider_task)
+        )
         try:
-            candidates, raw = await asyncio.wait_for(
-                _app_main.execute_project_video_generation(project_id, request_snapshot, route, references, provider, on_provider_task=on_provider_task),
-                timeout=timeout_seconds,
-            )
+            candidates, raw = await asyncio.wait_for(attempt, timeout=timeout_seconds)
         except asyncio.TimeoutError:
             raise VideoGenerationTaskTimeout(f'视频生成任务超时：服务商 {int(timeout_seconds)} 秒内未返回结果') from None
+        archive_options = {'source_locator': _agent_video_archive_locator(task_id)} if agent_plan is not None else {}
         for candidate in candidates:
-            generated_items.append(await archive_project_generated_video(project_id, candidate, len(generated_items), store_io=_video_store_io))
+            generated_items.append(await archive_project_generated_video(project_id, candidate, len(generated_items),
+                                                                         store_io=_video_store_io, **archive_options))
         if not generated_items:
             raise ProjectStoreError('在线模型没有返回视频')
         completed_at = _app_main.now_ms()
@@ -1753,7 +1807,7 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
         await _video_store_io(_app_main.project_store_call, 'flush', project_id)
         base = f"/api/project-library/{urllib.parse.quote(project_id, safe='')}/media/"
         video_items = [{**item, 'url': base + urllib.parse.quote(item['asset_id'], safe='')} for item in generated_items]
-        result = {'prompt': payload.prompt, 'videos': [item['url'] for item in video_items], 'video_items': video_items, 'media_items': video_items, 'provider_id': route.provider_id, 'provider_name': route.provider_name, 'model': route.model, 'route': route.to_dict(), 'history_id': history_record['id'], 'history_recorded': True, 'history_record': history_record, 'project_id': project_id, 'project_revision': canvas['revision'], 'registered_revision': registered_revision, 'result_node_id': payload.result_node_id, 'final_node': next((item for item in canvas.get('nodes') or [] if item.get('id') == payload.result_node_id), None), 'raw': raw if isinstance(raw, dict) else {}}
+        result = {'prompt': payload.prompt, 'videos': [item['url'] for item in video_items], 'video_items': video_items, 'media_items': video_items, 'provider_id': route.provider_id, 'provider_name': route.provider_name, 'model': route.model, 'route': route.to_dict(), 'history_id': history_record['id'], 'history_recorded': True, 'history_record': _public_video_history(history_record) if agent_plan is not None else history_record, 'project_id': project_id, 'project_revision': canvas['revision'], 'registered_revision': registered_revision, 'result_node_id': payload.result_node_id, 'final_node': next((item for item in canvas.get('nodes') or [] if item.get('id') == payload.result_node_id), None), 'raw': raw if agent_plan is None and isinstance(raw, dict) else {}}
         with CANVAS_TASK_LOCK:
             CANVAS_TASKS[task_id].update({'status': 'succeeded', 'result': result, 'error': '', 'updated_at': time.time()})
         await cleanup_project_generation_orphans(project_id, store_io=_video_store_io)
@@ -1766,7 +1820,7 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
         status_code = getattr(exc, 'status_code', 500)
         outcome = {}
         receipt = None
-        if dispatch_missing:
+        if dispatch_missing or (agent_plan is not None and getattr(exc, 'definitely_not_sent', False)):
             outcome = {'code': _VIDEO_UNSUBMITTED, 'status_code': status_code}
         elif accepted_provider_task.get('task_id') and not isinstance(exc, _image_generation.VideoTaskFailed):
             receipt = _retained_video_poll({'request_payload': payload.model_dump(), 'created_at': started_at / 1000}, accepted_provider_task)
@@ -1779,6 +1833,10 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
         elif getattr(exc, 'submission_unknown', False) and isinstance(detail, dict):
             outcome = {**_video_poll_fields(), 'code': detail['code'], 'status_code': status_code}
             detail = detail['message']
+        if agent_plan is not None and isinstance(detail, dict):
+            if detail.get('code') and not outcome:
+                outcome = {'code': detail['code'], 'status_code': status_code}
+            detail = detail.get('message') or '无法完成本次 Agent 视频。'
         failure_time = _app_main.now_ms()
         failure_record = _build_video_history_record(task_id, payload, request_snapshot, route, references_seen, generated_items, started_at, failure_time, terminal_status, error=detail)
         failure_record.update(outcome)
@@ -1860,7 +1918,7 @@ async def shutdown_project_generation_tasks() -> bool:
             durable = durable_project_video_task(opened.get('canvas') or {}, task_id) or {}
             provider_task = durable.get('provider_task') or {}
             if (durable.get('status') != 'pending' or is_video_batch(provider_task) or provider_task.get('task_id')
-                    or durable.get('video_submission_state') == 'dispatching'):
+                    or durable.get('video_submission_state') in {'dispatching', 'agent_dispatch_armed'}):
                 # Restart may poll an accepted ID, or record a no-ID dispatch as ambiguous (#544).
                 with CANVAS_TASK_LOCK:
                     current = CANVAS_TASKS.get(task_id)
@@ -3499,6 +3557,22 @@ class ProjectVideoAdmissionRequest(ProjectVideoGenerationRequest):
     acknowledge_possible_charge: bool = Field(default=False, strict=True, exclude=True)
 
 
+class AgentVideoAdmission(ProjectVideoAdmissionRequest):
+    agent_video_owner: Dict[str, str]
+
+
+def agent_project_video_wire(request_snapshot, provider_id, model, references):
+    # The strict adapter accepts exactly one explicit frame, never generic positional refs.
+    if references and (len(references) != 1 or references[0].get('role') != 'first_frame'
+                       or references[0].get('kind') != 'image'):
+        raise HTTPException(status_code=400, detail='只接受一张项目首帧。')
+    wire = project_canvas_video_payload(request_snapshot, provider_id, model, references)
+    if references:
+        # The legacy builder drops roles; keep this role only in the approved Agent wire.
+        wire.images[0] = wire.images[0].model_copy(update={'role': 'first_frame'})
+    return wire
+
+
 def _video_admission_digest(request_payload: Mapping[str, Any]) -> str:
     signature = {name: value for name, value in request_payload.items()
                  if name not in {'base_revision', 'idempotency_key', 'acknowledge_possible_charge'}}
@@ -3507,7 +3581,10 @@ def _video_admission_digest(request_payload: Mapping[str, Any]) -> str:
 
 def _video_history_admission(request_payload: Mapping[str, Any]) -> dict:
     key = str(request_payload.get('idempotency_key') or '').strip()
-    return {'idempotency_key': key, 'request_digest': _video_admission_digest(request_payload)} if key else {}
+    result = {'idempotency_key': key, 'request_digest': _video_admission_digest(request_payload)} if key else {}
+    if owner := request_payload.get('agent_video_owner'):
+        result['agent_video_owner'] = copy.deepcopy(owner)
+    return result
 
 
 def _video_admission_response(canvas, node, task_id, key, status, route):
@@ -3529,6 +3606,8 @@ def _retire_video_reservation(store: ProjectStore, project_id: str, node_id: str
                    'error': '视频任务已开始提交，但缺少服务商任务编号。可能已扣费，不会自动重新提交。'}
     else:
         outcome = {'code': _VIDEO_UNSUBMITTED, 'error': '视频任务未发送到服务商，请显式重试'}
+        if request_payload.get('agent_video_owner'):
+            outcome.update(_video_history_admission(request_payload))
     return store.fail_media_generation(project_id, node_id, pending['taskId'], {
         'id': f"generation-{pending['taskId']}", 'task_id': pending['taskId'], 'type': 'online-video',
         'status': 'failed', 'result_node_id': node_id,
@@ -3735,6 +3814,29 @@ async def create_project_video_task(project_id: str, payload: ProjectVideoAdmiss
     node = next((item for item in registered_canvas.get('nodes') or [] if item.get('id') == payload.result_node_id), None)
     return _video_admission_response(registered_canvas, node, task_id, payload.idempotency_key, 'queued', route.to_dict())
 
+async def start_agent_project_video(project_id, task_id, payload, request_snapshot, route, references,
+                                    provider, store, plan, claim):
+    registered = await _video_store_io(
+        _register_project_video, project_id, task_id, payload.model_copy(update={'acknowledge_possible_charge': True}),
+        route, store, payload.base_revision,
+    )
+    if isinstance(registered, JSONResponse):
+        return
+    with CANVAS_TASK_LOCK:
+        worker = asyncio.create_task(run_project_video_task(
+            task_id, project_id, payload, request_snapshot, route, registered['revision'], references,
+            provider, agent_plan=plan, agent_claim=claim,
+        ))
+        PROJECT_VIDEO_GENERATION_FUTURES[task_id] = worker
+        worker.add_done_callback(functools.partial(_forget_agent_video_worker, task_id))
+
+
+def _forget_agent_video_worker(task_id, worker):
+    with CANVAS_TASK_LOCK:
+        if PROJECT_VIDEO_GENERATION_FUTURES.get(task_id) is worker:
+            PROJECT_VIDEO_GENERATION_FUTURES.pop(task_id, None)
+
+
 class _VideoRouteView:
     """重建 route 信息的最小视图（取消路由/重启重轮询共用；durable 记录里只存了 provider 三元组）。"""
 
@@ -3776,7 +3878,19 @@ def _retained_video_poll(durable, provider_task):
 
 
 def _public_video_history(record):
-    return {key: value for key, value in record.items() if key != 'video_poll'}
+    return {key: value for key, value in record.items() if key not in {'video_poll', 'agent_video_owner'}}
+
+
+def _project_agent_video_canvas(canvas):
+    from app.services.agent_node_state import project_agent_video_node
+
+    for record in canvas.get('history') or []:
+        if isinstance(record, dict) and 'agent_video_owner' in record:
+            record.pop('agent_video_owner')
+            record.pop('video_poll', None)
+    if isinstance(canvas.get('nodes'), list):
+        canvas['nodes'] = [project_agent_video_node(node) if isinstance(node, dict) else node
+                           for node in canvas['nodes']]
 
 
 def durable_project_video_task(canvas: Mapping[str, Any], task_id: str) -> Optional[Dict[str, Any]]:
@@ -4191,7 +4305,7 @@ async def _resume_video_batch(task_id, project_id, durable, source, prior, batch
 
 
 async def _resume_project_video_generation(task_id: str, project_id: str, durable: Mapping[str, Any]) -> None:
-    """#82：只查原付费任务；成功 → 归档 + complete，失败文案带 provider task ID。
+    """#82：只查原付费任务；浏览器旧任务失败文案保留 provider task ID。
 
     取消手动取回只停止原任务查询，不回滚已经进入结算的结果。
     """
@@ -4207,6 +4321,7 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
 
     provider_task = source.get('provider_task') or {}
     request_payload = copy.deepcopy(source.get('request_payload') or {})
+    agent_owner = _video_task_owner(durable)
     count = request_payload.get('n')
     if not is_video_batch(provider_task) and type(count) is int and 1 < count <= 4 and provider_task.get('task_id'):
         # A pre-#579 multi receipt can only prove one paid candidate. Never promote
@@ -4238,7 +4353,8 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
         payload = ProjectVideoGenerationRequest(**request_payload)
         request_snapshot = project_video_request(payload)
     except (TypeError, ValueError, HTTPException):
-        error = f'重启恢复失败：无法重建原任务参数（task_id={public_provider_task_id or "未知"}）'
+        error = ('重启恢复失败：无法重建原 Agent 视频任务参数。' if agent_owner else
+                 f'重启恢复失败：无法重建原任务参数（task_id={public_provider_task_id or "未知"}）')
         if manual:
             with CANVAS_TASK_LOCK:
                 current = CANVAS_TASKS.get(task_id)
@@ -4265,33 +4381,46 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
     verified = False
     sensitive = ()
     try:
-        provider = await asyncio.to_thread(_app_main.get_api_provider_exact, provider_id)
+        generated_items = await _find_agent_video_archive(project_id, task_id) if agent_owner else []
+        # A committed local archive wins over retrying any provider query, even if the account has since changed.
+        provider = ({} if generated_items else
+                    await asyncio.to_thread(_app_main.get_api_provider_exact, provider_id))
         if not provider_task_id:
             raise ProjectStoreError('没有记录到服务商任务 ID，无法查询原任务')
         if not model:
             raise ProjectStoreError('没有记录到原模型，无法验证原任务地址')
-        submit_url, poll_urls = _image_generation.resolve_video_recovery_target(provider, provider_task, model)
-        headers = await asyncio.to_thread(_app_main.api_headers, provider=provider, model=model)
-        auth = headers.get('Authorization', '')
-        sensitive = (*sensitive_provider_values(provider), auth, auth.partition(' ')[2], headers.get('x-goog-api-key', ''))
-        if any(secret and secret in public_provider_task_id for secret in sensitive):
-            public_provider_task_id = '[redacted]'
-        verified = True
-        async with _create_upstream_async_client(poll_urls, direct=load_upstream_direct(),
-                                                timeout=_app_main.VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
-            raw = await _app_main.wait_for_video_task(client, provider, provider_task_id, submit_url,
-                                                      poll_urls=poll_urls, headers=headers, single_round=manual)
+        candidates = []
+        if agent_owner:
+            if not generated_items:
+                raw = await _image_generation.recover_agent_video(provider, provider_task, model, single_round=manual)
+                candidates = _agent_video_candidates(raw)
+                verified = True
+        else:
+            headers = await asyncio.to_thread(_app_main.api_headers, provider=provider, model=model)
+            auth = headers.get('Authorization', '')
+            sensitive = (*sensitive_provider_values(provider), auth, auth.partition(' ')[2], headers.get('x-goog-api-key', ''))
+            if any(secret and secret in public_provider_task_id for secret in sensitive):
+                public_provider_task_id = '[redacted]'
+            submit_url, poll_urls = _image_generation.resolve_video_recovery_target(provider, provider_task, model)
+            verified = True
+            async with _create_upstream_async_client(poll_urls, direct=load_upstream_direct(),
+                                                    timeout=_app_main.VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+                raw = await _app_main.wait_for_video_task(client, provider, provider_task_id, submit_url,
+                                                          poll_urls=poll_urls, headers=headers, single_round=manual)
+            urls = [str(url or '').strip() for url in _app_main.video_output_urls(raw) if str(url or '').strip()]
+            if not urls:
+                raise ProjectStoreError('服务商任务已完成但没有返回视频')
+            candidates = [{'type': 'url', 'value': url, 'mime_type': content_type_for_path(url)} for url in urls]
         finish_query_phase()
-        urls = [str(url or '').strip() for url in _app_main.video_output_urls(raw) if str(url or '').strip()]
-        if not urls:
-            raise ProjectStoreError('服务商任务已完成但没有返回视频')
-        candidates = [{'type': 'url', 'value': url, 'mime_type': content_type_for_path(url)} for url in urls]
-        generated_items = []
+        archive_options = {'source_locator': _agent_video_archive_locator(task_id)} if agent_owner else {}
         for candidate in candidates:
-            generated_items.append(await archive_project_generated_video(project_id, candidate, len(generated_items), store_io=_video_store_io))
+            generated_items.append(await archive_project_generated_video(project_id, candidate, len(generated_items),
+                                                                         store_io=_video_store_io, **archive_options))
         route = _VideoRouteView({'provider_id': provider_id, 'provider_name': str(provider.get('name') or provider_task.get('provider_name') or ''), 'model': model, 'reason': 'restart-resume'})
         completed_at = _app_main.now_ms()
         history_record = _build_video_history_record(task_id, payload, request_snapshot, route, [], generated_items, started_at, completed_at, 'succeeded')
+        if agent_owner:
+            history_record.update(_video_history_admission(request_payload))
         if manual:
             history_record.update(id=prior_history['id'], video_poll=None, error='')
         canvas = await settle_with_readable_history(_video_store_io, _app_main.project_store_call, 'complete_media_generation', project_id, payload.result_node_id, generated_items, history_record, media_kind='video', task_id=task_id, require_pending=not manual, append_recovered=manual)
@@ -4314,18 +4443,24 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
         diagnostic = getattr(exc, 'detail', None) or str(exc)
         if isinstance(diagnostic, dict):
             diagnostic = diagnostic.get('message') or '本次查询未取回视频。'
-        detail = redact_failure_detail(diagnostic, sensitive=sensitive)
+        if agent_owner and not isinstance(exc, (_image_generation.VideoPollUnknown, _image_generation.VideoTaskFailed)):
+            diagnostic = '无法安全恢复原 Agent 视频任务。'
+        detail = redact_failure_detail(diagnostic, sensitive=(*sensitive, provider_task_id) if agent_owner else sensitive)
         failure_time = _app_main.now_ms()
         route = _VideoRouteView({'provider_id': provider_id, 'provider_name': str(provider_task.get('provider_name') or ''), 'model': model, 'reason': 'restart-resume'})
-        error = f'视频恢复失败：{detail}（task_id={public_provider_task_id or "未知"}）'
+        error = (f'视频恢复失败：{detail}' if agent_owner else
+                 f'视频恢复失败：{detail}（task_id={public_provider_task_id or "未知"}）')
         # A local query or archive failure is not proof that the accepted task failed upstream.
-        explicit_failure = verified and isinstance(exc, _image_generation.VideoTaskFailed)
+        # The strict adapter can report an explicit failure only after checking its original binding.
+        explicit_failure = (verified or agent_owner) and isinstance(exc, _image_generation.VideoTaskFailed)
         unknown = not explicit_failure
         receipt = _retained_video_poll(source, provider_task) if unknown else None
         fields = _video_poll_fields(receipt) if unknown else {}
         if unknown and '可能已扣费' not in detail:
             error = f'{error}。可能已扣费，不会自动重新提交。'
         failure_record = _build_video_history_record(task_id, payload, request_snapshot, route, [], [], started_at, failure_time, 'failed', error=error)
+        if agent_owner:
+            failure_record.update(_video_history_admission(request_payload))
         failure_record.update(fields)
         if receipt:
             failure_record['video_poll'] = receipt
@@ -4355,7 +4490,34 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
                 current.update(status='failed', resuming=False, error=error, result=result, updated_at=time.time(), **fields)
 
 
-def recover_project_video_task(project_id: str, task_id: str) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+def _video_task_owner(task):
+    return ((task.get('history_record') or {}).get('agent_video_owner')
+            or (task.get('request_payload') or {}).get('agent_video_owner'))
+
+
+def _require_video_task_owner(task, owner):
+    if not task or _video_task_owner(task) != owner:
+        raise HTTPException(status_code=404, detail='项目生视频任务不存在')
+
+
+def _video_dispatch_is_uncertain(project_id, state, request_payload):
+    if state != 'agent_dispatch_armed':
+        return state == 'dispatching'
+    from app.services.agent_video_quota import AgentVideoQuota, AgentVideoQuotaStorageError
+    owner = request_payload.get('agent_video_owner') or {}
+    key = request_payload.get('idempotency_key')
+    if not owner.get('session') or not key:
+        return True
+    try:
+        store = _app_main.FIREFLY_PROJECT_STORE
+        ledger = AgentVideoQuota(store._project_directory(project_id))
+        # Readback is evidence for status/cancel only. It cannot authorize a second sender.
+        return ledger.dispatch_outcome(owner['session'], 'video-confirm-' + key) == 'claimed'
+    except (AgentVideoQuotaStorageError, ProjectStoreError, OSError, ValueError):
+        return True
+
+
+def recover_project_video_task(project_id: str, task_id: str, *, owner=None) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """Registry 丢失后从 canvas 重建视频任务状态（与图片 recover 同构，#80/#82）。"""
     with project_lifecycle_lock(project_id):
         opened = _app_main.project_store_call('open_project', project_id)
@@ -4363,20 +4525,25 @@ def recover_project_video_task(project_id: str, task_id: str) -> tuple[Dict[str,
         durable = durable_project_video_task(canvas, task_id)
         if durable is None:
             return {'canvas': canvas}, None
+        _require_video_task_owner(durable, owner)
         if durable.get('status') == 'pending' and not durable.get('provider_task'):
             with CANVAS_TASK_LOCK:
                 if task_id in CANVAS_TASKS:
                     return opened, durable
             # A durable dispatch marker with no receipt does not prove the provider rejected the POST.
-            unknown = _video_poll_fields() if durable.get('video_submission_state') == 'dispatching' else {}
+            request_payload = durable.get('request_payload') or {}
+            unknown = (_video_poll_fields()
+                       if _video_dispatch_is_uncertain(project_id, durable.get('video_submission_state'), request_payload)
+                       else {})
             failure_time = _app_main.now_ms()
             created_value = float(durable.get('created_at') or time.time())
             created_at = int(created_value * 1000) if 0 < created_value < 10_000_000_000 else int(created_value or failure_time)
-            request_payload = durable.get('request_payload') or {}
             failure_record = {'id': f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'type': 'online-video', 'status': 'failed', 'prompt': str(request_payload.get('prompt') or ''), 'created_at': created_at, 'createdAt': created_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - created_at), 'provider_id': durable.get('provider_id') or '', 'model': durable.get('model') or '', 'outputs': [], 'result_node_id': durable.get('result_node_id') or '', 'error': '服务重启后无法确认视频任务状态；为避免重复计费，任务已终止，请显式重试'}
             failure_record.update(_video_history_admission(request_payload), **unknown)
             if unknown:
                 failure_record['error'] = '服务重启时视频已开始提交，但没有服务商任务编号。可能已扣费，不会自动重新提交。'
+            elif owner is not None:
+                failure_record.update(code=_VIDEO_UNSUBMITTED, error='服务重启前未提交视频，不会自动发送旧批准。')
             try:
                 _app_main.project_store_call('fail_media_generation', project_id, durable.get('result_node_id') or '', task_id, failure_record)
                 _app_main.project_store_call('flush', project_id)
@@ -4412,10 +4579,19 @@ def durable_project_video_result(project_id: str, canvas: Mapping[str, Any], dur
 def _public_video_task(task, task_id):
     result = copy.deepcopy(task)
     result['task_id'] = task_id
-    if is_video_batch(result.get('provider_task')):
-        result.pop('provider_task')
+    agent_owned = _video_task_owner(task)
+    if agent_owned:
+        result.pop('request_payload', None)
+    if agent_owned or is_video_batch(result.get('provider_task')):
+        result.pop('provider_task', None)
     if isinstance(result.get('history_record'), dict):
         result['history_record'] = _public_video_history(result['history_record'])
+    history = (result.get('result') or {}).get('history_record')
+    if agent_owned and isinstance(result.get('result'), dict):
+        # A current canvas node may contain other tasks or user inputs, not this task's receipt.
+        result['result'].pop('final_node', None)
+        if history:
+            result['result']['history_record'] = _public_video_history(history)
     return result
 
 
@@ -4423,6 +4599,10 @@ def _public_video_task(task, task_id):
 async def get_project_video_task(request: Request, project_id: str, task_id: str, recover: bool = False):
     # #342: A status GET can reserve a worker that writes project state.
     ensure_same_origin_request(request)
+    return await _get_project_video_task(project_id, task_id, recover)
+
+
+async def _get_project_video_task(project_id, task_id, recover, *, owner=None):
     with CANVAS_TASK_LOCK:
         if _VIDEO_SHUTDOWN_ACTIVE:
             raise HTTPException(status_code=503, detail='应用正在关闭，请稍后查询视频任务')
@@ -4431,10 +4611,12 @@ async def get_project_video_task(request: Request, project_id: str, task_id: str
     if current:
         if current.get('type') != 'project-online-video' or str(current.get('project_id') or '') != str(project_id):
             raise HTTPException(status_code=404, detail='项目生视频任务不存在')
+        _require_video_task_owner(current, owner)
         if not (recover and current.get('status') in {'failed', 'timeout'} and current.get('can_recover')):
             return _public_video_task(current, task_id)
     try:
-        opened, durable = await _video_store_io(recover_project_video_task, project_id, task_id)
+        scope = {'owner': owner} if owner is not None else {}
+        opened, durable = await _video_store_io(recover_project_video_task, project_id, task_id, **scope)
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if durable is None:
@@ -4451,6 +4633,7 @@ async def get_project_video_task(request: Request, project_id: str, task_id: str
         if existing is not None:
             if existing.get('type') != 'project-online-video' or existing.get('project_id') != project_id:
                 raise HTTPException(status_code=404, detail='项目生视频任务不存在')
+            _require_video_task_owner(existing, owner)
             existing_history = existing.get('history_record') or (existing.get('result') or {}).get('history_record') or {}
             if not (manual and existing.get('status') in {'failed', 'timeout'} and existing.get('can_recover')
                     and existing_history.get('id') == durable['history_record']['id']):
@@ -4482,6 +4665,29 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
     取消和完成由 Store CAS 仲裁，不能覆盖先写入的终态。
     """
     ensure_same_origin_request(request)
+    return await _cancel_project_video_task(project_id, task_id)
+
+
+async def agent_project_video_control(project_id, task_id, owner, *, cancel, recover, store):
+    if store is not _app_main.FIREFLY_PROJECT_STORE:
+        raise HTTPException(status_code=409, detail='项目库已更换')
+    if not cancel:
+        return await _get_project_video_task(project_id, task_id, recover, owner=owner)
+    with CANVAS_TASK_LOCK:
+        cold = task_id not in CANVAS_TASKS
+    if cold:
+        canvas = await _video_store_io(store.canvas, project_id)
+        durable = durable_project_video_task(canvas, task_id)
+        _require_video_task_owner(durable, owner)
+        if durable['status'] != 'pending':
+            return _public_video_task({**durable, 'result': durable_project_video_result(project_id, canvas, durable)}, task_id)
+        # Cancelling after restart must not open another provider GET first.
+        with CANVAS_TASK_LOCK:
+            CANVAS_TASKS.setdefault(task_id, {**durable, 'project_id': project_id, 'status': 'running'})
+    return await _cancel_project_video_task(project_id, task_id, owner=owner)
+
+
+async def _cancel_project_video_task(project_id, task_id, *, owner=None):
     with CANVAS_TASK_LOCK:
         entry = CANVAS_TASKS.get(task_id)
         if (
@@ -4490,6 +4696,7 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
             or str(entry.get('project_id') or '') != str(project_id)
         ):
             raise HTTPException(status_code=404, detail='项目生视频任务不存在')
+        _require_video_task_owner(entry, owner)
         if entry.get('status') == 'cancelled':
             return {'task_id': task_id, 'status': 'cancelled'}
         if entry.get('status') not in {'queued', 'running'}:
@@ -4544,7 +4751,7 @@ async def cancel_project_video_task(project_id: str, task_id: str, request: Requ
 
     def when_unaccepted(pending):
         record = {key: value for key, value in history_record.items() if key not in _video_poll_fields()}
-        if pending.get('video_submission_state') == 'dispatching':
+        if _video_dispatch_is_uncertain(project_id, pending.get('video_submission_state'), pending.get('requestPayload') or raw_payload):
             return {**record, **_video_poll_fields(), 'error': '视频已开始提交，但没有服务商任务编号。可能已扣费，不会自动重新提交。'}
         return {**record, 'status': 'cancelled', 'error': '任务已取消'}
 
@@ -5560,6 +5767,7 @@ async def open_firefly_project(project_id: str):
             await manager.broadcast_canvas_updated(project_id, int(reaped.get('updated_at') or _app_main.now_ms()))
         opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
         opened['canvas'].pop('_excel_import_receipts', None)
+        _project_agent_video_canvas(opened['canvas'])
         for record in opened['canvas'].get('history') or []:
             if isinstance(record, dict):
                 record.pop('video_poll', None)
@@ -5916,7 +6124,8 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RevisionConflict as exc:
         # Recovery receipts stay server-owned even when the browser rebases its history.
-        canvas = dict(exc.canvas)
+        canvas = copy.deepcopy(exc.canvas)
+        _project_agent_video_canvas(canvas)
         if isinstance(history := canvas.get('history'), list):
             canvas['history'] = [
                 {key: value for key, value in record.items() if key not in {'video_poll', 'image_poll'}}
@@ -5942,6 +6151,7 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
         status = await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
     result['saved'] = bool(status.get('saved'))
     result['saved_revision'] = int(status.get('saved_revision') or 0)
+    _project_agent_video_canvas(result)
     return result
 
 def _is_local_edit_mask_occurrence(node: dict, image: dict) -> bool:

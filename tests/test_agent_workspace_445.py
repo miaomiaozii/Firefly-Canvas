@@ -378,7 +378,7 @@ class AgentWorkspaceTests(unittest.TestCase):
         self.assertIn("--no-builtin-tools", argv)
         self.assertEqual(argv.count("--tools"), 1)
         self.assertEqual(argv[argv.index("--tools") + 1],
-                         "canvas.*,generate.*,media.*,viewport.*,agent.*,plan.*,ops.*,chat.*,read,write,edit")
+                         "canvas.*,generate.*,media.*,viewport.*,agent.*,plan.*,ops.*,chat.*,video.preflight,video.generate,video.status,video.cancel,read,write,edit")
         self.assertFalse({"bash", "powershell", "PowerShell", "codemode", "*"} & set(argv))
 
     def test_pi_uses_server_owned_node_workspace_for_cwd_and_extension_root(self):
