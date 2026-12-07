@@ -2039,6 +2039,15 @@ function smartHistoryFailureText(log){
     return log?.error || '';
 }
 
+function shortHistoryTaskId(taskId){
+    // #631 返工（review 943）：任务 ID 在 125/150% 下占 2–3 行十六进制，缩成「project_img_0a05d72f…」，
+    // 完整 ID 仍在 title 里，复制行为不变。
+    const value = String(taskId || '');
+    const prefix = /^(project_(?:img|vid)_)/.exec(value)?.[0] ?? '';
+    const head = prefix ? prefix.length + 8 : 20;
+    return value.length > head ? `${value.slice(0, head)}…` : value;
+}
+
 function smartHistoryLogCardHtml(log, historyIndex){
         const retrieval = window.canvasResultRetrieval;
         const retrievalGroup = retrieval?.historyGroup(log);
@@ -2066,7 +2075,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
             date,
             tr('canvas.historyOutputsCount').replace('{n}', String(outputs.length)),
             sizeSummary,
-            taskId ? `ID ${taskId}` : '',
+            taskId ? {label: `ID ${shortHistoryTaskId(taskId)}`, title: `ID ${taskId}`} : null,
             backend
         ].filter(Boolean);
         const originalDeleted = log.originalDeleted || log.status === 'original_deleted';
@@ -2157,7 +2166,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                     ${modelMeta.label ? `<span class="log-chip model-chip" title="${escapeAttr(modelMeta.raw)}">${escapeHtml(modelMeta.label)}</span>` : ''}
                     ${resolutionTier ? `<span class="log-chip resolution-chip">${escapeHtml(resolutionTier)}</span>` : ''}
                  </div>
-                 <div class="log-subline">${subParts.map(part => `<span title="${escapeAttr(part)}">${escapeHtml(part)}</span>`).join('')}</div>
+                 <div class="log-subline">${subParts.map(part => { const label = typeof part === 'string' ? part : part.label; const title = typeof part === 'string' ? part : part.title; return `<span title="${escapeAttr(title)}">${escapeHtml(label)}</span>`; }).join('')}</div>
                  ${promptPreview}
                  ${upstreamDeleted ? `<div class="log-reference-deleted" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>` : ''}
                  ${log.reference_note ? `<div class="log-reference-prepared" role="status"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(String(log.reference_note))}</span></div>` : ''}
