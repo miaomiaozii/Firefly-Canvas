@@ -4987,8 +4987,10 @@ button.agent-tui-more:hover,
 .image-node[data-state="regen"]::after { color: var(--page); background: var(--text); border-color: var(--text); }
 .image-node[data-state="regen"]::before { background: var(--page); }
 /* #620 选中态铭牌「已选中」：与状态药丸同盒显示（plan-final 3.5）。
-   选择变化只切 .selected 类、不触发整棵画布重绘，所以 data-selected-label 由 render() 无条件写入，
+   选择变化只切 .selected 类、不触发整棵画布重绘，所以 data-selected-label 由 render() 写入，
    是否显示由 .selected 决定（否则取消选中后会残留「已选中」）。
+   返工：render() 只给主体是图片/视频的节点写这个属性——其他节点在这个位置下面是正文、输入框、
+   按钮或状态栏，写上去就是遮挡；它们只靠选中外环。
    只有选中时用 --select 色；状态与选中同时成立时两者都显示。 */
 .image-node[data-selected-label]:not([data-state-label]).selected::after {
   content: attr(data-selected-label);

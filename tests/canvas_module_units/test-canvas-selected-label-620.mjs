@@ -27,7 +27,8 @@ test('#620 选中态铭牌「已选中」文案来自 i18n 词条', () => {
 });
 
 test('#620 render() 选中时挂 data-selected-label，语言切换后重新渲染', () => {
-    assert.match(smartCanvas, /const nodeSelectedLabel = tr\('smart\.stateSelected'\);/);
+    assert.match(smartCanvas, /const isImageBodyNode = isImageNode && imgs\.length > 0;/);
+    assert.match(smartCanvas, /const nodeSelectedLabel = isImageBodyNode \? tr\('smart\.stateSelected'\) : '';/);
     assert.match(smartCanvas, /data-selected-label="\$\{escapeHtml\(nodeSelectedLabel\)\}"/);
     assert.match(smartCanvas, /\$\{nodeStateAttr\}\$\{nodeStateLabelAttr\}\$\{nodeSelectedLabelAttr\} style=/);
     // #597 回归保护：状态徽标写法不变
@@ -58,6 +59,17 @@ test('#620 状态徽标移进节点内部，选中态铭牌与其同盒，低缩
     for (const rule of selectedLabelRules) assert.match(rule[1], /\.selected/);
     // 低缩放：文字全部淡出，只留色点与环
     assert.match(styles, /\.canvas-low-zoom \.image-node\[data-state-label\]::after,\s*\.canvas-low-zoom \.image-node\[data-selected-label\]::after \{ opacity: 0; \}/);
+});
+
+test('#620 返工：只有主体是图片/视频的节点写「已选中」，其他节点只靠选中外环', () => {
+    // 判定只看「是不是图片节点且有图」：空节点、失败节点（无图）和所有非图片类型都不写这个属性
+    assert.match(smartCanvas, /const isImageBodyNode = isImageNode && imgs\.length > 0;/);
+    assert.match(smartCanvas, /const nodeSelectedLabel = isImageBodyNode \? tr\('smart\.stateSelected'\) : '';/);
+    assert.match(smartCanvas, /const nodeSelectedLabelAttr = nodeSelectedLabel \? ` data-selected-label="\$\{escapeHtml\(nodeSelectedLabel\)\}"` : '';/);
+    // 属性不写就不可能显示：CSS 里凡是输出 attr(data-selected-label) 的规则都必须同时要求 [data-selected-label]
+    const rules = [...styles.matchAll(/([^{}]*\[data-selected-label\][^{}]*)\{([^}]*)\}/g)].filter(m => m[2].includes('attr(data-selected-label)'));
+    assert.ok(rules.length >= 2);
+    for (const rule of rules) assert.match(rule[1], /\[data-selected-label\]/);
 });
 
 test('#620 Excel 导入 spinner 改成静态圆环，没有无限循环动画', () => {

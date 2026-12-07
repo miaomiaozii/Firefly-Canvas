@@ -11159,8 +11159,11 @@ function render(){
         const nodeStateAttr = nodeState ? ` data-state="${nodeState}"` : '';
         const nodeStateLabel = nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending);
         const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
-        // #620：选择变化只切 .selected 类、不触发整棵画布重绘，文案无条件写入，是否显示由 CSS 的 .selected 决定。
-        const nodeSelectedLabel = tr('smart.stateSelected');
+        // #620：选择变化只切 .selected 类、不触发整棵画布重绘，所以文案由 render() 写入、是否显示由 CSS 的 .selected 决定。
+        // 返工：只有主体是图片/视频的节点（有图）才写「已选中」；空节点、失败节点和所有非图片节点
+        // 在 left:10 / top:70 这个位置下面是正文、输入框、按钮或状态栏，写上去就是遮挡，它们只靠选中外环。
+        const isImageBodyNode = isImageNode && imgs.length > 0;
+        const nodeSelectedLabel = isImageBodyNode ? tr('smart.stateSelected') : '';
         const nodeSelectedLabelAttr = nodeSelectedLabel ? ` data-selected-label="${escapeHtml(nodeSelectedLabel)}"` : '';
         const body = (reviewInBody && review ? review : nodeBodyHtml(node, layout, smartProjectImageRecoveries(node))) + abandoned;
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
