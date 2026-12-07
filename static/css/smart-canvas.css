@@ -507,11 +507,13 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .media-card-sub { color:var(--faint); font-size:var(--font-caption); font-weight:900; letter-spacing:.08em; }
 .media-audio-card audio { width:100%; max-width:260px; min-width:150px; flex:0 0 auto; color-scheme:light; border-radius:999px; background:var(--card); }
 .theme-dark .media-audio-card audio { color-scheme:dark; background:var(--panel); filter:brightness(.9) contrast(1.08); }
-.thumb-item video { width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; object-position:center; border-radius:var(--radius-image); background:var(--panel); display:block; }
+.thumb-item video { width:100%; height:100%; object-fit:cover; object-position:center; border-radius:0; background:var(--panel); display:block; }
 .media-thumb.video-thumb { position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; overflow:hidden; border-radius:inherit; background:var(--soft); }
 .media-thumb.video-thumb video,.media-thumb.video-thumb img[data-preview-kind="video"] { width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; object-position:center; display:block; border-radius:10px; }
 .media-thumb.video-thumb video { background:var(--panel); }
 .media-thumb.video-thumb img[data-preview-kind="video"] { background:var(--soft); }
+/* #625：thumbMediaHtml 把视频包在 .media-thumb.video-thumb 里，上面的 contain 规则（0,2,1）比 .thumb-item video（0,1,1）更具体，这里按格子作用域覆盖成撑满；圆角交给格子自己裁。 */
+.thumb-item .media-thumb.video-thumb video,.thumb-item .media-thumb.video-thumb img[data-preview-kind="video"] { width:100%; height:100%; object-fit:cover; object-position:center; display:block; border-radius:0; }
 .media-thumb.audio-thumb { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; width:100%; height:100%; padding:5px; box-sizing:border-box; background:var(--soft); color:var(--muted); text-align:center; border-radius:inherit; }
 .media-thumb.audio-thumb i,.media-thumb.audio-thumb svg { width:18px; height:18px; }
 .media-thumb.audio-thumb span { max-width:86%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--font-caption, 11px); font-weight:800; }
@@ -531,7 +533,7 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .thumb-empty-slot { position:relative; width:var(--thumb-w, var(--thumb-size, 96px)); height:var(--thumb-h, var(--thumb-size, 96px)); justify-self:center; border:1px dashed color-mix(in srgb, var(--muted) 42%, transparent); border-radius:12px; background:transparent; pointer-events:none; }
 .thumb-item:hover { z-index:1; }
 .thumb-item.image-selected { z-index:2; }
-.thumb-item img { width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; object-position:center; border-radius:0; background:var(--soft); display:block; }
+.thumb-item img { width:100%; height:100%; object-fit:cover; object-position:center; border-radius:0; background:var(--soft); display:block; }
 .image-wrap { border-radius:var(--radius-image); transition:box-shadow .14s ease; }
 .image-wrap > img, .image-wrap > .media-video-card { border:1px solid var(--line); transition:border-color .12s ease; }
 .theme-dark .thumb-item { border-color:color-mix(in srgb, var(--muted) 30%, var(--transparent)); }

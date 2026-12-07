@@ -207,7 +207,12 @@ test('#495 legacy smart-group CSS alone matches gap12 and symmetric20 without or
         const grid=ctx.getBatchThumbGridSize(count), width=grid.cols*192+(grid.cols-1)*Number.parseInt(scoped.gap)+Number.parseInt(scoped['padding-right']);
         assert.equal(width,grid.gridW);assert.equal((grid.boxW-width)/2,20);assert.equal(grid.gridH,grid.rows*144+(grid.rows-1)*12);
     }
-    assert.equal(declarations(css,'.thumb-item img')['object-fit'],'contain');
+    // #625：小格里的图改成撑满格子（cover），这条守卫跟着改成新取值。
+    assert.equal(declarations(css,'.thumb-item img')['object-fit'],'cover');
+    assert.equal(declarations(css,'.thumb-item img').width,'100%');
+    assert.equal(declarations(css,'.thumb-item img').height,'100%');
+    assert.equal(declarations(css,'.thumb-item video')['object-fit'],'cover');
+    assert.match(css,/\.thumb-item \.media-thumb\.video-thumb video,\.thumb-item \.media-thumb\.video-thumb img\[data-preview-kind="video"\] \{ width:100%; height:100%; object-fit:cover;/);
     assert.match(classic,/class="thumb-grid smart-group-thumb-grid" data-thumb-scroll="1"/);
 });
 
