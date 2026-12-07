@@ -187,7 +187,7 @@
             <button id="smartRetrievalToggle" class="retrieval-toggle" type="button" aria-label="原结果取回状态" title="原结果取回状态" aria-expanded="false" aria-controls="smartRetrievalPanel" hidden><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span id="smartRetrievalCount" class="retrieval-count">0 张待取回</span></button>
             <button id="smartRedoButton" class="smart-redo" type="button" aria-label="重做" aria-keyshortcuts="Control+Shift+Z" title="重做（Ctrl+Shift+Z）" disabled><svg class="ico" aria-hidden="true"><use href="#i-redo-2"/></svg><span data-i18n="smart.redo">重做</span></button>
             <button id="smartSettingsLink" class="smart-settings" type="button" aria-label="全局设置" title="全局设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="smartSettingsModal"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg><span data-i18n="smart.globalSettings">全局设置</span></button>
-            <button id="smartShortcutToggle" class="smart-shortcut-toggle" type="button" onclick="toggleSmartCanvasShortcuts()" title="快捷键" aria-label="快捷键" aria-expanded="false" data-i18n-title="smart.shortcuts"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg><span data-i18n="smart.shortcuts">快捷键</span></button>
+            <button id="smartShortcutToggle" class="smart-shortcut-toggle" type="button" onclick="toggleSmartCanvasShortcuts()" title="快捷键（按 ? 打开）" aria-labelledby="smartShortcutToggleLabel" aria-keyshortcuts="?" aria-expanded="false" aria-controls="smartShortcutModal" aria-haspopup="dialog" data-i18n-title="smart.shortcutOpenHint"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg><span id="smartShortcutToggleLabel" data-i18n="smart.shortcuts">快捷键</span><b class="shortcut-key-hint" aria-hidden="true">?</b></button>
             <button id="smartHistoryToggle" class="smart-log-toggle" type="button" onclick="openSmartCanvasLog()" title="生成历史" aria-label="生成历史" data-i18n-title="canvas.generationHistory"><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg><span data-i18n="canvas.generationHistory">生成历史</span></button>
             <button id="assetToggle" class="asset-toggle" type="button" aria-label="素材抽屉" title="素材抽屉"><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg><span data-i18n="smart.assetLibrary">素材抽屉</span></button>
             <button id="btn-upload-excel" type="button" title="导入 Excel 方案" aria-label="导入 Excel 方案" data-i18n-title="smart.excelImportPlan" disabled><svg class="ico" aria-hidden="true"><use href="#i-grid-3x3"/></svg><span data-i18n="smart.excelImportPlan">导入 Excel 方案</span></button>
@@ -197,7 +197,8 @@
             <button id="smartExcelExportBtn" class="smart-arrange" type="button" title="导出选中节点的输出媒体（zip，按任务 ID 命名）" aria-label="导出选中节点的输出媒体"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="smart.exportSelected">导出选中结果</span></button>
             <button id="smartMarkedToggle" class="smart-arrange" type="button" title="已标记图片" aria-label="已标记图片"><svg class="ico" aria-hidden="true"><use href="#i-star"/></svg><span data-i18n="smart.markedImages">已标记</span><b id="smartMarkedCount" class="smart-marked-count" hidden>0</b></button>
             <button id="smartAgentFollowToggle" type="button" aria-pressed="false" aria-label="跟随 Agent 视角：关" title="跟随 Agent 视角：关（仅跟随新的操作）"><svg class="ico" aria-hidden="true"><use href="#i-focus"/></svg><span>跟随 Agent</span></button>
-            <button id="smartSearchToggle" class="smart-search-toggle" type="button" title="跨项目搜索" aria-label="跨项目搜索" aria-haspopup="dialog" aria-expanded="false" aria-controls="canvasSearchPanel"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><span data-i18n="smart.search">跨项目搜索</span></button>
+            <button id="smartSearchToggle" class="smart-search-toggle" type="button" title="跨项目搜索（Alt+K）" aria-labelledby="smartSearchToggleLabel" data-i18n-title="smart.shortcutSearchProjectsHint" aria-keyshortcuts="Alt+K" aria-haspopup="dialog" aria-expanded="false" aria-controls="canvasSearchPanel"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><span id="smartSearchToggleLabel" data-i18n="smart.search">跨项目搜索</span></button>
+            <button id="smartAgentPanelOpen" type="button" title="打开 Agent 面板（Alt+J）" aria-labelledby="smartAgentPanelLabel" data-i18n-title="smart.shortcutAgentPanelHint" aria-keyshortcuts="Alt+J"><svg class="ico" aria-hidden="true"><use href="#i-bot"/></svg><span id="smartAgentPanelLabel" data-i18n="smart.shortcutAgentPanel">打开 Agent 面板</span></button>
         </nav>
         <span id="smartSelectionCount" class="smart-selection-count" role="status" hidden></span>
         <dialog id="smartChatDockHelp" class="smart-chat-dock-help" aria-labelledby="smartChatDockHelpTitle">
@@ -519,13 +520,22 @@
                 <iframe id="smartSettingsFrame" title="全局设置" loading="lazy" referrerpolicy="same-origin"></iframe>
             </div>
         </div>
-        <div id="smartShortcutModal" class="shortcut-modal" onclick="closeSmartCanvasShortcuts()">
+        <div id="smartShortcutModal" class="shortcut-modal" role="dialog" aria-labelledby="smartShortcutHeading" onclick="closeSmartCanvasShortcuts()">
             <div class="shortcut-panel" onclick="event.stopPropagation()">
                 <div class="shortcut-head">
-                    <div class="shortcut-title"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg><span data-i18n="smart.shortcuts">快捷键</span></div>
+                    <div class="shortcut-title"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg><span id="smartShortcutHeading" data-i18n="smart.shortcuts">快捷键</span></div>
                     <button class="preview-icon-btn" type="button" onclick="closeSmartCanvasShortcuts()" title="关闭" aria-label="关闭快捷键" data-i18n-title="common.close"><svg class="ico w-4 h-4" aria-hidden="true"><use href="#i-x"/></svg></button>
                 </div>
+                <div class="shortcut-filter">
+                    <label class="shortcut-filter-label" for="smartShortcutSearch" data-i18n="smart.shortcutSearch">搜索快捷键</label>
+                    <input id="smartShortcutSearch" type="search" placeholder="输入键位或操作名称" data-i18n-placeholder="smart.shortcutSearchPlaceholder" autocomplete="off" />
+                </div>
                 <div class="shortcut-list">
+                    <div id="smartShortcutEmpty" class="shortcut-empty" role="status" data-i18n="smart.shortcutSearchEmpty" hidden>没有匹配的快捷键</div>
+                    <div class="shortcut-item"><span class="shortcut-keys"><kbd>?</kbd></span><span data-i18n="smart.shortcutOpen">打开快捷键面板</span></div>
+                    <div class="shortcut-item"><span class="shortcut-keys"><kbd>Ctrl / ⌘</kbd><kbd>S</kbd></span><span data-i18n="smart.saveNow">保存</span></div>
+                    <div class="shortcut-item"><span class="shortcut-keys"><kbd>Alt</kbd><kbd>K</kbd></span><span data-i18n="smart.search">跨项目搜索</span></div>
+                    <div class="shortcut-item"><span class="shortcut-keys"><kbd>Alt</kbd><kbd>J</kbd></span><span data-i18n="smart.shortcutAgentPanel">打开 Agent 面板</span></div>
                     <div class="shortcut-item"><span class="shortcut-keys"><kbd>Ctrl / ⌘</kbd></span><span data-i18n="smart.shortcutBoxSelect">单击节点或拖拽空白处，加选节点</span></div>
                     <div class="shortcut-item"><span class="shortcut-keys"><kbd>Alt</kbd></span><span data-i18n="smart.shortcutSubtractSelect">单击节点或拖拽空白处，减选节点</span></div>
                     <div class="shortcut-item"><span class="shortcut-keys"><kbd>Ctrl / ⌘</kbd></span><span data-i18n="smart.shortcutConnectDrag">拖动节点建立连线</span></div>

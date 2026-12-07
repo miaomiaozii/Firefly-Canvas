@@ -1287,7 +1287,7 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .log-title { font-size:14px; font-weight:900; color:var(--text); }
 .shortcut-modal { position:absolute; left:16px; right:auto; top:124px; z-index:57; width:360px; max-width:calc(100vw - 32px); max-height:min(560px, calc(100dvh - 140px)); min-height:0; display:flex; flex-direction:column; border:1px solid var(--line); border-radius:var(--radius-panel); background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); overflow:hidden; opacity:0; visibility:hidden; pointer-events:none; transform:translateY(-8px); transition:opacity .16s ease, transform .16s ease, visibility .16s ease; cursor:default; }
 .theme-dark .shortcut-modal { background:color-mix(in srgb, var(--panel) 94%, var(--transparent)); border-color:var(--line); }
-.shortcut-modal.open { opacity:1; visibility:visible; pointer-events:auto; transform:translateY(0); }
+.shortcut-modal.open { opacity:1; visibility:visible; pointer-events:auto; transform:translateY(0); transition-property:opacity, transform; }
 @media (min-width:901px) {
   .shell.shortcut-panel-open .world { pointer-events:none; }
 }
@@ -1295,6 +1295,10 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .shortcut-head { height:54px; padding:0 14px 0 16px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--line); }
 .shortcut-title { display:flex; align-items:center; gap:8px; color:var(--text); font-size:14px; font-weight:900; }
 .shortcut-title i,.shortcut-title svg { width:16px; height:16px; }
+.shortcut-filter { display:grid; gap:5px; padding:10px 12px 0; }
+.shortcut-filter-label,.shortcut-empty { font-size:var(--font-caption); color:var(--muted); }
+.shortcut-filter input { width:100%; min-height:32px; padding:0 10px; border:1px solid var(--line); border-radius:var(--radius-utility); background:var(--card); color:var(--text); font:inherit; }
+.shortcut-item[hidden] { display:none; }
 .shortcut-list { padding:12px; overflow:auto; display:flex; flex-direction:column; gap:8px; scrollbar-gutter:stable; scrollbar-width:thin; scrollbar-color:color-mix(in srgb, var(--muted) 72%, var(--transparent)) transparent; }
 .shortcut-list::-webkit-scrollbar { width:10px; height:10px; background:transparent; }
 .shortcut-list::-webkit-scrollbar-track { background:transparent; }
@@ -5203,6 +5207,8 @@ button.agent-tui-more:hover,
   backdrop-filter: none;
   transform: none;
 }
+.smart-top-left .smart-shortcut-toggle { position:relative; }
+.shortcut-key-hint { position:absolute; right:2px; bottom:1px; min-width:11px; border-radius:4px; background:var(--panel); color:var(--text); font-size:9px; line-height:11px; text-align:center; pointer-events:none; }
 .smart-top-left .retrieval-toggle { width: auto; min-width: 32px; max-width: 170px; gap: 4px; padding: 0 6px; }
 .smart-top-left .retrieval-toggle .retrieval-count { display: inline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* #623: 字节进度（槽位里第二个 small）不低于 12px。font-size 只能写在 smart-canvas.css：

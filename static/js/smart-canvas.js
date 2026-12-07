@@ -9788,23 +9788,89 @@ function positionSmartCanvasShortcuts(){
         .sort((a, b) => a.score - b.score)[0]?.top ?? safeTop;
     smartShortcutModal.style.top = `${Math.round(bestTop)}px`;
 }
+let smartShortcutOpener = null;
+function filterSmartCanvasShortcuts(){
+    const input = document.getElementById('smartShortcutSearch');
+    const normalize = text => text.toLowerCase().replace(/ctrl\s*\/\s*⌘/g, 'ctrl').replace(/[\s+]+/g, '');
+    const query = normalize(input?.value || '');
+    let visible = 0;
+    for(const row of smartShortcutModal?.querySelectorAll('.shortcut-item') || []){
+        row.hidden = !normalize(row.textContent || '').includes(query);
+        if(!row.hidden) visible++;
+    }
+    const empty = document.getElementById('smartShortcutEmpty');
+    if(empty) empty.hidden = visible > 0;
+}
 function openSmartCanvasShortcuts(){
+    const filter = document.getElementById('smartShortcutSearch');
+    if(!smartShortcutModal?.classList.contains('open')) smartShortcutOpener = document.activeElement;
     smartShortcutModal?.classList.add('open');
     shell?.classList.add('shortcut-panel-open');
     document.getElementById('smartShortcutToggle')?.setAttribute('aria-expanded', 'true');
+    filterSmartCanvasShortcuts();
     refreshIcons();
-    requestAnimationFrame(positionSmartCanvasShortcuts);
+    // #616: A freshly opened panel is not focusable until its visibility has been applied.
+    requestAnimationFrame(() => {
+        if(!smartShortcutModal?.classList.contains('open')) return;
+        positionSmartCanvasShortcuts();
+        filter?.focus({preventScroll:true});
+    });
 }
 function closeSmartCanvasShortcuts(){
+    const hadFocus = smartShortcutModal?.contains(document.activeElement);
     smartShortcutModal?.classList.remove('open');
     shell?.classList.remove('shortcut-panel-open');
-    document.getElementById('smartShortcutToggle')?.setAttribute('aria-expanded', 'false');
+    const toggle = document.getElementById('smartShortcutToggle');
+    toggle?.setAttribute('aria-expanded', 'false');
     smartShortcutModal?.style.removeProperty('top');
+    if(hadFocus){
+        const opener = smartShortcutOpener instanceof HTMLElement && smartShortcutOpener.isConnected && smartShortcutOpener !== document.body ? smartShortcutOpener : toggle;
+        opener?.focus({preventScroll:true});
+    }
+    smartShortcutOpener = null;
 }
-// #303: 开关按钮此前写死 onclick=open——再次点击只重开不收起。补 toggle 入口。
 function toggleSmartCanvasShortcuts(){
     if(shell?.classList.contains('shortcut-panel-open')) closeSmartCanvasShortcuts();
     else openSmartCanvasShortcuts();
+}
+/** @param {MouseEvent | null} [event] */
+function openSmartAgentPanel(event=null){
+    // #616: The toolbar click must not reach the shell's blank-canvas deselection.
+    event?.stopPropagation();
+    if(!canvas || canvasProjectGone || canvas.versionRestoreRequiresReload) return;
+    closeSmartCanvasShortcuts();
+    const selected = selectedNode();
+    const agent = isSmartAgentNode(selected) ? selected : canvasState.nodes.find(isSmartAgentNode);
+    if(agent){
+        closeCreateMenu();
+        focusAndSelectNode(agent.id);
+        focusAgentPanelInput(agent);
+        return;
+    }
+    // #616: Opening the Agent entry must not create a card or start an Agent.
+    const bounds = shell.getBoundingClientRect();
+    openCreateMenu({clientX:bounds.left + bounds.width / 2, clientY:bounds.top + bounds.height / 2});
+    createMenu?.querySelector('[data-create-type="agent"]')?.focus({preventScroll:true});
+}
+function handleSmartPanelShortcut(event){
+    if(event.defaultPrevented || event.repeat || imeComposing(event) || event.ctrlKey || event.metaKey
+        || isEditableTarget(event.target) || event.target?.isContentEditable || event.target?.closest?.('[role="textbox"]')
+        || window.FireflyEscapeStack?.size || canvas?.versionRestoreRequiresReload || canvasProjectGone
+        || smartSettingsModal?.classList.contains('open') || document.querySelector('dialog[open]')) return;
+    const key = event.key?.toLowerCase();
+    if(key === '?' && !event.altKey){
+        event.preventDefault();
+        openSmartCanvasShortcuts();
+    } else if(event.altKey && !event.shiftKey && key === 'k'){
+        event.preventDefault();
+        closeSmartCanvasShortcuts();
+        const search = document.getElementById('smartSearchToggle');
+        if(search?.getAttribute('aria-expanded') === 'true') document.getElementById('canvasSearchInput')?.focus();
+        else search?.click();
+    } else if(event.altKey && !event.shiftKey && key === 'j' && canvas){
+        event.preventDefault();
+        openSmartAgentPanel();
+    }
 }
 function conversationConnectedReferences(node){
     if(!node || !canvas) return [];
@@ -19331,7 +19397,10 @@ document.addEventListener('click', event => {
     if(!event.target.closest('.prompt-preset-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('.prompt-preset-save')) closePromptPresetPanel();
     if(!event.target.closest('.prompt-template-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('#composerTemplateBtn')) closePromptTemplatePanel();
 });
+document.getElementById('smartShortcutSearch')?.addEventListener('input', filterSmartCanvasShortcuts);
+document.getElementById('smartAgentPanelOpen')?.addEventListener('click', openSmartAgentPanel);
 document.addEventListener('keydown', event => {
+    handleSmartPanelShortcut(event);
     if(event.target.closest?.('#projectVideoChargeDialog')) return;
     if(document.querySelector('#smartHistoryLightbox.open') && !event.altKey && !event.ctrlKey && !event.metaKey){
         if(event.key === 'ArrowLeft'){
@@ -19646,6 +19715,7 @@ window.addEventListener('message', event => {
     }
 });
 window.addEventListener('studio-lang-change', () => {
+    filterSmartCanvasShortcuts();
     updateCanvasVersionRestoreNotice();
     const saveStateEl = document.getElementById('projectSaveState');
     if(saveStateEl && saveStateEl.dataset.state){
@@ -19796,7 +19866,7 @@ function enterSmartChatDock(){
 const SMART_TOOLBAR_GROUPS = [
     // Keep DOM and keyboard order aligned (#598); undo/redo classes avoid new core-module references.
     ['.smart-back', '.smart-undo', '.smart-redo'],
-    ['#smartHistoryToggle', '#assetToggle', '#btn-upload-excel', '#smartSearchToggle', '#smartChatDockOpen', '#smartRetrievalToggle'],
+    ['#smartHistoryToggle', '#assetToggle', '#btn-upload-excel', '#smartSearchToggle', '#smartChatDockOpen', '#smartAgentPanelOpen', '#smartRetrievalToggle'],
     ['#smartMarkedToggle', '#smartArrangeBtn', '#smartBatchRenameBtn', '#smartExcelExportBtn', '#smartAgentFollowToggle'],
     ['#smartShortcutToggle', '#smartSettingsLink'],
     ['#smartSaveButton'],

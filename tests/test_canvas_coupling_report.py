@@ -209,7 +209,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
             "owner_refs": 0,
             "category": "hub",
         })
-        self.assertEqual(rows["isSmartAgentNode"]["core_refs"], 5)
+        self.assertEqual(rows["isSmartAgentNode"]["core_refs"], 7)
         self.assertEqual(rows["isSmartAgentNode"]["owner_refs"], 11)
 
     def test_chat_reader_adapter_remains_measured_and_classified(self):
@@ -222,12 +222,13 @@ class CanvasCouplingReportTests(unittest.TestCase):
     def test_reverse_coupling_is_measurable_and_pinned(self):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
-        self.assertEqual(rev["reverse_names"], 289)
-        # #614: Validate the clicked cancellation against the node's actual pending tasks (ADR 0020).
-        self.assertEqual(rev["reverse_core_refs"], 1081)
-        self.assertEqual(rev["core_dominant_names"], 193)
-        self.assertEqual(rev["core_dominant_core_refs"], 888)
+        # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
+        self.assertEqual(rev["reverse_names"], 290)
+        self.assertEqual(rev["reverse_core_refs"], 1084)
+        self.assertEqual(rev["core_dominant_names"], 194)
+        self.assertEqual(rev["core_dominant_core_refs"], 889)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
+        self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
         self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 37)

@@ -5843,6 +5843,11 @@ function agentDockCollapseToggle(nodeId){
     syncAgentDock();
 }
 
+function focusAgentPanelInput(node){
+    if(agentDockState(node) && agentDockIsCollapsed(node.id)) agentDockCollapseToggle(node.id);
+    agentNodeRefsInput(node.id)?.focus({preventScroll:true});
+}
+
 function agentDockShouldAutoCollapse(node){
     const vw = window.innerWidth;
     if(vw < AGENT_DOCK_NARROW_VW) return true;
