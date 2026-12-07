@@ -19,6 +19,10 @@
   const DOCK_READY = 'firefly.chat-dock.capture-ready';
   const DOCK_PROBE = 'firefly.chat-dock.capture-probe';
   const DOCK_PROOF = 'firefly.chat-dock.capture-proof';
+  const DOCK_TITLE_READY = 'firefly.chat-dock.title-ready';
+  const DOCK_TITLE_REQUEST = 'firefly.chat-dock.title-request';
+  const DOCK_TITLE = 'firefly.chat-dock.title';
+  const MAX_TITLE_LENGTH = 200;
   const MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
   const ERRORS = new Set([
     'SELECT_ONE_IMAGE', 'CANVAS_NOT_READY', 'PROJECT_CHANGED', 'CAPTURE_FAILED',
@@ -26,14 +30,14 @@
   ]);
   const STRINGS = {
     SELECT_ONE_IMAGE: '请先在画布中选中一个可编辑的生图节点。',
-    CANVAS_NOT_READY: '请打开并刷新 Firefly 画布，确认项目已加载。',
+    CANVAS_NOT_READY: '请打开并刷新萤火画布，确认项目已加载。',
     PROJECT_CHANGED: '画布已切换项目，未复制。',
     CAPTURE_FAILED: '复制失败，请重试。',
     INVALID_IMAGE: '仅支持不超过 8 MiB 的 PNG、JPEG、GIF 或 WebP 图片。',
     NO_FREE_SPOT: '画布上没有可放置新节点的空位。',
-    CHOOSE_CANVAS: '打开了多个 Firefly 画布，请关闭多余的标签页后重试。',
+    CHOOSE_CANVAS: '打开了多个萤火画布，请关闭多余的标签页后重试。',
     IMAGE_UNAVAILABLE: '无法读取这张图片：网站可能限制跨域读取。可以右键复制图片，再到画布按 Ctrl+V 粘贴。',
-    PERMISSION_DENIED: '尚未授权此 Firefly 地址。',
+    PERMISSION_DENIED: '尚未授权此萤火画布地址。',
   };
 
   function asURL(value) {
@@ -80,6 +84,24 @@
   function exactKeys(value, keys) {
     return Boolean(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length &&
       keys.every(key => Object.hasOwn(value, key)));
+  }
+
+  function titleNonce(value) {
+    return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+  }
+
+  function validDockTitleRequest(data) {
+    return exactKeys(data, ['action', 'nonce']) && data.action === DOCK_TITLE_REQUEST && titleNonce(data.nonce);
+  }
+
+  function validDockTitle(data) {
+    return exactKeys(data, ['action', 'nonce', 'title']) && data.action === DOCK_TITLE && titleNonce(data.nonce) &&
+      typeof data.title === 'string' && data.title.length <= MAX_TITLE_LENGTH;
+  }
+
+  function clipDockTitle(title) {
+    // A UTF-16 cap must not turn an emoji cut at the boundary into a broken character.
+    return title.length <= MAX_TITLE_LENGTH ? title : title.slice(0, MAX_TITLE_LENGTH).replace(/[\uD800-\uDBFF]$/u, '');
   }
 
   function validEncodedImage(bytes) {
@@ -130,6 +152,7 @@
   globalThis.FireflyChatProtocol = Object.freeze({
     CHANNEL, DEFAULT_ORIGIN, ORIGIN_KEY, CANVAS_PATH, RELAY_ID, SET_ORIGIN, MAX_TEXT, MAX_BYTES, DOCK_READY, DOCK_PROBE, DOCK_PROOF,
     dockChild, listenForDockProof, dockCaptureSite: (site, framed) => DOCK_CAPTURE_SITES.has(site) || (SITES.has(site) && framed?.[site] === true),
+    DOCK_TITLE_READY, DOCK_TITLE_REQUEST, DOCK_TITLE, validDockTitleRequest, validDockTitle, clipDockTitle,
     chatSite, parseOrigin, originSetting, isCanvasURL, canvasPatterns, chooseCanvas, exactKeys, validCapture,
     failure, response, supportedMime: mime => MIMES.has(mime), errorText: error => STRINGS[error] ?? STRINGS.CAPTURE_FAILED,
   });

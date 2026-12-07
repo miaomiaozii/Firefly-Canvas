@@ -9,8 +9,36 @@
   if (docked) {
     P.listenForDockProof('canvas');
     FireflyChatDockDirect.listenInCanvas();
+    listenForTitleRequest();
   }
   FireflyChatDockSettingsHello.listenForPage(P.isCanvasURL);
+
+  function listenForTitleRequest() {
+    const parent = window.parent;
+    const shellOrigin = `chrome-extension://${chrome.runtime.id}`;
+    let nonce;
+    let lastTitle;
+    function publish() {
+      if (!nonce) return;
+      const title = P.clipDockTitle(document.title);
+      if (title === lastTitle) return;
+      lastTitle = title;
+      parent.postMessage({action: P.DOCK_TITLE, nonce, title}, shellOrigin);
+    }
+
+    window.addEventListener('message', event => {
+      if (!event.isTrusted || event.source !== parent || event.origin !== shellOrigin ||
+          !P.validDockTitleRequest(event.data)) return;
+      if (event.data.nonce !== nonce) {
+        nonce = event.data.nonce;
+        lastTitle = undefined;
+      }
+      publish();
+    });
+    // Read the live DOM so project renames and Agent prefixes use the same title as an ordinary tab.
+    new MutationObserver(publish).observe(document.head, {subtree: true, childList: true, characterData: true});
+    parent.postMessage({action: P.DOCK_TITLE_READY}, shellOrigin);
+  }
 
   const RESPONSE_TIMEOUT = 15_000;
   function forward(data) {

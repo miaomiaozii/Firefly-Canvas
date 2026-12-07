@@ -28,6 +28,35 @@ test('manifest has the stable ID, exact provider patterns, and no external messa
   assert.equal(manifest.declarative_net_request, undefined);
 });
 
+test('#640 title metadata is bounded text with exactly one document token', () => {
+  const nonce = '96308e52-350a-476e-8a0b-2acb80e5c12e';
+  const message = (title, extra) => ({action: P.DOCK_TITLE, nonce, title, ...extra});
+  assert.equal(P.clipDockTitle('  <b>萤火</b>  '), '  <b>萤火</b>  ');
+  assert.equal(P.clipDockTitle('字'.repeat(198) + '🔥尾'), '字'.repeat(198) + '🔥');
+  assert.equal(P.clipDockTitle('字'.repeat(199) + '🔥尾'), '字'.repeat(199));
+  assert.equal(P.validDockTitle(message('')), true);
+  assert.equal(P.validDockTitle(message('字'.repeat(200))), true);
+  for (const data of [message('字'.repeat(201)), message({html: 'title'}), message('valid', {extra: true}),
+    message('valid', {nonce: null}), message('valid', {action: 'status'})]) {
+    assert.equal(P.validDockTitle(data), false);
+  }
+});
+
+test('#640 packages the stock Firefly favicon and PNGs for extension management and the toolbar', () => {
+  assert.deepEqual(Object.keys(manifest.icons ?? {}), ['16', '32', '48', '128']);
+  assert.deepEqual(manifest.action.default_icon, manifest.icons);
+  for (const [size, path] of Object.entries(manifest.icons)) {
+    const png = readFileSync(join(__dirname, '..', path));
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(png.readUInt32BE(16), Number(size));
+    assert.equal(png.readUInt32BE(20), Number(size));
+  }
+  for (const name of ['firefly-logo.svg', 'firefly-logo.ico']) {
+    assert.deepEqual(readFileSync(join(__dirname, '..', 'icons', name)),
+      readFileSync(join(__dirname, '../../../static/img', name)));
+  }
+});
+
 test('exact chat and canvas origins and exact canvas path', () => {
   for (const site of sites) assert.equal(P.chatSite(`https://${site}/a?q=test`), site);
   for (const url of ['http://chatgpt.com/a', 'https://x.chatgpt.com/', 'https://chatgpt.com.evil.test/',

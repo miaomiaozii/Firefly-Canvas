@@ -20,8 +20,10 @@ const sampleGif = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 const fixtureCanvas = 'http://127.0.0.1:3000/static/smart-canvas.html?id=fixture';
 const canvasClient = resolve(extension, '../../static/js/chat-dock-client.js');
 const captureChannel = 'firefly.chat-capture.v1';
+const titleOrigin = 'http://127.0.0.1:3205';
+const defaultFixtureOrigin = new URL(fixtureCanvas).origin;
 
-async function withDockBrowser(run, {mock = false} = {}) {
+async function withDockBrowser(run, {mock = false, origin = defaultFixtureOrigin} = {}) {
   const work = await mkdtemp(join(tmpdir(), 'firefly-dock-515-'));
   let context;
   try {
@@ -42,6 +44,11 @@ async function withDockBrowser(run, {mock = false} = {}) {
       args: ['--disable-background-networking', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND',
         `--disable-extensions-except=${loadedExtension}`, `--load-extension=${loadedExtension}`],
     });
+    if (origin !== defaultFixtureOrigin) {
+      const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+      await worker.evaluate(fireflyOrigin => chrome.storage.local.set({fireflyOrigin}), origin);
+    }
+    const fixtureOrigins = new Set([defaultFixtureOrigin, 'http://127.0.0.1:3001', origin]);
     const requested = [];
     await context.addInitScript(channel => {
       window.receivedCaptures = [];
@@ -57,17 +64,20 @@ async function withDockBrowser(run, {mock = false} = {}) {
       const url = route.request().url();
       if (url.startsWith('chrome-extension:')) return route.continue();
       requested.push(url);
-      if (/^http:\/\/127\.0\.0\.1:300[01]\/$/.test(url)) return route.fulfill({contentType: 'text/html; charset=utf-8', body: `<!doctype html>
+      const {origin: requestOrigin, pathname, searchParams} = new URL(url);
+      const fixture = fixtureOrigins.has(requestOrigin);
+      if (fixture && pathname === '/') return route.fulfill({contentType: 'text/html; charset=utf-8', body: `<!doctype html>
         <style>body{font:16px system-ui;margin:24px} section{border:1px solid #aaa;border-radius:10px;padding:18px} a{display:block;margin-top:14px}</style>
         <h1>Firefly · 离线测试工作区</h1><section>示例项目<a href="/static/smart-canvas.html?id=fixture">打开画布</a></section>`});
-      if (/^http:\/\/127\.0\.0\.1:300[01]\/static\/smart-canvas\.html\?id=/.test(url)) {
+      if (fixture && pathname === '/static/smart-canvas.html' && searchParams.has('id')) {
         return route.fulfill({contentType: 'text/html; charset=utf-8', body: `<!doctype html>
+          <title>萤火画布 · 示例项目</title>
           <h1>示例画布</h1><label>提示词 <textarea></textarea></label>
           <button id="smartChatDockOpen" type="button">对话面板</button>
           <script src="/static/js/chat-dock-client.js"></script>
           <script>document.getElementById('smartChatDockOpen').onclick = window.FireflyChatDockClient.toggleDock;</script>`});
       }
-      if (/^http:\/\/127\.0\.0\.1:300[01]\/static\/js\/chat-dock-client\.js$/.test(url)) {
+      if (fixture && pathname === '/static/js/chat-dock-client.js') {
         return route.fulfill({contentType: 'text/javascript; charset=utf-8', path: canvasClient});
       }
       if (url === 'https://unrelated.invalid/embedded') {
@@ -97,6 +107,95 @@ async function withDockBrowser(run, {mock = false} = {}) {
     await rm(work, {recursive: true, force: true});
   }
 }
+
+test('#640 shell uses its product title and packaged favicon before a canvas loads', {timeout: 30_000}, () =>
+  withDockBrowser(async ({page}) => {
+    assert.equal(await page.title(), '萤火画布');
+    assert.deepEqual(await page.locator('link[rel="icon"]').evaluateAll(links => links.map(link => link.getAttribute('href'))),
+      ['icons/firefly-logo.ico', 'icons/firefly-logo.svg']);
+  }, {origin: titleOrigin}));
+
+test('#640 mirrors the live canvas title and ignores metadata from an unexpected origin or frame', {timeout: 30_000}, () =>
+  withDockBrowser(async ({page, context}) => {
+    const shellOrigin = await page.evaluate(() => location.origin);
+    const titleAction = 'firefly.chat-dock.title';
+    await context.addInitScript(({shellOrigin}) => {
+      window.addEventListener('message', event => {
+        if (event.isTrusted && event.origin === shellOrigin && event.source === parent &&
+            event.data?.action === 'firefly.chat-dock.title-request') window.titleNonce = event.data.nonce;
+      });
+    }, {shellOrigin});
+    const firefly = page.locator('#firefly-frame').contentFrame();
+    await firefly.getByRole('link', {name: '打开画布'}).click();
+    await firefly.getByRole('textbox', {name: '提示词'}).waitFor();
+    const canvas = page.frames().find(frame => frame.url().startsWith(`${titleOrigin}/static/smart-canvas.html`));
+    assert.ok(canvas);
+    const waitTitle = title => page.waitForFunction(title => document.title === title, title, {timeout: 4_000});
+    await waitTitle('萤火画布 · 示例项目');
+    const setTitle = title => canvas.evaluate(title => { document.title = title; }, title);
+    for (const title of ['萤火画布 · 改名后', '[1 …] 萤火画布 · 改名后', '(✓) [1 …] 萤火画布 · 改名后', '<b>只作文本</b>']) {
+      await setTitle(title);
+      await waitTitle(title);
+    }
+    await setTitle('字'.repeat(199) + '🔥尾');
+    await waitTitle('字'.repeat(199));
+    await setTitle('');
+    await waitTitle('萤火画布');
+    const currentTitle = '萤火画布 · 仍在画布';
+    await setTitle(currentTitle);
+    await waitTitle(currentTitle);
+    const nonce = await canvas.evaluate(() => window.titleNonce);
+    assert.equal(typeof nonce, 'string');
+    const expectIgnored = async (from, origin, sameFrame, data) => {
+      await page.evaluate(({origin, sameFrame, data}) => {
+        window.titleGuardReceipt = null;
+        window.addEventListener('message', function seen(event) {
+          if (!event.isTrusted || event.origin !== origin ||
+              (event.source === document.getElementById('firefly-frame').contentWindow) !== sameFrame ||
+              Object.keys(data).some(key => event.data?.[key] !== data[key])) return;
+          window.removeEventListener('message', seen);
+          window.titleGuardReceipt = document.title;
+        });
+      }, {origin, sameFrame, data});
+      await from.evaluate(({data, shellOrigin}) => parent.postMessage(data, shellOrigin), {data, shellOrigin});
+      await page.waitForFunction(() => window.titleGuardReceipt !== null);
+      assert.equal(await page.evaluate(() => window.titleGuardReceipt), currentTitle);
+    };
+    const payload = {action: titleAction, nonce, title: '不该显示'};
+    await expectIgnored(canvas, titleOrigin, true, {...payload, nonce: '96308e52-350a-476e-8a0b-2acb80e5c12e'});
+    await expectIgnored(canvas, titleOrigin, true, {...payload, title: '字'.repeat(201)});
+    await expectIgnored(canvas, titleOrigin, true, {...payload, action: 'wrong-message-type'});
+
+    const wrongFrameURL = `${titleOrigin}/sibling`;
+    await page.route(wrongFrameURL, route => route.fulfill({contentType: 'text/html', body: '<title>测试同源兄弟 iframe</title>'}));
+    await page.evaluate(url => new Promise(resolve => {
+      const frame = document.createElement('iframe');
+      frame.src = url;
+      frame.onload = () => resolve();
+      document.body.append(frame);
+    }), wrongFrameURL);
+    const sibling = page.frames().find(frame => frame.url() === wrongFrameURL);
+    assert.ok(sibling);
+    await expectIgnored(sibling, titleOrigin, false, payload);
+
+    // Keep the current frame's load pending so only the origin check can reject this otherwise valid message.
+    const wrongOrigin = 'http://127.0.0.1:3206';
+    const wrongURL = `${wrongOrigin}/away`;
+    let finishLoad;
+    const holdLoad = new Promise(resolve => { finishLoad = resolve; });
+    await page.route(wrongURL, route => route.fulfill({contentType: 'text/html', body: '<img src="/hold-load.png">'}));
+    await page.route(`${wrongOrigin}/hold-load.png`, async route => { await holdLoad; await route.abort(); });
+    try {
+      await canvas.goto(wrongURL, {waitUntil: 'domcontentloaded'});
+      await expectIgnored(canvas, wrongOrigin, true, payload);
+    } finally {
+      finishLoad();
+    }
+    await waitTitle('萤火画布');
+    await canvas.goto(`${titleOrigin}/static/smart-canvas.html?id=next`);
+    await waitTitle('萤火画布 · 示例项目');
+    assert.notEqual(await canvas.evaluate(() => window.titleNonce), nonce);
+  }, {origin: titleOrigin}));
 
 async function shot(page, name) {
   if (!screenshotDir) return;
@@ -166,7 +265,7 @@ test('manual dock capture stays in its one Firefly document, including after a s
     }
     await site.selectOption('www.doubao.com');
     await openCaptureMenu();
-    await host.getByText('请打开并刷新 Firefly 画布，确认项目已加载。').waitFor();
+    await host.getByText('请打开并刷新萤火画布，确认项目已加载。').waitFor();
     assert.deepEqual(await outside.evaluate(() => window.receivedCaptures), []);
     await canvas.getByRole('link', {name: '打开画布'}).click();
     await openCaptureMenu();
@@ -221,7 +320,7 @@ test('manual dock capture stays in its one Firefly document, including after a s
     }, fixtureCanvas);
     await page.locator('body > iframe').contentFrame().getByRole('heading', {name: '示例画布'}).waitFor();
     await openCaptureMenu();
-    await host.getByText('请打开并刷新 Firefly 画布，确认项目已加载。').waitFor();
+    await host.getByText('请打开并刷新萤火画布，确认项目已加载。').waitFor();
     assert.deepEqual(await received(canvas), expected);
     await duplicate.evaluate(frame => frame.remove());
     const wrongOrigin = fixtureCanvas.replace(':3000', ':3001');
@@ -230,7 +329,7 @@ test('manual dock capture stays in its one Firefly document, including after a s
     await changed;
     await canvas.getByRole('heading', {name: '示例画布'}).waitFor();
     await openCaptureMenu();
-    await host.getByText('请打开并刷新 Firefly 画布，确认项目已加载。').waitFor();
+    await host.getByText('请打开并刷新萤火画布，确认项目已加载。').waitFor();
     assert.deepEqual(await received(canvas), []);
     assert.deepEqual(await received(otherCanvas), []);
     assert.deepEqual(await outside.evaluate(() => window.receivedCaptures), []);
@@ -239,7 +338,7 @@ test('manual dock capture stays in its one Firefly document, including after a s
     await options.goto(new URL('options.html', shell).href);
     await options.locator('#firefly-origin').fill('http://127.0.0.1:3001');
     await options.getByRole('button', {name: '授权并保存'}).click();
-    await options.getByText('已保存，请刷新 Firefly 画布标签页。').waitFor();
+    await options.getByText('已保存，请刷新萤火画布标签页。').waitFor();
     await options.close();
     await page.bringToFront();
     await page.reload();

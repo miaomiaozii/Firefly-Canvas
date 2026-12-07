@@ -24,7 +24,7 @@
       const granted = origin === P.DEFAULT_ORIGIN || await chrome.permissions.request({origins: [P.canvasPatterns(origin).permission]});
       const reply = granted ? P.response(await chrome.runtime.sendMessage({action: P.SET_ORIGIN, origin})) : P.failure('PERMISSION_DENIED');
       if (reply.ok) input.value = origin;
-      result.textContent = reply.ok ? '已保存，请刷新 Firefly 画布标签页。' : P.errorText(reply.error);
+      result.textContent = reply.ok ? '已保存，请刷新萤火画布标签页。' : P.errorText(reply.error);
     } catch {
       result.textContent = '设置未保存，请重试。';
     } finally {

@@ -240,8 +240,21 @@
   }
 
   const fireflyFrame = byId('firefly-frame');
+  const loadingTitle = document.title;
   let fireflyOrigin;
   let proofNonce;
+  let titleNonce;
+  function requestCanvasTitle() {
+    if (!fireflyOrigin || !titleNonce) return;
+    fireflyFrame.contentWindow?.postMessage({action: P.DOCK_TITLE_REQUEST, nonce: titleNonce}, fireflyOrigin);
+  }
+  window.addEventListener('message', event => {
+    if (!event.isTrusted || !fireflyOrigin || event.origin !== fireflyOrigin ||
+        event.source !== fireflyFrame.contentWindow) return;
+    const data = event.data;
+    if (P.exactKeys(data, ['action']) && data.action === P.DOCK_TITLE_READY) requestCanvasTitle();
+    else if (P.validDockTitle(data) && data.nonce === titleNonce) document.title = data.title || loadingTitle;
+  });
   function publishDockVisibility(restoreFocus = false) {
     if (!fireflyOrigin) return;
     fireflyFrame.contentWindow?.postMessage({
@@ -250,6 +263,10 @@
   }
   fireflyFrame.addEventListener('load', () => {
     proofNonce = undefined;
+    // A frame can retain its WindowProxy after navigation; correlate titles with the latest load.
+    document.title = loadingTitle;
+    titleNonce = crypto.randomUUID();
+    requestCanvasTitle();
     publishDockVisibility();
   });
 

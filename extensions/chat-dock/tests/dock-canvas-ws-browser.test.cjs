@@ -102,7 +102,7 @@ test('a real direct dock registers its canvas, receives MCP updates, and release
     await page.goto(`${dock}/options.html`);
     await page.locator('#firefly-origin').fill(origin);
     await page.getByRole('button', {name: '授权并保存'}).click();
-    await page.getByText('已保存，请刷新 Firefly 画布标签页。', {exact: true}).waitFor({timeout: 8000});
+    await page.getByText('已保存，请刷新萤火画布标签页。', {exact: true}).waitFor({timeout: 8000});
     await page.goto(origin);
     await page.locator(`[aria-labelledby="project-name-${project}"]`).click();
     const shell = new RegExp(`/canvas\\.html\\?.+&direct=1`);

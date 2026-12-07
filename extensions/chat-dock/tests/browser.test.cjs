@@ -130,7 +130,7 @@ test('unpacked MV3 runs the manual control and relay on offline fixtures', {time
     await chat.bringToFront();
     await selectWord();
     await chip.click();
-    await host.getByText('打开了多个 Firefly 画布，请关闭多余的标签页后重试。').waitFor();
+    await host.getByText('打开了多个萤火画布，请关闭多余的标签页后重试。').waitFor();
     assert.equal((await emitted()).length, 5);
     assert.deepEqual(await duplicate.evaluate(() => window.fixture.captured), []);
 
@@ -140,7 +140,7 @@ test('unpacked MV3 runs the manual control and relay on offline fixtures', {time
     await options.locator('#firefly-origin').fill('http://127.0.0.1:3001');
     await options.getByRole('button', {name: '授权并保存'}).click();
     await options.waitForFunction(() => document.getElementById('result').textContent, undefined, {timeout: 5000});
-    assert.equal(await options.locator('#result').textContent(), '已保存，请刷新 Firefly 画布标签页。');
+    assert.equal(await options.locator('#result').textContent(), '已保存，请刷新萤火画布标签页。');
     assert.equal((await worker.evaluate(() => chrome.scripting.getRegisteredContentScripts()))[0]?.id, 'firefly-chat-capture-canvas');
     await otherPort.reload();
     await chat.bringToFront();
