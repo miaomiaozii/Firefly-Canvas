@@ -1426,6 +1426,8 @@
         "smart.regenerateNewCharge": { zh: "重新生成会提交新请求，可能产生费用。不会恢复已删除的原图。", en: "Regenerating sends a new request and may incur a charge. It will not restore the deleted original." },
         "smart.regenerateNewChargeGeneric": { zh: "重新生成会提交新请求，可能产生费用。", en: "Regenerating sends a new request and may incur a charge." },
         "smart.stateGenerating": { zh: "生成中 {done}/{total}", en: "Generating {done}/{total}" },
-        "smart.stateFetchingShort": { zh: "取回中", en: "Retrieving" }
+        "smart.stateFetchingShort": { zh: "取回中", en: "Retrieving" },
+        // #620 选中态铭牌「已选中」（与状态徽标同盒显示）。
+        "smart.stateSelected": { zh: "已选中", en: "Selected" }
     });
 })();

@@ -4940,15 +4940,21 @@ button.agent-tui-more:hover,
   box-shadow: 0 0 0 1px var(--select-halo), 0 0 0 3px var(--select);
 }
 /* #597 状态徽标：8px 状态色点 + 文案（JS 写 data-state-label，走 i18n）。
-   放在节点左下外侧，避开左上外置的文件名徽标；失败节点只有色点（文案在失败卡里）。 */
+   #620：位置从节点左下外侧移到节点内部左上方（节点根相对 left:10px; top:70px，色点 left:18px; top:77px）。
+   原来挂在节点底边下方 2-24px 时，节点上下挨近（自动排版最小间距 56px，DOM 高度超过排版用的
+   rect.height 时真实间距更小）就会被下方节点整块盖住：.image-node 自身是 z-index:2 的层叠上下文、
+   .image-node.selected 是 z-index:10，伪元素的 z-index 只在自身节点内有效，所以只提高伪元素层级无效，
+   提高整节点层级又会压过相邻节点。放在节点内、文件名徽标那一行的下方，不与 head（标题/meta/计时药丸/
+   删除按钮）和 body 底部的运行中状态栏冲突，也不遮挡相邻节点的标题与端口。失败节点只有色点。 */
 .image-node[data-state]::before,
 .image-node.node-running::before,
 .image-node.node-pending::before,
-.image-node:has(> .node-body > .generation-failed)::before {
+.image-node:has(> .node-body > .generation-failed)::before,
+.image-node[data-selected-label]:not([data-state-label]).selected::before {
   content: "";
   position: absolute;
-  left: 8px;
-  bottom: -17px;
+  left: 18px;
+  top: 77px;
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -4956,11 +4962,12 @@ button.agent-tui-more:hover,
   pointer-events: none;
   z-index: 9;
 }
-.image-node[data-state-label]::after {
+.image-node[data-state-label]::after,
+.image-node[data-selected-label]:not([data-state-label]).selected::after {
   content: attr(data-state-label);
   position: absolute;
-  left: 0;
-  bottom: -24px;
+  left: 10px;
+  top: 70px;
   height: 22px;
   padding: 0 10px 0 22px;
   display: inline-flex;
@@ -4979,6 +4986,22 @@ button.agent-tui-more:hover,
 }
 .image-node[data-state="regen"]::after { color: var(--page); background: var(--text); border-color: var(--text); }
 .image-node[data-state="regen"]::before { background: var(--page); }
+/* #620 选中态铭牌「已选中」：与状态药丸同盒显示（plan-final 3.5）。
+   选择变化只切 .selected 类、不触发整棵画布重绘，所以 data-selected-label 由 render() 无条件写入，
+   是否显示由 .selected 决定（否则取消选中后会残留「已选中」）。
+   只有选中时用 --select 色；状态与选中同时成立时两者都显示。 */
+.image-node[data-selected-label]:not([data-state-label]).selected::after {
+  content: attr(data-selected-label);
+  color: var(--select);
+  background: color-mix(in srgb, var(--select) 12%, var(--card));
+  border-color: color-mix(in srgb, var(--select) 28%, var(--line));
+}
+.image-node[data-selected-label]:not([data-state-label]).selected:not(.node-running):not(.node-pending):not(:has(> .node-body > .generation-failed))::before {
+  background: var(--select);
+}
+.image-node[data-state-label][data-selected-label].selected::after {
+  content: attr(data-state-label) " · " attr(data-selected-label);
+}
 /* #597 低缩放：有效字号 < 9px（12px × 0.75）时淡出文字，只留状态色点与环。 */
 .image-node .image-name-badge,
 .image-node .node-hint,
@@ -4986,7 +5009,8 @@ button.agent-tui-more:hover,
 .canvas-low-zoom .image-node .image-name-badge,
 .canvas-low-zoom .image-node .node-hint,
 .canvas-low-zoom .image-node .run-time-pill,
-.canvas-low-zoom .image-node[data-state-label]::after { opacity: 0; }
+.canvas-low-zoom .image-node[data-state-label]::after,
+.canvas-low-zoom .image-node[data-selected-label]::after { opacity: 0; }
 .canvas-low-zoom .image-node .node-title,
 .canvas-low-zoom .image-node .node-head-meta { visibility: hidden; }
 /* #597 连线：颜色/线宽/透明度改由 CSS 决定（JS 只输出类名）；状态类写在色调类之后，优先级相同故后者生效。 */

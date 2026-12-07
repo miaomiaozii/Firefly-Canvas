@@ -34,19 +34,16 @@
 }
 
 /* 加载状态 */
+/* #620：去掉无限旋转，改成静态圆环（与画布占位 spinner 一致）。 */
 .excel-import-spinner {
     width: 40px;
     height: 40px;
     border: 4px solid var(--line);
     border-top-color: var(--accent);
     border-radius: 50%;
-    animation: excel-spin 1s linear infinite;
     margin: 0 auto 16px;
 }
 
-@keyframes excel-spin {
-    to { transform: rotate(360deg); }
-}
 
 .excel-import-message {
     text-align: center;
