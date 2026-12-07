@@ -373,8 +373,8 @@ input:focus-visible {
   inset: 0;
   inline-size: 100%;
   block-size: 100%;
-  /* #598：封面完整显示不裁主体，居中留白（plan 4.1）。 */
-  object-fit: contain;
+  /* 用户 2026-12-07 裁定：封面撑满卡片，接受裁边；推翻 #598 的完整显示留白。 */
+  object-fit: cover;
   object-position: center;
   background: var(--soft);
   pointer-events: none;
