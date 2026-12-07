@@ -363,9 +363,25 @@ input:focus-visible {
   background: var(--soft);
 }
 
-/* #598：占位线稿不再绘制；JS 仍会插入该节点，这里只负责不显示，免得撑破 16:10 占位。 */
+/* 用户 2026-12-07 裁定：没有封面的项目恢复占位线稿，推翻 #598 的不显示；底色仍按 #598 只用中性色。 */
 .project-thumb-mark {
-  display: none;
+  position: absolute;
+  inset: 0;
+  inline-size: min(44%, calc(var(--space-24) * 5));
+  block-size: 100%;
+  margin-inline: auto;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  fill: none;
+}
+
+.project-thumb-frame {
+  stroke-opacity: .45;
+}
+
+.project-thumb-mark circle {
+  fill: var(--soft);
 }
 
 .project-cover {

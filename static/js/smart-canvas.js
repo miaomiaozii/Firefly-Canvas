@@ -11266,7 +11266,9 @@ function render(){
                     ? 'regen'
                     : '';
         const nodeStateAttr = nodeState ? ` data-state="${nodeState}"` : '';
-        const nodeStateLabel = nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending);
+        // 用户 2026-12-07 裁定：主体已经显示「原图已删除 / 需要重新生成」面板时，不再在外面挂同一句话的状态药丸。
+        const regenPanelShown = nodeState === 'regen' && isSmartImageNode(node) && imgs.length === 0;
+        const nodeStateLabel = regenPanelShown ? '' : nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending);
         const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
         // #620：选择变化只切 .selected 类、不触发整棵画布重绘，所以文案由 render() 写入、是否显示由 CSS 的 .selected 决定。
         // 返工：只有主体是图片/视频的节点（有图）才写「已选中」；空节点、失败节点和所有非图片节点
