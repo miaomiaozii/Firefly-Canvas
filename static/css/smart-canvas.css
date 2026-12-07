@@ -5640,3 +5640,27 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 .retrieval-node:not(.retrieval-single):not(.retrieval-frame):has(details[open]) > .thumb-grid {
   overflow: auto;
 }
+/* #631：放大适配。追加在末尾，覆盖前面同特异性的旧规则（同一选择器多代并存时后者胜）。 */
+.smart-marked-records-toggle { flex:none; display:inline-flex; align-items:center; gap:5px; height:26px; padding:0 10px; border-radius:var(--radius-utility); border:var(--space-1) solid var(--control-line); background:var(--card); color:var(--text); font-size:var(--font-caption); font-weight:var(--weight-medium); cursor:pointer; }
+.smart-marked-records-toggle:hover { background:var(--raised); border-color:var(--line-strong); }
+.smart-marked-records-toggle i, .smart-marked-records-toggle svg { width:12px; height:12px; }
+.smart-marked-name { display:flex; flex-direction:column; gap:1px; min-width:0; overflow:hidden; white-space:normal; text-overflow:clip; }
+.smart-marked-name-file { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.smart-marked-name-meta { color:var(--muted); font-size:var(--font-caption); white-space:normal; overflow-wrap:anywhere; }
+.smart-marked-export-file span { white-space:normal; overflow-wrap:anywhere; text-overflow:clip; }
+.log-list { overflow-y:auto; }
+.log-item, .log-item.failed { height:auto; min-height:274px; }
+.log-meta { max-height:none; flex-wrap:wrap; row-gap:2px; }
+.log-chip { max-width:none; height:auto; min-height:14px; line-height:1.35; white-space:normal; overflow:visible; text-overflow:clip; overflow-wrap:anywhere; }
+.log-chip.model-chip { flex:0 1 auto; min-width:0; max-width:100%; height:auto; min-height:14px; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.log-subline { white-space:normal; max-height:none; min-height:0; line-height:1.4; overflow:visible; overflow-wrap:anywhere; }
+.log-subline span { display:inline; max-width:none; overflow:visible; text-overflow:clip; white-space:normal; }
+.log-prompt-preview { min-height:28px; max-height:none; align-items:center; }
+button.log-prompt-preview { padding:2px 6px; border:var(--space-1) solid var(--line); border-radius:var(--radius-utility); background:var(--soft); }
+button.log-prompt-preview svg { width:14px; height:14px; }
+.log-prompt-text { display:block; position:relative; line-height:1.35; max-height:4lh; overflow:hidden; text-overflow:clip; white-space:normal; overflow-wrap:anywhere; }
+.log-buttons { flex:0 0 auto; flex-wrap:wrap; row-gap:3px; }
+/* #631 (review 932): 卡片变高后放宽历史面板高度，让按钮行在 100%/125% 下不用滚动就看得见；缩略图保持 168px。 */
+.log-modal { height: min(460px, calc(100dvh - 32px)); }
+/* #631 (review 932): 渐隐只落在第 4 行；短提示词的盒子不到 3 行高时渐隐落在盒子外被 overflow 裁掉，不会盖住文字。渐隐终点色用提示词按钮自身的底色 --soft（用 --card 会在第 4 行上留一条比底色亮的带子）。 */
+.log-prompt-text::after { content: ""; position: absolute; left: 0; right: 0; top: calc(3lh); height: 1lh; background: linear-gradient(to bottom, var(--transparent), var(--soft)); pointer-events: none; }

@@ -87,11 +87,11 @@ input:focus-visible {
   font-weight: var(--weight-strong);
 }
 
-.project-brand-dot {
+.project-brand-logo {
+  display: block;
   inline-size: calc(var(--space-12) + var(--space-6));
   aspect-ratio: 1;
-  border-radius: var(--radius-pill);
-  background: radial-gradient(circle at 35% 35%, var(--accent), color-mix(in srgb, var(--accent) 40%, var(--transparent)));
+  border-radius: var(--radius-image);
 }
 
 .project-bar-divider {
@@ -323,9 +323,9 @@ input:focus-visible {
   box-shadow: var(--shadow-control);
 }
 
-.project-card:hover {
-  border-color: var(--line-strong);
-  box-shadow: var(--shadow-node);
+.project-card:hover,
+.project-card:focus-within {
+  border-color: var(--accent);
 }
 
 .project-create {

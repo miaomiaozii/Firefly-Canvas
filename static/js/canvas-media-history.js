@@ -828,6 +828,15 @@ function markedDisplayNames(items){
         ? `${label} · ${markedItemDisambiguation(list[index])}` : label));
 }
 
+// #631：已标记面板把「文件名 · 日期 #序号」拆成两行——文件名可省略号，日期必须完整可见。
+// 只在显示层拆，不动 markedDisplayNames（素材抽屉共用同一份去歧义结果）；按第一个 ' · ' 切，
+// 生成器默认名后面的日期/序号/短前缀都会落到第二行。
+function markedNameParts(label){
+    const full = String(label == null ? '' : label);
+    const cut = full.indexOf(' · ');
+    return cut > 0 ? [full.slice(0, cut), full.slice(cut + 3)] : [full, ''];
+}
+
 function renderSmartMarkedPanel(){
     const count = getMarkedAssetIds().length;
     const badge = document.getElementById('smartMarkedCount');
@@ -843,10 +852,14 @@ function renderSmartMarkedPanel(){
     // 同名同分钟的生成器默认名在这一列里会撞，去歧义统一走 markedDisplayNames。
     const displayNames = markedDisplayNames(items);
     const markedName = (item, i) => displayNames[i];
+    const markedNameHtml = (item, i) => {
+        const [file, meta] = markedNameParts(markedName(item, i));
+        return `<span class="smart-marked-name-file">${escapeHtml(file)}</span><span class="smart-marked-name-meta">${escapeHtml(meta)}</span>`;
+    };
     list.innerHTML = items.map((item, i) => `
         <div class="smart-marked-item" data-asset-id="${escapeAttr(item.asset_id)}">
             <img class="smart-marked-thumb" src="${escapeAttr(item.url)}" alt="">
-            <span class="smart-marked-name" title="${escapeAttr(markedName(item, i))}">${escapeHtml(markedName(item, i))}</span>
+            <span class="smart-marked-name" title="${escapeAttr(markedName(item, i))}">${markedNameHtml(item, i)}</span>
             <button class="mini-x smart-marked-download" type="button" title="${escapeAttr(tr('smart.nodeDownload'))}" data-i="${i}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg></button>
             <button class="mini-x smart-marked-unmark image-marked" type="button" title="${escapeHtml(tr('smart.unmarkImage'))}" data-asset-id="${escapeAttr(item.asset_id)}"><svg class="ico" aria-hidden="true"><use href="#i-star"/></svg></button>
         </div>`).join('');

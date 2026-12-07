@@ -122,9 +122,9 @@ test('renderSmartMarkedPanel: title 带完整名字，不被截断', () => {
     assert.ok(html.includes('title="一张非常长的中文素材名字-最终确认稿-v12.png"'),
         `title 必须是完整名字，实际渲染：${html}`);
     // data-asset-id / img src 里出现 hex 是正常的；只能断言**显示名文本**不能是裸 asset_id。
-    const shown = /<span class="smart-marked-name"[^>]*>([^<]*)</.exec(html);
-    assert.ok(shown, `没有渲染出 .smart-marked-name：${html}`);
-    assert.equal(shown[1], '一张非常长的中文素材名字-最终确认稿-v12.png');
+    const shown = /<span class="smart-marked-name-file">([^<]*)<\/span><span class="smart-marked-name-meta">([^<]*)<\/span>/.exec(html);
+    assert.ok(shown, `没有渲染出 .smart-marked-name-file/-meta：${html}`);
+    assert.equal(`${shown[1]}${shown[2]}`, '一张非常长的中文素材名字-最终确认稿-v12.png');
 });
 
 // --- 生成器默认名去歧义（#224 存量回填后暴露，用户定的方案：带生成时间）----
@@ -289,8 +289,8 @@ test('renderSmartMarkedPanel: 同名的默认名必须在列表里显示成不�
     const list = harness.element('smartMarkedList');
     harness.element('smartMarkedCount');
     fn(ctx, 'renderSmartMarkedPanel')();
-    const shown = [...String(list.innerHTML || '').matchAll(/<span class="smart-marked-name"[^>]*>([^<]*)</g)]
-        .map(match => match[1]);
+    const shown = [...String(list.innerHTML || '').matchAll(/<span class="smart-marked-name-file">([^<]*)<\/span><span class="smart-marked-name-meta">([^<]*)<\/span>/g)]
+        .map(match => `${match[1]}${match[2]}`);
     assert.equal(shown.length, 2, `两行都没渲染出来：${list.innerHTML}`);
     assert.notEqual(shown[0], shown[1], `同名默认名显示成一样了：${shown.join(' | ')}`);
 });
@@ -308,8 +308,8 @@ test('renderSmartMarkedPanel: 同一分钟生成的同名默认名要再退回�
     const list = harness.element('smartMarkedList');
     harness.element('smartMarkedCount');
     fn(ctx, 'renderSmartMarkedPanel')();
-    const shown = [...String(list.innerHTML || '').matchAll(/<span class="smart-marked-name"[^>]*>([^<]*)</g)]
-        .map(match => match[1]);
+    const shown = [...String(list.innerHTML || '').matchAll(/<span class="smart-marked-name-file">([^<]*)<\/span><span class="smart-marked-name-meta">([^<]*)<\/span>/g)]
+        .map(match => `${match[1]}${match[2]}`);
     assert.equal(shown.length, 2);
     assert.notEqual(shown[0], shown[1], `同一分钟的同名默认名没区分开：${shown.join(' | ')}`);
     assert.ok(shown.every(text => /(?:0f0273|a1b2c3)$/.test(text)), `没退回短前缀：${shown.join(' | ')}`);
