@@ -17,6 +17,7 @@ $uri = "http://127.0.0.1:$Port/"
 $script:server = $null
 $script:boot = $null
 $script:readyPath = $null
+$script:restartPath = $null
 $script:ready = $false
 $script:wantBrowser = -not $AutoStart
 $script:transition = ''
@@ -49,12 +50,16 @@ function Stop-FireflyDesktopTree {
         $script:server = $null
     }
     Clear-FireflyReadyFile
+    if ($script:restartPath) {
+        Remove-Item -LiteralPath $script:restartPath -ErrorAction SilentlyContinue
+    }
     $script:ready = $false
 }
 
 function Start-FireflyDesktopService {
     $script:boot = New-FireflyBootLogPaths -LogDir $logDir
     $script:readyPath = $script:boot.Stdout + '.ready'
+    $script:restartPath = $script:readyPath + '.restart'
     $script:ready = $false
     $script:server = [FireflyDesktop.FireflyDesktopProcess]::new(
         $python, $root, $script:boot.Stdout, $script:boot.Stderr, $script:readyPath)
@@ -75,18 +80,28 @@ function Show-FireflyDesktopError([string]$Message) {
     if ($script:context) { $script:context.ExitThread() }
 }
 
-function Request-FireflyTransition([string]$Action) {
+function Request-FireflyTransition([string]$Action, [switch]$FromPage) {
     if ($script:transition -eq 'exit') { return }
     $script:transition = $Action
-    $script:deadline = [DateTime]::UtcNow.AddSeconds(8)
+    # The page may give up waiting, but that must never interrupt the project's shutdown writes.
+    $script:deadline = if ($FromPage) { $null } else { [DateTime]::UtcNow.AddSeconds(8) }
     if ($script:server) { $script:server.RequestStop() }
     if ($Action -eq 'exit') { $script:tray.Visible = $false }
 }
 
 function Update-FireflyDesktop {
     if ($activation.WaitOne(0)) { $script:wantBrowser = $true }
+    if ($script:server -and $script:transition -ne 'exit' -and $null -ne $script:deadline -and
+            (Test-Path -LiteralPath $script:restartPath -PathType Leaf)) {
+        Request-FireflyTransition 'restart' -FromPage
+    }
     if ($script:transition) {
-        if ($script:server -and -not $script:server.HasExited -and [DateTime]::UtcNow -lt $script:deadline) { return }
+        if ($script:server -and -not $script:server.HasExited -and
+                ($null -eq $script:deadline -or [DateTime]::UtcNow -lt $script:deadline)) { return }
+        if ($null -eq $script:deadline -and
+                (Get-Content -LiteralPath $script:restartPath -Raw -Encoding ASCII -ErrorAction SilentlyContinue) -cne 'clean') {
+            throw '服务未正常完成关闭，已取消自动重启。'
+        }
         Stop-FireflyDesktopTree
         if ($script:transition -eq 'exit') {
             $script:timer.Stop()

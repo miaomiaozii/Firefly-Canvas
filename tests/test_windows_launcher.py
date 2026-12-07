@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -44,8 +45,6 @@ class WindowsLauncherTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "win32", "Windows restart tool")
 class RestartEnvironmentTests(unittest.TestCase):
     def test_development_restart_excludes_only_the_harness_variables_from_server(self):
-        import tempfile
-
         injected = {
             key: f"fixture-{key}"
             for key in (
@@ -61,32 +60,29 @@ class RestartEnvironmentTests(unittest.TestCase):
             tools.mkdir()
             for name in ("restart-firefly.ps1", "firefly-boot-logs.ps1"):
                 shutil.copyfile(ROOT / "tools" / name, tools / name)
-            # Use real process creation and redirection, without touching the running service or opening a browser.
-            (tools / "run-server.py").write_text(
-                "import json, os\n"
-                f"print(json.dumps({{key: os.environ[key] for key in {list(injected | preserved)!r} if key in os.environ}}), flush=True)\n",
-                encoding="utf-8",
-            )
-            (tools / "wait-for-local-server.ps1").write_text("exit 0\n", encoding="ascii")
+            names = ', '.join(f"'{name}'" for name in injected | preserved)
             (root / "check.ps1").write_text(
                 "param([string]$PythonPath)\n"
                 "$ErrorActionPreference = 'Stop'\n"
                 "function Get-NetTCPConnection { [CmdletBinding()] param($LocalPort, $State) }\n"
                 "function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) }\n"
                 "function Stop-Process { throw 'test must not stop a process' }\n"
-                "$children = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()\n"
+                "$launches = [System.Collections.Generic.List[string]]::new()\n"
                 "function Start-Process {\n"
                 "  param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle,\n"
                 "        $RedirectStandardOutput, $RedirectStandardError)\n"
-                "  $children.Add((Microsoft.PowerShell.Management\\Start-Process @PSBoundParameters -PassThru))\n"
-                "}\n"
-                "try { & (Join-Path $PSScriptRoot 'tools/restart-firefly.ps1') -PythonPath $PythonPath }\n"
-                "finally {\n"
-                "  foreach ($child in $children) {\n"
-                "    if (-not $child.WaitForExit(5000)) { $child.Kill(); $child.WaitForExit(); throw 'fixture child timed out' }\n"
-                "    $child.Dispose()\n"
+                "  $launches.Add(($ArgumentList -join ' '))\n"
+                "  if (-not $RedirectStandardOutput) { return }\n"
+                "  $snapshot = @{}\n"
+                f"  foreach ($name in @({names})) {{\n"
+                "    $value = [Environment]::GetEnvironmentVariable($name)\n"
+                "    if ($null -ne $value) { $snapshot[$name] = $value }\n"
                 "  }\n"
+                "  $snapshot | ConvertTo-Json -Compress | Set-Content -LiteralPath $RedirectStandardOutput -Encoding ASCII\n"
                 "}\n"
+                "& (Join-Path $PSScriptRoot 'tools/restart-firefly.ps1') -PythonPath $PythonPath\n"
+                "if ($launches.Count -ne 2 -or $launches[0] -cne 'tools\\run-server.py --restartable' -or\n"
+                "    $launches[1] -notlike '*-File tools\\wait-for-local-server.ps1') { throw 'unexpected launch commands' }\n"
                 + "\n".join(f"if ($env:{key} -cne '{value}') {{ throw 'parent {key} changed' }}"
                             for key, value in (injected | preserved).items()),
                 encoding="utf-8",
@@ -94,12 +90,53 @@ class RestartEnvironmentTests(unittest.TestCase):
             result = subprocess.run(
                 ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                  str(root / "check.ps1"), "-PythonPath", sys.executable],
-                cwd=root, env={**os.environ, **injected, **preserved, "FIREFLY_RUNTIME_ROOT": str(root)},
+                cwd=root, env={**os.environ, **injected, **preserved, "FIREFLY_RUNTIME_ROOT": str(root),
+                               "FIREFLY_PORT": "3000"},
                 capture_output=True, timeout=20,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             stdout, = (root / "logs").glob("boot-*.stdout.log")
             self.assertEqual(json.loads(stdout.read_text(encoding="utf-8")), preserved)
+
+    def test_start_only_passes_port_and_environment_without_touching_other_processes(self):
+        with tempfile.TemporaryDirectory(prefix="firefly-start-only-") as directory:
+            root = Path(directory)
+            script = root / "check.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                "function Get-NetTCPConnection { throw 'must not enumerate ports' }\n"
+                "function Get-CimInstance { throw 'must not enumerate processes' }\n"
+                "function Stop-Process { throw 'must not stop a process' }\n"
+                "function Start-Process {\n"
+                "  param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle,\n"
+                "        $RedirectStandardOutput, $RedirectStandardError)\n"
+                "  if ($FilePath -ne $env:TEST_PYTHON) { throw 'wrong Python or unexpected browser helper' }\n"
+                "  if (($ArgumentList -join ' ') -cne 'tools\\run-server.py --restartable') { throw 'wrong launch arguments' }\n"
+                "  if ($WindowStyle -ne 'Hidden') { throw 'expected hidden launch' }\n"
+                "  if ($env:FIREFLY_PORT -ne '3249' -or $env:FIREFLY_TEST_MARKER -ne 'preserved') { throw 'wrong env' }\n"
+                "  if ($env:PI_PROVIDER) { throw 'harness env leaked' }\n"
+                "  $launches.Add($FilePath)\n"
+                "}\n"
+                "$launches = [System.Collections.Generic.List[string]]::new()\n"
+                "foreach ($argsForGuard in @(@{Port = 3249}, @{})) {\n"
+                "  try { & $env:TEST_SCRIPT @argsForGuard; throw 'expected unsupported private-port stop' }\n"
+                "  catch { if ($_.Exception.Message -notlike '*require -StartOnly*') { throw } }\n"
+                "}\n"
+                "& $env:TEST_SCRIPT -PythonPath $env:TEST_PYTHON -Port 3249 -StartOnly\n"
+                "if ($launches.Count -ne 1 -or $env:FIREFLY_PORT -ne '3248' -or $env:PI_PROVIDER -ne 'no-leak') {\n"
+                "  throw 'expected exactly one launch and restored env'\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                cwd=root,
+                env=dict(os.environ, TEST_SCRIPT=str(ROOT / "tools/restart-firefly.ps1"), TEST_PYTHON=sys.executable,
+                         FIREFLY_RUNTIME_ROOT=str(root), FIREFLY_PORT="3248", FIREFLY_TEST_MARKER="preserved",
+                         PI_PROVIDER="no-leak"),
+                capture_output=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":
@@ -110,7 +147,6 @@ class LauncherDependencyCheckStderrTests(unittest.TestCase):
     """launch-firefly.ps1 must judge dependencies by exit code, not by stderr noise."""
 
     def _run_with_fake_python(self, body: str):
-        import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / "fakepy.cmd"
             fake.write_text("@echo off\r\n" + body + "\r\n", encoding="ascii")

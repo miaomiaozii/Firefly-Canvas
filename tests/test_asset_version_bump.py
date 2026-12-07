@@ -122,7 +122,7 @@ class AssetRefreshLauncherTests(unittest.TestCase):
     def test_restart_delegates_cache_busting_to_the_server(self):
         # 不执行真实重启脚本：它的停服务逻辑会针对正在运行的实例。
         source = (ROOT / "tools/restart-firefly.ps1").read_text(encoding="utf-8-sig")
-        self.assertIn("-ArgumentList @('tools\\run-server.py')", source)
+        self.assertIn("-ArgumentList @('tools\\run-server.py', '--restartable')", source)
         self.assertRegex(source, r"(?m)^Start-FireflyServer$")
         self.assertNotRegex(source, r"(?i)(\.html|\?v=|WriteAllText)")
 

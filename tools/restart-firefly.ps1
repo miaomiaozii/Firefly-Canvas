@@ -1,14 +1,22 @@
 ﻿param(
-    [string]$PythonPath = ''
+    [string]$PythonPath = '',
+    [ValidateRange(1, 65535)][int]$Port = $(if ($env:FIREFLY_PORT) { [int]$env:FIREFLY_PORT } else { 3000 }),
+    [switch]$StartOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Port -ne 3000 -and -not $StartOnly) {
+    throw 'Non-default ports require -StartOnly; the manual restart only operates on port 3000.'
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $uri = 'http://127.0.0.1:3000/'
 . (Join-Path $PSScriptRoot 'firefly-boot-logs.ps1')
 
 function Resolve-Python {
-    if ($PythonPath -and (Test-Path -LiteralPath $PythonPath)) { return $PythonPath }
+    if ($PythonPath) {
+        if (Test-Path -LiteralPath $PythonPath -PathType Leaf) { return $PythonPath }
+        if ($StartOnly) { throw "Python interpreter not found: $PythonPath" }
+    }
     $bundled = Join-Path $root 'python\python.exe'
     if (Test-Path -LiteralPath $bundled) { return $bundled }
     return 'python.exe'
@@ -73,7 +81,9 @@ function Start-FireflyServer {
         'PI_PROVIDER', 'PI_MODEL', 'PI_REASONING_LEVEL', 'BILLION_CONTEXT_NATIVE', 'BILLION_CONTEXT_PROXY'
     )
     $saved = @{}
+    $previousPort = [Environment]::GetEnvironmentVariable('FIREFLY_PORT')
     try {
+        $env:FIREFLY_PORT = [string]$Port
         foreach ($name in $harnessVariables) {
             $value = [Environment]::GetEnvironmentVariable($name)
             if ($null -ne $value) {
@@ -81,19 +91,25 @@ function Start-FireflyServer {
                 [Environment]::SetEnvironmentVariable($name, [NullString]::Value)
             }
         }
-        # Same entrypoint as run.bat -> launch-firefly.ps1.
         Start-Process -FilePath $py `
-            -ArgumentList @('tools\run-server.py') `
+            -ArgumentList @('tools\run-server.py', '--restartable') `
             -WorkingDirectory $root `
             -WindowStyle Hidden `
             -RedirectStandardOutput $stdout `
             -RedirectStandardError $stderr | Out-Null
     } finally {
+        if ($null -eq $previousPort) { Remove-Item Env:FIREFLY_PORT -ErrorAction SilentlyContinue }
+        else { $env:FIREFLY_PORT = $previousPort }
         foreach ($name in $saved.Keys) {
             [Environment]::SetEnvironmentVariable($name, $saved[$name])
         }
     }
     Write-Host "[RESTART] Server starting via tools\run-server.py ... log: $stdout"
+}
+
+if ($StartOnly) {
+    Start-FireflyServer
+    return
 }
 
 Write-Host "=== Firefly Canvas restart ==="

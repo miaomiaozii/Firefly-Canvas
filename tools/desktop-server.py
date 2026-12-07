@@ -16,16 +16,28 @@ class DesktopServer(uvicorn.Server):
         super().__init__(config)
         self._stop = threading.Event()
         self._ready = Path(os.environ["FIREFLY_DESKTOP_READY_FILE"])
+        self._restart = self._ready.with_name(self._ready.name + ".restart")
+        self._restart_requested = False
+
+    def request_restart(self):
+        if not self.started or self.should_exit or self._stop.is_set():
+            raise RuntimeError("The desktop service is not ready for restart.")
+        # Only the tray owns the stop pipe and may decide when to replace this child.
+        self._restart.touch(exist_ok=False)
+        self._restart_requested = True
 
     def run(self, sockets=None):
-        # The parent closes its private pipe to request graceful shutdown. There
-        # is no HTTP shutdown route and no need to find or signal somebody else's PID.
+        # Preserve the same graceful EOF path for manual and in-page shutdown requests.
         def read_stop():
             os.read(sys.stdin.fileno(), 1)
             self._stop.set()
 
         threading.Thread(target=read_stop, daemon=True, name="desktop-control").start()
         super().run(sockets=sockets)
+        if (self._restart_requested and self._stop.is_set() and not self.force_exit
+                and not self.lifespan.shutdown_failed and not self.lifespan.error_occurred):
+            # The tray checks this only after the owned process has actually exited.
+            self._restart.write_text("clean", encoding="ascii")
 
     async def startup(self, sockets=None):
         if self._stop.is_set():

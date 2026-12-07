@@ -1137,6 +1137,17 @@ _instances = {}
 _instances_guard = threading.Lock()
 
 
+def active_retrieval_count(store):
+    if store is None:
+        return 0
+    with _instances_guard:
+        queue = _instances.get(str(store.root))
+    if queue is None or queue.store is not store:
+        return 0
+    with queue.guard:
+        return len(queue.active)
+
+
 def downloads(app):
     root = str(app.FIREFLY_PROJECT_STORE.root)
     with _instances_guard:

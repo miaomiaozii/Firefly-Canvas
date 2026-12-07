@@ -1505,6 +1505,13 @@ from app.routers import api_queue_status as _r_api_queue_status
 app.include_router(_r_api_queue_status.router)
 from app.routers import api_runninghub as _r_api_runninghub
 app.include_router(_r_api_runninghub.router)
+from app.routers import api_service_restart as _r_api_service_restart
+app.state.restart_service = None
+app.state.service_restart_pending = False
+app.state.service_uploads = set()
+app.state.restart_project_store = lambda: FIREFLY_PROJECT_STORE
+app.add_middleware(_r_api_service_restart.ServiceUploadActivity)
+app.include_router(_r_api_service_restart.router)
 from app.routers import api_shared_folders as _r_api_shared_folders
 # A cached router can serve another composed app; resolve this application's current file at request time.
 app.state.shared_folders_path = lambda: SHARED_FOLDERS_FILE
@@ -1590,6 +1597,16 @@ if __name__ == "__main__":
         server_options["log_config"] = None
     if sys.argv[1:] == ["--desktop"] and _os_boot.environ.get("FIREFLY_DESKTOP_READY_FILE"):
         desktop = runpy.run_path("tools/desktop-server.py")
-        desktop["DesktopServer"](uvicorn.Config(app, **server_options)).run()
+        server = desktop["DesktopServer"](uvicorn.Config(app, **server_options))
+        app.state.restart_service = server.request_restart
+        server.run()
+    elif sys.argv[1:] == ["--restartable"] and sys.platform == "win32":
+        request_restart = runpy.run_path("tools/restart-service.py")["request_detached_restart"]
+        server = uvicorn.Server(uvicorn.Config(app, **server_options))
+        app.state.restart_service = lambda: request_restart(server, server_options["port"])
+        server.run()
+        # The detached helper may start a successor only after the Store drains and closes.
+        if (server.force_exit or server.lifespan.shutdown_failed or server.lifespan.error_occurred):
+            raise SystemExit(1)
     else:
         uvicorn.run(app, **server_options)
