@@ -337,10 +337,10 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("generation-placeholder", self.source)
         self.assertIn(".generation-placeholder-copy", self.styles)
         # #637 A：恢复 121ce2c3 的无限循环动效，#597 的静态断言改为断言动效存在；
-        # 状态环的配色统一在 #637 B 里处理。
+        # #637 B：生成中 / 取回中统一回品牌金色，占位 spinner 顶边与状态环都用 --accent。
         self.assertIn(".generation-placeholder-spinner", self.styles)
         self.assertIn("generation-placeholder-spinner", self.source)
-        self.assertIn("border-top-color:var(--run)", self.styles)
+        self.assertIn("border-top-color:var(--accent)", self.styles)
         self.assertIn("@keyframes generation-placeholder-spin", self.styles)
         self.assertIn("infinite", self.styles)
         self.assertIn("function animateSmartGenerationResult(node){", self.source)
@@ -349,8 +349,8 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn(".image-node.node-pending .node-body::after", self.styles)
         self.assertIn("--ring-color: var(--line);", self.styles)
         self.assertIn(".image-node.node-pending {", self.styles)
-        self.assertIn("--ring-color: var(--run);", self.styles)
-        self.assertIn("--ring-outer: 0 0 0 1px var(--run);", self.styles)
+        self.assertIn("--ring-color: var(--accent);", self.styles)
+        self.assertIn("--ring-outer: 0 0 0 0 var(--transparent);", self.styles)
         self.assertIn("box-shadow: var(--ring-outer), var(--select-outer);", self.styles)
         self.assertIn("@keyframes generation-result-enter", self.styles)
 

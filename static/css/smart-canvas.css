@@ -5387,3 +5387,29 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
     .task-pending-query:disabled i, .task-pending-query:disabled svg,
     #imageEditApplyBtn[aria-busy="true"]::before { animation:none; }
 }
+/* #637 B: 生成中 / 取回中 / 上传中统一回品牌金色，不再用 --run 蓝与 --fetch 青绿。
+   外侧那一圈只留给选中（--select-outer），状态由 #637 A 恢复的 .node-body::after 内呼吸环、
+   沿节点边框走的 .canvas-agent-activity 轨道与进度表达；生成中与取回中不画左侧状态徽标。 */
+.image-node.node-running, .image-node.node-pending { --ring-color: var(--accent); --ring-extra: 0px; --ring-outer: 0 0 0 0 var(--transparent); }
+.image-node.node-running:has(> .node-body > .generation-failed), .image-node.node-pending:has(> .node-body > .generation-failed) { --ring-color: var(--accent); }
+.image-node[data-state="fetch"], .image-node[data-state="fetch"].node-pending, .image-node[data-state="fetch"].node-running, .image-node[data-state="fetch"]:has(> .node-body > .generation-failed) { --ring-color: var(--accent); --ring-style: solid; --ring-extra: 0px; --ring-outer: 0 0 0 0 var(--transparent); }
+.image-node.node-running::before, .image-node.node-pending::before, .image-node[data-state="fetch"]::before { content: none; }
+.image-node.node-running[data-state-label]::after, .image-node.node-pending[data-state-label]::after, .image-node[data-state="fetch"][data-state-label]::after { content: none; }
+.run-time-pill { background: var(--accent); color: var(--accent-text); }
+.generation-placeholder-spinner { border-color: color-mix(in srgb, var(--accent) 24%, var(--transparent)); border-top-color:var(--accent); }
+.cell-stage-seg.active { background: var(--accent); box-shadow: 0 0 6px var(--accent-soft); }
+.generation-stage-segment.done { background: color-mix(in srgb, var(--accent) 58%, var(--line)); }
+.generation-stage-segment.active { background: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, var(--transparent)); transform: scaleY(1.35); }
+.batch-statusbar { background: color-mix(in srgb, var(--accent) 8%, var(--card)); }
+.image-node[data-state="fetch"] .batch-statusbar { background: color-mix(in srgb, var(--accent) 8%, var(--card)); border-color: color-mix(in srgb, var(--accent) 24%, var(--line)); }
+.task-pending-spinner i, .task-pending-spinner svg { color: var(--accent); }
+.canvas-agent-activity.is-generating .canvas-agent-activity-status { stroke:var(--accent); }
+.canvas-agent-activity.is-generating .canvas-agent-activity-flow { stroke:var(--accent); }
+.agent-tui-attach-working svg { color: inherit; }
+.agent-tui-status-busy { background: var(--soft); color: var(--text); }
+.agent-task-status[data-status="running"], .agent-task-status[data-status="queued"] { color: var(--accent); background: var(--soft); }
+.batch-task-detail-status.is-running { color: var(--accent); }
+.log-chip.status-pending { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--card)); border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); }
+/* #637 B: 连线回到 121ce2c3 的中性墨色，等待态保持静态（7 6 虚线），进行中靠流动区分。 */
+.connection-layer .conn-line.conn-pending, .connection-layer .conn-line.conn-cascade-wait, .connection-layer .conn-line.conn-cascade-active { stroke: color-mix(in srgb, var(--muted) 62%, var(--transparent)); }
+.connection-layer .conn-line.conn-cascade-wait { stroke-dasharray: 7 6; }

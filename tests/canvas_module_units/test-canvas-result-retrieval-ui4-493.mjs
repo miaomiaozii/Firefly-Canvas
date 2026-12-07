@@ -74,11 +74,12 @@ test('retrieval-only toolbar label overrides icon-only span hiding without resiz
     assert.doesNotMatch(css,/font-size:|font-family:/);
 });
 
-test('#623 取回卡片并入状态色：取回中 fetch、失败 fail，按钮与等待态回到中性描边',()=>{
+test('#623/#637 B 取回卡片并入状态色：取回中金色、失败 fail，按钮与等待态回到中性描边',()=>{
     const css=readFileSync(new URL('../../static/css/canvas-result-retrieval.css',import.meta.url),'utf8');
     const canvasCss=readFileSync(new URL('../../static/css/smart-canvas.css',import.meta.url),'utf8');
-    assert.match(css,/\.image-node\[data-state="fetch"\] \.retrieval-slot \{[^}]*border-color: var\(--fetch\);/);
-    assert.match(css,/\.image-node\[data-state="fetch"\] \.retrieval-slot \[role="status"\] \{[^}]*color: var\(--fetch\);/);
+    // #637 B：取回中改回品牌金色，槽位边框与状态文字都用 --accent。
+    assert.match(css,/\.image-node\[data-state="fetch"\] \.retrieval-slot \{[^}]*border-color: var\(--accent\);/);
+    assert.match(css,/\.image-node\[data-state="fetch"\] \.retrieval-slot \[role="status"\] \{[^}]*color: var\(--accent\);/);
     assert.match(css,/\.retrieval-slot:has\(> details\) \{[^}]*border-color: var\(--fail\);/);
     assert.match(css,/\.retrieval-slot:has\(> details\) \[role="status"\] \{[^}]*color: var\(--fail\);/);
     assert.match(css,/\.retrieval-summary \[role="alert"\] \{[^}]*color:\s*var\(--fail\);/);

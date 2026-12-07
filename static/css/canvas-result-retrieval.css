@@ -1,16 +1,17 @@
 /* #493 uses the existing theme tokens and slot geometry, not a second thumbnail scale. */
 /* #597: 取回卡片只用 fetch/card/soft 一组语义色；不新增动画与 backdrop-filter，也不改槽位几何。 */
+/* #637 B: 取回中与生成中统一回品牌金色（--accent），取回卡片不再用 --fetch 青绿；槽位几何与按钮描边不变。 */
 .retrieval-panel { position:fixed; top:70px; left:16px; z-index:190; width:min(420px,calc(100vw - 32px)); max-height:calc(100dvh - 100px); overflow:auto; padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:inherit; }
 .retrieval-panel header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .retrieval-panel h3 { font:inherit; overflow-wrap:anywhere; color:var(--muted); }
 .retrieval-panel section + section { border-top:1px solid var(--line); margin-top:12px; padding-top:8px; }
-.retrieval-slot { box-sizing:border-box; flex:none; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:5px; border:1px dashed var(--line-strong); border-radius:10px; background:var(--fetch-bg); color:var(--text); text-align:center; overflow:auto; font:inherit; }
+.retrieval-slot { box-sizing:border-box; flex:none; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:5px; border:1px dashed var(--accent); border-radius:10px; background:var(--soft); color:var(--text); text-align:center; overflow:auto; font:inherit; }
 .retrieval-slot > span, .retrieval-slot small { max-width:100%; overflow-wrap:anywhere; }
 .retrieval-slot small { color:var(--muted); }
 /* #597: 字节进度是槽位里第二个 small（TTL 在前）；等宽数字对齐，不改字号。 */
 .retrieval-slot small + small { color:var(--text); font-variant-numeric:tabular-nums; }
 .retrieval-action { display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px; max-width:100%; }
-.retrieval-no-charge { white-space:nowrap; color:var(--fetch); }
+.retrieval-no-charge { white-space:nowrap; color:var(--muted); }
 .retrieval-slot details { max-width:100%; font:inherit; }
 .retrieval-slot details span { display:block; overflow-wrap:anywhere; }
 .retrieval-slot button, .retrieval-summary button, .retrieval-panel button { box-sizing:border-box; min-height:32px; flex-shrink:0; display:inline-flex; gap:4px; align-items:center; justify-content:center; padding:4px 8px; border:1px solid var(--control-line); border-radius:8px; background:var(--card); color:var(--text); font:inherit; white-space:nowrap; cursor:pointer; }
@@ -47,11 +48,11 @@
 .log-thumb-square .retrieval-history-slot { flex:0 0 100%; }
 .log-thumb-square .retrieval-slot { width:100%; height:100%; border-radius:inherit; gap:2px; }
 .log-thumb-square .retrieval-slot button { min-height:32px; padding:3px 5px; }
-/* #623: 取回卡片并入 #597 的状态色，取回中用 fetch 档、失败用 fail 档，等待态回到中性描边。
-   取回中由节点根的 data-state="fetch"（#597 写入）表达，失败由槽位里已有的「失败说明」details 表达，
-   都不新增 DOM；琥珀 designer-accent 不再用于槽位、按钮和焦点环（plan-final 3.5 硬规则：琥珀只给选中环与唯一主按钮）。 */
-.image-node[data-state="fetch"] .retrieval-slot { border-style: solid; border-color: var(--fetch); }
-.image-node[data-state="fetch"] .retrieval-slot [role="status"] { color: var(--fetch); }
+/* #623: 取回卡片并入 #597 的状态色，失败用 fail 档，等待态回到中性描边；取回中由节点根的 data-state="fetch"（#597 写入）表达，
+   失败由槽位里已有的「失败说明」details 表达，都不新增 DOM。
+   #637 B: 取回中改回品牌金色（--accent），不再用 --fetch 青绿；按钮与焦点环仍走中性描边。 */
+.image-node[data-state="fetch"] .retrieval-slot { border-style: solid; border-color: var(--accent); }
+.image-node[data-state="fetch"] .retrieval-slot [role="status"] { color: var(--accent); }
 .retrieval-slot:has(> details) { border-color: var(--fail); }
 .retrieval-slot:has(> details) [role="status"] { color: var(--fail); }
 @media(max-width:900px) { .retrieval-panel { top:60px; max-height:calc(100dvh - 84px); } }
