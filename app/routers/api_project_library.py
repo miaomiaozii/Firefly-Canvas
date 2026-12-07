@@ -1837,6 +1837,8 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
             if detail.get('code') and not outcome:
                 outcome = {'code': detail['code'], 'status_code': status_code}
             detail = detail.get('message') or '无法完成本次 Agent 视频。'
+        if submit_failure := getattr(exc, 'video_submit_failure', None):
+            outcome['failure'] = submit_failure
         failure_time = _app_main.now_ms()
         failure_record = _build_video_history_record(task_id, payload, request_snapshot, route, references_seen, generated_items, started_at, failure_time, terminal_status, error=detail)
         failure_record.update(outcome)
@@ -1866,7 +1868,7 @@ async def run_project_video_task(task_id: str, project_id: str, payload: Project
             if durable and durable.get('history_record'):
                 terminal_status = durable['status']
                 detail = durable['error']
-                outcome = {key: durable[key] for key in _video_poll_fields() if key in durable}
+                outcome = {key: durable[key] for key in (*_video_poll_fields(), 'failure') if key in durable}
                 status_code = 200 if terminal_status == 'succeeded' else durable.get('status_code', status_code)
                 failure_result = durable_project_video_result(project_id, failed_canvas, durable)
                 failure_result['registered_revision'] = registered_revision
@@ -3866,7 +3868,8 @@ def _video_task_binding(provider_task):
 def _retained_video_poll(durable, provider_task):
     if is_video_batch(provider_task):
         receipt = {**provider_task, 'slots': [
-            {**{key: slot[key] for key in ('output', 'published', 'failed', 'failure', 'failure_status', 'submission_unknown') if key in slot},
+            {**{key: slot[key] for key in ('output', 'published', 'failed', 'failure', 'failure_status', 'submission_unknown',
+                                          'submit_failure') if key in slot},
              **_video_task_binding(slot)} for slot in provider_task['slots']
         ]}
     elif provider_task.get('task_id'):
@@ -3915,7 +3918,7 @@ def durable_project_video_task(canvas: Mapping[str, Any], task_id: str) -> Optio
             'model': record.get('actual_model') or record.get('model') or '',
             'error': record.get('error') or '',
             'history_record': copy.deepcopy(record),
-            **{key: record[key] for key in ('submission_unknown', 'bound_video_poll', 'can_recover', 'code', 'status_code') if key in record},
+            **{key: record[key] for key in ('submission_unknown', 'bound_video_poll', 'can_recover', 'code', 'status_code', 'failure') if key in record},
         }
     for node in canvas.get('nodes') or []:
         if not isinstance(node, dict):
@@ -4075,6 +4078,8 @@ def _video_batch_failure(slot, exc, *, sensitive=()):
     slot['failure'] = (reason if isinstance(exc, HTTPException) and isinstance(reason, str) else
                        redact_failure_detail(reason or str(exc) or '没有取得视频', sensitive=sensitive))
     slot['failure_status'] = getattr(exc, 'status_code', 500)
+    if submit_failure := getattr(exc, 'video_submit_failure', None):
+        slot['submit_failure'] = submit_failure
     if getattr(exc, 'submission_unknown', False):
         slot['submission_unknown'] = True
     else:
@@ -4111,6 +4116,9 @@ async def _settle_video_batch(task_id, project_id, payload, request_snapshot, ro
             outcome = _video_poll_fields(recoverable)
             if timeout:
                 outcome['status_code'] = 504
+        # Dispatch stops on the first rejected POST; other slots keep their own ordered diagnostics.
+        if submit_failure := next((slot['submit_failure'] for slot in slots if slot.get('submit_failure')), None):
+            outcome['failure'] = submit_failure
     if recoverable:
         receipt = _retained_video_poll(
             {'request_payload': payload.model_dump(), 'created_at': started_at / 1000}, published_video_batch(batch),
@@ -4124,7 +4132,7 @@ async def _settle_video_batch(task_id, project_id, payload, request_snapshot, ro
         # Preserve the original route, request, and history identity across explicit retrieval.
         record = {**prior, 'outputs': record['outputs'], 'completed_at': completed_at,
                   'runMs': record['runMs'], 'status': status, 'error': detail}
-        for field in _video_poll_fields():
+        for field in (*_video_poll_fields(), 'failure'):
             record.pop(field, None)
         record.update(outcome, video_poll=receipt)
     elif receipt:
@@ -4157,11 +4165,11 @@ async def _settle_video_batch(task_id, project_id, payload, request_snapshot, ro
     with CANVAS_TASK_LOCK:
         entry = CANVAS_TASKS.get(task_id)
         if entry is not None and not entry.get('cancelled_by_user'):
-            for field in _video_poll_fields():
+            for field in (*_video_poll_fields(), 'failure'):
                 entry.pop(field, None)
             entry.update(status=durable['status'], error=durable['error'], result=result, resuming=False,
                          history_record=durable['history_record'], updated_at=time.time(),
-                         **{field: durable[field] for field in _video_poll_fields() if field in durable})
+                         **{field: durable[field] for field in (*_video_poll_fields(), 'failure') if field in durable})
     try:
         await manager.broadcast_canvas_updated(project_id, int(canvas.get('updated_at') or completed_at))
     except Exception:

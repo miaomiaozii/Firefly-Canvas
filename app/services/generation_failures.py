@@ -231,6 +231,22 @@ def redact_failure_detail(value, *, sensitive=()):
     return _SECRET.sub('[redacted]', raw[:16000])[:500]
 
 
+def video_submit_failure(status, reason, *, sensitive=()):
+    """Classify display only; callers retain their original acceptance and replay decision."""
+    if status == 401:
+        code, hint = 'INVALID_API_KEY', '请检查服务商密钥。'
+    elif status == 402:
+        code, hint = 'QUOTA_EXHAUSTED', '请检查服务商余额或额度。'
+    elif status == 403 and re.search(r'\btos\b|terms\s+of\s+service|\bpolicy\b|服务条款|内容审核', reason, re.I):
+        code, hint = 'CONTENT_REJECTED', '请联系服务商核对账号或渠道。'
+    elif status in (400, 413, 415, 422):
+        code, hint = 'INVALID_PARAMS', '请核对模型、时长、分辨率及参考素材是否符合服务商要求。'
+    else:
+        code, hint = 'UPSTREAM_REJECTED', '请联系服务商核对账号或渠道。'
+    message = redact_failure_detail(reason, sensitive=sensitive) or f'服务商拒绝了视频提交（HTTP {status}）。'
+    return Failure(code, message, hint).public()
+
+
 def describe_failure(exc, provider, *, no_replay=False, sensitive=(), agent_batch=False):
     if isinstance(exc, ImageSubmitNotSent):
         if agent_batch:

@@ -19,7 +19,7 @@ from firefly_generation import (is_comfly_image_provider, is_soon_openrouter_vid
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
                                   has_image_acceptance_evidence, mark_accepted, openai_image_submit_boundary,
                                   provider_failure, redact_failure_detail, response_failure,
-                                  retry_after_seconds, sensitive_provider_values)
+                                  retry_after_seconds, sensitive_provider_values, video_submit_failure)
 from .media import generation_reference_to_data_url as _generation_reference_to_data_url, generation_reference_bytes as _generation_reference_bytes, _generation_reference_value, is_explicit_image_mask
 from .agent_ops_async import run_blocking_to_completion
 from .agent_video_wire import (
@@ -1342,7 +1342,7 @@ async def generate_runninghub_video(payload, provider):
             raise HTTPException(status_code=400, detail='当前 RunningHub 模型是图生视频，需要连接一张首帧图片后再生成。')
         runninghub_apply_schema_defaults(body, params)
         response = await client.post(endpoint, headers=_svc.runninghub_json_headers(provider), json=body)
-        response.raise_for_status()
+        _raise_video_submit_status(response, provider, payload.prompt)
         raw = response.json()
         task_id = runninghub_extract_task_id(raw)
         if not task_id:
@@ -4035,7 +4035,7 @@ async def generate_agnes_video(client, payload, provider, base_url, requested_mo
         body['seed'] = payload.seed
     submit_url = f'{base_url}/v1/videos'
     response = await client.post(submit_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
-    response.raise_for_status()
+    _raise_video_submit_status(response, provider, payload.prompt)
     raw = response.json()
     video_id = str(raw.get('video_id') or '').strip()
     task_id = str(raw.get('task_id') or raw.get('id') or '').strip()
@@ -4065,7 +4065,7 @@ async def generate_lingjing_openai_video(client, payload, provider, base_url, re
     else:
         multipart_fields = [(key, (None, value)) for key, value in data.items()]
         response = await client.post(submit_url, headers=headers, files=multipart_fields)
-    response.raise_for_status()
+    _raise_video_submit_status(response, provider, payload.prompt)
     try:
         raw = response.json()
     except Exception as exc:
@@ -4131,7 +4131,7 @@ async def generate_soon_openrouter_video(client, payload, provider, base_url, re
     ) for ref in payload.images or [])
     body = _soon_video_body(payload, requested_model, references)
     response = await _soon_video_submit(client, root, headers, body)
-    response.raise_for_status()
+    _raise_video_submit_status(response, provider, payload.prompt)
     raw = response.json()
     job_id = str(raw.get('id') or '').strip()
     if not job_id:
@@ -4323,12 +4323,17 @@ async def _execute_agent_soon_video(payload, provider, plan: AgentVideoPlan, on_
         except Exception:
             raise VideoPollUnknown('Soon 的视频提交回应无法安全核验。') from None
         if not route.valid_task_id(task_id) or (not response.is_success and status not in _AGENT_SOON_REPORTED_ACCEPTANCE):
+            failure = None
+            if not accepted and not malformed:
+                failure = _video_submit_response_failure(response, raw, (payload.prompt, *_video_poll_secrets(provider, route.headers)))
             if not accepted and not malformed and (
                     response.status_code in _AGENT_SOON_REJECTED_HTTP or (response.is_success and _agent_soon_failure(status))):
-                raise HTTPException(status_code=response.status_code if not response.is_success else 502, detail={
+                error = HTTPException(status_code=response.status_code if not response.is_success else 502, detail={
                     'code': 'agent_video_submit_rejected', 'message': 'Soon 明确拒绝了视频提交；没有自动重新提交。',
                 })
-            raise VideoPollUnknown('Soon 未返回可核验的原视频任务回执。')
+                raise _with_video_submit_failure(error, failure)
+            # A readable 402 explains the problem without changing the legacy unknown result.
+            raise _with_video_submit_failure(VideoPollUnknown('Soon 未返回可核验的原视频任务回执。'), failure)
         try:
             persisted = await on_provider_task(route.receipt(task_id))
         except Exception:
@@ -4364,7 +4369,7 @@ async def generate_yuli_openai_video(client, payload, provider, base_url, reques
     else:
         multipart_fields = {key: (None, value) for key, value in data.items()}
         response = await client.post(submit_url, headers=headers, files=multipart_fields)
-    response.raise_for_status()
+    _raise_video_submit_status(response, provider, payload.prompt)
     try:
         raw = response.json()
     except Exception as exc:
@@ -4394,7 +4399,7 @@ async def generate_kling_video(client, payload, provider, base_url, requested_mo
         data['negative_prompt'] = str(payload.negative_prompt or '')[:200]
     headers = _svc._main('api_headers')(json_body=False, provider=provider)
     response = await client.post(submit_url, headers=headers, json=data)
-    response.raise_for_status()
+    _raise_video_submit_status(response, provider, payload.prompt)
     try:
         raw = response.json()
     except Exception as exc:
@@ -4782,6 +4787,60 @@ def _video_submit_reason(response, raw, envelopes, sensitive):
         return '上游视频接口返回了 HTML 诊断，请核对 API 设置里的 Base URL 和视频端点。'
     reason = re.sub(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]', ' ', reason).strip()
     return redact_failure_detail(reason, sensitive=sensitive)
+
+
+def _video_submit_status_has_display(status):
+    return 400 <= status < 500 and status not in (408, 425, 429)
+
+
+def _video_submit_response_failure(response, raw, sensitive):
+    if not _video_submit_status_has_display(response.status_code):
+        return None
+
+    def video_error_reason(item):
+        error = item.get('error')
+        return error.get('message') if isinstance(error, dict) else None
+
+    envelopes = list(_video_reply_envelopes(raw))
+    candidates = (
+        [video_error_reason(item) for item in envelopes]
+        + [value for item in envelopes for value in (item.get('message'), item.get('detail'))]
+        + [value for item in envelopes for value in (item.get('error'), item.get('fail_reason'), item.get('msg'))]
+        + [raw if isinstance(raw, str) else response.text if raw is None else None]
+    )
+    reason = next((v for v in candidates if isinstance(v, str) and v.strip()), '')
+    if looks_like_html_response(reason) or (raw is None and 'text/html' in response.headers.get('content-type', '').lower()):
+        reason = ''
+    reason = re.sub(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]', ' ', reason).strip()
+    return video_submit_failure(response.status_code, reason, sensitive=sensitive)
+
+
+def _with_video_submit_failure(error, failure):
+    if failure:
+        error.video_submit_failure = failure
+        reason = f"上游视频接口错误：{failure['message']}"
+        if failure['code'] == 'CONTENT_REJECTED':
+            reason = f"{reason} {failure['hint']}"
+        if isinstance(error.detail, dict):
+            error.detail = {**error.detail, 'message': f"{error.detail['message']} {reason}"}
+        else:
+            error.detail = reason
+    return error
+
+
+def _raise_video_submit_status(response, provider, prompt):
+    # Only the actual POST rejection gets this display; upload and poll errors have other owners.
+    if _video_submit_status_has_display(response.status_code):
+        try:
+            raw = response.json()
+        except ValueError:
+            raw = None
+        if not _agent_soon_acceptance_evidence(raw):
+            failure = _video_submit_response_failure(
+                response, raw, (prompt, *_video_poll_secrets(provider, response.request.headers)),
+            )
+            raise _with_video_submit_failure(HTTPException(status_code=response.status_code), failure)
+    response.raise_for_status()
 
 
 _BROWSER_VIDEO = object()
@@ -5183,12 +5242,17 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
                 submit_reason = _video_submit_reason(response, raw, envelopes, sensitive)
                 diagnostic = f'上游响应（HTTP {response.status_code}）' + (f'：{submit_reason}' if submit_reason else '。')
                 if not accepted and statuses.intersection(VIDEO_TASK_FAILURE_STATUSES):
-                    raise HTTPException(status_code=502, detail=f'上游明确拒绝了视频任务。{diagnostic}')
+                    failure = _video_submit_response_failure(response, raw, (payload.prompt, *sensitive))
+                    raise _with_video_submit_failure(
+                        HTTPException(status_code=502, detail=f'上游明确拒绝了视频任务。{diagnostic}'), failure,
+                    )
                 if endpoint_missing and not (malformed_reply or accepted):
                     if has_fallback:
                         continue
-                    response.raise_for_status()
+                    _raise_video_submit_status(response, provider, payload.prompt)
                 if not endpoint_missing and response.is_client_error and response.status_code != 408:
+                    if not accepted:
+                        _raise_video_submit_status(response, provider, payload.prompt)
                     response.raise_for_status()
                 raise unknown_video_submission(diagnostic)
 
