@@ -5307,3 +5307,83 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
   .smart-top-left { height: auto; flex-wrap: wrap; row-gap: 4px; }
   .smart-top-left .smart-toolbar-divider { display: none; }
 }
+
+/* #637 A：恢复 121ce2c3 的无限循环动效（#597 删掉的 13 个 keyframes / 16 条声明）。
+   只补动效与动效载体；生成/取回状态的配色统一在 #637 B 里处理。
+   唯一允许关掉动效的开关是 prefers-reduced-motion。 */
+@keyframes smart-generation-pending { 0%,100% { opacity:.48; } 50% { opacity:1; } }
+@keyframes shimmer { 0% { background-position:200% 0; } 100% { background-position:-200% 0; } }
+@keyframes generation-placeholder-breathe { 0%,100% { opacity:.42; transform:scale(.9); } 50% { opacity:1; transform:scale(1.08); } }
+@keyframes generation-placeholder-spin { to { transform:rotate(360deg); } }
+/* 121ce2c3 的 .cell-stage-seg.active 引用了不存在的 keyframes，动画从未播放；这里补上定义。 */
+@keyframes generation-stage-pulse { 0%,100% { opacity:.55; } 50% { opacity:1; } }
+@keyframes dash-flow { to { stroke-dashoffset:-13; } }
+@keyframes dash-flow-pending { to { stroke-dashoffset:-9; } }
+@keyframes spin { to { transform:rotate(360deg); } }
+@keyframes image-edit-apply-spin { to { transform:rotate(1turn); } }
+@keyframes log-history-placeholder-pulse {
+    0%,100% { opacity:.78; }
+    50% { opacity:1; }
+}
+@keyframes log-history-placeholder-shimmer {
+    0% { transform:translateX(-45%); }
+    100% { transform:translateX(45%); }
+}
+@keyframes agent-attach-pulse { 0%,100% { opacity: .45; } 50% { opacity: 1; } }
+@keyframes agent-tui-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.6; }
+}
+@keyframes canvas-agent-flow { to { stroke-dashoffset:-100; } }
+
+.image-node.node-pending .node-body::after {
+    content:"";
+    position:absolute;
+    inset:0;
+    z-index:6;
+    border:2px solid color-mix(in srgb, var(--accent) 72%, var(--transparent));
+    border-radius:12px;
+    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 14%, var(--transparent)), inset 0 0 26px color-mix(in srgb, var(--accent) 10%, var(--transparent));
+    pointer-events:none;
+    animation:smart-generation-pending 1.2s ease-in-out infinite;
+}
+.loading-cell {
+    background:linear-gradient(90deg, var(--soft) 0%, var(--card) 50%, var(--soft) 100%);
+    background-size:200% 100%;
+    animation:shimmer 1.5s infinite linear;
+}
+.generation-placeholder::after {
+    content:"";
+    position:absolute;
+    inset:-35%;
+    z-index:0;
+    background:radial-gradient(circle, color-mix(in srgb, var(--accent) 18%, var(--transparent)) 0%, var(--transparent) 66%);
+    animation:generation-placeholder-breathe 1.8s ease-in-out infinite;
+}
+.generation-placeholder-spinner { animation:generation-placeholder-spin .8s linear infinite; }
+.log-history-placeholder-spinner { animation:generation-placeholder-spin .8s linear infinite; }
+.cell-stage-seg.active { animation:generation-stage-pulse 1.2s ease-in-out infinite; }
+.connection-layer .conn-line.conn-pending { animation:dash-flow-pending .9s linear infinite; }
+.connection-layer .conn-line.conn-cascade-active { stroke-dasharray:7 6; animation:dash-flow .9s linear infinite; }
+.task-pending-spinner i, .task-pending-spinner svg { animation:spin 1s linear infinite; }
+.task-pending-query:disabled i, .task-pending-query:disabled svg { animation:spin 1s linear infinite; }
+#imageEditApplyBtn[aria-busy="true"]::before { animation:image-edit-apply-spin .8s linear infinite; }
+.log-history-placeholder { animation:log-history-placeholder-pulse 1.8s ease-in-out infinite; }
+.log-history-placeholder::before { animation:log-history-placeholder-shimmer 1.45s ease-in-out infinite; }
+.agent-tui-attach-working svg { animation:agent-attach-pulse 1.2s ease-in-out infinite; }
+.agent-tui-status-busy { animation:agent-tui-pulse 1.5s ease-in-out infinite; }
+.canvas-agent-activity.is-generating .canvas-agent-activity-flow { animation:canvas-agent-flow 2.4s linear infinite; }
+
+@media (prefers-reduced-motion:reduce) {
+    .image-node.node-pending .node-body::after,
+    .loading-cell,
+    .generation-placeholder::after,
+    .generation-placeholder-spinner,
+    .log-history-placeholder-spinner,
+    .cell-stage-seg.active,
+    .connection-layer .conn-line.conn-pending,
+    .connection-layer .conn-line.conn-cascade-active,
+    .task-pending-spinner i, .task-pending-spinner svg,
+    .task-pending-query:disabled i, .task-pending-query:disabled svg,
+    #imageEditApplyBtn[aria-busy="true"]::before { animation:none; }
+}

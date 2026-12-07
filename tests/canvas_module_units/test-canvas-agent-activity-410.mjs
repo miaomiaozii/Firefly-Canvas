@@ -434,11 +434,12 @@ test('D7 public diff API uses authoritative op IDs only and emits reveal ONLY fr
     assert.equal(m.api.setDiffMarks('project',[mark]),false);
 });
 
-test('static CSS preserves selection, static run flow, 1.5px dashed ink, 2px danger and visible reduced-motion edges', () => {
+test('static CSS preserves selection, run flow animation, 1.5px dashed ink, 2px danger and visible reduced-motion edges', () => {
     const css=readFileSync(path.join(ROOT,'static/css/smart-canvas.css'),'utf8');
     const activity=css.slice(css.indexOf('/* Independent edges'));
     assert.match(activity,/is-generating \.canvas-agent-activity-flow \{[^}]*stroke:var\(--run\)/);
-    assert.doesNotMatch(activity,/animation:canvas-agent-flow/);
+    // #637 A：canvas-agent-flow 已恢复，#597 的静态断言改为断言动效存在。
+    assert.match(activity,/animation:canvas-agent-flow/);
     assert.match(activity,/is-modifying[^}]+stroke:var\(--ink, var\(--text\)\); stroke-width:1\.5px; stroke-dasharray:5 4/);
     assert.match(activity,/activity-edge rect \{[^}]*stroke-width:2px/);
     assert.match(activity,/is-failed \.canvas-agent-activity-status \{ stroke:var\(--danger\)/);
