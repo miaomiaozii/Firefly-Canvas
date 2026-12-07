@@ -268,14 +268,10 @@ def test_partial_cancel_settles_only_outstanding_slot(settlement_image_harness, 
     assert h.history(task_id) == records and h.calls == expected
     if slot_1_failed:
         retried = h.client.post(url + '/retry')
-        assert retried.status_code == 202, retried.text
-        retry_id = retried.json()['task_id']
-        h.ids.append(retry_id)
-        assert h.wait_terminal(retry_id)['status'] == 'succeeded'
-        await_settlement_value(lambda: h.worker_stopped(retry_id))
-        extra_calls = h.calls[len(expected):]
-        assert Counter(extra_calls) == Counter([SUBMIT, SUBMIT, settlement_poll(f'{PROVIDER_TASK}-3'),
-                                                settlement_poll(f'{PROVIDER_TASK}-4')]), extra_calls
+        assert retried.status_code == 409, retried.text
+        acknowledged = h.client.post(url + '/retry?acknowledge_possible_charge=1')
+        assert acknowledged.status_code == 409, acknowledged.text
+        assert h.calls == expected and output_ids(h.node()['images']) == [first_output]
     else:
         assert h.client.post(url + '/retry?acknowledge_possible_charge=1').status_code == 409
         assert h.calls == expected

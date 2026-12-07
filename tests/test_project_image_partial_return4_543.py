@@ -277,6 +277,12 @@ def test_return4_partial_failure_matrix(partial_failure_return4, automatic, clic
     if len(completed) == 2:
         assert retry.status_code == 409, retry.text
         assert h.calls == before
+    elif completed:
+        # #641: a resolved paid slot does not authorize submitting its successful sibling again.
+        assert retry.status_code == 409, retry.text
+        acknowledged = h.client.post(h.task_url(task_id) + '/retry?acknowledge_possible_charge=true')
+        assert acknowledged.status_code == 409, acknowledged.text
+        assert h.calls == before
     else:
         assert retry.status_code == 202, retry.text
         retry_id = retry.json()['task_id']
@@ -287,7 +293,7 @@ def test_return4_partial_failure_matrix(partial_failure_return4, automatic, clic
             PARTIAL4_SUBMIT, PARTIAL4_SUBMIT, partial4_query(3), partial4_query(4),
             partial4_query(3, 'result'), partial4_query(4, 'result'),
         ])
-    assert len(h.submissions) == (2 if len(completed) == 2 else 4)
+    assert len(h.submissions) == (2 if completed else 4)
     print(f'partial4 {automatic=} {clicks=} {restart=} status={task["status"]} outputs={completed} '
           f'unknown={task["submission_unknown"]} recoverable={task["can_recover"]} '
           f'retry={retry.status_code} submits={len(h.submissions)} error={task["error"]}')

@@ -145,18 +145,19 @@ def _clean_project_id(value: str) -> str:
     return cleaned
 
 
-def _read_json(path: Path) -> Dict[str, Any]:
+def _read_json(path: Path, *, object_pairs_hook=None) -> Dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
-        value = json.load(handle)
+        value = json.load(handle, object_pairs_hook=object_pairs_hook)
     if not isinstance(value, dict):
         raise ValueError("JSON root must be an object")
     return value
 
 
-def _read_project_document(path: Path) -> Dict[str, Any]:
+def _read_project_document(path: Path, *, object_pairs_hook=None) -> Dict[str, Any]:
     for delay in (0.01, 0.02, 0.04, None):
         try:
-            return _read_json(path)
+            return (_read_json(path) if object_pairs_hook is None else
+                    _read_json(path, object_pairs_hook=object_pairs_hook))
         except FileNotFoundError:
             raise
         except OSError as exc:
@@ -289,7 +290,7 @@ def _image_retry_preserves_recovered_outputs(
         if record is None or parent_id in seen:
             break
         seen.add(parent_id)
-        if record.get("recovered") and any(
+        if (record.get("recovered") or record.get("status") == "partial_failed") and any(
             str(item.get("output_id") or "") in visible_ids
             for item in record.get("outputs") or [] if isinstance(item, dict)
         ):
@@ -2591,10 +2592,20 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     or self.image_result_download_retirement_path(project_id, history_id).exists()
                     or self._image_result_download_fence_path(project_id, history_id).exists())
 
-    def _result_download_history_by_id(self, project_dir):
+    def _result_download_history_by_id(self, project_dir, *, strict_keys=False):
         path = self._safe_project_path(project_dir, "history.json")
         # Unlike normal UI reads, missing or malformed history is not an empty authority.
-        rows = _read_project_document(path).get("records")
+        # A duplicate key can hide a legacy download claim and make its sidecar appear orphaned (#641).
+        def unique_history_keys(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate key in result download history")
+                result[key] = value
+            return result
+
+        rows = (_read_project_document(path, object_pairs_hook=unique_history_keys) if strict_keys else
+                _read_project_document(path)).get("records")
         if not isinstance(rows, list):
             raise ValueError("invalid history")
         by_id = {}
@@ -2762,7 +2773,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 folder = self._safe_project_path(project_dir, "private-result-downloads")
                 if not folder.is_dir():
                     continue
-                history = self._result_download_history_by_id(project_dir)
+                history = self._result_download_history_by_id(project_dir, strict_keys=True)
             except (ProjectStoreError, OSError, ValueError):
                 # An unreadable authority cannot prove either deletion or restoration.
                 continue
@@ -2786,16 +2797,24 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         marker.unlink()
                 except (ProjectStoreError, OSError, ValueError):
                     continue
-            self._cleanup_orphan_result_downloads(project_id, project_dir, folder, history, receipts)
-            self._cleanup_image_result_download_fences(project_id, project_dir, folder, history)
+            protected = set()
+            if any(isinstance(download := row.get("download"), dict) and download.get("history_id")
+                   and download["history_id"] != ident for ident, row in history.items()):
+                from app.services.image_partial_repair import repair_browser_image_downloads
+
+                # A mismatched history ID alone does not establish that a download is orphaned (#641).
+                protected = repair_browser_image_downloads(self, project_id, project_dir, folder, history, receipts)
+            self._cleanup_orphan_result_downloads(project_id, project_dir, folder, history, receipts, protected=protected)
+            self._cleanup_image_result_download_fences(project_id, project_dir, folder, history, protected=protected)
             self._prune_history_undo_receipts(project_id, receipts, history, startup=True)
 
-    def _cleanup_image_result_download_fences(self, project_id, project_dir, folder, history):
+    def _cleanup_image_result_download_fences(self, project_id, project_dir, folder, history, *, protected=()):
         pending = None
         for fence in folder.glob(".retired-generation-*.json"):
             history_id = fence.stem.removeprefix(".retired-")
             try:
-                if (history_id in history or fence != self._image_result_download_fence_path(project_id, history_id)
+                if (history_id in history or history_id in protected
+                        or fence != self._image_result_download_fence_path(project_id, history_id)
                         or not stat.S_ISREG(fence.lstat().st_mode)
                         or self.image_result_download_retirement_path(project_id, history_id).exists()):
                     continue
@@ -2812,13 +2831,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             except (OSError, ValueError, ProjectStoreError):
                 continue
 
-    def _cleanup_orphan_result_downloads(self, project_id, project_dir, folder, history, receipts):
+    def _cleanup_orphan_result_downloads(self, project_id, project_dir, folder, history, receipts, *, protected=()):
         retired = {ident: receipt.get("queue") for _, ident, receipt, _, _ in receipts if "restoring" not in receipt}
         pending = None
         pending_checked = False
         for path in folder.glob("generation-*.json"):
             history_id = path.stem
-            if history_id in history:
+            if history_id in history or history_id in protected:
                 continue
             try:
                 if path != Path(self.image_result_download_queue_path(project_id, history_id)):
@@ -3859,6 +3878,25 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                               key=lambda o: order[o["output_id"]]))
         node["images"] = [next(ordered) if o.get("output_id") in order else o for o in images]
 
+    @staticmethod
+    def _order_browser_partial_retry(node, history, child):
+        # An original slot, not an arrival position or asset hash, owns the visual order (#641).
+        key = str(child.get("idempotency_key") or "")
+        if not key.startswith("retry:"):
+            return
+        parent = next((row for row in history if row.get("status") == "partial_failed"
+                       and row.get("task_id") == key.removeprefix("retry:")
+                       and row.get("result_node_id") == node.get("id")), {})
+        if not parent:
+            return
+        order = {item["output_id"]: (item["candidate_index"], item.get("output_order") or 0)
+                 for record in (parent, child) for item in record.get("outputs") or []
+                 if item.get("output_id") and type(item.get("candidate_index")) is int}
+        images = node.get("images") or []
+        ordered = iter(sorted((item for item in images if item.get("output_id") in order),
+                              key=lambda item: order[item["output_id"]]))
+        node["images"] = [next(ordered) if item.get("output_id") in order else item for item in images]
+
     def _commit_history_only_result_download(self, project_id, opened, prior, outputs, metadata):
         # A missing node or detached task permits archival, not a new attachment.
         tombstones = {(t.get("deleted_asset_id"), t.get("deleted_output_id"))
@@ -4594,9 +4632,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 history.append(clean_history)
             history = history[-5000:]
             self._ensure_output_occurrence_ids(canvas, history)
-            if media_kind == "image" and (download_record := next((r for r in history
-                    if r.get("id") == history_id and r.get("result_download_slots")), None)):
-                self._order_image_result_download_outputs(node, download_record)
+            if media_kind == "image":
+                current_record = next((r for r in history if r.get("id") == history_id), {})
+                if current_record.get("result_download_slots"):
+                    self._order_image_result_download_outputs(node, current_record)
+                self._order_browser_partial_retry(node, history, current_record)
             self._persist_settlement_history(project_id, history)
             # 去重账本不能随已删除的历史无限增长。
             live_ids = {str(item.get("id") or "") for item in history}

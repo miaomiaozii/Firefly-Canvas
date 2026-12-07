@@ -376,6 +376,23 @@ def _image_slot_output_key(task_id, index, ordinal):
     return hashlib.sha256(f'{task_id}:{index}:{ordinal}'.encode()).hexdigest()[:32]
 
 
+def _browser_partial_retry_slots(record):
+    if record.get('status') != 'partial_failed':
+        return []
+    rows = record.get('candidate_outcomes')
+    count = (record.get('request_payload') or {}).get('n')
+    if not isinstance(rows, list) or type(count) is not int or len(rows) != count:
+        return []
+    slots = {}
+    for row in rows:
+        if not isinstance(row, dict) or type(index := row.get('candidate_index')) is not int or index < 0 or index in slots:
+            return []
+        slots[index] = row
+    return [index for index, row in sorted(slots.items())
+            if (row.get('status') in {'not_sent', 'failed'} and row.get('possible_charge') is False
+                and row.get('retry_eligible') is True and row.get('output_ids') == [])]
+
+
 def _public_image_task(task):
     slots = _bound_image_receipt(task).get('slots') or {}
     if str(task.get('task_id') or task.get('id') or '').startswith('agent_img_'):
@@ -450,7 +467,8 @@ def durable_project_image_task(canvas: Mapping[str, Any], task_id: str, *, for_p
             'error': record.get('error') or '',
             'upstream_task_id': record.get('upstream_task_id') or '',
             'history_record': copy.deepcopy(record),
-            **{key: record[key] for key in ('source_node_id', 'op_id', AUTO_ARCHIVED_REFS, 'submission_unknown', 'bound_image_poll') if key in record},
+            **{key: record[key] for key in ('source_node_id', 'op_id', AUTO_ARCHIVED_REFS, 'submission_unknown', 'bound_image_poll',
+                                            'candidate_outcomes', 'retry_missing_count', 'partial_generation') if key in record},
         }
     for node in canvas.get('nodes') or []:
         if not isinstance(node, dict):
@@ -523,8 +541,9 @@ def _history_output_entries(generated_items: Any, kind: str = '') -> List[Dict[s
             entry['name'] = name[:160]
         if item.get('output_id'):
             entry['output_id'] = item['output_id']
-        if item.get('output_order') is not None:
-            entry['output_order'] = item['output_order']
+        for key in ('output_order', 'candidate_index'):
+            if item.get(key) is not None:
+                entry[key] = item[key]
         entries.append(entry)
     return entries
 
@@ -551,6 +570,7 @@ def durable_project_image_result(project_id: str, canvas: Mapping[str, Any], dur
         'image_items': image_items,
         'history_recorded': bool(history_record),
         'history_record': history_record,
+        **({'history_id': history_record['id']} if history_record.get('status') == 'partial_failed' else {}),
         'project_id': project_id,
         'project_revision': int(canvas.get('revision') or 0),
         'result_node_id': durable.get('result_node_id') or '',
@@ -956,7 +976,7 @@ async def _run_executor_image_task(*args, **kwargs):
             _EXECUTOR_IMAGE_WORKERS.discard(worker)
 
 
-async def run_project_image_task(task_id: str, project_id: str, payload: ProjectImageGenerationRequest, request_snapshot: ImageGenerationRequest, route, registered_revision: int, *, hooks=None, restart=None):
+async def run_project_image_task(task_id: str, project_id: str, payload: ProjectImageGenerationRequest, request_snapshot: ImageGenerationRequest, route, registered_revision: int, *, hooks=None, restart=None, retry_slots=()):
     mutate = hooks.mutate if hooks else functools.partial(asyncio.to_thread, _app_main.project_store_call)
     settle = hooks.mutate if hooks else functools.partial(run_blocking_to_completion, _app_main.project_store_call)
     metadata = hooks.metadata if hooks else {}
@@ -976,6 +996,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     retry_download_slots = set()
     reference_reports = {}  # #493 §4.4：每个候选自己的压缩报告（按候选序号）；随生成记录落盘
     writing_outputs = False
+    browser_batch = not hooks and payload.n > 1
+    browser_partial = None
+    browser_batch_failure = None
+    rejected_slots = {}
+    written_slots = set()
+    retry_parent_id = str(payload.idempotency_key or '').removeprefix('retry:') if (
+        not hooks and str(payload.idempotency_key or '').startswith('retry:')) else ''
+    output_slots = list(range(payload.n))
 
     def store_reference_reports(record):
         if reference_reports:
@@ -1029,6 +1057,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     receipt = copy.deepcopy((restart or {}).get('receipt')) or {
         'kind': _IMAGE_RECEIPT_KIND, 'history_id': f'generation-{uuid.uuid4().hex}', 'slots': {},
     }
+    if restart and not hooks:
+        retry_slots = tuple(receipt.get('browser_retry_slots') or ())
+    if retry_slots:
+        receipt['browser_retry_slots'] = list(retry_slots)
     if agent_poll:
         receipt['agent_owner'] = {key: metadata[key] for key in ('op_id', 'source_node_id')}
     receipt_lock = asyncio.Lock()
@@ -1072,6 +1104,16 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     update_project_image_task_progress(task_id, 'preparing_reference')
     try:
         preexisting_asset_ids = {item.get('asset_id') for item in await asyncio.to_thread(_app_main.project_store_call, 'list_media', project_id) if item.get('asset_id')}
+        if retry_slots:
+            if (len(retry_slots) != payload.n or len(set(retry_slots)) != payload.n
+                    or any(type(index) is not int or index < 0 for index in retry_slots)):
+                raise ProjectStoreError('补生成的原任务槽位已失效。')
+            if not restart:
+                opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
+                parent = durable_project_image_task(opened['canvas'], retry_parent_id)
+                if tuple(_browser_partial_retry_slots((parent or {}).get('history_record') or {})) != retry_slots:
+                    raise ProjectStoreError('补生成的原任务已变更，未发送请求。')
+            output_slots = retry_slots
         references = [] if restart else await asyncio.to_thread(project_image_references, project_id, payload.reference_asset_ids)
         executed_prompt = project_image_executed_prompt(payload)
         image_parameters = {'width': request_snapshot.width, 'height': request_snapshot.height, 'aspect_ratio': request_snapshot.aspect_ratio, 'resolution': request_snapshot.resolution, 'media_type': request_snapshot.media_type, 'output_format': payload.output_format}
@@ -1150,8 +1192,12 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 try:
                     if restart:
                         if slot.get('settled'):
+                            if browser_batch:
+                                written_slots.add(candidate_index)
                             await set_candidate_phase(candidate_index, 'completed')
                             return
+                        if browser_batch and slot.get('browser_rejection'):
+                            rejected_slots[candidate_index] = slot['browser_rejection']
                         if slot.get('failure'):
                             raise ProjectStoreError(slot['failure'])
                         if not slot.get('task_id'):
@@ -1210,6 +1256,31 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         policy = provider_errors[exc]
                         policy.update(replay_safe=False, automatic_retry=False)
                         policy['failure'] = {**policy['failure'], 'message': browser_failure_description(exc)[1]}
+                    if browser_batch and not restart:
+                        policy = provider_errors[exc]
+                        accepted_slot = receipt['slots'].get(str(candidate_index), {})
+                        upstream = provider_failure(policy_cause)
+                        if not (accepted_slot.get('task_id') or AGENT_IMAGE_ACCEPTED.get()
+                                or getattr(exc, 'submission_unknown', False) or getattr(exc, 'upstream_task_id', '')):
+                            not_sent = isinstance(exc, ImageSubmitNotSent)
+                            rejected = (isinstance(exc, (MultipartSizeFailure, SoonH3SubmitRejected))
+                                        or (upstream is not None and 400 <= (upstream.upstream_status or 0) < 500
+                                            and upstream.upstream_status not in (408, 425) and policy.get('replay_safe')))
+                            if not_sent or rejected:
+                                _, reason = browser_failure_description(exc)
+                                rejection = {'status': 'not_sent' if not_sent else 'failed', 'reason': reason,
+                                             'possible_charge': False, 'retry_eligible': True}
+                                rejected_slots[candidate_index] = rejection
+                                await record_slot(candidate_index, {**accepted_slot, 'failure': reason,
+                                                                   'browser_rejection': rejection}, observed=True)
+                            elif accepted_slot.get('dispatching') and upstream is not None and upstream.uncertain:
+                                # A gateway or read error can hide an accepted sibling even without a queryable receipt.
+                                uncertain_dispatches.add(str(candidate_index))
+                        elif accepted_slot.get('failure'):
+                            rejected_slots[candidate_index] = {
+                                'status': 'failed', 'reason': accepted_slot['failure'],
+                                'possible_charge': True, 'retry_eligible': False,
+                            }
                     raise exc
                 finally:
                     IMAGE_POLL_RECEIPT.reset(receipt_token)
@@ -1279,6 +1350,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         result_queue.remember_saved(progress_history_id, item, checkpoint_id, project_id=project_id)
                     elif not item.get('output_id'):
                         item['output_id'] = f'output-{uuid.uuid4().hex}' if hooks and not agent_poll else output_id
+                    if browser_batch or retry_slots:
+                        item['candidate_index'] = output_slots[candidate_index]
                     generated_items.append(item)
                     slot_outputs.append(item)
                     update_project_image_task_progress(task_id, 'saving', current=len(generated_items), total=payload.n)
@@ -1288,10 +1361,6 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     partial_start = _app_main.now_ms()
                     partial_timestamp = partial_start
                     partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id}
-                    # A later candidate can write back first; arrival order doesn't identify a batch slot.
-                    if payload.n > 1:
-                        for output in partial_record['outputs']:
-                            output['candidate_index'] = candidate_index
                     partial_canvas = None
                     try:
                         partial_canvas = await asyncio.to_thread(
@@ -1327,6 +1396,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 else:
                     for output_index, candidate in enumerate(candidates):
                         await write_candidate_output(output_index, candidate)
+                if browser_batch and published and slot_outputs:
+                    written_slots.add(candidate_index)
                 if (not hooks and published) or agent_poll:
                     try:
                         await record_slot(candidate_index, {**receipt['slots'].get(str(candidate_index), {}), 'settled': True,
@@ -1338,6 +1409,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 await set_candidate_phase(candidate_index, 'completed')
                 return len(candidates)
             retry_budget = _image_generation.Image429RetryBudget(timeout_seconds)
+            if retry_slots:
+                # This request authorizes one new attempt per missing slot, not another business retry budget.
+                retry_budget.remaining = 0
             candidate_deadline = asyncio.get_running_loop().time() + timeout_seconds
 
             async def bounded_candidate(index):
@@ -1397,7 +1471,27 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                         failures[0]))
                     raise _unwrap(failure) if hooks else failure
                 descriptions = [browser_failure_description(failure) for _, failure in candidate_failures]
-                raise ProjectStoreError(_image_failure_summary(descriptions, len(generated_items), payload.n)) from _unwrap(candidate_failures[0][1])
+                if browser_batch and written_slots and all(
+                        index in rejected_slots for index, _ in candidate_failures):
+                    # An archived file alone is not a successful slot: the Store must have published it.
+                    rows = []
+                    for index in range(payload.n):
+                        ordinal = output_slots[index]
+                        ids = [item['output_id'] for item in generated_items
+                               if item.get('candidate_index') == ordinal and item.get('output_id')]
+                        if index in written_slots and ids:
+                            row = {'status': 'succeeded', 'reason': '', 'possible_charge': False, 'retry_eligible': False}
+                        elif index in rejected_slots and not ids:
+                            row = rejected_slots[index]
+                        else:
+                            break
+                        slot = receipt['slots'].get(str(index), {})
+                        rows.append({'candidate_index': ordinal, **row, 'output_ids': ids,
+                                     **({'upstream_task_id': slot['task_id']} if slot.get('task_id') else {})})
+                    if len(rows) == payload.n:
+                        browser_partial = rows
+                browser_batch_failure = ProjectStoreError(_image_failure_summary(descriptions, len(generated_items), payload.n))
+                raise browser_batch_failure from _unwrap(candidate_failures[0][1])
         finally:
             PROJECT_MEDIA_ADAPTER_PROJECT.reset(scope_token)
         if not generated_items:
@@ -1485,13 +1579,18 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             return
         result_queue = downloads(_app_main)
         queued_result = result_queue.find_task(project_id, task_id)
-        if queued_result and not hooks:
+        if browser_partial and queued_result and (
+                queued_result['history_id'] != progress_history_id
+                or not all(item.get('output') for item in queued_result['items'])):
+            browser_partial = None
+        if queued_result and not hooks and not browser_partial:
             opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
             if result_queue.generation_pending(queued_result, opened['canvas']):
                 queued_result = None
         # A download queue only tracks outputs the provider returned, not rejected slots.
         provider_failure_with_downloads = batch_item and queued_result and exc in provider_errors
-        archived_downloads = provider_failure_with_downloads and all(item.get('output') for item in queued_result['items'])
+        archived_downloads = (bool(browser_partial and queued_result)
+                              or provider_failure_with_downloads and all(item.get('output') for item in queued_result['items']))
         if queued_result and not archived_downloads and not (agent_poll and any(
                 slot.get('task_id') and _image_slot_unresolved(slot)
                 for slot in receipt['slots'].values())):
@@ -1545,28 +1644,35 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                       if _image_slot_unresolved(slot) and (slot.get('task_id') or index in uncertain_dispatches
                           or isinstance(exc, ImageGenerationTaskTimeout))}
         unknown = (not hooks or agent_poll) and (bool(unresolved) or getattr(cause, 'submission_unknown', False))
-        if unknown:
+        # Keep the sanitized sibling summary; the separate uncertainty flag carries the charge warning.
+        if unknown and not (browser_batch and written_slots and exc is browser_batch_failure):
             detail = _IMAGE_UNKNOWN
         bound_poll = (not hooks or agent_poll) and (restart is not None or bool(accepted))
         upstream_task_id = str(getattr(cause, 'upstream_task_id', '') or
                                next((slot['task_id'] for slot in unresolved.values() if slot.get('task_id')),
                                     next((slot['task_id'] for slot in accepted.values()), '')))
         # Rejection diagnostics can echo an ID; that does not establish a provider receipt.
-        if not upstream_task_id and not classify and not bound_poll and not isinstance(cause, SoonH3SubmitRejected):
+        if browser_partial:
+            upstream_task_id = ''
+            unknown = bound_poll = False
+        if not upstream_task_id and not browser_batch and not classify and not bound_poll and not isinstance(cause, SoonH3SubmitRejected):
             upstream_task_id = extract_task_id_from_text(str(recovery_detail))
         failure_time = _app_main.now_ms()
         fail_project_image_task_progress(task_id)
         with CANVAS_TASK_LOCK:
             failure_progress = copy.deepcopy((CANVAS_TASKS.get(task_id) or {}).get('progress') or {})
         failure_result = None
-        resolved_status = 'timeout' if isinstance(exc, ImageGenerationTaskTimeout) else 'failed'
+        resolved_status = ('partial_failed' if browser_partial else
+                           'timeout' if isinstance(exc, ImageGenerationTaskTimeout) else 'failed')
         # Failure history keeps archived outputs retrievable by task ID, including Agent archives
         # that committed while a candidate was being cancelled at the deadline.
         archived = hooks.archived if hooks else generated_items
         failed_outputs = _history_output_entries(archived, 'image')
         # A deadline can still leave a retrievable archive; it must not publish it as a batch partial.
-        partial_generation = bool(batch_item and failed_outputs and resolved_status == 'failed')
-        failure_record = {'id': receipt['history_id'] if partial_generation or (agent_poll and bound_poll) else f'generation-{uuid.uuid4().hex}', 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
+        partial_generation = bool(browser_partial or (batch_item and failed_outputs and resolved_status == 'failed'))
+        # A published Browser sibling and its download queue keep the original history identity even if another slot is unknown.
+        history_id = progress_history_id if partial_generation or (agent_poll and bound_poll) or written_slots else f'generation-{uuid.uuid4().hex}'
+        failure_record = {'id': history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
         if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected)):
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
@@ -1602,12 +1708,24 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         elif not hooks and resolved_status == 'failed' and not unknown and not failed_outputs:
             # Browser history shares the display category, not the Agent's replay or batch policy.
             failure_record['failure'] = (provider_errors.get(exc) or describe_failure(None, route.provider_id))['failure']
+        if browser_partial:
+            failure_record.update(candidate_outcomes=browser_partial, submission_unknown=False, bound_image_poll=False,
+                                  image_poll=None)
+            failure_record['retry_missing_count'] = len(_browser_partial_retry_slots(failure_record))
         if partial_generation:
             failure_record['partial_generation'] = True
             if retry_missing_count and not retry_download_slots and not upstream_task_id:
                 failure_record['retry_missing_count'] = retry_missing_count
             if archived_downloads:
                 failure_record['download'] = {**result_queue.public(queued_result), 'status': 'succeeded'}
+                if browser_partial:
+                    failure_record['download'].update(error='', upstream_task_id='')
+                    upstream_by_output = {item['output']['output_id']: item.get('upstream_task_id')
+                                          for item in queued_result['items'] if item['output'].get('output_id')}
+                    for row in browser_partial:
+                        observed_ids = {upstream_by_output.get(output_id) for output_id in row['output_ids']} - {None, ''}
+                        if len(observed_ids) == 1 and not row.get('upstream_task_id'):
+                            row['upstream_task_id'] = next(iter(observed_ids))
         try:
             failed_canvas = await settle_with_readable_history(
                 settle, 'fail_image_generation',
@@ -1622,17 +1740,24 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 durable = durable_project_image_task(failed_canvas, task_id)
                 failure_result = durable_project_image_result(project_id, failed_canvas, durable)
                 failure_result['registered_revision'] = registered_revision
+                if browser_partial:
+                    failure_record = durable['history_record']
             else:
                 failure_result = {'history_recorded': True, 'history_record': failure_record, 'project_id': project_id, 'project_revision': failed_canvas['revision'], 'registered_revision': registered_revision, 'result_node_id': payload.result_node_id, 'final_node': next((item for item in failed_canvas.get('nodes') or [] if item.get('id') == payload.result_node_id), None)}
+            browser_partial_flushed = False
             try:
                 await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
             except Exception:
                 pass
             else:
+                browser_partial_flushed = True
                 await _retire_private_image_polls(project_id, receipt, set(accepted) - set(unresolved))
             try:
-                if archived_downloads:
+                if archived_downloads and not browser_partial:
                     result_queue.discard(progress_history_id)
+                elif browser_partial and archived_downloads and browser_partial_flushed:
+                    result_queue.discard(progress_history_id, project_id=project_id,
+                                         generation=queued_result['generation'])
                 if not hooks:
                     await manager.broadcast_canvas_updated(project_id, int(failed_canvas.get('updated_at') or failure_time))
             except Exception:
@@ -1665,8 +1790,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 'status': resolved_status,
                 'error': '' if resolved_status == 'succeeded' else str(detail),
                 'upstream_task_id': upstream_task_id,
-                **{key: failure_record[key] for key in ('submission_unknown', 'bound_image_poll') if key in failure_record},
-                'status_code': 200 if resolved_status == 'succeeded' else getattr(exc, 'status_code', 500),
+                **{key: failure_record[key] for key in ('submission_unknown', 'bound_image_poll', 'candidate_outcomes',
+                                                          'retry_missing_count', 'partial_generation') if key in failure_record},
+                'status_code': 200 if resolved_status in {'succeeded', 'partial_failed'} else getattr(exc, 'status_code', 500),
                 'result': failure_result,
                 'updated_at': time.time(),
             })
@@ -2735,7 +2861,7 @@ def _forget_image_recovery_worker(task_id, future):
 
 
 _ADMITTED_BROWSER_IMAGE_STATUSES = (
-    'queued', 'running', 'succeeded', 'failed', 'timeout', 'cancelled',
+    'queued', 'running', 'succeeded', 'failed', 'partial_failed', 'timeout', 'cancelled',
     'generated_pending_download', 'download_failed',
 )
 
@@ -2835,7 +2961,7 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
             raise HTTPException(status_code=404, detail='项目生图任务不存在')
         poll_before_download = result_queue.generation_pending(queued_result, opened['canvas'])
         if not poll_before_download:
-            if durable['status'] in {'succeeded', 'failed', 'timeout', 'cancelled'}:
+            if durable['status'] in {'succeeded', 'failed', 'partial_failed', 'timeout', 'cancelled'}:
                 snapshot = {**durable, 'result': durable_project_image_result(project_id, opened['canvas'], durable)}
                 recovered = await _maybe_recover_project_image_task(project_id, str(task_id), snapshot, recover)
                 return _public_image_task(recovered if recovered is not None else snapshot)
@@ -3151,7 +3277,7 @@ async def retry_project_image_task(project_id: str, task_id: str, request: Reque
     with CANVAS_TASK_LOCK:
         if (project_id, task_id) in _MANUAL_IMAGE_POLLS:
             raise HTTPException(status_code=409, detail='正在取回原任务，请等待查询结束。')
-    if current.get('status') != 'failed' and not (
+    if current.get('status') not in {'failed', 'partial_failed'} and not (
         current.get('status') == 'timeout' and current.get('submission_unknown')
     ):
         raise HTTPException(status_code=409, detail='只有失败的任务可以重试')
@@ -3162,10 +3288,25 @@ async def retry_project_image_task(project_id: str, task_id: str, request: Reque
         raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
     if opened is None:
         opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
-    request_payload['base_revision'] = int(opened.get('canvas', {}).get('revision') or 0)
+    canvas = opened.get('canvas') or {}
+    if current.get('status') == 'partial_failed':
+        durable = durable_project_image_task(canvas, task_id)
+        record = (durable or {}).get('history_record') or {}
+        slots = _browser_partial_retry_slots(record)
+        node = next((node for node in canvas.get('nodes') or [] if node.get('id') == record.get('result_node_id')), {})
+        owned_ids = {item.get('output_id') for item in record.get('outputs') or []}
+        visible_ids = {item.get('output_id') for item in node.get('images') or []}
+        if (not slots or len(set(slots)) != len(slots) or len(slots) != record.get('retry_missing_count')
+                or not (owned_ids & visible_ids) - {None, ''}):
+            raise HTTPException(status_code=409, detail='没有可补生成的图片，请先核实原任务。')
+        request_payload = {**durable['request_payload'], 'n': len(slots)}
+    request_payload['base_revision'] = int(canvas.get('revision') or 0)
     request_payload['idempotency_key'] = f'retry:{task_id}'
     retry_payload = ProjectImageGenerationRequest(**request_payload)
-    response = await create_project_image_task(project_id, retry_payload, request)
+    if current.get('status') == 'partial_failed':
+        response = await create_project_image_task_core(project_id, retry_payload, partial_retry=True)
+    else:
+        response = await create_project_image_task(project_id, retry_payload, request)
     content = json.loads(bytes(response.body).decode('utf-8'))
     retry_task_id = str(content.get('task_id') or '')
     with CANVAS_TASK_LOCK:
@@ -3362,7 +3503,7 @@ async def _replay_project_image_receipt(project_id, payload, receipt, idempotenc
     })
 
 
-async def create_project_image_task_core(project_id: str, payload: ProjectImageGenerationRequest, *, prepared=None, hooks=None):
+async def create_project_image_task_core(project_id: str, payload: ProjectImageGenerationRequest, *, prepared=None, hooks=None, partial_retry=False):
     """Admit browser and Agent requests before any provider work. Internal hooks may journal the writes."""
     try:
         require_canvas_image_provider(payload.provider_id)
@@ -3372,6 +3513,24 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     idempotency_key = str(payload.idempotency_key or '').strip()
+    retry_options = {}
+    if not hooks and idempotency_key.startswith('retry:'):
+        parent = durable_project_image_task(opened['canvas'], idempotency_key.removeprefix('retry:'))
+        if partial_retry:
+            record = (parent or {}).get('history_record') or {}
+            slots = _browser_partial_retry_slots(record)
+            if (len(slots) != payload.n or len(set(slots)) != payload.n
+                    or record.get('result_node_id') != payload.result_node_id):
+                raise HTTPException(status_code=409, detail='补生成的原任务已变更。')
+            retry_options['retry_slots'] = tuple(slots)
+        elif (parent or {}).get('status') == 'partial_failed':
+            raise HTTPException(status_code=409, detail='请通过原任务补生成缺失图片。')
+        if parent and not partial_retry:
+            history = parent.get('history_record') or {}
+            count = (parent.get('request_payload') or {}).get('n')
+            if type(count) is int and count > 1 and history.get('outputs'):
+                # Acknowledging the charge risk of one slot does not authorize re-sending its completed siblings.
+                raise HTTPException(status_code=409, detail='原任务已有图片，不能整批重发。请先核实未完成的图片。')
     if idempotency_key:
         with CANVAS_TASK_LOCK:
             existing = next(
@@ -3507,10 +3666,12 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         if hooks:
             future = hooks.schedule(functools.partial(run_project_image_task, task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'], hooks=hooks))
         elif _app_main.GLOBAL_LOOP is current_loop:
-            future = current_loop.create_task(run_project_image_task(task_id, project_id, payload, request_snapshot, route, registered_canvas['revision']))
+            future = current_loop.create_task(run_project_image_task(
+                task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'], **retry_options))
         else:
             executor = ensure_project_image_generation_executor()
-            future = executor.submit(lambda: asyncio.run(_run_executor_image_task(task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'])))
+            future = executor.submit(lambda: asyncio.run(_run_executor_image_task(
+                task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'], **retry_options)))
         with CANVAS_TASK_LOCK:
             PROJECT_IMAGE_GENERATION_FUTURES[task_id] = future
 
