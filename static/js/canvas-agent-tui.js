@@ -3201,7 +3201,8 @@ function agentIsLayoutConfirmId(id) {
     return typeof id === 'string' && id.startsWith('layout-confirm-');
 }
 
-const AGENT_TIMED_CONFIRM_TOOLS = new Set(['media.export', 'generate.retry']);
+const AGENT_VIDEO_CONFIRM_TOOLS = new Set(['video.generate', 'video.quota.reset']);
+const AGENT_TIMED_CONFIRM_TOOLS = new Set(['media.export', 'generate.retry', ...AGENT_VIDEO_CONFIRM_TOOLS]);
 const agentApprovalClocks = new Map();
 let agentApprovalClockTimer = null;
 
@@ -3288,6 +3289,37 @@ function agentExportApprovalPreview(confirmation) {
     };
 }
 
+function agentVideoApprovalMessage(confirmation) {
+    if (confirmation.tool === 'video.quota.reset') {
+        const quota = confirmation.params?.video_quota;
+        if (Number.isSafeInteger(quota?.limit) && quota.limit > 0 && Number.isSafeInteger(quota.used) && quota.used >= quota.limit) {
+            return [trf('smart.agentApprovalVideoQuotaExhausted', { used: quota.used, limit: quota.limit }),
+                tr('smart.agentApprovalVideoQuotaResetImpact')].join('\n');
+        }
+    }
+    if (confirmation.tool !== 'video.generate') return null;
+    const video = confirmation.params?.video;
+    // Render only public, effective fields. Incomplete previews use the server's descriptive message.
+    const hasText = value => typeof value === 'string' && Boolean(value.trim());
+    const duration = video?.duration;
+    if (!video || ![video.provider_name, video.model, video.prompt, video.resolution, video.aspect_ratio].every(hasText)
+        || (typeof duration !== 'number' && !hasText(duration)) || !Number.isFinite(Number(duration)) || Number(duration) <= 0
+        || typeof video.generate_audio !== 'boolean' || video.count !== 1 || video.possible_charge !== true
+        || !Array.isArray(video.references) || video.references.length > 1
+        || !video.references.every(ref => ref?.role === 'first_frame' && hasText(ref.name))) return null;
+    const field = (label, value) => trf('smart.agentApprovalVideoField', { label: tr(label) }).replace('{value}', () => String(value));
+    const ref = video.references[0];
+    return [
+        field('smart.videoPlatform', video.provider_name), field('smart.videoModel', video.model),
+        field('smart.videoDurationTip', video.duration), field('smart.videoResolution', video.resolution),
+        field('smart.videoAspect', video.aspect_ratio),
+        field('smart.agentApprovalVideoAudio', tr(video.generate_audio ? 'smart.agentApprovalVideoOn' : 'smart.agentApprovalVideoOff')),
+        ref ? field('smart.agentApprovalVideoFirstFrame', ref.name) : tr('smart.agentApprovalVideoNoReferences'),
+        ...(video.prior_possible_charge === true ? [tr('smart.agentApprovalVideoPriorCharge')] : []),
+        trf('smart.agentApprovalVideoCharge', { count: video.count }), field('smart.promptLabel', video.prompt),
+    ].join('\n');
+}
+
 function agentDismissConfirmModal(state) {
     const owner = state.confirmModalOwner;
     if (!owner) return;
@@ -3314,6 +3346,7 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
         ...(preview.names.length ? [tr('smart.agentApprovalExportExamples'), ...preview.names] : []),
         preview.skippedCount, ...preview.skips] : [];
     const imageSpecs = agentOrdinaryImageSpecLines(confirmation);
+    const message = agentVideoApprovalMessage(confirmation) ?? confirmation.message;
     const timed = agentConfirmDeadline(confirmation) !== null;
     const presence = agentConfirmPendingCopy(confirmation);
     const exportImpact = confirmation.tool === 'media.export' ? tr('smart.agentApprovalExportImpact') : '';
@@ -3321,9 +3354,10 @@ function agentOpenConfirmModal(nodeId, state, confirmation) {
         // Live approval rendering can replace the focused composer while the dialog is open.
         restoreFocus: inputWasFocused ? () => owned() ? agentNodeRefsInput(nodeId) : null : undefined,
         title: tr('smart.agentApprovalTitle'),
-        message: [agentConfirmLabel(confirmation), confirmation.message, ...previewLines, ...imageSpecs, exportImpact, timed ? '' : presence].filter(Boolean).join('\n'),
+        message: [agentConfirmLabel(confirmation), message, ...previewLines, ...imageSpecs, exportImpact, timed ? '' : presence].filter(Boolean).join('\n'),
         statusText: timed ? presence : undefined,
-        scrollMessage: imageSpecs.length > 0 || ['plan.apply', 'generate.request_batch', 'generate.retry', 'media.export'].includes(confirmation.tool),
+        scrollMessage: AGENT_VIDEO_CONFIRM_TOOLS.has(confirmation.tool) || imageSpecs.length > 0
+            || ['plan.apply', 'generate.request_batch', 'generate.retry', 'media.export'].includes(confirmation.tool),
         confirmText: tr('smart.agentApprovalApprove'), cancelText: tr('smart.agentApprovalReject'), danger: true,
     });
     const backdrop = document.body?.children[document.body.children.length - 1];
@@ -3365,6 +3399,8 @@ function agentStopConfirmDecisions(state) {
 function sendAgentVerifiedDecision(nodeId, projectId, state, confirmation, approved) {
     if (agentCanvasWriteLocked() || confirmation.sending) return;
     const confirmId = confirmation.confirm_id;
+    const video = confirmId.startsWith('video-confirm-');
+    if (video !== AGENT_VIDEO_CONFIRM_TOOLS.has(confirmation.tool)) return;
     const owned = agentBatchViewOwner(nodeId, projectId, state);
     const controller = new AbortController();
     const pending = () => owned() && state.pendingConfirms.get(confirmId) === confirmation;
@@ -3399,15 +3435,25 @@ function sendAgentVerifiedDecision(nodeId, projectId, state, confirmation, appro
     confirmation.decisionRequest = { cancel, settle };
     renderAgentNode(nodeId);
     const decision = { confirm_id: confirmId, approved };
-    // Batch retries require scoped HTTP even with a connected socket. No transport ack settles these gates.
-    if (!confirmId.startsWith('confirm-batch-retry-') && state.socket && state.socket.readyState === WebSocket.OPEN) {
+    // Batch retries and video decisions require scoped HTTP even with a connected socket.
+    const scopedHttp = video || confirmId.startsWith('confirm-batch-retry-');
+    if (!scopedHttp && state.socket && state.socket.readyState === WebSocket.OPEN) {
         try { state.socket.send(JSON.stringify({ type: 'confirm', ...decision })); }
         catch (_) { /* #348: a failed socket write is unverified, not a rejection. */ unverified(); }
         return;
     }
+    const path = `${agentBatchNodePath(nodeId)}/confirm`;
+    const requestDecision = async () => {
+        if (!video) return agentBatchRequest(projectId, path, decision, controller.signal);
+        // Fetch only after an explicit decision; approval events and replay never carry credentials.
+        const token = await agentBatchRequest(projectId, `${path}/${encodeURIComponent(confirmId)}/token`, undefined, controller.signal);
+        if (!pending() || controller.signal.aborted) return;
+        if (typeof token?.decision_token !== 'string' || !token.decision_token.trim()) throw new Error('缺少确认凭据');
+        return agentBatchRequest(projectId, path, { ...decision, decision_token: token.decision_token }, controller.signal);
+    };
     httpInFlight = true;
-    return agentBatchRequest(projectId, `${agentBatchNodePath(nodeId)}/confirm`, decision, controller.signal).then(data => {
-        if (!pending()) return;
+    return requestDecision().then(data => {
+        if (!pending() || controller.signal.aborted) return;
         if (data?.ok !== true || data.confirm_id !== confirmId || data.approved !== approved) unverified();
         else {
             confirmation.decisionIssue = 'smart.agentApprovalSubmitted';
@@ -3469,7 +3515,7 @@ function sendAgentConfirm(nodeId, projectId, approved, expected) {
     if (agentIsReadonly(state) || !confirmation || state.pendingConfirms.get(confirmation.confirm_id) !== confirmation) return;
     const confirmId = confirmation.confirm_id;
     // Browser WebSockets cannot carry the project header required by batch decisions (#487).
-    if (confirmation.tool !== 'generate.retry' && confirmId.startsWith('batch-confirm-')) {
+    if (confirmation.tool !== 'generate.retry' && !AGENT_VIDEO_CONFIRM_TOOLS.has(confirmation.tool) && confirmId.startsWith('batch-confirm-')) {
         if (confirmation.sending) return;
         const batch = agentBatchSnapshot(confirmation);
         const decision = { confirm_id: confirmId, approved };
@@ -3611,6 +3657,7 @@ const AGENT_APPROVAL_ACTIONS = new Map([
     ['canvas.edit_rotate', 'Rotate'], ['canvas.edit_flip', 'Flip'], ['canvas.edit_outpaint', 'Outpaint'], ['canvas.edit_erase', 'Erase'],
     ['generate.trigger', 'Generate'], ['generate.request_batch', 'GenerateBatch'], ['generate.retry', 'Retry'],
     ['media.delete', 'DeleteMedia'], ['media.upload', 'UploadMedia'], ['media.export', 'ExportMedia'],
+    ['video.generate', 'VideoGenerate'], ['video.quota.reset', 'VideoQuotaReset'],
     ['plan.apply', 'Plan'], ['ops.undo', 'Undo'],
 ]);
 function agentExpiredLayoutAction(name) {
@@ -3668,8 +3715,8 @@ function agentPendingConfirmationHtml(nodeId, state, c, readonly) {
 
 function agentOrdinaryConfirmationHtml(nodeId, confirmation, readonly) {
     const locked = readonly || confirmation.sending ? ' disabled' : '';
-    const message = confirmation.message || tr('smart.agentApprovalPrompt');
-    const multiline = confirmation.tool === 'plan.apply' || confirmation.tool === 'media.export';
+    const message = agentVideoApprovalMessage(confirmation) ?? (confirmation.message || tr('smart.agentApprovalPrompt'));
+    const multiline = confirmation.tool === 'plan.apply' || confirmation.tool === 'media.export' || AGENT_VIDEO_CONFIRM_TOOLS.has(confirmation.tool);
     const imageSpecs = agentOrdinaryImageSpecLines(confirmation).map(line => `<div>${escapeHtml(line)}</div>`).join('');
     const preview = agentExportApprovalPreview(confirmation);
     const list = items => `<ul>${items.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`;
