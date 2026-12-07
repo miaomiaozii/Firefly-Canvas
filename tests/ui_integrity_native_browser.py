@@ -986,7 +986,7 @@ def run_viewport(
               const accentColor=getComputedStyle(probe).color;
               probe.remove();
               return {
-                fixedHeight:Math.abs(drawer.height-Math.min(324,innerHeight-32))<=1,
+                fixedHeight:Math.abs(drawer.height-Math.min(460,innerHeight-32))<=1,
                 noResizeHandle:!document.querySelector('[data-history-resize-handle]'),
                 thumbHeight:thumb?.height||0,
                 thumbRatio:(thumb?.width||0)/Math.max(1,thumb?.height||0),
