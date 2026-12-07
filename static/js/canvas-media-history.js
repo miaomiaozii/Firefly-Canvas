@@ -2624,22 +2624,56 @@ function scheduleSmartHistoryWindowRender(force=false){
     });
 }
 
+const historyFloatingSpace = {panels:[], autoCollapsed:false, manual:false};
+
+function openHistoryFloatingPanels(){
+    return historyFloatingSpace.panels.filter(({el, usesHidden}) => usesHidden ? !el.hidden : el.classList.contains('open'));
+}
+
+function syncHistoryFloatingSpace(){
+    const panels = openHistoryFloatingPanels();
+    if(!panels.length) historyFloatingSpace.manual = false;
+    const wasCollapsed = historyFloatingSpace.autoCollapsed;
+    const railOpen = smartHistoryModal?.classList.contains('open');
+    let needsSpace = false;
+    if(railOpen && panels.length && !historyFloatingSpace.manual && !canvasState.smartHistoryDrawerCollapsed){
+        // Measure the expanded budget even while folded so the rail can't oscillate.
+        const available = parseFloat(getComputedStyle(smartHistoryModal, '::before').height);
+        needsSpace = panels.some(({el}) => {
+            const style = getComputedStyle(el);
+            const top = parseFloat(style.getPropertyValue('--floating-panel-leading'));
+            const min = parseFloat(style.getPropertyValue('--floating-panel-min-height'));
+            const scale = parseFloat(style.getPropertyValue('--floating-panel-zoom')) || 1;
+            return (top + min) * scale > available;
+        });
+    }
+    if(wasCollapsed === needsSpace) return;
+    historyFloatingSpace.autoCollapsed = needsSpace;
+    updateSmartHistoryDrawerCollapseUi();
+    if(railOpen && !needsSpace && !canvasState.smartHistoryDrawerCollapsed) scheduleSmartHistoryWindowRender(true);
+}
+
 function updateSmartHistoryDrawerCollapseUi(){
-    smartHistoryModal?.classList.toggle('collapsed', canvasState.smartHistoryDrawerCollapsed);
-    smartHistoryModal?.setAttribute('aria-expanded', String(!canvasState.smartHistoryDrawerCollapsed && smartHistoryModal.classList.contains('open')));
+    const collapsed = canvasState.smartHistoryDrawerCollapsed || historyFloatingSpace.autoCollapsed;
+    smartHistoryModal?.classList.toggle('collapsed', collapsed);
+    smartHistoryModal?.setAttribute('aria-expanded', String(!collapsed && smartHistoryModal.classList.contains('open')));
     if(smartHistoryCollapse){
-        smartHistoryCollapse.title = canvasState.smartHistoryDrawerCollapsed ? tr('smart.historyExpand') : tr('smart.historyCollapse');
+        smartHistoryCollapse.title = collapsed ? tr('smart.historyExpand') : tr('smart.historyCollapse');
         smartHistoryCollapse.setAttribute('aria-label', smartHistoryCollapse.title);
-        smartHistoryCollapse.innerHTML = `${ico(canvasState.smartHistoryDrawerCollapsed ? 'chevron-up' : 'chevron-down', 'w-4 h-4')}`;
+        smartHistoryCollapse.innerHTML = `${ico(collapsed ? 'chevron-up' : 'chevron-down', 'w-4 h-4')}`;
         canvasCore.refreshIcons();
     }
 }
 
 function toggleSmartHistoryDrawerCollapsed(){
     if(!smartHistoryModal?.classList.contains('open')) openSmartCanvasLog();
-    canvasState.smartHistoryDrawerCollapsed = !canvasState.smartHistoryDrawerCollapsed;
+    const collapsed = smartHistoryModal?.classList.contains('collapsed');
+    // A deliberate click owns this overlap session, not just this particular tool.
+    historyFloatingSpace.manual = openHistoryFloatingPanels().length > 0;
+    historyFloatingSpace.autoCollapsed = false;
+    canvasState.smartHistoryDrawerCollapsed = !collapsed;
     updateSmartHistoryDrawerCollapseUi();
-    if(!canvasState.smartHistoryDrawerCollapsed) scheduleSmartHistoryWindowRender(true);
+    if(collapsed) scheduleSmartHistoryWindowRender(true);
 }
 
 function scrollSmartHistoryRailTo(value, immediate=false){
@@ -2691,7 +2725,22 @@ function setupSmartHistoryDrawer(){
         smartHistoryList.addEventListener('wheel', handleSmartHistoryWheel, {passive:false});
         smartHistoryList.addEventListener('keydown', handleSmartHistoryKeydown);
     }
+    historyFloatingSpace.panels = [...document.querySelectorAll('[data-history-fit]')]
+        .map(el => ({el, usesHidden:el.dataset.historyFit === 'hidden'}));
+    if(historyFloatingSpace.panels.length){
+        const observer = new MutationObserver(records => {
+            const railOpen = smartHistoryModal.classList.contains('open');
+            if(records.some(({target, oldValue}) => target !== smartHistoryModal
+                || (oldValue?.split(/\s+/).includes('open') ?? false) !== railOpen)) syncHistoryFloatingSpace();
+        });
+        observer.observe(smartHistoryModal, {attributeFilter:['class'], attributeOldValue:true});
+        for(const {el, usesHidden} of historyFloatingSpace.panels){
+            observer.observe(el, {attributeFilter:usesHidden ? ['hidden'] : ['class']});
+        }
+        window.addEventListener('resize', syncHistoryFloatingSpace);
+    }
     updateSmartHistoryDrawerCollapseUi();
+    syncHistoryFloatingSpace();
 }
 
 function cleanHistoryImages(images=[]){

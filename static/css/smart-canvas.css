@@ -5150,6 +5150,16 @@ button.agent-tui-more:hover,
     --floating-panel-end:calc(100dvh - var(--history-rail-inset) - var(--history-rail-occupied) - 8px);
 }
 :root:has(.log-modal.open.collapsed) { --history-rail-occupied:var(--history-rail-collapsed); }
+/* An invisible gauge resolves the expanded budget in CSS pixels, at the real browser zoom. */
+.log-modal.open::before {
+    content:"";
+    position:absolute;
+    bottom:0;
+    width:0;
+    height:max(0px, calc(100dvh - var(--history-rail-inset) - var(--history-rail-expanded) - 8px));
+    visibility:hidden;
+    pointer-events:none;
+}
 
 .shortcut-modal,
 .asset-panel,
@@ -5157,8 +5167,16 @@ button.agent-tui-more:hover,
 .smart-marked-panel { z-index:85; }
 .asset-panel.open,
 .prompt-template-panel.open { transition-property:transform; }
-.shortcut-modal { top:var(--shortcut-anchor-top, 124px); }
-.prompt-preset-panel { top:var(--prompt-preset-anchor-top, 80px); }
+.shortcut-modal {
+    --floating-panel-leading:64px;
+    --floating-panel-min-height:350px;
+    top:var(--shortcut-anchor-top, 124px);
+}
+.prompt-preset-panel {
+    --floating-panel-leading:62px;
+    --floating-panel-min-height:300px;
+    top:var(--prompt-preset-anchor-top, 80px);
+}
 
 :root:has(.log-modal.open) :where(.shortcut-modal, .smart-marked-panel, .asset-panel,
     .canvas-search-panel, .retrieval-panel, .prompt-preset-panel) {
@@ -5166,20 +5184,42 @@ button.agent-tui-more:hover,
         max(0px, calc(var(--floating-panel-end) / var(--floating-panel-zoom, 1) - var(--floating-panel-top))));
 }
 :root:has(.log-modal.open) .shortcut-modal {
-    --floating-panel-top:clamp(64px, var(--shortcut-anchor-top, 124px),
-        max(64px, calc(var(--floating-panel-end) - 156px)));
+    --floating-panel-top:clamp(var(--floating-panel-leading), var(--shortcut-anchor-top, 124px),
+        max(var(--floating-panel-leading), calc(var(--floating-panel-end) - var(--floating-panel-min-height))));
     --floating-panel-max:560px;
     top:var(--floating-panel-top);
 }
 .shortcut-head { flex:0 0 54px; }
-.smart-marked-panel { --floating-panel-top:62px; --floating-panel-max:480px; }
-.asset-panel { --floating-panel-top:72px; }
+.smart-marked-panel {
+    --floating-panel-top:62px;
+    --floating-panel-leading:var(--floating-panel-top);
+    --floating-panel-min-height:358px;
+    --floating-panel-max:480px;
+}
+.asset-panel {
+    --floating-panel-top:72px;
+    --floating-panel-leading:var(--floating-panel-top);
+    --floating-panel-min-height:488px;
+}
 html[data-studio-scale="off"].studio-scale-managed .asset-panel {
     --floating-panel-zoom:var(--studio-ui-scale, 1);
 }
-.canvas-search-panel { --floating-panel-top:64px; --floating-panel-max:70vh; }
-.retrieval-panel { --floating-panel-top:70px; }
+.canvas-search-panel {
+    --floating-panel-top:64px;
+    --floating-panel-leading:var(--floating-panel-top);
+    --floating-panel-min-height:280px;
+    --floating-panel-max:70vh;
+}
+.retrieval-panel {
+    --floating-panel-top:70px;
+    --floating-panel-leading:var(--floating-panel-top);
+    --floating-panel-min-height:270px;
+}
 @media (max-width:900px) { .retrieval-panel { --floating-panel-top:60px; } }
+.prompt-template-panel {
+    --floating-panel-leading:66px;
+    --floating-panel-min-height:310px;
+}
 
 :root:has(.log-modal.open) .prompt-preset-panel {
     --floating-panel-top:clamp(62px, var(--prompt-preset-anchor-top, 80px),
@@ -5194,6 +5234,23 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
     overflow:auto;
 }
 :root:has(.log-modal.open) :where(.asset-grid, .smart-marked-list, .prompt-template-body) { min-height:96px; }
+/* High browser zoom leaves less vertical room even above the folded rail. Keep
+   two thumbnail rows in view without removing the filters or upload target. */
+@media (max-height:620px) {
+    :root:has(.log-modal.open.collapsed) .asset-panel { gap:4px; padding:8px; }
+    :root:has(.log-modal.open.collapsed) .asset-library-select { margin-bottom:4px; }
+    :root:has(.log-modal.open.collapsed) .asset-category-select { height:26px; }
+    :root:has(.log-modal.open.collapsed) .asset-tabs { padding:2px; }
+    :root:has(.log-modal.open.collapsed) .asset-tab { height:24px; }
+    :root:has(.log-modal.open.collapsed) .asset-drop-zone { min-height:28px; padding:3px 8px; }
+    :root:has(.log-modal.open.collapsed) .asset-grid { gap:5px; }
+    :root:has(.log-modal.open.collapsed) .asset-item > :is(.asset-thumb, .asset-thumb-wrap) {
+        height:60px;
+        aspect-ratio:auto;
+    }
+    :root:has(.log-modal.open.collapsed) .asset-thumb { object-fit:contain; }
+    :root:has(.log-modal.open.collapsed) .asset-meta { padding:3px 6px; }
+}
 
 .smart-settings-panel,
 .image-edit-panel,
