@@ -23,10 +23,14 @@
     return typeof value === 'string' && value.split(/[?#]/, 1)[0] === chrome.runtime.getURL('canvas.html');
   }
 
-  async function shellContext(tabId, project) {
+  async function shellContext(tabId, project, action) {
     const contexts = await chrome.runtime.getContexts({contextTypes: ['TAB'], tabIds: [tabId], frameIds: [0]});
-    const matching = contexts.filter(({documentUrl}) => isShellURL(documentUrl) &&
-      isDirect(new URL(documentUrl).search) && shellQuery(documentUrl)?.toString() === project);
+    const matching = contexts.filter(({documentUrl}) => {
+      if (!isShellURL(documentUrl)) return false;
+      if (isDirect(new URL(documentUrl).search)) return shellQuery(documentUrl)?.toString() === project;
+      // The options-launched shell can navigate its real canvas frame to a different project.
+      return action === 'toggle-dock';
+    });
     return matching.length === 1 ? matching[0].documentId : null;
   }
 
@@ -35,15 +39,15 @@
     const attempt = pending.get(data.nonce);
     if (attempt && sender.tab?.id === attempt.tabId && sender.documentId === attempt.source &&
         sender.frameId === attempt.frameId && sender.documentLifecycle === 'active' && sender.origin === attempt.origin &&
-        P.isCanvasURL(sender.url, attempt.origin) && shellQuery(sender.url)?.toString() === attempt.project) attempt.finish(true);
+        P.isCanvasURL(sender.url, attempt.origin) && H.shellQuery(sender.url)?.toString() === attempt.project) attempt.finish(true);
   }
 
   async function command(action, sender, origin, stillPermitted) {
-    const project = shellQuery(sender.url)?.toString();
+    const project = H.shellQuery(sender.url)?.toString();
     const tabId = sender.tab.id;
     if (!actions.has(action) || !project || !Number.isInteger(sender.frameId) || sender.frameId <= 0 ||
         typeof sender.documentId !== 'string' || sender.documentLifecycle !== 'active') return false;
-    const documentId = await shellContext(tabId, project);
+    const documentId = await shellContext(tabId, project, action);
     if (!documentId) return false;
     const nonce = crypto.randomUUID();
     let timeout;
@@ -55,7 +59,7 @@
       const expiry = new Promise(resolve => { timeout = setTimeout(() => resolve(false), 1200); });
       const acknowledged = chrome.runtime.sendMessage({action: probe, tabId, documentId, origin, nonce});
       if (!(await Promise.race([acknowledged.then(ok => ok === true ? proof : false), expiry])) ||
-          !(await stillPermitted()) || await shellContext(tabId, project) !== documentId) return false;
+          !(await stillPermitted()) || await shellContext(tabId, project, action) !== documentId) return false;
       return await chrome.runtime.sendMessage({action: request, tabId, documentId, origin, nonce, command: action}) === true;
     } finally {
       clearTimeout(timeout);

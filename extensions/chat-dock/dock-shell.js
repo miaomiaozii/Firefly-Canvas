@@ -18,7 +18,6 @@
   const resizeHandles = [...panel.querySelectorAll('[data-resize]')];
   const defaultDockWidth = 420;
   const hide = byId('hide-panel');
-  const reveal = byId('show-panel');
   const sitePicker = byId('chat-site');
   const modeButtons = [...panel.querySelectorAll('button[data-mode]')];
   const sites = Object.keys(embed.names);
@@ -73,8 +72,6 @@
     shell.toggleAttribute('data-collapsed', layout.collapsed);
     panel.hidden = layout.collapsed;
     divider.hidden = layout.collapsed || floating;
-    reveal.hidden = !layout.collapsed;
-    reveal.setAttribute('aria-expanded', String(!layout.collapsed));
     move.hidden = resize.hidden = !floating;
     const b = bounds(layout);
     for (const [key, px] of Object.entries({
@@ -146,15 +143,14 @@
   }
   modeButtons.forEach(button => button.addEventListener('click', () => { void changeMode(button.dataset.mode); }));
 
-  function collapse(value, returnFocus) {
+  function collapse(value, restoreFocus = false) {
     layout.collapsed = value;
     if (directMode && !value) showSite(site);
     render();
     persist();
-    returnFocus?.focus();
+    publishDockVisibility(restoreFocus);
   }
-  hide.addEventListener('click', () => collapse(true, reveal));
-  reveal.addEventListener('click', () => collapse(false, hide));
+  hide.addEventListener('click', () => collapse(true, true));
 
   function applyDelta(kind, value, start, dx, dy, edge = '') {
     if (kind === 'dock') {
@@ -246,11 +242,20 @@
   const fireflyFrame = byId('firefly-frame');
   let fireflyOrigin;
   let proofNonce;
-  fireflyFrame.addEventListener('load', () => { proofNonce = undefined; });
+  function publishDockVisibility(restoreFocus = false) {
+    if (!fireflyOrigin) return;
+    fireflyFrame.contentWindow?.postMessage({
+      channel: 'firefly.chat-dock.visibility.v1', expanded: !layout.collapsed, restoreFocus,
+    }, fireflyOrigin);
+  }
+  fireflyFrame.addEventListener('load', () => {
+    proofNonce = undefined;
+    publishDockVisibility();
+  });
 
   chrome.tabs.getCurrent().then(async tab => {
     if (!tab || window !== window.top) return;
-    const contexts = directMode && typeof chrome.runtime.getContexts === 'function' ? await chrome.runtime.getContexts({
+    const contexts = typeof chrome.runtime.getContexts === 'function' ? await chrome.runtime.getContexts({
       contextTypes: ['TAB'], tabIds: [tab.id], frameIds: [0],
     }) : [];
     const documentId = contexts.find(context => direct.isShellURL(context.documentUrl))?.documentId;
@@ -258,7 +263,7 @@
       if (sender.id !== chrome.runtime.id || sender.tab || sender.url !== chrome.runtime.getURL('background.js') ||
           data?.tabId !== tab.id) return;
       if (data.action === P.DOCK_PROBE) return respond(probeCapture(data));
-      if (!directMode || !documentId || data.documentId !== documentId || data.origin !== fireflyOrigin ||
+      if (!documentId || data.documentId !== documentId || data.origin !== fireflyOrigin ||
           typeof data.nonce !== 'string') return;
       if (data.action === direct.probe) {
         proofNonce = data.nonce;
@@ -267,7 +272,8 @@
       } else if (data.action === direct.request && data.nonce === proofNonce && direct.actions.has(data.command)) {
         proofNonce = undefined;
         if (data.command === 'toggle-dock') collapse(!layout.collapsed);
-        else location.replace(`${fireflyOrigin}/`);
+        else if (directMode) location.replace(`${fireflyOrigin}/`);
+        else return respond(false);
         respond(true);
       }
     });

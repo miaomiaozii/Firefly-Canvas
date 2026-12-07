@@ -32,6 +32,18 @@
   // Uninstall waits on the browser's confirmation dialog, so it has no timeout.
   const act = action => request(action, action === 'uninstall' ? 0 : 5000).then(data => data?.ok === true);
 
+  // The packaged extension has a stable ID (manifest key). Only our actual parent owns panel visibility.
+  if (window !== window.parent) window.addEventListener('message', event => {
+    const data = event.data;
+    if (!event.isTrusted || event.source !== window.parent ||
+        event.origin !== 'chrome-extension://ecbjgicacjhegoijmnkijlgeagafgogf' ||
+        data?.channel !== 'firefly.chat-dock.visibility.v1' || typeof data.expanded !== 'boolean' ||
+        typeof data.restoreFocus !== 'boolean') return;
+    const button = document.getElementById('smartChatDockOpen');
+    button?.setAttribute('aria-expanded', String(data.expanded));
+    if (!data.expanded && data.restoreFocus) button?.focus({preventScroll:true});
+  });
+
   window.FireflyChatDockClient = Object.freeze({
     hello,
     reload: () => act('reload'),

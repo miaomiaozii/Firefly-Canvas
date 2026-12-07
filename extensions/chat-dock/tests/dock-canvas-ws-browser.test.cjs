@@ -108,8 +108,16 @@ test('a real direct dock registers its canvas, receives MCP updates, and release
     const shell = new RegExp(`/canvas\\.html\\?.+&direct=1`);
     await page.waitForURL(shell, {timeout: 10000});
     const frame = page.frameLocator('#firefly-frame');
-    await frame.locator('#smartChatDockOpen').waitFor({timeout: 8000});
+    const collapsedToolbar = frame.locator('#smartChatDockOpen[aria-expanded="false"]');
+    await collapsedToolbar.waitFor({timeout: 8000});
     await page.locator('#chat-dock-panel').waitFor({state: 'hidden'});
+    for (let cycle = 0; cycle < 2; cycle++) {
+      await collapsedToolbar.click();
+      await frame.locator('#smartChatDockOpen[aria-expanded="true"]').waitFor();
+      await page.getByRole('button', {name: '收起对话面板', exact: true}).click();
+      await collapsedToolbar.waitFor();
+      assert.equal(await page.locator('#show-panel').count(), 0);
+    }
     const afterEntry = await mcpCall(origin, project, 'canvas.list_nodes', {});
     await eventually(isListed, true, `the embedded canvas did not register: ${JSON.stringify(afterEntry)}`);
     await eventually(() => direct(project).length, 1, 'only the embedded canvas socket should still be open');

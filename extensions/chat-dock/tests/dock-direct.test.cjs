@@ -31,7 +31,7 @@ function loadDirect({contexts = () => [parent], verifiedSender = child, expiry =
     vm.runInContext(readFileSync(join(__dirname, '..', file), 'utf8'), root, {filename: file});
   }
   const direct = root.FireflyChatDockDirect;
-  return {sent, filters, run: (sender = child) => direct.command('toggle-dock', sender, origin, async () => permit)};
+  return {sent, filters, run: (sender = child, action = 'toggle-dock') => direct.command(action, sender, origin, async () => permit)};
 }
 
 test('scoped direct command addresses precisely one verified shell document', async () => {
@@ -50,11 +50,28 @@ test('ordinary, stale, or unrelated documents cannot toggle the direct shell', a
     assert.equal(await run(sender), false);
   }
   assert.equal(sent.length, 0);
-  for (const documentUrl of [parent.documentUrl.replace('&direct=1', ''), parent.documentUrl.replace('canvas.html', 'options.html')]) {
+  const optionsPage = loadDirect({contexts: () => [{...parent, documentUrl: `${extension}options.html`}]});
+  assert.equal(await optionsPage.run(), false);
+  assert.equal(optionsPage.sent.length, 0);
+});
+
+test('#632 the toolbar toggles regular shells, without granting the direct leave command', async () => {
+  for (const documentUrl of [parent.documentUrl.replace('&direct=1', ''), `${extension}canvas.html`]) {
     const instance = loadDirect({contexts: () => [{...parent, documentUrl}]});
-    assert.equal(await instance.run(), false);
-    assert.equal(instance.sent.length, 0);
+    assert.equal(await instance.run(), true);
+    assert.equal(instance.sent[1].documentId, 'shell');
+    assert.equal(await instance.run(child, 'leave-dock'), false);
+    assert.equal(instance.sent.length, 2);
   }
+  const selected = loadDirect({contexts: () => [{...parent, documentUrl: `${extension}canvas.html?id=alpha`}]});
+  assert.equal(await selected.run(), true);
+  const nextChild = {...child, url: child.url.replaceAll('alpha', 'other')};
+  const navigated = loadDirect({contexts: () => [{...parent, documentUrl: `${extension}canvas.html?id=alpha`}], verifiedSender: nextChild});
+  assert.equal(await navigated.run(nextChild), true);
+  const sibling = loadDirect({contexts: () => [{...parent, documentUrl: `${extension}canvas.html`}],
+    verifiedSender: {...child, documentId: 'actual-embedded-document'}, expiry: true});
+  assert.equal(await sibling.run(), false);
+  assert.equal(sibling.sent.length, 1);
 });
 
 test('misbound proof, revoked origin, and replaced shell produce no command', async () => {

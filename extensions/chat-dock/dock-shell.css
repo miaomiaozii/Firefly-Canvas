@@ -151,14 +151,4 @@ button svg, .dock-open svg { width: var(--size-icon); height: var(--size-icon); 
 .dock-resize:is([data-resize="w"], [data-resize="nw"], [data-resize="sw"]) { left: 0; }
 .dock-resize:is([data-resize="nw"], [data-resize="se"]) { cursor: nwse-resize; }
 .dock-resize:is([data-resize="ne"], [data-resize="sw"]) { cursor: nesw-resize; }
-#show-panel {
-  position: absolute;
-  z-index: 1;
-  bottom: var(--space-12);
-  left: var(--space-12);
-  width: auto;
-  padding-inline: var(--space-12);
-  color: var(--accent);
-  box-shadow: var(--shadow-control);
-}
 [data-dragging] iframe, [data-layout-changing] iframe { pointer-events: none; }

@@ -18,6 +18,7 @@ const edge = process.env.FIREFLY_EDGE_EXECUTABLE;
 const screenshotDir = process.env.FIREFLY_DOCK_SCREENSHOTS;
 const sampleGif = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 const fixtureCanvas = 'http://127.0.0.1:3000/static/smart-canvas.html?id=fixture';
+const canvasClient = resolve(extension, '../../static/js/chat-dock-client.js');
 const captureChannel = 'firefly.chat-capture.v1';
 
 async function withDockBrowser(run, {mock = false} = {}) {
@@ -59,9 +60,15 @@ async function withDockBrowser(run, {mock = false} = {}) {
       if (/^http:\/\/127\.0\.0\.1:300[01]\/$/.test(url)) return route.fulfill({contentType: 'text/html; charset=utf-8', body: `<!doctype html>
         <style>body{font:16px system-ui;margin:24px} section{border:1px solid #aaa;border-radius:10px;padding:18px} a{display:block;margin-top:14px}</style>
         <h1>Firefly · 离线测试工作区</h1><section>示例项目<a href="/static/smart-canvas.html?id=fixture">打开画布</a></section>`});
-      if (url === fixtureCanvas || url === fixtureCanvas.replace(':3000', ':3001')) {
-        return route.fulfill({contentType: 'text/html; charset=utf-8', body:
-          '<h1>示例画布</h1><label>提示词 <textarea></textarea></label>'});
+      if (/^http:\/\/127\.0\.0\.1:300[01]\/static\/smart-canvas\.html\?id=/.test(url)) {
+        return route.fulfill({contentType: 'text/html; charset=utf-8', body: `<!doctype html>
+          <h1>示例画布</h1><label>提示词 <textarea></textarea></label>
+          <button id="smartChatDockOpen" type="button">对话面板</button>
+          <script src="/static/js/chat-dock-client.js"></script>
+          <script>document.getElementById('smartChatDockOpen').onclick = window.FireflyChatDockClient.toggleDock;</script>`});
+      }
+      if (/^http:\/\/127\.0\.0\.1:300[01]\/static\/js\/chat-dock-client\.js$/.test(url)) {
+        return route.fulfill({contentType: 'text/javascript; charset=utf-8', path: canvasClient});
       }
       if (url === 'https://unrelated.invalid/embedded') {
         return route.fulfill({contentType: 'text/html', body: `<iframe src="${nativeDocks.get('www.kimi.com')}"></iframe>`});
@@ -346,8 +353,17 @@ test('allowed mock survives layout changes; switching sites preserves the curren
     assert.ok((await panel.boundingBox()).width > floating.width);
     assert.ok((await panel.boundingBox()).height < floating.height);
     floating = await panel.boundingBox();
-    await page.getByRole('button', {name: '收起对话面板'}).click();
-    await page.getByRole('button', {name: '展开对话面板'}).click();
+    const canvas = firefly.contentFrame();
+    await canvas.getByRole('link', {name: '打开画布'}).click();
+    for (let cycle = 0; cycle < 2; cycle++) {
+      await canvas.locator('#smartChatDockOpen[aria-expanded="true"]').waitFor();
+      await page.getByRole('button', {name: '收起对话面板'}).click();
+      assert.equal(await page.locator('#show-panel').count(), 0);
+      const toolbar = canvas.locator('#smartChatDockOpen[aria-expanded="false"]');
+      await toolbar.click();
+      await canvas.locator('#smartChatDockOpen[aria-expanded="true"]').waitFor();
+      assert.deepEqual(await panel.boundingBox(), floating);
+    }
     assert.equal(await input.inputValue(), 'the iframe is not reloaded by layout changes');
     const blocked = page.waitForEvent('console', {predicate: message =>
       /frame-ancestors|X-Frame-Options/i.test(message.text()) && message.type() === 'error'});
@@ -475,11 +491,16 @@ test('#521 migrates each saved layout independently and seeds first direct entry
     await selectDockSite(page, siteA);
     const requestCount = requested.length;
     await page.goto(directShell('first'));
-    const reveal = page.getByRole('button', {name: '展开对话面板'});
+    const canvas = page.frameLocator('#firefly-frame');
+    const reveal = canvas.locator('#smartChatDockOpen[aria-expanded="false"]');
+    const openFromToolbar = async () => {
+      await reveal.click();
+      await canvas.locator('#smartChatDockOpen[aria-expanded="true"]').waitFor();
+    };
     await reveal.waitFor();
     assert.equal(await page.locator('#chat-view iframe').count(), 0);
     assert.ok(requested.slice(requestCount).every(url => ![...nativeDocks.values()].includes(url)));
-    await reveal.click();
+    await openFromToolbar();
     await page.frameLocator('#chat-view iframe').getByLabel('示例对话输入').waitFor();
     assert.equal(await page.getByLabel('对话站点').inputValue(), siteB);
     const floating = {x: 120, y: 90, width: 520, height: 480};
@@ -503,7 +524,7 @@ test('#521 migrates each saved layout independently and seeds first direct entry
     await page.goto(directShell('first'));
     await reveal.waitFor();
     assert.equal(await page.locator('#chat-view iframe').count(), 0);
-    await reveal.click();
+    await openFromToolbar();
     assert.equal(await page.getByLabel('对话站点').inputValue(), siteA);
     assert.equal((await shellGeometry(page)).width, 560, 'a new direct layout inherits regular geometry');
     await page.getByRole('separator').press('ArrowRight');
@@ -520,7 +541,7 @@ test('#521 migrates each saved layout independently and seeds first direct entry
       [a]: {mode: 'left', dockWidth: 560},
     }})), {key: directLayoutKey, a: siteA, b: siteB});
     await page.goto(directShell('second'));
-    await reveal.click();
+    await openFromToolbar();
     assert.equal(await page.getByLabel('对话站点').inputValue(), siteB);
     assert.equal(await page.locator('#dock-shell').getAttribute('data-mode'), 'right');
     assert.equal((await shellGeometry(page)).width, 420, 'missing legacy selected site uses defaults, not another layout');
