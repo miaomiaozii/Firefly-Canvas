@@ -166,7 +166,9 @@ test('long failures remain escaped, wrap, and use a bounded readable notice rath
 
 test('disabled/focus affordances and thumbnail geometry are not overridden by footer rules', () => {
     assert.equal(rule('.retrieval-summary button:disabled').opacity, '.6');
-    assert.equal(rule('.retrieval-summary button:focus-visible').outline, '2px solid var(--designer-accent,var(--text))');
+    // #623：焦点环不再用琥珀 designer-accent（plan-final 3.5：琥珀只给选中环与全站唯一主按钮），
+    // 改成中性 --text；这是票面「状态颜色统一」的一部分，取值跟着改。
+    assert.equal(rule('.retrieval-summary button:focus-visible').outline, '2px solid var(--text)');
     assert.equal(rule('.retrieval-summary button:focus-visible')['outline-offset'], '2px');
     assert.equal(rule('.retrieval-summary button').font, 'inherit');
     assert.equal(rule('.retrieval-node > .thumb-grid').flex, '1 1 auto');

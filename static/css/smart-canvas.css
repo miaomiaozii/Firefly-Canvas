@@ -5205,6 +5205,9 @@ button.agent-tui-more:hover,
 }
 .smart-top-left .retrieval-toggle { width: auto; min-width: 32px; max-width: 170px; gap: 4px; padding: 0 6px; }
 .smart-top-left .retrieval-toggle .retrieval-count { display: inline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* #623: 字节进度（槽位里第二个 small）不低于 12px。font-size 只能写在 smart-canvas.css：
+   #493 的两条断言禁止 canvas-result-retrieval.css 出现 font-size / font-family（ui4-493、test-canvas-result-retrieval）。 */
+.image-node .retrieval-slot small + small { font-size: var(--font-caption); }
 @media (max-width: 1099px) {
   .smart-top-left { height: auto; flex-wrap: wrap; row-gap: 4px; }
   .smart-top-left .smart-toolbar-divider { display: none; }

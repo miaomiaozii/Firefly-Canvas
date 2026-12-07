@@ -65,7 +65,28 @@ test('visible toolbar badge changes 2 to 1 to 0, preserves icon/accessibility an
 });
 test('retrieval-only toolbar label overrides icon-only span hiding without resizing thumbnails/fonts',()=>{
     const css=readFileSync(new URL('../../static/css/canvas-result-retrieval.css',import.meta.url),'utf8');
-    assert.match(css,/\.smart-top-left > \.retrieval-toggle \.retrieval-count\s*\{[^}]*display:inline/);
-    assert.match(css,/\.smart-top-left > \.retrieval-toggle\s*\{[^}]*width:auto/);
+    const canvasCss=readFileSync(new URL('../../static/css/smart-canvas.css',import.meta.url),'utf8');
+    // #623：#598 工具栏分组后，这两条 `.smart-top-left > .retrieval-toggle` 已经匹配不到，按票清理；
+    // 生效的是 smart-canvas.css 里的后代选择器版本，工具栏标签的宽度与省略号行为不变。
+    assert.doesNotMatch(css,/\.smart-top-left > \.retrieval-toggle/);
+    assert.match(canvasCss,/\.smart-top-left \.retrieval-toggle \.retrieval-count\s*\{[^}]*display:\s*inline/);
+    assert.match(canvasCss,/\.smart-top-left \.retrieval-toggle\s*\{[^}]*width:\s*auto/);
+    assert.doesNotMatch(css,/font-size:|font-family:/);
+});
+
+test('#623 取回卡片并入状态色：取回中 fetch、失败 fail，按钮与等待态回到中性描边',()=>{
+    const css=readFileSync(new URL('../../static/css/canvas-result-retrieval.css',import.meta.url),'utf8');
+    const canvasCss=readFileSync(new URL('../../static/css/smart-canvas.css',import.meta.url),'utf8');
+    assert.match(css,/\.image-node\[data-state="fetch"\] \.retrieval-slot \{[^}]*border-color: var\(--fetch\);/);
+    assert.match(css,/\.image-node\[data-state="fetch"\] \.retrieval-slot \[role="status"\] \{[^}]*color: var\(--fetch\);/);
+    assert.match(css,/\.retrieval-slot:has\(> details\) \{[^}]*border-color: var\(--fail\);/);
+    assert.match(css,/\.retrieval-slot:has\(> details\) \[role="status"\] \{[^}]*color: var\(--fail\);/);
+    assert.match(css,/\.retrieval-summary \[role="alert"\] \{[^}]*color:\s*var\(--fail\);/);
+    // 槽位、按钮、焦点环都不再用琥珀 designer-accent（只看声明，注释里提到这个名字不算）
+    const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g,'');
+    assert.doesNotMatch(cssNoComments,/designer-accent/);
+    assert.match(css,/\.retrieval-slot button, \.retrieval-summary button, \.retrieval-panel button \{[^}]*border:1px solid var\(--control-line\);/);
+    // 字节进度不低于 12px，但 font-size 只能写在 smart-canvas.css（#493 禁止取回 CSS 出现 font-size）
+    assert.match(canvasCss,/\.image-node \.retrieval-slot small \+ small \{[^}]*font-size: var\(--font-caption\);/);
     assert.doesNotMatch(css,/font-size:|font-family:/);
 });
