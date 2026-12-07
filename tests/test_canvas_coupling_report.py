@@ -223,11 +223,12 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # 两个引用方向必须独立实测；合法调用也须同步 ADR 0020 和精确计数，不能豁免。
         rev = _cached_reverse()
         # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
-        # #637 C: 出图后的自然比例分支复用同一批批量几何常量与 batchHeight（ADR 0020）。
+        # #637 C: 出图后的自然比例分支复用同一批批量几何常量与 batchHeight（ADR 0020）；
+        # 做法 2 的只缩不放分支同样用内边距常量反算框尺寸，再各增一次核心引用。
         self.assertEqual(rev["reverse_names"], 290)
-        self.assertEqual(rev["reverse_core_refs"], 1092)
+        self.assertEqual(rev["reverse_core_refs"], 1094)
         self.assertEqual(rev["core_dominant_names"], 194)
-        self.assertEqual(rev["core_dominant_core_refs"], 898)
+        self.assertEqual(rev["core_dominant_core_refs"], 900)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
@@ -278,7 +279,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #495 的兼容参数减少了部分调用，但迁移和 owner 自引用也改变了主导集合。
         rows = {(row["owner"], row["name"]): row for row in _cached_reverse()["reverse_rows"]}
         expected = {
-            ("canvas-layout-utils.js", "BATCH_NODE_PAD_H"): (5, 0),
+            ("canvas-layout-utils.js", "BATCH_NODE_PAD_H"): (6, 0),
             ("canvas-layout-utils.js", "BATCH_STATUSBAR_H"): (5, 0),
             ("canvas-layout-utils.js", "BATCH_THUMB"): (26, 3),
             ("canvas-layout-utils.js", "SINGLE_IMAGE_LAYOUT"): (1, 4),

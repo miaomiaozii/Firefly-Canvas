@@ -2053,21 +2053,29 @@ function imageLayout(images, scale=1, node=null){
             let natural = batchNaturalGrid(images, genGrid.cols, genVisibleRows, thumb, gap);
             const naturalW = natural.gridW + BATCH_NODE_PAD_H;
             const naturalH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, {...genGrid, gridH:natural.gridHeight})) || natural.gridHeight + BATCH_NODE_PAD_V;
-            // 只有尺寸确实来自旧自动排版（没有存过尺寸，或存的就是 4:3 批量框）的节点才改框；
-            // 用户手动拖过的（_userSized）、以及历史项目里来源无法辨认的尺寸一律保持原框，
-            // 只在框内缩小并居中——旧数据没有「谁改的尺寸」标记，误判会把用户排好的版面改掉。
+            // 用户 2026-12-07 裁定（#637 C）：尺寸确实来自旧自动排版（没存过尺寸，或存的就是 4:3 批量框）
+            // 的节点整体按自然比例改框；历史项目里来源无法辨认的旧框「只缩不放」——先把内容缩进原框，
+            // 再按自然比例收掉一边、另一边保持原值，宽和高都不超过原尺寸（不会压到旁边节点）；
+            // 用户手动拖过的（_userSized）保持原框不动。
             const legacyAutoH = (!frameMemberSize && window.canvasResultRetrieval?.batchHeight(node, genGrid)) || genGrid.gridH + BATCH_NODE_PAD_V;
             const autoSized = !saved || (Math.round(saved.width) === genBoxW && Math.round(saved.height) === legacyAutoH);
-            const keepSaved = Boolean(saved) && (node?._userSized === true || !autoSized || ((naturalW > saved.width || naturalH > saved.height) && nodeGrowthBlocked(node, naturalW, naturalH)));
-            if(keepSaved){
-                const fit = Math.min((saved.width - BATCH_NODE_PAD_H) / Math.max(1, natural.gridW), (saved.height - BATCH_NODE_PAD_V) / Math.max(1, natural.gridHeight), 1);
-                if(fit < 1){
-                    thumb = Math.max(28, Math.round(thumb * fit));
-                    natural = batchNaturalGrid(images, genGrid.cols, genVisibleRows, thumb, gap);
-                }
-                return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:saved.width, height:saved.height, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
+            const userSized = node?._userSized === true;
+            const growBlocked = Boolean(saved) && (naturalW > saved.width || naturalH > saved.height) && nodeGrowthBlocked(node, naturalW, naturalH);
+            if(!saved || (autoSized && !growBlocked)){
+                return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:naturalW, height:naturalH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
             }
-            return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:naturalW, height:naturalH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
+            // 内容必须落在框内：按内框反算缩略图上限，多轮收敛避免四舍五入后仍溢出被裁。
+            for(let pass = 0; pass < 4; pass++){
+                const fit = Math.min((saved.width - BATCH_NODE_PAD_H) / Math.max(1, natural.gridW), (saved.height - BATCH_NODE_PAD_V) / Math.max(1, natural.gridHeight), 1);
+                if(fit >= 1) break;
+                const next = Math.max(28, Math.round(thumb * fit));
+                if(next === thumb) break;
+                thumb = next;
+                natural = batchNaturalGrid(images, genGrid.cols, genVisibleRows, thumb, gap);
+            }
+            const boxW = userSized || autoSized ? saved.width : Math.min(saved.width, Math.round(natural.gridW + BATCH_NODE_PAD_H));
+            const boxH = userSized || autoSized ? saved.height : Math.min(saved.height, Math.round(natural.gridHeight + BATCH_NODE_PAD_V));
+            return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:boxW, height:boxH, thumb, gridHeight:natural.gridHeight, colWidths:natural.colWidths, batchGap:gap, naturalBatch:true};
         }
         return {cols:genGrid.cols, rows:genGrid.rows, visibleRows:genVisibleRows, width:savedSmartNodeSize(node)?.width || genBoxW, height:genBoxH, thumb:BATCH_THUMB.WIDTH, gridHeight:genGrid.gridH, ...layoutFrameBatchGrid(genGrid, frameMemberSize)};
     }
@@ -2363,6 +2371,9 @@ function applyViewport(){
         canvasLowZoomApplied = lowZoom;
         world.classList.toggle('canvas-low-zoom', lowZoom);
     }
+    // #637 C：低缩放（<0.5）时组框毛玻璃退回不透明底——小比例下 backdrop-filter 最贵，
+    // 且框后面的内容已经看不清，模糊没有收益（阈值见 DELIVERY）。
+    world.classList.toggle('canvas-glass-off', viewport.scale < 0.5);
     shell.style.backgroundSize = '24px 24px';
     shell.style.backgroundPosition = '0 0';
     renderMinimap();

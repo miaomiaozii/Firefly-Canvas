@@ -255,11 +255,13 @@ test('Shift toggles immediately at a stationary pointer; the active image wins o
     e.seed(['a'],{nodeId:'a',index:1});
     e.resize('a');
     e.move({clientX:20,clientY:70});
-    assert.deepEqual(e.size(),[220,210]);
+    // 做法 2（用户 2026-12-07 裁定）：该夹具节点的存储框 200×140 属来源不明的旧框，按图片自然比例收成
+    // 142×140，拖拽从生效框起算（+20/+70）→ 162×210；Shift 锁定仍由起始框与活动图比例推导。
+    assert.deepEqual(e.size(),[162,210]);
     e.key('keydown','Shift',true);
     assert.deepEqual(e.size(),[105,210]);
     e.key('keyup','Shift',false);
-    assert.deepEqual(e.size(),[220,210]);
+    assert.deepEqual(e.size(),[162,210]);
     e.key('keydown','Shift',true);
     assert.deepEqual(e.size(),[105,210]);
     e.up({clientX:20,clientY:70,shiftKey:true});

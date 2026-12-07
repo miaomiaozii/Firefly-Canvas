@@ -67,7 +67,17 @@ test('upgrade only both exact old dimensions for same count; retain every coordi
         assert.deepEqual(e.stored().slice(1),before.slice(1));
         for(const id of ['manual-w','manual-h']) {
             const n = e.node(id), layout=e.ctx.imageLayout(n.images,1,n);
-            assert.deepEqual([layout.width,layout.height],[n.w,n.h]);
+            if(pending){
+                // 生成中几何锁定为提交时的批量框，保留存储尺寸，不受「只缩不放」影响。
+                assert.deepEqual([layout.width,layout.height],[n.w,n.h]);
+                continue;
+            }
+            // 用户 2026-12-07 裁定（#637 C 做法 2）：来源不明的旧框只缩不放——宽高都不超过原尺寸，
+            // 内容按自然比例缩进框内并至少收掉一边；存储尺寸、坐标与邻居都不改（见上面的 stored 断言）。
+            assert.ok(layout.width <= n.w && layout.height <= n.h, `${id} 不得放大: ${layout.width}x${layout.height} > ${n.w}x${n.h}`);
+            assert.ok(layout.width < n.w || layout.height < n.h, `${id} 应按自然比例收掉一边`);
+            const contentW = layout.colWidths.reduce((sum, width) => sum + width, 0) + (layout.cols - 1) * layout.batchGap + 40;
+            assert.ok(contentW <= layout.width && layout.gridHeight + 80 <= layout.height, `${id} 内容必须落在框内: ${contentW}x${layout.gridHeight + 80} > ${layout.width}x${layout.height}`);
         }
     }
 });

@@ -4895,6 +4895,10 @@ button.agent-tui-more:hover,
   /* #637 C：25% 缩放下 1px 画布线不足 1 个屏幕像素，环线宽按 --canvas-scale 补偿到至少 1 屏幕像素。 */
   --ring-px: max(1px, calc(1px / var(--canvas-scale, 1)));
 }
+/* #637 C：组框默认描边用 --control-line（对画布底 ≥3:1：深 3.61 / 浅 4.05）；状态环与悬停仍由下面的规则接管。 */
+.image-node.group-node { --ring-color: var(--control-line); }
+.image-node.group-node:hover { --ring-color: var(--muted); }
+
 .image-node .image-wrap > img,
 .image-node .image-wrap > .node-img,
 .image-node .image-wrap > .media-video-card,
@@ -5436,3 +5440,36 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 }
 /* #637 D（返工）：选中时节点外圈已经有选中环，进度线的整圈轨道让位，只留流动的那一段（review 949「只保留一圈」）。 */
 .image-node.selected:has(> .canvas-agent-activity.is-generating) .canvas-agent-activity-status { stroke: var(--transparent); }
+
+/* #637 C（用户 2026-12-07 追加）：组框毛玻璃。半透明 token 底 + backdrop-filter，让框后面的连线 / 网格 /
+   被压住的节点变模糊但仍隐约可见；backdrop-filter 只作用于框后面的内容，框内图片与文字不受影响。
+   底色取 72%：按最坏背景（深色下纯白、浅色下纯黑）算，--text 文字仍 ≥4.5:1（深 5.79 / 浅 9.12），
+   框内次要文字统一提到 --text。
+   回退：缩放 ≠1 时 .world.canvas-scaled 已关掉 backdrop-filter（避免合成层降采样发虚）；低缩放 <0.5、
+   平移中（.shell.panning）、prefers-reduced-transparency 下退回不透明底。 */
+.image-node.group-node {
+  background: color-mix(in srgb, var(--card) 72%, var(--transparent));
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.theme-dark .image-node.group-node {
+  background: color-mix(in srgb, var(--panel) 72%, var(--transparent));
+}
+.image-node.group-node .node-title,
+.image-node.group-node .node-head-meta,
+.image-node.group-node .node-hint { color: var(--text); }
+.image-node.group-node .image-name-badge { color: color-mix(in srgb, var(--text) 86%, var(--transparent)); }
+.world.canvas-glass-off .image-node.group-node,
+.shell.panning .image-node.group-node {
+  background: var(--card);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.theme-dark .world.canvas-glass-off .image-node.group-node,
+.theme-dark .shell.panning .image-node.group-node {
+  background: var(--panel);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .image-node.group-node { background: var(--card); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .theme-dark .image-node.group-node { background: var(--panel); }
+}
