@@ -4894,7 +4894,6 @@ button.agent-tui-more:hover,
 .image-node .image-wrap > img,
 .image-node .image-wrap > .node-img,
 .image-node .image-wrap > .media-video-card,
-
 .image-node > .node-body > .loading-cell,
 .image-node > .node-body > .generation-failed,
 .image-node > .node-body > .pending-batch-stack,
@@ -4915,7 +4914,8 @@ button.agent-tui-more:hover,
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 
-/* #626：小格不进上面的边框元素列表——自定义属性会继承，节点一选中，列表里的小格会各自画出 --select-outer / --ring-outer，分不清选的是哪一张。节点选中只画节点外框；只有被点中的 .thumb-item.image-selected 自己带琥珀边和环（见下）。 */.image-node:hover { --ring-color: var(--line-strong); }
+/* #626：小格不进上面的边框元素列表——自定义属性会继承，节点一选中，列表里的小格会各自画出 --select-outer / --ring-outer，分不清选的是哪一张。节点选中只画节点外框；只有被点中的 .thumb-item.image-selected 自己带琥珀边和环（见下）。 */
+.image-node:hover { --ring-color: var(--line-strong); }
 .image-node.node-running,
 .image-node.node-pending {
   --ring-color: var(--run);
