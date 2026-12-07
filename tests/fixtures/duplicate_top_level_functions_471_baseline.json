@@ -3192,7 +3192,7 @@
         {
           "module": "tests/ui_integrity_native_browser.py",
           "ordinal": 1,
-          "ast_sha256": "b3c96c617d151c40715c9b3167eb0454adaeffecf5a457f21e373409b5a79330"
+          "ast_sha256": "a69ccb9cf028d8a6f957ba4cfe5b2bbc656fae1b906b425221b0a7c53ad91b18"
         }
       ]
     },

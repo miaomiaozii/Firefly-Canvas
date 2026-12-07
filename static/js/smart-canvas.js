@@ -2055,8 +2055,10 @@ function imageLayout(images, scale=1, node=null){
             let natural = batchNaturalGrid(geometryImages, genGrid.cols, genVisibleRows, thumb, gap);
             const naturalW = natural.gridW + BATCH_NODE_PAD_H;
             const naturalH = (!partialBatch && window.canvasResultRetrieval?.batchHeight(node, {...genGrid, gridH:natural.gridHeight})) || natural.gridHeight + BATCH_NODE_PAD_V;
-            // Only auto-sized nodes may grow. Keep user dimensions; shrink
-            // unknown legacy bounds rather than move or overlap neighbors.
+            // 用户 2026-12-07 裁定（#637 C）：尺寸确实来自旧自动排版（没存过尺寸，或存的就是 4:3 批量框）
+            // 的节点整体按自然比例改框；历史项目里来源无法辨认的旧框「只缩不放」——先把内容缩进原框，
+            // 再按自然比例收掉一边、另一边保持原值，宽和高都不超过原尺寸（不会压到旁边节点）；
+            // 用户手动拖过的（_userSized）保持原框不动。
             const legacyAutoH = (!partialBatch && window.canvasResultRetrieval?.batchHeight(node, genGrid)) || genGrid.gridH + BATCH_NODE_PAD_V;
             const autoSized = !saved || (Math.round(saved.width) === genBoxW && Math.round(saved.height) === legacyAutoH);
             const userSized = node?._userSized === true;
@@ -10777,7 +10779,11 @@ function nodeBodyHtml(node, layout, recoveries=[]){
     if(partialBatch || imgs.length > 1 || (imgs.length === 1 && Number(node?._batchTotal) > 1)){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
         const maxHeight = Number(layout.gridHeight) || mediaGroupGridHeight(imgs, layout.cols, visibleRows, layout.thumb);
-        // #637: preserve the active/frame cell cap; settled grids use measured media sizes.
+        // 固化比例（_generationAspect）存在时，缩略格尺寸锁定为 thumb×cellH，
+        // 图在格内 contain 居中——行高不再由图片自身比例决定，卡片尺寸与占位阶段一致。
+        // 批量节点没有固化比例时（旧数据），按批量缩略格规范 4:3 兜底。
+        // 批量结果格与占位格共用几何；历史抽屉不共享这套尺寸。
+        // #637 C：完成态自然比例（naturalBatch）不锁 4:3，格子按每张图自身比例，列宽取 layout.colWidths。
         const fixedAspect = node?._generationAspect || (Number(node?._batchTotal) > 1 ? {w:BATCH_THUMB.ASPECT.w, h:BATCH_THUMB.ASPECT.h} : null);
         const isBatchSpec = !layout.naturalBatch && (Boolean(layout.batchThumbHeight) || Number(layout.thumb) === BATCH_THUMB.WIDTH && (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0));
         const fixedCellH = layout.naturalBatch ? 0 : isBatchSpec ? (layout.batchThumbHeight || BATCH_THUMB.HEIGHT) : (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0) ? Math.round(layout.thumb * Number(fixedAspect.h) / Math.max(1, Number(fixedAspect.w))) : 0;

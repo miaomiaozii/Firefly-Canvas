@@ -122,7 +122,7 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
 
     def test_server_recorded_failures_do_not_create_legacy_duplicate_history(self):
         self.assertIn("if(!e?.smartGenerationLogged){", self.source)
-        self.assertIn("result.history_record?.status === 'succeeded'", self.source)
+        self.assertIn("['succeeded', 'partial_failed'].includes(result.history_record?.status)", self.source)
         self.assertIn("if(failures.length){", self.source)
         self.assertNotIn("if(failures.length && !(node.images || []).length){", self.source)
 
@@ -332,7 +332,7 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         # #236：即梦已退役，pending 判定只剩 node.pending / 排队态。
         self.assertIn("const isPending = Boolean(node.pending || isQueued);", self.source)
         self.assertIn("function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId='', activeBatch=null){", self.source)
-        self.assertIn("if(node.pending){", self.source)
+        self.assertIn("if(node.pending && !partialBatch){", self.source)
         self.assertNotIn("if(node.pending && imgs.length === 0){", self.source)
         self.assertIn("generation-placeholder", self.source)
         self.assertIn(".generation-placeholder-copy", self.styles)
@@ -385,7 +385,7 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("@keyframes log-history-placeholder-shimmer", self.styles)
 
     def test_node_and_history_pending_cards_share_honest_six_stage_progress(self):
-        self.assertIn("function generationStageProgressHtml(progress={}){", self.source)
+        self.assertIn("function generationStageProgressHtml(progress={}, terminalRecord=null){", self.source)
         self.assertIn("function applySmartTaskProgress(taskId, progress){", self.source)
         self.assertIn("generation-stage-progress", self.source)
         self.assertIn("generation-stage-segment", self.source)

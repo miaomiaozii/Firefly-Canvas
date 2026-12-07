@@ -1350,6 +1350,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         result_queue.remember_saved(progress_history_id, item, checkpoint_id, project_id=project_id)
                     elif not item.get('output_id'):
                         item['output_id'] = f'output-{uuid.uuid4().hex}' if hooks and not agent_poll else output_id
+                    # A later candidate can write back first; arrival order doesn't identify a batch slot.
                     if browser_batch or retry_slots:
                         item['candidate_index'] = output_slots[candidate_index]
                     generated_items.append(item)
