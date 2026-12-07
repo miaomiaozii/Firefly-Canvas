@@ -15,7 +15,7 @@ const deferred = () => {
     return {promise, resolve, reject};
 };
 
-function page() {
+function page(documentOverrides = {}) {
     const events = [], requests = [];
     const port = {
         getProjectId:() => ctx.canvasId,
@@ -25,7 +25,7 @@ function page() {
     const ctx = vm.createContext({
         canvasId:'p', excelImportCanvas:port, URLSearchParams, FormData, crypto:{randomUUID},
         console:{warn(){}, error(){}},
-        document:{readyState:'complete', body:{addEventListener(){}}, getElementById:() => null},
+        document:{readyState:'complete', body:{addEventListener(){}}, getElementById:() => null, ...documentOverrides},
         fetch:async (url, options) => {
             if(url === '/api/excel/import-plan') return response({tasks:[{task_id:'excel_1'}]});
             const payload = JSON.parse(options.body);
@@ -39,7 +39,7 @@ function page() {
     for(const method of ['showLoading', 'removeExistingUI', 'showPlanPreview', 'showError', 'showSuccess']){
         importer[method] = () => events.push([method]);
     }
-    return {ctx, port, events, requests,
+    return {ctx, port, events, requests, importer,
         upload:() => importer.processExcelFile(new Blob(['fixture'])), confirm:() => importer.expandPlan()};
 }
 
@@ -115,6 +115,55 @@ test('save failure blocks layout; retry after a confirmed receipt adopts UI with
     await retry;
     assert.equal(p.requests.length, 1);
     assert.equal(p.events.filter(([what]) => what === 'showSuccess').length, 1);
+});
+
+test('#627 picker is scoped to its opening project and only accepts a workbook', async () => {
+    const listeners = new Map();
+    let clicks = 0;
+    let inputMounted = false;
+    const input = {style:{}, files:[], addEventListener:(kind, listener) => listeners.set(kind, listener), click:() => { clicks++; }};
+    const p = page({
+        body:{addEventListener(){}, appendChild(){ inputMounted = true; }},
+        getElementById:id => id === 'excel-file-input' && inputMounted ? input : null,
+        createElement:() => input,
+    });
+    p.ctx.canvasId = '';
+    p.importer.triggerFileInput();
+    assert.equal(clicks, 0, 'read-only views cannot open the file picker');
+    p.ctx.canvasId = 'p';
+    p.importer.triggerFileInput();
+    assert.equal(clicks, 1);
+    assert.equal(input.accept, '.xlsx,.xlsm');
+    const select = async name => {
+        input.files = [new File(['fixture'], name)];
+        await listeners.get('change')({target:input});
+    };
+    p.ctx.canvasId = 'q';
+    await select('plan.xlsx');
+    assert.equal(p.events.length, 0, 'a stale picker must not parse a file for the next project');
+    p.importer.triggerFileInput();
+    await select('not-a-workbook.png');
+    assert.equal(p.events.length, 0);
+    p.importer.triggerFileInput();
+    await select('plan.XLSM');
+    assert.ok(p.events.some(([what]) => what === 'showPlanPreview'));
+    assert.equal(input.value, '');
+    assert.deepEqual(p.requests, [], 'picking only previews');
+});
+
+test('#627 a rollback during preparation leaves the Excel flow without write authority', async () => {
+    const e = editor([{id:'old',type:'smart-prompt',text:'before'}]);
+    const {ctx} = e;
+    const preparation = deferred();
+    let saves = 0;
+    ctx.saveProjectCanvasUntilSettled = () => { saves++; return preparation.promise; };
+    const pending = ctx.prepareExcelImport(ctx.canvasId);
+    assert.equal(saves, 1);
+    evaluate(ctx, 'canvas.versionRestoreRequiresReload = true');
+    preparation.resolve(true);
+    assert.equal(await pending, false);
+    assert.equal(await ctx.prepareExcelImport(ctx.canvasId), false);
+    assert.equal(saves, 1, 'a rollback must block before the save starts');
 });
 
 test('receipt adoption uses the real canonical merge, and undo/redo is confined to receipt identities', async () => {

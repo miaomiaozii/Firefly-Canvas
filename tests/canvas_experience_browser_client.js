@@ -100,30 +100,11 @@
     const toolbarGroups = toolbar ? [...toolbar.children].filter(child => child.classList.contains('smart-toolbar-group')) : [];
     const toolbarDividers = toolbar ? [...toolbar.children].filter(child => child.classList.contains('smart-toolbar-divider')) : [];
     const toolbarControls = toolbar ? [...toolbar.querySelectorAll('button')] : [];
-    // #598：按 review 848 批准的五组顺序重排（导航 / 内容 / 标记与整理 / 工具 / 保存）。
-    const toolbarOrder = [
-      toolbarControls[0]?.matches('.smart-back'),
-      toolbarControls[1]?.id === 'smartUndoButton',
-      toolbarControls[2]?.id === 'smartRedoButton',
-      toolbarControls[3]?.id === 'smartHistoryToggle',
-      toolbarControls[4]?.id === 'assetToggle',
-      toolbarControls[5]?.id === 'smartSearchToggle',
-      toolbarControls[6]?.id === 'smartChatDockOpen',
-      toolbarControls[7]?.id === 'smartRetrievalToggle',
-      toolbarControls[8]?.id === 'smartMarkedToggle',
-      toolbarControls[9]?.id === 'smartArrangeBtn',
-      toolbarControls[10]?.id === 'smartBatchRenameBtn',
-      toolbarControls[11]?.id === 'smartExcelExportBtn',
-      toolbarControls[12]?.id === 'smartAgentFollowToggle',
-      toolbarControls[13]?.id === 'smartShortcutToggle',
-      toolbarControls[14]?.id === 'smartSettingsLink',
-      toolbarControls[15]?.id === 'smartSaveButton',
-    ];
-    // #172：工具栏控件集合随产品功能增长（整理选中 / 导出选中结果 / 已标记），
-    // 规范约束的是「唯一工具栏 + 规范控件的相对顺序」，不是控件总数。
-    const canonicalToolbarSelectors = ['.smart-back', '#smartUndoButton', '#smartRedoButton', '#smartHistoryToggle', '#assetToggle', '#smartSearchToggle', '#smartChatDockOpen', '#smartRetrievalToggle', '#smartMarkedToggle', '#smartArrangeBtn', '#smartBatchRenameBtn', '#smartExcelExportBtn', '#smartAgentFollowToggle', '#smartShortcutToggle', '#smartSettingsLink', '#smartSaveButton'];
+    // Keep the five #598 groups in keyboard order; #627 places import beside the asset drawer.
+    const canonicalToolbarSelectors = ['.smart-back', '#smartUndoButton', '#smartRedoButton', '#smartHistoryToggle', '#assetToggle', '#btn-upload-excel', '#smartSearchToggle', '#smartChatDockOpen', '#smartRetrievalToggle', '#smartMarkedToggle', '#smartArrangeBtn', '#smartBatchRenameBtn', '#smartExcelExportBtn', '#smartAgentFollowToggle', '#smartShortcutToggle', '#smartSettingsLink', '#smartSaveButton'];
     const canonicalIndices = canonicalToolbarSelectors.map(selector => toolbarControls.findIndex(control => control.matches(selector)));
     check('画布控件位于唯一工具栏并保持规范顺序', canonicalIndices.every(index => index >= 0) && canonicalIndices.every((index, order) => order === 0 || index > canonicalIndices[order - 1]) && toolbarControls.length === canonicalToolbarSelectors.length && toolbarControls.every(control => control.tagName === 'BUTTON') && toolbarGroups.length === 5 && toolbarDividers.length === 4 && toolbarGroups.every(group => group.getAttribute('role') === 'group'), toolbarControls.map(control => control.id || control.className).join(' > '));
+    check('Excel 导入位于内容分组', toolbarGroups[1]?.querySelector('#btn-upload-excel')?.previousElementSibling?.id === 'assetToggle', toolbarGroups[1]?.textContent || 'missing');
     const allChromeControls = [...document.querySelectorAll('.smart-back,.smart-undo,.smart-redo,.smart-settings,.smart-save,.smart-shortcut-toggle,.smart-log-toggle,.asset-toggle')];
     check('顶部右侧没有第二工具栏', allChromeControls.length === 8 && allChromeControls.every(control => control.closest('.smart-toolbar') === toolbar), allChromeControls.length);
     const toolbarRect = toolbar?.getBoundingClientRect();

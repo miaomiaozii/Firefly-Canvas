@@ -5766,15 +5766,30 @@ window.fitBoundsViewport = fitBoundsViewport;
 
 const excelImportUndoKeys = new Set();
 const excelImportCanvas = {
-    getProjectId: () => canvasId,
+    getProjectId: editableExcelProjectId,
     prepare: prepareExcelImport,
     adopt: adoptExcelImport,
 };
 
+function editableExcelProjectId(){
+    return canvasLoadReady && canvas?.format === 'firefly-canvas-v1'
+        && !canvasProjectGone && !canvas.versionRestoreRequiresReload ? canvasId : '';
+}
+function syncExcelImportEntry(){
+    const enabled = Boolean(editableExcelProjectId());
+    const button = /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-upload-excel'));
+    if(button) button.disabled = !enabled;
+    // An open preview must not cover the reload or deleted-project notice.
+    if(!enabled){
+        document.getElementById('excel-import-overlay')?.remove();
+        document.getElementById('excel-preview-overlay')?.remove();
+    }
+}
+
 async function prepareExcelImport(projectId){
-    if(projectId !== canvasId || !canvasLoadReady || canvas?.format !== 'firefly-canvas-v1' || canvasProjectGone) return false;
+    if(!projectId || projectId !== editableExcelProjectId()) return false;
     const saved = await saveProjectCanvasUntilSettled({allowPartial:true});
-    if(saved !== true || projectId !== canvasId || !canvasLoadReady || canvas?.format !== 'firefly-canvas-v1' || canvasProjectGone) return false;
+    if(saved !== true || projectId !== editableExcelProjectId()) return false;
     // Only the acknowledged media projection may remain pending; edits recorded after it need their own save.
     observeSmartCanvasPending();
     const {journal, conflicts, excelMediaDeferredSeq} = smartCanvasPendingState();
@@ -7428,6 +7443,7 @@ async function loadCanvas(){
         // local node set is treated as a deliberate user action and autosave may
         // commit it (with force_empty) instead of being treated as a load failure.
         canvasLoadReady = true;
+        syncExcelImportEntry();
         // #251：画布加载完成后恢复跨刷新的 undo/redo 栈（ops.db undo_snapshots 租户；
         // 逻辑全在 canvas-undo.js，这里只接线；fire-and-forget，不阻塞渲染）。
         void restorePersistedUndoStack();
@@ -7620,6 +7636,7 @@ function canvasProjectDeleted(){ return canvasProjectGone; }
 function markCanvasProjectGone(){
     if(canvasProjectGone) return false;
     canvasProjectGone = true;
+    syncExcelImportEntry();
     smartAgentViewport.destroy();
     clearTimeout(debouncedSaveTimer);
     debouncedSaveTimer = null;
@@ -7702,6 +7719,7 @@ function requireCanvasVersionReload(revision, versionId=null){
         return true;
     }
     Object.defineProperty(canvas, 'versionRestoreRequiresReload', {value:true, configurable:true});
+    syncExcelImportEntry();
     clearSmartExternalDropHighlight();
     clearTimeout(debouncedSaveTimer);
     debouncedSaveTimer = null;
@@ -19743,12 +19761,10 @@ function enterSmartChatDock(){
     if(debouncedSaveTimer || canvasSyncInFlight) return;
     void window.FireflyChatDockClient?.enterDock();
 }
-// #598 工具栏按类别分组（导航 / 内容 / 标记与整理 / 工具 / 保存），组间插分隔线。
-// 只调整 DOM 顺序与层级，不改按钮功能；分组容器不加 aria-label：文案要新增 i18n key，超出本票文件范围。
 const SMART_TOOLBAR_GROUPS = [
-    // 撤销/重做用 class 选择器：写 id 会给 canvas-undo.js 的 smartUndoButton/smartRedoButton 加上核心引用。
+    // Keep DOM and keyboard order aligned (#598); undo/redo classes avoid new core-module references.
     ['.smart-back', '.smart-undo', '.smart-redo'],
-    ['#smartHistoryToggle', '#assetToggle', '#smartSearchToggle', '#smartChatDockOpen', '#smartRetrievalToggle'],
+    ['#smartHistoryToggle', '#assetToggle', '#btn-upload-excel', '#smartSearchToggle', '#smartChatDockOpen', '#smartRetrievalToggle'],
     ['#smartMarkedToggle', '#smartArrangeBtn', '#smartBatchRenameBtn', '#smartExcelExportBtn', '#smartAgentFollowToggle'],
     ['#smartShortcutToggle', '#smartSettingsLink'],
     ['#smartSaveButton'],

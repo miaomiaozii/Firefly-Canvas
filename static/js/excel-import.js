@@ -6,15 +6,14 @@
 const ExcelImport = {
     flow: null,
     isProcessing: false,
+    pickerProjectId: '',
 
     init(canvasPort) {
         this.canvasPort = canvasPort;
         this.setupEventListeners();
     },
 
-    // 设置事件监听
     setupEventListeners() {
-        // 监听拖入事件（在 shell 容器上）
         const appRoot = document.getElementById('shell') || document.body;
 
         appRoot.addEventListener('dragover', e => {
@@ -38,11 +37,11 @@ const ExcelImport = {
             }
         });
 
-        // 监听点击上传（可选）
         const uploadBtn = document.getElementById('btn-upload-excel');
         if (uploadBtn) {
-            uploadBtn.addEventListener('click', () => {
-                this.triggerFileInput();
+            uploadBtn.addEventListener('click', () => this.triggerFileInput());
+            window.addEventListener('studio-lang-change', () => {
+                uploadBtn.setAttribute('aria-label', uploadBtn.title);
             });
         }
     },
@@ -56,8 +55,9 @@ const ExcelImport = {
         return name.endsWith('.xlsx') || name.endsWith('.xlsm');
     },
 
-    // 触发文件输入对话框
     triggerFileInput() {
+        const projectId = this.canvasPort.getProjectId();
+        if (!projectId || this.isProcessing) return;
         let input = document.getElementById('excel-file-input');
         if (!input) {
             input = document.createElement('input');
@@ -65,14 +65,19 @@ const ExcelImport = {
             input.type = 'file';
             input.accept = '.xlsx,.xlsm';
             input.style.display = 'none';
-            input.addEventListener('change', e => {
-                const file = e.target.files[0];
-                if (file) {
-                    this.processExcelFile(file);
+            input.addEventListener('change', () => {
+                const openedFor = this.pickerProjectId;
+                this.pickerProjectId = '';
+                const file = this.isExcelFile(input) ? input.files[0] : null;
+                input.value = '';
+                // The native chooser can return after the canvas has lost write authority.
+                if (file && openedFor && openedFor === this.canvasPort.getProjectId()) {
+                    return this.processExcelFile(file);
                 }
             });
             document.body.appendChild(input);
         }
+        this.pickerProjectId = projectId;
         input.click();
     },
 

@@ -190,6 +190,7 @@
             <button id="smartShortcutToggle" class="smart-shortcut-toggle" type="button" onclick="toggleSmartCanvasShortcuts()" title="快捷键" aria-label="快捷键" aria-expanded="false" data-i18n-title="smart.shortcuts"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg><span data-i18n="smart.shortcuts">快捷键</span></button>
             <button id="smartHistoryToggle" class="smart-log-toggle" type="button" onclick="openSmartCanvasLog()" title="生成历史" aria-label="生成历史" data-i18n-title="canvas.generationHistory"><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg><span data-i18n="canvas.generationHistory">生成历史</span></button>
             <button id="assetToggle" class="asset-toggle" type="button" aria-label="素材抽屉" title="素材抽屉"><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg><span data-i18n="smart.assetLibrary">素材抽屉</span></button>
+            <button id="btn-upload-excel" type="button" title="导入 Excel 方案" aria-label="导入 Excel 方案" data-i18n-title="smart.excelImportPlan" disabled><svg class="ico" aria-hidden="true"><use href="#i-grid-3x3"/></svg><span data-i18n="smart.excelImportPlan">导入 Excel 方案</span></button>
             <button id="smartSaveButton" class="smart-save" type="button" aria-label="保存" aria-keyshortcuts="Control+S" data-i18n-title="smart.saveNowShortcut" title="保存项目（Ctrl+S）"><svg class="ico" aria-hidden="true"><use href="#i-save"/></svg><span data-i18n="smart.saveNow">保存</span></button>
             <button id="smartArrangeBtn" class="smart-arrange" type="button" title="整理选中节点" aria-label="整理选中节点"><svg class="ico" aria-hidden="true"><use href="#i-layout-grid"/></svg><span data-i18n="smart.arrangeSelected">整理选中</span></button>
             <button id="smartBatchRenameBtn" class="smart-arrange" type="button" title="批量重命名选中节点（F2）" aria-label="批量重命名选中节点" aria-keyshortcuts="F2" data-i18n-title="smart.shortcutBatchRename"><svg class="ico" aria-hidden="true"><use href="#i-paintbrush"/></svg><span data-i18n="smart.batchRename">批量重命名</span></button>
@@ -262,7 +263,7 @@
                     <button id="canvasEmptyCreate" class="canvas-empty-primary" type="button"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="smart.canvasEmptyCreate">新建图片节点</span></button>
                     <button id="canvasEmptyImport" class="canvas-empty-secondary" type="button"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg><span data-i18n="smart.canvasEmptyImport">导入图片</span></button>
                 </div>
-                <div class="canvas-empty-hint" data-i18n="smart.canvasEmptyHint">双击空白处或右键，可创建提示词、局部编辑等节点</div>
+                <div class="canvas-empty-hint" data-i18n="smart.canvasEmptyHint">双击或右键创建节点；也可拖入 Excel 方案</div>
             </div>
         </section>
         <div id="createMenu" class="create-menu">
