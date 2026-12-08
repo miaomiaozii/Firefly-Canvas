@@ -140,3 +140,19 @@ test('#639 a refreshed page keeps the confirmed-failure note on the projected fa
     unknown.ctx.resumeSmartProjectImageFailures();
     assert.doesNotMatch(unknown.ctx.nodeBodyHtml(unknown.node(),layout), note);
 });
+
+test('#639 a flagged node that still shows media keeps the regen mark', () => {
+    const {ctx,node} = setup({resultDeleted:true, needsRegeneration:true, images:[{url:'/kept.png', output_id:'kept'}]});
+    const derive = fields => ctx.deriveImageNodeState({node:{...node(), ...fields}});
+    const shown = derive({});
+    assert.equal(shown.body, 'media');
+    assert.equal(shown.badge, 'regen');
+    assert.equal(shown.actions.regenerate, false);
+    assert.equal(derive({resultDeleted:false}).badge, 'regen');
+    assert.equal(derive({resultDeleted:false, needsRegeneration:false}).badge, '');
+    assert.equal(derive({running:true}).badge, '');
+    // A card in the body already explains its own state, so only bare media needs the mark.
+    const failed = ctx.deriveImageNodeState({node:{...node(), images:[]}, failures:[{taskId:'project_img_x', error:'invalid_size', at:1800000001000}]});
+    assert.equal(failed.body, 'failure');
+    assert.equal(failed.badge, '');
+});

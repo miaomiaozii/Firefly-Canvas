@@ -1903,7 +1903,9 @@ function deriveImageNodeState({node, tasks=[], latest=null, failures=[], recover
     // An abandon note is not an unverified submission. Sibling receipts can still own charge evidence.
     const charged = review?.unverified?.length || failure?.submissionUnknown || recoveries.some(task => task.submissionUnknown) || partial?.unknown && !partial.abandoned;
     // #597/#637: the existing badge and ring consume one state; an active generation cannot also look charged or deleted.
-    const badge = fetching ? 'fetch' : active ? '' : charged ? 'charged' : body === 'regen' ? 'regen' : '';
+    // 有图但原图已删除/需要重新生成的节点，主体里没有卡片说明这件事，只能靠这个标记；真实项目里这类节点都还留着图。
+    const flaggedMedia = body === 'media' && (node.resultDeleted === true || node.needsRegeneration === true);
+    const badge = fetching ? 'fetch' : active ? '' : charged ? 'charged' : body === 'regen' || flaggedMedia ? 'regen' : '';
     const storedStart = generationTimeMs(node.runStartedAt);
     const useReceiptTime = !active && latest?.startedAt > 0 && latest.startedAt >= storedStart
         && latest.at >= latest.startedAt && ['succeeded','partial_failed'].includes(latest.status);
