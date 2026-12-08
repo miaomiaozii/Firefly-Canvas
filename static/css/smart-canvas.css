@@ -3181,7 +3181,10 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
 /* Share the drawer geometry with panels; collapsing must release the reserved lane. */
 :root {
     --history-rail-inset:16px;
-    --history-rail-expanded:clamp(46px, calc(100dvh - 176px), 324px);
+    /* 用户 2026-12-08 裁定：提示词摘要只留一行（#656）。卡片实测 338px（失败卡 348px），加表头 37px、列表内边距 12px 取 412px；
+       「100dvh - 32px」沿用 #631（review 932）的上限写法。面板自身和浮动面板的让位（#638）都只读这个变量：
+       #631 曾在后面单独把 .log-modal 覆盖成 460px 而没改这里，浮动面板因此被历史面板盖住 128px。 */
+    --history-rail-expanded:min(412px, calc(100dvh - 32px));
     --history-rail-collapsed:46px;
 }
 @media (max-width:759px) { :root { --history-rail-inset:12px; } }
@@ -5737,12 +5740,9 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 .log-prompt-preview { min-height:28px; max-height:none; align-items:center; }
 button.log-prompt-preview { padding:2px 6px; border:var(--space-1) solid var(--line); border-radius:var(--radius-utility); background:var(--soft); }
 button.log-prompt-preview svg { width:14px; height:14px; }
-.log-prompt-text { display:block; position:relative; line-height:1.35; max-height:4lh; overflow:hidden; text-overflow:clip; white-space:normal; overflow-wrap:anywhere; }
+/* 用户 2026-12-08 裁定：提示词摘要一行，放不下用省略号（#656，取代 #631 的 4 行加渐隐）；完整提示词仍从这个按钮打开。 */
+.log-prompt-text { display:block; line-height:1.35; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .log-buttons { flex:0 0 auto; flex-wrap:wrap; row-gap:3px; }
-/* #631 (review 932): 卡片变高后放宽历史面板高度，让按钮行在 100%/125% 下不用滚动就看得见；缩略图保持 168px。 */
-.log-modal { height: min(460px, calc(100dvh - 32px)); }
-/* #631 (review 932): 渐隐只落在第 4 行；短提示词的盒子不到 3 行高时渐隐落在盒子外被 overflow 裁掉，不会盖住文字。渐隐终点色用提示词按钮自身的底色 --soft（用 --card 会在第 4 行上留一条比底色亮的带子）。 */
-.log-prompt-text::after { content: ""; position: absolute; left: 0; right: 0; top: calc(3lh); height: 1lh; background: linear-gradient(to bottom, var(--transparent), var(--soft)); pointer-events: none; }
 /* #631 返工（review 943）：button 默认 text-align:center，正文必须左对齐；标签与正文顶部对齐，图标跟第一行。 */
 .log-prompt-preview { align-items: flex-start; }
 button.log-prompt-preview { text-align: left; }

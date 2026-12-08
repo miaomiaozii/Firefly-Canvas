@@ -22,8 +22,10 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         self.assertNotIn("beginSmartHistoryDrawerResize", SCRIPT)
         self.assertNotIn("--history-drawer-height", CANVAS_CSS)
         self.assertIn("/* Creative history: fixed, image-first rail. */", CANVAS_CSS)
-        self.assertRegex(CANVAS_CSS, r"--history-rail-expanded:\s*clamp\(46px, calc\(100dvh - 176px\), 324px\);")
-        self.assertRegex(CANVAS_CSS, r"\.log-modal\s*\{[^}]*height:\s*var\(--history-rail-expanded\)")
+        self.assertRegex(CANVAS_CSS, r"--history-rail-expanded:\s*min\(412px, calc\(100dvh - 32px\)\);")
+        # #656：浮动面板的让位（#638）读的是这个变量，面板高度不能再被后面的规则单独覆盖。
+        heights = re.findall(r"^[ \t]*\.log-modal\s*\{[^}]*?\bheight:\s*([^;}]+)", CANVAS_CSS, re.M)
+        self.assertEqual(heights[-1].strip(), "var(--history-rail-expanded)")
         self.assertRegex(CANVAS_CSS, r"\.log-thumb-square\s*\{[^}]*height:168px")
 
     def test_history_card_has_one_image_overlay_action(self):
@@ -77,6 +79,14 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
     def test_history_heading_and_prompt_are_two_pixels_larger(self):
         self.assertRegex(CANVAS_CSS, r"\.log-title\s*\{[^}]*font-size:16px[^}]*color:var\(--designer-accent-strong\)")
         self.assertRegex(CANVAS_CSS, r"\.log-prompt-preview\s*\{[^}]*font-size:13px")
+
+    def test_history_prompt_summary_is_one_line(self):
+        # 用户 2026-12-08 裁定（#656）：提示词摘要一行加省略号，不再是 4 行加渐隐。
+        rules = re.findall(r"^[ \t]*\.log-prompt-text\s*\{([^}]*)\}", CANVAS_CSS, re.M)
+        self.assertIn("white-space:nowrap", rules[-1])
+        self.assertIn("text-overflow:ellipsis", rules[-1])
+        self.assertNotIn("max-height", rules[-1])
+        self.assertNotIn(".log-prompt-text::after", CANVAS_CSS)
 
     def test_prompt_surfaces_are_opaque_and_decorative_english_is_gone(self):
         self.assertRegex(CANVAS_CSS, r"\.composer-card\s*\{[^}]*background:var\(--panel\)[^}]*backdrop-filter:none")
