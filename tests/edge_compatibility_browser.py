@@ -12,9 +12,9 @@ Evidence contract: writes ``manifest.json`` (journey ``edge-compatibility``),
 ``requests.json`` under ``--artifacts-dir``.  Artifacts are validated by
 ``tools.edge_compatibility_evidence`` inside the quality gate (release mode).
 
-If no Edge executable can be located the journey still writes a failed
-manifest (step ``edge-launched``) and exits 1 — an honest evidence record
-instead of a silent skip.
+If no installed Edge executable can be located, the journey writes a skipped
+manifest with a reason and exits 0. A broken configured path, failed launch,
+or different browser is a failure, not a skip.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -81,18 +83,26 @@ def find_edge_executable() -> str | None:
     override = os.environ.get("EDGE_EXECUTABLE", "").strip()
     if override:
         candidate = pathlib.Path(override)
-        if candidate.is_file():
-            return str(candidate)
-    for candidate in (
+        if not candidate.is_file():
+            raise FileNotFoundError(f"EDGE_EXECUTABLE is not an installed Edge file: {candidate}")
+        return str(candidate)
+    candidates = [
         pathlib.Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
         pathlib.Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-    ):
-        if candidate.is_file():
-            return str(candidate)
-    return None
+    ]
+    if local_appdata := os.environ.get("LOCALAPPDATA"):
+        candidates.append(pathlib.Path(local_appdata) / "Microsoft/Edge/Application/msedge.exe")
+    for candidate in candidates:
+        try:
+            if stat.S_ISREG(candidate.stat().st_mode):
+                return str(candidate)
+        except FileNotFoundError:
+            continue
+        raise RuntimeError(f"installed Edge path is not a file: {candidate}")
+    return shutil.which("msedge.exe")
 
 
-def seed(store: ProjectStore) -> str:
+def _edge_compatibility_seed(store: ProjectStore) -> str:
     project = store.create_project("EDGE COMPATIBILITY JOURNEY")
     project_id = project["id"]
     store.apply_mutations(
@@ -113,7 +123,9 @@ def seed(store: ProjectStore) -> str:
                         "apiKind": "image",
                         "routingMode": "auto",
                         "ratio": "square",
-                        "resolution": "2K",
+                        "resolution": "2k",
+                        # #465 checks the node's explicit provider even in auto routing mode.
+                        "provider_id": PROVIDER_ID,
                         "model": MODEL,
                         "quality": "auto",
                         "count": 1,
@@ -124,6 +136,7 @@ def seed(store: ProjectStore) -> str:
         ],
         base_revision=0,
     )
+    store.flush(project_id)
     return project_id
 
 
@@ -136,7 +149,7 @@ def snapshot(browser: NativeBrowser, folder: pathlib.Path, name: str) -> None:
     browser.capture_screenshot(folder / name)
 
 
-def main(argv: list[str] | None = None) -> int:
+def edge_compatibility_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts-dir", type=pathlib.Path, required=True)
     args = parser.parse_args(argv)
@@ -148,28 +161,40 @@ def main(argv: list[str] | None = None) -> int:
     steps = {name: False for name in STEP_NAMES}
     lifecycle: dict = {}
     failure = None
+    skip_reason = None
     browser = None
-    browser_version: dict = {}
+    edge_version = ""
     journey_requests: list = []
-    runtime = pathlib.Path(tempfile.mkdtemp(prefix="firefly-edge-runtime-"))
-    store = ProjectStore(runtime / "projects", snapshot_delay=0)
-    capture = ProviderContractCapture([gemini_image_response(rgba_png((0, 220, 120, 255)))])
+    runtime_directory = None
 
     try:
         edge_executable = find_edge_executable()
         if edge_executable is None:
-            raise RuntimeError(
-                "msedge executable not found; Windows stable Edge is required for the release gate"
-            )
-        steps["edge-launched"] = True
+            skip_reason = "Microsoft Edge executable (msedge.exe) not found"
+            return 0
 
-        project_id = seed(store)
+        runtime_directory = tempfile.TemporaryDirectory(prefix="firefly-edge-runtime-")
+        runtime = pathlib.Path(runtime_directory.name)
+        projects = runtime / "projects"
+        store = ProjectStore(projects, snapshot_delay=0)
+        project_id = _edge_compatibility_seed(store)
+        store.close()
+
+        # Reopen from disk so the browser cannot inherit the seed store's cached canvas.
+        store = ProjectStore(projects, snapshot_delay=0)
+        reopened_canvas = store.open_project(project_id)["canvas"]
+        target = next(node for node in reopened_canvas["nodes"] if node["id"] == "edge-target")
+        reopened_provider = target["runSettings"].get("provider_id")
+        if reopened_provider != PROVIDER_ID:
+            raise AssertionError(f"reopened target lost its provider selection: {reopened_provider!r}")
+
+        capture = ProviderContractCapture([gemini_image_response(rgba_png((0, 220, 120, 255)))])
         app = harness.load_production_app(runtime / "runtime-root", store)
         production = app.state.issue13_module
         linked_services = sys.modules["app.services"]
         with (
             patch.object(production, "load_api_providers", lambda: [provider_fixture()]),
-            patch.object(production, "get_api_provider_exact", lambda provider_id: provider_fixture()),
+            patch.object(production, "get_api_provider_exact", lambda provider_id: provider_fixture() if provider_id == PROVIDER_ID else None),
             patch.object(production, "api_headers", lambda **kwargs: {"Authorization": "Bearer fake-edge"}),
             patch.object(
                 linked_services,
@@ -181,7 +206,12 @@ def main(argv: list[str] | None = None) -> int:
             with AsgiBrowserServer(app) as server:
                 browser = NativeBrowser.launch(edge_executable)
                 browser.set_environment(VIEWPORT)
-                browser_version = browser.browser_version()
+                product = str(browser.browser_version().get("product") or "")
+                product_name, _, version = product.partition("/")
+                if product_name != "Edg" or not version:
+                    raise AssertionError(f"expected Microsoft Edge CDP product, got {product!r}")
+                edge_version = version
+                steps["edge-launched"] = True
 
                 canvas_url = (
                     f"{server.base_url}/static/smart-canvas.html"
@@ -221,12 +251,13 @@ def main(argv: list[str] | None = None) -> int:
                     time.sleep(0.5)
                 else:
                     raise TimeoutError("Edge generation did not complete within 90s")
+                result_asset_id = target["images"][0]["asset_id"]
+                result_selector = f'.image-node[data-id="edge-target"] .image-wrap[data-asset-id="{result_asset_id}"] img'
                 browser.wait_for(
-                    '(function(){var n=document.querySelector(".image-node[data-id=\\"edge-target\\"]");'
-                    "return !!n&&(n.querySelector('.image-wrap')!==null);})()",
+                    f"(() => {{const img = document.querySelector({json.dumps(result_selector)});"
+                    "return img?.complete && img.naturalWidth > 0;})()",
                     timeout=30,
                 )
-                time.sleep(0.6)  # let the result image paint
                 steps["edge-generation-succeeded"] = True
                 snapshot(browser, screenshots, "02-edge-generation-succeeded.png")
 
@@ -246,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 lifecycle = {
                     "provider": PROVIDER_ID,
+                    "reopened_provider_id": reopened_provider,
                     "model": MODEL,
                     "prompt": PROMPT,
                     "aspect_ratio": "1:1",
@@ -265,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
                 console_errors = list(browser.console_errors)
             finally:
                 browser.close()
+        if runtime_directory is not None:
+            runtime_directory.cleanup()
         (artifacts / "operations.jsonl").write_text(
             "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in operations),
             encoding="utf-8",
@@ -272,13 +306,12 @@ def main(argv: list[str] | None = None) -> int:
         write_json(artifacts / "console-errors.json", console_errors)
         write_json(artifacts / "requests.json", journey_requests)
 
-        product = str(browser_version.get("product") or "")
-        edge_version = product.split("/")[-1] if product else ""
         passed = failure is None and all(steps.values())
+        status = "skipped" if skip_reason else "passed" if passed else "failed"
         manifest = {
             "schema_version": 1,
             "journey": "edge-compatibility",
-            "status": "passed" if passed else "failed",
+            "status": status,
             "first_failure": failure,
             "environment": {
                 "os": "Windows",
@@ -288,9 +321,12 @@ def main(argv: list[str] | None = None) -> int:
                 "browser": {"name": "Microsoft Edge", "channel": "stable", "version": edge_version},
             },
             "attempt": {
-                "status": "passed" if passed else "failed",
+                "status": status,
                 "viewport": list(VIEWPORT),
-                "steps": [{"name": name, "status": "passed" if steps[name] else "failed"} for name in STEP_NAMES],
+                "steps": [
+                    {"name": name, "status": "skipped" if skip_reason else "passed" if steps[name] else "failed"}
+                    for name in STEP_NAMES
+                ],
                 "lifecycle": lifecycle,
                 "screenshots": [
                     f"screenshots/{name}"
@@ -306,10 +342,13 @@ def main(argv: list[str] | None = None) -> int:
                 "requests": "requests.json",
             },
         }
+        summary = {"status": status, "steps": steps, "first_failure": failure}
+        if skip_reason:
+            manifest["skip_reason"] = summary["skip_reason"] = skip_reason
         write_json(artifacts / "manifest.json", manifest)
-        print(json.dumps({"status": manifest["status"], "steps": steps, "first_failure": failure}, ensure_ascii=False))
+        print(json.dumps(summary, ensure_ascii=False))
     return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(edge_compatibility_main())

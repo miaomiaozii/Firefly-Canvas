@@ -51,7 +51,8 @@ from tests.native_browser import AsgiBrowserServer, NativeBrowser, find_browser
 from tests.provider_contract import ProviderContractCapture, gemini_image_response, normalize_captured_request
 
 VIEWPORT = (1424, 900)
-EXPECTED_UI_PROMPT = "upstream first\n\nupstream second\n\nown prompt"
+# #468: Nonempty linked prompt text replaces the node draft for the provider call.
+EXPECTED_UI_PROMPT = "upstream first\n\nupstream second"
 DUPLICATE_PROMPT = "duplicate contract prompt"
 MODEL = "gemini-2.5-flash-image"
 PROVIDER_ID = "fake-linked-generation"
@@ -97,7 +98,7 @@ def provider_fixture() -> dict:
     }
 
 
-def seed(store: ProjectStore) -> tuple[str, str, str]:
+def _linked_generation_seed(store: ProjectStore) -> tuple[str, str, str]:
     """Create the linked-input canvas: two text nodes, three media nodes (one
     duplicated asset) and one target smart-image node, all connected with
     ``input`` edges in a fixed order.  Returns (project_id, first_asset_id,
@@ -151,7 +152,9 @@ def seed(store: ProjectStore) -> tuple[str, str, str]:
             "apiKind": "image",
             "routingMode": "auto",
             "ratio": "landscape43",
-            "resolution": "2K",
+            "resolution": "2k",
+            # #465 checks the node's explicit provider even in auto routing mode.
+            "provider_id": PROVIDER_ID,
             "model": MODEL,
             "quality": "auto",
             "count": 1,
@@ -322,7 +325,7 @@ def write_json(path: pathlib.Path, value: object) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def main() -> int:
+def linked_generation_main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts-dir", type=pathlib.Path, required=True)
     args = parser.parse_args()
@@ -341,23 +344,30 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="firefly-t11-native-") as root_name:
             root = pathlib.Path(root_name)
-            store = ProjectStore(root / "projects", snapshot_delay=0)
-            project_id, first_id, second_id = seed(store)
+            projects = root / "projects"
+            store = ProjectStore(projects, snapshot_delay=0)
+            project_id, first_id, second_id = _linked_generation_seed(store)
+            store.close()
             steps["linked-inputs-saved"] = True
+
+            # Reopen from disk so the browser cannot inherit the seed store's cached canvas.
+            store = ProjectStore(projects, snapshot_delay=0)
+            reopened_canvas = store.open_project(project_id)["canvas"]
+            target = next(node for node in reopened_canvas["nodes"] if node["id"] == "target")
+            reopened_provider = target["runSettings"].get("provider_id")
+            if reopened_provider != PROVIDER_ID:
+                raise AssertionError(f"reopened target lost its provider selection: {reopened_provider!r}")
 
             capture = ProviderContractCapture(
                 [gemini_image_response(PNG_UI_RESULT), gemini_image_response(PNG_DUP_RESULT)]
             )
             app = harness.load_production_app(root / "runtime-root", store)
             production = app.state.issue13_module
-            # load_production_app re-imports the app.* tree, so the fresh
-            # app.services package (the one generation._svc points at) must be
-            # patched — the module object imported at the top of this file is
-            # stale after the harness re-import.
+            # Patch the fresh app.services package that generation._svc uses after the harness re-import.
             linked_services = sys.modules["app.services"]
             endpoint_patch = lambda provider, model_name: PROVIDER_ENDPOINT  # noqa: E731
             with patch.object(production, "load_api_providers", lambda: [provider_fixture()]):
-                with patch.object(production, "get_api_provider_exact", lambda provider_id: provider_fixture()):
+                with patch.object(production, "get_api_provider_exact", lambda provider_id: provider_fixture() if provider_id == PROVIDER_ID else None):
                     with patch.object(production, "api_headers", lambda **kwargs: {"Authorization": "Bearer fake-linked"}):
                         with patch.object(linked_services, "gemini_endpoint_url", endpoint_patch):
                             with patch.object(httpx, "AsyncClient", capture.async_client):
@@ -384,8 +394,8 @@ def main() -> int:
                                     preview_text = browser.evaluate(
                                         '(document.getElementById("inputPromptPreview") || {}).innerText || ""'
                                     )
-                                    if "upstream first" not in preview_text or "upstream second" not in preview_text:
-                                        raise AssertionError(f"reopened canvas lost linked inputs: {preview_text!r}")
+                                    if not 0 <= preview_text.find("upstream first") < preview_text.find("upstream second"):
+                                        raise AssertionError(f"reopened canvas lost linked input order: {preview_text!r}")
                                     steps["project-reopened"] = True
                                     browser.wait_for(
                                         'document.getElementById("runBtn") && !document.getElementById("runBtn").disabled',
@@ -407,21 +417,27 @@ def main() -> int:
                                         time.sleep(0.5)
                                     else:
                                         raise TimeoutError("UI-linked generation did not complete within 90s")
-                                    steps["linked-generation-succeeded"] = True
-                                    # Close/reopen half of the AC-1 journey: reload the
-                                    # canvas page and prove the persisted result stays
-                                    # bound to the same node together with the linked
-                                    # inputs (rendered image + upstream preview).
-                                    browser.reload(timeout=30)
-                                    browser.wait_for(
-                                        'document.querySelector(".image-node[data-id=\\"target\\"]")', timeout=30
+                                    result_asset_id = final_node["images"][0]["asset_id"]
+                                    # Match the same generated asset, not just any image wrapper, after reload.
+                                    result_selector = f'.image-node[data-id="target"] .image-wrap[data-asset-id="{result_asset_id}"] img'
+                                    result_loaded = (
+                                        f"(() => {{const img = document.querySelector({json.dumps(result_selector)});"
+                                        "return img?.complete && img.naturalWidth > 0;})()"
                                     )
-                                    time.sleep(1.0)  # hydration + click-suppression window
+                                    browser.wait_for(result_loaded, timeout=30)
+                                    # The canvas prompts on unload until its local mutation journal is clear.
                                     browser.wait_for(
-                                        '(function(){var n=document.querySelector(".image-node[data-id=\\"target\\"]");'
-                                        "return !!n&&(n.querySelector('.image-wrap')!==null);})()",
+                                        "(() => {const {journal, conflicts} = smartCanvasPendingState();"
+                                        "return !journal.hasPending() && !conflicts?.length;})()",
                                         timeout=30,
                                     )
+                                    time_origin = browser.evaluate("performance.timeOrigin")
+                                    browser.reload(timeout=30)
+                                    browser.wait_for(
+                                        f"performance.timeOrigin !== {json.dumps(time_origin)} && {result_loaded}",
+                                        timeout=30,
+                                    )
+                                    time.sleep(1.0)  # let the reopen click-suppression window lapse
                                     browser.native_click('.image-node[data-id="target"]')
                                     browser.wait_for(
                                         'document.getElementById("promptInput") && '
@@ -431,12 +447,12 @@ def main() -> int:
                                     preview_text = browser.evaluate(
                                         '(document.getElementById("inputPromptPreview") || {}).innerText || ""'
                                     )
-                                    if "upstream first" not in preview_text or "upstream second" not in preview_text:
-                                        raise AssertionError(f"reopened canvas lost linked inputs: {preview_text!r}")
-                                    time.sleep(0.6)  # let the result image paint
+                                    if not 0 <= preview_text.find("upstream first") < preview_text.find("upstream second"):
+                                        raise AssertionError(f"reloaded canvas lost linked input order: {preview_text!r}")
                                     snap(browser, screenshots, "02-linked-run-succeeded.png")
+                                    steps["linked-generation-succeeded"] = True
 
-                                    revision = settled_revision(store, project_id)
+                                    settled_revision(store, project_id)
                                     task_id = submit_duplicate_run(server.base_url, store, project_id, first_id, second_id, journey_requests)
                                     wait_task(server.base_url, project_id, task_id, journey_requests)
 
@@ -444,6 +460,8 @@ def main() -> int:
                                     steps["provider-input-verified"] = True
                                     lifecycle = {
                                         "provider": PROVIDER_ID,
+                                        "reopened_provider_id": reopened_provider,
+                                        "reloaded_result_asset_id": result_asset_id,
                                         "prompt": EXPECTED_UI_PROMPT,
                                         "model": MODEL,
                                         "aspect_ratio": "4:3",
@@ -515,4 +533,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(linked_generation_main())

@@ -60,7 +60,7 @@ manifest = {
         ],
         "lifecycle": {
             "provider": "fake-linked-generation",
-            "prompt": "upstream first\\n\\nupstream second\\n\\nown prompt",
+            "prompt": "upstream first\\n\\nupstream second",
             "model": "gemini-2.5-flash-image",
             "aspect_ratio": "4:3",
             "resolution": "2K",

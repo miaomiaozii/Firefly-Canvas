@@ -335,7 +335,7 @@ def screenshot(browser: NativeBrowser, viewport_root: Path, name: str, artifacts
     return relative(browser.capture_screenshot(viewport_root / name), artifacts_root)
 
 
-def run_viewport(
+def run_lifecycle_viewport(
     browser_path: Path,
     viewport: tuple[int, int],
     run_root: Path,
@@ -374,6 +374,8 @@ def run_viewport(
         record_selector = f'[data-canvas-history-id="{RECORD_HISTORY_ID}"] [data-history-delete="record"]'
         cancel_selector = '.ff-dialog-card[role="alertdialog"] .ff-dialog-actions button:first-child'
         confirm_selector = '.ff-dialog-card[role="alertdialog"] .ff-dialog-btn-primary'
+        record_delete_url = f"{server.base_url}/api/project-library/{fixture['project_id']}/history/delete"
+        requests_before_cancel = len(browser.request_summaries)
         browser.native_click(record_selector)
         browser.wait_for(f'document.querySelector({json.dumps(cancel_selector)})')
         screenshot(browser, viewport_root, "01a-record-confirmation.png", artifacts_root)
@@ -385,11 +387,17 @@ def run_viewport(
             raise AssertionError("cancelled record delete changed store history or pending task")
         if not set(before["history_ids"] + [PENDING_HISTORY_ID]).issubset(cancelled_dom):
             raise AssertionError(f"cancelled record delete changed history DOM: {cancelled_dom}")
-        if any('/history/delete' in str(item.get('url') or '') for item in browser.request_summaries):
-            raise AssertionError("cancelled record delete sent a delete request")
+        cancel_writes = [
+            item for item in browser.request_summaries[requests_before_cancel:]
+            if item.get("request_method") in {"DELETE", "PATCH", "POST", "PUT"}
+        ]
+        if cancel_writes:
+            raise AssertionError(f"cancelled record delete sent write requests: {cancel_writes}")
         screenshot(browser, viewport_root, "01b-record-cancelled.png", artifacts_root)
         record_delete_operation = browser.native_click(record_selector)
-        browser.wait_for(f'document.querySelector({json.dumps(confirm_selector)})')
+        # #556 blocks approvals via aria-disabled before the button becomes actionable.
+        ready_confirm = f'{confirm_selector}:not(:disabled):not([aria-disabled="true"])'
+        browser.wait_for(f"document.querySelector({json.dumps(ready_confirm)})")
         browser.native_click(confirm_selector)
         try:
             browser.wait_for(f"!document.querySelector('[data-canvas-history-id=\"{RECORD_HISTORY_ID}\"]')")
@@ -732,6 +740,12 @@ def run_viewport(
             raise AssertionError(f"unexpected lifecycle console errors: {console_errors}")
         if any("delete-with-media" in str(item.get("url") or "") for item in requests):
             raise AssertionError("lifecycle journey used destructive history deletion")
+        record_writes = [
+            item for item in requests
+            if item.get("url") == record_delete_url and item.get("request_method") == "POST"
+        ]
+        if len(record_writes) != 1:
+            raise AssertionError(f"expected exactly one record-only delete request: {record_writes}")
         operations_path.write_text(
             "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in operations),
             encoding="utf-8",
@@ -821,7 +835,7 @@ def selected_viewports(values: list[str]) -> tuple[tuple[int, int], ...]:
     return tuple(result)
 
 
-def main(argv: list[str] | None = None) -> int:
+def run_lifecycle_evidence(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     artifacts_root = args.artifacts_dir.resolve()
     if artifacts_root.exists():
@@ -846,7 +860,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="firefly-generation-lifecycle-") as temporary:
         for index, viewport in enumerate(selected_viewports(args.viewport)):
             try:
-                attempt, version = run_viewport(
+                attempt, version = run_lifecycle_viewport(
                     browser_path,
                     viewport,
                     Path(temporary) / f"run-{index}",
@@ -871,5 +885,9 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# The #437 journey imports main as an entry point.
+main = run_lifecycle_evidence
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_lifecycle_evidence())

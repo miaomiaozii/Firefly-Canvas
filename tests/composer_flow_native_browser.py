@@ -9,6 +9,7 @@ import platform
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,7 +109,68 @@ def wait_for_saved_draft(store: ProjectStore, project_id: str, expected: str, ti
     )
 
 
-def run_viewport(
+def wait_for_composer_hit_relative(
+    browser: NativeBrowser, selector: str, *, blocked_selector: str | None = None,
+) -> tuple[float, float]:
+    # #651: Composer can be partly clipped or covered as flow mode settles.
+    # Probe without scrolling: moving the editor here would change the scroll evidence.
+    probe = f"""(async () => {{
+      const target = document.querySelector({json.dumps(selector)});
+      if (!target || target.matches(':disabled')) return null;
+      const rect = target.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      const blocked = {json.dumps(blocked_selector)};
+      const ownsHit = (x, y) => {{
+        const hit = document.elementFromPoint(x, y);
+        if (!target.contains(hit) || (blocked && hit.closest(blocked))) return false;
+        // Hover actions can become hittable only after native mouseMoved.
+        return !blocked || !Array.from(target.querySelectorAll(blocked)).some(control => {{
+          const box = control.getBoundingClientRect();
+          return box.width && box.height && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+        }});
+      }};
+      if (ownsHit(rect.left + rect.width / 2, rect.top + rect.height / 2)) return [0.5, 0.5];
+
+      const entry = await new Promise(resolve => {{
+        const observer = new IntersectionObserver(([entry]) => {{
+          observer.disconnect();
+          resolve(entry);
+        }});
+        observer.observe(target);
+      }});
+      const visible = entry.intersectionRect;
+      if (!target.isConnected || target.matches(':disabled') || !visible.width || !visible.height) return null;
+      const box = entry.boundingClientRect;
+      const samples = (start, size) => {{
+        const inset = Math.min(1, size / 2);
+        return [0.5, 0.25, 0.75, 0, 1, 0.125, 0.375, 0.625, 0.875].map(
+          fraction => start + inset + (size - 2 * inset) * fraction
+        );
+      }};
+      for (const y of samples(visible.top, visible.height)) {{
+        for (const x of samples(visible.left, visible.width)) {{
+          if (ownsHit(x, y)) return [(x - box.left) / box.width, (y - box.top) / box.height];
+        }}
+      }}
+      return null;
+    }})()"""
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        point = browser.evaluate(probe, await_promise=True)
+        if point is not None:
+            return point[0], point[1]
+        time.sleep(0.05)
+    raise TimeoutError(f"Composer target had no owned hit point: {selector}")
+
+
+def click_composer_target(browser: NativeBrowser, selector: str, *, blocked_selector: str | None = None) -> None:
+    point = wait_for_composer_hit_relative(browser, selector, blocked_selector=blocked_selector)
+    operation = browser.native_click(selector, relative=point, blocked_selector=blocked_selector)
+    if not operation.get("trusted") or not operation.get("observed_within_owner"):
+        raise AssertionError(f"Composer click was not trusted on {selector}: {operation!r}")
+
+
+def run_composer_flow_viewport(
     *,
     chrome: Path,
     server: AsgiBrowserServer,
@@ -156,7 +218,7 @@ def run_viewport(
             "return {height:input.getBoundingClientRect().height, editor:input, run:{left:run.left,top:run.top,right:run.right,bottom:run.bottom}}; })()"
         )
         pan_before_expand = browser.evaluate("({x: viewport.x, y: viewport.y})")
-        browser.native_click("#composerExpandBtn")
+        click_composer_target(browser, "#composerExpandBtn")
         browser.wait_for("composerPromptView.mode === 'expanded'", timeout=10)
         expanded_before = browser.evaluate("document.querySelector('#promptInput').getBoundingClientRect().height")
         # #164: canvas content (nodes, the Composer) may leave the viewport. The product
@@ -229,13 +291,13 @@ def run_viewport(
         expanded_after = browser.evaluate("document.querySelector('#promptInput').getBoundingClientRect().height")
         if expanded_after < expanded_before + 30:
             raise AssertionError(f"expanded Composer did not accept additional manual height: {expanded_before} -> {expanded_after}")
-        browser.native_click("#composerExpandBtn")
+        click_composer_target(browser, "#composerExpandBtn")
         browser.wait_for("composerPromptView.mode === 'manual'")
         restored_height = browser.evaluate("document.querySelector('#promptInput').getBoundingClientRect().height")
         if abs(restored_height - initial["height"]) > 2:
             raise AssertionError(f"manual height was not restored: {initial['height']} -> {restored_height}")
 
-        browser.native_click("#promptInput")
+        click_composer_target(browser, "#promptInput")
         browser.native_press("a", modifiers=("Control",))
         browser.native_type(LONG_PROMPT)
         time.sleep(1)
@@ -244,7 +306,7 @@ def run_viewport(
             raise AssertionError(f"native long prompt text mismatch: {typed_prompt!r}")
         prompt_view_state = browser.evaluate("({mode: composerPromptView.mode, natural: promptNaturalHeight(), limit: promptExpandedHeightLimit(), bodyFlow: document.body.classList.contains('prompt-flow-active')})")
         if prompt_view_state["mode"] != "flow":
-            browser.native_click("#composerExpandBtn")
+            click_composer_target(browser, "#composerExpandBtn")
             browser.wait_for("composerPromptView.mode === 'flow' && document.body.classList.contains('prompt-flow-active')", timeout=10)
             prompt_view_state = browser.evaluate("({mode: composerPromptView.mode, natural: promptNaturalHeight(), limit: promptExpandedHeightLimit(), bodyFlow: document.body.classList.contains('prompt-flow-active')})")
         if prompt_view_state["mode"] != "flow" or not prompt_view_state["bodyFlow"]:
@@ -258,7 +320,7 @@ def run_viewport(
         browser.wait_for("composerPromptView.mode !== 'flow'")
         if browser.evaluate("window.getSelection().toString()") != LONG_PROMPT:
             raise AssertionError("exiting focus mode lost the live editor selection")
-        browser.native_click("#composerFlowBtn")
+        click_composer_target(browser, "#composerFlowBtn")
         browser.wait_for("composerPromptView.mode === 'flow' && document.body.classList.contains('prompt-flow-active')")
         same_editor_and_selection = browser.evaluate(
             f"document.activeElement === promptInput && window.getSelection().toString() === {json.dumps(LONG_PROMPT)}"
@@ -267,11 +329,11 @@ def run_viewport(
             raise AssertionError("focus mode replaced the live editor or lost its selection")
         snap("flow")
 
-        browser.native_wheel("#promptInput", 620)
+        browser.native_wheel("#promptInput", 620, relative=wait_for_composer_hit_relative(browser, "#promptInput"))
         browser.wait_for("document.querySelector('#promptInput').scrollTop > 0", timeout=10)
         flow_scroll_state = browser.evaluate("(() => { const input=document.querySelector('#promptInput'); return {top:input.scrollTop, max:Math.max(0, input.scrollHeight-input.clientHeight)}; })()")
         flow_scroll_top = flow_scroll_state["top"]
-        browser.native_click("#promptInput", relative=(0.5, 0.5))
+        click_composer_target(browser, "#promptInput")
         browser.evaluate("(() => { const input = document.querySelector('#promptInput'); const range = document.createRange(); range.selectNodeContents(input); range.collapse(false); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); return selection.anchorNode && input.contains(selection.anchorNode); })()")
         inserted = browser.evaluate("document.execCommand('insertText', false, 'x')")
         if not inserted:
@@ -298,7 +360,7 @@ def run_viewport(
         )
         if not composition_after_exit:
             raise AssertionError("exiting focus mode disrupted the active composition or draft")
-        browser.native_click("#composerFlowBtn")
+        click_composer_target(browser, "#composerFlowBtn")
         browser.wait_for("composerPromptView.mode === 'flow' && document.body.classList.contains('prompt-flow-active')")
         browser.wait_for("document.querySelector('#promptInput').scrollTop > 0", timeout=10)
         browser.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
@@ -345,7 +407,12 @@ def run_viewport(
 
         browser.reload(timeout=30)
         browser.wait_for("document.querySelector('#shell') && document.querySelector('[data-id=\"flow-target\"]')", timeout=30)
-        browser.native_click('[data-id="flow-target"]', relative=(0.5, 0.08))
+        # Reload can retain the user's pan. The node must own the click since
+        # the canvas can retarget mouseup from the image to the node during a press.
+        click_composer_target(
+            browser, '[data-id="flow-target"]',
+            blocked_selector=".floating-node-actions, .image-name-badge, .node-port, .node-resize-handle, button",
+        )
         browser.wait_for("document.querySelector('#composer.open')", timeout=20)
         restored_draft = browser.evaluate("promptPlainText()")
         if restored_draft != LONG_PROMPT:
@@ -399,7 +466,7 @@ def run_viewport(
         }
 
 
-def run(artifacts_dir: Path, viewports: tuple[tuple[int, int], ...]) -> int:
+def run_composer_flow(artifacts_dir: Path, viewports: tuple[tuple[int, int], ...]) -> int:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     chrome = find_browser("chrome")
     attempts: list[dict] = []
@@ -413,7 +480,7 @@ def run(artifacts_dir: Path, viewports: tuple[tuple[int, int], ...]) -> int:
                 for viewport in viewports:
                     try:
                         attempts.append(
-                            run_viewport(
+                            run_composer_flow_viewport(
                                 chrome=chrome,
                                 server=server,
                                 store=store,
@@ -422,6 +489,7 @@ def run(artifacts_dir: Path, viewports: tuple[tuple[int, int], ...]) -> int:
                             )
                         )
                     except Exception as error:
+                        traceback.print_exc()
                         first_failure = {
                             "viewport": list(viewport),
                             "type": type(error).__name__,
@@ -450,7 +518,7 @@ def run(artifacts_dir: Path, viewports: tuple[tuple[int, int], ...]) -> int:
     return 1 if first_failure else 0
 
 
-def main() -> int:
+def composer_flow_main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts-dir", type=Path, required=True)
     parser.add_argument("--viewport", choices=[f"{w}x{h}" for w, h in VIEWPORTS])
@@ -459,8 +527,8 @@ def main() -> int:
     if args.viewport:
         width, height = (int(value) for value in args.viewport.split("x", 1))
         selected = ((width, height),)
-    return run(args.artifacts_dir, selected)
+    return run_composer_flow(args.artifacts_dir, selected)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(composer_flow_main())

@@ -1053,7 +1053,20 @@ def run_project_roundtrip(
         "&& document.querySelector('#projectSaveState')?.dataset.state === 'saved'",
         timeout=30,
     )
-    browser.native_drag(generated_selector, dx=31, dy=19, relative=(0.03, 0.3))
+    # #651：重开时节点可能在小视口之外，用产品的适应视图快捷键而不是改夹具坐标。
+    browser.native_press("0", modifiers=("Control",))
+    generated_drag_relative = (0.03, 0.3)
+    browser.wait_for(
+        f"""(() => {{
+          const node = document.querySelector({json.dumps(generated_selector)});
+          if (!node) return false;
+          const rect = node.getBoundingClientRect();
+          const x = rect.left + rect.width * {generated_drag_relative[0]};
+          const y = rect.top + rect.height * {generated_drag_relative[1]};
+          return node.contains(document.elementFromPoint(x, y));
+        }})()"""
+    )
+    browser.native_drag(generated_selector, dx=31, dy=19, relative=generated_drag_relative)
     # #253 引入了拖拽吸附：落点可能被对齐线小幅修正，请求 delta 不再是落点。
     # 持久化断言的正确语义：保存后存储位置 == 落盘瞬间画布实时位置，且确实发生了移动。
     generated_position_dropped = browser.evaluate(
@@ -1099,9 +1112,21 @@ def run_project_roundtrip(
         (node for node in source_nodes if node.get("id") == "t05-generated-original"),
         None,
     )
+    if generated_node_after_browser is None or not any(
+        image.get("asset_id") == generated["asset_id"]
+        for image in (generated_node_after_browser.get("images") or [])
+    ):
+        raise AssertionError("browser save changed the original on the generated node")
+    if not any(
+        edge.get("from") == node_id
+        and edge.get("to") == "t05-generated-original"
+        and edge.get("kind") == "input"
+        for edge in source_connections
+    ):
+        raise AssertionError("browser save lost the input edge to the generated node")
     generated_position_after = {
-        "x": (generated_node_after_browser or {}).get("x"),
-        "y": (generated_node_after_browser or {}).get("y"),
+        "x": generated_node_after_browser.get("x"),
+        "y": generated_node_after_browser.get("y"),
     }
     if generated_position_dropped == generated_position_before:
         raise AssertionError(

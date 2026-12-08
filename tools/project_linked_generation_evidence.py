@@ -41,7 +41,8 @@ REQUIRED_STEPS = (
     "linked-generation-succeeded",
     "provider-input-verified",
 )
-EXPECTED_PROMPT = "upstream first\n\nupstream second\n\nown prompt"
+# #468: the ordered connected prompts replace, rather than append to, the local draft.
+EXPECTED_PROMPT = "upstream first\n\nupstream second"
 
 
 def _validate_console(root: Path, relative: object) -> None:
