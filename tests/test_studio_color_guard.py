@@ -279,8 +279,9 @@ class StudioColorGuardTests(unittest.TestCase):
         )
 
     def test_canvas_css_budgets_no_white_literals(self):
-        # #630：画布样式里的白色字面量全部换成语义令牌，预算降到 0；JS 里剩下的 6 处是
-        # Canvas 2D 绘制（上下文不读 CSS 变量），保留理由逐处写在夹具的 note 里。
+        # #630：画布样式里的白色字面量全部换成语义令牌，预算降到 0。JS 里保留 6 处 Canvas 2D 绘制：
+        # 4 处决定导出图片的像素，2 处是画在用户图片上的预览线，颜色都不该跟界面主题走；
+        # 逐处理由写在夹具的 note 里。
         fixture = json.loads(FIXTURE.read_text(encoding='utf-8'))
         for path in ('static/css/smart-canvas.css', 'static/css/excel-import.css'):
             for literal in fixture['occurrences'].get(path, {}):
@@ -292,7 +293,8 @@ class StudioColorGuardTests(unittest.TestCase):
         # test_chat_dock_studio_tokens_match_source 钉住逐字节一致。
         tokens = (ROOT / TOKEN_FILE).read_text(encoding='utf-8')
         for name in ('--on-media', '--on-solid', '--surface-highlight'):
-            self.assertRegex(tokens, rf'(?m)^\s*{re.escape(name)}:\s*#FFFFFF;\s*$')
+            self.assertEqual(re.findall(rf'(?m)^\s*{re.escape(name)}:\s*([^;]+);', tokens), ['#FFFFFF'],
+                             f'#630: {name} must be declared exactly once, as #FFFFFF')
 
     def test_fast_gate_wiring(self):
         from tools.quality_gate import MODE_STEPS, STEP_DEFINITIONS
