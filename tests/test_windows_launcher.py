@@ -1,11 +1,14 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +47,7 @@ class WindowsLauncherTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "Windows restart tool")
 class RestartEnvironmentTests(unittest.TestCase):
+    @pytest.mark.allow_child('powershell', reason='Run the copied restart script with mocked process operations and a temporary boot log')
     def test_development_restart_excludes_only_the_harness_variables_from_server(self):
         injected = {
             key: f"fixture-{key}"
@@ -98,6 +102,7 @@ class RestartEnvironmentTests(unittest.TestCase):
             stdout, = (root / "logs").glob("boot-*.stdout.log")
             self.assertEqual(json.loads(stdout.read_text(encoding="utf-8")), preserved)
 
+    @pytest.mark.allow_child('powershell', reason='Run the restart parameter fixture with mocked process operations and a temporary runtime')
     def test_start_only_passes_port_and_environment_without_touching_other_processes(self):
         with tempfile.TemporaryDirectory(prefix="firefly-start-only-") as directory:
             root = Path(directory)
@@ -147,17 +152,22 @@ class LauncherDependencyCheckStderrTests(unittest.TestCase):
     """launch-firefly.ps1 must judge dependencies by exit code, not by stderr noise."""
 
     def _run_with_fake_python(self, body: str):
-        with tempfile.TemporaryDirectory() as tmp:
+        # A bound, non-listening socket guarantees the launcher won't discover
+        # a different service while it exercises the failed health probe.
+        with socket.socket() as port, tempfile.TemporaryDirectory() as tmp:
+            port.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            port.bind(('127.0.0.1', 0))
             fake = Path(tmp) / "fakepy.cmd"
             fake.write_text("@echo off\r\n" + body + "\r\n", encoding="ascii")
             return subprocess.run(
                 ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
                  "-File", str(ROOT / "tools" / "launch-firefly.ps1"),
-                 "-PythonPath", str(fake), "-NoPopup", "-NoBrowser", "-Port", "3199"],
+                 "-PythonPath", str(fake), "-NoPopup", "-NoBrowser", "-Port", str(port.getsockname()[1])],
                 cwd=ROOT, capture_output=True, timeout=60,
             )
 
     @unittest.skipUnless(sys.platform == "win32", "Windows launcher")
+    @pytest.mark.allow_child('powershell', reason='Run the launcher stderr fixture with a temporary echo-only Python shim and no browser or popup')
     def test_stderr_warning_with_exit_zero_is_not_reported_as_missing_python(self):
         # The real trigger was requests' RequestsDependencyWarning on stderr; with
         # ErrorActionPreference=Stop PowerShell 5.1 turned it into "找不到可用的 Python".
@@ -169,6 +179,7 @@ class LauncherDependencyCheckStderrTests(unittest.TestCase):
         self.assertNotIn("依赖不完整", out)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows launcher")
+    @pytest.mark.allow_child('powershell', reason='Run the launcher with a temporary dependency-check shim that returns failure and no browser or popup')
     def test_missing_dependency_exit_code_still_blocks_launch(self):
         result = self._run_with_fake_python(
             "if \"%2\"==\"--names-only\" (echo RequestsDependencyWarning 1>&2 & echo Pillow-PIL & exit /b 1)\r\nexit /b 1"

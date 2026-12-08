@@ -23,6 +23,7 @@ import textwrap
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -339,6 +340,8 @@ _guard_environment_names = {
     "FIREFLY_QUALITY_GATE_BROWSER_PROXY",
     "FIREFLY_QUALITY_GATE_CHILD_EVENTS",
     "FIREFLY_QUALITY_GATE_GUARD_EVENTS",
+    "FIREFLY_QUALITY_GATE_FULLPYTEST_TREE",
+    "FIREFLY_QUALITY_GATE_FULLPYTEST_PYTHON",
     "FIREFLY_QUALITY_GATE_RETRY_EVENTS",
     "FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS",
     "FIREFLY_QUALITY_GATE_SELF_TEST_SCRIPT",
@@ -573,6 +576,8 @@ def _guarded_child_environment(environment):
 # Process and thread affinity prevent a fork or background thread from borrowing it.
 _marked_child_state = None
 _marked_child_startup_env = dict(os.environ)
+_fullpytest_guard = _marked_child_startup_env.get('FIREFLY_QUALITY_GATE_FULLPYTEST') == '1'
+_fullpytest_bootstrap = os.path.dirname(os.path.abspath(__file__)) if _fullpytest_guard else None
 
 
 def _pytest_native_child_scope(nodeid, declarations, tree, run_root):
@@ -597,160 +602,204 @@ def _native_path(path):
     return os.path.normcase(os.path.realpath(path))
 
 
-def _native_path_below(path, root):
-    path, root = _native_path(path), _native_path(root)
-    try:
-        return path != root and os.path.commonpath((path, root)) == root
-    except ValueError:
-        return False
+def _fullpytest_python_requires_marker(arguments):
+    # Interpreter switches end at -c, -m, or the script operand. Test
+    # code and script arguments are not interpreter flags.
+    consume = False
+    for argument in arguments:
+        if consume:
+            consume = False
+            continue
+        if argument in {'--check-hash-based-pycs', '-W', '-X'}:
+            consume = True
+            continue
+        if argument in {'--', '-'} or not argument.startswith('-'):
+            break
+        if argument.startswith('--'):
+            continue
+        for option in argument[1:]:
+            if option in 'SEI':
+                return True
+            if option in 'cm':
+                return False
+            if option in 'WX':
+                break
+    return False
 
 
-def _native_local_git(arguments):
-    import re
-
-    file_path = 'tests/fixtures/duplicate_top_level_functions_471_baseline.json'
-
-    def oid(value):
-        return re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', value) is not None
-
-    # Exact built-ins and options for the two repository checks; no aliases,
-    # arbitrary ref expressions, external diff/helpers, or repository overrides.
-    return (
-        arguments in {
-            ('ls-files',),
-            ('ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '*.py'),
-            ('log', '--full-history', '--reverse', '--diff-filter=A', '--format=%H', '--', file_path),
-            ('log', '--full-history', '--format=%H', '--', file_path),
-            ('rev-parse', 'HEAD'),
-            ('cat-file', '--batch'),
-        }
-        or (len(arguments) == 3 and arguments[:2] == ('check-ignore', '-q')
-            and arguments[2] in {
-                'data/asset_library.json', '.pipeline/full-213554.log',
-                '.pipeline/archive-m4/regression-round2.log', '.qa/e2e_run_075004.log',
-            })
-        or (len(arguments) == 2 and arguments[0] == 'rev-parse'
-            and arguments[1].endswith('^') and oid(arguments[1][:-1]))
-        or (len(arguments) == 4 and arguments[:3] == ('ls-tree', '-rz', '--full-tree')
-            and oid(arguments[3]))
-    )
+def _fullpytest_local_git(arguments):
+    # Global options with an operand can precede the command (e.g. -C or -c).
+    # Never treat an operand or an unrecognized global option as a command.
+    args = iter(arguments)
+    for part in args:
+        if part in {'-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env'}:
+            if next(args, None) is None:
+                return False
+        elif part.startswith(('-c', '-C', '--git-dir=', '--work-tree=', '--namespace=', '--config-env=')):
+            continue
+        elif part in {'--no-pager', '--paginate', '-p', '-P', '--bare', '--literal-pathspecs',
+                      '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--no-optional-locks'}:
+            continue
+        elif part in {'--version', '-v', '--help', '-h', '--exec-path'}:
+            return True
+        else:
+            return not part.startswith('-') and part.lower() not in {
+                'fetch', 'fetch-pack', 'pull', 'push', 'clone', 'ls-remote', 'remote', 'submodule',
+                'send-pack', 'receive-pack', 'upload-pack', 'http-fetch', 'http-push',
+                'send-email', 'imap-send', 'svn', 'p4', 'credential', 'shell', 'update-server-info',
+            } and not part.lower().startswith(('remote-', 'credential-'))
+    return False
 
 
-def _native_loopback_http(url):
-    try:
-        parsed = _guard_urlsplit(url)
-        return (parsed.scheme == 'http' and parsed.hostname == '127.0.0.1'
-                and parsed.port is not None and parsed.port > 1023 and parsed.port != 3000
-                and parsed.netloc == f'127.0.0.1:{parsed.port}' and parsed.path in {'', '/'}
-                and not parsed.query and not parsed.fragment)
-    except ValueError:
-        return False
-
-
-def _native_marked_environment(run_root, kind, fixture_environment):
-    # Build from the isolated startup environment, never the child's override.
-    child = {key: value for key, value in _marked_child_startup_env.items()
-             if not key.upper().startswith('GIT_') and key.upper() != 'NODE_OPTIONS'}
-    # The refresh fixture intentionally owns its own roots inside --basetemp.
-    for key in ('FIREFLY_RUNTIME_ROOT', 'FIREFLY_PROJECTS_ROOT'):
-        candidate = os.environ.get(key, '')
-        if candidate and os.path.isabs(candidate) and _native_path_below(candidate, run_root):
-            child[key] = candidate
-    child.update(fixture_environment)
-    if kind == 'python':
-        # -S is the behavior under test, so retain only the runner's import
-        # paths and make the dependency check's redirected text deterministic.
-        child.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
-    if kind == 'git':
-        child.update(GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0',
-                     GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
-                     GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1')
+def _fullpytest_child_environment(environment, *, python=False, node=False, git=False):
+    # Preserve explicit fixture roots, encodings, and import paths. These
+    # defaults are isolated already; only guard-owned settings are mandatory.
+    child = dict(os.environ if environment is None else environment)
+    required = {name for name in _guard_environment_names
+                if name.startswith('FIREFLY_QUALITY_GATE_') and 'SELF_TEST' not in name}
+    required.add('FIREFLY_QUALITY_GATE_FULLPYTEST')
+    startup = _marked_child_startup_env
+    for name in required:
+        if name in startup and child.setdefault(name, startup[name]) != startup[name]:
+            _record('subprocess-executable', 'conflicting fullpytest guard environment')
+            raise PermissionError(f'fullpytest guard setting conflicts with child environment: {name}')
+    for name in ('ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'):
+        if name in startup:
+            child.setdefault(name, startup[name])
+    if 'FIREFLY_TEST_DISABLE_CLI_PROBES' in startup:
+        child.setdefault('FIREFLY_TEST_DISABLE_CLI_PROBES', startup['FIREFLY_TEST_DISABLE_CLI_PROBES'])
+    if python or git:
+        # Local Git hooks can invoke Python, too.
+        paths = child.get('PYTHONPATH', '').split(os.pathsep)
+        if paths[0] != _fullpytest_bootstrap:
+            child['PYTHONPATH'] = os.pathsep.join([_fullpytest_bootstrap, *filter(None, paths)])
+    if node and _mandatory_node_options:
+        node_options = child.get('NODE_OPTIONS', '')
+        if not node_options.startswith(_mandatory_node_options):
+            child['NODE_OPTIONS'] = ' '.join(filter(None, (_mandatory_node_options, node_options)))
+    if git:
+        child.setdefault('GIT_CONFIG_NOSYSTEM', '1')
+        child.setdefault('GIT_CONFIG_GLOBAL', os.devnull)
+        for name, value in {'GIT_ALLOW_PROTOCOL': '', 'GIT_NO_LAZY_FETCH': '1',
+                            'GIT_TERMINAL_PROMPT': '0'}.items():
+            if child.setdefault(name, value) != value:
+                _record('subprocess-executable', 'conflicting local Git guard environment')
+                raise PermissionError(f'local Git guard setting conflicts with child environment: {name}')
     return child
 
 
-def _native_marked_launch(normalized, basename, args, arguments, popen_args, options):
-    from threading import get_ident
-
-    state = _marked_child_state
-    if not state or state[0] != (os.getpid(), get_ident()):
-        return None
-    _, nodeid, declarations, tree, run_root = state
-    kind = None
-    if normalized in _python_paths and arguments[:1] == ('-S',):
-        kind = 'python'
-    elif normalized in _tool_paths and basename in {'git', 'git.exe'}:
-        kind = 'git'
-    elif os.name == 'nt' and basename in {'powershell.exe', 'cmd.exe'}:
+def _fullpytest_native_kind(normalized, basename):
+    if os.name == 'nt' and basename in {'powershell.exe', 'cmd.exe'}:
         system_root = _marked_child_startup_env.get('SystemRoot') or _marked_child_startup_env.get('SYSTEMROOT')
         if system_root and os.path.isabs(system_root):
             system = os.path.join(system_root, 'System32')
-            powershell = os.path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-            if normalized == _native_path(powershell):
-                kind = 'powershell'
-            elif normalized == _native_path(os.path.join(system, 'cmd.exe')):
-                kind = 'cmd'
-    if kind not in declarations:
+            if normalized == _native_path(os.path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe')):
+                return 'powershell'
+            if normalized == _native_path(os.path.join(system, 'cmd.exe')):
+                return 'cmd'
+    kind = basename.removesuffix('.exe')
+    if kind in {'sh', 'bash'}:
+        if os.name == 'nt':
+            for git_path in _tool_paths:
+                if os.path.basename(git_path) != 'git.exe':
+                    continue
+                directory = os.path.dirname(git_path)
+                root = os.path.dirname(directory)
+                if os.path.basename(root).startswith('mingw'):
+                    root = os.path.dirname(root)
+                if normalized == _native_path(os.path.join(root, 'usr', 'bin', basename)):
+                    return kind
+        elif normalized in {_native_path('/bin/' + kind), _native_path('/usr/bin/' + kind)}:
+            return kind
+    return None
+
+
+def _fullpytest_marked_child(kind, basename, arguments, options):
+    from threading import get_ident
+
+    state = _marked_child_state
+    if state and state[0] == (os.getpid(), get_ident()):
+        _, nodeid, declarations, _tree, run_root = state
+        if kind in declarations:
+            if kind in {'bash', 'sh'}:
+                # These marks only exercise the copied, short-circuiting Git hook.
+                cwd = options.get('cwd') or os.getcwd()
+                hook = _native_path(os.path.join(cwd, 'tools', 'hooks', 'pre-commit'))
+                child = options.get('env') or {}
+                if (len(arguments) != 1 or _native_path(arguments[0]) != hook
+                        or not hook.startswith(_native_path(run_root) + os.sep)
+                        or child.get('FIREFLY_SKIP_PRECOMMIT') != '1'):
+                    _record('subprocess-executable', basename)
+                    raise PermissionError('fullpytest denied shell outside its private hook fixture')
+            return nodeid, declarations[kind]
+    _record('subprocess-executable', basename)
+    raise PermissionError(f'fullpytest requires a function-level allow_child marker for {basename}')
+
+
+# A Git hook reaches the controller through native sh, not through worker Popen.
+# Recognize the exact controller at startup; the scope never crosses an exec.
+_fullpytest_tree = _marked_child_startup_env.get("FIREFLY_QUALITY_GATE_FULLPYTEST_TREE")
+_fullpytest_fast_temp = None
+_fast_step_state = None
+if _fullpytest_guard and _fullpytest_tree and sys.argv[1:2] == ["fast"]:
+    from pathlib import Path
+    from threading import local
+
+    if Path(sys.argv[0]).resolve() == Path(_fullpytest_tree, "tools", "quality_gate.py").resolve():
+        _fullpytest_fast_temp = Path(_fullpytest_bootstrap).parent / "temp"
+        _fast_step_state = local()
+
+
+def _fullpytest_fast_step(command, cwd, environment):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def activate():
+        if _fast_step_state is None or getattr(_fast_step_state, "launch", None) is not None:
+            raise RuntimeError("fast step launch scope unavailable")
+        _fast_step_state.launch = os.getpid(), command, cwd, environment
+        try:
+            yield
+        finally:
+            del _fast_step_state.launch
+
+    return activate()
+
+
+def _fullpytest_fast_environment(args, popen_args, options, normalized, basename):
+    launch = getattr(_fast_step_state, "launch", None)
+    if launch is None:
         return None
-
-    cwd = options.get('cwd') or os.getcwd()
-
-    def private_file(path):
-        return os.path.isabs(path) and _native_path_below(path, run_root) and os.path.isfile(path)
-
-    permitted = False
-    fixture_environment = {}
-    launch = [normalized, *arguments]
-    reason, operations = declarations[kind]
-    if kind == 'git':
-        permitted = (bool(arguments) and arguments[0] in operations
-                     and _native_path(cwd) == _native_path(tree) and _native_local_git(arguments))
-        # Repo-local config survives an isolated HOME; disable helpers that can
-        # run during otherwise read-only index/history operations.
-        launch[1:1] = ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false']
-    elif kind == 'python':
-        permitted = (len(arguments) == 2 and os.path.isabs(arguments[1])
-                     and _native_path(arguments[1]) == _native_path(os.path.join(tree, 'tools', 'check_dependencies.py'))
-                     and _native_path(cwd) == _native_path(tree))
-    elif kind == 'cmd':
-        permitted = (len(arguments) == 2 and arguments[0].lower() == '/c'
-                     and os.path.basename(arguments[1]).lower() == 'run.bat' and private_file(arguments[1])
-                     and _native_path(cwd) == _native_path(os.path.dirname(arguments[1]))
-                     and not any(char in arguments[1] for char in '%!&|^<>()"\r\n'))
-        launch[1:1] = ['/d', '/v:off']
-    elif kind == 'powershell' and '-File' in arguments:
-        split = arguments.index('-File')
-        if split + 1 < len(arguments):
-            script, params = arguments[split + 1], arguments[split + 2:]
-            wait_script = os.path.join(tree, 'tools', 'wait-for-local-server.ps1')
-            if (arguments[:split] == ('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass')
-                    and os.path.isabs(script) and _native_path(script) == _native_path(wait_script)):
-                permitted = (len(params) == 7 and params[0] == '-Uri'
-                             and params[2:6] == ('-TimeoutSec', '1', '-NoPopup', '-LogDir')
-                             and _native_loopback_http(params[1]) and os.path.isabs(params[-1])
-                             and _native_path_below(params[-1], run_root) and os.path.isdir(params[-1]))
-                launch.append('-NoBrowser')
-            elif (arguments[:split] == ('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass')
-                    and os.path.basename(script).lower() == 'refresh-cache.ps1' and private_file(script)):
-                permitted = (len(params) == 4 and params[::2] == ('-PythonPath', '-ServiceUrl')
-                             and os.path.isabs(params[1]) and _native_path(params[1]) in _python_paths
-                             and _native_loopback_http(params[3]))
-            elif (arguments[:split] == ('-NoProfile', '-ExecutionPolicy', 'Bypass')
-                    and os.path.basename(script).lower() == 'verify-tray.ps1' and private_file(script)):
-                requested = options.get('env') or {}
-                test_root = requested.get('TEST_ROOT', '')
-                test_script = requested.get('TEST_SCRIPT', '')
-                expected_script = os.path.join(tree, 'tools', 'firefly-desktop.ps1')
-                permitted = (not params and os.path.isabs(test_root) and os.path.isabs(test_script)
-                             and _native_path(cwd) == _native_path(test_root) == _native_path(os.path.dirname(script))
-                             and _native_path(test_script) == _native_path(expected_script))
-                fixture_environment = {'TEST_ROOT': test_root, 'TEST_SCRIPT': test_script}
-    if (not permitted or not isinstance(args, (list, tuple)) or popen_args
-            or options.get('shell') or options.get('executable') is not None):
-        _record('subprocess-executable', basename)
-        raise PermissionError(f'quality gate denied arguments for marked child: {basename}')
-    options['executable'] = normalized
-    options['env'] = _native_marked_environment(run_root, kind, fixture_environment)
-    return launch, nodeid, reason
+    pid, command, cwd, environment = launch
+    workspace = Path(cwd).resolve()
+    root = workspace.parent
+    guard = root / "guard"
+    is_python = normalized in _python_paths
+    is_node = normalized in _tool_paths and basename in {"node", "node.exe"}
+    paths = environment.get("PYTHONPATH", "").split(os.pathsep)
+    if (
+        _fullpytest_fast_temp is None or pid != os.getpid()
+        or args is not command or options.get("cwd") is not cwd or options.get("env") is not environment
+        or popen_args or options.get("shell") or options.get("executable") is not None
+        or not (is_python or is_node) or not os.path.isabs(args[0])
+        or (is_python and _fullpytest_python_requires_marker(tuple(map(_argument_text, args[1:]))))
+        or workspace.name != "workspace" or root.parent != _fullpytest_fast_temp.resolve()
+        or not root.name.startswith("firefly-quality-gate-run-")
+        or len(paths) != 2 or Path(paths[0]).resolve() != guard or Path(paths[1]).resolve() != workspace
+        or not (guard / "sitecustomize.py").is_file()
+        or "FIREFLY_QUALITY_GATE_FULLPYTEST" in environment
+        or any(Path(environment.get("FIREFLY_QUALITY_GATE_" + kind + "_EVENTS", "")).resolve().parent != root
+               for kind in ("GUARD", "CHILD", "RETRY"))
+    ):
+        _record("subprocess-executable", basename)
+        raise PermissionError("quality gate refused malformed fast step handoff")
+    if is_node:
+        node_guard = guard / "node-guard.cjs"
+        if not node_guard.is_file():
+            _record("subprocess-executable", basename)
+            raise PermissionError("quality gate refused fast Node step without a preload")
+        return {**environment, "NODE_OPTIONS": f'--require "{node_guard.as_posix()}"'}
+    return environment
 
 
 _real_popen = subprocess.Popen
@@ -764,6 +813,12 @@ class _GuardedPopen(_real_popen):
             shutil.which(executable) if executable and not os.path.isabs(executable)
             else executable
         )
+        if _fullpytest_fast_temp is not None and executable.lower() in {"git", "git.exe"}:
+            # Git for Windows puts libexec on the hook's PATH; use the vetted Git from worker startup.
+            resolved_executable = next(
+                (path for path in _tool_paths if os.path.basename(path).lower() in {"git", "git.exe"}),
+                resolved_executable,
+            )
         normalized = os.path.normcase(os.path.realpath(resolved_executable)) if resolved_executable else ""
         basename = os.path.basename(resolved_executable or executable).lower()
         command_arguments = tuple(_argument_text(argument) for argument in command[1:])
@@ -820,18 +875,47 @@ class _GuardedPopen(_real_popen):
         if normalized in _blocked_paths or basename in _blocked_names:
             _record("provider-executable", basename or executable)
             raise PermissionError(f"quality gate denied provider executable: {basename or executable}")
-        if _marked_child_state is not None:
-            # Popen's second extra positional argument overrides the executable
-            # even when argv[0] appears to be an ordinarily trusted binary.
-            if len(popen_args) > 1:
-                _record('subprocess-executable', basename)
-                raise PermissionError('quality gate requires keyword subprocess options in a marked test')
-            marked = _native_marked_launch(normalized, basename, args, command_arguments, popen_args, popen_kwargs)
-            if marked is not None:
-                launch, nodeid, reason = marked
-                super().__init__(launch, **popen_kwargs)
+        if _fullpytest_fast_temp is not None:
+            fast_environment = _fullpytest_fast_environment(args, popen_args, popen_kwargs, normalized, basename)
+            if fast_environment is not None:
+                popen_kwargs.update(env=fast_environment, executable=normalized)
+                super().__init__(args, **popen_kwargs)
                 _record_child(self.pid, normalized)
-                _record('pytest-marked-child', basename, executable=basename, nodeid=nodeid, reason=reason)
+                return
+        if _fullpytest_guard:
+            # Pin the executable that was actually classified, not a second PATH lookup
+            # in a fixture's child cwd. Native shells must be explicit marked binaries.
+            if len(popen_args) > 1 or popen_kwargs.get('shell') or not isinstance(args, (list, tuple)):
+                _record('subprocess-executable', basename)
+                raise PermissionError(f'fullpytest requires structured subprocess arguments: {basename}')
+            python = normalized in _python_paths
+            node = normalized in _tool_paths and basename in {'node', 'node.exe'}
+            git = normalized in _tool_paths and basename in {'git', 'git.exe'}
+            marked = None
+            kind = None
+            if python and _fullpytest_python_requires_marker(command_arguments):
+                kind = 'python'
+                marked = _fullpytest_marked_child(kind, basename, command_arguments, popen_kwargs)
+            elif git and not _fullpytest_local_git(command_arguments):
+                _record('subprocess-executable', basename)
+                raise PermissionError('fullpytest denied nonlocal Git operation')
+            elif not (python or node or git or normalized in _allowed_paths):
+                kind = _fullpytest_native_kind(normalized, basename)
+                marked = _fullpytest_marked_child(kind, basename, command_arguments, popen_kwargs)
+            if normalized not in _browser_paths:
+                popen_kwargs['executable'] = resolved_executable
+                popen_kwargs['env'] = _fullpytest_child_environment(
+                    popen_kwargs.get('env'), python=python or marked is not None, node=node, git=git)
+                launch = [resolved_executable, *args[1:]]
+                if git:
+                    launch[1:1] = ['--no-pager']
+                elif kind == 'cmd' and (not command_arguments or command_arguments[0].lower() != '/d'):
+                    launch.insert(1, '/d')
+                super().__init__(launch, *popen_args, **popen_kwargs)
+                _record_child(self.pid, normalized)
+                if marked:
+                    nodeid, reason = marked
+                    _record('pytest-marked-child', basename, executable=basename, nodeid=nodeid, reason=reason)
                 return
         if popen_kwargs.get("shell") or normalized not in _allowed_paths:
             _record("subprocess-executable", basename or executable)
@@ -949,7 +1033,11 @@ class _GuardedPopen(_real_popen):
             )
             command[1:1] = [flag for flag in required_flags if flag not in command]
             args = command
-        popen_kwargs["env"] = _guarded_child_environment(popen_kwargs.get("env"))
+        if _fullpytest_guard:
+            popen_kwargs['executable'] = resolved_executable
+            popen_kwargs['env'] = _fullpytest_child_environment(popen_kwargs.get('env'))
+        else:
+            popen_kwargs["env"] = _guarded_child_environment(popen_kwargs.get("env"))
         if normalized in _tool_paths and basename in {"node", "node.exe"}:
             node_options = _mandatory_node_options
             if node_options:
@@ -983,20 +1071,21 @@ NODE_GUARD_SOURCE = r'''
 const fs = require('node:fs');
 const eventFile = process.env.FIREFLY_QUALITY_GATE_GUARD_EVENTS || '';
 const privateTestEvents = process.env.FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS === '1';
-function record(kind, target) {
-  if (!eventFile) return;
-  // #232：和 Python 钩子一样带 pid/ppid/可执行路径。少了这三个，node 触发的
-  // 边界事件在证据里归属不到发起进程（kind=network 又不在只记不判红的
-  // 噪声清单里），会被归成 unattributed 直接 S0，而读证据的人不知道是谁。
+function appendEvent(file, event) {
+  if (!file) return;
   try {
-    fs.appendFileSync(eventFile, JSON.stringify({
-      kind,
-      target: privateTestEvents && target && target !== 'egress-attribution-probe.invalid' ? '<redacted>' : String(target),
-      pid: process.pid,
-      ppid: process.ppid,
-      exe: privateTestEvents ? '<redacted>' : process.execPath,
-    }) + '\n', {encoding: 'utf8', mode: 0o600});
+    fs.appendFileSync(file, JSON.stringify(event) + '\n', {encoding: 'utf8', mode: 0o600});
   } catch (_) {}
+}
+function record(kind, target) {
+  // #232: process identity is needed to attribute the blocked attempt.
+  appendEvent(eventFile, {
+    kind,
+    target: privateTestEvents && target && target !== 'egress-attribution-probe.invalid' ? '<redacted>' : String(target),
+    pid: process.pid,
+    ppid: process.ppid,
+    exe: privateTestEvents ? '<redacted>' : process.execPath,
+  });
 }
 function endpoint(prefix, value) {
   // 只知道「node 调过 net.connect」对不了账：得留下它想连哪里。
@@ -1016,11 +1105,114 @@ function denied(kind, target) {
   throw error;
 }
 const childProcess = require('node:child_process');
+const spawnSync = childProcess.spawnSync;
+function denyChild(name) {
+  return denied('subprocess-executable', `node:${name}:pid=${process.pid}:ppid=${process.ppid}`);
+}
 for (const name of ['exec', 'execFile', 'execFileSync', 'execSync', 'fork', 'spawn', 'spawnSync']) {
-  childProcess[name] = (..._args) => denied(
-    'subprocess-executable',
-    `node:${name}:pid=${process.pid}:ppid=${process.ppid}`,
-  );
+  childProcess[name] = () => denyChild(name);
+}
+if (process.env.FIREFLY_QUALITY_GATE_FULLPYTEST === '1') {
+  const path = require('node:path');
+  const windows = process.platform === 'win32';
+  const interpreter = process.env.FIREFLY_QUALITY_GATE_FULLPYTEST_PYTHON || '';
+  const childEventFile = process.env.FIREFLY_QUALITY_GATE_CHILD_EVENTS || '';
+  const allowedOptions = new Set([
+    'cwd', 'encoding', 'env', 'input', 'killSignal', 'maxBuffer', 'shell', 'stdio',
+    'timeout', 'windowsHide', 'windowsVerbatimArguments',
+  ]);
+  const proxyNames = ['ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
+  const mandatory = new Set([...proxyNames, 'NODE_USE_ENV_PROXY']);
+  if (!windows) {
+    for (const name of proxyNames) mandatory.add(name.toLowerCase());
+  }
+  // These overrides can substitute the interpreter's libraries or enable the fast gate's self-test exception.
+  const blockedEnvironment = [
+    'PYTHONHOME', 'PYTHONPLATLIBDIR', 'FIREFLY_QUALITY_GATE_SELF_TEST', 'FIREFLY_QUALITY_GATE_SELF_TEST_SCRIPT',
+  ];
+  function envKey(name) {
+    return windows ? name.toUpperCase() : name;
+  }
+  const startup = Object.fromEntries(Object.entries(process.env).map(([name, value]) => [envKey(name), value]));
+  for (const name of Object.keys(startup)) {
+    if (name.startsWith('FIREFLY_QUALITY_GATE_') && !name.includes('SELF_TEST')) mandatory.add(name);
+  }
+  function childEnvironment(provided) {
+    const env = Object.create(null);
+    // On Windows Node selects the first of case-equivalent keys in sorted order.
+    for (const name of Object.keys(provided).sort()) {
+      const key = envKey(name);
+      if (/[=\0]/.test(key)) denyChild('spawnSync');
+      if (!(key in env)) env[key] = provided[name];
+    }
+    for (const key of blockedEnvironment) {
+      if (env[key]) denyChild('spawnSync');
+      delete env[key];
+    }
+    for (const key of mandatory) {
+      if (key in env && env[key] !== startup[key]) denyChild('spawnSync');
+      if (Object.hasOwn(startup, key)) env[key] = startup[key];
+    }
+    for (const key of [
+      'FIREFLY_RUNTIME_ROOT', 'FIREFLY_PROJECTS_ROOT', 'FIREFLY_QUALITY_GATE',
+      'FIREFLY_TEST_MODE', 'FIREFLY_TEST_DISABLE_CLI_PROBES', 'PYTHONPYCACHEPREFIX',
+      'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR', 'SYSTEMROOT', 'WINDIR',
+    ]) {
+      if (!(key in env) && Object.hasOwn(startup, key)) env[key] = startup[key];
+    }
+    // The Node preload and sitecustomize are colocated: never take the bootstrap from child input.
+    const pythonPath = String(env.PYTHONPATH ?? '');
+    if (pythonPath.split(path.delimiter, 1)[0] !== __dirname) {
+      env.PYTHONPATH = pythonPath ? `${__dirname}${path.delimiter}${pythonPath}` : __dirname;
+    }
+    return env;
+  }
+  function skipsPythonBootstrap(args) {
+    // -c, -m, and the script operand end interpreter option parsing; -W/-X take operands.
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--' || arg === '-' || !arg.startsWith('-')) break;
+      if (arg === '--check-hash-based-pycs') {
+        i++;
+        continue;
+      }
+      if (arg.startsWith('--')) continue;
+      for (let j = 1; j < arg.length; j++) {
+        const flag = arg[j];
+        if ('SEI'.includes(flag)) return true;
+        if ('cm'.includes(flag)) return false;
+        if ('WX'.includes(flag)) {
+          if (j === arg.length - 1) i++;
+          break;
+        }
+      }
+    }
+    return false;
+  }
+  childProcess.spawnSync = (command, args, options) => {
+    // The fixture's bare `python` means the worker interpreter, never a PATH lookup.
+    if (!path.isAbsolute(interpreter) || !(command === interpreter || command === 'python'
+        || (windows && command === 'python.exe')) || !Array.isArray(args)
+        || (options != null && (typeof options !== 'object' || Array.isArray(options)))) {
+      return denyChild('spawnSync');
+    }
+    const argv = [...args];
+    const opts = {...options};
+    if (argv.some(arg => typeof arg !== 'string' || arg.includes('\0')) || skipsPythonBootstrap(argv)
+        || Object.keys(opts).some(key => !allowedOptions.has(key)) || opts.shell || opts.windowsVerbatimArguments
+        || (opts.env != null && (typeof opts.env !== 'object' || Array.isArray(opts.env)))) {
+      return denyChild('spawnSync');
+    }
+    const env = childEnvironment(opts.env ?? process.env);
+    const executable = childEventFile ? fs.realpathSync(interpreter) : interpreter;
+    const result = spawnSync(interpreter, argv, {...opts, env});
+    if (childEventFile && result.pid > 0) {
+      const identity = privateTestEvents ? 'sha256:' + require('node:crypto').createHash('sha256')
+        .update(path.basename(executable).toLowerCase()).digest('hex') : executable;
+      appendEvent(childEventFile, {pid: result.pid, target: identity});
+    }
+    return result;
+  };
 }
 const net = require('node:net');
 net.connect = (...args) => denied('network', endpoint('node:net.connect', args[0]));
@@ -1424,6 +1616,12 @@ def isolated_environment(
         for name in PROVIDER_EXECUTABLE_ENV_NAMES
         if (value := os.environ.get(name, "").strip())
     ]
+    site = sys.modules.get("sitecustomize")
+    nested_fast = getattr(site, "_fullpytest_fast_temp", None) is not None
+    browser_userprofile = os.environ.get("USERPROFILE", "")
+    if nested_fast:
+        blocked_executables.extend(sorted(site._blocked_paths))
+        browser_userprofile = site._marked_child_startup_env.get("FIREFLY_QUALITY_GATE_BROWSER_USERPROFILE", "")
     environment = {
         key: value for key, value in os.environ.items() if key.upper() in PASSTHROUGH_ENV_NAMES
     }
@@ -1445,7 +1643,7 @@ def isolated_environment(
         textwrap.dedent(NODE_GUARD_SOURCE).lstrip(),
         encoding="utf-8",
     )
-    node_options = f"--require={node_guard}"
+    node_options = f'--require "{node_guard.as_posix()}"' if nested_fast else f"--require={node_guard}"
     tool_executables = trusted_tool_executable_paths()
     environment.update(
         {
@@ -1469,7 +1667,7 @@ def isolated_environment(
             # Chrome 151 rejects remote debugging when USERPROFILE is synthetic,
             # even with an explicit temporary user-data-dir. Only the browser
             # subprocess receives this host identity; all writable roots stay temporary.
-            "FIREFLY_QUALITY_GATE_BROWSER_USERPROFILE": os.environ.get("USERPROFILE", ""),
+            "FIREFLY_QUALITY_GATE_BROWSER_USERPROFILE": browser_userprofile,
             "FIREFLY_QUALITY_GATE_CHILD_EVENTS": str(child_events),
             "FIREFLY_QUALITY_GATE_GUARD_EVENTS": str(guard_events),
             "FIREFLY_QUALITY_GATE_NODE_OPTIONS": node_options,
@@ -1771,6 +1969,28 @@ def process_matches_recorded_target(pid: int, target: str) -> bool:
             return target_name == 'sha256:' + hashlib.sha256(name.encode('utf-8')).hexdigest()
         return name == target_name
     if os.name == "nt":
+        if getattr(sys.modules.get("sitecustomize"), "_fullpytest_fast_temp", None) is not None:
+            # The nested gate needs only one child's identity, not a native tasklist launch.
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32")
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            open_process.restype = wintypes.HANDLE
+            handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (wintypes.HANDLE,)
+            try:
+                query_image = kernel32.QueryFullProcessImageNameW
+                query_image.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+                image = ctypes.create_unicode_buffer(32768)
+                length = wintypes.DWORD(len(image))
+                return bool(query_image(handle, 0, image, ctypes.byref(length))) and matches(image.value)
+            finally:
+                close_handle(handle)
         system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
         tasklist = system_root / "System32" / "tasklist.exe"
         try:
@@ -2102,18 +2322,22 @@ def _spawn_step(
     command: list[str], repo_root: Path, environment: dict[str, str]
 ) -> subprocess.Popen:
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    return process_job().spawn(
-        command,
-        cwd=repo_root,
-        env=environment,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-        start_new_session=os.name != "nt",
-    )
+    site = sys.modules.get("sitecustomize")
+    nested_fast = getattr(site, "_fullpytest_fast_temp", None) is not None
+    # The controller stays guarded; only a dispatched step uses the freshly generated fast guard.
+    with site._fullpytest_fast_step(command, repo_root, environment) if nested_fast else nullcontext():
+        return process_job().spawn(
+            command,
+            cwd=repo_root,
+            env=environment,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+            start_new_session=os.name != "nt",
+        )
 
 
 def _step_output_text(output: str | bytes, *, partial: bool) -> str:
@@ -2570,13 +2794,17 @@ def main(argv: list[str] | None = None) -> int:
 
     # ``ignore_cleanup_errors``：刚杀掉的步骤进程可能还钉着 workspace 目录几百毫秒，
     # 删不掉不能让整个门炸掉（#361）。
+    nested_temp = getattr(sys.modules.get("sitecustomize"), "_fullpytest_fast_temp", None)
     with tempfile.TemporaryDirectory(
-        prefix="firefly-quality-gate-run-", ignore_cleanup_errors=True
+        prefix="firefly-quality-gate-run-", dir=nested_temp, ignore_cleanup_errors=True
     ) as temporary:
         run_root = Path(temporary)
         workspace_root = run_root / "workspace"
-        # #361：开跑先清上轮孤儿，并从首个子进程起纳入作业；实际挂载状态在收尾时读取。
-        process_lifecycle = dict(reap_leftover_runs(run_root.name))
+        # #361: A nested fixture owns this job, not the host's previous runs.
+        process_lifecycle = (
+            {"scanned": 0, "reaped": [], "note": "nested fast does not sweep unrelated host processes"}
+            if nested_temp is not None else dict(reap_leftover_runs(run_root.name))
+        )
         try:
             workspace_info["copied_files"] = create_execution_workspace(repo_root, workspace_root)
         except RuntimeError as error:

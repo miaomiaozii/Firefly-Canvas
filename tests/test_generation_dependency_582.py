@@ -2,6 +2,8 @@
 import subprocess
 import sys
 
+import pytest
+
 
 PROBE_582 = r'''
 import sys
@@ -44,6 +46,7 @@ assert 'fastapi' not in sys.modules
 '''
 
 
+@pytest.mark.allow_child('python', reason='Run the -I import probe for pure model routing using injected offline model data')
 def test_standalone_router_accepts_injected_bounded_model_specs_582():
     from pathlib import Path
 

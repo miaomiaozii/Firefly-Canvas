@@ -168,10 +168,9 @@ def _fullpytest_native_policy(pytest, scope, tree: Path, run_root: Path):
         declarations = {}
 
         def pytest_configure(self, config):
-            config.addinivalue_line('markers', 'allow_child(executable, reason, commands): reviewed native child')
+            config.addinivalue_line('markers', 'allow_child(executable, reason): reviewed native child')
 
         def pytest_collection_finish(self, session):
-            git_commands = {'ls-files', 'check-ignore', 'log', 'rev-parse', 'ls-tree', 'cat-file'}
             for item in session.items:
                 allowed = {}
                 for owner, marker in item.iter_markers_with_node('allow_child'):
@@ -181,19 +180,12 @@ def _fullpytest_native_policy(pytest, scope, tree: Path, run_root: Path):
                     if owner is not item or len(marker.args) != 1:
                         raise invalid()
                     name = marker.args[0]
-                    if type(name) is not str or name not in {'cmd', 'git', 'powershell', 'python'} or name in allowed:
-                        raise invalid()
-                    keys = {'reason', 'commands'} if name == 'git' else {'reason'}
                     reason = marker.kwargs.get('reason')
-                    commands = marker.kwargs.get('commands', ())
-                    if (marker.kwargs.keys() != keys or type(reason) is not str or not reason.strip()
+                    if (type(name) is not str or name not in {'bash', 'cmd', 'powershell', 'python', 'sh'} or name in allowed
+                            or marker.kwargs.keys() != {'reason'} or type(reason) is not str or not reason.strip()
                             or len(reason) > 300 or not reason.isprintable()):
                         raise invalid()
-                    if name == 'git' and (type(commands) is not tuple or not commands or any(
-                        type(command) is not str or command not in git_commands for command in commands
-                    ) or len(set(commands)) != len(commands)):
-                        raise invalid()
-                    allowed[name] = reason.strip(), commands
+                    allowed[name] = reason.strip()
                 if allowed:
                     self.declarations[item.nodeid] = allowed
 
@@ -221,6 +213,9 @@ def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
     ):
         print('fullpytest: quality-gate sitecustomize did not start', file=sys.stderr)
         return 2
+    # Match `python -m pytest` in the target without exporting its source
+    # path to subprocesses that run in a different, test-owned checkout.
+    sys.path.insert(0, str(Path.cwd()))
     import pytest
 
     evidence = PytestEvidence(receipt.with_name('failures.jsonl'))
@@ -260,8 +255,12 @@ def run_workers(
             for name, targets in groups.items():
                 root = scratch / name
                 env = gate.isolated_environment(root, tree, proxy_url)
-                env.pop('PYTHONUTF8', None)
-                env.update(PYTHONDONTWRITEBYTECODE='1', FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS='1')
+                env['PYTHONPATH'] = str(root / 'guard')
+                env.update(PYTHONDONTWRITEBYTECODE='1', FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS='1',
+                           FIREFLY_QUALITY_GATE_FULLPYTEST='1',
+                           FIREFLY_QUALITY_GATE_FULLPYTEST_TREE=str(tree),
+                           FIREFLY_QUALITY_GATE_FULLPYTEST_PYTHON=sys.executable,
+                           FIREFLY_QUALITY_GATE_NODE_OPTIONS=f'--require "{(root / "guard" / "node-guard.cjs").as_posix()}"')
                 options = ['--tb=short'] if rerun else ['--tb=line', '--durations=0', '--durations-min=0.5']
                 command = [sys.executable, '-B', str(Path(__file__).resolve()), '__worker',
                            str(root / 'receipt.json'), *PYTEST, *options, f'--basetemp={root / "pytest"}', *targets]
@@ -382,7 +381,7 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
     bins, planned = pack(files, min(args.shards, len(files)), known)
     groups = {f'{label}-s{index}': group for index, group in enumerate(bins)}
     rerun = None
-    with tempfile.TemporaryDirectory(prefix='fullpytest-', ignore_cleanup_errors=True) as temporary:
+    with tempfile.TemporaryDirectory(prefix='work-', dir=output, ignore_cleanup_errors=True) as temporary:
         scratch = Path(temporary).resolve()
         proxy_events = scratch / 'proxy-events.jsonl'
         with gate.BrowserDenyProxy(proxy_events) as proxy:

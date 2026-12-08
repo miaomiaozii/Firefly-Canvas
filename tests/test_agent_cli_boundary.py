@@ -55,15 +55,17 @@ AGENT_TEST_MODULES = (
     "tests.test_agent_node_settings",
 )
 
-# The guard is loaded by exec'ing a generated file before unittest starts, so the
-# test run does not depend on PYTHONPATH (the gate rewrites PYTHONPATH for every
-# child process, which would otherwise replace our own guard copy).
-BOOTSTRAP = (
-    "import runpy, sys;"
-    "exec(open(sys.argv[1], encoding='utf-8').read(), {'__name__': '__main__'});"
-    "sys.argv = ['unittest'] + sys.argv[2:];"
-    "runpy.run_module('unittest', run_name='__main__')"
-)
+BOOTSTRAP = """
+import os, runpy, sys
+from unittest.mock import patch
+
+# This probe uses the strict fast guard inside the full runner's startup guard.
+# Scope its setup so the outer guard keeps its own proxy and event sinks.
+with patch.dict(os.environ, {'FIREFLY_QUALITY_GATE_FULLPYTEST': '0'}):
+    runpy.run_path(sys.argv[1])
+sys.argv = ['unittest'] + sys.argv[2:]
+runpy.run_module('unittest', run_name='__main__')
+"""
 
 
 class TestPiCliIsNeverResolvedFromPath(unittest.TestCase):

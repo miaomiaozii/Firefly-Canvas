@@ -213,6 +213,7 @@ def _assert_live_624_saved(origin, outcome):
     assert not Path(_live_624_prepared(origin.root)['receipt']).exists()
 
 
+@pytest.mark.allow_child('python', reason='Run the -I download worker with its own audit hook and temporary loopback origin')
 def test_immutable_resumes_at_every_real_body_stall(tmp_path, live_624_images):
     with _live_624_origin(tmp_path, 'immutable', live_624_images) as origin:
         outcome = _run_live_624_worker(origin)
@@ -227,6 +228,7 @@ def test_immutable_resumes_at_every_real_body_stall(tmp_path, live_624_images):
         _assert_live_624_saved(origin, outcome)
 
 
+@pytest.mark.allow_child('python', reason='Run the -I download worker with its own audit hook against a temporary loopback body stall')
 def test_immutable_uses_disk_offset_after_real_httpx_body_timeout(tmp_path, live_624_images):
     with _live_624_origin(tmp_path, 'outer-timeout', live_624_images) as origin:
         outcome = _run_live_624_worker(origin, 'outer-timeout')
@@ -236,6 +238,7 @@ def test_immutable_uses_disk_offset_after_real_httpx_body_timeout(tmp_path, live
         _assert_live_624_saved(origin, outcome)
 
 
+@pytest.mark.allow_child('python', reason='Run the -I download worker with its own audit hook against a temporary loopback mutable origin')
 def test_same_stalls_without_immutable_never_resume(tmp_path, live_624_images):
     with _live_624_origin(tmp_path, 'mutable', live_624_images) as origin:
         outcome = _run_live_624_worker(origin)
@@ -251,6 +254,7 @@ def test_same_stalls_without_immutable_never_resume(tmp_path, live_624_images):
     ('changed-total', [None, SEGMENT, None], [200, 206, 200]),
     ('full-replacement', [None, SEGMENT], [200, 200]),
 ])
+@pytest.mark.allow_child('python', reason='Run the -I download worker with its own audit hook against temporary loopback range responses')
 def test_unusable_range_never_appends_another_representation(tmp_path, live_624_images, case, offsets, statuses):
     with _live_624_origin(tmp_path, case, live_624_images) as origin:
         outcome = _run_live_624_worker(origin)
@@ -261,6 +265,7 @@ def test_unusable_range_never_appends_another_representation(tmp_path, live_624_
         _assert_live_624_saved(origin, outcome)
 
 
+@pytest.mark.allow_child('python', reason='Run and restart the -I download worker with its own audit hook, temporary disk state and a loopback origin')
 def test_force_kill_reopens_receipt_and_resumes_from_disk_size(tmp_path, live_624_images):
     with _live_624_origin(tmp_path, 'crash', live_624_images) as origin:
         with _live_624_worker(tmp_path, origin, 'interrupt') as (process, log):

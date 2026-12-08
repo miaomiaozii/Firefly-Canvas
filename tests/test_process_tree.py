@@ -68,6 +68,7 @@ class FullPytestNativeChildTests(unittest.TestCase):
             probe.write_text(textwrap.dedent('''\
                 import os
                 from pathlib import Path
+                import socket
                 import subprocess
                 import sys
                 from concurrent.futures import ThreadPoolExecutor
@@ -77,65 +78,53 @@ class FullPytestNativeChildTests(unittest.TestCase):
                 import sitecustomize as guard
 
                 ROOT = Path.cwd()
-                GIT = ['git', 'ls-files']
-                PYTHON = [sys.executable, '-S', str(ROOT / 'tools/check_dependencies.py')]
+                GIT = ['git', 'ls-files', 'pytest.ini']
+                PYTHON = [sys.executable, '-S', '-c', 'print(21)']
 
                 def denied(command, *args, **options):
                     with mock.patch.object(guard._real_popen, '__init__', side_effect=AssertionError('unexpected spawn')):
                         with pytest.raises(PermissionError):
                             subprocess.Popen(command, *args, cwd=ROOT, **options)
 
-                def approved_git():
-                    def capture(process, argv, **options):
-                        assert Path(argv[0]).is_absolute()
-                        assert argv[0] == options['executable']
-                        assert argv[-1:] == ['ls-files']
-                        env = options['env']
-                        assert env['HTTP_PROXY'] == os.environ['HTTP_PROXY']
-                        assert env['HOME'] == os.environ['HOME']
-                        assert env['FIREFLY_RUNTIME_ROOT'] == os.environ['FIREFLY_RUNTIME_ROOT']
-                        assert env['GIT_ALLOW_PROTOCOL'] == ''
-                        assert env['GIT_NO_LAZY_FETCH'] == '1'
-                        assert 'GIT_DIR' not in env
-                        assert 'FIREFLY_QUALITY_GATE_ALLOW_CHILD' not in env
-                        process.pid = os.getpid()
-
-                    with mock.patch.object(guard._real_popen, '__init__', autospec=True, side_effect=capture):
-                        subprocess.Popen(GIT, cwd=ROOT, env={
-                            'HTTP_PROXY': '', 'HOME': 'untrusted', 'FIREFLY_RUNTIME_ROOT': 'untrusted',
-                            'GIT_DIR': 'untrusted', 'FIREFLY_QUALITY_GATE_ALLOW_CHILD': 'git',
-                        })
-
                 @pytest.fixture
                 def marked_fixture():
-                    approved_git()
+                    assert subprocess.check_output(PYTHON, cwd=ROOT).strip() == b'21'
                     yield
-                    approved_git()
+                    assert subprocess.check_output(PYTHON, cwd=ROOT).strip() == b'21'
 
-                @pytest.mark.allow_child('git', reason='native policy regression check', commands=('ls-files',))
+                @pytest.mark.allow_child('python', reason='native policy regression check')
                 def test_marked(marked_fixture):
-                    approved_git()
-                    denied(PYTHON)
+                    assert subprocess.check_output(PYTHON, cwd=ROOT).strip() == b'21'
+                    assert subprocess.check_output(GIT, cwd=ROOT).strip() == b'pytest.ini'
                     denied(['git', 'ls-remote'])
-                    denied(['git', '-c', 'alias.ls-files=status', 'ls-files'])
-                    denied(['git', 'ls-files', '--recurse-submodules'])
-                    denied(['git', 'rev-parse', 'HEAD'])
-                    denied(GIT, executable=guard.shutil.which('git'))
+                    denied(['git', '-C', str(ROOT), 'fetch'])
+                    denied(['git', 'submodule', 'update'])
+                    denied(['codex', '--version'])
                     denied(GIT, shell=True)
                     denied([sys.executable, '-c', 'pass'], -1, guard.shutil.which('git'))
                     with ThreadPoolExecutor(max_workers=1) as pool:
-                        pool.submit(denied, GIT).result()
+                        pool.submit(denied, PYTHON).result()
 
-                def test_next_unmarked(monkeypatch):
-                    monkeypatch.setenv('FIREFLY_QUALITY_GATE_ALLOW_CHILD', 'git')
-                    monkeypatch.setenv('PYTEST_CURRENT_TEST', 'test_marked')
-                    denied(GIT)
+                def test_next_unmarked():
+                    denied(PYTHON)
+                    denied([sys.executable, '-I', '-c', 'pass'])
+
+                def test_python_preserves_explicit_roots_and_uses_egress_guard(tmp_path):
+                    isolated = tmp_path / 'fixture-runtime'
+                    child = {**os.environ, 'FIREFLY_RUNTIME_ROOT': str(isolated), 'PYTHONPATH': str(tmp_path)}
+                    code = ('import os, sitecustomize; assert os.environ["FIREFLY_RUNTIME_ROOT"] == '
+                            + repr(str(isolated)) + '; assert os.environ["PYTHONPATH"].endswith(' + repr(str(tmp_path))
+                            + '); print("owner-root")')
+                    assert subprocess.check_output([sys.executable, '-s', '-c', code, '-SEI'],
+                                                   cwd=ROOT, env=child).strip() == b'owner-root'
+                    with pytest.raises(PermissionError):
+                        socket.getaddrinfo('198.51.100.7', 443)
                 '''), encoding='utf-8')
             invalid = root / 'test_native_policy_invalid.py'
             invalid.write_text(textwrap.dedent('''\
                 import pytest
 
-                pytestmark = pytest.mark.allow_child('git', reason='must be per test', commands=('ls-files',))
+                pytestmark = pytest.mark.allow_child('python', reason='must be per test')
 
                 def test_inherited():
                     raise AssertionError('invalid declaration must stop execution')
@@ -147,10 +136,12 @@ class FullPytestNativeChildTests(unittest.TestCase):
             invalid_result = fullpytest_par.worker_result('invalid', root, root / 'scratch', executions['invalid'])
             self.assertEqual(probe_result['rc'], 0, (root / 'probe.log').read_text(encoding='utf-8'))
             self.assertIsNone(probe_result['incomplete'])
-            self.assertEqual(probe_result['blocking_guard_events'], {'subprocess-executable': 10})
+            self.assertEqual(probe_result['blocking_guard_events'], {
+                'subprocess-executable': 8, 'provider-executable': 1, 'network': 1,
+            })
             marked = probe_result['marked_children']
             self.assertEqual(len(marked), 3)  # Setup, call and teardown, never the next item.
-            self.assertTrue(all(event['executable'] in {'git', 'git.exe'} and event['nodeid'].endswith('::test_marked')
+            self.assertTrue(all(event['executable'] in {'python', 'python.exe'} and event['nodeid'].endswith('::test_marked')
                                 and event['reason'] == 'native policy regression check' for event in marked))
             self.assertEqual(invalid_result['rc'], 4)
             self.assertIsNotNone(invalid_result['incomplete'])

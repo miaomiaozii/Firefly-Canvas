@@ -106,6 +106,7 @@ def test_refresh_changes_next_html_response_without_restarting_or_writing_html(i
     assert external_cache.read_bytes() == data_cache.read_bytes() == b"sentinel"
 
 
+@pytest.mark.allow_child('powershell', reason='Run the copied refresh launcher with a private stamp failure and an owned loopback server')
 def test_marker_failure_is_nonzero_with_no_success(isolated_refresh):
     repo, runtime, _, service = isolated_refresh
     (runtime / "tmp").mkdir(parents=True)
@@ -139,6 +140,7 @@ def test_bytecode_failure_is_reported_without_losing_other_failures(isolated_ref
 
 
 @pytest.mark.parametrize("legacy", ["absent", "unversioned", "stale", "other-checkout"])
+@pytest.mark.allow_child('powershell', reason='Run the copied refresh launcher against owned loopback responses with missing or stale backend identity')
 def test_backend_requires_manual_restart_without_false_success(isolated_refresh, legacy):
     repo, runtime, _, service = isolated_refresh
     if legacy == "absent":
@@ -163,6 +165,7 @@ def test_backend_requires_manual_restart_without_false_success(isolated_refresh,
 
 
 @pytest.mark.parametrize("status,payload", [(503, {}), (200, []), (200, {"backend": {"schema": 1}})])
+@pytest.mark.allow_child('powershell', reason='Run the copied refresh launcher against owned loopback error or malformed responses')
 def test_unknown_backend_check_is_nonzero_not_proven_mismatch(isolated_refresh, status, payload):
     repo, _, _, service = isolated_refresh
     service.update(status=status, payload=payload)
@@ -223,6 +226,8 @@ def test_source_read_error_is_unverified_and_preserves_other_failures(isolated_r
     assert "后端已更新，需要重启服务" not in stdout
 
 
+@pytest.mark.allow_child('cmd', reason='Create an NTFS junction entirely inside the temporary refresh fixture')
+@pytest.mark.allow_child('powershell', reason='Run the copied refresh launcher on the temporary junction fixture and its owned loopback server')
 def test_refresh_never_follows_junction_or_embedded_project_root(isolated_refresh, monkeypatch):
     repo, _, projects, service = isolated_refresh
     external = projects / "__pycache__/valuable.pyc"

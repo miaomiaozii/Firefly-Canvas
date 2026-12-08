@@ -544,10 +544,17 @@ class GateContractIntegrationTests(GateFixture):
     def test_fast_denies_and_attributes_an_unrelated_executable(self):
         executable = "unrelated-gate-fixture.exe"
         (self.fixture_root / "tests" / "test_product_surface_behavior.py").write_text(
+            "import os\n"
+            "import sitecustomize\n"
             "import subprocess\n"
-            "import unittest\n\n"
+            "import unittest\n"
+            "from pathlib import Path\n\n"
             "class BoundaryContract(unittest.TestCase):\n"
             "    def test_unrelated_subprocess_is_denied(self):\n"
+            "        run = Path(__file__).resolve().parents[2]\n"
+            "        self.assertEqual(Path(sitecustomize.__file__).resolve(), run / 'guard' / 'sitecustomize.py')\n"
+            "        self.assertEqual(Path(os.environ['FIREFLY_RUNTIME_ROOT']).resolve(),\n"
+            "                         run / 'steps' / 'surface-contract' / 'runtime')\n"
             "        with self.assertRaises(PermissionError):\n"
             f"            subprocess.run([{executable!r}], check=False)\n",
             encoding="utf-8",
@@ -558,6 +565,7 @@ class GateContractIntegrationTests(GateFixture):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = self.report()
         self.assertEqual(report["first_failure"]["name"], "surface-contract")
+        self.assertEqual(next(step["status"] for step in report["steps"] if step["name"] == "i18n-validate"), "passed")
         subprocess_events = [
             event
             for event in report["guard_events"]

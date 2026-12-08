@@ -294,8 +294,9 @@ def test_browser_runner_journey(case, tmp_path):
                 dead_proxy = f"http://127.0.0.1:{proxy_port}"
             env = _private_child_environment(tmp_path, dead_proxy, inherited_guard)
             with ProcessJob() as job, stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+                # Resolve the checkout from cwd; the full runner exports only its guard in PYTHONPATH.
                 process = job.spawn(
-                    [sys.executable, "-B", str(Path(__file__).resolve()), case, str(tmp_path)],
+                    [sys.executable, "-B", "-m", "tests.test_browser_runner_journeys", case, str(tmp_path)],
                     cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
                     encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
                 )
@@ -337,8 +338,7 @@ def _run_guarded(case, root):
     proxy = urlsplit(os.environ[_GATE_PROXY])
     assert proxy.scheme == "http" and proxy.hostname == "127.0.0.1" and proxy.port not in (None, 3000)
 
-    # The old gate overwrites these two child variables at Popen. The child
-    # owns a narrower root and the harness imports production only after this.
+    # Set the narrower writable roots before any production imports, including under fast's inherited guard.
     roots = quality_gate.writable_runtime_roots(root)
     os.environ.update(roots)
     os.environ.update(TMPDIR=roots["TEMP"], FIREFLY_TEST_MODE="1", FIREFLY_TEST_DISABLE_CLI_PROBES="1")

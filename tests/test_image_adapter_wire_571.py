@@ -126,15 +126,19 @@ def _child_environment_571(private):
                 API_PROVIDER_QA571_MINIMAX_KEY='qa571-fixture-not-a-secret')
 
 
-def test_image_adapter_exact_baseline_wire_571(tmp_path):
-    # Isolate the real main import, including its process-global env and app state.
-    script = Path(__file__).resolve()
-    source = Path(os.environ.get('FIREFLY_WIRE_TEST_REPO', script.parents[1])).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='wire-571-', dir=tmp_path) as work:
-        result = subprocess.run([sys.executable, '-B', '-I', str(script), str(source)],
-                                env=_child_environment_571(Path(work)), cwd=work,
-                                capture_output=True, timeout=60, encoding='utf-8', errors='replace')
-    assert result.returncode == 0, result.stdout + result.stderr
+if __name__ != '__main__':
+    # The isolated probe must install its own audit hook before any third-party imports.
+    import pytest
+
+    @pytest.mark.allow_child('python', reason='Run the -I wire probe with its own audit hook, private roots and socketless in-memory transport')
+    def test_image_adapter_exact_baseline_wire_571(tmp_path):
+        script = Path(__file__).resolve()
+        source = Path(os.environ.get('FIREFLY_WIRE_TEST_REPO', script.parents[1])).resolve(strict=True)
+        with tempfile.TemporaryDirectory(prefix='wire-571-', dir=tmp_path) as work:
+            result = subprocess.run([sys.executable, '-B', '-I', str(script), str(source)],
+                                    env=_child_environment_571(Path(work)), cwd=work,
+                                    capture_output=True, timeout=60, encoding='utf-8', errors='replace')
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 def same(actual, expected, label):

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -47,10 +48,15 @@ def _decode(raw: bytes) -> str:
     return "\n".join(parts)
 
 
-def _free_port() -> int:
+@contextmanager
+def _closed_preflight_port_363():
+    # Keep a refused endpoint reserved until the launcher exits; releasing the
+    # port first could make the probe hit another process's HTTP server.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+        yield sock.getsockname()[1]
 
 
 def _powershell() -> str | None:
@@ -111,6 +117,7 @@ class CheckDependenciesBehaviorTests(unittest.TestCase):
         self.assertIn("PIL", text)
         self.assertIn("安装依赖.bat", text)
 
+    @pytest.mark.allow_child('python', reason='Run the local dependency checker with -S to verify the missing-package ASCII output')
     def test_names_only_output_is_pure_ascii(self):
         # 启动器（PowerShell 5.1）按 OEM 码页解码子进程输出，接中文必乱码，
         # 所以给它的名单只能是 ASCII。
@@ -218,12 +225,21 @@ class InstallBatVerifyTests(unittest.TestCase):
         (stub.parent / "install-firefly-shortcuts.ps1").write_text(
             "Write-Output '[stub] shortcut installer'\nexit 0\n", encoding="utf-8"
         )
-        # 把 pip 摁在本地：不联网，只仍向空 packages 目录（装空 requirements 秒过）。
+        # Even if pip is missing, the native batch must not fetch get-pip.py.
+        (workdir / "get-pip.py").write_text("raise SystemExit('fixture requires installed pip')\n", encoding="ascii")
+        # An inherited pip config or PIP_REQUIREMENT could add inputs to the empty lock.
         env = dict(
-            os.environ,
+            {key: value for key, value in os.environ.items() if not key.upper().startswith("PIP_")},
+            PIP_CONFIG_FILE=os.devnull,
             PIP_NO_INDEX="1",
             PIP_FIND_LINKS=str(workdir / "packages"),
             PIP_DISABLE_PIP_VERSION_CHECK="1",
+        )
+        # pip probes an optional Rust toolchain to build its user-agent even
+        # when the local lock is empty; that native probe is not under test.
+        env['PATH'] = os.pathsep.join(
+            directory for directory in env.get('PATH', '').split(os.pathsep)
+            if not shutil.which('rustc', path=directory)
         )
         return workdir, env
 
@@ -239,6 +255,7 @@ class InstallBatVerifyTests(unittest.TestCase):
 
     @unittest.skipUnless(IS_WINDOWS, "安装依赖.bat 只在 Windows 上跑")
     @unittest.skipUnless(shutil.which("python") or shutil.which("python.exe"), "本机没有 python")
+    @pytest.mark.allow_child('cmd', reason='Run the copied installer with an empty lock, local pip, and a failing dependency fixture')
     def test_missing_dependency_stops_with_the_chinese_list(self):
         with tempfile.TemporaryDirectory(prefix="ff363-install-") as tmp:
             workdir, env = self._workdir(tmp, check_exit=1)
@@ -253,6 +270,7 @@ class InstallBatVerifyTests(unittest.TestCase):
 
     @unittest.skipUnless(IS_WINDOWS, "安装依赖.bat 只在 Windows 上跑")
     @unittest.skipUnless(shutil.which("python") or shutil.which("python.exe"), "本机没有 python")
+    @pytest.mark.allow_child('cmd', reason='Run the copied installer with an empty lock, local pip, and a stub shortcut script')
     def test_complete_dependencies_still_report_done(self):
         with tempfile.TemporaryDirectory(prefix="ff363-install-") as tmp:
             workdir, env = self._workdir(tmp, check_exit=0)
@@ -335,8 +353,7 @@ class LauncherGuardsTests(unittest.TestCase):
     @unittest.skipUnless(IS_WINDOWS and _powershell(), "需要 Windows + PowerShell")
     @pytest.mark.allow_child('powershell', reason='Exercise the Windows wait script with an owned boot log and loopback port')
     def test_wait_script_prints_the_boot_log_tail_and_a_hint(self):
-        port = _free_port()
-        with tempfile.TemporaryDirectory(prefix="ff363-wait-") as tmp:
+        with _closed_preflight_port_363() as port, tempfile.TemporaryDirectory(prefix="ff363-wait-") as tmp:
             log_dir = Path(tmp)
             marker = "ModuleNotFoundError: No module named 'PIL'"
             (log_dir / "boot-20261115-040000.stderr.log").write_text(
@@ -356,6 +373,7 @@ class LauncherGuardsTests(unittest.TestCase):
                     "-TimeoutSec",
                     "1",
                     "-NoPopup",
+                    "-NoBrowser",
                     "-LogDir",
                     str(log_dir),
                 ],
@@ -371,6 +389,7 @@ class LauncherGuardsTests(unittest.TestCase):
             self.assertIn("导入中文也正常", text, "UTF-8 日志读进来不能再变乱码")
 
     @unittest.skipUnless(IS_WINDOWS and _powershell(), "需要 Windows + PowerShell")
+    @pytest.mark.allow_child('powershell', reason='Run the Windows wait helper with only temporary boot logs and a zero polling timeout')
     def test_wait_script_reports_only_the_explicit_boot_log(self):
         with tempfile.TemporaryDirectory(prefix="ff363-exact-log-") as tmp:
             log_dir = Path(tmp)
@@ -389,13 +408,14 @@ class LauncherGuardsTests(unittest.TestCase):
         self.assertNotIn("另一轮报错", text)
 
     @unittest.skipUnless(IS_WINDOWS and _powershell(), "需要 Windows + PowerShell")
+    @pytest.mark.allow_child('powershell', reason='Run the Windows launcher against a loopback-only port and a temporary Python -S shim that fails preflight')
     def test_detached_launcher_refuses_to_start_when_dependencies_are_missing(self):
         # 票面验收：卸载一个依赖后启动，能看到中文错误提示。
         # 这里用 `-S` 包装出一个「看不见任何第三方依赖」的解释器，等价于依赖没装，
         # 且不动环境的 site-packages；端口是空的，所以也不会误连用户在跑的服务。
         ps = _powershell()
         assert ps is not None
-        with tempfile.TemporaryDirectory(prefix="ff363-stub-") as tmp:
+        with _closed_preflight_port_363() as port, tempfile.TemporaryDirectory(prefix="ff363-stub-") as tmp:
             stub = Path(tmp) / "stub-python.cmd"
             stub.write_text("@echo off\r\npython -S %*\r\n", encoding="ascii")
             result = subprocess.run(
@@ -410,8 +430,9 @@ class LauncherGuardsTests(unittest.TestCase):
                     "-PythonPath",
                     str(stub),
                     "-Port",
-                    str(_free_port()),
+                    str(port),
                     "-NoPopup",
+                    "-NoBrowser",
                 ],
                 capture_output=True,
                 cwd=ROOT,

@@ -498,7 +498,8 @@ class LogicalTurnTests(unittest.IsolatedAsyncioTestCase):
         self.session.process = process
         self.manager._build_replay_context = lambda session: ('', 0)
         self.manager._codex_turn = AsyncMock(side_effect=RuntimeError('spawn failed'))
-        await self.manager._read_codex_turn(self.session, process, True, 'first', True)
+        with patch('app.services.agent_host.maybe_warm_codex'):
+            await self.manager._read_codex_turn(self.session, process, True, 'first', True)
         self.assertIsNone(self.session._current_turn_id)
         self.assertEqual(self.session.status, 'running')
         self.assertFalse(self.session._follow_up_delivery_failed)

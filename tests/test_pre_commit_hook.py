@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from tools.install_git_hooks import (
     HOOKS_DIR,
     check,
@@ -152,8 +154,9 @@ class HookInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("fake quality gate ran", result.stderr + result.stdout)
 
+    @pytest.mark.allow_child('sh', reason='Run the copied hook in a temporary repository to verify the local skip branch')
+    @pytest.mark.allow_child('bash', reason='Fallback shell for the copied hook in a temporary repository when sh is unavailable')
     def test_skip_escape_hatch_skips_the_gate_for_one_commit(self):
-        # 绕过口子只在显式设了变量的那一次生效（不是永久关 hook）。
         self._wire_repo_like_the_real_one(gate_exit_code=1)
         self.assertEqual(install(self.repo), 0)
         (self.repo / "note.txt").write_text("urgent\n", encoding="utf-8")

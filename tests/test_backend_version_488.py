@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -157,6 +158,7 @@ def test_digest_tracks_names_additions_removals_bytes_not_static_or_data(tmp_pat
     assert source_digest(tmp_path) == before
 
 
+@pytest.mark.allow_child('cmd', reason='Create an NTFS junction between two directories in the temporary source-digest fixture')
 def test_digest_excludes_links_junctions_and_protected_roots(tmp_path, monkeypatch):
     from app.backend_version import source_digest
 
@@ -192,6 +194,7 @@ def test_digest_excludes_links_junctions_and_protected_roots(tmp_path, monkeypat
     assert source_digest(tmp_path) == before
 
 
+@pytest.mark.allow_child('cmd', reason='Create an NTFS junction inside the temporary source tree to verify it is never resolved')
 def test_digest_never_resolves_a_link_even_when_it_is_a_protected_root(tmp_path, monkeypatch):
     from app.backend_source import source_digest
 
@@ -265,6 +268,7 @@ def test_main_freezes_identity_before_importing_backend_dependencies():
     assert source.index("from app.backend_version import PROCESS_BACKEND_ID") < source.index("from app.core import")
 
 
+@pytest.mark.allow_child('powershell', reason='Run the copied refresh launcher in a temporary checkout against its owned loopback FastAPI stub')
 def test_real_running_python_keeps_old_route_and_identity_after_cache_refresh(tmp_path):
     """Owned tiny FastAPI service, real router/digest/PowerShell; no production lifespan."""
     repo = tmp_path / "owned checkout"

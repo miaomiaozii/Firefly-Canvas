@@ -28,6 +28,7 @@ def run_powershell(tmp_path, script):
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+@pytest.mark.allow_child('powershell', reason='Exercise the desktop owner with temporary Python scripts that only use local files and pipes')
 def test_owned_child_graceful_stop_and_descendant_cleanup(tmp_path):
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -69,6 +70,7 @@ def test_owned_child_graceful_stop_and_descendant_cleanup(tmp_path):
     assert (tmp_path / "boot.stderr").read_text(encoding="utf-8").strip() == "收到退出"
 
 
+@pytest.mark.allow_child('powershell', reason='Exercise shortcut creation with temporary Desktop, Programs, and Startup folders without launching shortcuts')
 def test_shortcut_preserves_other_install_and_autostart_is_opt_in(tmp_path):
     run_powershell(tmp_path, r"""
         . "$env:TEST_REPO/tools/firefly-desktop-links.ps1"
