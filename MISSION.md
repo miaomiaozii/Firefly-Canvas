@@ -58,17 +58,15 @@ Priority records both severity and frequency. S0 and S1 never become releasable 
 
 ## Gates
 
-- The **trial gate** runs before a build is offered to the user for hands-on evaluation.
-- The **release gate** runs before packaging or external release and includes the slower full regression suite.
-- Routine gates use parameter matrices, captured contracts, fake HTTP, and fake-provider browser tests.
+- The pre-commit hook runs `python tools/quality_gate.py fast` within 30 seconds. The budget drives optimization and never turns a timeout or failure into a pass. A dirty working tree may be tested; the report records its state rather than requiring a commit.
+- Before handing off an issue, run the full Node test suite, the affected pytest tests, and the fast gate. Review runs full pytest once on the integrated head using `tools/fullpytest_par.py`.
+- For a change that affects a page, review captures before/after screenshots on a private copy of a real project and obtains the user's visual approval before merge. Visual evidence records the actions, native input, screenshots, console errors, request summaries, commands, durations, and verdicts without secrets.
+- Routine regression uses parameter matrices, captured contracts, fake HTTP, and fake-provider browser tests.
 - Real-provider certification is manual and explicitly authorized; it is never part of routine regression and must not be inferred from a fake-provider pass.
-- Test processes deny non-localhost network and real-provider access by default; exceptions require explicit authorization.
-- The fast gate targets 30 seconds, the domain gate 2 minutes, the trial gate 5 minutes, and the release gate 15 minutes. These budgets drive optimization and never turn a timeout or failure into a pass.
-- Local development and future CI use the same quality-gate entry point with `fast`, `domain`, `trial`, and `release` modes. A dirty working tree may be tested; the report records its state rather than requiring a commit.
-- A trial or release evidence bundle records journey steps, native click positions, fixed-environment screenshots, failure screenshots, console errors, request-contract summaries, exact commands, selected tests, durations, and verdicts without secrets.
+- Test processes deny non-localhost network and real-provider access by default; exceptions require explicit authorization. S0 and S1 findings block regardless of frequency.
 - The user accepts the initial visual baseline. Intentional visual changes update it with an explicit reason; failures never overwrite the accepted baseline silently.
 - Windows stable Chrome is the primary browser gate. Stable Edge runs in the release compatibility gate. Both use fixed DPR, fonts, light theme, and the five supported desktop window sizes; Firefox, Safari, phone, and touch are out of scope.
-- A retry may collect evidence but cannot erase the first failure. Any flaky release-critical journey blocks until its cause is removed or a deterministic replacement covers the behavior; unlimited green-seeking retries are forbidden.
+- A retry may collect evidence but cannot erase the first failure or turn a failing run into a pass. Any flaky release-critical journey blocks until its cause is removed or a deterministic replacement covers the behavior; unlimited green-seeking retries are forbidden.
 - The quality gate enforces the retry rule strictly with zero evidence retries (`allowed_evidence_retries = 0`, `first_failure_preserved = true`): any retry evidence fails its owning step and never converts a failure into success, so gate evidence must be a clean single-pass run. A retry may still collect diagnostic evidence outside the gate.
 
 ## Interface contract
