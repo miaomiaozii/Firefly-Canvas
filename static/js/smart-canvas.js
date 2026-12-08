@@ -11448,7 +11448,7 @@ function render(){
         </div>` : '';
         const nodeState = state?.badge || '';
         const nodeStateAttr = nodeState ? ` data-state="${nodeState}"` : '';
-        // #637: The regen body already names the status; do not duplicate it in a pill.
+        // 用户 2026-12-07 裁定：主体已经显示「原图已删除 / 需要重新生成」面板时，不再在外面挂同一句话的状态药丸。
         const nodeStateLabel = state?.body === 'regen' || !state ? ''
             : nodeStateBadgeLabel(nodeState, state.retrievalItems, node, isPending || state.running);
         const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
