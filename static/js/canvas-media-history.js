@@ -22,6 +22,7 @@ const smartHistoryVirtualState = {
     stride:0,
     gap:0,
     signature:'',
+    markup:'',
     frame:0,
     force:false,
     focusCard:null,
@@ -1344,7 +1345,7 @@ function setSmartHistoryDragPayload(event, item){
     if(payload.url) transfer.setData('text/plain', payload.url);
 }
 
-function bindSmartHistoryImage(image, item, historyId, outputIndex){
+function bindSmartHistoryImage(image, historyId, outputIndex){
     image.draggable = true;
     image.onpointerdown = event => {
         if(event.button !== 0) return;
@@ -1413,6 +1414,10 @@ function bindSmartHistoryImage(image, item, historyId, outputIndex){
         state.nativeDrag = true;
         canvasState.smartHistoryPointerState = state;
         clearSmartHistoryTap();
+        const item = smartHistoryOutputItem({
+            ...((smartHistoryEntryById(historyId)?.outputs || [])[outputIndex] || {}),
+            url:state.card?.dataset.url || '',
+        });
         setSmartHistoryDragPayload(event, item);
         setSmartHistoryDragState(true, state.card);
         event.stopPropagation();
@@ -2198,7 +2203,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const deleteOriginalLabel = outputs.length > 1
             ? tr('canvas.deleteSelectedOriginal')
             : tr('canvas.deleteOriginal');
-        const cellId = retrievalRow ? JSON.stringify([log.id, retrievalRow.output?.output_id || retrievalRow.item?.id]) : String(log.id || '');
+        const cellId = smartHistoryCellId(log);
         return `<div class="log-item ${retrievalRow ? 'retrieval-history-cell ' : ''}${partial ? 'partial' : failed ? 'failed' : cancelled ? 'cancelled' : pending ? 'pending' : ''}" data-canvas-history-id="${escapeAttr(log.id || '')}" data-history-cell="${escapeAttr(cellId)}" data-history-index="${historyIndex}">
             ${thumbHtml}
             <div class="log-prompt-data" hidden data-prompt="${escapeAttr(log.prompt || '')}"></div>
@@ -2231,6 +2236,11 @@ function smartHistoryLogCardHtml(log, historyIndex){
          </div>`;
 }
 
+function smartHistoryCellId(log){
+    const row = log._retrievalRow;
+    return row ? JSON.stringify([log.id, row.output?.output_id || row.item?.id]) : String(log.id || '');
+}
+
 function smartHistoryFocusedCard(logs){
     const activeCard = document.activeElement?.closest?.('.log-item[data-canvas-history-id]');
     const card = smartHistoryList?.contains(activeCard)
@@ -2255,21 +2265,37 @@ function protectSmartHistoryFocus(){
     }
 }
 
-function smartHistoryVisibleRange(count){
-    const stride = smartHistoryVirtualState.stride;
+function smartHistoryVisibleRange(count, scrollLeft, stride=smartHistoryVirtualState.stride){
     if(!stride) return {start:0, end:Math.min(count, 1)};
-    const left = Math.max(0, Number(smartHistoryList?.scrollLeft || 0));
-    const width = Math.max(1, Number(smartHistoryList?.clientWidth || stride));
+    const left = Math.max(0, scrollLeft);
+    const width = smartHistoryList.clientWidth || stride;
     const start = Math.max(0, Math.min(count - 1, Math.floor(left / stride)));
     const end = Math.max(start + 1, Math.min(count, Math.ceil((left + width) / stride)));
     return {start, end};
 }
 
-function smartHistoryWindowBounds(count, targetCount){
+function smartHistoryAnchoredScroll(logs, scrollLeft, previousStride){
+    const stride = smartHistoryVirtualState.stride;
+    if(!previousStride || !stride || scrollLeft < previousStride) return scrollLeft;
+    const visible = smartHistoryVisibleRange(smartHistoryVirtualState.count, scrollLeft, previousStride);
+    // Keep the first surviving visible occurrence at its old offset across delete/Undo.
+    for(const card of smartHistoryList.querySelectorAll('.log-item')){
+        const index = Number(card.dataset.historyIndex);
+        if(index < visible.start || index >= visible.end) continue;
+        const id = card.dataset.historyCell;
+        if(!id) continue;
+        const next = logs[index] && smartHistoryCellId(logs[index]) === id
+            ? index : logs.findIndex(log => smartHistoryCellId(log) === id);
+        if(next >= 0) return Math.max(0, scrollLeft + next * stride - index * previousStride);
+    }
+    return scrollLeft;
+}
+
+function smartHistoryWindowBounds(count, targetCount, visible){
     const target = Math.max(1, Math.min(count, targetCount));
-    const visible = smartHistoryVisibleRange(count);
     const currentSize = smartHistoryVirtualState.end - smartHistoryVirtualState.start;
-    if(smartHistoryVirtualState.count === count && currentSize === target){
+    // The cold window may already cover the measured viewport; do not grow it just to reach the budget.
+    if(smartHistoryVirtualState.count === count && currentSize > 0 && currentSize <= target){
         const leftBuffered = smartHistoryVirtualState.start === 0
             || visible.start - smartHistoryVirtualState.start >= SMART_HISTORY_RENDER_BUFFER;
         const rightBuffered = smartHistoryVirtualState.end === count
@@ -2301,10 +2327,9 @@ function smartHistoryRailHtml(logs, indexes){
 }
 
 function replaceSmartHistoryRail(html, focused, preserveFocusedCard=true){
-    const savedScrollLeft = smartHistoryList.scrollLeft;
     if(!preserveFocusedCard || !focused.card || focused.index < 0){
         smartHistoryList.innerHTML = html;
-        return savedScrollLeft;
+        return;
     }
     const template = document.createElement('template');
     template.innerHTML = html;
@@ -2313,7 +2338,7 @@ function replaceSmartHistoryRail(html, focused, preserveFocusedCard=true){
         && node.dataset.historyCell === focused.card.dataset.historyCell);
     if(focusPosition < 0){
         smartHistoryList.replaceChildren(template.content);
-        return savedScrollLeft;
+        return;
     }
     const generatedFocusedCard = desiredNodes[focusPosition];
     focused.card.dataset.historyIndex = generatedFocusedCard.dataset.historyIndex || String(focused.index);
@@ -2324,20 +2349,20 @@ function replaceSmartHistoryRail(html, focused, preserveFocusedCard=true){
     desiredNodes.slice(0, focusPosition).forEach(node => before.appendChild(node));
     smartHistoryList.insertBefore(before, focused.card);
     desiredNodes.slice(focusPosition + 1).forEach(node => smartHistoryList.appendChild(node));
-    return savedScrollLeft;
+}
+
+function measureSmartHistoryStride(){
+    const card = smartHistoryList.querySelector('.log-item');
+    const width = card?.offsetWidth || card?.getBoundingClientRect().width || 0;
+    if(!width) return;
+    // Spacer sizes and scrollLeft are in layout pixels even when the drawer has CSS zoom.
+    const style = getComputedStyle(smartHistoryList);
+    const gap = Number.parseFloat(style.columnGap || style.gap || '0') || 0;
+    smartHistoryVirtualState.gap = gap;
+    smartHistoryVirtualState.stride = width + gap;
 }
 
 function updateSmartHistorySpacerWidths(){
-    const card = smartHistoryList.querySelector('.log-item');
-    if(card){
-        const cardWidth = Number(card.getBoundingClientRect().width || card.offsetWidth || 0);
-        const listStyle = getComputedStyle(smartHistoryList);
-        const gap = Number.parseFloat(listStyle.columnGap || listStyle.gap || '0') || 0;
-        if(cardWidth > 0){
-            smartHistoryVirtualState.gap = gap;
-            smartHistoryVirtualState.stride = cardWidth + gap;
-        }
-    }
     const stride = smartHistoryVirtualState.stride;
     const gap = smartHistoryVirtualState.gap;
     smartHistoryList.querySelectorAll('[data-history-spacer]').forEach(spacer => {
@@ -2508,10 +2533,7 @@ function bindSmartHistoryWindow(){
     smartHistoryList.querySelectorAll('.log-history-image').forEach(image => {
         const card = image.closest('.log-media-card');
         const historyId = card?.closest('[data-canvas-history-id]')?.dataset.canvasHistoryId || '';
-        bindSmartHistoryImage(image, smartHistoryOutputItem({
-            ...((smartHistoryEntryById(historyId)?.outputs || [])[Number(card?.dataset.historyOutputIndex)] || {}),
-            url:card?.dataset.url || ''
-        }), historyId, Number(card?.dataset.historyOutputIndex));
+        bindSmartHistoryImage(image, historyId, Number(card?.dataset.historyOutputIndex));
     });
     smartHistoryList.querySelectorAll('[data-history-cancel-task]').forEach(button => {
         button.onclick = event => {
@@ -2637,7 +2659,10 @@ function renderSmartHistoryWindow(force=false){
         smartHistoryVirtualState.start = 0;
         smartHistoryVirtualState.end = 0;
         smartHistoryVirtualState.count = 0;
+        smartHistoryVirtualState.stride = 0;
+        smartHistoryVirtualState.gap = 0;
         smartHistoryVirtualState.signature = 'empty';
+        smartHistoryVirtualState.markup = '';
         smartHistoryVirtualState.focusCard = null;
         smartHistoryVirtualState.focusElement = null;
         canvasCore.refreshIcons();
@@ -2647,10 +2672,18 @@ function renderSmartHistoryWindow(force=false){
         canvasState.smartHistorySelectedImage = null;
     }
     const focused = smartHistoryFocusedCard(logs);
-    let bounds = smartHistoryWindowBounds(logs.length, SMART_HISTORY_DOM_LIMIT);
+    const previousStride = smartHistoryVirtualState.stride;
+    const previousGap = smartHistoryVirtualState.gap;
+    const scrollBefore = smartHistoryList.scrollLeft;
+    if(force) measureSmartHistoryStride();
+    const scrollLeft = force ? smartHistoryAnchoredScroll(logs, scrollBefore, previousStride) : scrollBefore;
+    const visible = smartHistoryVisibleRange(logs.length, scrollLeft);
+    const target = Math.min(SMART_HISTORY_DOM_LIMIT, Math.max(SMART_HISTORY_INITIAL_WINDOW,
+        visible.end - visible.start + 2 * SMART_HISTORY_OVERSCAN));
+    let bounds = smartHistoryWindowBounds(logs.length, target, visible);
     const focusOutside = focused.index >= 0 && (focused.index < bounds.start || focused.index >= bounds.end);
     if(focusOutside && logs.length > 1){
-        bounds = smartHistoryWindowBounds(logs.length, SMART_HISTORY_DOM_LIMIT - 1);
+        bounds = smartHistoryWindowBounds(logs.length, target - 1, visible);
     }
     const indexes = [];
     for(let index = bounds.start; index < bounds.end; index++) indexes.push(index);
@@ -2665,20 +2698,29 @@ function renderSmartHistoryWindow(force=false){
         smartHistoryVirtualState.focusElement = null;
         return;
     }
+    const markup = smartHistoryRailHtml(logs, indexes);
+    // Comparing rendered cells also accounts for in-place status, selection and retrieval changes.
+    const unchanged = markup === smartHistoryVirtualState.markup;
     const protectedFocusElement = focused.card?.contains(document.activeElement)
         ? document.activeElement
         : smartHistoryVirtualState.focusElement;
-    const savedScrollLeft = replaceSmartHistoryRail(smartHistoryRailHtml(logs, indexes), focused, !force);
+    if(!unchanged){
+        replaceSmartHistoryRail(markup, focused, !force);
+        smartHistoryVirtualState.markup = markup;
+        if(!smartHistoryVirtualState.stride) measureSmartHistoryStride();
+    }
+    if(!unchanged || previousStride !== smartHistoryVirtualState.stride || previousGap !== smartHistoryVirtualState.gap){
+        updateSmartHistorySpacerWidths();
+    }
+    if(scrollLeft !== scrollBefore || (!unchanged && scrollLeft > 0)) smartHistoryList.scrollLeft = scrollLeft;
+    if(!unchanged) bindSmartHistoryWindow();
+    if(protectedFocusElement?.isConnected && document.activeElement !== protectedFocusElement){
+        protectedFocusElement.focus({preventScroll:true});
+    }
     smartHistoryVirtualState.start = bounds.start;
     smartHistoryVirtualState.end = bounds.end;
     smartHistoryVirtualState.count = logs.length;
     smartHistoryVirtualState.signature = signature;
-    updateSmartHistorySpacerWidths();
-    smartHistoryList.scrollLeft = Math.min(savedScrollLeft, Math.max(0, smartHistoryList.scrollWidth - smartHistoryList.clientWidth));
-    bindSmartHistoryWindow();
-    if(protectedFocusElement?.isConnected && document.activeElement !== protectedFocusElement){
-        protectedFocusElement.focus({preventScroll:true});
-    }
     smartHistoryVirtualState.focusCard = null;
     smartHistoryVirtualState.focusElement = null;
 }
@@ -2930,10 +2972,11 @@ function replaceOutputsToNodeWithHistory(node, additions, kind='image', meta=nul
     return next;
 }
 
-// 这些名字本来属于本模块，#200 从 smart-canvas.js 搬回（核心不引用它们，纯搬家）。
 const SMART_HISTORY_DOM_LIMIT = 140;
-const SMART_HISTORY_OVERSCAN = 48;
-const SMART_HISTORY_RENDER_BUFFER = 24;
+// The first mount cannot measure a card yet; keep a small reserve on both sides for wheel and drag input.
+const SMART_HISTORY_INITIAL_WINDOW = 24;
+const SMART_HISTORY_OVERSCAN = 8;
+const SMART_HISTORY_RENDER_BUFFER = 4;
 let apiProviders = [];
 function playGenerationCompleteSound(){
     const now = Date.now();

@@ -71,6 +71,8 @@ for(const fixture of cases) test(`restarted canonical: ${fixture.saved} saved, $
     if(fixture.saved===0){
         fixture.listing.groups=[{...group,items:Array.from({length:200},(_,index)=>({...group.items[0],id:`item-${index}`,output_id:`output-${index}`,index}))}];
         await api.refresh();ctx.renderSmartCanvasHistory();
-        assert.equal(rail.querySelectorAll('.log-item').length,140,'occurrences, not generation groups, consume the existing DOM budget');
+        const mounted = rail.querySelectorAll('.log-item');
+        assert.ok(mounted.length >= 6 && mounted.length <= 32, 'occurrences, not generation groups, consume the viewport budget');
+        assert.equal(new Set(mounted.map(cell => cell.dataset.historyCell)).size, mounted.length);
     }
 });
