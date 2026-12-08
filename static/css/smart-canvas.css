@@ -5091,7 +5091,9 @@ button.agent-tui-more:hover,
 .log-chip.status-pending { color: var(--run); background: var(--run-bg); border-color: color-mix(in srgb, var(--run) 28%, var(--line)); }
 .log-chip.status-partial { color:var(--warn); background:var(--warn-bg); border-color:color-mix(in srgb, var(--warn) 30%, var(--line)); }
 /* Preserve the rail's fixed card geometry: media gives up space before the status, reason or actions. */
-.log-item.partial .log-thumb-square { flex:1 1 168px; min-height:80px; height:auto; }
+/* #659：卡片自 #631 起高度自适应，必须自己限在轨道内容区的高度里，上面这条才生效；缩略图的收缩权重远大于文字区，文字不被裁。 */
+.log-item.partial { max-height:100%; }
+.log-item.partial .log-thumb-square { flex:1 999 168px; min-height:80px; height:auto; }
 .log-item.partial .log-main { flex:0 1 auto; min-height:20px; }
 .log-item.partial .log-meta { flex:none; align-items:center; min-height:20px; max-height:none; }
 .log-item.partial .log-meta > .log-chip:first-child {

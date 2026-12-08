@@ -88,6 +88,21 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         self.assertNotIn("max-height", rules[-1])
         self.assertNotIn(".log-prompt-text::after", CANVAS_CSS)
 
+    def test_partial_history_card_stays_inside_the_rail(self):
+        # #659：卡片高度自适应（#631）之后，「部分完成」卡片要自己限高，说明和按钮行才不会被面板底边裁掉；
+        # 让位的是缩略图，文字区几乎不动（收缩权重至少差 100 倍，即不到 1px）。
+        card = re.findall(r"^[ \t]*\.log-item\.partial\s*\{([^}]*)\}", CANVAS_CSS, re.M)
+        self.assertEqual(len(card), 1, card)
+        self.assertIn("max-height:100%", card[0])
+        thumb = re.findall(r"^[ \t]*\.log-item\.partial \.log-thumb-square\s*\{([^}]*)\}", CANVAS_CSS, re.M)[-1]
+        main = re.findall(r"^[ \t]*\.log-item\.partial \.log-main\s*\{([^}]*)\}", CANVAS_CSS, re.M)[-1]
+
+        def shrink(rule):
+            return int(re.search(r"flex:\s*\d+\s+(\d+)\s", rule).group(1))
+
+        self.assertGreaterEqual(shrink(thumb), 100 * shrink(main))
+        self.assertIn("min-height:80px", thumb)
+
     def test_prompt_surfaces_are_opaque_and_decorative_english_is_gone(self):
         self.assertRegex(CANVAS_CSS, r"\.composer-card\s*\{[^}]*background:var\(--panel\)[^}]*backdrop-filter:none")
         self.assertRegex(CANVAS_CSS, r"\.prompt-input\s*\{[^}]*background:var\(--soft\)")
