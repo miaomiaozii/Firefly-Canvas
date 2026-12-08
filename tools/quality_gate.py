@@ -579,6 +579,20 @@ _marked_child_startup_env = dict(os.environ)
 _fullpytest_guard = _marked_child_startup_env.get('FIREFLY_QUALITY_GATE_FULLPYTEST') == '1'
 _fullpytest_bootstrap = os.path.dirname(os.path.abspath(__file__)) if _fullpytest_guard else None
 
+if _fullpytest_guard and sys.platform == 'win32':
+    import platform as _guard_platform
+
+    if hasattr(_guard_platform, '_syscmd_ver'):
+        # #655: WMI can fail under shard load; don't let Python's fallback invoke shell `ver`.
+        def _fullpytest_windows_version(system='', release='', version='', supported_platforms=('win32', 'win16', 'dos')):
+            if sys.platform not in supported_platforms:
+                return system, release, version
+            # platform_version reads the kernel32 DLL version, which can lag the running OS build.
+            parts = sys.getwindowsversion()[:3]
+            return system or 'Windows', release or '.'.join(map(str, parts[:2])), '.'.join(map(str, parts))
+
+        _guard_platform._syscmd_ver = _fullpytest_windows_version
+
 
 def _pytest_native_child_scope(nodeid, declarations, tree, run_root):
     from contextlib import contextmanager

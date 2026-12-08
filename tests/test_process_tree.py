@@ -109,6 +109,31 @@ class FullPytestNativeChildTests(unittest.TestCase):
                     denied(PYTHON)
                     denied([sys.executable, '-I', '-c', 'pass'])
 
+                @pytest.mark.skipif(sys.platform != 'win32' or not hasattr(sys, 'getwindowsversion'),
+                                    reason='Windows version fallback')
+                def test_windows_version_fallback_stays_in_process():
+                    import platform
+
+                    if not hasattr(platform, '_syscmd_ver'):
+                        pytest.skip('stdlib has no shell fallback')
+                    current = platform.win32_ver()[1]
+                    expected = '.'.join(map(str, sys.getwindowsversion()[:3]))
+                    with (mock.patch.object(platform, '_wmi_query', create=True, side_effect=OSError('synthetic WMI failure')),
+                          mock.patch.object(platform, '_uname_cache', None),
+                          mock.patch.object(platform, '_platform_cache', {}),
+                          mock.patch.object(subprocess, 'check_output', side_effect=AssertionError('unexpected shell'))):
+                        assert platform.win32_ver()[1] == expected == current
+                        assert expected in platform.platform()
+                    assert platform._syscmd_ver('a', 'b', 'c', ()) == ('a', 'b', 'c')
+
+                @pytest.mark.skipif(sys.platform != 'win32', reason='Windows version fallback')
+                def test_guard_starts_without_platform_shell_fallback():
+                    code = ('import platform, runpy, sitecustomize; '
+                            'vars(platform).pop("_syscmd_ver", None); '
+                            'state = runpy.run_path(sitecustomize.__file__); '
+                            'assert state["_fullpytest_guard"] and not hasattr(platform, "_syscmd_ver")')
+                    subprocess.run([sys.executable, '-c', code], cwd=ROOT, check=True)
+
                 def test_python_preserves_explicit_roots_and_uses_egress_guard(tmp_path):
                     isolated = tmp_path / 'fixture-runtime'
                     child = {**os.environ, 'FIREFLY_RUNTIME_ROOT': str(isolated), 'PYTHONPATH': str(tmp_path)}
