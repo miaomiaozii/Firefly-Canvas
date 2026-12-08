@@ -170,6 +170,7 @@ class ProjectEntryUiTests(unittest.TestCase):
             r"ownership_proof: String\(preview\.ownership_proof \|\| ''\),\s*"
             r"candidate_asset_ids: candidates\.map\(item => String\(item\.asset_id \|\| ''\)\),\s*\};",
         )
+        # 未取得有效预览时确认按钮不可用。
         self.assertIn("session.confirmation = null;", preview_flow)
         self.assertIn("cleanupConfirmButton.hidden = true", preview_flow)
         self.assertIn("cleanupConfirmButton.disabled = false", preview_flow)
@@ -184,6 +185,7 @@ class ProjectEntryUiTests(unittest.TestCase):
             r"body: JSON\.stringify\(session\.confirmation\),\s*\}",
         )
         self.assertNotIn("../", script)
+        # 服务器要求重新预览时给出明确提示而不是重试删除。
         self.assertIn("cleanupRepreview", confirm_flow)
         self.assertIn("const expired = detail.includes('重新预览');", confirm_flow)
         self.assertIn("cleanupConfirmButton.disabled = expired;", confirm_flow)
