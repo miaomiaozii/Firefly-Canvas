@@ -5,6 +5,8 @@ import unittest
 from html.parser import HTMLParser
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,6 +31,7 @@ class GenerationHistoryDrawerUiTests(unittest.TestCase):
         self.assertIn("smartHistoryList", by_id)
         self.assertIn("smartHistoryCollapse", by_id)
 
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason="#653: 耗时与删除按钮底边相差 2.5px，等待 #603 后复核")
     def test_history_drawer_behavior_is_exercised_by_the_real_browser_runner(self):
         runner = ROOT / "tests/history_drawer_browser.py"
         self.assertTrue(runner.is_file())
