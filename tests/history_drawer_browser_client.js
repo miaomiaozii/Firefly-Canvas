@@ -127,7 +127,8 @@
         const renderedHistoryCount = () => historyRail.querySelectorAll('.log-item').length;
         const representedHistoryCount = () => renderedHistoryCount() + [...historyRail.querySelectorAll('[data-history-spacer]')]
             .reduce((total, spacer) => total + Number(spacer.dataset.historyOmitted || 0), 0);
-        assertion('history drawer keeps a 120-to-160-card DOM window for large project history', renderedHistoryCount() >= 120 && renderedHistoryCount() <= 160, renderedHistoryCount());
+        // #603：只挂可见范围加两侧余量（24 张起），不再固定挂 140 张；没挂出来的记录由占位元素代表，下面的断言照旧核对总数。
+        assertion('history drawer mounts only a small card window for large project history', renderedHistoryCount() >= 6 && renderedHistoryCount() <= 32, renderedHistoryCount());
         assertion('history drawer has no manual pagination controls or status', !document.querySelector('.history-page-nav,[data-history-page-prev],[data-history-page-next],[data-history-page-status]'), document.querySelector('.history-page-nav,[data-history-page-prev],[data-history-page-next],[data-history-page-status]')?.outerHTML || 'none');
         assertion('history spacers preserve all 5000 logical records', Boolean(historyRail.querySelector('[data-history-spacer="before"]')) && Boolean(historyRail.querySelector('[data-history-spacer="after"]')) && representedHistoryCount() === 5000, {represented:representedHistoryCount(), spacers:[...historyRail.querySelectorAll('[data-history-spacer]')].map(spacer => Number(spacer.dataset.historyOmitted || 0))});
         assertion('history renders the newest record at the far left after loading', historyRail.querySelector('.log-item')?.dataset?.canvasHistoryId === 'history-first', historyRail.querySelector('.log-item')?.dataset?.canvasHistoryId || '');
