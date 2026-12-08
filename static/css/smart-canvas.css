@@ -293,7 +293,8 @@ body.smart-prompt-split-resize .prompt-node-llm select { pointer-events:none !im
 .smart-node-input-thumb .audio-thumb { width:100%; height:100%; border:0; border-radius:0; background:color-mix(in srgb, var(--panel) 82%, var(--transparent)); color:var(--text); }
 .smart-node-input-thumb .audio-thumb i,.smart-node-input-thumb .audio-thumb svg { width:15px; height:15px; }
 .smart-node-input-thumb .audio-thumb span { display:none; }
-.smart-node-input-badge { position:absolute; left:3px; top:3px; min-width:20px; height:16px; padding:0 4px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:color-mix(in srgb, var(--panel) 84%, var(--transparent)); color:var(--on-media); font-size:var(--font-micro, 10px); line-height:1; font-weight:900; box-shadow:0 2px 7px color-mix(in srgb, var(--shadow-color) 18%, var(--transparent)); }
+/* #657：底是半透明 --panel，字用 --text；用 --on-media 在浅色下是白字压近白底。 */
+.smart-node-input-badge { position:absolute; left:3px; top:3px; min-width:20px; height:16px; padding:0 4px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:color-mix(in srgb, var(--panel) 84%, var(--transparent)); color:var(--text); font-size:var(--font-micro, 10px); line-height:1; font-weight:900; box-shadow:0 2px 7px color-mix(in srgb, var(--shadow-color) 18%, var(--transparent)); }
 .smart-node-input-more { display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:var(--font-caption); font-weight:900; }
 .loop-node-placeholder { width:100%; height:100%; min-height:120px; border-radius:12px; border:1px dashed var(--line); background:var(--soft); color:var(--muted); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; text-align:center; font-size:12px; font-weight:700; }
 .loop-node-placeholder i,.loop-node-placeholder svg { width:24px; height:24px; color:var(--faint); }
@@ -364,13 +365,18 @@ body.smart-prompt-split-resize .prompt-node-llm select { pointer-events:none !im
 .loop-smart-counter-token:hover, .theme-dark .loop-smart-counter-token:hover { background:var(--text); color:var(--panel); border-color:var(--text); }
 .theme-dark .loop-smart-counter-token { background:var(--accent); color:var(--accent-text); border-color:var(--accent); box-shadow:0 8px 18px color-mix(in srgb, var(--muted) 8%, var(--transparent)); }
 .loop-smart-token-chip { display:inline-flex; align-items:center; gap:5px; height:22px; padding:0 4px 0 8px; margin:0 2px; border-radius:999px; background:var(--accent); color:var(--accent-text); font-size:var(--font-caption); font-weight:900; vertical-align:baseline; user-select:none; white-space:nowrap; }
-.loop-smart-token-chip button { width:16px; height:16px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:color-mix(in srgb, var(--panel) 12%, var(--transparent)); color:inherit; font-size:12px; line-height:1; cursor:pointer; }
-.loop-smart-token-chip button:hover { background:color-mix(in srgb, var(--panel) 22%, var(--transparent)); }
+/* #657：× 浅色下叠深色（叠白会把白字压到 4.5:1 以下，悬停更低），深色叠 --panel。
+   深色两条要排在浅色悬停之后且常态、悬停都写，否则深色悬停反馈会丢。 */
+.loop-smart-token-chip button { width:16px; height:16px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:color-mix(in srgb, var(--shadow-color) 12%, var(--transparent)); color:inherit; font-size:12px; line-height:1; cursor:pointer; }
+.loop-smart-token-chip button:hover { background:color-mix(in srgb, var(--shadow-color) 22%, var(--transparent)); }
+.theme-dark .loop-smart-token-chip button { background:color-mix(in srgb, var(--panel) 12%, var(--transparent)); }
+.theme-dark .loop-smart-token-chip button:hover { background:color-mix(in srgb, var(--panel) 22%, var(--transparent)); }
 .loop-smart-footer { width:100%; display:grid; grid-template-columns:minmax(72px, .8fr) minmax(72px, .8fr) minmax(118px, 1.35fr); align-items:center; gap:7px; margin-top:8px; }
 .loop-smart-footer .loop-number-control { width:100%; }
 .loop-smart-footer .loop-number-trigger { width:100%; height:36px; padding:0 8px; }
 .loop-smart-run { width:100%; flex:0 0 40px; height:40px; border-radius:12px; border:1px solid var(--strong); background:var(--strong); color:var(--strong-text); display:flex; align-items:center; justify-content:center; gap:7px; font-size:12px; font-weight:900; box-shadow:0 10px 22px color-mix(in srgb, var(--shadow-color) 16%, var(--transparent)); }
-.loop-smart-run.is-stop { border-color:#ef4444; background:#ef4444; color:var(--on-solid); }
+/* #657：危险实色底配 --panel 字（深色的 --danger 是浅红，白字不到 4.5:1）。 */
+.loop-smart-run.is-stop { border-color:var(--danger); background:var(--danger); color:var(--panel); }
 .loop-number-control { position:relative; flex:0 0 auto; min-width:0; z-index:1; }
 .loop-number-control::before { content:""; position:absolute; left:-6px; right:-6px; bottom:100%; height:10px; pointer-events:auto; }
 .loop-number-control:hover, .loop-number-control:focus-within { z-index:60; }
@@ -785,19 +791,16 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .input-thumb[draggable="true"] { cursor:grab; }
 .input-thumb:active { cursor:grabbing; }
 .input-thumb img, .input-thumb video { width:100%; height:100%; object-fit:cover; border-radius:inherit; background:var(--panel); display:block; pointer-events:none; }
-.input-thumb-label { position:absolute; left:0; top:0; z-index:4; height:14px; padding:0 4px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:color-mix(in srgb, var(--panel) 84%, var(--transparent)); color:var(--on-media); border:1px solid color-mix(in srgb, var(--on-media) 52%, var(--transparent)); box-shadow:0 2px 7px color-mix(in srgb, var(--shadow-color) 18%, var(--transparent)); font-size:var(--font-micro, 10px); line-height:1; font-weight:900; white-space:nowrap; pointer-events:none; transform:translate(-28%, -30%); }
+/* #657：底是半透明 --panel，字用 --text；用 --on-media 在浅色下是白字压近白底。 */
+.input-thumb-label { position:absolute; left:0; top:0; z-index:4; height:14px; padding:0 4px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:color-mix(in srgb, var(--panel) 84%, var(--transparent)); color:var(--text); border:1px solid color-mix(in srgb, var(--on-media) 52%, var(--transparent)); box-shadow:0 2px 7px color-mix(in srgb, var(--shadow-color) 18%, var(--transparent)); font-size:var(--font-micro, 10px); line-height:1; font-weight:900; white-space:nowrap; pointer-events:none; transform:translate(-28%, -30%); }
 .theme-dark .input-thumb-label { background:color-mix(in srgb, var(--shadow-color) 82%, var(--transparent)); border-color:color-mix(in srgb, var(--muted) 28.000000000000004%, var(--transparent)); color:#f8fafc; }
 .input-thumb:hover { border-color:var(--text); transform:translateY(-1px); box-shadow:0 6px 14px color-mix(in srgb, var(--shadow-color) 10%, var(--transparent)); }
 .input-thumb-remove { position:absolute; right:-5px; top:-5px; z-index:6; width:17px; height:17px; border-radius:8px; border:1px solid color-mix(in srgb, var(--on-solid) 24%, var(--transparent)); background:rgba(15,15,15,.86); color:var(--on-solid); display:inline-flex; align-items:center; justify-content:center; opacity:.92; pointer-events:auto; font-size:12px; line-height:1; font-weight:400; transition:opacity .14s ease, transform .14s ease, background .14s ease, color .14s ease; }
 .input-thumb:hover .input-thumb-remove,.input-thumb-remove:focus-visible { opacity:1; }
-.input-thumb-remove:hover { background:#ef4444; color:var(--on-solid); transform:scale(1.04); }
+.input-thumb-remove:hover { background:var(--danger); color:var(--panel); transform:scale(1.04); }
 .input-thumb.input-self { cursor:default; border-color:var(--strong); box-shadow:inset 0 0 0 1px var(--strong); }
 .input-thumb.input-self[draggable="true"] { cursor:grab; }
 .input-thumb.input-self:hover { transform:none; box-shadow:inset 0 0 0 1px var(--strong); }
-.input-thumb.input-blocked { border-color:color-mix(in srgb, var(--danger) 62%, var(--line)); box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--danger) 22%, var(--transparent)); }
-.input-thumb.input-blocked img, .input-thumb.input-blocked video { filter:grayscale(1); opacity:.36; }
-.input-thumb.input-blocked::after { content:""; position:absolute; left:2px; right:2px; top:50%; height:2px; background:var(--danger); transform:rotate(-35deg); box-shadow:0 0 0 1px color-mix(in srgb, var(--on-media) 55%, var(--transparent)); pointer-events:none; }
-.input-thumb.input-blocked::before { content:attr(data-blocked-label); position:absolute; left:3px; right:3px; bottom:3px; z-index:3; border-radius:8px; padding:2px 3px; background:color-mix(in srgb, var(--panel) 76%, var(--transparent)); color:var(--text); font-size:var(--font-micro, 10px); font-weight:800; line-height:1; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
 .input-thumb.dragging { opacity:.5; }
 .input-thumb.drop-before::before, .input-thumb.drop-after::after { content:""; position:absolute; top:-2px; bottom:-2px; width:2px; background:var(--strong); border-radius:999px; }
 .input-thumb.drop-before::before { left:-4px; }
@@ -1343,7 +1346,8 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .theme-dark .log-item.failed .log-thumb-square { background:color-mix(in srgb, var(--soft) 16%, var(--transparent)); }
 .log-thumb-square .log-media-card { width:100%; height:100%; border:0; border-radius:0; padding:0; }
 .log-thumb-square .log-history-image { width:100%; height:100%; object-fit:cover; border-radius:0; border:0; cursor:pointer; }
-.log-count-badge { position:absolute; right:6px; bottom:6px; min-width:20px; height:20px; padding:0 6px; border-radius:999px; background:color-mix(in srgb, var(--panel) 72%, var(--transparent)); color:var(--on-media); font-size:var(--font-caption); font-weight:900; display:flex; align-items:center; justify-content:center; pointer-events:none; }
+/* #657：底是半透明 --panel，字用 --text；用 --on-media 在浅色下是白字压近白底。 */
+.log-count-badge { position:absolute; right:6px; bottom:6px; min-width:20px; height:20px; padding:0 6px; border-radius:999px; background:color-mix(in srgb, var(--panel) 72%, var(--transparent)); color:var(--text); font-size:var(--font-caption); font-weight:900; display:flex; align-items:center; justify-content:center; pointer-events:none; }
 .log-thumb-placeholder { width:100%; height:100%; display:flex; align-items:center; justify-content:center; color:var(--faint); }
 .log-thumb-placeholder svg { width:22px; height:22px; }
 .log-thumb-actions { position:absolute; left:0; right:0; bottom:0; display:flex; gap:6px; padding:6px; background:linear-gradient(transparent, color-mix(in srgb, var(--panel) 55%, var(--transparent))); opacity:0; transition:opacity .14s ease; }
@@ -3488,10 +3492,11 @@ button.prompt-flow-context-image { cursor:pointer; }
     background:var(--soft); color:var(--text); border:1px solid var(--line) !important;
 }
 .asset-delete-warning-cancel:hover { background:var(--card); }
+/* #657：危险实色底配 --panel 字（深色的 --danger 是浅红，白字不到 4.5:1）；悬停混入 --text，两套主题的对比度都只升不降。 */
 .asset-delete-warning-confirm {
-    background:#ef4444; color:var(--on-solid);
+    background:var(--danger); color:var(--panel);
 }
-.asset-delete-warning-confirm:hover { background:#dc2626; }
+.asset-delete-warning-confirm:hover { background:color-mix(in srgb, var(--danger) 86%, var(--text)); }
 .asset-delete-warning-wide {
     background:transparent; color:#dc2626; border:1px solid #ef4444 !important;
 }

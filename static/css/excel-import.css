@@ -233,11 +233,11 @@
 }
 
 .excel-toast-success {
-    background: #4caf50;
-    color: var(--on-solid);
+    background: var(--ok);
+    color: var(--panel);
 }
 
 .excel-toast-error {
-    background: #f44336;
-    color: var(--on-solid);
+    background: var(--danger);
+    color: var(--panel);
 }
