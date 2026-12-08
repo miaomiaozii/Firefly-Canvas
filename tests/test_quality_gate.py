@@ -138,11 +138,15 @@ def unattributable_noise_source(targets, kind):
 
 
 class CanvasCouplingGateWiringTests(unittest.TestCase):
-    def test_fast_parallel_group_is_limited_to_independent_checks(self):
-        self.assertEqual(execution_groups(MODE_STEPS['fast'], fast=True)[0],
-                         ('parallel', ['javascript-syntax', 'javascript-types', 'canvas-coupling']))
-        self.assertEqual(execution_groups(MODE_STEPS['fast'])[0],
-                         ('sequential', ['javascript-syntax']))
+    def test_fast_parallel_groups_keep_application_and_egress_checks_separate(self):
+        names = MODE_STEPS['fast']
+        self.assertEqual(execution_groups(names, fast=True), [
+            ('parallel', ['javascript-syntax', 'javascript-types', 'canvas-coupling']),
+            ('parallel', ['excel-api-smoke', 'surface-contract']),
+            ('sequential', ['egress-attribution']),
+            ('parallel', ['doc-link-check', 'i18n-validate', 'studio-color-guard']),
+        ])
+        self.assertEqual(execution_groups(names), [('sequential', [name]) for name in names])
 
     def test_fast_mode_runs_canvas_coupling_ratchet(self):
         step = "canvas-coupling"
@@ -1312,7 +1316,8 @@ class GateTerminationTests(InProcessGateFixture):
                 {"name": "javascript-types", "reason": "in-flight-timeout"},
                 {"name": "canvas-coupling", "reason": "budget-before-worker"},
                 {"name": "excel-api-smoke", "reason": "budget-before-group"},
-                *({"name": name, "reason": "omitted-after-budget-break"} for name in MODE_STEPS["fast"][4:]),
+                {"name": "surface-contract", "reason": "budget-before-group"},
+                *({"name": name, "reason": "omitted-after-budget-break"} for name in MODE_STEPS["fast"][5:]),
             ],
         )
 
@@ -1417,17 +1422,25 @@ class GateOutcomeTests(InProcessGateFixture):
         self.assertEqual(report["first_failure"]["status"], "timed-out")
 
     def test_fast_mode_runs_isolated_syntax_and_contract_steps_and_reports_dirty_tree(self):
-        surface_command = STEP_DEFINITIONS["surface-contract"](sys.executable)
+        app_steps = ("excel-api-smoke", "surface-contract")
+        observed = {}
 
         def spawn(command, _repo_root, environment):
-            if list(command) == surface_command:
+            for name in app_steps:
+                if list(command) != STEP_DEFINITIONS[name](sys.executable):
+                    continue
                 self.assertEqual(environment.get("FIREFLY_TEST_MODE"), "1")
-                self.assertTrue(Path(environment["FIREFLY_RUNTIME_ROOT"]).is_dir())
-                self.assertTrue(Path(environment["FIREFLY_PROJECTS_ROOT"]).is_dir())
+                paths = {key: Path(environment[key]) for key in (
+                    "HOME", "USERPROFILE", "TMP", "TEMP", "FIREFLY_RUNTIME_ROOT", "FIREFLY_PROJECTS_ROOT",
+                )}
+                self.assertTrue(all(path.is_dir() for path in paths.values()))
+                observed[name] = paths
 
         result = self.run_gate(spawn=spawn, verify_git=True)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(set(observed), set(app_steps))
+        self.assertTrue(set(observed[app_steps[0]].values()).isdisjoint(observed[app_steps[1]].values()))
         report = self.report()
         self.assertEqual(report["mode"], "fast")
         self.assertEqual(report["budget_seconds"], 30)
@@ -1467,6 +1480,28 @@ class GateOutcomeTests(InProcessGateFixture):
         # Hooks need both outcomes in stderr without opening the report (#370).
         self.assertIn("[failed] javascript-syntax", result.stderr)
         self.assertIn("[passed] doc-link-check", result.stderr)
+
+    def test_fast_parallel_groups_report_one_injected_failure_without_losing_other_steps(self):
+        for failed_name in ("javascript-syntax", "excel-api-smoke", "i18n-validate"):
+            with self.subTest(step=failed_name):
+                failing_command = STEP_DEFINITIONS[failed_name](sys.executable)
+
+                def spawn(command, _repo_root, _environment):
+                    if list(command) == failing_command:
+                        return StepResponse(returncode=7, stderr="isolated step failure")
+
+                result = self.run_gate(mode="fast", spawn=spawn)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                report = self.report()
+                self.assertEqual(report["first_failure"]["name"], failed_name)
+                self.assertEqual(report["first_failure"]["exit_code"], 7)
+                self.assertEqual([
+                    (step["name"], step["status"], step.get("parallel_group", False))
+                    for step in report["steps"]
+                ], [
+                    (name, "failed" if name == failed_name else "passed", name != "egress-attribution")
+                    for name in MODE_STEPS["fast"]
+                ])
 
     def test_fast_mode_reports_every_failing_step_not_just_the_first(self):
         surface_command = STEP_DEFINITIONS["surface-contract"](sys.executable)

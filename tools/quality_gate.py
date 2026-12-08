@@ -662,6 +662,12 @@ BROWSER_EVIDENCE_STEP_NAMES = frozenset(
 PARALLEL_STEP_NAMES = BROWSER_EVIDENCE_STEP_NAMES | frozenset(
     UNIT_CONTRACT_PARALLEL_STEP_NAMES
 )
+FAST_APP_STEPS = ("excel-api-smoke", "surface-contract")
+FAST_PARALLEL_GROUPS = (
+    ("javascript-syntax", "javascript-types", "canvas-coupling"),
+    FAST_APP_STEPS,
+    ("doc-link-check", "i18n-validate", "studio-color-guard"),
+)
 
 # Issue #39 severity policy: a failed critical release journey is always an S1
 # blocker; every other failed step is S2 (blocks release by default, recorded
@@ -1723,6 +1729,25 @@ def create_execution_workspace(repo_root: Path, workspace_root: Path) -> int:
     return copied_files
 
 
+def writable_runtime_roots(root: Path) -> dict[str, str]:
+    home = root / "home"
+    temp = root / "temp"
+    runtime = root / "runtime"
+    projects = root / "projects"
+    for path in (home, temp, runtime, projects):
+        path.mkdir(parents=True, exist_ok=True)
+    return {
+        "FIREFLY_RUNTIME_ROOT": str(runtime),
+        "FIREFLY_PROJECTS_ROOT": str(projects),
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(home / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+        "TEMP": str(temp),
+        "TMP": str(temp),
+    }
+
+
 def isolated_environment(
     run_root: Path,
     repo_root: Path,
@@ -1736,17 +1761,14 @@ def isolated_environment(
     environment = {
         key: value for key, value in os.environ.items() if key.upper() in PASSTHROUGH_ENV_NAMES
     }
-    runtime_root = run_root / "runtime"
-    projects_root = run_root / "projects"
-    home_root = run_root / "home"
-    temp_root = run_root / "temp"
     pycache_root = run_root / "pycache"
     npmcache_root = run_root / "npm-cache"
     guard_root = run_root / "guard"
     guard_events = run_root / "guard-events.jsonl"
     retry_events = run_root / "retry-events.jsonl"
     child_events = run_root / "child-events.jsonl"
-    for path in (runtime_root, projects_root, home_root, temp_root, pycache_root, npmcache_root, guard_root):
+    environment.update(writable_runtime_roots(run_root))
+    for path in (pycache_root, npmcache_root, guard_root):
         path.mkdir(parents=True, exist_ok=True)
     (guard_root / "sitecustomize.py").write_text(
         textwrap.dedent(GUARD_SOURCE).lstrip(),
@@ -1786,14 +1808,6 @@ def isolated_environment(
             "FIREFLY_QUALITY_GATE_GUARD_EVENTS": str(guard_events),
             "FIREFLY_QUALITY_GATE_NODE_OPTIONS": node_options,
             "FIREFLY_QUALITY_GATE_RETRY_EVENTS": str(retry_events),
-            "FIREFLY_RUNTIME_ROOT": str(runtime_root),
-            "FIREFLY_PROJECTS_ROOT": str(projects_root),
-            "HOME": str(home_root),
-            "USERPROFILE": str(home_root),
-            "APPDATA": str(home_root / "AppData" / "Roaming"),
-            "LOCALAPPDATA": str(home_root / "AppData" / "Local"),
-            "TEMP": str(temp_root),
-            "TMP": str(temp_root),
             "PYTHONPYCACHEPREFIX": str(pycache_root),
             # #369：门内 npm 缓存的隔离落点——同 PYTHONPYCACHEPREFIX 的约定：
             # run_root 下专用目录 + 环境变量，绝不落本机 %LOCALAPPDATA%\npm-cache。
@@ -2769,16 +2783,22 @@ def _finalize_step(
 
 def execution_groups(names: tuple[str, ...], *, fast: bool = False) -> list[tuple[str, list[str]]]:
     """Group adjacent isolated steps while keeping all others sequential."""
+    fast_group_ids = {
+        name: index for index, members in enumerate(FAST_PARALLEL_GROUPS) for name in members
+    } if fast else {}
     groups: list[tuple[str, list[str]]] = []
+    previous_group = None
     for name in names:
-        if (name in PARALLEL_STEP_NAMES or is_unit_contract_shard(name)
-                or (fast and name in {"javascript-syntax", "javascript-types", "canvas-coupling"})):
-            if groups and groups[-1][0] == "parallel":
-                groups[-1][1].append(name)
-            else:
-                groups.append(("parallel", [name]))
-        else:
+        group = fast_group_ids.get(name)
+        if not fast and (name in PARALLEL_STEP_NAMES or is_unit_contract_shard(name)):
+            group = 0
+        if group is None:
             groups.append(("sequential", [name]))
+        elif group == previous_group:
+            groups[-1][1].append(name)
+        else:
+            groups.append(("parallel", [name]))
+        previous_group = group
     return groups
 
 
@@ -4179,6 +4199,9 @@ def main(argv: list[str] | None = None) -> int:
                                 **({'failure_diagnostics': {'completeness': 'incomplete', 'failures': []}} if is_private_test_step(name, commands[name]) else {}),
                             }, "budget-before-worker"
                         step_environment = dict(environment)
+                        if args.mode == "fast" and name in FAST_APP_STEPS:
+                            # App steps must not share settings, project files or temporary state.
+                            step_environment.update(writable_runtime_roots(run_root / "steps" / name))
                         sinks = step_sinks[name]
                         step_environment["FIREFLY_QUALITY_GATE_GUARD_EVENTS"] = str(sinks["guard"])
                         step_environment["FIREFLY_QUALITY_GATE_RETRY_EVENTS"] = str(sinks["retry"])
