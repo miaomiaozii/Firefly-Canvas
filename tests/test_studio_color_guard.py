@@ -157,6 +157,15 @@ def violations(files: dict[str, str], budgets: dict[str, dict[str, int]]) -> dic
     return result
 
 
+def spare_budget(files: dict[str, str], budgets: dict[str, dict[str, dict]]) -> dict[str, dict[str, int]]:
+    result = {}
+    for path, literals in sorted(budgets.items()):
+        unused = Counter({literal: item['count'] for literal, item in literals.items()}) - scan(path, files.get(path, ''))
+        if unused:
+            result[path] = dict(sorted(unused.items()))
+    return result
+
+
 def sources() -> dict[str, str]:
     return {p.relative_to(ROOT).as_posix(): p.read_text(encoding='utf-8')
             for p in sorted((ROOT / 'static').rglob('*'))
@@ -186,6 +195,9 @@ class StudioColorGuardTests(unittest.TestCase):
                 self.assertEqual(item['issues'], ['#378', '#417'])
                 self.assertGreater(item['count'], 0)
         self.assertEqual(violations(sources(), fixture['occurrences']), {})
+        # #658：预算必须等于实际次数。删掉字面量后留下的富余，别的改动可以原样花掉而不被发现。
+        self.assertEqual(spare_budget(sources(), fixture['occurrences']), {},
+                         'spare budget: run `python -m tests.test_studio_color_guard --tighten`')
 
     def test_new_color_and_new_occurrence_are_rejected_per_path(self):
         budget = {'static/css/a.css': {'#abc': {'count': 1, 'issues': ['#378', '#417']}}}
@@ -208,6 +220,8 @@ class StudioColorGuardTests(unittest.TestCase):
         self.assertEqual(tightened, {'static/css/a.css': {'#abc': item(1), '#def': item(1, note='keep'), 'red': item(1)}})
         self.assertEqual(list(tightened['static/css/a.css']), ['#abc', '#def', 'red'])
         self.assertEqual(violations(files, tightened), {'static/css/a.css': {'lime': 1, 'red': 1}})
+        self.assertEqual(spare_budget(files, budgets), {'static/css/a.css': {'#abc': 2, 'blue': 2}, 'static/css/deleted.css': {'#abc': 1}})
+        self.assertEqual(spare_budget(files, tightened), {})
 
     def test_css_syntax_and_false_positives(self):
         source = '''/* color: red */ #abc, #red:hover { color: #abcd; background: rgb(1 2 3 / 50%); border: 1px solid hsl(4 5% 6%); box-shadow: 0 0 1px ReD; --x: #12345678; content: "blue"; background-image: url(#fff); }'''
