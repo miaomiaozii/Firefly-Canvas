@@ -80,13 +80,17 @@ button, input, select, textarea { font-family: inherit; }
   font-weight: var(--weight-strong);
 }
 
-.settings-brand-mark {
-  --mark-size: calc(var(--space-12) + var(--space-6));
-  flex: 0 0 var(--mark-size);
-  height: var(--mark-size);
-  border-radius: var(--radius-pill);
-  background: radial-gradient(circle at 35% 35%, var(--accent), color-mix(in srgb, var(--accent) 40%, var(--transparent)));
-  box-shadow: 0 0 var(--space-8) var(--accent-soft);
+/* 用户 2026-12-08 裁定：设置页用和首页同一个萤火虫 logo，不再用金色圆点。尺寸和深色描边与首页 .project-brand-logo（#631/#644）一致。 */
+.settings-brand-logo {
+  display: block;
+  flex: none;
+  inline-size: calc(var(--space-12) + var(--space-6));
+  aspect-ratio: 1;
+  border-radius: var(--radius-image);
+}
+
+html.studio-theme-dark .settings-brand-logo {
+  box-shadow: 0 0 0 var(--space-1) color-mix(in srgb, var(--text) 70%, var(--card));
 }
 
 .settings-nav-group { display: grid; gap: var(--space-4); }
