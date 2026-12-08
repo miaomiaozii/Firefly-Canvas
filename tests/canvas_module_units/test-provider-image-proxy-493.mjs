@@ -3,11 +3,11 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../static/js/global-settings.js', import.meta.url), 'utf8');
-const translations = readFileSync(new URL('../static/js/i18n/studio.js', import.meta.url), 'utf8');
-const themeScript = readFileSync(new URL('../static/js/theme.js', import.meta.url), 'utf8');
-const preferenceScript = readFileSync(new URL('../static/js/global-preferences.js', import.meta.url), 'utf8');
-const html = readFileSync(new URL('../static/global-settings.html', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../../static/js/global-settings.js', import.meta.url), 'utf8');
+const translations = readFileSync(new URL('../../static/js/i18n/studio.js', import.meta.url), 'utf8');
+const themeScript = readFileSync(new URL('../../static/js/theme.js', import.meta.url), 'utf8');
+const preferenceScript = readFileSync(new URL('../../static/js/global-preferences.js', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../../static/global-settings.html', import.meta.url), 'utf8');
 const bypass = '[data-field="image_bypass_system_proxy"]';
 
 // VM/DOM 接缝守住设置序列化边界，不冒充浏览器布局或原生输入验收。
