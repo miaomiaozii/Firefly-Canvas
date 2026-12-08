@@ -1907,11 +1907,16 @@ function deriveImageNodeState({node, tasks=[], latest=null, failures=[], recover
     const flaggedMedia = body === 'media' && (node.resultDeleted === true || node.needsRegeneration === true);
     const badge = fetching ? 'fetch' : active ? '' : charged ? 'charged' : body === 'regen' || flaggedMedia ? 'regen' : '';
     const storedStart = generationTimeMs(node.runStartedAt);
-    const useReceiptTime = !active && latest?.startedAt > 0 && latest.startedAt >= storedStart
-        && latest.at >= latest.startedAt && ['succeeded','partial_failed'].includes(latest.status);
-    // An accepted retry can finish on a node that still carries the replaced run's start.
-    const start = active && originalTask ? originalTask.startedAt : useReceiptTime ? latest.startedAt : storedStart;
-    const end = active ? 0 : useReceiptTime ? latest.at : generationTimeMs(node.runFinishedAt);
+    // #647: an external terminal failure cannot inherit this node's previous run clock.
+    const unmatchedFailure = failure && (!latest || (failure.taskId !== latest.taskId && generationTimeMs(failure.at) >= latest.at));
+    const failedRun = !active && (latest?.imageFailure || unmatchedFailure);
+    const failedReceipt = failedRun && latest?.imageFailure && !unmatchedFailure;
+    // #639 R03: an accepted retry can finish on a node that still carries the replaced run's start.
+    const useReceiptTime = failedReceipt ? latest.startedAt > 0 && latest.completedAt >= latest.startedAt
+        : !failedRun && !active && latest?.startedAt > 0 && latest.startedAt >= storedStart
+            && latest.at >= latest.startedAt && ['succeeded','partial_failed'].includes(latest.status);
+    const start = active && originalTask ? originalTask.startedAt : useReceiptTime ? latest.startedAt : failedRun ? 0 : storedStart;
+    const end = active ? 0 : useReceiptTime ? latest.at : failedRun ? 0 : generationTimeMs(node.runFinishedAt);
     const elapsed = end ? (useReceiptTime ? latest.runMs ?? end - start : Number(node.runElapsedMs) || end - start) : now - start;
     const clock = !cancelled && !node.runTimerHidden && start && !retrievalOnly && (running || end && elapsed > 0)
         && (elapsed >= 1000 || !retrieval) ? {elapsed:Math.max(0, elapsed), running} : null;
@@ -5699,10 +5704,19 @@ function clearCompletedSourceBusyStates(){
     });
     return changed;
 }
-function hideCompletedRunTimers(){
+function hideCompletedRunTimers(latestGeneration=latestGenerationByNode(canvas?.history)){
     let changed = false;
     (canvasState.nodes || []).forEach(node => {
         if(!node || node.type === NODE_TYPE_PROMPT) return;
+        const receipt = isSmartImageNode(node) ? latestGeneration.get(node.id) : null;
+        if(receipt?.imageFailure){
+            // #647: a hide flag from an earlier completed run cannot hide this receipt on reload.
+            if(node.runTimerHidden && receipt.startedAt > generationTimeMs(node.runFinishedAt)){
+                node.runTimerHidden = false;
+                changed = true;
+            }
+            return;
+        }
         if(node.pending || node.running || !node.runFinishedAt || node.runTimerHidden) return;
         node.runTimerHidden = true;
         changed = true;
@@ -7670,6 +7684,7 @@ async function loadCanvas(){
         migrateSmartBatchSizes();
         canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
         const terminalTaskIds = terminalSmartGenerationTaskIds(canvas.history);
+        const restoredGeneration = latestGenerationByNode(canvas.history);
         canvasState.nodes.forEach(n => {
             pruneRegisteredSmartSubmissions(n, terminalTaskIds);
             pruneSettledSmartPendingTasks(n, terminalTaskIds);
@@ -7679,14 +7694,14 @@ async function loadCanvas(){
                 n.running = false;
                 ensureSmartPendingHistoryLogs(n, pendingTasks);
             } else if(smartNodeHasDisplayResult(n)){
-                markSmartNodeComplete(n, {hideTimer:true});
+                markSmartNodeComplete(n, {hideTimer:!isSmartImageNode(n) || !restoredGeneration.get(n.id)?.imageFailure});
             } else if(n.pending || n.queued){
                 clearSmartNodeBusyState(n);
             }
         });
         const cleanedCompletedState = clearCompletedNodeBusyStates();
         const recoveredLoopOutputs = recoverStuckLoopOutputsFromHistory();
-        const hiddenCompletedTimers = hideCompletedRunTimers();
+        const hiddenCompletedTimers = hideCompletedRunTimers(restoredGeneration);
         const cleanedDetachedInputs = cleanupDetachedRunInputRefs();
         canvas.nodes = canvasState.nodes;
         rebuildMarkedAssetIdsFromNodes();
@@ -11500,13 +11515,15 @@ function latestGenerationByNode(history){
         if(record?.type !== 'online-image' && record?.type !== 'online-video') continue;
         const nodeId = String(record.result_node_id || record.nodeId || '');
         if(!nodeId) continue;
-        const at = generationTimeMs(record.completed_at || record.created_at || record.createdAt);
+        const completedAt = generationTimeMs(record.completed_at);
+        const startedAt = generationTimeMs(record.created_at || record.createdAt);
+        const at = completedAt || startedAt;
         const previous = latest.get(nodeId);
         // #614: History may be reordered; equal timestamps use the later stored receipt.
         if(!previous || at >= previous.at){
-            const startedAt = generationTimeMs(record.created_at || record.createdAt);
             const runMs = record.runMs;
-            latest.set(nodeId, {at, startedAt, runMs:Number.isFinite(runMs) && runMs >= 0 ? runMs : null,
+            const imageFailure = record.type === 'online-image' && ['failed','timeout'].includes(record.status);
+            latest.set(nodeId, {at, startedAt, completedAt, imageFailure, runMs:Number.isFinite(runMs) && runMs >= 0 ? runMs : null,
                 status:record.status, taskId:record.task_id || record.taskId || record.request?.task_id});
         }
     }

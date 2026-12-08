@@ -78,6 +78,49 @@ test('#639 R03 completed retry keeps the latest receipt duration across clock ti
     assert.match(ctx.runTimePillHtml(node()), />3s<\/span>/);
 });
 
+for(const status of ['failed', 'timeout']){
+    test(`#647 ${status} shows this receipt's duration in open and reloaded pages`, () => {
+        const previousRun = 1800000000000 - 75 * 86400000;
+        const receipt = {id:`generation-external-${status}`, type:'online-image', result_node_id:'result',
+            task_id:'project_img_external', status, created_at:1800000002, completed_at:1800000005000, outputs:[]};
+        const oldClock = {runStartedAt:previousRun, runFinishedAt:receipt.completed_at,
+            runElapsedMs:receipt.completed_at - previousRun};
+        const failure = {taskId:receipt.task_id, error:'provider failure', at:receipt.completed_at + 300};
+        const activePage = setup({...oldClock, failedGenerationTasks:[failure]}, [receipt]);
+        const reloadedPage = setup({...oldClock, runFinishedAt:previousRun + 3000, runElapsedMs:3000,
+            runTimerHidden:true, resultDeleted:true}, [receipt]);
+        evaluate(reloadedPage.ctx, 'hideCompletedRunTimers()');
+        for(const page of [activePage, reloadedPage]){
+            const actual = page.ctx.readImageNodeState(page.node());
+            assert.equal(actual.body, page === activePage ? 'failure' : 'regen');
+            assert.equal(actual.clock?.elapsed, 3000);
+            assert.equal(actual.clock?.running, false);
+            assert.match(page.ctx.runTimePillHtml(page.node()), />3s<\/span>/);
+            evaluate(page.ctx, 'Date.now=()=>1800000018000;');
+            assert.match(page.ctx.runTimePillHtml(page.node()), />3s<\/span>/);
+        }
+        const sameRunHidden = setup({...oldClock, runTimerHidden:true}, [receipt]);
+        evaluate(sameRunHidden.ctx, 'hideCompletedRunTimers()');
+        assert.equal(sameRunHidden.ctx.runTimePillHtml(sameRunHidden.node()), '');
+    });
+}
+
+test('#647 a terminal without its own usable start cannot use a previous run timer', () => {
+    const oldClock = {runStartedAt:1793520000000, runFinishedAt:1800000005000, runElapsedMs:6480005000};
+    const failure = {taskId:'project_img_external', error:'provider failure', at:1800000005000};
+    const receipt = {id:'generation-external', type:'online-image', result_node_id:'result',
+        task_id:failure.taskId, status:'failed', completed_at:failure.at, runMs:3000, outputs:[]};
+    const older = {...receipt, id:'generation-older', task_id:'project_img_prior', status:'succeeded',
+        created_at:1793520000000, completed_at:1793520003000};
+    for(const history of [[older, receipt], [older], [older, {...receipt, created_at:NaN}],
+        [older, {...receipt, created_at:receipt.completed_at + 1}],
+        [older, {...receipt, created_at:1800000002000, completed_at:undefined}]]){
+        const page = setup({...oldClock, failedGenerationTasks:[failure]}, history);
+        assert.equal(page.ctx.readImageNodeState(page.node()).body, 'failure');
+        assert.equal(page.ctx.runTimePillHtml(page.node()), '');
+    }
+});
+
 async function retrieval({status, saved, pending}){
     const taskId = 'project_img_latest', historyId = 'retrieval-639';
     const item = {id:'slot', index:0, output_id:'output-exact', status, can_retrieve:status !== 'unavailable'};
