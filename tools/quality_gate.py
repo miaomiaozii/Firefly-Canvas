@@ -302,6 +302,7 @@ _blocked_paths = {
 _blocked_names = {
     "agy", "agy.exe", "antigravity", "antigravity.exe",
     "codex", "codex.cmd", "codex.exe",
+    "claude", "claude.cmd", "claude.exe",
     "gemini", "gemini.cmd", "gemini.exe",
     "gpt-image-2-skill", "gpt-image-2-skill.cmd", "gpt-image-2-skill.exe",
 }
@@ -327,7 +328,8 @@ _media_paths = {
     if os.path.basename(path).lower() in {"ffmpeg", "ffmpeg.exe", "ffprobe", "ffprobe.exe"}
 }
 _browser_paths = _allowed_paths - _python_paths - _tool_paths - _media_paths
-_allow_nested_quality_gate = os.environ.get("FIREFLY_QUALITY_GATE_SELF_TEST") == "1"
+_allow_nested_quality_gate = (os.environ.get("FIREFLY_QUALITY_GATE_SELF_TEST") == "1"
+                              and os.environ.get("FIREFLY_QUALITY_GATE_FULLPYTEST") != "1")
 _nested_quality_gate_script = os.path.normcase(os.path.realpath(
     os.environ.get("FIREFLY_QUALITY_GATE_SELF_TEST_SCRIPT", "")
 ))
@@ -616,29 +618,91 @@ def _native_path(path):
     return os.path.normcase(os.path.realpath(path))
 
 
-def _fullpytest_python_requires_marker(arguments):
-    # Interpreter switches end at -c, -m, or the script operand. Test
-    # code and script arguments are not interpreter flags.
-    consume = False
-    for argument in arguments:
-        if consume:
-            consume = False
+def _fullpytest_wrapper_targets():
+    import re
+
+    # Keep these templates in sync with agent_host.resolve_npm_cmd_wrapper without importing the app in sitecustomize.
+    npm = re.compile(r'"%_prog%"\s+"%dp0%\\(?P<script>[^"]+?)"\s+%\*', re.IGNORECASE)
+    python = re.compile(r'python\s+"%~dp0(?P<script>[^"]+?\.py)"\s*%\*', re.IGNORECASE)
+    forward = re.compile(r'CALL\s+"%~dp0(?P<target>[^"]+?\.cmd)"\s+%\*', re.IGNORECASE)
+    seen = set()
+    targets = set()
+    paths = [path for name in _blocked_names if (path := shutil.which(name))]
+    paths.extend(_blocked_paths)
+    while paths:
+        path = _native_path(paths.pop())
+        if path in seen or not path.endswith(('.cmd', '.bat')) or path.startswith(('//', '\\\\')):
             continue
-        if argument in {'--check-hash-based-pycs', '-W', '-X'}:
-            consume = True
+        seen.add(path)
+        try:
+            with open(path, encoding='utf-8', errors='ignore') as wrapper:
+                source = wrapper.read()
+        except OSError:
             continue
-        if argument in {'--', '-'} or not argument.startswith('-'):
+        folder = os.path.dirname(path)
+        if match := npm.search(source) or python.search(source):
+            script = match['script'].replace('\\', os.sep)
+            targets.add(_native_path(os.path.join(folder, script)))
+        elif match := forward.search(source):
+            paths.append(os.path.join(folder, match['target'].replace('%~dp0', '').strip()))
+    return targets
+
+
+if _fullpytest_guard:
+    _blocked_paths.update(_fullpytest_wrapper_targets())
+
+
+def _fullpytest_python_startup(arguments):
+    # Warning and implementation switches can consume the rest of a combined token or the next token.
+    requires_marker = False
+    args = iter(arguments)
+    for argument in args:
+        if argument == '--':
+            return requires_marker, next(args, None)
+        if argument == '-':
             break
+        if not argument.startswith('-'):
+            return requires_marker, argument
+        if argument == '--check-hash-based-pycs':
+            next(args, None)
         if argument.startswith('--'):
             continue
-        for option in argument[1:]:
+        for index, option in enumerate(argument[1:], 2):
             if option in 'SEI':
-                return True
+                requires_marker = True
             if option in 'cm':
-                return False
+                return requires_marker, None
             if option in 'WX':
+                if index == len(argument):
+                    next(args, None)
                 break
-    return False
+    return requires_marker, None
+
+
+def _fullpytest_python_requires_marker(arguments):
+    return _fullpytest_python_startup(arguments)[0]
+
+
+def _fullpytest_node_script(arguments):
+    # This describes option operands, not allowed options. Unknown flags still go to Node unchanged.
+    operands = {'-r', '--require', '--import', '-C', '--conditions', '--loader', '--experimental-loader',
+                '--env-file', '--env-file-if-exists', '--input-type', '--inspect-port', '--debug-port',
+                '--experimental-config-file', '--test-name-pattern', '--test-skip-pattern', '--test-reporter',
+                '--test-reporter-destination', '--test-concurrency', '--test-shard', '--test-timeout',
+                '--diagnostic-dir', '--redirect-warnings', '--title', '--openssl-config', '--icu-data-dir'}
+    args = iter(arguments)
+    for argument in args:
+        if argument == '--':
+            return next(args, None)
+        if argument == '-' or argument in {'--eval', '-e', '--print', '-p', '--run'}:
+            break
+        if argument.startswith(('--eval=', '--print=', '--run=')) or argument.startswith(('-e', '-p')) and not argument.startswith('--'):
+            break
+        if not argument.startswith('-'):
+            return argument
+        if argument in operands:
+            next(args, None)
+    return None
 
 
 def _fullpytest_local_git(arguments):
@@ -660,15 +724,20 @@ def _fullpytest_local_git(arguments):
             return not part.startswith('-') and part.lower() not in {
                 'fetch', 'fetch-pack', 'pull', 'push', 'clone', 'ls-remote', 'remote', 'submodule',
                 'send-pack', 'receive-pack', 'upload-pack', 'http-fetch', 'http-push',
-                'send-email', 'imap-send', 'svn', 'p4', 'credential', 'shell', 'update-server-info',
+                'send-email', 'imap-send', 'svn', 'p4', 'credential', 'shell', 'update-server-info', 'lfs',
             } and not part.lower().startswith(('remote-', 'credential-'))
     return False
 
 
-def _fullpytest_child_environment(environment, *, python=False, node=False, git=False):
+def _fullpytest_child_environment(environment, *, python=False, node=False, git=False, marked_native=False):
     # Preserve explicit fixture roots, encodings, and import paths. These
     # defaults are isolated already; only guard-owned settings are mandatory.
     child = dict(os.environ if environment is None else environment)
+    # Only the harness can set up the nested fast exception and per-item declarations.
+    for name in tuple(child):
+        key = name.upper() if os.name == 'nt' else name
+        if key.startswith('FIREFLY_QUALITY_GATE_SELF_TEST') or key == 'FIREFLY_QUALITY_GATE_ALLOW_CHILD':
+            child.pop(name)
     required = {name for name in _guard_environment_names
                 if name.startswith('FIREFLY_QUALITY_GATE_') and 'SELF_TEST' not in name}
     required.add('FIREFLY_QUALITY_GATE_FULLPYTEST')
@@ -679,6 +748,10 @@ def _fullpytest_child_environment(environment, *, python=False, node=False, git=
             raise PermissionError(f'fullpytest guard setting conflicts with child environment: {name}')
     for name in ('ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'):
         if name in startup:
+            # Marked native tools lack the Python/Node network hooks, so keep their proxy settings pinned.
+            if marked_native and any(key.upper() == name and value != startup[name] for key, value in child.items()):
+                _record('subprocess-executable', 'conflicting marked native proxy environment')
+                raise PermissionError(f'fullpytest marked native proxy setting conflicts: {name}')
             child.setdefault(name, startup[name])
     if 'FIREFLY_TEST_DISABLE_CLI_PROBES' in startup:
         child.setdefault('FIREFLY_TEST_DISABLE_CLI_PROBES', startup['FIREFLY_TEST_DISABLE_CLI_PROBES'])
@@ -905,9 +978,15 @@ class _GuardedPopen(_real_popen):
             python = normalized in _python_paths
             node = normalized in _tool_paths and basename in {'node', 'node.exe'}
             git = normalized in _tool_paths and basename in {'git', 'git.exe'}
+            requires_marker, script = _fullpytest_python_startup(command_arguments) if python else (False, None)
+            if node:
+                script = _fullpytest_node_script(command_arguments)
+            if script and _native_path(os.path.join(popen_kwargs.get('cwd') or os.getcwd(), script)) in _blocked_paths:
+                _record('provider-executable', os.path.basename(script))
+                raise PermissionError('quality gate denied provider executable via interpreter')
             marked = None
             kind = None
-            if python and _fullpytest_python_requires_marker(command_arguments):
+            if requires_marker:
                 kind = 'python'
                 marked = _fullpytest_marked_child(kind, basename, command_arguments, popen_kwargs)
             elif git and not _fullpytest_local_git(command_arguments):
@@ -919,7 +998,8 @@ class _GuardedPopen(_real_popen):
             if normalized not in _browser_paths:
                 popen_kwargs['executable'] = resolved_executable
                 popen_kwargs['env'] = _fullpytest_child_environment(
-                    popen_kwargs.get('env'), python=python or marked is not None, node=node, git=git)
+                    popen_kwargs.get('env'), python=python or marked is not None, node=node, git=git,
+                    marked_native=marked is not None and not python)
                 launch = [resolved_executable, *args[1:]]
                 if git:
                     launch[1:1] = ['--no-pager']
@@ -1092,7 +1172,9 @@ function appendEvent(file, event) {
   } catch (_) {}
 }
 function record(kind, target) {
-  // #232: process identity is needed to attribute the blocked attempt.
+  // #232：和 Python 钩子一样带 pid/ppid/可执行路径。少了这三个，node 触发的
+  // 边界事件在证据里归属不到发起进程（kind=network 又不在只记不判红的
+  // 噪声清单里），会被归成 unattributed 直接 S0，而读证据的人不知道是谁。
   appendEvent(eventFile, {
     kind,
     target: privateTestEvents && target && target !== 'egress-attribution-probe.invalid' ? '<redacted>' : String(target),
@@ -1112,11 +1194,14 @@ function endpoint(prefix, value) {
   }
   return prefix;
 }
-function denied(kind, target) {
+function boundaryError(kind, target) {
   record(kind, target);
   const error = new Error(`quality gate denied Node boundary: ${target}`);
   error.code = 'FIREFLY_QUALITY_GATE_DENIED';
-  throw error;
+  return error;
+}
+function denied(kind, target) {
+  throw boundaryError(kind, target);
 }
 const childProcess = require('node:child_process');
 const spawnSync = childProcess.spawnSync;
@@ -1229,6 +1314,63 @@ if (process.env.FIREFLY_QUALITY_GATE_FULLPYTEST === '1') {
   };
 }
 const net = require('node:net');
+const {lookup: systemLookup} = require('node:dns');
+const {isIP, _normalizeArgs: normalizeSocketArgs} = net;
+const socketConnect = net.Socket.prototype.connect;
+const [normalizedSocketArgs] = Object.getOwnPropertySymbols(normalizeSocketArgs([]));
+const socketBoundary = 'node:net.Socket.connect';
+const loopbackAddresses = new net.BlockList();
+loopbackAddresses.addSubnet('127.0.0.0', 8, 'ipv4');
+loopbackAddresses.addAddress('::1', 'ipv6');
+function isLoopbackAddress(address) {
+  const family = typeof address === 'string' && isIP(address);
+  return !!family && loopbackAddresses.check(address, `ipv${family}`);
+}
+function loopbackLookup(lookup, port) {
+  // The name check alone cannot constrain an OS or caller-supplied resolver's answers.
+  return (host, options, done) => {
+    const all = options.all;
+    return lookup(host, options, (error, result, family) => {
+      if (error) return done(error);
+      const answers = all && Array.isArray(result) ? result : [{address: result, family}];
+      const addresses = [];
+      for (const answer of answers) {
+        const {address, family: addressFamily} = answer ?? {};
+        if (!isLoopbackAddress(address)) {
+          return done(boundaryError('network', endpoint(socketBoundary, {host: address || host, port})));
+        }
+        addresses.push({address, family: addressFamily});
+      }
+      if (!addresses.length) return done(new Error(`no addresses found for ${host}`));
+      return done(null, all ? addresses : addresses[0].address, family);
+    });
+  };
+}
+net.Socket.prototype.connect = function (...args) {
+  // Internal callers can pass Node's already-normalized options/callback tuple.
+  const [options, callback] = Array.isArray(args[0]) && args[0][normalizedSocketArgs]
+    ? args[0] : normalizeSocketArgs(args);
+  const {path} = options;
+  if (path) {
+    // Unix-domain paths are local; on Windows an IPC path can name a remote pipe server.
+    if (typeof path !== 'string' || (process.platform === 'win32' && !/^\\\\[.?]\\pipe\\/i.test(path))) {
+      return denied('network', endpoint(socketBoundary, {path}));
+    }
+    return socketConnect.call(this, {__proto__: options, path}, callback);
+  }
+  const host = options.host || 'localhost';
+  const {port} = options;
+  // Pass the checked destination to Node without reading the caller's host/path again.
+  const checked = {__proto__: options, host, path, port};
+  if (isLoopbackAddress(host)) return socketConnect.call(this, checked, callback);
+  const name = typeof host === 'string' ? host.toLowerCase() : '';
+  if (name !== 'localhost' && !name.endsWith('.localhost')) {
+    return denied('network', endpoint(socketBoundary, {host, port}));
+  }
+  const resolver = options.lookup ?? systemLookup;
+  const lookup = typeof resolver === 'function' ? loopbackLookup(resolver, port) : resolver;
+  return socketConnect.call(this, {...checked, __proto__: options, lookup}, callback);
+};
 net.connect = (...args) => denied('network', endpoint('node:net.connect', args[0]));
 net.createConnection = (...args) => denied('network', endpoint('node:net.createConnection', args[0]));
 const dgram = require('node:dgram');
@@ -2814,7 +2956,8 @@ def main(argv: list[str] | None = None) -> int:
     ) as temporary:
         run_root = Path(temporary)
         workspace_root = run_root / "workspace"
-        # #361: A nested fixture owns this job, not the host's previous runs.
+        # #361: Direct mode reaps prior owned stragglers and starts its job with the first child.
+        # A nested fixture owns this job, not the host's previous runs.
         process_lifecycle = (
             {"scanned": 0, "reaped": [], "note": "nested fast does not sweep unrelated host processes"}
             if nested_temp is not None else dict(reap_leftover_runs(run_root.name))

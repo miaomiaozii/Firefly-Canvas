@@ -132,6 +132,7 @@ if __name__ != '__main__':
 
     @pytest.mark.allow_child('python', reason='Run the -I wire probe with its own audit hook, private roots and socketless in-memory transport')
     def test_image_adapter_exact_baseline_wire_571(tmp_path):
+        # Isolate the real main import, including its process-global env and app state.
         script = Path(__file__).resolve()
         source = Path(os.environ.get('FIREFLY_WIRE_TEST_REPO', script.parents[1])).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix='wire-571-', dir=tmp_path) as work:

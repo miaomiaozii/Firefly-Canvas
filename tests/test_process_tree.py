@@ -173,6 +173,118 @@ class FullPytestNativeChildTests(unittest.TestCase):
             self.assertIn('invalid or inherited allow_child marker', (root / 'invalid.log').read_text(encoding='utf-8'))
 
 
+class FullPytestGuardReturnTests(unittest.TestCase):
+    @unittest.skipIf(os.getenv('FIREFLY_QUALITY_GATE') == '1', 'requires its own independent sitecustomize')
+    def test_fullpytest_guards_provider_identity_and_child_environment(self):
+        tree = Path(__file__).resolve().parents[1]
+        if not all(fullpytest_par.gate.shutil.which(tool) for tool in ('node', 'git')):
+            self.skipTest('requires Node and Git')
+        with tempfile.TemporaryDirectory(prefix='firefly-fullpytest-policy-') as temporary:
+            root = Path(temporary).resolve()
+            shims = root / 'shims'
+            shims.mkdir()
+            wrapper = shims / 'codex.cmd'
+            wrapper.write_text(r'"%_prog%" "%dp0%\inert-entry.js" %*' + '\n', encoding='utf-8')
+            wrapper.chmod(0o700)
+            (shims / 'inert-entry.js').write_text('// Test fixture: never executed.\n', encoding='utf-8')
+            probe = root / 'test_guard_return_probe.py'
+            probe.write_text(textwrap.dedent('''\
+                import os
+                import shutil
+                from pathlib import Path
+                import subprocess
+                import sys
+                from unittest import mock
+
+                import pytest
+                import sitecustomize as guard
+
+                ROOT = Path.cwd()
+
+                def blocked(argv, *, message=None, **options):
+                    with (mock.patch.object(guard._real_popen, '__init__', side_effect=AssertionError('reached OS spawn')),
+                          pytest.raises(PermissionError, match=message)):
+                        subprocess.Popen(argv, cwd=ROOT, **options)
+
+                @pytest.mark.parametrize('mode', ['direct', 'finalized', 'node-option'])
+                def test_provider_identity(mode):
+                    from app.services.agent_host import finalize_spawn_argv
+
+                    wrapper = Path(shutil.which('codex.cmd'))
+                    assert wrapper == Path(__file__).with_name('shims') / 'codex.cmd'
+                    script = wrapper.with_name('inert-entry.js')
+                    node = shutil.which('node')
+                    resolved = finalize_spawn_argv([str(wrapper), '--version'])
+                    assert Path(resolved[1]).resolve() == script.resolve()
+                    argv = {'direct': [node, str(script), '--version'], 'finalized': resolved,
+                            'node-option': [node, '--conditions', 'fixture', '--', str(script)]}[mode]
+                    blocked(argv, message='provider executable')
+
+                def captured_env(argv, env):
+                    def inert_spawn(process, *_args, **_kwargs):
+                        process.pid = os.getpid()
+
+                    with (mock.patch.object(guard._real_popen, '__init__', autospec=True, side_effect=inert_spawn) as launch,
+                          mock.patch.object(guard, '_record_child')):
+                        subprocess.Popen(argv, cwd=ROOT, env=env)
+                    return launch.call_args.kwargs['env']
+
+                def test_no_nested_gate_exception_in_worker_children():
+                    env = dict(os.environ, FIREFLY_QUALITY_GATE_SELF_TEST='1',
+                               FIREFLY_QUALITY_GATE_SELF_TEST_SCRIPT='inert-script')
+                    prepared = captured_env([sys.executable, '-c', 'pass'], env)
+                    assert 'FIREFLY_QUALITY_GATE_SELF_TEST' not in prepared
+                    assert 'FIREFLY_QUALITY_GATE_SELF_TEST_SCRIPT' not in prepared
+
+                @pytest.mark.parametrize('flags', [('-bW', 'x', '-I'), ('-Wx', '-I'), ('-X', 'utf8', '-I')])
+                def test_python_option_operand(flags):
+                    blocked([sys.executable, *flags, '-c', 'pass'])
+
+                @pytest.mark.skipif(os.name != 'nt', reason='Windows PowerShell fixture')
+                @pytest.mark.allow_child('powershell', reason='Inspect native child environment without spawning it')
+                def test_native_proxy_is_not_overridden():
+                    powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+                    for name in ('ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'):
+                        child = os.environ.copy()
+                        child[name] = ''
+                        blocked([str(powershell), '-NoProfile'], message='proxy', env=child)
+                    python_env = guard._fullpytest_child_environment(dict(os.environ, HTTP_PROXY=''), python=True)
+                    assert python_env['HTTP_PROXY'] == ''
+
+                def test_git_transport_environment(tmp_path):
+                    env = {**os.environ, 'FIREFLY_QUALITY_GATE_ALLOW_CHILD': 'python'}
+                    prepared = captured_env(['git', 'ls-files'], env)
+                    assert prepared['GIT_ALLOW_PROTOCOL'] == ''
+                    assert prepared['GIT_NO_LAZY_FETCH'] == '1'
+                    assert 'FIREFLY_QUALITY_GATE_ALLOW_CHILD' not in prepared
+                    local = tmp_path / 'fixture.git'
+                    subprocess.run(['git', 'init', '--bare', str(local)], cwd=ROOT, check=True, capture_output=True)
+                    local_worktree = tmp_path / 'local'
+                    subprocess.run(['git', 'init', str(local_worktree)], cwd=ROOT, check=True, capture_output=True)
+                    result = subprocess.run(['git', '-c', 'alias.x=fetch', 'x', str(local)], cwd=local_worktree,
+                                            env=dict(os.environ, LC_ALL='C'), capture_output=True, text=True)
+                    assert result.returncode != 0 and "transport 'file' not allowed" in result.stderr
+
+                def test_environment_cannot_forge_native_declaration(monkeypatch):
+                    monkeypatch.setenv('FIREFLY_QUALITY_GATE_ALLOW_CHILD', 'python')
+                    monkeypatch.setenv('PYTEST_CURRENT_TEST', 'test_marked')
+                    blocked([sys.executable, '-I', '-c', 'pass'])
+
+                def test_git_denies_lfs_before_native_launch():
+                    blocked(['git', 'lfs', 'version'])
+                '''), encoding='utf-8')
+            roots = [f'--rootdir={root}', f'--confcutdir={root}']
+            with mock.patch.dict(os.environ, {'PATH': os.pathsep.join((str(shims), os.environ['PATH']))}):
+                results = fullpytest_par.run_workers(tree, root, root / 'scratch', 'http://127.0.0.1:9',
+                                                    {'policy': [*roots, str(probe)]}, 100)
+            result = fullpytest_par.worker_result('policy', root, root / 'scratch', results['policy'])
+            self.assertEqual(result['rc'], 0, (root / 'policy.log').read_text(encoding='utf-8'))
+            self.assertIsNone(result['incomplete'])
+            self.assertEqual(result['blocking_guard_events'], {
+                'provider-executable': 3, 'subprocess-executable': 9 if os.name == 'nt' else 5,
+            })
+
+
 PARENT_CODE = r"""
 import json, subprocess, sys, time
 sys.stdin.readline()   # 等测试把父进程挂进作业再开工——孙进程必须在「已在作业里」之后出生

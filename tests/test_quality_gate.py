@@ -2373,6 +2373,127 @@ class GatePythonGuardIntegrationTests(GateFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class GateNodeSocketGuardTests(GateTempPaths):
+    def run_node_guard_fixture(self, source):
+        root = Path(self.temp_dir.name)
+        event_file = root / "node-events.jsonl"
+        (root / "node-guard.cjs").write_text(quality_gate.NODE_GUARD_SOURCE, encoding="utf-8")
+        script = root / "socket-fixture.cjs"
+        script.write_text(
+            f"process.env.FIREFLY_QUALITY_GATE_GUARD_EVENTS = {json.dumps(str(event_file))};\n"
+            "delete process.env.FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS;\n"
+            + source,
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [trusted_node_executable(), str(script)], capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = event_file.read_text(encoding="utf-8").splitlines() if event_file.exists() else []
+        return json.loads(result.stdout), [json.loads(line) for line in lines]
+
+    def test_denies_nonloopback_before_native_connect(self):
+        result, events = self.run_node_guard_fixture(r"""
+const net = require('node:net');
+const tls = require('node:tls');
+const http2 = require('node:http2');
+const dns = require('node:dns');
+const {TCP} = process.binding('tcp_wrap');
+const {Pipe} = process.binding('pipe_wrap');
+const {UV_ECONNREFUSED} = process.binding('uv');
+const nativeCalls = [];
+// Stub the native boundary, not Socket.connect: the fixture must be inert even without the guard.
+for (const [proto, method] of [[TCP.prototype, 'connect'], [TCP.prototype, 'connect6'], [Pipe.prototype, 'connect']]) {
+  proto[method] = (_request, host, port) => {
+    nativeCalls.push({method, host, port});
+    return UV_ECONNREFUSED;
+  };
+}
+dns.lookup = (host, _options, callback) => {
+  nativeCalls.push({method: 'lookup', host});
+  callback(new Error('inert DNS fixture'));
+};
+require('./node-guard.cjs');
+
+const host = '198.51.100.7';
+const errors = {};
+for (const [name, connect] of Object.entries({
+  tls: () => tls.connect(443, host),
+  http2: () => http2.connect(`https://${host}`),
+  options: () => new net.Socket().connect({host, port: 443}),
+  positional: () => new net.Socket().connect('443', host),
+})) {
+  try {
+    connect().on('error', () => {});
+  } catch (error) {
+    errors[name] = error.code;
+  }
+}
+setImmediate(() => console.log(JSON.stringify({errors, nativeCalls})));
+""")
+        self.assertEqual(result["nativeCalls"], [], result)
+        self.assertEqual(
+            result["errors"],
+            dict.fromkeys(("tls", "http2", "options", "positional"), "FIREFLY_QUALITY_GATE_DENIED"),
+        )
+        self.assertEqual(
+            [(event["kind"], event["target"]) for event in events],
+            [("network", "node:net.Socket.connect:198.51.100.7:443")] * 4,
+        )
+
+    def test_preserves_loopback_tls_and_http_over_sockets(self):
+        result, events = self.run_node_guard_fixture(r"""
+const {once} = require('node:events');
+const http = require('node:http');
+const net = require('node:net');
+const tls = require('node:tls');
+require('./node-guard.cjs');
+
+async function exchange(server, connect, send) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const client = connect(server.address().port);
+  try {
+    const chunks = [];
+    client.on('data', chunk => chunks.push(chunk));
+    if (send) client.write(send);
+    await once(client, 'end');
+    return Buffer.concat(chunks).toString();
+  } finally {
+    client.destroy();
+    server.close();
+  }
+}
+
+async function main() {
+  // Keep the public HTTP client exports denied; exercise HTTP over the existing direct socket path.
+  const httpResponse = await exchange(
+    http.createServer((_request, response) => response.end('local http')),
+    port => new net.Socket().connect({
+      host: 'localhost', family: 4, port,
+      lookup: (_host, _options, callback) => callback(null, '127.0.0.1', 4),
+    }),
+    'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+  );
+  // The fixture-only pre-shared key authenticates this handshake without a certificate identity.
+  const psk = Buffer.alloc(16, 42);
+  const options = {maxVersion: 'TLSv1.2', ciphers: 'PSK-AES128-GCM-SHA256'};
+  const tlsResponse = await exchange(
+    tls.createServer({...options, pskCallback: () => psk}, socket => socket.end('local tls')),
+    port => tls.connect(port, '127.0.0.1', {
+      ...options, pskCallback: () => ({psk, identity: 'fixture'}), checkServerIdentity: () => undefined,
+    }),
+  );
+  console.log(JSON.stringify({httpResponse, tlsResponse}));
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+        self.assertTrue(result["httpResponse"].startswith("HTTP/1.1 200 OK\r\n"), result)
+        self.assertIn("local http", result["httpResponse"])
+        self.assertEqual(result["tlsResponse"], "local tls")
+        self.assertEqual(events, [])
+
+
 class GateNodeGuardIntegrationTests(GateFixture):
     def test_node_boundary_event_carries_process_identity(self):
         # #232：node 钩子的 record() 只写 kind/target，不带 pid——所以 node 触发的

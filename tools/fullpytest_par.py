@@ -255,6 +255,9 @@ def run_workers(
             for name, targets in groups.items():
                 root = scratch / name
                 env = gate.isolated_environment(root, tree, proxy_url)
+                # #655: Match direct pytest; a locale-default parent must not decode forced UTF-8 child output.
+                env.pop('PYTHONUTF8', None)
+                env.pop('PYTHONIOENCODING', None)
                 env['PYTHONPATH'] = str(root / 'guard')
                 env.update(PYTHONDONTWRITEBYTECODE='1', FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS='1',
                            FIREFLY_QUALITY_GATE_FULLPYTEST='1',
