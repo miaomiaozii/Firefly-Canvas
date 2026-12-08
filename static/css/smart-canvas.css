@@ -3497,10 +3497,11 @@ button.prompt-flow-context-image { cursor:pointer; }
     background:var(--danger); color:var(--panel);
 }
 .asset-delete-warning-confirm:hover { background:color-mix(in srgb, var(--danger) 86%, var(--text)); }
+/* #657：与旁边的「永久删除」用同一个 --danger；写死的 #dc2626 在深色弹窗底上只有 3.57:1。 */
 .asset-delete-warning-wide {
-    background:transparent; color:#dc2626; border:1px solid #ef4444 !important;
+    background:transparent; color:var(--danger); border:1px solid var(--danger) !important;
 }
-.asset-delete-warning-wide:hover { background:rgba(239,68,68,.08); }
+.asset-delete-warning-wide:hover { background:color-mix(in srgb, var(--danger) 8%, var(--transparent)); }
 
 /* #90：批量待出图格子（可点击） + 生成任务详情弹窗 */
 .batch-cell-clickable { cursor:pointer; }
