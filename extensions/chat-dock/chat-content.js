@@ -10,6 +10,15 @@
     P.listenForDockProof('chat');
   }
 
+  const foundation = await chrome.runtime.sendMessage({action: P.CAPTURE_FOUNDATION}).catch(() => null);
+  if (typeof foundation !== 'string') return;
+  const packaged = new CSSStyleSheet();
+  packaged.replaceSync(foundation);
+  const tokensFor = selector => [...packaged.cssRules].find(rule => rule.selectorText === selector)?.style.cssText;
+  const light = tokensFor(':root');
+  const dark = tokensFor('html.studio-theme-dark');
+  if (!light || !dark) return;
+
   const host = document.createElement('div');
   host.id = 'firefly-chat-capture-host';
   const shadow = host.attachShadow({mode: 'open'});
@@ -18,17 +27,23 @@
     :host { all: initial !important; display: block !important; position: fixed !important;
       inset: 0 !important; z-index: 2147483647 !important; pointer-events: none !important; }
     [hidden] { display: none !important; }
-    #controls, #feedback { position: absolute; color: #fff; background: #202838; direction: ltr;
-      box-shadow: 0 2px 10px #0006; border-radius: 8px; font: 14px/1.5 system-ui, sans-serif; }
-    #controls { pointer-events: auto; padding: 4px; }
-    #feedback { bottom: 16px; right: 16px; max-width: min(320px, calc(100vw - 56px)); padding: 8px 12px; }
-    button { display: block; color: inherit; background: #354560; font: inherit; white-space: nowrap;
-      padding: 4px 8px; border: 1px solid #647493; border-radius: 5px; cursor: pointer; }
-    button:hover:not(:disabled) { background: #4c6288; }
-    button:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+    /* Site selectors and token names cannot theme the extension's own controls. */
+    #controls, #feedback { ${light} }
+    @media (prefers-color-scheme: dark) { #controls, #feedback { ${dark} } }
+    #controls, #feedback { position: absolute; color: var(--text); background: var(--panel); direction: ltr;
+      box-shadow: var(--shadow-overlay); border-radius: var(--radius-image);
+      font: var(--weight-regular) var(--font-control)/var(--line-body) var(--font-sans); }
+    #controls { pointer-events: auto; padding: var(--space-4); }
+    #feedback { bottom: var(--space-16); right: var(--space-16); max-width: min(320px, calc(100vw - 56px));
+      padding: var(--space-8) var(--space-12); }
+    button { display: block; color: inherit; background: var(--card); font: inherit; white-space: nowrap;
+      padding: var(--space-4) var(--space-8); border: 1px solid var(--control-line);
+      border-radius: var(--radius-utility); cursor: pointer; }
+    button:hover:not(:disabled) { background: var(--raised); }
+    button:focus-visible { outline: 2px solid var(--select); outline-offset: -2px; }
     button:disabled { opacity: .6; cursor: not-allowed; }
-    #text-menu { display: grid; gap: 4px; padding-top: 4px; }
-    #append-reason { margin: 0; max-width: 14em; font-size: 12px; }
+    #text-menu { display: grid; gap: var(--space-4); padding-top: var(--space-4); }
+    #append-reason { margin: 0; max-width: 14em; color: var(--muted); font-size: var(--font-caption); }
   `);
   shadow.adoptedStyleSheets = [style];
   function element(parent, tag, id, attrs = {}, label = '') {
@@ -73,10 +88,24 @@
     const {left, top, right, bottom} = capture.rect;
     const width = controls.offsetWidth;
     const height = controls.offsetHeight;
-    const image = capture.kind === 'image';
-    const x = image ? right - width : left;
-    const y = image ? top : (top >= height + 8 ? top - height - 4 : bottom + 4);
-    controls.style.left = `${Math.max(4, Math.min(x, innerWidth - width - 4))}px`;
+    if (capture.kind === 'image') {
+      const gap = 4;
+      const visibleLeft = Math.max(0, left);
+      const visibleRight = Math.min(innerWidth, right);
+      const visibleBottom = Math.min(innerHeight, bottom);
+      // Reserve both upper corners for the site's own actions, even on short or clipped attachments.
+      const fits = visibleRight - visibleLeft >= width + 2 * gap &&
+        visibleBottom - Math.max(0, top) >= 2 * (height + gap);
+      const x = Math.max(gap, Math.min(visibleLeft + gap, innerWidth - width - gap));
+      const y = fits ? visibleBottom - height - gap : bottom + gap;
+      if (y + height > innerHeight || width + 2 * gap > innerWidth) return dismiss();
+      controls.style.left = `${x}px`;
+      controls.style.top = `${y}px`;
+      if (!fits) capture.below = {left: Math.min(left, x), right: Math.max(right, x + width), bottom: y + height};
+      return;
+    }
+    const y = top >= height + 8 ? top - height - 4 : bottom + 4;
+    controls.style.left = `${Math.max(4, Math.min(left, innerWidth - width - 4))}px`;
     controls.style.top = `${Math.max(4, Math.min(y, innerHeight - height - 4))}px`;
   }
 
@@ -170,7 +199,17 @@
     if (url) {
       const rect = image.getBoundingClientRect();
       if (rect.width && rect.height) show({kind: 'image', image, url, rect});
-    } else if (capture?.kind === 'image') dismiss();
+    } else if (capture?.kind === 'image' && !withinImageReach(event)) dismiss();
+  }, true);
+
+  function withinImageReach({clientX: x, clientY: y}) {
+    const {rect, below} = capture;
+    return (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) ||
+      (below && y >= rect.bottom && y <= below.bottom && x >= below.left && x <= below.right);
+  }
+  // Crossing the gap to an outside chip doesn't require an overlay that intercepts site clicks.
+  window.addEventListener('pointermove', event => {
+    if (event.isTrusted && capture?.kind === 'image' && !withinControls(event) && !withinImageReach(event)) dismiss();
   }, true);
 
   controls.addEventListener('pointerdown', event => {

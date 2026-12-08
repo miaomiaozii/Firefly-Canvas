@@ -22,6 +22,8 @@
   const DOCK_TITLE_READY = 'firefly.chat-dock.title-ready';
   const DOCK_TITLE_REQUEST = 'firefly.chat-dock.title-request';
   const DOCK_TITLE = 'firefly.chat-dock.title';
+  const DOCK_THEME = 'firefly.chat-dock.theme';
+  const CAPTURE_FOUNDATION = 'firefly.chat-capture.foundation';
   const MAX_TITLE_LENGTH = 200;
   const MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
   const ERRORS = new Set([
@@ -99,6 +101,11 @@
       typeof data.title === 'string' && data.title.length <= MAX_TITLE_LENGTH;
   }
 
+  function validDockTheme(data) {
+    return exactKeys(data, ['action', 'nonce', 'theme']) && data.action === DOCK_THEME && titleNonce(data.nonce) &&
+      (data.theme === 'light' || data.theme === 'dark');
+  }
+
   function clipDockTitle(title) {
     // A UTF-16 cap must not turn an emoji cut at the boundary into a broken character.
     return title.length <= MAX_TITLE_LENGTH ? title : title.slice(0, MAX_TITLE_LENGTH).replace(/[\uD800-\uDBFF]$/u, '');
@@ -153,6 +160,7 @@
     CHANNEL, DEFAULT_ORIGIN, ORIGIN_KEY, CANVAS_PATH, RELAY_ID, SET_ORIGIN, MAX_TEXT, MAX_BYTES, DOCK_READY, DOCK_PROBE, DOCK_PROOF,
     dockChild, listenForDockProof, dockCaptureSite: (site, framed) => DOCK_CAPTURE_SITES.has(site) || (SITES.has(site) && framed?.[site] === true),
     DOCK_TITLE_READY, DOCK_TITLE_REQUEST, DOCK_TITLE, validDockTitleRequest, validDockTitle, clipDockTitle,
+    DOCK_THEME, validDockTheme, CAPTURE_FOUNDATION,
     chatSite, parseOrigin, originSetting, isCanvasURL, canvasPatterns, chooseCanvas, exactKeys, validCapture,
     failure, response, supportedMime: mime => MIMES.has(mime), errorText: error => STRINGS[error] ?? STRINGS.CAPTURE_FAILED,
   });

@@ -483,6 +483,8 @@ test('allowed mock survives layout changes; switching sites preserves the curren
     assert.deepEqual(await panel.boundingBox(), floating);
     await page.reload();
     await input.waitFor();
+    await canvas.getByRole('link', {name: '打开画布'}).click();
+    await canvas.getByRole('textbox', {name: '提示词'}).waitFor();
     assert.deepEqual(await panel.boundingBox(), floating);
     await sites.selectOption('gemini.google.com');
     assert.deepEqual(await panel.boundingBox(), floating);
@@ -490,7 +492,9 @@ test('allowed mock survives layout changes; switching sites preserves the curren
     for (const [width, height] of [[1440, 900], [1100, 800], [390, 844]]) {
       await page.setViewportSize({width, height});
       for (const theme of ['light','dark']) {
-        await page.emulateMedia({colorScheme: theme});
+        await canvas.getByRole('textbox', {name: '提示词'}).evaluate((_, dark) => {
+          document.documentElement.classList.toggle('studio-theme-dark', dark);
+        }, theme === 'dark');
         await page.waitForFunction(want => document.documentElement.classList.contains('studio-theme-dark') === want, theme === 'dark');
         for (const [index, mode] of ['左侧停靠', '右侧停靠', '浮动'].entries()) {
           await pressMode(mode);

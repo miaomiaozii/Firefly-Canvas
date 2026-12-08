@@ -9,21 +9,29 @@
   if (docked) {
     P.listenForDockProof('canvas');
     FireflyChatDockDirect.listenInCanvas();
-    listenForTitleRequest();
+    listenForMetadataRequest();
   }
   FireflyChatDockSettingsHello.listenForPage(P.isCanvasURL);
 
-  function listenForTitleRequest() {
+  function listenForMetadataRequest() {
     const parent = window.parent;
     const shellOrigin = `chrome-extension://${chrome.runtime.id}`;
     let nonce;
     let lastTitle;
-    function publish() {
+    let lastTheme;
+    function publishTitle() {
       if (!nonce) return;
       const title = P.clipDockTitle(document.title);
       if (title === lastTitle) return;
       lastTitle = title;
       parent.postMessage({action: P.DOCK_TITLE, nonce, title}, shellOrigin);
+    }
+    function publishTheme() {
+      if (!nonce) return;
+      const theme = document.documentElement.classList.contains('studio-theme-dark') ? 'dark' : 'light';
+      if (theme === lastTheme) return;
+      lastTheme = theme;
+      parent.postMessage({action: P.DOCK_THEME, nonce, theme}, shellOrigin);
     }
 
     window.addEventListener('message', event => {
@@ -31,12 +39,14 @@
           !P.validDockTitleRequest(event.data)) return;
       if (event.data.nonce !== nonce) {
         nonce = event.data.nonce;
-        lastTitle = undefined;
+        lastTitle = lastTheme = undefined;
       }
-      publish();
+      publishTitle();
+      publishTheme();
     });
-    // Read the live DOM so project renames and Agent prefixes use the same title as an ordinary tab.
-    new MutationObserver(publish).observe(document.head, {subtree: true, childList: true, characterData: true});
+    // The applied DOM state includes live renames, Agent title prefixes and cross-tab theme changes.
+    new MutationObserver(publishTitle).observe(document.head, {subtree: true, childList: true, characterData: true});
+    new MutationObserver(publishTheme).observe(document.documentElement, {attributes: true, attributeFilter: ['class']});
     parent.postMessage({action: P.DOCK_TITLE_READY}, shellOrigin);
   }
 

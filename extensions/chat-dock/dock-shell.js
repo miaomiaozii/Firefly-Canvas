@@ -218,11 +218,8 @@
   bindGesture(titleBar, 'move', {keys: false});
   for (const handle of resizeHandles) bindGesture(handle, 'resize', {edge: handle.dataset.resize, keys: handle === resize});
 
-  const color = matchMedia('(prefers-color-scheme: dark)');
-  const setTheme = () => document.documentElement.classList.toggle('studio-theme-dark', color.matches);
-  color.addEventListener('change', setTheme);
+  const setTheme = theme => document.documentElement.classList.toggle('studio-theme-dark', theme === 'dark');
   window.addEventListener('resize', render);
-  setTheme();
   render();
 
   function probeCapture(data) {
@@ -254,6 +251,7 @@
     const data = event.data;
     if (P.exactKeys(data, ['action']) && data.action === P.DOCK_TITLE_READY) requestCanvasTitle();
     else if (P.validDockTitle(data) && data.nonce === titleNonce) document.title = data.title || loadingTitle;
+    else if (P.validDockTheme(data) && data.nonce === titleNonce) setTheme(data.theme);
   });
   function publishDockVisibility(restoreFocus = false) {
     if (!fireflyOrigin) return;
@@ -263,8 +261,9 @@
   }
   fireflyFrame.addEventListener('load', () => {
     proofNonce = undefined;
-    // A frame can retain its WindowProxy after navigation; correlate titles with the latest load.
+    // A frame can retain its WindowProxy after navigation; correlate metadata with the latest load.
     document.title = loadingTitle;
+    setTheme('light');
     titleNonce = crypto.randomUUID();
     requestCanvasTitle();
     publishDockVisibility();

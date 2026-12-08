@@ -202,6 +202,14 @@ importScripts('protocol.js', 'framing.js', 'settings-hello.js', 'dock-direct.js'
       lifecycle(data, sender).then(sendResponse, () => sendResponse(null));
       return true;
     }
+    if (data?.action === P.CAPTURE_FOUNDATION && P.exactKeys(data, ['action'])) {
+      if (!Number.isInteger(sender.tab?.id) || !P.chatSite(sender.url) ||
+          (sender.frameId !== 0 && !dock.activeChild(sender))) return;
+      // Keep the compiled-in stylesheet private to the extension; no web-accessible resources or page fetch.
+      fetch(chrome.runtime.getURL('studio-foundation.css')).then(reply => reply.ok ? reply.text() : null)
+        .then(sendResponse, () => sendResponse(null));
+      return true;
+    }
     if (dock.activeChild(sender)) {
       if (data?.action === P.DOCK_PROOF) {
         dock.acceptProof(data, sender);
