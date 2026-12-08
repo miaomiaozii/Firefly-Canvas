@@ -407,9 +407,14 @@ var canvasResultRetrieval = (function () {
         chains.set(historyId,run); return run;
     }
     function bind(root, projectList = false) {
+        // 节点拖拽听的是 mousedown：按在「失败说明」上不拦，就会开始拖节点，click 落不到 summary，鼠标展不开。
+        // click 也不上传：节点被点中会重绘，刚展开的说明会被收回去。槽位其余位置照旧可以拖动、选中节点。
+        const keepDisclosure = event => { if(event.target?.closest?.('summary')) event.stopPropagation(); };
         root?.querySelectorAll?.('.retrieval-slot, .retrieval-summary').forEach(element => {
             element.onpointerdown = event => event.stopPropagation();
             element.ondblclick = event => event.stopPropagation();
+            element.onmousedown = keepDisclosure;
+            element.onclick = keepDisclosure;
         });
         root?.querySelectorAll?.('[data-retrieval-history]').forEach(button => {
             button.onpointerdown = event => event.stopPropagation();

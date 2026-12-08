@@ -83,3 +83,17 @@ test('645 单图取回布局不套用紧凑汇总条', async () => {
     const single = api.nodeHtml(node, {single: true, thumb: 192, cols: 1, batchGap: 12}, () => '');
     assert.doesNotMatch(single, /retrieval-summary-compact|retrieval-summary-lead/);
 });
+
+test('645 鼠标按在「失败说明」上不开始拖节点，点击也不冒泡去选中节点', async () => {
+    const {api} = await setup();
+    const slot = {};
+    api.bind({querySelectorAll: selector => selector.includes('.retrieval-slot') ? [slot] : []});
+    const fire = (handler, onSummary) => {
+        let stopped = 0;
+        handler?.({target: {closest: selector => onSummary && selector === 'summary' ? {} : null}, stopPropagation() { stopped += 1; }});
+        return stopped;
+    };
+    assert.deepEqual([fire(slot.onmousedown, true), fire(slot.onclick, true)], [1, 1]);
+    // 槽位其余位置照旧可以拖动、选中节点。
+    assert.deepEqual([fire(slot.onmousedown, false), fire(slot.onclick, false)], [0, 0]);
+});
