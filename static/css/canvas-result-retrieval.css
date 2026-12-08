@@ -48,9 +48,14 @@
 /* An unbounded failure must remain readable without taking height from the original-result grid or footer action. */
 .retrieval-node > .retrieval-summary [role="alert"] { position:absolute; bottom:48px; left:0; right:0; z-index:8; box-sizing:border-box; max-height:calc(100% - 48px); padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel); white-space:normal; overflow:auto; scrollbar-width:thin; scrollbar-color:color-mix(in srgb, var(--muted) 45%, var(--transparent)) var(--transparent); user-select:text; }
 .retrieval-project-slots { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:8px; }
-.retrieval-project-slots > .retrieval-slot { min-height:144px; width:100%; }
+/* #665：长状态不能贴虚线框。面板行高随内容增长，四边都留；生成历史缩略格尺寸固定，只留左右；节点卡格子太窄，不加。 */
+.retrieval-project-slots > .retrieval-slot { min-height:144px; width:100%; padding:8px; }
 .log-thumb-square .retrieval-history-slot { flex:0 0 100%; }
-.log-thumb-square .retrieval-slot { width:100%; height:100%; border-radius:inherit; gap:2px; }
+.log-thumb-square .retrieval-slot { width:100%; height:100%; border-radius:inherit; gap:2px; padding-inline:8px; }
+/* #665：行宽收窄后状态会在词中间断开、末行只剩一个字；序号单独占一行，状态整句排下。 */
+.retrieval-project-slots > .retrieval-slot > span:first-child > span[aria-hidden], .log-thumb-square .retrieval-slot > span:first-child > span[aria-hidden] { display:block; }
+/* #665：部分成功记录里带取回汇总条的那张缩略图会被压矮（#659），多出的序号行要靠收掉格内间距放下。 */
+.log-item.partial:has(.retrieval-summary) .log-thumb-square .retrieval-slot { gap:0; }
 .log-thumb-square .retrieval-slot button { min-height:32px; padding:3px 5px; }
 /* #623: 取回卡片并入 #597 的状态色，失败用 fail 档，等待态回到中性描边；取回中由节点根的 data-state="fetch"（#597 写入）表达，
    失败由槽位里已有的「失败说明」details 表达，都不新增 DOM。

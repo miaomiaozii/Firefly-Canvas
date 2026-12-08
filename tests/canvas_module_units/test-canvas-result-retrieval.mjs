@@ -593,3 +593,17 @@ test('#665 the record is per node and original, and is dropped on close or when 
     assert.equal(paintWorld(api,cleared).has('private-1'),false);
     assert.deepEqual(view(paintWorld(api,state.group))[1],['private-1',false,0]);
 });
+
+test('#665 panel and history cells keep their text off the dashed border; node-card cells keep their width',()=>{
+    const css=readFileSync(new URL('../../static/css/canvas-result-retrieval.css',import.meta.url),'utf8');
+    // 面板行高随内容增长，四边都留；历史缩略格尺寸固定，只能留左右。
+    assert.match(css,/\.retrieval-project-slots > \.retrieval-slot \{[^}]*padding:8px;/);
+    assert.match(css,/\.log-thumb-square \.retrieval-slot \{[^}]*padding-inline:8px;/);
+    assert.doesNotMatch(css,/\.log-thumb-square \.retrieval-slot \{[^}]*(padding:|padding-block)/);
+    // 行宽收窄后状态会在词中间断开，所以这两处的序号单独占一行；节点卡不受影响。
+    assert.match(css,/\n\.retrieval-project-slots > \.retrieval-slot > span:first-child > span\[aria-hidden\], \.log-thumb-square \.retrieval-slot > span:first-child > span\[aria-hidden\] \{ display:block; \}/);
+    // 部分成功记录里带取回汇总条的那张缩略图会被压矮，多出的序号行要靠收掉格内间距放下。
+    assert.match(css,/\n\.log-item\.partial:has\(\.retrieval-summary\) \.log-thumb-square \.retrieval-slot \{ gap:0; \}/);
+    // 批量节点格子内宽只有 132px，通用类加内边距会让文字多折行、内容更高。
+    assert.doesNotMatch(css,/(^|\n)\.retrieval-slot \{[^}]*padding/);
+});
