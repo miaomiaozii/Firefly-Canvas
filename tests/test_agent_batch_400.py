@@ -112,7 +112,8 @@ def tree(fx):
             if p.is_file() and 'agent-events' not in p.parts}
 
 
-def status_until(fx, batch, pred, *, timeout=5):
+def status_until(fx, batch, pred, *, timeout=30):
+    # #655: Allow for eight-shard load; a settled batch still returns immediately.
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status, data = rest(fx, 'batch_status', {'batch_id': batch, 'wait_seconds': .1})
