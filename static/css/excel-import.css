@@ -234,10 +234,10 @@
 
 .excel-toast-success {
     background: #4caf50;
-    color: #fff;
+    color: var(--on-solid);
 }
 
 .excel-toast-error {
     background: #f44336;
-    color: #fff;
+    color: var(--on-solid);
 }

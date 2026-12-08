@@ -278,6 +278,22 @@ class StudioColorGuardTests(unittest.TestCase):
             f'#515: {extension_copy} differs from {TOKEN_FILE}. Sync the extension copy from {TOKEN_FILE}.',
         )
 
+    def test_canvas_css_budgets_no_white_literals(self):
+        # #630：画布样式里的白色字面量全部换成语义令牌，预算降到 0；JS 里剩下的 6 处是
+        # Canvas 2D 绘制（上下文不读 CSS 变量），保留理由逐处写在夹具的 note 里。
+        fixture = json.loads(FIXTURE.read_text(encoding='utf-8'))
+        for path in ('static/css/smart-canvas.css', 'static/css/excel-import.css'):
+            for literal in fixture['occurrences'].get(path, {}):
+                self.assertFalse(literal in ('#fff', '#ffffff', 'white') or literal.startswith('rgba(255,255,255'),
+                                 f'#630: {path} still budgets the white literal {literal}')
+
+    def test_white_surface_tokens_are_defined_once(self):
+        # #630：三个白色语义令牌只在 :root 声明一次（两套主题都是白）；chat-dock 副本由
+        # test_chat_dock_studio_tokens_match_source 钉住逐字节一致。
+        tokens = (ROOT / TOKEN_FILE).read_text(encoding='utf-8')
+        for name in ('--on-media', '--on-solid', '--surface-highlight'):
+            self.assertRegex(tokens, rf'(?m)^\s*{re.escape(name)}:\s*#FFFFFF;\s*$')
+
     def test_fast_gate_wiring(self):
         from tools.quality_gate import MODE_STEPS, STEP_DEFINITIONS
         self.assertIn('studio-color-guard', MODE_STEPS['fast'])

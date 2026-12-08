@@ -98,6 +98,12 @@
   --modal-backdrop: color-mix(in srgb, var(--shadow-color) 60%, var(--transparent));
   --shadow-color: #000000;
   --transparent: transparent;
+  /* #630：白色字面量收敛成三个语义令牌。两套主题里它们都是白，所以只在 :root 声明一次：
+     --on-media 压在图片/视频/生成结果上的前景与描边；--on-solid 压在固定纯色（红/绿/黑）上的前景；
+     --surface-highlight 卡片上缘与按钮内描边的半透明白高光。 */
+  --on-media: #FFFFFF;
+  --on-solid: #FFFFFF;
+  --surface-highlight: #FFFFFF;
   --icon-ink: currentColor;
   --minimap-node: #777777;
   --connection-cascade: #16a34a;
