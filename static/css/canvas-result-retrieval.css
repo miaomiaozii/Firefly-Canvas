@@ -36,8 +36,11 @@
 .retrieval-single .retrieval-slot { position:relative; min-width:0; min-height:0; gap:4px; border-radius:12px; }
 .retrieval-single .retrieval-slot > * { flex-shrink:0; }
 /* Only explicitly opened error details may cover the compact information block. */
-.retrieval-single .retrieval-slot details[open] span { position:absolute; inset:0; z-index:1; padding:24px 8px 8px; background:var(--panel); overflow:auto; text-align:left; }
-.retrieval-single .retrieval-slot details[open] summary { position:relative; z-index:2; cursor:pointer; }
+/* #645：标题占顶部 24px、正文的滚动区从它下面开始，长说明滚到哪里都不叠字；
+   两者都脱离排版流，details 用 min-height 占住收起时那一行，展开不改格子高度。批量槽位同此写法。 */
+.retrieval-single .retrieval-slot details[open] { min-height:1lh; }
+.retrieval-single .retrieval-slot details[open] span { position:absolute; inset:24px 0 0; z-index:1; padding:0 8px 8px; background:var(--panel); overflow:auto; text-align:left; }
+.retrieval-single .retrieval-slot details[open] summary { position:absolute; inset:0 0 auto; height:24px; line-height:24px; z-index:2; border-radius:11px 11px 0 0; background:var(--panel); cursor:pointer; }
 /* #493: match the batch caption; 40px + the existing 8px gap stays inside BATCH_STATUSBAR_H without shrinking slots or the 32px action. */
 .retrieval-node > .retrieval-summary { order:1; flex:none; flex-wrap:nowrap; height:40px; padding:4px 8px 4px 10px; overflow:visible; font:700 var(--font-caption, 11px)/var(--line-compact, 1.3) var(--font-sans, 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); letter-spacing:.02em; }
 .retrieval-node > .retrieval-summary strong { flex:1 1 0; min-width:0; font:inherit; white-space:normal; overflow-wrap:anywhere; }
@@ -60,8 +63,9 @@
 /* #645：批量槽位展开「失败说明」时改用覆盖层（review 1066/1104），不再把内容顶出槽位去压汇总条。 */
 .retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid > .retrieval-slot { position: relative; }
 /* 覆盖层贴着槽位内边缘：圆角取槽位的 10px 减去 1px 边框，方角会盖掉虚线框的四个圆角。 */
-.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid > .retrieval-slot details[open] span { position: absolute; inset: 0; z-index: 1; padding: 24px 8px 8px; border-radius: 9px; background: var(--panel); overflow: auto; text-align: left; }
-.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid > .retrieval-slot details[open] summary { position: relative; z-index: 2; cursor: pointer; }
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid > .retrieval-slot details[open] { min-height: 1lh; }
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid > .retrieval-slot details[open] span { position: absolute; inset: 24px 0 0; z-index: 1; padding: 0 8px 8px; border-radius: 0 0 9px 9px; background: var(--panel); overflow: auto; text-align: left; }
+.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid > .retrieval-slot details[open] summary { position: absolute; inset: 0 0 auto; height: 24px; line-height: 24px; z-index: 2; border-radius: 9px 9px 0 0; background: var(--panel); cursor: pointer; }
 /* #645：批量汇总条只有 280px，完整文案会折成两行；状态段单独成一行，完整文案留给 title 与读屏保留的 lead（review 1104）。 */
 .retrieval-summary > strong.retrieval-summary-compact { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .retrieval-summary > strong.retrieval-summary-compact > .retrieval-summary-lead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

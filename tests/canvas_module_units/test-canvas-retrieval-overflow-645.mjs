@@ -42,14 +42,29 @@ const BATCH = '.retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .t
 test('645 批量槽位展开「失败说明」用覆盖层：内容不再顶出槽位', () => {
     assert.equal(rule(BATCH).position, 'relative');
     const span = rule(`${BATCH} details[open] span`);
-    assert.deepEqual([span.position, span.inset, span['z-index'], span.padding, span.background, span.overflow, span['text-align']], ['absolute', '0', '1', '24px 8px 8px', 'var(--panel)', 'auto', 'left']);
-    // 覆盖层的圆角 = 槽位圆角减去边框，方角会盖掉槽位虚线框的四个圆角。
+    assert.deepEqual([span.position, span.inset, span['z-index'], span.padding, span.background, span.overflow, span['text-align']], ['absolute', '24px 0 0', '1', '0 8px 8px', 'var(--panel)', 'auto', 'left']);
+    // 标题条与正文区合起来的圆角 = 槽位圆角减去边框，方角会盖掉槽位虚线框的四个圆角。
     const slot = rule('.retrieval-slot');
     assert.equal(slot['border-radius'], '10px');
     assert.match(slot.border, /^1px /);
-    assert.equal(span['border-radius'], '9px');
-    const summary = rule(`${BATCH} details[open] summary`);
-    assert.deepEqual([summary.position, summary['z-index'], summary.cursor], ['relative', '2', 'pointer']);
+    assert.equal(span['border-radius'], '0 0 9px 9px');
+    assert.equal(rule(`${BATCH} details[open] summary`)['border-radius'], '9px 9px 0 0');
+});
+
+test('645 展开后标题固定在覆盖层顶部 24px，正文的滚动区从它下面开始（批量与单图同一写法）', () => {
+    for (const slot of [BATCH, '.retrieval-single .retrieval-slot']) {
+        const details = rule(`${slot} details[open]`);
+        const summary = rule(`${slot} details[open] summary`);
+        const span = rule(`${slot} details[open] span`);
+        // 标题占顶部 24px，滚动区从 24px 起：两者不共享像素，滚到哪里都不叠字，滚动条也不被标题盖住。
+        assert.deepEqual([summary.position, summary.inset, summary.height, summary['line-height'], summary.background, summary['z-index'], summary.cursor], ['absolute', '0 0 auto', '24px', '24px', 'var(--panel)', '2', 'pointer'], slot);
+        assert.deepEqual([span.position, span.inset, span.padding, span.overflow], ['absolute', '24px 0 0', '0 8px 8px', 'auto'], slot);
+        // 标题和正文都脱离排版流后，details 要自己占住收起时那一行，否则按内容定高的批量格子一展开就缩。
+        assert.equal(details['min-height'], '1lh', slot);
+    }
+    // 单图槽位靠 overflow 裁角：标题条不带圆角，键盘焦点框在两个上角会被裁断。
+    assert.equal(rule('.retrieval-single .retrieval-slot')['border-radius'], '12px');
+    assert.equal(rule('.retrieval-single .retrieval-slot details[open] summary')['border-radius'], '11px 11px 0 0');
 });
 
 test('645 批量汇总条的状态段单独成行，完整文案留给 title 与读屏保留的 lead', () => {
