@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -20,6 +21,7 @@ from tools.ui_integrity_evidence import (
     accept_baseline,
     chrome_major,
     failed_ui_integrity_evidence,
+    product_node_action_ids,
     validate,
     validate_candidate,
 )
@@ -29,17 +31,11 @@ REPO_UI_BASELINE_MANIFEST = ROOT / "tests" / "baselines" / "ui-integrity" / "man
 
 
 def product_toolbar_action_ids() -> list[str]:
-    """Read the node toolbar action keys straight out of the product source.
-
-    Independent of the validator's declared list, so it can witness drift in
-    either direction (issue #176).
-    """
-    source = (ROOT / "static" / "js" / "smart-canvas.js").read_text(encoding="utf-8")
-    start = source.index("function smartNodeToolbarHtml(")
-    array_start = re.compile(r"const actions\s*=\s*\[").search(source, start)
-    assert array_start is not None
-    array = source[array_start.end() : source.index("]", array_start.end())]
-    return re.findall(r"\{\s*key\s*:\s*'([^']+)'", array)
+    """Read renderer order separately from the host action inventory (#176, #514)."""
+    source = (ROOT / "static" / "js" / "canvas-image-toolbar.js").read_text(encoding="utf-8")
+    order = re.search(r"^ +const order = (\[[^\n]*\]);$", source, re.MULTILINE)
+    assert order is not None, "the adaptive image toolbar has no declared order"
+    return ast.literal_eval(order[1])
 
 
 class UiIntegrityEvidenceTests(unittest.TestCase):
@@ -850,11 +846,13 @@ class UiIntegrityEvidenceTests(unittest.TestCase):
 
     def test_declared_node_action_manifest_matches_the_product_toolbar(self):
         """#176: the declared selection-action list must match what the product renders."""
-        self.assertEqual(list(EXPECTED_NODE_ACTION_IDS), product_toolbar_action_ids())
+        rendered_order = product_toolbar_action_ids()
+        self.assertEqual(list(EXPECTED_NODE_ACTION_IDS), rendered_order)
+        self.assertEqual(rendered_order, product_node_action_ids())
 
     def test_fixture_actual_action_ids_are_read_from_the_product_toolbar(self):
         """#176: evidence must not compare the declared list against itself."""
-        drifted = [action for action in product_toolbar_action_ids() if action != "detail"]
+        drifted = [action for action in product_toolbar_action_ids() if action != "preview"]
         with mock.patch(
             "tests.ui_integrity_fixture.product_node_action_ids", return_value=drifted
         ):

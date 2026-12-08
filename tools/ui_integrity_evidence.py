@@ -90,36 +90,48 @@ SCREENSHOT_GEOMETRY_MAX_THICKNESS = 2
 SCREENSHOT_GEOMETRY_MIN_OVERLAP = 0.80
 SCREENSHOT_GEOMETRY_MAX_SEPARATION = 96
 PRODUCT_SMART_CANVAS_JS = ROOT / "static" / "js" / "smart-canvas.js"
-# Issue #176: this list had drifted to 8 entries while the product toolbar
-# (static/js/smart-canvas.js, smartNodeToolbarHtml) rendered 10, so the gate
-# rejected evidence that the browser itself considered complete. It is the
-# declared contract; the evidence side must read the product toolbar instead of
-# echoing this tuple back, otherwise the check compares the list with itself.
+# #176: keep the required order independent of the observed product actions,
+# so evidence cannot satisfy the contract by echoing its expected list.
+# #514: this is the adaptive image toolbar's full inventory, not just its pinned row.
 EXPECTED_NODE_ACTION_IDS = (
     "preview",
-    "detail",
     "crop",
-    "outpaint",
-    "mask",
+    "flip",
+    "color",
     "local-edit",
+    "outpaint",
     "brush",
     "grid",
-    "send-ps",
+    "flip-vertical",
+    "restore",
     "download",
+    "send-ps",
 )
 
 
 def product_node_action_ids(source_path: Path = PRODUCT_SMART_CANVAS_JS) -> list[str]:
-    """Return the selection-action keys the product toolbar actually renders."""
-    source = Path(source_path).read_text(encoding="utf-8")
-    start = source.find("function smartNodeToolbarHtml(")
-    if start < 0:
-        raise ValueError("smartNodeToolbarHtml is missing from static/js/smart-canvas.js")
-    array = re.compile(r"const actions\s*=\s*\[").search(source, start)
+    """Return the host's action keys supplied to the adaptive image toolbar."""
+    path = Path(source_path)
+    source = path.read_text(encoding="utf-8")
+    function = re.search(
+        r"^function smartImageToolbarActions\([^\n]*\)\{\n(?P<body>.*?)^\}",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+    if function is None:
+        raise ValueError(f"smartImageToolbarActions is missing from {path}")
+    array = re.search(r"^    return \[\n(?P<rows>.*?)^    \];", function["body"], re.MULTILINE | re.DOTALL)
     if array is None:
-        raise ValueError("the node toolbar action list is missing from static/js/smart-canvas.js")
-    end = source.index("]", array.end())
-    return re.findall(r"\{\s*key\s*:\s*'([^']+)'", source[array.end() : end])
+        raise ValueError(f"the image toolbar action list is missing from {path}")
+    keys = []
+    for row in array["rows"].splitlines():
+        action = re.match(r"\s*\{\s*key\s*:\s*(['\"])([a-z0-9-]+)\1\s*,", row)
+        if action is None:
+            raise ValueError(f"an image toolbar action key is unreadable in {path}")
+        keys.append(action[2])
+    if not keys or len(keys) != len(set(keys)):
+        raise ValueError(f"the image toolbar action list is empty or contains duplicate keys in {path}")
+    return keys
 
 
 def write_json(path: Path, value) -> None:
