@@ -86,6 +86,13 @@ def _comfy_single_run(scenario, env):
 
 @pytest.fixture(scope='module')
 def exercise(tmp_path_factory):
+    """Run route scenarios in a child process, never in pytest's own.
+
+    The app is imported only after private runtime/config roots are assigned, so
+    main's globals and saved settings are not shared with other tests in ordinary
+    suite runs. No internal collaborator is replaced. #649: pure connection probes
+    share one warm child; each still gets its own roots, environment and transport.
+    """
     worker = None
     replies = Queue()
     reader = None
