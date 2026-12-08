@@ -111,11 +111,17 @@ var canvasResultRetrieval = (function () {
     function generatedText(group) {
         return remaining(group).length ? text('原图已生成，待取回','Original generated; awaiting retrieval') : text('原图已生成','Original generated');
     }
-    function summaryHtml(group) {
+    function summaryHtml(group, compact = false) {
         if (!group || !missing(group).length) return '';
         const n = remaining(group).length, terminal = unavailable(group).length;
         const saved = group.items.length - missing(group).length, unresolved = missing(group).length - n - terminal;
-        return `<div class="retrieval-summary" role="status"><strong>${esc(text('原图已生成','Original generated'))} · ${[n ? `${n} ${text('张待取回','awaiting retrieval')}` : '', saved ? `${saved} ${text('张已保存','saved')}` : '', terminal ? `${terminal} ${text('张无法取回','unavailable')}` : '', unresolved ? `${unresolved} ${text('张等待状态确认','awaiting status')}` : ''].filter(Boolean).join(' · ')}</strong>${batchHtml(group)}<small>${text('只取回原结果，不会重新生成、不扣费','Original results only; no generation or charge')}</small>${notices.has(group.history_id) ? `<span role="alert">${esc(notices.get(group.history_id))}</span>` : ''}</div>`;
+        const lead = esc(text('原图已生成','Original generated'));
+        const parts = [n ? `${n} ${text('张待取回','awaiting retrieval')}` : '', saved ? `${saved} ${text('张已保存','saved')}` : '', terminal ? `${terminal} ${text('张无法取回','unavailable')}` : '', unresolved ? `${unresolved} ${text('张等待状态确认','awaiting status')}` : ''].filter(Boolean).join(' · ');
+        // #645：批量汇总条只有 280px，完整文案（≈131px）会折成两行；视觉上只留状态段，
+        // 完整文案留给 title 与读屏保留的 lead（review 1104）。
+        const label = compact ? `<span class="retrieval-summary-lead">${lead} · </span>${parts}` : `${lead} · ${parts}`;
+        const strongAttr = compact ? ` class="retrieval-summary-compact" title="${lead} · ${parts}"` : '';
+        return `<div class="retrieval-summary" role="status"><strong${strongAttr}>${label}</strong>${batchHtml(group)}<small>${text('只取回原结果，不会重新生成、不扣费','Original results only; no generation or charge')}</small>${notices.has(group.history_id) ? `<span role="alert">${esc(notices.get(group.history_id))}</span>` : ''}</div>`;
     }
     function slots(group, outputs) {
         const used = new Set();
@@ -176,7 +182,7 @@ var canvasResultRetrieval = (function () {
         const width = layout.thumb;
         const height = layout.batchThumbHeight || Math.round(width * 3 / 4);
         const style = layout.single ? 'width:100%;height:100%' : `--thumb-w:${width}px;--thumb-h:${height}px;width:${width}px;height:${height}px`;
-        return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map(row => row.output ? renderSaved(row.output,row.outputIndex,style) : slotHtml(group,row.item,style)).join('')}</div></div>`;
+        return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group, !layout.single && !layout.batchThumbHeight).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map(row => row.output ? renderSaved(row.output,row.outputIndex,style) : slotHtml(group,row.item,style)).join('')}</div></div>`;
     }
     function batchHeight(node, grid) {
         const view = nodeView(node);
