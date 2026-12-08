@@ -2278,15 +2278,19 @@ function smartHistoryAnchoredScroll(logs, scrollLeft, previousStride){
     const stride = smartHistoryVirtualState.stride;
     if(!previousStride || !stride || scrollLeft < previousStride) return scrollLeft;
     const visible = smartHistoryVisibleRange(smartHistoryVirtualState.count, scrollLeft, previousStride);
-    // Keep the first surviving visible occurrence at its old offset across delete/Undo.
+    // 视口之前的增删要抵消掉，可见的卡片才不会被推走；视口之内的增删不抵消：删掉一张可见卡片由它右边的补位，
+    // 撤销后回到原位。所以锚点从视口左边界外的那一张开始找——只盯第一张可见卡片的话，删掉它会把轨道往回滚一格，
+    // 把已经滚过去的记录拉回到光标下，连续点删除就会删到没打算删的那张。
+    let removedInView = 0;
     for(const card of smartHistoryList.querySelectorAll('.log-item')){
         const index = Number(card.dataset.historyIndex);
-        if(index < visible.start || index >= visible.end) continue;
+        if(index < visible.start - 1 || index >= visible.end) continue;
         const id = card.dataset.historyCell;
         if(!id) continue;
         const next = logs[index] && smartHistoryCellId(logs[index]) === id
             ? index : logs.findIndex(log => smartHistoryCellId(log) === id);
-        if(next >= 0) return Math.max(0, scrollLeft + next * stride - index * previousStride);
+        if(next >= 0) return Math.max(0, scrollLeft + next * stride - (index - removedInView) * previousStride);
+        if(index >= visible.start) removedInView += 1;
     }
     return scrollLeft;
 }

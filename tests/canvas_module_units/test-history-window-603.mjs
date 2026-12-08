@@ -72,6 +72,39 @@ test('#603 removing and restoring an earlier record does not move the visible mi
     assert.equal(anchorOffset(), -123, 'undo keeps the same visible record at the same pixel');
 });
 
+test('#603 deleting a visible record lets the next one take its place, and undo puts it back', () => {
+    const {ctx, rail} = historyDrawer();
+    ctx.openSmartCanvasLog();
+    rail.scrollWidth = 2000 * 246;
+    ctx.scrollSmartHistoryRailTo(1000 * 246 + 5, true);
+    const offsetOf = id => Number(historyCard(rail, id)?.dataset.historyIndex) * 246 - rail.scrollLeft;
+    assert.equal(offsetOf('history-1000'), -5);
+
+    evaluate(ctx, 'globalThis.removedHistory = canvas.history.splice(1000, 1)[0]');
+    ctx.renderSmartCanvasHistory();
+    assert.equal(rail.scrollLeft, 1000 * 246 + 5, 'the rail does not scroll back to a record the user already passed');
+    assert.equal(offsetOf('history-999'), -251, 'the record before the viewport stays outside it');
+    assert.equal(offsetOf('history-1001'), -5, 'the next record takes the freed place');
+
+    evaluate(ctx, 'canvas.history.splice(1000, 0, globalThis.removedHistory)');
+    ctx.renderSmartCanvasHistory();
+    assert.equal(offsetOf('history-1000'), -5, 'undo puts the record back where it was');
+    assert.equal(offsetOf('history-1001'), 241);
+});
+
+test('#603 removing the record just before the viewport does not move the visible records', () => {
+    const {ctx, rail} = historyDrawer();
+    ctx.openSmartCanvasLog();
+    rail.scrollWidth = 2000 * 246;
+    ctx.scrollSmartHistoryRailTo(1000 * 246 + 5, true);
+    const offsetOf = id => Number(historyCard(rail, id)?.dataset.historyIndex) * 246 - rail.scrollLeft;
+
+    evaluate(ctx, 'canvas.history.splice(999, 1)');
+    ctx.renderSmartCanvasHistory();
+    assert.equal(offsetOf('history-1000'), -5);
+    assert.equal(offsetOf('history-1001'), 241);
+});
+
 const lastCardInView = rail => Math.ceil((rail.scrollLeft + rail.clientWidth) / 246) - 1;
 
 test('#603 a first mount wider than the unmeasured window is filled once a card has been measured', () => {
