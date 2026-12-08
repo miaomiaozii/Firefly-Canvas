@@ -1,7 +1,8 @@
 /* #493 uses the existing theme tokens and slot geometry, not a second thumbnail scale. */
 /* #597: 取回卡片只用 fetch/card/soft 一组语义色；不新增动画与 backdrop-filter，也不改槽位几何。 */
 /* #637 B: 取回中与生成中统一回品牌金色（--accent），取回卡片不再用 --fetch 青绿；槽位几何与按钮描边不变。 */
-.retrieval-panel { position:fixed; top:70px; left:16px; z-index:190; width:min(420px,calc(100vw - 32px)); max-height:calc(100dvh - 100px); overflow:auto; padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:inherit; }
+/* #662：面板自己滚动，滚动条要在这里定色；不写就是浏览器默认的浅色轨道，深色下是一条白边。 */
+.retrieval-panel { position:fixed; top:70px; left:16px; z-index:190; width:min(420px,calc(100vw - 32px)); max-height:calc(100dvh - 100px); overflow:auto; scrollbar-width:thin; scrollbar-color:color-mix(in srgb, var(--muted) 45%, var(--transparent)) var(--transparent); padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:inherit; }
 .retrieval-panel header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .retrieval-panel h3 { font:inherit; overflow-wrap:anywhere; color:var(--muted); }
 .retrieval-panel section + section { border-top:1px solid var(--line); margin-top:12px; padding-top:8px; }
