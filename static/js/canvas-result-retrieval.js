@@ -241,8 +241,9 @@ var canvasResultRetrieval = (function () {
         const originals = listError ? text('取回列表读取失败','Retrieval list unavailable')
             : n ? `${n} ${text('张待取回','awaiting retrieval')}` : '';
         const label = [originals, unverifiedLabel].filter(Boolean).join(' · ');
-        badge.hidden = !label;
-        if(badge.hidden) panelOpen = false;
+        // #646：面板开着时入口不隐藏。最后一张原图取回成功或确认取不回，用户要先在面板里看到这次的结果；
+        // 关掉面板后入口才消失。
+        badge.hidden = !label && !panelOpen;
         let count = document.getElementById('smartRetrievalCount') || badge.querySelector('.retrieval-count');
         if (!count) {
             count = document.createElement('span');

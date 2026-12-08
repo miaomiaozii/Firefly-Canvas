@@ -426,6 +426,25 @@ for(const [status,expectedOriginals] of [['expired',''],['unavailable',''],['suc
     });
 }
 
+test('#646 an open panel stays until the user closes it, even when nothing is left to retrieve',async()=>{
+    const {api,harness,state}=await setup(),badge=harness.element('smartRetrievalToggle'),label=harness.element('smartRetrievalCount');
+    const panel=await openRetrievalPanel(api,harness),close=panel.querySelector('[data-retrieval-close]');
+    // Opening starts its own refresh; let it settle before the list changes.
+    await api.refresh();
+    assert.equal(label.textContent,'3 张待取回');assert.equal(panel.hidden,false);
+    state.group=dto({items:dto().items.map(item=>item.status==='succeeded'?item:{...item,status:'unavailable',can_retrieve:false})});
+    await api.refresh();
+    assert.equal(label.textContent,'');
+    assert.equal(badge.hidden,false);
+    assert.equal(panel.hidden,false);
+    assert.equal(badge.getAttribute('aria-expanded'),'true');
+    assert.match(panel.innerHTML,/data-retrieval-group="h"/);
+    assert.equal(badge.title,'取回面板（Alt+R）');
+    close.onclick();
+    assert.equal(panel.hidden,true);
+    assert.equal(badge.hidden,true);
+});
+
 test('three saved plus confirmed unavailable is an outcome, not one awaiting retrieval',async()=>{
     const group=dto();group.items.forEach((item,index)=>Object.assign(item,{status:index===3?'unavailable':'succeeded',can_retrieve:false}));
     const {api}=await setup(group),html=api.summaryHtml(group);
