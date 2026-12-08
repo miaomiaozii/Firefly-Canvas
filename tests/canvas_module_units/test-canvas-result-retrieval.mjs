@@ -535,3 +535,61 @@ test('CSS keeps button hit height and does not resize history or fonts',()=>{
     const css=readFileSync(new URL('../../static/css/canvas-result-retrieval.css',import.meta.url),'utf8');
     assert.match(css,/min-height:32px/);assert.doesNotMatch(css,/font-size:|font-family:|\.log-thumb-square\s*\{/);
 });
+
+// #665：节点卡每次重画都是新元素。按 slotHtml 真实输出的身份属性造一份新的「画布」。
+function paintWorld(api,group,nodeId='n') {
+    const cells=new Map();
+    for(const item of group.items){
+        const html=api.slotHtml(group,item);
+        if(!html.includes('<details>')) continue;
+        const attr=name=>html.match(new RegExp(`${name}="([^"]*)"`))?.[1];
+        const slot={dataset:{retrievalSlot:attr('data-retrieval-slot'),retrievalSlotHistory:attr('data-retrieval-slot-history')}};
+        const body={scrollTop:0,isConnected:true};
+        const details={open:false,querySelector:()=>body,closest:selector=>selector==='.image-node'?{dataset:{id:nodeId}}:slot};
+        cells.set(item.id,{details,body});
+    }
+    api.bind({id:'world',querySelectorAll:selector=>selector==='.retrieval-slot details'?[...cells.values()].map(cell=>cell.details):[]});
+    return cells;
+}
+const failedGroup=()=>dto({items:dto().items.map((item,index)=>({...item,status:'failed',can_retrieve:true,output_id:null,error:`why-${index}`}))});
+const openAndScroll=(cell,top)=>{cell.details.open=true;cell.details.ontoggle();cell.body.scrollTop=top;cell.body.onscroll();};
+const view=cells=>[...cells].map(([id,{details,body}])=>[id,details.open,body.scrollTop]);
+
+test('#665 an open error disclosure and its scroll position survive the redraw a poll causes',async()=>{
+    const {api,state}=await setup(failedGroup());
+    const first=paintWorld(api,state.group);
+    openAndScroll(first.get('private-1'),40);
+    state.group=structuredClone(state.group); state.group.items[2].downloaded_bytes=5*1024*1024;
+    await api.refresh();
+    const second=paintWorld(api,api.historyGroup(log));
+    assert.deepEqual(view(second),[['private-0',false,0],['private-1',true,40],['private-2',false,0],['private-3',false,0]]);
+    // 换下来的元素迟到的滚动事件读到 0，不能盖掉记住的位置；恢复展开触发的 toggle 也一样。
+    Object.assign(first.get('private-1').body,{isConnected:false,scrollTop:0}); first.get('private-1').body.onscroll();
+    second.get('private-1').details.ontoggle();
+    assert.deepEqual(view(paintWorld(api,api.historyGroup(log)))[1],['private-1',true,40]);
+});
+
+test('#665 clicking the body of an unselected node still selects it, and the redraw keeps the disclosure open',async()=>{
+    const {api,state}=await setup(failedGroup());
+    const first=paintWorld(api,state.group);
+    openAndScroll(first.get('private-1'),12);
+    const slot={}; api.bind({querySelectorAll:selector=>selector==='.retrieval-slot, .retrieval-summary'?[slot]:[]});
+    let stopped=0; slot.onclick({target:{closest:()=>null},stopPropagation(){stopped++;}});
+    assert.equal(stopped,0);
+    assert.deepEqual(view(paintWorld(api,state.group))[1],['private-1',true,12]);
+});
+
+test('#665 the record is per node and original, and is dropped on close or when the disclosure is gone',async()=>{
+    const {api,state}=await setup(failedGroup());
+    openAndScroll(paintWorld(api,state.group).get('private-1'),30);
+    // 别的节点上同一张原图不跟着展开；那张画布里原节点的格子没了，记录随之丢掉。
+    assert.equal(paintWorld(api,state.group,'other').get('private-1').details.open,false);
+    assert.equal(paintWorld(api,state.group).get('private-1').details.open,false);
+    const opened=paintWorld(api,state.group).get('private-1'); openAndScroll(opened,30);
+    opened.details.open=false; opened.details.ontoggle();
+    assert.equal(paintWorld(api,state.group).get('private-1').details.open,false);
+    openAndScroll(paintWorld(api,state.group).get('private-1'),30);
+    const cleared=structuredClone(state.group); cleared.items[1].error='';
+    assert.equal(paintWorld(api,cleared).has('private-1'),false);
+    assert.deepEqual(view(paintWorld(api,state.group))[1],['private-1',false,0]);
+});

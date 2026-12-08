@@ -6,6 +6,8 @@ var canvasResultRetrieval = (function () {
     let listError = '', panelOpen = false, paintedKey = '', unverifiedLabel = '', paintedHistory;
     const working = new Set(['downloading', 'retrying', 'recovering']);
     const originalItems = new WeakMap();
+    // #665：节点卡里开着的「失败说明」及其滚动位置，键是节点 + 生成记录 + 原图。原图序号会缺失或重复（#614），不用它。
+    const disclosures = new Map();
     const phaseCopy = new Map([
         ['pending', ['StatusPending', '待取回', 'Pending retrieval']],
         ['failed', ['StatusFailed', '取回失败，可重试', 'Retrieval failed']],
@@ -104,7 +106,7 @@ var canvasResultRetrieval = (function () {
         const bytes = Number.isFinite(item.downloaded_bytes) ? `${mb(item.downloaded_bytes)}${Number.isFinite(item.total_bytes) ? ` / ${mb(item.total_bytes)}` : ''}` : '';
         const settled = terminal(item) || item.status === 'succeeded';
         const actions = settled ? '' : `${button(group,item)}<small>${esc(ttl(item))}</small>`;
-        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" role="group" aria-label="${esc(label)}">${status}${actions}${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
+        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" data-retrieval-slot-history="${esc(group.history_id)}" role="group" aria-label="${esc(label)}">${status}${actions}${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
     }
     function batchHtml(group) {
         const n = remaining(group).length;
@@ -320,7 +322,7 @@ var canvasResultRetrieval = (function () {
     function syncProject() {
         const p=services.getProjectId?.() || '';
         if(p === project) return;
-        project=p; epoch++; version++; groups=new Map(); pending=new Set(); chains=new Map(); notices=new Map(); incarnations=new Map(); loading=null; listError=''; panelOpen=false; paintedKey=''; clearTimeout(timer); timer=null; paintToolbar();
+        project=p; epoch++; version++; groups=new Map(); pending=new Set(); chains=new Map(); notices=new Map(); incarnations=new Map(); loading=null; listError=''; panelOpen=false; paintedKey=''; disclosures.clear(); clearTimeout(timer); timer=null; paintToolbar();
     }
     function retireHistory(projectId, historyIds) {
         if(project !== projectId) return;
@@ -409,9 +411,30 @@ var canvasResultRetrieval = (function () {
         });
         chains.set(historyId,run); return run;
     }
+    // 画布每次重画都整段换掉节点卡（轮询数据变化、点中节点都会走到），不记住的话说明会自己收起。
+    function keepDisclosures(world) {
+        const present = new Set();
+        world.querySelectorAll('.retrieval-slot details').forEach(details => {
+            const slot = details.closest('[data-retrieval-slot]');
+            const id = JSON.stringify([details.closest('.image-node')?.dataset.id, slot.dataset.retrievalSlotHistory, slot.dataset.retrievalSlot]);
+            const body = details.querySelector('span');
+            present.add(id);
+            if (disclosures.has(id)) { details.open = true; body.scrollTop = disclosures.get(id); }
+            // toggle 是异步派发的，可能晚于下一次重画：只记开合，不覆盖已记下的滚动位置。
+            details.ontoggle = () => {
+                if (!details.open) disclosures.delete(id);
+                else if (!disclosures.has(id)) disclosures.set(id, body.scrollTop);
+            };
+            // 已换下的元素读出来的 scrollTop 是 0。
+            body.onscroll = () => { if (body.isConnected && disclosures.has(id)) disclosures.set(id, body.scrollTop); };
+        });
+        for (const id of disclosures.keys()) if (!present.has(id)) disclosures.delete(id);
+    }
     function bind(root, projectList = false) {
+        // 只认画布：取回面板自己保留展开状态，生成历史不在这里记，它们重绑也不能清掉画布的记录。
+        if (root?.id === 'world') keepDisclosures(root);
         // 节点拖拽听的是 mousedown：按在「失败说明」上不拦，就会开始拖节点，click 落不到 summary，鼠标展不开。
-        // click 也不上传：节点被点中会重绘，刚展开的说明会被收回去。槽位其余位置照旧可以拖动、选中节点。
+        // click 也不上传：节点被点中会当场重绘，这一下的展开动作就落在已经换掉的元素上。槽位其余位置照旧可以拖动、选中节点。
         const keepDisclosure = event => { if(event.target?.closest?.('summary')) event.stopPropagation(); };
         root?.querySelectorAll?.('.retrieval-slot, .retrieval-summary').forEach(element => {
             element.onpointerdown = event => event.stopPropagation();
