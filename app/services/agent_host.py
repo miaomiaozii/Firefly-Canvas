@@ -251,7 +251,7 @@ _NPM_CMD_FORWARD_RE = re.compile(
 
 # pip 风格批处理：`python "%~dp0tool.py" %*` → 直启 [python, script]。
 _PY_CMD_CALL_RE = re.compile(
-    r'python\s+"%~dp0(?P<script>[^"]+?\.py)"\s*%*', re.IGNORECASE)
+    r'python\s+"%~dp0(?P<script>[^"]+?\.py)"\s*%\*', re.IGNORECASE)
 
 
 def resolve_npm_cmd_wrapper(wrapper_path: str) -> Optional[List[str]]:

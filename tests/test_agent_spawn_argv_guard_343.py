@@ -12,6 +12,7 @@
 
 纪律：self-loop + run_until_complete，不碰全局 set_event_loop（#179）。
 """
+import ast
 import asyncio
 import os
 import sys
@@ -29,6 +30,7 @@ if str(ROOT) not in sys.path:
 import main
 from firefly_projects import ProjectStore
 from app.services import agent_host
+from tools.quality_gate import GUARD_SOURCE
 from app.services.agent_host import (
     AgentHostManager,
     finalize_spawn_argv,
@@ -101,6 +103,35 @@ class ResolveNpmCmdWrapperTests(unittest.TestCase):
             self.assertTrue(base[0].lower().endswith("node.exe"))
             self.assertTrue(base[1].endswith(".js"))
             self.assertEqual([Path(part) for part in base], [node, script])
+
+    def test_fullpytest_recognizes_the_same_wrapper_templates(self):
+        # The embedded bootstrap cannot import the application; compare its real declarations.
+        resolver = next(node for node in ast.parse(GUARD_SOURCE).body
+                        if isinstance(node, ast.FunctionDef) and node.name == '_fullpytest_wrapper_targets')
+        declarations = {
+            stmt.targets[0].id: ast.literal_eval(stmt.value.args[0])
+            for stmt in resolver.body
+            if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)
+            and ast.unparse(stmt.value.func) == 're.compile'
+        }
+        for name, pattern in {'npm': agent_host._NPM_CMD_CALL_RE,
+                              'python': agent_host._PY_CMD_CALL_RE,
+                              'forward': agent_host._NPM_CMD_FORWARD_RE}.items():
+            with self.subTest(name=name):
+                self.assertEqual(pattern.pattern, declarations[name])
+
+    def test_python_wrapper_requires_argument_forwarding_token(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wrapper = root / 'wrapper.cmd'
+            script = root / 'script.py'
+            script.touch()
+            with mock.patch.object(agent_host.shutil, 'which', return_value=sys.executable):
+                for suffix in ('', ' %'):
+                    wrapper.write_text(f'python "%~dp0script.py"{suffix}\n', encoding='utf-8')
+                    self.assertIsNone(resolve_npm_cmd_wrapper(str(wrapper)))
+                wrapper.write_text('python "%~dp0script.py" %*\n', encoding='utf-8')
+                self.assertEqual(resolve_npm_cmd_wrapper(str(wrapper)), [sys.executable, str(script)])
 
     def test_non_npm_stub_returns_none(self):
         stub = Path(__file__).resolve().parent / "stubs" / "pi_cli_stub.cmd"

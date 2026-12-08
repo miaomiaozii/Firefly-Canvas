@@ -708,7 +708,9 @@ def _fullpytest_python_requires_marker(arguments):
 
 
 def _fullpytest_node_script(arguments):
-    # This describes option operands, not allowed options. Unknown flags still go to Node unchanged.
+    # This lookup only identifies the main script for provider identity checks.
+    # An unknown option is passed to Node unchanged, but we don't guess that it
+    # consumes the next token. Node itself validates the argv.
     operands = {'-r', '--require', '--import', '-C', '--conditions', '--loader', '--experimental-loader',
                 '--env-file', '--env-file-if-exists', '--input-type', '--inspect-port', '--debug-port',
                 '--experimental-config-file', '--test-name-pattern', '--test-skip-pattern', '--test-reporter',
