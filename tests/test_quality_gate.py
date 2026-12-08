@@ -31,6 +31,7 @@ from tests.ui_integrity_fixture import write_ui_integrity_runner, write_valid_ui
 from tests.test_pre_commit_hook import git as hook_test_git
 from tools import quality_gate
 from tools.install_git_hooks import HOOKS_DIR, install as install_git_hooks
+from tools.native_browser_evidence import expected_native_focus, failed_native_browser_evidence
 from tools.native_input_evidence import double_click_evidence, selector_owner_click_evidence
 from tools.process_tree import kill_process_tree, process_alive
 from tools.quality_gate import (
@@ -47,11 +48,9 @@ from tools.quality_gate import (
     classify_guard_events,
     compute_unit_contract_shards,
     discover_unit_contract_modules,
-    expected_native_focus,
     expand_unit_contract_steps,
     execution_groups,
     merge_gate_exit_code,
-    failed_native_browser_evidence,
     step_exit_code,
     stop_leaked_children,
     terminate_active_step_processes,
