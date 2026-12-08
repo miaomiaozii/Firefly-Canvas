@@ -117,6 +117,7 @@ class FakeComfy:
 class ComfyBase(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.providers_file = os.path.join(self.temp_dir.name, 'api_providers.json')
         # 产物洛盘目录：适配器把 4K PNG 写成文件并回 /output/ URL，不再塞 base64 进 JSON
         self.output_dir = os.path.join(self.temp_dir.name, 'output')
@@ -127,8 +128,11 @@ class ComfyBase(unittest.TestCase):
             patch.object(main, 'API_PROVIDERS_FILE', self.providers_file),
             patch.object(main, 'OUTPUT_OUTPUT_DIR', self.output_dir),
         ]
+        # #667：必须在测试结束时停掉。不停的话 main 的输出目录一直指向这个临时目录，目录删掉后，同一进程里
+        # 后面的视频测试落盘失败（tests/test_paid_history_lock_553.py 的 video 用例）。
         for p in self._patches:
             p.start()
+            self.addCleanup(p.stop)
 
     def run_with_project_scope(self, project_id, fake, coro_factory, **module_patches):
         """项目媒体参考图只能由“所属项目任务”使用（`require_project_media_values_scope`），

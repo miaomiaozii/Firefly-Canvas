@@ -53,6 +53,37 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.slow)
 
 
+_MISSING = object()
+
+
+@pytest.fixture(autouse=True)
+def main_globals_are_restored():
+    # #667：服务层在运行时从 main 模块读这些名字（app/services/_base.py 的 _DYN_NAMES）。测试把其中
+    # 一个改掉不还原，同一进程里后面的测试就读到它——比如输出目录指向已经删掉的临时目录，后面的视频
+    # 落盘失败。串行按字母序时常被中间别的文件盖住，只在分片、单跑几个文件时才红，而且红在别的文件里。
+    # 所以在留下它的那条测试上报错，并复原，不连累后面的测试。
+    main = sys.modules.get("main")
+    names = getattr(sys.modules.get("app.services._base"), "_DYN_NAMES", ()) if main is not None else ()
+    before = {name: getattr(main, name, _MISSING) for name in names}
+    yield
+    changed = []
+    for name, value in before.items():
+        now = getattr(main, name, _MISSING)
+        if now is value or (type(now) is type(value) and isinstance(value, str) and now == value):
+            continue
+        changed.append(name)
+        if value is _MISSING:
+            delattr(main, name)
+        else:
+            setattr(main, name, value)
+    if changed:
+        pytest.fail(
+            "this test changed main." + ", main.".join(changed) + " and did not restore it. "
+            "Use monkeypatch, a patch context manager, or addCleanup(patcher.stop).",
+            pytrace=False,
+        )
+
+
 @pytest.fixture(autouse=True)
 def generation_shutdown_flag_is_restored():
     # #663：main.shutdown_event() 第一行把这个标志置真，走到最后一行才复位。标志留在真时，同一进程里

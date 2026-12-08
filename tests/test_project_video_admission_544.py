@@ -42,6 +42,8 @@ def video_admission_544(monkeypatch):
             new_futures = [future for key, future in fixtures.main.PROJECT_VIDEO_GENERATION_FUTURES.items() if key not in old_tasks]
         for future in new_futures:
             future.result(timeout=15)
+        # #667：测试里模拟重启时直接把新 store 交给 main，由这里的 tearDown 还原成 setUp 之前的值。不能用
+        # monkeypatch：它在 tearDown 之后才撤销，会把 main 改回 setUp 里那个已经关闭、目录已删的 store。
         harness.tearDown()
 
 
@@ -105,7 +107,7 @@ def test_video_durable_pending_replay_requires_no_provider_preflight_544(video_a
     root = harness.store.root
     harness.store.close()
     harness.store = fixtures.ProjectStore(root, snapshot_delay=0)
-    monkeypatch.setattr(fixtures.main, 'FIREFLY_PROJECT_STORE', harness.store)
+    fixtures.main.FIREFLY_PROJECT_STORE = harness.store
     monkeypatch.setattr(fixtures.main, 'load_api_providers', lambda: pytest.fail('durable admission should precede preflight'))
     endpoint = f"/api/project-library/{project['id']}/video-generation-tasks"
     replay = harness.client.post(endpoint, json=payload)
@@ -224,7 +226,7 @@ def test_video_admission_reaps_registered_reservation_after_restart_544(video_ad
     root = harness.store.root
     harness.store.close()
     harness.store = fixtures.ProjectStore(root, snapshot_delay=0)
-    monkeypatch.setattr(fixtures.main, 'FIREFLY_PROJECT_STORE', harness.store)
+    fixtures.main.FIREFLY_PROJECT_STORE = harness.store
     endpoint = f'/api/project-library/{project_id}/video-generation-tasks'
     canvas = harness.store.open_project(project_id)['canvas']
     assert canvas['nodes'][0]['pendingTasks'][0]['taskId'] == old_task
@@ -263,7 +265,7 @@ def test_video_orphaned_dispatch_without_receipt_requires_acknowledgement_544(vi
     root = harness.store.root
     harness.store.close()
     harness.store = fixtures.ProjectStore(root, snapshot_delay=0)
-    monkeypatch.setattr(fixtures.main, 'FIREFLY_PROJECT_STORE', harness.store)
+    fixtures.main.FIREFLY_PROJECT_STORE = harness.store
     endpoint = f'/api/project-library/{project_id}/video-generation-tasks'
     retry = {**payload, 'idempotency_key': 'after-dispatch-544', 'base_revision': 2}
 

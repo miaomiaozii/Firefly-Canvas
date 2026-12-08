@@ -92,7 +92,8 @@ class TestAgentConcurrency(unittest.TestCase):
             base_revision=0,
         )
 
-        # Set up the app with our store
+        # #667：收尾时还原，否则同一进程里后面的测试拿到的是这个目录已删的 store。
+        self._orig_store = main.FIREFLY_PROJECT_STORE
         main.FIREFLY_PROJECT_STORE = self.store
 
         # Create a fresh manager for each test
@@ -110,6 +111,7 @@ class TestAgentConcurrency(unittest.TestCase):
         import app.routers.api_agent_tools as tools_module
         nodes_module.agent_host_manager = self._orig_manager
         tools_module.agent_host_manager = self._orig_manager
+        main.FIREFLY_PROJECT_STORE = self._orig_store
         self.temp_dir.cleanup()
 
     async def _setup_fake_sessions(self):
