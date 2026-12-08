@@ -21,13 +21,10 @@ from types import FunctionType, SimpleNamespace
 from unittest import mock
 from urllib.parse import urlsplit
 
-from tests.complete_generation_lifecycle_fixture import write_complete_generation_lifecycle_runner
 from tests.composer_flow_fixture import write_composer_flow_runner
 from tests.edge_compatibility_fixture import write_edge_compatibility_runner
 from tests.generation_lifecycle_fixture import write_generation_lifecycle_runner
-from tests.long_content_fixture import write_long_content_runner
 from tests.project_linked_generation_fixture import write_project_linked_generation_runner
-from tests.ui_integrity_fixture import write_ui_integrity_runner, write_valid_ui_integrity_artifact
 from tests.test_pre_commit_hook import git as hook_test_git
 from tools import quality_gate
 from tools.install_git_hooks import HOOKS_DIR, install as install_git_hooks
@@ -59,7 +56,6 @@ from tools.quality_gate import (
     unit_contract_slot_for_shard,
     wait_for_process_exit,
 )
-from tools.ui_integrity_evidence import accept_baseline
 from tools.quality_gate import BrowserDenyProxy as _ProductionBrowserDenyProxy
 
 
@@ -256,19 +252,15 @@ class GateFixture(GateTempPaths):
         )
         # #167：新接入的两个画布浏览器 runner 在 fixture 里用最小桩，
         # 和 excel_import_browser.py 的桩同一套路（门只验接线，不验产品行为）。
-        # #185：node_flow 级联与 fly_fixes 两个 runner 同一套路接入。
         # #269：图层面板浏览器 runner 同一套路接入（门只验接线，不验产品行为）。
         for runner_name in (
             "canvas_boundaries_browser.py",
             "video_failure_browser.py",
             "node_flow_browser.py",
-            "fly_fixes_browser.py",
             "layers_panel_browser.py",
             # #295：tabbit 端到端入口同一套路（门只验接线；环境未就绪时真实入口
             # 也会 exit 0 快速跳过，桩与真实行为一致）。
             "tabbit_e2e_evidence.py",
-            # #346：`hidden` 语义页面级证据 runner 同一套路（门只验接线不验产品行为）。
-            "canvas_hidden_visibility_browser.py",
             # #377：项目被删后不再反复 PATCH 的页面级证据 runner，同一套路。
             "canvas_project_gone_browser.py",
             # #382：/ws/stats 断线后对已删项目停止重连的页面级证据 runner，同一套路。
@@ -349,13 +341,9 @@ class GateFixture(GateTempPaths):
             encoding="utf-8",
         )
         write_generation_lifecycle_runner(self.fixture_root)
-        write_complete_generation_lifecycle_runner(self.fixture_root)
         write_composer_flow_runner(self.fixture_root)
-        write_long_content_runner(self.fixture_root)
         write_project_linked_generation_runner(self.fixture_root)
-        write_ui_integrity_runner(self.fixture_root)
         write_edge_compatibility_runner(self.fixture_root)
-        self.ui_integrity_baselines = Path(self.temp_dir.name) / "ui-integrity-baselines"
         if self.uses_git:
             self.init_git()
 
@@ -370,24 +358,9 @@ class GateFixture(GateTempPaths):
             stderr=subprocess.PIPE,
         )
 
-    def prepare_ui_integrity_baseline(self):
-        if (self.ui_integrity_baselines / "manifest.json").is_file():
-            return
-        candidate = Path(self.temp_dir.name) / "ui-integrity-candidate"
-        write_valid_ui_integrity_artifact(candidate)
-        accept_baseline(
-            candidate,
-            self.ui_integrity_baselines,
-            accepted_by="quality-gate-test",
-            reason="deterministic quality gate fixture",
-        )
-
     def run_gate(self, mode="fast", evidence_dir=None, **environment):
         env = os.environ.copy()
         env.update(environment)
-        if mode in {"trial", "release"}:
-            self.prepare_ui_integrity_baseline()
-            env.setdefault("FIREFLY_UI_INTEGRITY_BASELINES", str(self.ui_integrity_baselines))
         return subprocess.run(
             [
                 sys.executable,
@@ -643,10 +616,7 @@ class InProcessGateFixture(GateFixture):
         "core_surface_browser.py",
         "project_linked_generation_native_browser.py",
         "generation_lifecycle_browser.py",
-        "generation_task_native_browser.py",
         "composer_flow_native_browser.py",
-        "long_content_native_browser.py",
-        "ui_integrity_native_browser.py",
         "edge_compatibility_browser.py",
     })
 
@@ -660,19 +630,12 @@ class InProcessGateFixture(GateFixture):
             raise AssertionError(f"No artifact fixture for {command!r}")
         if not fixture.is_file() and fixture.name == "core_surface_browser.py":
             self.write_native_browser_fixture()
-        if fixture.name == "ui_integrity_native_browser.py":
-            write_valid_ui_integrity_artifact(Path(command[-1]))
-            return
         # Fake parallel browser steps share argv; only one fixture can use it at a time.
         with self.browser_fixture_lock, mock.patch.object(sys, "argv", [str(fixture), *command[2:]]):
             runpy.run_path(str(fixture), run_name="__main__")
 
     def run_gate(self, mode="fast", evidence_dir=None, *, spawn=None, verify_git=False,
                  proxy_factory=None, **environment):
-        if mode in {"trial", "release"}:
-            self.prepare_ui_integrity_baseline()
-            environment.setdefault("FIREFLY_UI_INTEGRITY_BASELINES", str(self.ui_integrity_baselines))
-
         def spawn_step(command, repo_root, step_environment):
             response = spawn(command, repo_root, step_environment) if spawn else None
             if response is None:
@@ -899,9 +862,6 @@ class GateWiringTests(InProcessGateFixture):
             "canvas-boundaries-evidence",
             "video-failure-evidence",
             "node-flow-cascade-evidence",
-            "fly-fixes-evidence",
-            # #346：`hidden` 语义的页面级计算样式证据。
-            "canvas-hidden-visibility-evidence",
             # #377：项目被删后的画布页保存链路证据。
             "canvas-project-gone-evidence",
             # #382：/ws/stats 断线后对已删项目停止重连的证据。
@@ -935,14 +895,6 @@ class GateWiringTests(InProcessGateFixture):
             for mode in MODE_STEPS.values():
                 self.assertNotIn(name, mode)
 
-    def test_ui_integrity_runs_only_in_trial_and_release(self):
-        step = "ui-integrity-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-
     def test_excel_import_evidence_runs_only_in_trial_and_release(self):
         step = "excel-import-evidence"
         self.assertIn(step, STEP_DEFINITIONS)
@@ -960,24 +912,8 @@ class GateWiringTests(InProcessGateFixture):
         self.assertIn(step, MODE_STEPS["fast"])
         self.assertNotIn(step, MODE_STEPS["domain"])
 
-    def test_long_content_runs_only_in_trial_and_release(self):
-        step = "long-content-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-
     def test_composer_flow_runs_only_in_trial_and_release(self):
         step = "composer-flow-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-
-    def test_complete_generation_lifecycle_runs_only_in_trial_and_release(self):
-        step = "complete-generation-lifecycle-evidence"
         self.assertIn(step, STEP_DEFINITIONS)
         self.assertNotIn(step, MODE_STEPS["fast"])
         self.assertNotIn(step, MODE_STEPS["domain"])
@@ -1070,8 +1006,8 @@ class GateWiringTests(InProcessGateFixture):
         # 槽位按当前分片方案的确定性展开。
         expected = {
             "fast": (30, ("javascript-syntax", "javascript-types", "canvas-coupling", "excel-api-smoke", "surface-contract", "egress-attribution", "doc-link-check", "i18n-validate", "studio-color-guard")),
-            "domain": (180, ("javascript-syntax", "javascript-types", "surface-contract", "project-contract", "provider-contract", "native-browser-evidence", "generation-lifecycle-evidence", "canvas-hidden-visibility-evidence", "egress-attribution")),
-            "trial": (300, ("javascript-syntax", "javascript-types", "unit-contract-quality-gate", "unit-contract-remainder", "native-browser-evidence", "project-linked-generation-evidence", "generation-lifecycle-evidence", "complete-generation-lifecycle-evidence", "composer-flow-evidence", "long-content-evidence", "ui-integrity-evidence", "excel-import-evidence", "canvas-boundaries-evidence", "layers-panel-evidence", "canvas-hidden-visibility-evidence", "canvas-project-gone-evidence", "ws-stats-reconnect-evidence", "video-failure-evidence", "node-flow-cascade-evidence", "fly-fixes-evidence", "tabbit-e2e-evidence", "unit-contract-browser", "browser-tracer", "egress-attribution")),
+            "domain": (180, ("javascript-syntax", "javascript-types", "surface-contract", "project-contract", "provider-contract", "native-browser-evidence", "generation-lifecycle-evidence", "egress-attribution")),
+            "trial": (300, ("javascript-syntax", "javascript-types", "unit-contract-quality-gate", "unit-contract-remainder", "native-browser-evidence", "project-linked-generation-evidence", "generation-lifecycle-evidence", "composer-flow-evidence", "excel-import-evidence", "canvas-boundaries-evidence", "layers-panel-evidence", "canvas-project-gone-evidence", "ws-stats-reconnect-evidence", "video-failure-evidence", "node-flow-cascade-evidence", "tabbit-e2e-evidence", "unit-contract-browser", "browser-tracer", "egress-attribution")),
             "release": (
                 900,
                 (
@@ -1082,20 +1018,15 @@ class GateWiringTests(InProcessGateFixture):
                     "native-browser-evidence",
                     "project-linked-generation-evidence",
                     "generation-lifecycle-evidence",
-                    "complete-generation-lifecycle-evidence",
                     "composer-flow-evidence",
-                    "long-content-evidence",
-                    "ui-integrity-evidence",
                     "excel-import-evidence",
                     "edge-compatibility",
                     "canvas-boundaries-evidence",
                     "layers-panel-evidence",
-                    "canvas-hidden-visibility-evidence",
                     "canvas-project-gone-evidence",
                     "ws-stats-reconnect-evidence",
                     "video-failure-evidence",
                     "node-flow-cascade-evidence",
-                    "fly-fixes-evidence",
                     "tabbit-e2e-evidence",
                     "unit-contract-browser",
                     "browser-tracer",

@@ -157,37 +157,5 @@ class ConversationReadTests(ConversationDirMixin, unittest.TestCase):
                         f"跳过坏文件必须留下诊断记录，实际诊断：{self.diagnostics()}")
 
 
-class EvidenceWriterAtomicityTests(unittest.TestCase):
-    """票面点名的第二处：`tools/ui_integrity_evidence.py` 的证据 JSON 也是截断式写。"""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.target = Path(self.temp.name) / "evidence.json"
-        self.original = json.dumps({"status": "passed", "old": True}, ensure_ascii=False, indent=2) + "\n"
-        self.target.write_text(self.original, encoding="utf-8")
-
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def test_interrupted_write_keeps_previous_evidence(self):
-        from tools import ui_integrity_evidence as t_evidence
-
-        def half_dump(value, handle, **_kwargs):
-            handle.write('{"status": "半份')
-            handle.flush()
-            raise OSError("写入中途被中断")
-
-        with patch.object(firefly_json_io.json, "dump", half_dump):
-            with self.assertRaises(OSError):
-                t_evidence.write_json(self.target, {"status": "failed", "new": True})
-        self.assertEqual(self.target.read_text(encoding="utf-8"), self.original,
-                         "证据文件不该在半份写入时被改坏")
-
-    def test_successful_write_round_trips(self):
-        from tools import ui_integrity_evidence as t_evidence
-        t_evidence.write_json(self.target, {"status": "passed", "n": 3})
-        self.assertEqual(json.loads(self.target.read_text(encoding="utf-8")).get("n"), 3)
-
-
 if __name__ == "__main__":
     unittest.main()

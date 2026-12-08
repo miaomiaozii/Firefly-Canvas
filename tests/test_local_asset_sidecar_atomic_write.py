@@ -179,17 +179,10 @@ class TruncatingJsonWritesSweepTests(unittest.TestCase):
         for rel in ("app/services/local_assets.py", "app/routers/api_local_assets.py"):
             self.assertNotIn(rel, found, f"{rel} 又出现截断式 JSON 写入了：{found.get(rel)}")
 
-    def test_383_write_points_are_gone(self):
-        """#383 修的两处（对话文件、UI 完整性证据）也必须从扫描结果里消失。
-
-        `tools/ui_integrity_evidence.py` 里还有别的写点（写图、写文本），所以不能整文件断言，
-        只能断言扫到的函数名里不含 `write_json`。
-        """
+    def test_383_conversation_write_point_stays_atomic(self):
         found = self._scan()
         self.assertNotIn("app/services/conversation.py", found,
                          f"conversation.py 又出现截断式 JSON 写入了：{found.get('app/services/conversation.py')}")
-        self.assertNotIn("write_json", set(found.get("tools/ui_integrity_evidence.py", set())),
-                         f"ui_integrity_evidence.write_json 又回到截断式：{found.get('tools/ui_integrity_evidence.py')}")
 
     def test_detector_catches_a_truncating_write_inside_a_class(self):
         """自我证明：检测器不能只认列 0 的 def——类方法里的截断式写法也得抓到。

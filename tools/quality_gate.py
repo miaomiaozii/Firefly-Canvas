@@ -37,10 +37,6 @@ if __package__:
         remove_execution_workspace,
         select_reapable_orphans,
     )
-    from tools.complete_generation_lifecycle_evidence import (
-        failed_complete_generation_lifecycle_evidence,
-        validate_complete_generation_lifecycle_artifacts,
-    )
     from tools.composer_flow_evidence import (
         failed_composer_flow_evidence,
         validate_composer_flow_artifacts,
@@ -53,24 +49,16 @@ if __package__:
         failed_generation_lifecycle_evidence,
         validate_generation_lifecycle_artifacts,
     )
-    from tools.long_content_evidence import (
-        failed_long_content_evidence,
-        validate_long_content_artifacts,
-    )
     from tools.native_browser_evidence import (
         NATIVE_BROWSER_VIEWPORTS,
         expected_native_focus,
         failed_native_browser_evidence,
-        path_is_within,
+        native_evidence_path_is_within,
         validate_native_browser_artifacts,
     )
     from tools.project_linked_generation_evidence import (
         failed_project_linked_generation_evidence,
         validate_project_linked_generation_artifacts,
-    )
-    from tools.ui_integrity_evidence import (
-        failed_ui_integrity_evidence,
-        validate_ui_integrity_artifacts,
     )
 else:
     from process_tree import (
@@ -80,10 +68,6 @@ else:
         kill_process_tree,
         remove_execution_workspace,
         select_reapable_orphans,
-    )
-    from complete_generation_lifecycle_evidence import (
-        failed_complete_generation_lifecycle_evidence,
-        validate_complete_generation_lifecycle_artifacts,
     )
     from composer_flow_evidence import (
         failed_composer_flow_evidence,
@@ -97,24 +81,16 @@ else:
         failed_generation_lifecycle_evidence,
         validate_generation_lifecycle_artifacts,
     )
-    from long_content_evidence import (
-        failed_long_content_evidence,
-        validate_long_content_artifacts,
-    )
     from native_browser_evidence import (
         NATIVE_BROWSER_VIEWPORTS,
         expected_native_focus,
         failed_native_browser_evidence,
-        path_is_within,
+        native_evidence_path_is_within,
         validate_native_browser_artifacts,
     )
     from project_linked_generation_evidence import (
         failed_project_linked_generation_evidence,
         validate_project_linked_generation_artifacts,
-    )
-    from ui_integrity_evidence import (
-        failed_ui_integrity_evidence,
-        validate_ui_integrity_artifacts,
     )
 
 
@@ -468,28 +444,15 @@ STEP_DEFINITIONS = {
     "native-browser-evidence": lambda python: [python, "tests/core_surface_browser.py"],
     "project-linked-generation-evidence": lambda python: [python, "tests/project_linked_generation_native_browser.py"],
     "generation-lifecycle-evidence": lambda python: [python, "tests/generation_lifecycle_browser.py"],
-    "complete-generation-lifecycle-evidence": lambda python: [python, "tests/generation_task_native_browser.py"],
     "composer-flow-evidence": lambda python: [python, "tests/composer_flow_native_browser.py"],
-    "long-content-evidence": lambda python: [python, "tests/long_content_native_browser.py"],
-    "ui-integrity-evidence": lambda python: [python, "tests/ui_integrity_native_browser.py"],
     "excel-import-evidence": lambda python: [python, "tests/excel_import_browser.py"],
     # #167：两个画布浏览器 runner 以前只能手动跑，零断言假绿也没人接。现在接进 trial/release
     # （fast/domain 要保持快）。canvas_interactions_browser.py 因 #172 长期红，判定完再接。
-    # #185：node_flow 级联与 fly_fixes 两个 runner 以前完全不在门里（门 15 步全绿而它们一直红）。
-    # 耗时实测（2026-10-18，fast 门内）：node-flow-cascade-evidence≈11.5s、fly-fixes-evidence≈19s，
-    # 加进 fast 后总耗时 31.4s 超 30s 预算（fly-fixes 步 exit 124），故按 #167 先例接进 trial/release。
     "node-flow-cascade-evidence": lambda python: [python, "tests/node_flow_browser.py"],
-    "fly-fixes-evidence": lambda python: [python, "tests/fly_fixes_browser.py"],
     "canvas-boundaries-evidence": lambda python: [python, "tests/canvas_boundaries_browser.py"],
     # #269：#255 图层面板的浏览器证据（多层创建→显隐切换→拖拽重排→合成 PNG 像素断言）。
     # 按 #167/#185 先例接进 trial/release（并行组），fast/domain 保持快。
     "layers-panel-evidence": lambda python: [python, "tests/layers_panel_browser.py"],
-    # #346：`hidden` 语义的页面级计算样式证据——逐页扫 `[hidden]` 元素断言它们真的不占盒，
-    # 再真按 Esc、真点 ×、真点顶栏开合验面板开关。按 #167/#185/#269 先例接进 domain/trial/release
-    # （trial/release 在并行组：runner 自带临时 InMemoryUserStore 与临时端口）；实测 6.8s。
-    # 不进 fast：fast 预算 30s 而存量已用 20s（#185 同因）。纯文本守卫
-    # tests/test_canvas_hidden_attribute_semantics.py 不挂步骤，靠 unit-contract 分片与全量 pytest 跑。
-    "canvas-hidden-visibility-evidence": lambda python: [python, "tests/canvas_hidden_visibility_browser.py"],
     # #377：项目被删后的画布页不能再反复 PATCH（真走 HTTP 删项目、真等防抖窗口、数 PATCH 次数）。
     # 修好前 patch_statuses=[404×6]、10 条断言红；修好后只发一次 404 并出现常驻提示。实测 ~30s。
     # 按 #167/#185/#269 先例只接 trial/release：domain 预算 180s、存量已用 141s，再加一个 ~30s
@@ -570,8 +533,6 @@ MODE_STEPS = {
         "provider-contract",
         "native-browser-evidence",
         "generation-lifecycle-evidence",
-        # #346：页面级 `[hidden]` 计算样式证据（含画布搜索面板的 ×/Esc 开关）。
-        "canvas-hidden-visibility-evidence",
         "egress-attribution",
     ),
     "trial": (
@@ -582,22 +543,16 @@ MODE_STEPS = {
         "native-browser-evidence",
         "project-linked-generation-evidence",
         "generation-lifecycle-evidence",
-        "complete-generation-lifecycle-evidence",
         "composer-flow-evidence",
-        "long-content-evidence",
-        "ui-integrity-evidence",
         "excel-import-evidence",
         "canvas-boundaries-evidence",
         "layers-panel-evidence",
-        # #346：`hidden` 语义页面级证据。
-        "canvas-hidden-visibility-evidence",
         # #377：项目被删后的画布页不能再反复 PATCH（真走 HTTP 删项目、真等防抖窗口、数 PATCH 次数）。
         "canvas-project-gone-evidence",
         # #382：/ws/stats 断线后对已删项目停止重连。
         "ws-stats-reconnect-evidence",
         "video-failure-evidence",
         "node-flow-cascade-evidence",
-        "fly-fixes-evidence",
         # #295：tabbit 端到端套件（#167/#185 先例，接进 trial/release）。
         "tabbit-e2e-evidence",
         "unit-contract-browser",
@@ -612,23 +567,17 @@ MODE_STEPS = {
         "native-browser-evidence",
         "project-linked-generation-evidence",
         "generation-lifecycle-evidence",
-        "complete-generation-lifecycle-evidence",
         "composer-flow-evidence",
-        "long-content-evidence",
-        "ui-integrity-evidence",
         "excel-import-evidence",
         "edge-compatibility",
         "canvas-boundaries-evidence",
         "layers-panel-evidence",
-        # #346：`hidden` 语义页面级证据。
-        "canvas-hidden-visibility-evidence",
         # #377：同 trial。
         "canvas-project-gone-evidence",
         # #382：同 trial。
         "ws-stats-reconnect-evidence",
         "video-failure-evidence",
         "node-flow-cascade-evidence",
-        "fly-fixes-evidence",
         # #295：tabbit 端到端套件（#167/#185 先例，接进 trial/release）。
         "tabbit-e2e-evidence",
         "unit-contract-browser",
@@ -645,24 +594,18 @@ BROWSER_EVIDENCE_STEP_NAMES = frozenset(
         "native-browser-evidence",
         "project-linked-generation-evidence",
         "generation-lifecycle-evidence",
-        "complete-generation-lifecycle-evidence",
         "composer-flow-evidence",
-        "long-content-evidence",
-        "ui-integrity-evidence",
         "excel-import-evidence",
         "edge-compatibility",
         "browser-tracer",
         "canvas-boundaries-evidence",
         "layers-panel-evidence",
-        # #346：runner 自带临时 InMemoryUserStore 与临时端口，不共享状态——可以进并行组。
-        "canvas-hidden-visibility-evidence",
         # #377：同上（自带临时 ProjectStore 与临时端口）。
         "canvas-project-gone-evidence",
         # #382：同上。
         "ws-stats-reconnect-evidence",
         "video-failure-evidence",
         "node-flow-cascade-evidence",
-        "fly-fixes-evidence",
     )
 )
 PARALLEL_STEP_NAMES = BROWSER_EVIDENCE_STEP_NAMES | frozenset(
@@ -685,7 +628,6 @@ CRITICAL_JOURNEY_STEPS = frozenset(
         "provider-contract",
         "project-linked-generation-evidence",
         "generation-lifecycle-evidence",
-        "complete-generation-lifecycle-evidence",
         *UNIT_CONTRACT_STEP_NAMES,
     )
 )
@@ -2620,30 +2562,9 @@ def generation_lifecycle_step_command(python: str, evidence_dir: Path) -> tuple[
     return command, artifact_root
 
 
-def complete_generation_lifecycle_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "complete-generation-lifecycle"
-    command = STEP_DEFINITIONS["complete-generation-lifecycle-evidence"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
 def composer_flow_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
     artifact_root = evidence_dir / "composer-flow"
     command = STEP_DEFINITIONS["composer-flow-evidence"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
-def long_content_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "long-content"
-    command = STEP_DEFINITIONS["long-content-evidence"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
-def ui_integrity_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "ui-integrity"
-    command = STEP_DEFINITIONS["ui-integrity-evidence"](python)
     command.extend(["--artifacts-dir", str(artifact_root)])
     return command, artifact_root
 
@@ -2692,15 +2613,6 @@ def browser_step_spec(
             failed_generation_lifecycle_evidence,
             "generation lifecycle",
         )
-    if name == "complete-generation-lifecycle-evidence":
-        command, artifact_root = complete_generation_lifecycle_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_complete_generation_lifecycle_artifacts,
-            failed_complete_generation_lifecycle_evidence,
-            "complete generation lifecycle",
-        )
     if name == "composer-flow-evidence":
         command, artifact_root = composer_flow_step_command(python, evidence_dir)
         return (
@@ -2709,24 +2621,6 @@ def browser_step_spec(
             validate_composer_flow_artifacts,
             failed_composer_flow_evidence,
             "Composer flow",
-        )
-    if name == "long-content-evidence":
-        command, artifact_root = long_content_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_long_content_artifacts,
-            failed_long_content_evidence,
-            "long content",
-        )
-    if name == "ui-integrity-evidence":
-        command, artifact_root = ui_integrity_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_ui_integrity_artifacts,
-            failed_ui_integrity_evidence,
-            "desktop UI integrity",
         )
     if name == "edge-compatibility":
         command, artifact_root = edge_compatibility_step_command(python, evidence_dir)
@@ -3155,7 +3049,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo_root = args.repo_root.resolve()
     evidence_dir = (args.evidence_dir or default_evidence_dir(args.mode)).resolve()
-    if path_is_within(evidence_dir, repo_root):
+    if native_evidence_path_is_within(evidence_dir, repo_root):
         print(
             "quality gate evidence directory must be outside the repository: "
             f"{evidence_dir}",

@@ -29,7 +29,12 @@ if str(ROOT) not in sys.path:
 from firefly_projects import ProjectStore
 from tests import conversation_browser as harness
 from tests import native_browser as native
-from tests.generation_task_native_browser import PROVIDER, api, tiny_png, wait_task
+from tests.image_generation_browser_fixture import (
+    PROVIDER,
+    retrieval_fixture_api_581 as api,
+    retrieval_fixture_png_581 as tiny_png,
+    retrieval_fixture_wait_task_581 as wait_task,
+)
 
 VIEWPORT = (1900, 1250)
 NODES = {"single": 1, "multi": 4, "mixed": 4, "partial": 4, "inline-first": 4}

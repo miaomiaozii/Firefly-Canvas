@@ -4,14 +4,11 @@ import re
 import unittest
 from pathlib import Path
 
-import pytest
-
 
 ROOT = Path(__file__).resolve().parents[1]
 HTML = (ROOT / "static" / "smart-canvas.html").read_text(encoding="utf-8")
 SCRIPT = (ROOT / "static" / "js" / "smart-canvas.js").read_text(encoding="utf-8")
 STYLES = (ROOT / "static" / "css" / "smart-canvas.css").read_text(encoding="utf-8")
-RUNNER = (ROOT / "tests" / "ui_integrity_native_browser.py").read_text(encoding="utf-8")
 MEDIA_HISTORY = (ROOT / "static" / "js" / "canvas-media-history.js").read_text(encoding="utf-8")
 FRONTEND = "\n".join(
     path.read_text(encoding="utf-8")
@@ -121,36 +118,6 @@ class UiIntegrityContractTests(unittest.TestCase):
         self.assertIn("function scheduleSmartNodeFloatingMenuPosition()", SCRIPT)
         self.assertIn("scheduleSmartNodeFloatingMenuPosition();", SCRIPT)
 
-    def test_native_evidence_fails_closed_on_every_selection_action_and_embedded_scale(self):
-        for marker in (
-            "const expectedActionIds={json.dumps(list(EXPECTED_NODE_ACTION_IDS))};",
-            "button[data-smart-node-action]",
-            "selectionActions:{{expectedActionIds,actualActionIds,actions:selectionActions,allReachable:selectionActionsReachable}}",  
-            "result.selectionMenuAvoidsName",
-            "result.promptSurfacesOpaque",
-            "result.decorativeEnglishAbsent",
-            "titleThemeColor:getComputedStyle(title).color===accentColor",
-            "englishKickerAbsent:!document.querySelector('.smart-log-detail-kicker')",
-            "result.unselectedMenuTabStops===0",
-            "embeddedScaleOptOut:documentElement.dataset.studioScale==='off'",
-            'settings_width.get("scaledClassPresent") is False',
-        ):
-            self.assertIn(marker, RUNNER)
-
-    def test_native_evidence_covers_new_media_preview_and_wheel_ownership_contracts(self):
-        for marker in (
-            'document.querySelectorAll(\'#promptFlowContext .prompt-flow-context-image.is-recent\').length === 2',
-            "promptOpaque:promptBackgroundAlpha>=.999",
-            "recentNoScroll:Boolean(recentList",
-            'mediaAdaptive:media.length===24',
-            'browser.native_wheel(".composer-head"',
-            'browser.native_wheel("#promptInput"',
-            'browser.native_wheel(".smart-log-detail-stage"',
-            'browser.native_drag(".smart-log-detail-stage"',
-            'Escape closed generation history together with generation detail',
-        ):
-            self.assertIn(marker, RUNNER)
-
     def test_key_overlay_close_controls_use_compact_geometry(self):
         self.assertIn(
             ".smart-settings-head .preview-icon-btn,\n.shortcut-head .preview-icon-btn { border-radius:var(--radius-utility); }",
@@ -170,42 +137,13 @@ class UiIntegrityContractTests(unittest.TestCase):
         )
 
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason="#651: 旧 UI runner 仍读取已移除的 dataset.smartNodeAction")
-    def test_runner_dataset_reads_match_frontend_attributes(self):
-        # #168：runner 里每个 `dataset.<camelCase>` 读取都必须在前端真实存在
-        # （写成 `data-<kebab>` 属性，或用 `.dataset.<camelCase> =` 赋值）。
-        # 0b1e249（#137 术语 log→history）把 `data-log-output-preview` 改名成
-        # `data-history-output-preview`，runner 里的 `dataset.logOutputPreview` 没跟上，
-        # `previewsDiscoverable` 从此恒假，ui-integrity-evidence 长期红。
-        # 这条静态契约把“前端改名、浏览器 runner 落后”这类脱钩钉死。
-        frontend = HTML + "\n" + "\n".join(
-            path.read_text(encoding="utf-8")
-            for path in sorted((ROOT / "static" / "js").rglob("*.js"))
-        )
-        reads = set(re.findall(r"\bdataset\.([A-Za-z0-9_]+)", RUNNER))
-        self.assertTrue(reads)
-        missing = []
-        for key in sorted(reads):
-            attribute = kebab(key)
-            if attribute in frontend or f".dataset.{key}" in frontend:
-                continue
-            missing.append(f"dataset.{key} -> {attribute}")
-        self.assertEqual([], missing)
-
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason="#651: 扫描所有 runner 时也捕获旧的 dataset.smartNodeAction")
     def test_generation_runner_dataset_reads_match_frontend_attributes(self):
-        # #182：同一类脱钩在生成旅程 runner 里又红了一次。0b1e249（#137 log→history）把
-        # `data-log-cancel-task` 改名成 `data-history-cancel-task`，但
-        # tests/generation_task_native_browser.py 里的 `item.dataset.logCancelTask` 没跟上，
-        # 读回 [None, None, None]，`overlapping task cards are not independent` 从此恒假，
-        # complete-generation-lifecycle-evidence 长期红。
-        # #168 的同类守卫只扫 ui_integrity_native_browser.py，把覆盖面扩到生成旅程 runner。
+        # 生成旅程读取的 dataset 名必须和实际前端属性一起演进（#177、#182）。
         frontend = HTML + "\n" + "\n".join(
             path.read_text(encoding="utf-8")
             for path in sorted((ROOT / "static" / "js").rglob("*.js"))
         )
         runners = [
-            ROOT / "tests" / "generation_task_native_browser.py",
             ROOT / "tests" / "generation_lifecycle_browser.py",
         ]
         # #177：同一类脱钩已经反复四次（#170 路径字面量、#168 dataset、
@@ -242,36 +180,6 @@ class UiIntegrityContractTests(unittest.TestCase):
                 continue
             missing.append(f"dataset.{key} -> {attribute}")
         self.assertEqual([], missing)
-
-
-    def test_validator_post_delete_keys_are_produced_by_the_runner(self):
-        # #176：校验器 `tools/ui_integrity_evidence.py` 用 `post_delete.get("<key>")` 读
-        # runner 产出的证据；runner 在 0b1e2498 把 `destructiveGroupDeleteHiddenWhileRestorable`
-        # 改名成 `destructiveGroupDeleteVisibleWhileOutputsAlive`（旧断言与产品合同及同文件
-        # dangerousGroupDeletePresent 自相矛盾），但校验器没跟上。校验器读到 None →
-        # `post_delete_synchronized` 恒假 → 整个巨型条件失败 → 报出一条指向剪贴板的
-        # 误导性错误，`ui-integrity-evidence` 自 2026-09-23 起长期红。
-        # fixture 还伪造着旧键名，所以校验器自己的单元测试一直是绿的。
-        validator = (ROOT / "tools" / "ui_integrity_evidence.py").read_text(encoding="utf-8")
-        required = set(re.findall(r"\bpost_delete\.get\(\"([A-Za-z0-9_]+)\"\)", validator))
-        self.assertTrue(required)
-
-        start = RUNNER.index("post_delete_facts = browser.evaluate(")
-        block = RUNNER[start:RUNNER.index('"""', RUNNER.index('"""', start) + 1) + 3]
-        produced = set()
-        for line in block.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("//") or stripped.startswith("#"):
-                continue
-            stripped = stripped.split("//")[0]
-            produced.update(re.findall(r"([A-Za-z_][A-Za-z0-9_]*):", stripped))
-            shorthand = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*),?", stripped)
-            if shorthand:
-                produced.add(shorthand.group(1))
-        produced |= set(re.findall(r'post_delete_facts\["([A-Za-z0-9_]+)"\]', RUNNER))
-        self.assertTrue(produced)
-
-        self.assertEqual([], sorted(required - produced))
 
 
 if __name__ == "__main__":

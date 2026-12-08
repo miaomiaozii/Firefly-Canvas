@@ -55,13 +55,11 @@
 //     runApiGeneration/pollGenerationTaskResultForNode 等 14 个 hub 名，全网络面）
 //     与 finalizePendingNode（copyMediaSizeFields/mediaNodeDefaultScale/
 //     clearSourceBusyStateIfDownstreamDone/smartGroupContainingNode 等 21 个 hub 名）：
-//     由门步骤 generation-lifecycle-evidence（tests/generation_lifecycle_browser.py）与
-//     complete-generation-lifecycle-evidence（tests/generation_task_native_browser.py）兜。
+//     生成生命周期浏览器旅程见 tests/generation_lifecycle_browser.py。
 //   - runCascadeStepIntoNode（30 个 hub 名：buildPromptRequestForNode/smartRunSnapshot/
 //     rememberRecentSmartSettings/…）与
 //     runLoopRoundIntoSlot（189 行/34 个 hub 名：runApiGeneration/
-//     acceptProjectGenerationRegistration/resumeSmartPendingNode/…）：同上两个
-//     generation 证据步骤 + node-flow-cascade-evidence（tests/node_flow_browser.py）兜。
+//     acceptProjectGenerationRegistration/resumeSmartPendingNode/…）：级联行为见 tests/node_flow_browser.py。
 //   - runSmartCascade / runSmartCascadeFromLoop / runSmartCascadeRoundsWithLimit /
 //     requestSmartCascadeStop：顶层绑定 composer/runBtn DOM（document.getElementById，
 //     真实渲染面）+ promptInput.innerHTML 读写 + smartCascadeRuns/savePromptDraftForCurrent/

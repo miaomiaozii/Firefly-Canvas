@@ -30,7 +30,6 @@
   "tests.test_canvas_merge_position_guard": 1.657,
   "tests.test_canvas_module_units": 4.265,
   "tests.test_canvas_ratio_model_alignment": 1.485,
-  "tests.test_complete_generation_lifecycle_evidence": 0.468,
   "tests.test_composer_flow_evidence": 0.688,
   "tests.test_conversation_browser_harness": 8.062,
   "tests.test_conversation_nodes": 10.438,
@@ -61,7 +60,6 @@
   "tests.test_layering_contract": 0.141,
   "tests.test_layout_engine": 0.109,
   "tests.test_local_edit": 1.531,
-  "tests.test_long_content_evidence": 0.235,
   "tests.test_long_content_reader_ui": 0.109,
   "tests.test_media_lod_contract": 0.11,
   "tests.test_native_browser": 4.984,
@@ -190,7 +188,6 @@
   "tests.test_secret_store": 0.828,
   "tests.test_terminology_guard": 1.437,
   "tests.test_ui_integrity_contract": 0.188,
-  "tests.test_ui_integrity_evidence": 31.984,
   "tests.test_video_generation_routing": 0.11,
   "tests.test_vision_dispatch": 0.843,
   "tests.test_windows_launcher": 0.297

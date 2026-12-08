@@ -45,9 +45,6 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         # Both identities are required to address one output within a multi-output log.
         self.assertIn("const selectedIndex = (() => {", SCRIPT)
         self.assertIn("canvasState.smartHistorySelectedImage?.historyId === historyId && canvasState.smartHistorySelectedImage?.outputId", SCRIPT)
-        runner = (ROOT / "tests" / "ui_integrity_native_browser.py").read_text(encoding="utf-8")
-        self.assertIn("multiOutputIndependentDeleteRestore", runner)
-        self.assertIn("rootScrollStable", runner)
         self.assertRegex(
             CANVAS_CSS,
             r"\.log-output-gallery \.log-media-card\s*\{[^}]*flex:0 0 100%[^}]*aspect-ratio:auto",

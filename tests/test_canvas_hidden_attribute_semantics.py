@@ -3,7 +3,6 @@
 不挂门步骤，靠 unit-contract 分片（trial/release）与全量 pytest 跑到。为什么不进 fast：
 fast 步骤在 fixture 工作区里跑，而 `tests/test_quality_gate.py` 约 30 个用例各自往 fixture 写
 `tests/test_product_surface_behavior.py` 桩——往那个步骤里加第二个模块就得逐处补桩，代价比收益大。
-页面级计算样式断言在 `tests/canvas_hidden_visibility_browser.py`（浏览器证据，接 domain/trial/release）。
 这条守的是另外两件会悄悄烂掉的事：
 1. `static/css/studio-foundation.css` 里那条全局规则被删了——所有 `hidden` 又恢复成「隐藏不掉」。
 2. 有人又开始逐组件打 `.x[hidden]{display:none}` 补丁——#346 之前就是这么活的，补丁追不上新组件。

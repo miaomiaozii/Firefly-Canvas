@@ -21,7 +21,7 @@ NATIVE_BROWSER_VIEWPORTS = ((1920, 1080), (1440, 900), (1280, 720), (1024, 768),
 NATIVE_BROWSER_FONTS = ("Inter", "JetBrains Mono", "Space Grotesk")
 
 
-def path_is_within(path: Path, parent: Path) -> bool:
+def native_evidence_path_is_within(path: Path, parent: Path) -> bool:
     try:
         path.relative_to(parent)
         return True
@@ -33,7 +33,7 @@ def native_browser_artifact(root: Path, relative: object, label: str) -> Path:
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError(f"{label} must be a non-empty relative path")
     candidate = (root / relative).resolve()
-    if not path_is_within(candidate, root) or not candidate.is_file():
+    if not native_evidence_path_is_within(candidate, root) or not candidate.is_file():
         raise ValueError(f"{label} is missing or outside the evidence root: {relative!r}")
     return candidate
 

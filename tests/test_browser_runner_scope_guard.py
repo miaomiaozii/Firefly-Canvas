@@ -1,11 +1,7 @@
-"""#182：runner 注入页面的 JS 表达式不得引用裸全局 `nodes`。
+"""#182：不要向浏览器页面注入对已移除的裸全局 `nodes` 的引用。
 
-#162（commit 2d3381b）把 `static/js/smart-canvas.js` 顶层的 `let nodes = []` 移进
-`window.canvasState`（`static/js/canvas-state.js:3`）。页面里从此没有名为 `nodes` 的
-全局绑定，但 `tests/long_content_native_browser.py:277` 注入的表达式仍在读裸 `nodes`，
-于是 `long-content-evidence` 在页面里抛 `ReferenceError: nodes is not defined`。
-
-这条守卫把「runner 注入的表达式」当作契约面来扫：它只依赖 AST，不起浏览器。
+#162 把画布节点移入 `window.canvasState`，因此 runner 只能通过所属对象读取节点。
+静态检查可守住这个契约，无需启动浏览器。
 """
 from __future__ import annotations
 
@@ -84,8 +80,8 @@ class InjectedJsScopeGuardTests(unittest.TestCase):
     def test_scanner_actually_reads_injected_expressions(self) -> None:
         # 守卫自检：扫描器必须真的解析到注入点，不能因为 API 改名而空跑。
         self.assertTrue(
-            injected_js_expressions(ROOT / "tests" / "long_content_native_browser.py"),
-            "未能从 long_content_native_browser.py 解析出任何注入表达式",
+            injected_js_expressions(ROOT / "tests" / "native_browser.py"),
+            "未能从 native_browser.py 解析出任何注入表达式",
         )
 
     def test_no_injected_expression_references_bare_nodes(self) -> None:
