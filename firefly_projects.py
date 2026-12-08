@@ -670,17 +670,21 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         canvas = state.get("canvas")
         history = state.get("history")
         metadata = state.get("project")
-        if not all(isinstance(item, dict) for item in (media_index, trash_index, canvas, metadata)) or not isinstance(history, list):
+        history_only = transaction.get("operation") == "history_failure"
+        if not isinstance(canvas, dict) or not isinstance(metadata, dict) or not isinstance(history, list):
             raise ProjectStoreError("项目原图事务 JSON 状态无效")
-        if checkpoints:
-            _write_auxiliary_document(media_index_path, "items", media_index["items"], dict)
-            self._original_transaction_checkpoint("after_media_index")
-        else:
-            # Journal replay and rollback restore authoritative state, not another backup generation.
-            _write_json_atomic(media_index_path, media_index, keep_backup=False)
-        _write_json_atomic(trash_index_path, trash_index, keep_backup=False)
-        if checkpoints:
-            self._original_transaction_checkpoint("after_trash_index")
+        if not history_only:
+            if not isinstance(media_index, dict) or not isinstance(trash_index, dict):
+                raise ProjectStoreError("项目原图事务 JSON 状态无效")
+            if checkpoints:
+                _write_auxiliary_document(media_index_path, "items", media_index["items"], dict)
+                self._original_transaction_checkpoint("after_media_index")
+            else:
+                # Journal replay and rollback restore authoritative state, not another backup generation.
+                _write_json_atomic(media_index_path, media_index, keep_backup=False)
+            _write_json_atomic(trash_index_path, trash_index, keep_backup=False)
+            if checkpoints:
+                self._original_transaction_checkpoint("after_trash_index")
         persisted_canvas = self._project_canvas_for_persistence(canvas)
         _write_json_atomic(
             canvas_path,
@@ -701,7 +705,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
 
         undo_snapshot = state.get("undo_snapshot")
         if undo_snapshot is None:
-            undo_path.unlink(missing_ok=True)
+            if not history_only:
+                undo_path.unlink(missing_ok=True)
         elif isinstance(undo_snapshot, dict):
             _write_json_atomic(undo_path, undo_snapshot, keep_backup=False)
         else:
@@ -2662,6 +2667,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         or (queue["task_id"], queue["node_id"], queue["generation"]) != (
                             record.get("task_id"), record.get("result_node_id"), record.get("download_generation"))):
                     continue
+                failures = receipt.get("failure_projection")
+                if failures is not None and (not isinstance(failures, list) or not failures or any(
+                        not isinstance(item, dict) or type(item.get("index")) is not int or item["index"] < 0
+                        or not isinstance(item.get("entry"), dict) or item["entry"].get("taskId") != record["task_id"]
+                        for item in failures)):
+                    continue
                 deleted_at = receipt.get("deleted_at", info.st_mtime_ns // 1_000_000)
                 if type(deleted_at) is not int or deleted_at <= 0:
                     continue
@@ -2726,8 +2737,67 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 # A live callback can still hold the old lease after the undo payload is evicted.
                 self._evicted_image_result_receipts.add((project_id, history_id))
 
+    @staticmethod
+    def _has_image_failure_recovery_evidence(record):
+        if any(record.get(key) for key in (
+            "submissionUnknown", "submission_unknown", "canRecover", "can_recover", "retryable",
+            "bound_image_poll", "image_poll", "recoverTaskId", "upstream_task_id", "upstreamTaskId",
+            "download", "download_generation", "retry_missing_count",
+        )):
+            return True
+        # The legacy UI can recover an upstream ID embedded in a failure message.
+        return bool(re.search(r"(?:task_id|taskId|task id)\s*[=:：]\s*[A-Za-z0-9_.:-]+",
+                              str(record.get("error") or ""), re.IGNORECASE))
+
+    @staticmethod
+    def _node_has_image_receipt(node, task_id, idempotency_key):
+        for field in ("pendingTasks", "recoveredGenerationTasks", "generationSubmissions"):
+            for item in node.get(field) or []:
+                if not isinstance(item, dict):
+                    continue
+                if task_id in (item.get("taskId"), item.get("task_id"), item.get("recoverTaskId")):
+                    return True
+                if idempotency_key and idempotency_key in (item.get("idempotencyKey"), item.get("idempotency_key")):
+                    return True
+        return False
+
+    def _remove_history_failure_projection(self, canvas, record):
+        task_id, node_id = record.get("task_id"), record.get("result_node_id")
+        if (record.get("type") != "online-image" or record.get("status") != "failed"
+                or not all(isinstance(key, str) and key.strip() for key in (task_id, node_id))
+                or not re.fullmatch(r"generation-[a-f0-9]{32}", str(record.get("id") or ""))
+                or self._has_image_failure_recovery_evidence(record)):
+            return []
+        node = next((n for n in canvas["nodes"] if n.get("id") == node_id), None)
+        if node is None or self._node_has_image_receipt(node, task_id, record.get("idempotency_key")):
+            return []
+        failures = node.get("failedGenerationTasks")
+        if not isinstance(failures, list):
+            return []
+        removed = [i for i, entry in enumerate(failures) if isinstance(entry, dict) and entry.get("taskId") == task_id]
+        if not removed or any(self._has_image_failure_recovery_evidence(failures[i]) for i in removed):
+            return []
+        node["failedGenerationTasks"] = [entry for i, entry in enumerate(failures) if i not in removed]
+        return [{"index": i, "entry": failures[i]} for i in removed]
+
+    def _commit_history_failure_transition(self, project_id, history_id, before_canvas, canvas, before_history, history):
+        # A restart must not observe the row deletion without its canvas projection change, or vice versa (#639).
+        project_dir = self._project_directory(project_id)
+        metadata = _read_json(self._safe_project_path(project_dir, "project.json"))
+
+        def snapshot(current_canvas, current_history):
+            return {"file_location": "live", "canvas": current_canvas, "history": current_history,
+                    "project": self._metadata_for_canvas(metadata, current_canvas)}
+
+        self._commit_original_media_transaction(
+            project_id, "history_failure", history_id, [], f"{history_id}.json",
+            snapshot(before_canvas, before_history), snapshot(canvas, history),
+        )
+        self._histories[project_id] = history
+        self._saved_revisions[project_id] = int(canvas["revision"])
+
     @contextmanager
-    def _retire_history_result(self, project_id, record):
+    def _retire_history_result(self, project_id, record, failure_projection=()):
         history_id = str(record.get("id") or "")
         if not re.fullmatch(r"generation-[a-f0-9]{32}", history_id):
             yield None
@@ -2735,7 +2805,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         with self.result_download_io:
             path = Path(self.image_result_download_queue_path(project_id, history_id))
             marker = self.image_result_download_retirement_path(project_id, history_id)
-            if not path.exists() and not record.get("download_generation"):
+            if not path.exists() and not record.get("download_generation") and not failure_projection:
                 yield None
                 return
             queue = _read_json(path) if path.exists() else None
@@ -2746,9 +2816,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             token = uuid.uuid4().hex
             # Keep the private lease fenced until the authoritative history commit is known.
             receipt = {"undo_id": token, "record": record, "queue": queue, "deleted_at": _now_ms()}
+            if failure_projection:
+                receipt["failure_projection"] = failure_projection
             _write_json_atomic(marker, receipt, keep_backup=False)
             try:
-                yield token if queue else None
+                yield token if queue or failure_projection else None
             except BaseException:
                 try:
                     if history_id in self._result_download_history_by_id(marker.parent.parent):
@@ -2875,6 +2947,18 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     raise InvalidMutation("原取回批次已失效")
                 return
 
+    def _restore_history_failure_projection(self, node, row, failures):
+        if node is None or self._node_has_image_receipt(node, row["task_id"], row.get("idempotency_key")):
+            return
+        current = node.get("failedGenerationTasks", [])
+        if not isinstance(current, list) or any(
+            isinstance(item, dict) and row["task_id"] in (item.get("taskId"), item.get("task_id")) for item in current
+        ):
+            return
+        for item in sorted(failures, key=lambda entry: entry["index"]):
+            current.insert(item["index"], copy.deepcopy(item["entry"]))
+        node["failedGenerationTasks"] = current
+
     def restore_history_record(self, project_id, undo_id, *, base_revision):
         if not re.fullmatch(r"[a-f0-9]{32}", undo_id):
             raise ProjectNotFound(self._HISTORY_UNDO_NOT_FOUND)
@@ -2887,7 +2971,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             self._prune_history_undo_receipts(project_id, receipts, {row["id"] for row in history})
             cutoff = _now_ms() - self._HISTORY_UNDO_TTL_MS
             for marker, _, receipt, deleted_at, _ in receipts:
-                if (receipt["undo_id"] == undo_id and receipt.get("queue")
+                if (receipt["undo_id"] == undo_id and (receipt.get("queue") or receipt.get("failure_projection"))
                         and deleted_at >= cutoff and marker.exists()):
                     break
             else:
@@ -2897,10 +2981,21 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if (marker != self.image_result_download_retirement_path(project_id, history_id)
                     or any(r.get("id") == history_id or r.get("task_id") == task_id for r in history)):
                 raise InvalidMutation("原生成记录冲突")
-            canvas = self._project_canvas_for_persistence(opened["canvas"])
+            original_canvas = self._project_canvas_for_persistence(opened["canvas"])
+            canvas = copy.deepcopy(original_canvas)
             node = next((n for n in canvas["nodes"] if n.get("id") == node_id), None)
             media = self._load_media_index(project_id)["items"]
-            row["outputs"] = [o for o in row.get("outputs", []) if o.get("asset_id") in media]
+            if "outputs" in row:
+                row["outputs"] = [o for o in row["outputs"] if o.get("asset_id") in media]
+            if queue is None:
+                self._restore_history_failure_projection(node, row, receipt["failure_projection"])
+                after_history = [*history, row][-5000:]
+                canvas["revision"] = revision + 1
+                canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
+                self._commit_history_failure_transition(project_id, history_id, original_canvas, canvas, history, after_history)
+                self._canvases[project_id] = canvas
+                marker.unlink()
+                return {**copy.deepcopy(canvas), "history": copy.deepcopy(after_history)}
             generation = uuid.uuid4().hex
             queue.update(generation=generation, restored=True, status="generated_pending_download", error="")
             for item in queue["items"]:
@@ -2938,34 +3033,40 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             marker.unlink()
             return self._commit_generation_canvas(project_id, canvas)
 
+    def _delete_history_without_moving_media(self, project_id, opened, revision, history, target):
+        history_id = target["id"]
+        remaining = [item for item in history if item.get("id") != history_id]
+        before_canvas = self._project_canvas_for_persistence(opened)
+        canvas = copy.deepcopy(before_canvas)
+        removed = self._remove_history_failure_projection(canvas, target)
+        canvas["revision"] = revision + 1
+        canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
+        with self._retire_history_result(project_id, target, removed) as undo_id:
+            if removed:
+                self._commit_history_failure_transition(project_id, history_id, before_canvas, canvas, history, remaining)
+            else:
+                self._persist_settlement_history(project_id, remaining)
+        self._canvases[project_id] = canvas
+        if not removed:
+            self._schedule_snapshot(project_id)
+        return {**copy.deepcopy(canvas), "history": copy.deepcopy(remaining)}, undo_id
+
     def delete_history_record(self, project_id: str, history_id: str, *, base_revision: int) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
-        with self._lock:
-            opened = self.open_project(project_id)["canvas"]
-            current_revision = int(opened.get("revision") or 0)
-            if int(base_revision) != current_revision:
-                raise RevisionConflict(opened)
+        with self._project_operation_lock(project_id), self._lock:
+            opened, revision = self._open_project_at_revision(project_id, base_revision)
             history = copy.deepcopy(self._history_for_update(project_id))
             target = next((item for item in history if str(item.get("id") or "") == history_id), None)
             if target is None:
                 raise ProjectNotFound("生成历史不存在")
-            history = [item for item in history if str(item.get("id") or "") != history_id]
-            canvas = self._project_canvas_for_persistence(opened)
-            canvas["revision"] = current_revision + 1
-            canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
-            with self._retire_history_result(project_id, target) as undo_id:
-                self._persist_settlement_history(project_id, history)
-            self._canvases[project_id] = canvas
-            self._schedule_snapshot(project_id)
-            result = copy.deepcopy(canvas)
-            result["history"] = copy.deepcopy(history)
+            result, undo_id = self._delete_history_without_moving_media(project_id, opened["canvas"], revision, history, target)
             if undo_id:
                 result["history_undo_id"] = undo_id
             _diag_emit(
                 "deletion.completed",
                 project_id=project_id,
                 history_id=str(history_id),
-                revision=canvas["revision"],
+                revision=result["revision"],
                 state="deleted",
             )
             return result
@@ -2994,16 +3095,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     if isinstance(item, dict) and str(item.get("asset_id") or "").strip()
                 })
                 if not output_asset_ids:
-                    history = [item for item in history if str(item.get("id") or "") != history_id]
-                    canvas = self._project_canvas_for_persistence(opened["canvas"])
-                    canvas["revision"] = current_revision + 1
-                    canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
-                    with self._retire_history_result(project_id, target) as undo_id:
-                        self._persist_settlement_history(project_id, history)
-                    self._canvases[project_id] = canvas
-                    self._schedule_snapshot(project_id)
-                    result = copy.deepcopy(canvas)
-                    result["history"] = copy.deepcopy(history)
+                    result, undo_id = self._delete_history_without_moving_media(
+                        project_id, opened["canvas"], current_revision, history, target,
+                    )
                     return {"canvas": result, "deleted": [], "removed_files": [], "reset_node_ids": [],
                             **({"undo_id": undo_id} if undo_id else {})}
 
@@ -3100,11 +3194,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         )
                     cleaned_history.append(cleaned)
 
+                projected_canvas = {"nodes": copy.deepcopy(original_nodes)}
+                removed = self._remove_history_failure_projection(projected_canvas, target)
                 nodes = []
                 reset_node_ids = []
-                for node in original_nodes:
+                for node in projected_canvas["nodes"]:
                     matching = deleted_ids.intersection(self._collect_asset_ids(node))
-                    cleaned_node = copy.deepcopy(node)
+                    cleaned_node = node
                     if matching:
                         # #63: 统一归属判定（拖入图片节点带 runStartedAt 戳不再误判为生成节点）
                         owns_original = any(
@@ -3131,7 +3227,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     {"live": source.relative_to(project_dir).as_posix(), "trash": destination.relative_to(project_dir).as_posix(), "required": True}
                     for source, destination in move_plan
                 ]
-                with self._retire_history_result(project_id, target) as undo_id:
+                with self._retire_history_result(project_id, target, removed) as undo_id:
                     self._commit_original_media_transaction(
                         project_id,
                         "delete",
