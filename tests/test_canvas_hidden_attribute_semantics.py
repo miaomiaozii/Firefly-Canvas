@@ -17,8 +17,6 @@ import re
 import unittest
 from pathlib import Path
 
-import pytest
-
 from tests.canvas_frontend_sources import ROOT
 
 CSS_DIR = ROOT / "static" / "css"
@@ -66,7 +64,6 @@ class HiddenAttributeSemanticsTests(unittest.TestCase):
                 f"static/css/{stylesheet.name} 里全局 [hidden] 规则应有 {expected} 条，实际 {global_rules} 条",
             )
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason="#652: 四处组件仍重复声明全局 [hidden] 隐藏规则")
     def test_no_component_repatches_hidden_visibility(self):
         offenders: list[str] = []
         for stylesheet in sorted(CSS_DIR.glob("*.css")):

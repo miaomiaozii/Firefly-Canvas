@@ -1324,7 +1324,6 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .shortcut-filter { display:grid; gap:5px; padding:10px 12px 0; }
 .shortcut-filter-label,.shortcut-empty { font-size:var(--font-caption); color:var(--muted); }
 .shortcut-filter input { width:100%; min-height:32px; padding:0 10px; border:1px solid var(--line); border-radius:var(--radius-utility); background:var(--card); color:var(--text); font:inherit; }
-.shortcut-item[hidden] { display:none; }
 .shortcut-list { padding:12px; overflow:auto; display:flex; flex-direction:column; gap:8px; scrollbar-gutter:stable; scrollbar-width:thin; scrollbar-color:color-mix(in srgb, var(--muted) 72%, var(--transparent)) transparent; }
 .shortcut-list::-webkit-scrollbar { width:10px; height:10px; background:transparent; }
 .shortcut-list::-webkit-scrollbar-track { background:transparent; }

@@ -840,8 +840,6 @@ html.studio-theme-dark .project-brand-logo {
   gap: var(--space-8);
 }
 
-.versions-confirm[hidden] { display: none; }
-
 .versions-restore-media {
   color: var(--text);
   font-size: var(--font-control);

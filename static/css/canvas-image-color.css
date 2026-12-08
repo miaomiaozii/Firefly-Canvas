@@ -47,8 +47,6 @@ html.studio-theme-dark .canvas-image-color { color-scheme: dark; }
   background: repeating-conic-gradient(var(--raised) 0 25%, var(--soft) 0 50%) 0 0 / 12px 12px;
 }
 
-.canvas-image-color-preview[hidden] { display: none; }
-
 .canvas-image-color-preview.is-sampling {
   cursor: crosshair;
   outline: 2px solid var(--accent);

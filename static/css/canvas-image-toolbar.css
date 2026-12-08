@@ -94,7 +94,6 @@ body.prompt-node-flow-active .ff-image-toolbar,
     overscroll-behavior:contain;
     padding:5px;
 }
-.ff-image-toolbar__popup[hidden] { display:none; }
 .ff-image-toolbar__popup[data-image-toolbar-side] { right:auto; }
 .ff-image-toolbar__popup[data-image-toolbar-side="above"] { top:auto; bottom:calc(100% + 6px); }
 .ff-image-toolbar__popup[data-image-toolbar-popup="flip"] { width:min(176px, calc(100vw - 24px)); }
