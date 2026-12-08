@@ -1,4 +1,6 @@
 """Suite-wide pytest hooks."""
+import sys
+
 import pytest
 
 # 集中登记而不是在各文件写 pytestmark：这些文件多数是 unittest，quality_gate 还会用
@@ -49,3 +51,19 @@ def pytest_collection_modifyitems(config, items):
             len(parts) > 2 and (parts[1] in classes or "::".join(parts[1:3]) in classes)
         ):
             item.add_marker(pytest.mark.slow)
+
+
+@pytest.fixture(autouse=True)
+def generation_shutdown_flag_is_restored():
+    # #663：main.shutdown_event() 第一行把这个标志置真，走到最后一行才复位。标志留在真时，同一进程里
+    # 后面的视频任务和走执行器的图片任务一进来就返回，红的是别的文件里看不出原因的超时，而且只在
+    # 文件顺序变了（分片、单跑几个文件）时才红。所以在留下它的那条测试上报错，并复位，不连累后面的测试。
+    yield
+    router = sys.modules.get("app.routers.api_project_library")
+    if router is not None and router._VIDEO_SHUTDOWN_ACTIVE:
+        router._end_video_generation_shutdown()
+        pytest.fail(
+            "this test left the generation shutdown flag set: main.shutdown_event() did not run to its end. "
+            "Restore it with app.routers.api_project_library._end_video_generation_shutdown().",
+            pytrace=False,
+        )

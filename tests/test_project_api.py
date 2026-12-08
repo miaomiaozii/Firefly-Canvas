@@ -1226,6 +1226,8 @@ class ProjectApiContractTests(unittest.TestCase):
             runner.queue = None
             runner.loop = None
             main.PROJECT_CONVERSATION_RUNNER = None
+            # #663：关机在这里中途抛错，走不到末尾的复位；标志留着，同进程后面的生成任务一进来就返回。
+            main._r_api_project_library._end_video_generation_shutdown()
 
     def test_shutdown_cancels_conversation_workers_on_their_running_lifespan_loop(self):
         foreign_loop = asyncio.new_event_loop()
