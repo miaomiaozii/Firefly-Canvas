@@ -218,7 +218,17 @@
   bindGesture(titleBar, 'move', {keys: false});
   for (const handle of resizeHandles) bindGesture(handle, 'resize', {edge: handle.dataset.resize, keys: handle === resize});
 
-  const setTheme = theme => document.documentElement.classList.toggle('studio-theme-dark', theme === 'dark');
+  // The canvas reports its theme only after it has fully loaded, and the project list reports nothing.
+  // Start from the last report instead of a light default, or a dark canvas opens beside a light panel.
+  const THEME = 'firefly.chat-dock.theme.v1';
+  const applyTheme = theme => document.documentElement.classList.toggle('studio-theme-dark', theme === 'dark');
+  const setTheme = theme => {
+    applyTheme(theme);
+    try { localStorage.setItem(THEME, theme); }
+    catch { /* The live theme still applies if persistence is disabled. */ }
+  };
+  try { applyTheme(localStorage.getItem(THEME)); }
+  catch { /* Falls back to light until the canvas reports. */ }
   window.addEventListener('resize', render);
   render();
 
@@ -263,7 +273,6 @@
     proofNonce = undefined;
     // A frame can retain its WindowProxy after navigation; correlate metadata with the latest load.
     document.title = loadingTitle;
-    setTheme('light');
     titleNonce = crypto.randomUUID();
     requestCanvasTitle();
     publishDockVisibility();

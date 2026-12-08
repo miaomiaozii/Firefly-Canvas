@@ -197,6 +197,37 @@ test('#640 mirrors the live canvas title and ignores metadata from an unexpected
     assert.notEqual(await canvas.evaluate(() => window.titleNonce), nonce);
   }, {origin: titleOrigin}));
 
+test('#634 shell reopens with the last reported canvas theme and keeps it while a canvas loads', {timeout: 30_000}, () =>
+  withDockBrowser(async ({page, context}) => {
+    await context.addInitScript(() => {
+      if (location.pathname !== '/static/smart-canvas.html') return;
+      addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('studio-theme-dark'));
+    });
+    const shellIsDark = () => document.documentElement.classList.contains('studio-theme-dark');
+    const firefly = page.locator('#firefly-frame').contentFrame();
+    const openCanvas = async () => {
+      await firefly.getByRole('link', {name: '打开画布'}).click();
+      await firefly.getByRole('textbox', {name: '提示词'}).waitFor();
+    };
+    await openCanvas();
+    await page.waitForFunction(shellIsDark);
+
+    // The project list runs no relay, so only the remembered theme can keep the reopened shell dark.
+    await page.reload();
+    await firefly.getByRole('link', {name: '打开画布'}).waitFor();
+    assert.equal(await page.evaluate(shellIsDark), true, 'reopened shell starts from the last reported theme');
+
+    // Registered after the shell's own load handler, so this reads the theme that handler leaves behind.
+    await page.evaluate(() => {
+      window.themeAfterLoad = [];
+      document.getElementById('firefly-frame').addEventListener('load', () =>
+        window.themeAfterLoad.push(document.documentElement.classList.contains('studio-theme-dark')));
+    });
+    await openCanvas();
+    await page.waitForFunction(() => window.themeAfterLoad.length === 1);
+    assert.deepEqual(await page.evaluate(() => window.themeAfterLoad), [true], 'a loading dark canvas never flips the shell to light');
+  }, {origin: titleOrigin}));
+
 async function shot(page, name) {
   if (!screenshotDir) return;
   await mkdir(screenshotDir, {recursive: true});
