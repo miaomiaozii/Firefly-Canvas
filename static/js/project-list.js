@@ -74,10 +74,9 @@
   }
   function syncDockLabels(){
     document.getElementById('projectDock').setAttribute('aria-label', tr('projectList.tools'));
-    trashLabel.textContent = trashCount.hidden ? tr('projectList.trashShort') :
-      tr('projectList.trashWithCount').replace('{count}', () => trashCount.textContent);
-    trashSummary.textContent = trashCount.hidden ? '' :
-      tr('projectList.trashSummary').replace('{count}', () => trashCount.textContent);
+    const count = trashedProjects?.length;
+    trashLabel.textContent = count == null ? tr('projectList.trashShort') : trf('projectList.trashWithCount', {count});
+    trashSummary.textContent = count == null ? '' : trf('projectList.trashSummary', {count});
   }
   syncDockLabels();
   window.addEventListener('studio-lang-change', () => {
@@ -272,7 +271,12 @@
     if(project.updated_at && !Number.isNaN(updated.getTime())){
       const time = card.querySelector('time');
       time.dateTime = updated.toISOString();
-      time.textContent = formatVersionsTime(project.updated_at);
+      time.title = formatVersionsTime(updated);
+      const parts = [formatProjectAge(updated)];
+      if(Number.isSafeInteger(project.node_count) && project.node_count >= 0){
+        parts.unshift(trf('projectList.versionsNodes', {count: project.node_count}));
+      }
+      time.textContent = parts.join(' · ');
       time.hidden = false;
     }
     return card;
@@ -373,7 +377,8 @@
     const open = card.querySelector('.project-open');
     open.setAttribute('aria-labelledby', title.id);
     if(!time.hidden) open.setAttribute('aria-describedby', time.id);
-    open.title = project.name;
+    // The open control covers the card and receives hover instead of the time element.
+    open.title = time.hidden ? project.name : `${project.name}\n${time.title}`;
     open.addEventListener('click', () => openProject(project));
     const menu = card.querySelector('.project-menu');
     const more = card.querySelector('.project-more');
@@ -624,7 +629,7 @@
       const active = document.activeElement;
       const focusedCard = active.closest('#trashGrid .trash-card');
       trashCount.textContent = String(trashed.length);
-      trashCount.hidden = false;
+      trashCount.hidden = trashed.length === 0;
       syncDockLabels();
       trashGrid.replaceChildren(...trashed.map(trashCard));
       trashEmpty.hidden = trashed.length !== 0;
@@ -829,10 +834,22 @@
     if(label === 'pre-restore') return tr('projectList.versionsLabelPreRestore');
     return String(label || '');
   }
+  function projectDateLocale(){
+    return window.StudioI18n?.lang?.() === 'en' ? 'en-US' : 'zh-CN';
+  }
+  function formatProjectAge(date){
+    const minutes = Math.floor((Date.now() - date.getTime()) / 60_000);
+    if(minutes < 1) return tr('projectList.updatedJustNow');
+    if(minutes >= 7 * 24 * 60) return date.toLocaleDateString(projectDateLocale());
+    const relative = new Intl.RelativeTimeFormat(projectDateLocale());
+    if(minutes >= 24 * 60) return relative.format(-Math.floor(minutes / (24 * 60)), 'day');
+    if(minutes >= 60) return relative.format(-Math.floor(minutes / 60), 'hour');
+    return relative.format(-minutes, 'minute');
+  }
   function formatVersionsTime(value){
     if(!value) return '';
     const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString(window.StudioI18n?.lang?.() === 'en' ? 'en-US' : 'zh-CN');
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString(projectDateLocale());
   }
   function isCurrentVersions(session){
     return versionsDialog.open && versionsSession === session;

@@ -90,7 +90,7 @@ class ProjectEntryUiTests(unittest.TestCase):
         metadata = script[script.index('function cardBase'):script.index('function closeProjectMenu')]
         self.assertIn('title.textContent = project.name', metadata)
         self.assertIn('time.dateTime = updated.toISOString()', metadata)
-        self.assertNotRegex(metadata, r'node_count|justCreated|deleted_at')
+        self.assertNotRegex(metadata, r'justCreated|deleted_at')
 
     def test_project_canvas_websocket_registers_the_open_project_session(self):
         script = canvas_source()

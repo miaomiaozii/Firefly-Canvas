@@ -257,6 +257,7 @@ button:disabled { opacity: .6; cursor: default; }
 }
 
 .preference-list { padding-block: var(--space-4); }
+#savePreferences { margin-block-start: var(--space-16); }
 label, .model-field { display: grid; min-width: 0; gap: var(--space-8); font-weight: var(--weight-medium); }
 
 .preference-item {
