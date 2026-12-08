@@ -82,7 +82,12 @@
         const message = dialog.querySelector('.ff-dialog-message')?.textContent.trim();
         const beforeAnswer = (await counts())[requestKey];
         assertion('destructive action asks for app confirmation before any request', Boolean(message) && beforeAnswer === before, {selector, message, before, beforeAnswer});
-        await nativeClick(cancel ? dialogCancel : dangerConfirm, screenshot);
+        // #556: the 400 ms approval guard ignores clicks before confirmation is enabled.
+        const readyConfirm = `${dangerConfirm}:not([aria-disabled="true"])`;
+        if(!cancel && !(await waitFor(() => document.querySelector(readyConfirm)?.closest('[role="alertdialog"]') === dialog, 3000))){
+            throw new Error(`app confirmation button did not become enabled: ${selector}`);
+        }
+        await nativeClick(cancel ? dialogCancel : readyConfirm, screenshot);
         if(!(await waitFor(() => !dialog.isConnected, 3000))) throw new Error(`app confirmation did not close: ${selector}`);
         return before;
     }
@@ -149,16 +154,34 @@
         const historyButtons = initialCard?.querySelector('.log-buttons');
         const deleteButton = historyButtons?.querySelector('[data-history-delete="media"]');
         const duration = historyButtons?.querySelector('.log-duration');
+        await document.fonts.ready;
         const deleteRect = deleteButton?.getBoundingClientRect();
         const durationRect = duration?.getBoundingClientRect();
-        const deleteIconRect = deleteButton?.querySelector('svg')?.getBoundingClientRect();
+        const deleteIcon = deleteButton?.querySelector('svg');
+        const deleteIconRect = deleteIcon?.getBoundingClientRect();
+        const deleteGlyph = deleteIcon?.querySelector('use');
+        const deleteGlyphRect = deleteGlyph?.getBoundingClientRect();
+        const deleteSymbol = document.getElementById(deleteGlyph?.getAttribute('href')?.slice(1) || '');
+        const viewBox = deleteSymbol?.viewBox?.baseVal;
         const durationTextRange = document.createRange();
         if(duration) durationTextRange.selectNodeContents(duration);
         const durationTextRect = duration ? durationTextRange.getBoundingClientRect() : null;
-        const visibleBottomDiff = deleteIconRect && durationTextRect
-            ? Math.abs(deleteIconRect.bottom - durationTextRect.bottom)
-            : Number.POSITIVE_INFINITY;
-        assertion('history duration follows the delete action at the bottom', Boolean(deleteButton && duration) && duration.previousElementSibling === deleteButton && duration.textContent.trim() === '1:44s' && !initialCard?.querySelector('.log-meta .log-duration') && visibleBottomDiff <= 2, {buttons:historyButtons?.textContent?.trim(), duration:duration?.textContent?.trim(), deleteRect, deleteIconRect, durationRect, durationTextRect, visibleBottomDiff});
+        let durationInkBottom, deleteInkBottom;
+        // 比较字形和圆头描边的墨迹底边：文字 Range 含不着墨的下沉区，SVG 视口含留白。
+        if(durationTextRect?.height){
+            const style = getComputedStyle(duration);
+            const context = document.createElement('canvas').getContext('2d');
+            context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+            const metrics = context.measureText(duration.textContent.trim());
+            durationInkBottom = durationTextRect.bottom - metrics.fontBoundingBoxDescent + metrics.actualBoundingBoxDescent;
+        }
+        if(deleteGlyphRect?.height && viewBox?.width > 0 && viewBox.height > 0){
+            const scale = Math.min(deleteIconRect.width / viewBox.width, deleteIconRect.height / viewBox.height);
+            const stroke = parseFloat(getComputedStyle(deleteSymbol).strokeWidth);
+            deleteInkBottom = deleteGlyphRect.bottom + stroke * scale / 2;
+        }
+        const visibleBottomDiff = Math.abs(deleteInkBottom - durationInkBottom);
+        assertion('history duration follows the delete action at the bottom', Boolean(deleteButton && duration) && duration.previousElementSibling === deleteButton && duration.textContent.trim() === '1:44s' && !initialCard?.querySelector('.log-meta .log-duration') && visibleBottomDiff <= 2, {buttons:historyButtons?.textContent?.trim(), duration:duration?.textContent?.trim(), deleteRect, deleteIconRect, durationRect, durationTextRect, durationInkBottom, deleteInkBottom, visibleBottomDiff});
         assertion('history card is wide enough for readable metadata', Number(initialCardRect?.width || 0) >= 184, initialCardRect?.width || 0);
         const failedCard = document.querySelector('.log-item.failed');
         const failedChip = failedCard?.querySelector('.log-chip.status-failed');
