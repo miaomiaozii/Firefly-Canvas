@@ -171,6 +171,7 @@
     let store = null;      // {layers: [...]} 底→顶
     let baseKey = '';      // 当前底图标识（src + 尺寸），变化时重建 store
     let layerSeq = 0;
+    let readBrushDraft = null;
 
     function t(key) {
         const i18n = typeof window !== 'undefined' ? window.StudioI18n : null;
@@ -182,10 +183,9 @@
         core?.refreshIcons?.();
     }
 
-    // 进入 layers 模式时由 canvas-image-editor.js 的 setImageEditMode 调用。
-    function onEditMode(mode) {
-        if (typeof document === 'undefined') return;
-        if (mode !== 'layers') return;
+    function onEditMode(mode, getBrushDraft) {
+        readBrushDraft = mode === 'layers' ? getBrushDraft : null;
+        if (typeof document === 'undefined' || mode !== 'layers') return;
         ensureStore();
         renderList();
     }
@@ -243,15 +243,17 @@
         renderList();
     }
 
-    // 把当前画笔/遮罩画布的已绘制像素导入为顶层图层（显示尺寸 → 原图尺寸缩放）。
     function importBrushLayer() {
-        if (!ensureStore()) return;
-        const draw = document.getElementById('editDrawCanvas');
-        if (!draw || !draw.width || !draw.height) return;
-        const src = draw.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, draw.width, draw.height).data;
+        const brushDraft = readBrushDraft?.();
+        if (!brushDraft) return;
+        const src = brushDraft.data;
         let hasPixels = false;
         for (let i = 3; i < src.length; i += 4) { if (src[i] > EMPTY_ALPHA) { hasPixels = true; break; } }
-        if (!hasPixels) return;
+        if (!hasPixels || !ensureStore()) return;
+        const draw = document.createElement('canvas');
+        draw.width = brushDraft.width;
+        draw.height = brushDraft.height;
+        draw.getContext('2d').putImageData(brushDraft, 0, 0);
         const b = store.layers[0];
         const canvas = document.createElement('canvas');
         canvas.width = b.width; canvas.height = b.height;
@@ -429,9 +431,10 @@
         }, 'image/png');
     }
 
-    // 打开/关闭面板由编辑器按模式切换（#imageLayersTools.active）；这里只做状态重置钩子。
+    // #255：面板可见性由编辑器模式控制；重置只清图层会话数据。
     function reset() {
         store = null;
+        readBrushDraft = null;
         baseKey = '';
         layerSeq = 0;
         dragLayerId = null;

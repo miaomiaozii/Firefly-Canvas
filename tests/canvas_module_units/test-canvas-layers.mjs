@@ -38,6 +38,53 @@ function loadLayers() {
     return ctx.CanvasLayers;
 }
 
+test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘制画布 (#666)', () => {
+    const { ctx, harness } = createCanvasContext();
+    const empty = makeLayer(2, 2, [0, 0, 0, 0]);
+    const brush = makeLayer(2, 2, i => i === 2 ? [21, 79, 205, 255] : [0, 0, 0, 0]);
+    const draw = harness.element('editDrawCanvas', 'canvas');
+    Object.assign(draw, { width: 2, height: 2, getContext: () => ({ getImageData: () => empty }) });
+    const crop = harness.element('cropImage', 'img');
+    Object.assign(crop, { src: 'base.png', naturalWidth: 2, naturalHeight: 2, pixels: makeLayer(2, 2, [40, 40, 40, 255]).data });
+    const list = harness.element('layerList');
+    Object.defineProperty(list, 'textContent', { set() { list.children = []; } });
+    const createElement = ctx.document.createElement;
+    let exported;
+    ctx.document.createElement = tag => {
+        if (tag !== 'canvas') return createElement(tag);
+        const canvas = { pixels: empty.data };
+        canvas.getContext = () => ({
+            drawImage: source => { canvas.pixels = Uint8ClampedArray.from(source.pixels ?? empty.data); },
+            getImageData: () => ({ data: canvas.pixels }),
+            putImageData: image => { canvas.pixels = Uint8ClampedArray.from(image.data); },
+        });
+        canvas.toBlob = () => { exported = canvas.pixels; };
+        return canvas;
+    };
+    ctx.ImageData = class { constructor(data) { this.data = data; } };
+    ctx.ico = () => '';
+    loadModules(ctx, ['canvas-layers.js']);
+    const layers = ctx.CanvasLayers;
+
+    layers.onEditMode('layers');
+    layers.importBrushLayer();
+    assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-base'], '未画时不新增图层');
+
+    layers.onEditMode('brush');
+    let currentDraft = brush;
+    layers.onEditMode('layers', () => currentDraft);
+    layers.importBrushLayer();
+    assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-1', 'layer-base'], '有草稿就新增顶层');
+    list.children[1].children[1].click();
+    layers.exportCompositePng();
+    assert.deepEqual([...exported], [0, 0, 0, 0, 0, 0, 0, 0, 21, 79, 205, 255, 0, 0, 0, 0]);
+    assert.deepEqual([...brush.data], [...exported], '导入不修改草稿');
+
+    currentDraft = null;
+    layers.importBrushLayer();
+    assert.equal(list.children.length, 2, '草稿已丢弃时不能误用上一次的草稿');
+});
+
 test('measureLayer: cover/solid/diff 阈值与 999 哨兵', () => {
     const cl = loadLayers();
     // 4 像素：a=255×2（solid，与 orig 完全一致）+ a=128×1（覆盖不算 solid 的上界外）+ a=0

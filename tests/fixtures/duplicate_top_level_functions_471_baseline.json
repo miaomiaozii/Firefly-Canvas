@@ -1702,7 +1702,7 @@
     },
     "main": {
       "category": "逻辑已经分叉",
-      "basis": "存在 94 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 93 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": ".qa/351-gate-limit-probe.py",
@@ -1943,11 +1943,6 @@
           "module": "tests/layering_drag_browser.py",
           "ordinal": 1,
           "ast_sha256": "6dea9f4ad42d10af18621680c6635379121f3633f5596d5e9f4d4477317c6de3"
-        },
-        {
-          "module": "tests/layers_panel_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "2d3546541e28bfbc4a849eb1317f6b5b0cea5e0662b1114f78faf961c56efddd"
         },
         {
           "module": "tests/local_edit_browser.py",
@@ -3294,7 +3289,7 @@
     },
     "seed": {
       "category": "逻辑已经分叉",
-      "basis": "存在 17 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 16 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/candidate_pool_delete_native_browser.py",
@@ -3355,11 +3350,6 @@
           "module": "tests/issue189gates_pending_resume_native_browser.py",
           "ordinal": 1,
           "ast_sha256": "46fa965bc37c41bd03e30a213024eafa65b5450be3d60aa60e7f7feeb95c7f74"
-        },
-        {
-          "module": "tests/layers_panel_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "641b5a0d51b70128855eb3491a551585019f48cb697c79fd6082c2cc07b2a680"
         },
         {
           "module": "tests/local_edit_browser.py",

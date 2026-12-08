@@ -619,8 +619,8 @@ function setImageEditMode(mode, _userTouched=false){
     syncTextToolState(true);
     updatePreviewNavButtons();
     canvasCore.refreshIcons();
-    // #255 图层面板钩子：layers 模式时初始化 store + 渲染列表（纯接线，逻辑在 canvas-layers.js）。
-    window.CanvasLayers?.onEditMode?.(imageEditMode);
+    // #255/#666：编辑器只交接模式和草稿读口。切模式会清空活动画布，图层只复制本会话的画笔草稿。
+    window.CanvasLayers?.onEditMode?.(imageEditMode, () => imageEditorSession?.drawings.brush?.snapshot.imageData);
 }
 
 function isImageDrawingMode(mode){ return mode === 'mask' || mode === 'brush'; }
