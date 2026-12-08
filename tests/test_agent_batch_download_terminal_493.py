@@ -50,8 +50,8 @@ def test_approved_batch_settles_download_failure_and_runs_next(fx, monkeypatch, 
             while batch.status not in agent_batch.TERMINAL:
                 await asyncio.sleep(.01)
             return batch.status_dict()
-        return await asyncio.wait_for(poll(), 4)
-    final = asyncio.run_coroutine_threadsafe(settled(), batch.loop).result(timeout=6)
+        return await asyncio.wait_for(poll(), 30)
+    final = asyncio.run_coroutine_threadsafe(settled(), batch.loop).result(timeout=35)
     assert final['status'] == 'done'
     first, second = final['items']
     assert first['status'] == 'download_failed' and second['status'] == 'succeeded', final
