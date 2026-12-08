@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tools import fullpytest_par
 from tools.browser_process import browser_popen
 from tools.process_tree import (
     ProcessJob,
@@ -28,6 +29,31 @@ from tools.process_tree import (
     select_orphan_children,
     select_reapable_orphans,
 )
+
+
+class FullPytestSelectionTests(unittest.TestCase):
+    def test_sharded_full_pytest_keeps_legacy_suite_selection(self):
+        indexed = (
+            'tests/test_agent_core.py', 'tests/test_codex_adapter.py',
+            'tests/test_firefly_usage.py', 'tests/test_general.py', 'tests/test_agentish.py',
+            'tests/eval/test_agent_nested.py', 'tests/eval/worker_test.py',
+            'tests/eval/helpers.py', 'tests/test_notes.md',
+            'tests/.git/test_hidden.py', 'tests/build/test_generated.py',
+            'tests/out/node_modules/test_vendored.py', 'tests/venv/test_vendor.py',
+            'tests/dist/test_packaged.py', 'tests/__pycache__/test_cached.py',
+        )
+        tree = Path(__file__).resolve().parents[1]
+        with mock.patch.object(fullpytest_par.subprocess, 'check_output', return_value='\0'.join((*indexed, '')).encode()) as git:
+            self.assertEqual(fullpytest_par.test_files(tree), [
+                'tests/eval/test_agent_nested.py', 'tests/eval/worker_test.py',
+                'tests/test_agentish.py', 'tests/test_codex_adapter.py', 'tests/test_firefly_usage.py', 'tests/test_general.py',
+            ])
+            self.assertEqual(fullpytest_par.test_files(tree, 'agent'), [
+                'tests/test_agent_core.py', 'tests/test_codex_adapter.py', 'tests/test_firefly_usage.py',
+            ])
+            self.assertEqual(fullpytest_par.test_files(tree, 'agent', r'_usage\.py$'), ['tests/test_firefly_usage.py'])
+        git.assert_called_with(['git', 'ls-files', '-z', '--', 'tests'], cwd=tree)
+
 
 PARENT_CODE = r"""
 import json, subprocess, sys, time

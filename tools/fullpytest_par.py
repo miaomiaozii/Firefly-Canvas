@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Run a sharded full pytest from an ordinary shell (not inside a quality gate).
+
+    python -B tools/fullpytest_par.py <worktree> <label> --output-dir <directory>
+    python -B tools/fullpytest_par.py --seed <log> [<log> ...] --output-dir <directory>
+
+Each run owns a new <directory>/<label>/, with <label>-s<N>.log, an optional
+<label>-rerun.log, and <label>.{failed,new,loadonly,json,done}. The .failed
+list is the raw first-pass failure IDs; .new holds non-baseline failures not
+shown to pass on the diagnostic serial rerun (or all candidates with --no-rerun).
+.loadonly holds candidates that passed on rerun. An explicitly supplied
+--baseline only affects classification, never the verdict. The default is empty.
+Exit and .done status: 0 clean, 1 failures or policy violations, 2 incomplete.
+No .done means no verdict. Treat test logs as private run evidence.
+
+The quality-gate envelope supplies per-worker private runtime, project, home
+and temp roots, Python socket/DNS and subprocess hooks, a Node preload for
+supported tool launches, and a loopback deny proxy for supported browser
+launches. This is not an OS firewall or a filesystem sandbox: native code,
+other application launch routes, and OS-level controls are outside its scope.
+Tests run the supplied worktree (including local edits to tracked files).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter, defaultdict
+from pathlib import Path, PureWindowsPath
+
+if __package__:
+    from firefly_json_io import write_json_atomic
+    from tools.process_tree import ProcessJob, kill_process_tree
+    from tools import quality_gate as gate
+else:
+    from process_tree import ProcessJob, kill_process_tree
+    import quality_gate as gate
+
+    # Import the writer from this runner's checkout without changing pytest's
+    # import precedence when the target is a different checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        from firefly_json_io import write_json_atomic
+    finally:
+        sys.path.pop(0)
+
+
+DURATIONS = Path(__file__).with_name('fullpytest_durations.json')
+SKIP_DIRS = {'node_modules', 'build', 'dist', 'venv', '__pycache__'}
+AGENT_EXTRA = {'tests/test_codex_adapter.py', 'tests/test_firefly_usage.py'}
+DEFAULT_WEIGHT = 2.5  # Budget for importing each file even when no test phase was measured.
+PYTEST = ['-q', '-p', 'no:cacheprovider', '-rfE', '--color=no']
+
+
+def test_files(tree: Path, suite: str = 'nonagent', match: str = '') -> list[str]:
+    pattern = re.compile(match)
+    # NUL-delimited index paths avoid Git quoting Unicode and preserve the tracked-only rule.
+    listed = subprocess.check_output(['git', 'ls-files', '-z', '--', 'tests'], cwd=tree)
+    files = []
+    for path in listed.decode('utf-8').split('\0'):
+        *parents, name = path.split('/')
+        if not name.endswith('.py') or not (name.startswith('test_') or name.endswith('_test.py')):
+            continue
+        if any(part in SKIP_DIRS or part.startswith('.') for part in parents):
+            continue
+        agent = len(parents) == 1 and name.startswith('test_agent_')
+        if suite == 'agent' and not (agent or path in AGENT_EXTRA):
+            continue
+        if suite != 'agent' and agent:
+            continue
+        if pattern.search(path):
+            files.append(path)
+    return sorted(set(files))
+
+
+def phase_seconds(text: str) -> dict[str, float]:
+    totals: dict[str, float] = defaultdict(float)
+    for match in re.finditer(r'^\s*([\d.]+)s (?:call|setup|teardown)\s+([^\n]+)', text, re.M):
+        path = match[2].split('::', 1)[0].strip().replace('\\', '/')
+        totals[path] += float(match[1])
+    return {path: round(seconds, 2) for path, seconds in totals.items()}
+
+
+def pack(files: list[str], shards: int, known: dict[str, float]) -> tuple[list[list[str]], list[float]]:
+    weight = {path: known.get(path, 0.0) + DEFAULT_WEIGHT for path in files}
+    bins: list[list[str]] = [[] for _ in range(shards)]
+    load = [0.0] * shards
+    for path in sorted(files, key=lambda item: (-weight[item], item)):
+        slot = load.index(min(load))
+        bins[slot].append(path)
+        load[slot] += weight[path]
+    return [sorted(group) for group in bins], [round(value, 1) for value in load]
+
+
+class PytestEvidence:
+    """Use pytest report node IDs, not human output (which can truncate parametrized IDs)."""
+
+    def __init__(self, failures: Path) -> None:
+        self.failures = failures
+        self.collected: list[str] = []
+        self.deselected = 0
+        self.phases: dict[str, dict[str, str]] = defaultdict(dict)
+        self.failed: set[str] = set()
+        self.not_passed: set[str] = set()
+        self.duplicate_phase = False
+
+    def pytest_collection_finish(self, session) -> None:
+        self.collected = [item.nodeid for item in session.items]
+
+    def pytest_deselected(self, items) -> None:
+        self.deselected += len(items)
+
+    def record_failure(self, nodeid: str) -> None:
+        if nodeid not in self.failed:
+            self.failed.add(nodeid)
+            # A timed-out or crashed worker never gets to write its final receipt.
+            with self.failures.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(nodeid) + '\n')
+
+    def pytest_collectreport(self, report) -> None:
+        if report.failed:
+            self.record_failure(report.nodeid)
+
+    def pytest_runtest_logreport(self, report) -> None:
+        if report.failed:
+            self.record_failure(report.nodeid)
+        if not report.passed or hasattr(report, 'wasxfail'):
+            self.not_passed.add(report.nodeid)
+        # Pytest's subtest reports share their parent's node ID; only its own
+        # setup/call/teardown can certify that the item reached the end.
+        if hasattr(report, 'context'):
+            return
+        phases = self.phases[report.nodeid]
+        self.duplicate_phase |= report.when in phases
+        phases[report.when] = report.outcome
+
+    def result(self, rc: int) -> dict:
+        collected = set(self.collected)
+        finished = {
+            nodeid for nodeid, phases in self.phases.items()
+            if {'setup', 'teardown'} <= phases.keys()
+            and ('call' in phases or phases['setup'] in {'failed', 'skipped'})
+        }
+        return {
+            'rc': rc,
+            'complete': bool(collected) and len(collected) == len(self.collected)
+            and collected == finished and not self.deselected and not self.duplicate_phase
+            and rc == int(bool(self.failed)),
+            'collected': len(self.collected),
+            'finished': len(finished),
+            'deselected': self.deselected,
+            'failed': sorted(self.failed),
+            'passed': sorted(finished - self.not_passed - self.failed),
+        }
+
+
+def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
+    # sitecustomize import errors are ordinarily just warnings: refuse to start
+    # pytest itself unless the expected bootstrap is already active.
+    guard_root = Path(os.environ['FIREFLY_QUALITY_GATE_GUARD_EVENTS']).parent / 'guard'
+    startup = getattr(sys.modules.get('sitecustomize'), '__file__', None)
+    if not startup or Path(startup).resolve() != guard_root / 'sitecustomize.py' or not all(
+        getattr(hook, '__module__', '') == 'sitecustomize'
+        for hook in (socket.socket.connect, socket.getaddrinfo, subprocess.Popen)
+    ):
+        print('fullpytest: quality-gate sitecustomize did not start', file=sys.stderr)
+        return 2
+    import pytest
+
+    evidence = PytestEvidence(receipt.with_name('failures.jsonl'))
+    rc = int(pytest.main(args, plugins=[evidence]))
+    write_json_atomic(receipt, evidence.result(rc))
+    return rc
+
+
+def read_log(path: Path) -> str:
+    return path.read_text(encoding='utf-8', errors='replace')
+
+
+def summary_counts(text: str) -> tuple[str, Counter]:
+    lines = [line for line in text.splitlines() if re.search(r'\bin [\d.]+s(?: \([^)]*\))?\s*$', line)]
+    line = lines[-1].strip() if lines else ''
+    counts: Counter = Counter()
+    for number, what in re.findall(r'(\d+) (subtests passed|passed|failed|skipped|xfailed|xpassed|errors?)', line):
+        counts['error' if what.startswith('error') else what] += int(number)
+    return line, counts
+
+
+def run_workers(
+    tree: Path,
+    output: Path,
+    scratch: Path,
+    proxy_url: str,
+    groups: dict[str, list[str]],
+    limit: float,
+    *,
+    rerun: bool = False,
+) -> dict[str, dict]:
+    results: dict[str, dict] = {}
+    active: dict[str, tuple[subprocess.Popen, float]] = {}
+    with ProcessJob() as job:
+        try:
+            for name, targets in groups.items():
+                root = scratch / name
+                env = gate.isolated_environment(root, tree, proxy_url)
+                env.pop('PYTHONUTF8', None)
+                env.update(PYTHONDONTWRITEBYTECODE='1', FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS='1')
+                options = ['--tb=short'] if rerun else ['--tb=line', '--durations=0', '--durations-min=0.5']
+                command = [sys.executable, '-B', str(Path(__file__).resolve()), '__worker',
+                           str(root / 'receipt.json'), *PYTEST, *options, f'--basetemp={root / "pytest"}', *targets]
+                start = time.monotonic()
+                with (output / f'{name}.log').open('wb') as log:
+                    try:
+                        process = job.spawn(command, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                            stderr=subprocess.STDOUT, start_new_session=os.name != 'nt')
+                    except OSError:
+                        results[name] = {'rc': None, 'seconds': 0, 'incomplete': 'spawn failed'}
+                    else:
+                        active[name] = process, start
+            while active:
+                for name, (process, start) in list(active.items()):
+                    rc = process.poll()
+                    elapsed = time.monotonic() - start
+                    incomplete = None
+                    if rc is None:
+                        if elapsed < limit:
+                            continue
+                        kill_process_tree(process)
+                        rc, incomplete = 124, 'timeout'
+                    results[name] = {'rc': rc, 'seconds': round(elapsed, 1), 'incomplete': incomplete}
+                    if process.poll() is not None:
+                        del active[name]
+                    else:
+                        # Exiting the job can still reap a child whose explicit kill failed.
+                        return results
+                if active:
+                    time.sleep(0.1)
+        finally:
+            for process, _ in active.values():
+                if process.poll() is None:
+                    kill_process_tree(process)
+    return results
+
+
+def failed_ids(path: Path) -> tuple[set[str], bool]:
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return set(), True
+    except (OSError, UnicodeError):
+        return set(), False
+    failed = set()
+    valid = True
+    for line in lines:
+        try:
+            nodeid = json.loads(line)
+        except ValueError:
+            nodeid = None
+        if isinstance(nodeid, str) and nodeid:
+            failed.add(nodeid)
+        else:
+            valid = False
+    return failed, valid
+
+
+def node_ids(value: object) -> set[str]:
+    if isinstance(value, list) and all(isinstance(nodeid, str) and nodeid for nodeid in value):
+        return set(value)
+    return set()
+
+
+def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> dict:
+    root = scratch / name
+    try:
+        receipt = json.loads((root / 'receipt.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        receipt = {}
+    if not isinstance(receipt, dict):
+        receipt = {}
+    failed, valid_failure_log = failed_ids(root / 'failures.jsonl')
+    reported_failures = node_ids(receipt.get('failed'))
+    passed = node_ids(receipt.get('passed'))
+    collected = receipt.get('collected')
+    finished = receipt.get('finished')
+    complete = (receipt.get('complete') is True and receipt.get('rc') == execution['rc'] == int(bool(failed))
+                and type(collected) is int and collected > 0 and collected == finished
+                and receipt.get('deselected') == 0 and valid_failure_log
+                and failed == reported_failures and not failed & passed)
+    incomplete = execution['incomplete'] or (None if complete else 'pytest did not attest complete execution')
+    try:
+        summary, counts = summary_counts(read_log(output / f'{name}.log'))
+    except FileNotFoundError:
+        summary, counts = '', Counter()
+        incomplete = incomplete or 'worker log missing'
+    events = gate.read_guard_events(root / 'guard-events.jsonl', [])
+    retries = gate.read_retry_events(root / 'retry-events.jsonl', [])
+    return {
+        **execution, 'incomplete': incomplete, 'summary': summary, 'counts': counts,
+        'collected': collected, 'finished': finished, 'deselected': receipt.get('deselected'),
+        'failed': sorted(failed | reported_failures), 'passed': sorted(passed) if complete else [],
+        'guard_events': gate.summarize_guard_events(events),
+        'blocking_guard_events': gate.summarize_guard_events(gate.blocking_guard_events(events)),
+        'retry_events': len(retries),
+    }
+
+
+def retry_target(nodeid: str) -> str:
+    return nodeid.split('[', 1)[0] if nodeid.count('[') != nodeid.count(']') else nodeid
+
+
+def rerun_passed(nodeid: str, passed: set[str], failed: set[str]) -> bool:
+    target = retry_target(nodeid)
+    if target == nodeid:
+        return nodeid in passed
+    # Pytest cannot always address an unbalanced parameter ID directly.
+    return nodeid in passed and not any(item.split('[', 1)[0] == target for item in failed)
+
+
+def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[str],
+              known: dict[str, float], baseline: set[str]) -> int:
+    label = args.label
+    started = time.monotonic()
+    bins, planned = pack(files, min(args.shards, len(files)), known)
+    groups = {f'{label}-s{index}': group for index, group in enumerate(bins)}
+    rerun = None
+    with tempfile.TemporaryDirectory(prefix='fullpytest-', ignore_cleanup_errors=True) as temporary:
+        scratch = Path(temporary).resolve()
+        proxy_events = scratch / 'proxy-events.jsonl'
+        with gate.BrowserDenyProxy(proxy_events) as proxy:
+            executions = run_workers(tree, output, scratch, proxy.url, groups, args.limit)
+            parallel_seconds = round(time.monotonic() - started, 1)
+        shards = []
+        failed: set[str] = set()
+        totals: Counter = Counter()
+        for index, (name, group) in enumerate(groups.items()):
+            execution = executions.get(name, {'rc': None, 'seconds': None, 'incomplete': 'worker not completed'})
+            result = worker_result(name, output, scratch, execution)
+            failed.update(result['failed'])
+            totals.update(result['counts'])
+            result.pop('passed', None)
+            shards.append({'shard': index, 'paths': group, 'planned': planned[index], **result})
+        broken = [shard['shard'] for shard in shards if shard['incomplete']]
+        candidates = failed - baseline
+        loadonly: set[str] = set()
+        proxy_blocked = Counter(gate.summarize_guard_events(
+            gate.blocking_guard_events(gate.read_guard_events(proxy_events, []))
+        ))
+        if candidates and not args.no_rerun and not broken:
+            name = f'{label}-rerun'
+            targets = sorted({retry_target(nodeid) for nodeid in candidates})
+            # A proxy rejection during the diagnostic rerun cannot count as a recovery.
+            rerun_proxy_events = scratch / 'rerun-proxy-events.jsonl'
+            with gate.BrowserDenyProxy(rerun_proxy_events) as proxy:
+                executions = run_workers(tree, output, scratch, proxy.url, {name: targets}, args.limit, rerun=True)
+            rerun = worker_result(name, output, scratch, executions[name])
+            rerun['blocking_proxy_events'] = gate.summarize_guard_events(
+                gate.blocking_guard_events(gate.read_guard_events(rerun_proxy_events, []))
+            )
+            proxy_blocked.update(rerun['blocking_proxy_events'])
+            passed = set(rerun.pop('passed'))
+            if not any(rerun[key] for key in ('incomplete', 'blocking_guard_events', 'blocking_proxy_events', 'retry_events')):
+                again = set(rerun['failed'])
+                loadonly = {nodeid for nodeid in candidates if rerun_passed(nodeid, passed, again)}
+    new = candidates - loadonly
+    for name, rows in (('failed', failed), ('new', new), ('loadonly', loadonly)):
+        (output / f'{label}.{name}').write_text(''.join(row + '\n' for row in sorted(rows)), encoding='utf-8', newline='\n')
+    workers = [*shards, *([rerun] if rerun is not None else [])]
+    policy = bool(proxy_blocked) or any(item.get('blocking_guard_events') or item.get('retry_events') for item in workers)
+    incomplete = bool(broken) or bool(rerun and rerun['incomplete'])
+    verdict = 2 if incomplete else int(bool(failed) or policy)
+    wall = round(time.monotonic() - started, 1)
+    report = {
+        'label': label, 'tree': str(tree), 'suite': args.suite, 'match': args.match,
+        'shards': shards, 'files': len(files), 'totals': dict(totals), 'rerun': rerun,
+        'parallel_seconds': parallel_seconds, 'wall_seconds': wall,
+        'baseline': str(args.baseline.resolve()) if args.baseline else None,
+        'failed': sorted(failed), 'new': sorted(new), 'loadonly': sorted(loadonly),
+        'broken_shards': broken, 'blocking_proxy_events': proxy_blocked, 'policy_violation': policy, 'rc': verdict,
+    }
+    write_json_atomic(output / f'{label}.json', report, indent=1)
+    counted = ' '.join(f'{key}={totals[key]}' for key in ('passed', 'failed', 'skipped', 'xfailed', 'xpassed', 'error', 'subtests passed') if totals[key])
+    line = (f'rc={verdict} {wall}s parallel={parallel_seconds}s suite={args.suite} shards={len(bins)} files={len(files)} '
+            f'failed={len(failed)} new={len(new)} loadonly={len(loadonly)} broken={broken} policy_violation={policy} '
+            f'[{counted}] baseline={args.baseline.name if args.baseline else "none"}\n')
+    done = output / f'{label}.done'
+    pending = done.with_suffix('.pending')
+    pending.write_text(line, encoding='utf-8', newline='\n')
+    pending.rename(done)
+    print(f'{done}: {line}', end='')
+    return verdict
+
+
+def _fullpytest_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('worktree', nargs='?', type=Path)
+    parser.add_argument('label', nargs='?', help='unique run name under --output-dir')
+    parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--shards', type=int, default=8)
+    parser.add_argument('--limit', type=float, default=1800.0, help='seconds per shard and serial rerun')
+    parser.add_argument('--no-rerun', action='store_true')
+    parser.add_argument('--suite', choices=('nonagent', 'agent'), default='nonagent')
+    parser.add_argument('--match', default='', help='regex on the tracked test file path')
+    parser.add_argument('--baseline', type=Path, help='explicit historical IDs, for classification only')
+    parser.add_argument('--durations', type=Path, default=DURATIONS, help='shard weights (default: repository seed)')
+    parser.add_argument('--seed', type=Path, nargs='+', help='write a new durations.json from pytest duration logs instead of running')
+    args = parser.parse_args(argv)
+    output = args.output_dir.resolve()
+    try:
+        if args.seed:
+            if args.worktree or args.label:
+                parser.error('--seed does not take worktree or label')
+            measured: dict[str, float] = {}
+            for path in args.seed:
+                measured.update(phase_seconds(read_log(path)))
+            output.mkdir(parents=True, exist_ok=True)
+            with (output / 'durations.json').open('x', encoding='utf-8', newline='\n') as stream:
+                stream.write(json.dumps(measured, sort_keys=True, indent=1) + '\n')
+            return 0
+        if not args.worktree or not args.label:
+            parser.error('worktree and label are required')
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', args.label) or PureWindowsPath(args.label).is_reserved():
+            parser.error('label must be a single portable name (letters, digits, underscores, hyphens)')
+        if args.shards < 1 or not math.isfinite(args.limit) or args.limit <= 0:
+            parser.error('--shards and --limit must be positive (and finite)')
+        tree = args.worktree.resolve(strict=True)
+        if output.is_relative_to(tree):
+            parser.error('--output-dir must be outside the worktree')
+        files = test_files(tree, args.suite, args.match)
+        if not files:
+            parser.error('no test files selected')
+        known = json.loads(read_log(args.durations))
+        if not isinstance(known, dict) or not all(
+            type(weight) in {int, float} and math.isfinite(weight) and weight >= 0 for weight in known.values()
+        ):
+            parser.error('duration weights must be finite non-negative numbers')
+        baseline = set(read_log(args.baseline).splitlines()) if args.baseline else set()
+        output = output / args.label
+        output.mkdir(parents=True, exist_ok=False)
+    except (OSError, ValueError, re.error, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    return run_suite(args, tree, output, files, known, baseline)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['__worker']:
+        raise SystemExit(_fullpytest_worker(Path(sys.argv[2]), sys.argv[3:]))
+    raise SystemExit(_fullpytest_main())
