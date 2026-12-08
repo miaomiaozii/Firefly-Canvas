@@ -13,6 +13,7 @@ from tests.test_project_video_sibling_recovery_579 import (
     _video,
     _video_asset_path_579,
     _video_run_report_579,
+    _video_terminal_report_579,
 )
 
 
@@ -129,7 +130,7 @@ def _expected_failure_flags_579(*, retained=False, unknown=False, recoverable=Fa
 def test_579_single_explicit_failure_keeps_exact_legacy_detail(tmp_path, mode):
     with _failure_provider_579(posts={1: _submit_rejected_579()} if mode == 'post' else None,
                                polls={1: _query_failed_579(1)} if mode == 'get' else None) as (base, calls):
-        report = _video_run_report_579(tmp_path, base, 1, 'submit')
+        report = _video_terminal_report_579(tmp_path, base, 1, 'submit')
     assert calls == [('POST', SUBMIT)] + ([('GET', _poll(1))] if mode == 'get' else [])
     task, history = _checked_failure_579(report, [])
     assert task['error'] == _legacy_detail_579(mode, 1)
@@ -164,7 +165,7 @@ def test_579_explicit_sibling_failures_keep_video_and_numbered_sanitized_reasons
 ):
     with _failure_provider_579(posts={rejected: _submit_rejected_579()} if rejected else None,
                                polls={index: _query_failed_579(index) for index in failed}) as (base, calls):
-        report = _video_run_report_579(tmp_path, base, count, 'submit')
+        report = _video_terminal_report_579(tmp_path, base, count)
     expected_calls = [('POST', SUBMIT)] * (rejected or count)
     for index in range(1, rejected or count + 1):
         expected_calls.append(('GET', _poll(index)))

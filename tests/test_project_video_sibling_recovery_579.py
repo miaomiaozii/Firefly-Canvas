@@ -157,7 +157,7 @@ async def _wait_for_terminal(client, task_url, *, recover=False):
     return status
 
 
-async def _child(root, base, count, phase):
+async def _child(root, base, count, phase, *, park=True, assign=setattr):
     import httpx
 
     import main
@@ -176,9 +176,9 @@ async def _child(root, base, count, phase):
     if phase == 'drift':
         provider['video_generation_endpoint'] = '/not-the-original-submit'
     config.write_text(json.dumps([provider]), encoding='utf-8')
-    main.API_PROVIDERS_FILE = str(config)
-    main.provider_env_key_value = lambda provider_id: 'local-stub-key' if provider_id == PROVIDER else ''
-    main.GLOBAL_LOOP = asyncio.get_running_loop()
+    assign(main, 'API_PROVIDERS_FILE', str(config))
+    assign(main, 'provider_env_key_value', lambda provider_id: 'local-stub-key' if provider_id == PROVIDER else '')
+    assign(main, 'GLOBAL_LOOP', asyncio.get_running_loop())
 
     async def allow_stub_assets(locator, label):
         assert locator in {base + _video_asset_path_579(index) for index in range(1, count + 1)}, (locator, label)
@@ -186,9 +186,9 @@ async def _child(root, base, count, phase):
 
     # Only the loopback asset security check is substituted; HTTP streaming,
     # validation, worker scheduling and Store writes all run production code.
-    generation.ensure_public_generation_target = allow_stub_assets
+    assign(generation, 'ensure_public_generation_target', allow_stub_assets)
     store = ProjectStore(root / 'projects', snapshot_delay=3600)
-    main.FIREFLY_PROJECT_STORE = store
+    assign(main, 'FIREFLY_PROJECT_STORE', store)
     if phase == 'flush-fault':
         real_flush = store.flush
         fault = root / 'injected-store-failure'
@@ -256,12 +256,53 @@ async def _child(root, base, count, phase):
                 assert response.headers['content-type'] == 'video/mp4'
                 assets[asset_id] = response.content.hex()
             report['assets'] = assets
-            _video_write_json_579(root / f'{phase}.json', report)
-            # The parent kills even completed steps, so Store.close cannot hide a missing flush.
-            await asyncio.Event().wait()
+            if park:
+                _video_write_json_579(root / f'{phase}.json', report)
+                # The parent kills even completed steps, so Store.close cannot hide a missing flush.
+                await asyncio.Event().wait()
+            report['receipt_flush_injected'] = (root / 'injected-store-failure').is_file()
     finally:
         if not closed:
-            store.close()
+            try:
+                if not park:
+                    # The dedicated loop owns these workers. Drain before restoring config or closing the Store.
+                    workers = asyncio.all_tasks() - {asyncio.current_task()}
+                    if workers:
+                        done, pending = await asyncio.wait(workers, timeout=5)
+                        for worker in pending:
+                            worker.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        for worker in done:
+                            worker.result()
+                        assert not pending, 'Terminal video work did not drain'
+            finally:
+                store.close()
+    return report
+
+
+def _video_terminal_report_579(root, base, count, phase='submit'):
+    import main
+    from app import core, project_activity
+    from app.routers import api_project_library as router
+    from app.services import generation
+
+    # Only single-lifetime terminal cases share the imported app; cold/restart cases still use _launch.
+    assert phase in {'submit', 'flush-fault'}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv('NO_PROXY', '*')
+        patch.setattr(main, 'GLOBAL_SETTINGS_FILE', str(root / 'global_settings.json'))
+        patch.setattr(main, 'API_ENV_FILE', str(root / 'provider.env'))
+        for name in ('CANVAS_TASKS', 'PROJECT_VIDEO_GENERATION_FUTURES', 'PROJECT_VIDEO_GENERATION_ORPHANS',
+                     'PROJECT_LIFECYCLE_LOCKS'):
+            empty = {}
+            for module in (main, core, generation, router, project_activity):
+                if hasattr(module, name):
+                    patch.setattr(module, name, empty)
+        for name in ('_MANUAL_VIDEO_POLLS', '_VIDEO_RESUME_WORKERS', '_VIDEO_LIVE_WORKERS'):
+            patch.setattr(router, name, {})
+        patch.setattr(router, '_VIDEO_STORE_WRITES', set())
+        patch.setattr(router, '_VIDEO_SHUTDOWN_ACTIVE', False)
+        return asyncio.run(_child(root, base, count, phase, park=False, assign=patch.setattr))
 
 
 @contextmanager
@@ -505,7 +546,8 @@ def test_normal_shutdown_preserves_archived_and_pending_video_siblings(tmp_path)
 
 def test_receipt_flush_failure_stops_before_original_get(tmp_path):
     with _stub(tmp_path) as (base, calls, _unavailable):
-        report = _video_run_report_579(tmp_path, base, 3, 'flush-fault')
+        report = _video_terminal_report_579(tmp_path, base, 3, 'flush-fault')
+        assert report['receipt_flush_injected']
         assert (tmp_path / 'injected-store-failure').is_file()
         assert report['task']['status'] != 'succeeded'
         assert report['task']['submission_unknown'] is True

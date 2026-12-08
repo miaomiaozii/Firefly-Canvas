@@ -145,11 +145,13 @@ def test_canvas_restore_respects_the_original_paid_image_task(
         assert response.status_code == 200, response.text
         return response.json()['canvas']
 
-    def patch(*mutations):
-        response = harness.client.patch(harness.endpoint + '/canvas', json={
-            'base_revision': canvas()['revision'], 'mutations': list(mutations),
-        })
-        assert response.status_code == 200, response.text
+    def prepare_snapshot(*mutations):
+        # Build the pre-submission state without an HTTP save-status wait; flush remains explicit.
+        canvas_state = canvas()
+        saved = harness.store.apply_mutations(
+            harness.project, mutations, base_revision=canvas_state['revision'],
+        )
+        assert saved['revision'] == canvas_state['revision'] + 1
 
     def save_version():
         response = harness.client.post(harness.endpoint + '/flush')
@@ -165,12 +167,12 @@ def test_canvas_restore_respects_the_original_paid_image_task(
     harness.before_poll = hold_result
     try:
         original = next(n for n in canvas()['nodes'] if n['id'] == 'result-node')
-        patch({'op': 'remove_node', 'node_id': 'result-node'},
-              {'op': 'upsert_node', 'node': {'id': 'other', 'type': 'smart-prompt'}})
+        prepare_snapshot({'op': 'remove_node', 'node_id': 'result-node'},
+                         {'op': 'upsert_node', 'node': {'id': 'other', 'type': 'smart-prompt'}})
         deleted_version = save_version()
         canvas_file = harness.root / harness.project / 'canvas.json'
         deleted_snapshot = canvas_file.read_bytes()
-        patch({'op': 'upsert_node', 'node': original})
+        prepare_snapshot({'op': 'upsert_node', 'node': original})
         saved = {'removed': (deleted_version, deleted_snapshot)}
         if snapshot == 'without-pending':
             saved[snapshot] = (save_version(), canvas_file.read_bytes())

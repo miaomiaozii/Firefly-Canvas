@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from contextlib import suppress
+from queue import Empty, Queue
+from threading import Thread
 
 import pytest
 
@@ -47,12 +50,7 @@ def probe(**overrides):
     }}
 
 
-def exercise(tmp_path, responses, actions=None, environment=None):
-    """Import the actual app only after assigning private runtime/config roots.
-
-    A fresh process avoids mutating main's globals or sharing saved settings with
-    other tests in ordinary suite runs. No internal collaborator is replaced.
-    """
+def _comfy_worker_env(tmp_path, environment=None):
     keep = {'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'PATH'}
     env = {key: value for key, value in os.environ.items() if key.upper() in keep}
     for directory in ('home', 'temp', 'runtime', 'projects', 'home/roaming', 'home/local'):
@@ -69,14 +67,92 @@ def exercise(tmp_path, responses, actions=None, environment=None):
         'NO_PROXY': '*',
         **(environment or {}),
     })
+    return env
+
+
+def _comfy_worker_command(*args):
+    return [sys.executable, '-B', str(Path(__file__).resolve()), *args]
+
+
+def _comfy_single_run(scenario, env):
     result = subprocess.run(
-        [sys.executable, '-B', str(Path(__file__).resolve()), '--route-worker'],
-        input=json.dumps({'responses': responses, 'actions': actions or [probe()]}),
+        _comfy_worker_command('--route-worker'), input=json.dumps(scenario),
         text=True, encoding='utf-8', capture_output=True, env=env, cwd=ROOT, timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     output = next(line for line in result.stdout.splitlines() if line.startswith('ROUTE_RESULT='))
     return json.loads(output.removeprefix('ROUTE_RESULT='))
+
+
+@pytest.fixture(scope='module')
+def exercise(tmp_path_factory):
+    worker = None
+    replies = Queue()
+    reader = None
+    failed = False
+    worker_root = tmp_path_factory.mktemp('comfy-probe-worker')
+    diagnostics = worker_root / 'stderr.log'
+
+    def diagnostic_text():
+        return diagnostics.read_text(encoding='utf-8', errors='replace')
+
+    def read_replies(process):
+        try:
+            for line in process.stdout:
+                if line.startswith('ROUTE_RESULT='):
+                    replies.put(json.loads(line.removeprefix('ROUTE_RESULT=')))
+        except (ValueError, OSError) as exc:
+            replies.put(exc)
+        finally:
+            replies.put(None)
+
+    def run(tmp_path, responses, actions=None, environment=None, *, cold=False):
+        nonlocal worker, reader, failed
+        actions = actions or [probe()]
+        scenario = {'responses': responses, 'actions': actions}
+        env = _comfy_worker_env(tmp_path, environment)
+        # Settings writes and reads that exercise credentials from disk need a fresh import.
+        if cold or any((action['method'], action['path']) != ('POST', '/api/providers/test-connection')
+                       for action in actions):
+            return _comfy_single_run(scenario, env)
+        assert not failed, f'Local workflow probe worker already failed:\n{diagnostic_text()}'
+        if worker is None:
+            with diagnostics.open('wb') as stderr:
+                worker = subprocess.Popen(
+                    _comfy_worker_command('--route-worker', '--warm'), cwd=ROOT,
+                    env=_comfy_worker_env(worker_root), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=stderr, text=True, encoding='utf-8',
+                )
+            reader = Thread(target=read_replies, args=(worker,), daemon=True)
+            reader.start()
+        try:
+            worker.stdin.write(json.dumps({**scenario, 'env': env}) + '\n')
+            worker.stdin.flush()
+            result = replies.get(timeout=30)
+        except (BrokenPipeError, Empty) as exc:
+            failed = True
+            raise AssertionError(f'Local workflow probe worker did not reply:\n{diagnostic_text()}') from exc
+        if not isinstance(result, dict):
+            failed = True
+            pytest.fail(f'Local workflow probe worker ended before replying: {result!r}\n{diagnostic_text()}')
+        return result
+
+    try:
+        yield run
+    finally:
+        if worker is not None:
+            try:
+                if not failed:
+                    worker.stdin.close()
+                    assert worker.wait(timeout=10) == 0, diagnostic_text()
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait(timeout=5)
+                reader.join(timeout=5)
+                worker.stdout.close()
+                with suppress(BrokenPipeError):
+                    worker.stdin.close()
 
 
 def route_worker():
@@ -85,10 +161,12 @@ def route_worker():
     from unittest.mock import patch
 
     sys.path.insert(0, str(ROOT))
-    scenario = json.load(sys.stdin)
+    warm = '--warm' in sys.argv
+    scenario = None
     captured = []
 
     def respond(request):
+        assert scenario is not None, f'Unexpected outbound URL outside a probe: {request.url}'
         captured.append({'method': request.method, 'url': str(request.url),
                          'headers': dict(request.headers), 'timeout': request.extensions.get('timeout')})
         assert request.url.host == 'comfy.example.test', f'Unexpected outbound URL: {request.url}'
@@ -104,10 +182,9 @@ def route_worker():
             kwargs['transport'] = httpx.MockTransport(respond)
             super().__init__(*args, **kwargs)
 
-    with patch.object(httpx, 'AsyncClient', OfflineClient):
-        import main
-
-        client = TestClient(main.app, base_url='http://127.0.0.1:8472',
+    def run_scenario(app):
+        captured.clear()
+        client = TestClient(app, base_url='http://127.0.0.1:8472',
                             headers={'Origin': 'http://127.0.0.1:8472'})
         try:
             replies = []
@@ -120,10 +197,30 @@ def route_worker():
                 replies.append({'http_status': response.status_code, 'body': response.json()})
         finally:
             client.close()
-    print('ROUTE_RESULT=' + json.dumps({'replies': replies, 'requests': captured}, ensure_ascii=True))
+        print('ROUTE_RESULT=' + json.dumps({'replies': replies, 'requests': captured}), flush=True)
+
+    with patch.object(httpx, 'AsyncClient', OfflineClient):
+        if not warm:
+            scenario = json.load(sys.stdin)
+            import main
+
+            run_scenario(main.app)
+            return
+        import main
+
+        for line in sys.stdin:
+            scenario = json.loads(line)
+            env = scenario['env']
+            runtime = Path(env['FIREFLY_RUNTIME_ROOT'])
+            with patch.dict(os.environ, env, clear=True), patch.multiple(
+                main, API_PROVIDERS_FILE=str(runtime / 'data' / 'api_providers.json'),
+                API_ENV_FILE=str(runtime / 'API' / '.env'),
+            ):
+                run_scenario(main.app)
+            scenario = None
 
 
-def test_missing_node_is_not_detected_and_provider_can_still_be_saved(tmp_path):
+def test_missing_node_is_not_detected_and_provider_can_still_be_saved(tmp_path, exercise):
     result = exercise(tmp_path, {
         STATS_PATH: {'json': SYSTEM_STATS}, NODES_PATH: {'json': {}},
     }, actions=[probe(), {'method': 'PUT', 'path': '/api/providers', 'json': [PROVIDER]},
@@ -156,7 +253,7 @@ def test_missing_node_is_not_detected_and_provider_can_still_be_saved(tmp_path):
     pytest.param({NODE: {'input': {}, 'output': 'CONDITIONING'}}, False, id='invalid-output'),
     pytest.param({NODE: {'input': {}, 'output': [123]}}, False, id='invalid-output-types'),
 ])
-def test_only_genuine_node_metadata_is_detected(tmp_path, node_data, detected):
+def test_only_genuine_node_metadata_is_detected(tmp_path, exercise, node_data, detected):
     result = exercise(tmp_path, {
         STATS_PATH: {'json': SYSTEM_STATS}, NODES_PATH: {'json': node_data},
     })
@@ -182,7 +279,7 @@ def test_only_genuine_node_metadata_is_detected(tmp_path, node_data, detected):
     pytest.param({'text': ''}, False, id='empty-body'),
     pytest.param({'text': 'not JSON'}, False, id='plain-text'),
 ])
-def test_only_comfyui_stats_json_identifies_the_service(tmp_path, stats_response, valid):
+def test_only_comfyui_stats_json_identifies_the_service(tmp_path, exercise, stats_response, valid):
     result = exercise(tmp_path, {
         STATS_PATH: stats_response, NODES_PATH: {'json': {NODE: H3_METADATA}},
     })
@@ -208,7 +305,7 @@ def test_only_comfyui_stats_json_identifies_the_service(tmp_path, stats_response
     pytest.param({'json': {NODE: H3_METADATA, **SYSTEM_STATS}, 'headers': {'Content-Type': 'text/html'}},
                  'HTML', id='declared-html'),
 ])
-def test_probe_errors_are_distinguishable_and_redacted(tmp_path, endpoint, spec, diagnostic):
+def test_probe_errors_are_distinguishable_and_redacted(tmp_path, exercise, endpoint, spec, diagnostic):
     responses = {STATS_PATH: {'json': SYSTEM_STATS}, NODES_PATH: {'json': {NODE: H3_METADATA}}}
     responses[endpoint] = spec
     result = exercise(tmp_path, responses, actions=[probe(api_key='sk-private-472')])
@@ -227,7 +324,7 @@ def test_probe_errors_are_distinguishable_and_redacted(tmp_path, endpoint, spec,
     ('ConnectError', '连接失败'), ('ConnectTimeout', '连接超时'),
     ('ReadTimeout', '读取超时'), ('RemoteProtocolError', 'HTTP 请求失败'),
 ])
-def test_transport_errors_distinguish_connection_from_read_timeout(tmp_path, endpoint, exception, diagnostic):
+def test_transport_errors_distinguish_connection_from_read_timeout(tmp_path, exercise, endpoint, exception, diagnostic):
     responses = {STATS_PATH: {'json': SYSTEM_STATS}, NODES_PATH: {'json': {NODE: H3_METADATA}}}
     responses[endpoint] = {'exception': exception,
                            'detail': 'https://user:password-private-472@comfy.example.test/?key=sk-private-472 Bearer sk-private-472'}
@@ -250,7 +347,7 @@ def test_transport_errors_distinguish_connection_from_read_timeout(tmp_path, end
     pytest.param('Bearer sk-probe-472', 'Bearer sk-probe-472', id='prefixed-key'),
     pytest.param('Bearer ', None, id='scheme-without-key'),
 ])
-def test_probe_auth_is_optional_bearer_and_uses_saved_or_environment_key(tmp_path, source, key, expected_auth):
+def test_probe_auth_is_optional_bearer_and_uses_saved_or_environment_key(tmp_path, exercise, source, key, expected_auth):
     responses = {STATS_PATH: {'json': SYSTEM_STATS}, NODES_PATH: {'json': {NODE: H3_METADATA}}}
     environment = {}
     action = probe()
@@ -267,7 +364,7 @@ def test_probe_auth_is_optional_bearer_and_uses_saved_or_environment_key(tmp_pat
         action = probe(api_key=key)
         if key.strip():
             environment['API_PROVIDER_COMFYUI_KEY'] = 'wrong-environment-key'
-    result = exercise(tmp_path, responses, actions=[action], environment=environment)
+    result = exercise(tmp_path, responses, actions=[action], environment=environment, cold=source != 'explicit')
     assert result['replies'][0]['body']['ok'] is True
     assert {request['url'] for request in result['requests']} == {
         BASE_URL + '/system_stats', BASE_URL + '/object_info/' + NODE,
@@ -280,7 +377,7 @@ def test_probe_auth_is_optional_bearer_and_uses_saved_or_environment_key(tmp_pat
 
 
 @pytest.mark.parametrize('userinfo', ['user:password-private-472', 'user'])
-def test_probe_does_not_implicitly_use_basic_auth_from_url_credentials(tmp_path, userinfo):
+def test_probe_does_not_implicitly_use_basic_auth_from_url_credentials(tmp_path, exercise, userinfo):
     result = exercise(tmp_path, {
         STATS_PATH: {'json': SYSTEM_STATS}, NODES_PATH: {'json': {NODE: H3_METADATA}},
     }, actions=[probe(base_url=f'https://{userinfo}@comfy.example.test/deployment', api_key='sk-private-472')])
@@ -292,7 +389,7 @@ def test_probe_does_not_implicitly_use_basic_auth_from_url_credentials(tmp_path,
 
 
 @pytest.mark.parametrize('key', ['', 'sk-probe-472'], ids=['anonymous', 'bearer'])
-def test_probe_does_not_reuse_login_cookies(tmp_path, key):
+def test_probe_does_not_reuse_login_cookies(tmp_path, exercise, key):
     result = exercise(tmp_path, {
         STATS_PATH: {'json': SYSTEM_STATS,
                      'headers': {'Set-Cookie': 'session=private-session-472; Path=/; Secure; HttpOnly'}},
@@ -306,7 +403,7 @@ def test_probe_does_not_reuse_login_cookies(tmp_path, key):
 
 
 @pytest.mark.parametrize('group', ['required', 'optional'])
-def test_node_input_groups_must_be_metadata_objects_when_present(tmp_path, group):
+def test_node_input_groups_must_be_metadata_objects_when_present(tmp_path, exercise, group):
     result = exercise(tmp_path, {
         STATS_PATH: {'json': SYSTEM_STATS},
         NODES_PATH: {'json': {NODE: {'input': {group: ['not-a-field-map']}, 'output': ['CONDITIONING']}}},

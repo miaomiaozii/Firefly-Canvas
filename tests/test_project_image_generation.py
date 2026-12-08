@@ -1977,7 +1977,8 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
 
 @pytest.fixture
 def compat_image_project(tmp_path, monkeypatch):
-    store = ProjectStore(tmp_path / 'projects', snapshot_delay=0)
+    # The setup PATCH waits for a real snapshot; disabling snapshots exercises its timeout instead.
+    store = ProjectStore(tmp_path / 'projects', snapshot_delay=0.01)
     monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', store)
     png = tiny_png_base64()
     provider = AsyncMock(return_value=(
