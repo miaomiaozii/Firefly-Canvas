@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -53,6 +54,107 @@ class FullPytestSelectionTests(unittest.TestCase):
             ])
             self.assertEqual(fullpytest_par.test_files(tree, 'agent', r'_usage\.py$'), ['tests/test_firefly_usage.py'])
         git.assert_called_with(['git', 'ls-files', '-z', '--', 'tests'], cwd=tree)
+
+
+class FullPytestNativeChildTests(unittest.TestCase):
+    @unittest.skipIf(os.getenv('FIREFLY_QUALITY_GATE') == '1', 'requires its own independent sitecustomize')
+    def test_marked_native_children_are_scoped_and_audited(self):
+        tree = Path(__file__).resolve().parents[1]
+        if not fullpytest_par.gate.shutil.which('git'):
+            self.skipTest('requires Git')
+        with tempfile.TemporaryDirectory(prefix='firefly-native-policy-') as temporary:
+            root = Path(temporary).resolve()
+            probe = root / 'test_native_policy_probe.py'
+            probe.write_text(textwrap.dedent('''\
+                import os
+                from pathlib import Path
+                import subprocess
+                import sys
+                from concurrent.futures import ThreadPoolExecutor
+                from unittest import mock
+
+                import pytest
+                import sitecustomize as guard
+
+                ROOT = Path.cwd()
+                GIT = ['git', 'ls-files']
+                PYTHON = [sys.executable, '-S', str(ROOT / 'tools/check_dependencies.py')]
+
+                def denied(command, *args, **options):
+                    with mock.patch.object(guard._real_popen, '__init__', side_effect=AssertionError('unexpected spawn')):
+                        with pytest.raises(PermissionError):
+                            subprocess.Popen(command, *args, cwd=ROOT, **options)
+
+                def approved_git():
+                    def capture(process, argv, **options):
+                        assert Path(argv[0]).is_absolute()
+                        assert argv[0] == options['executable']
+                        assert argv[-1:] == ['ls-files']
+                        env = options['env']
+                        assert env['HTTP_PROXY'] == os.environ['HTTP_PROXY']
+                        assert env['HOME'] == os.environ['HOME']
+                        assert env['FIREFLY_RUNTIME_ROOT'] == os.environ['FIREFLY_RUNTIME_ROOT']
+                        assert env['GIT_ALLOW_PROTOCOL'] == ''
+                        assert env['GIT_NO_LAZY_FETCH'] == '1'
+                        assert 'GIT_DIR' not in env
+                        assert 'FIREFLY_QUALITY_GATE_ALLOW_CHILD' not in env
+                        process.pid = os.getpid()
+
+                    with mock.patch.object(guard._real_popen, '__init__', autospec=True, side_effect=capture):
+                        subprocess.Popen(GIT, cwd=ROOT, env={
+                            'HTTP_PROXY': '', 'HOME': 'untrusted', 'FIREFLY_RUNTIME_ROOT': 'untrusted',
+                            'GIT_DIR': 'untrusted', 'FIREFLY_QUALITY_GATE_ALLOW_CHILD': 'git',
+                        })
+
+                @pytest.fixture
+                def marked_fixture():
+                    approved_git()
+                    yield
+                    approved_git()
+
+                @pytest.mark.allow_child('git', reason='native policy regression check', commands=('ls-files',))
+                def test_marked(marked_fixture):
+                    approved_git()
+                    denied(PYTHON)
+                    denied(['git', 'ls-remote'])
+                    denied(['git', '-c', 'alias.ls-files=status', 'ls-files'])
+                    denied(['git', 'ls-files', '--recurse-submodules'])
+                    denied(['git', 'rev-parse', 'HEAD'])
+                    denied(GIT, executable=guard.shutil.which('git'))
+                    denied(GIT, shell=True)
+                    denied([sys.executable, '-c', 'pass'], -1, guard.shutil.which('git'))
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        pool.submit(denied, GIT).result()
+
+                def test_next_unmarked(monkeypatch):
+                    monkeypatch.setenv('FIREFLY_QUALITY_GATE_ALLOW_CHILD', 'git')
+                    monkeypatch.setenv('PYTEST_CURRENT_TEST', 'test_marked')
+                    denied(GIT)
+                '''), encoding='utf-8')
+            invalid = root / 'test_native_policy_invalid.py'
+            invalid.write_text(textwrap.dedent('''\
+                import pytest
+
+                pytestmark = pytest.mark.allow_child('git', reason='must be per test', commands=('ls-files',))
+
+                def test_inherited():
+                    raise AssertionError('invalid declaration must stop execution')
+                '''), encoding='utf-8')
+            options = [f'--rootdir={root}', f'--confcutdir={root}']
+            executions = fullpytest_par.run_workers(tree, root, root / 'scratch', 'http://127.0.0.1:9',
+                                                   {'probe': [*options, str(probe)], 'invalid': [*options, str(invalid)]}, 90)
+            probe_result = fullpytest_par.worker_result('probe', root, root / 'scratch', executions['probe'])
+            invalid_result = fullpytest_par.worker_result('invalid', root, root / 'scratch', executions['invalid'])
+            self.assertEqual(probe_result['rc'], 0, (root / 'probe.log').read_text(encoding='utf-8'))
+            self.assertIsNone(probe_result['incomplete'])
+            self.assertEqual(probe_result['blocking_guard_events'], {'subprocess-executable': 10})
+            marked = probe_result['marked_children']
+            self.assertEqual(len(marked), 3)  # Setup, call and teardown, never the next item.
+            self.assertTrue(all(event['executable'] in {'git', 'git.exe'} and event['nodeid'].endswith('::test_marked')
+                                and event['reason'] == 'native policy regression check' for event in marked))
+            self.assertEqual(invalid_result['rc'], 4)
+            self.assertIsNotNone(invalid_result['incomplete'])
+            self.assertIn('invalid or inherited allow_child marker', (root / 'invalid.log').read_text(encoding='utf-8'))
 
 
 PARENT_CODE = r"""

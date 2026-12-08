@@ -13,36 +13,33 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _git(*args):
-    proc = subprocess.run(
-        ["git", *args], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8"
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} 失败：{proc.stderr.strip()}")
-    return proc.stdout.splitlines()
-
-
-try:
-    _TRACKED = _git("ls-files")
-except RuntimeError:  # 拿不到 git（极少见）就别把守卫当成失败
-    _TRACKED = None
-
-
-@unittest.skipIf(_TRACKED is None, "这个检出里 git 不可用")
 class RepoHygieneTests(unittest.TestCase):
     """票 #366 的验收：日志与用户数据不入库，根目录没有杂项。"""
 
+    def _tracked_paths(self):
+        # 查索引只能在各自测试内发生，收集阶段没有子进程权限。
+        proc = subprocess.run(
+            ["git", "ls-files"], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8"
+        )
+        if proc.returncode != 0:
+            self.skipTest(f"这个检出里 git 不可用：{proc.stderr.strip()}")
+        return proc.stdout.splitlines()
+
+    @pytest.mark.allow_child('git', reason='Check the real index for tracked log files', commands=('ls-files',))
     def test_no_log_files_are_tracked(self):
-        logs = [p for p in _TRACKED if p.endswith(".log")]
+        logs = [p for p in self._tracked_paths() if p.endswith(".log")]
         self.assertEqual(
             logs, [], "日志不入库（历史误跟踪：.pipeline/*.log、.qa/*.log）：\n" + "\n".join(logs)
         )
 
+    @pytest.mark.allow_child('git', reason='Check the real index for tracked user data', commands=('ls-files',))
     def test_user_data_is_not_tracked(self):
-        tracked = set(_TRACKED)
+        tracked = set(self._tracked_paths())
         # 唯一例外：app/data/model_specs.json 是随代码分发的模型参数表，不是用户数据。
         for path in (
             "data/asset_library.json",
@@ -55,6 +52,7 @@ class RepoHygieneTests(unittest.TestCase):
         ):
             self.assertNotIn(path, tracked, f"{path} 是用户数据，不该被跟踪")
 
+    @pytest.mark.allow_child('git', reason='Check the repository ignore rule for the local asset index', commands=('check-ignore',))
     def test_asset_library_index_is_ignored_not_just_untracked(self):
         """只 git rm --cached 不够：不写 ignore，下次 add . 又回来。"""
         proc = subprocess.run(
@@ -64,6 +62,7 @@ class RepoHygieneTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, "data/asset_library.json 要在 .gitignore 里")
 
+    @pytest.mark.allow_child('git', reason='Check repository ignore rules for evidence logs', commands=('check-ignore',))
     def test_pipeline_and_qa_logs_are_ignored(self):
         # 三个都要钉：.pipeline 根下的、.pipeline 子目录里的（archive-m4）、.qa 下的。
         # 踩过一次：写成 `.pipeline/*.log` 时子目录那份没盖住，被 `git add -A` 又拉回了索引。
@@ -84,9 +83,10 @@ class RepoHygieneTests(unittest.TestCase):
         for stray in ("nul", "~", "paseo.json", "TODO-FIX.md"):
             self.assertNotIn(stray, entries, f"仓库根目录不该有 {stray}")
 
+    @pytest.mark.allow_child('git', reason='Check archived documentation is still tracked by the repository', commands=('ls-files',))
     def test_archived_docs_survive_the_move(self):
         """归档是挪位置不是删除：这些文档还在库里，只是搬到 docs/archive/。"""
-        tracked = set(_TRACKED)
+        tracked = set(self._tracked_paths())
         for name in (
             "TODO-FIX.md",
             "HANDOVER-20260802.md",

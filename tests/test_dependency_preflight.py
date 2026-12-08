@@ -24,6 +24,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from tools.check_dependencies import DEPENDENCIES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +100,7 @@ class CheckDependenciesBehaviorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         self.assertEqual(result.stdout.strip(), b"")
 
+    @pytest.mark.allow_child('python', reason='Use the current interpreter without site packages to verify missing dependency diagnostics')
     def test_missing_dependencies_are_named_in_chinese(self):
         # -S 不加载 site-packages：第三方依赖全都看不见，等于「依赖没装」的现场。
         result = self._run(isolated=True)
@@ -141,6 +144,7 @@ class RunBatFailureMessageTests(unittest.TestCase):
     """双击 run.bat 的现场：缺依赖要停下来、中文说清楚、缺的模块要在屏幕上看得见。"""
 
     @unittest.skipUnless(IS_WINDOWS, "run.bat 只在 Windows 上跑")
+    @pytest.mark.allow_child('cmd', reason='Exercise the copied Windows launcher with a private failing dependency check')
     def test_missing_dependencies_stop_the_bat_with_chinese_guidance(self):
         with tempfile.TemporaryDirectory(prefix="ff363-runbat-") as tmp:
             workdir = Path(tmp)
@@ -329,6 +333,7 @@ class LauncherGuardsTests(unittest.TestCase):
         self.assertIn("boot-*.stderr.log", text)
 
     @unittest.skipUnless(IS_WINDOWS and _powershell(), "需要 Windows + PowerShell")
+    @pytest.mark.allow_child('powershell', reason='Exercise the Windows wait script with an owned boot log and loopback port')
     def test_wait_script_prints_the_boot_log_tail_and_a_hint(self):
         port = _free_port()
         with tempfile.TemporaryDirectory(prefix="ff363-wait-") as tmp:

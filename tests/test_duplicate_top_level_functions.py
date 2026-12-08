@@ -246,6 +246,10 @@ def _dup_guard_violations(
     return errors
 
 
+@pytest.mark.allow_child(
+    'git', reason='Compare the current #471 inventory against immutable and committed repository history',
+    commands=('ls-files', 'log', 'rev-parse', 'ls-tree', 'cat-file'),
+)
 def test_duplicate_guard_repository_inventory_matches_baseline():
     actual = _dup_guard_inventory(_dup_guard_worktree_sources(ROOT))
     ceiling = _dup_guard_inventory(_dup_guard_historical_sources(ROOT))

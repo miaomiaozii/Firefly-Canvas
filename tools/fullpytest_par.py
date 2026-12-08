@@ -16,9 +16,11 @@ No .done means no verdict. Treat test logs as private run evidence.
 The quality-gate envelope supplies per-worker private runtime, project, home
 and temp roots, Python socket/DNS and subprocess hooks, a Node preload for
 supported tool launches, and a loopback deny proxy for supported browser
-launches. This is not an OS firewall or a filesystem sandbox: native code,
-other application launch routes, and OS-level controls are outside its scope.
-Tests run the supplied worktree (including local edits to tracked files).
+launches. Reviewed function-level ``allow_child`` marks authorize a narrow
+native launch for one test (including its fixture setup and teardown). Every
+use is reported; Python and Node hooks do not control native code's sockets.
+This is not an OS firewall or a filesystem sandbox. Tests run the supplied
+worktree (including local edits to tracked files).
 """
 from __future__ import annotations
 
@@ -161,12 +163,59 @@ class PytestEvidence:
         }
 
 
+def _fullpytest_native_policy(pytest, scope, tree: Path, run_root: Path):
+    class NativeChildren:
+        declarations = {}
+
+        def pytest_configure(self, config):
+            config.addinivalue_line('markers', 'allow_child(executable, reason, commands): reviewed native child')
+
+        def pytest_collection_finish(self, session):
+            git_commands = {'ls-files', 'check-ignore', 'log', 'rev-parse', 'ls-tree', 'cat-file'}
+            for item in session.items:
+                allowed = {}
+                for owner, marker in item.iter_markers_with_node('allow_child'):
+                    def invalid():
+                        return pytest.UsageError(f'{item.nodeid}: invalid or inherited allow_child marker')
+
+                    if owner is not item or len(marker.args) != 1:
+                        raise invalid()
+                    name = marker.args[0]
+                    if type(name) is not str or name not in {'cmd', 'git', 'powershell', 'python'} or name in allowed:
+                        raise invalid()
+                    keys = {'reason', 'commands'} if name == 'git' else {'reason'}
+                    reason = marker.kwargs.get('reason')
+                    commands = marker.kwargs.get('commands', ())
+                    if (marker.kwargs.keys() != keys or type(reason) is not str or not reason.strip()
+                            or len(reason) > 300 or not reason.isprintable()):
+                        raise invalid()
+                    if name == 'git' and (type(commands) is not tuple or not commands or any(
+                        type(command) is not str or command not in git_commands for command in commands
+                    ) or len(set(commands)) != len(commands)):
+                        raise invalid()
+                    allowed[name] = reason.strip(), commands
+                if allowed:
+                    self.declarations[item.nodeid] = allowed
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_protocol(self, item):
+            allowed = self.declarations.get(item.nodeid)
+            if not allowed:
+                return (yield)
+            with scope(item.nodeid, allowed, str(tree), str(run_root)):
+                return (yield)
+
+    return NativeChildren()
+
+
 def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
     # sitecustomize import errors are ordinarily just warnings: refuse to start
     # pytest itself unless the expected bootstrap is already active.
     guard_root = Path(os.environ['FIREFLY_QUALITY_GATE_GUARD_EVENTS']).parent / 'guard'
-    startup = getattr(sys.modules.get('sitecustomize'), '__file__', None)
-    if not startup or Path(startup).resolve() != guard_root / 'sitecustomize.py' or not all(
+    site = sys.modules.get('sitecustomize')
+    startup = getattr(site, '__file__', None)
+    scope = getattr(site, '_pytest_native_child_scope', None)
+    if not callable(scope) or not startup or Path(startup).resolve() != guard_root / 'sitecustomize.py' or not all(
         getattr(hook, '__module__', '') == 'sitecustomize'
         for hook in (socket.socket.connect, socket.getaddrinfo, subprocess.Popen)
     ):
@@ -175,7 +224,8 @@ def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
     import pytest
 
     evidence = PytestEvidence(receipt.with_name('failures.jsonl'))
-    rc = int(pytest.main(args, plugins=[evidence]))
+    native_policy = _fullpytest_native_policy(pytest, scope, Path.cwd().resolve(), guard_root.parent)
+    rc = int(pytest.main(args, plugins=[evidence, native_policy]))
     write_json_atomic(receipt, evidence.result(rc))
     return rc
 
@@ -306,6 +356,8 @@ def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> di
         'collected': collected, 'finished': finished, 'deselected': receipt.get('deselected'),
         'failed': sorted(failed | reported_failures), 'passed': sorted(passed) if complete else [],
         'guard_events': gate.summarize_guard_events(events),
+        'marked_children': [{key: event[key] for key in ('nodeid', 'executable', 'reason') if key in event}
+                            for event in events if event.get('kind') == 'pytest-marked-child'],
         'blocking_guard_events': gate.summarize_guard_events(gate.blocking_guard_events(events)),
         'retry_events': len(retries),
     }

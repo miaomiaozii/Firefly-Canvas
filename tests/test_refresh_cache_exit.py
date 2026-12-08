@@ -78,6 +78,7 @@ def run_refresh(repo, service_url):
     )
 
 
+@pytest.mark.allow_child('powershell', reason='Exercise the copied cache-refresh launcher against a private loopback server')
 def test_refresh_changes_next_html_response_without_restarting_or_writing_html(isolated_refresh):
     repo, _, projects, service = isolated_refresh
     page = repo / "static/probe.html"

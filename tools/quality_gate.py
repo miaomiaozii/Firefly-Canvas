@@ -357,7 +357,7 @@ _guard_environment_names = {
 }
 
 
-def _record(kind, target=''):
+def _record(kind, target='', **details):
     if not _event_file:
         return
     # #230：证据要能回答「这条连接是谁发的」。pid / ppid / 可执行路径都由
@@ -373,6 +373,7 @@ def _record(kind, target=''):
             "pid": os.getpid(),
             "ppid": os.getppid(),
             "exe": '<redacted>' if _private_test_events else str(getattr(sys, "executable", "") or ""),
+            **details,
         },
         ensure_ascii=True,
     ) + "\n"
@@ -568,6 +569,190 @@ def _guarded_child_environment(environment):
     return child_environment
 
 
+# #1194: the worker supplies declarations in-process, never via an env var.
+# Process and thread affinity prevent a fork or background thread from borrowing it.
+_marked_child_state = None
+_marked_child_startup_env = dict(os.environ)
+
+
+def _pytest_native_child_scope(nodeid, declarations, tree, run_root):
+    from contextlib import contextmanager
+    from threading import get_ident
+
+    @contextmanager
+    def activate():
+        global _marked_child_state
+        if _marked_child_state is not None:
+            raise RuntimeError('nested pytest native child scopes are not supported')
+        _marked_child_state = ((os.getpid(), get_ident()), nodeid, declarations, tree, run_root)
+        try:
+            yield
+        finally:
+            _marked_child_state = None
+
+    return activate()
+
+
+def _native_path(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _native_path_below(path, root):
+    path, root = _native_path(path), _native_path(root)
+    try:
+        return path != root and os.path.commonpath((path, root)) == root
+    except ValueError:
+        return False
+
+
+def _native_local_git(arguments):
+    import re
+
+    file_path = 'tests/fixtures/duplicate_top_level_functions_471_baseline.json'
+
+    def oid(value):
+        return re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', value) is not None
+
+    # Exact built-ins and options for the two repository checks; no aliases,
+    # arbitrary ref expressions, external diff/helpers, or repository overrides.
+    return (
+        arguments in {
+            ('ls-files',),
+            ('ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '*.py'),
+            ('log', '--full-history', '--reverse', '--diff-filter=A', '--format=%H', '--', file_path),
+            ('log', '--full-history', '--format=%H', '--', file_path),
+            ('rev-parse', 'HEAD'),
+            ('cat-file', '--batch'),
+        }
+        or (len(arguments) == 3 and arguments[:2] == ('check-ignore', '-q')
+            and arguments[2] in {
+                'data/asset_library.json', '.pipeline/full-213554.log',
+                '.pipeline/archive-m4/regression-round2.log', '.qa/e2e_run_075004.log',
+            })
+        or (len(arguments) == 2 and arguments[0] == 'rev-parse'
+            and arguments[1].endswith('^') and oid(arguments[1][:-1]))
+        or (len(arguments) == 4 and arguments[:3] == ('ls-tree', '-rz', '--full-tree')
+            and oid(arguments[3]))
+    )
+
+
+def _native_loopback_http(url):
+    try:
+        parsed = _guard_urlsplit(url)
+        return (parsed.scheme == 'http' and parsed.hostname == '127.0.0.1'
+                and parsed.port is not None and parsed.port > 1023 and parsed.port != 3000
+                and parsed.netloc == f'127.0.0.1:{parsed.port}' and parsed.path in {'', '/'}
+                and not parsed.query and not parsed.fragment)
+    except ValueError:
+        return False
+
+
+def _native_marked_environment(run_root, kind, fixture_environment):
+    # Build from the isolated startup environment, never the child's override.
+    child = {key: value for key, value in _marked_child_startup_env.items()
+             if not key.upper().startswith('GIT_') and key.upper() != 'NODE_OPTIONS'}
+    # The refresh fixture intentionally owns its own roots inside --basetemp.
+    for key in ('FIREFLY_RUNTIME_ROOT', 'FIREFLY_PROJECTS_ROOT'):
+        candidate = os.environ.get(key, '')
+        if candidate and os.path.isabs(candidate) and _native_path_below(candidate, run_root):
+            child[key] = candidate
+    child.update(fixture_environment)
+    if kind == 'python':
+        # -S is the behavior under test, so retain only the runner's import
+        # paths and make the dependency check's redirected text deterministic.
+        child.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    if kind == 'git':
+        child.update(GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0',
+                     GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                     GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1')
+    return child
+
+
+def _native_marked_launch(normalized, basename, args, arguments, popen_args, options):
+    from threading import get_ident
+
+    state = _marked_child_state
+    if not state or state[0] != (os.getpid(), get_ident()):
+        return None
+    _, nodeid, declarations, tree, run_root = state
+    kind = None
+    if normalized in _python_paths and arguments[:1] == ('-S',):
+        kind = 'python'
+    elif normalized in _tool_paths and basename in {'git', 'git.exe'}:
+        kind = 'git'
+    elif os.name == 'nt' and basename in {'powershell.exe', 'cmd.exe'}:
+        system_root = _marked_child_startup_env.get('SystemRoot') or _marked_child_startup_env.get('SYSTEMROOT')
+        if system_root and os.path.isabs(system_root):
+            system = os.path.join(system_root, 'System32')
+            powershell = os.path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+            if normalized == _native_path(powershell):
+                kind = 'powershell'
+            elif normalized == _native_path(os.path.join(system, 'cmd.exe')):
+                kind = 'cmd'
+    if kind not in declarations:
+        return None
+
+    cwd = options.get('cwd') or os.getcwd()
+
+    def private_file(path):
+        return os.path.isabs(path) and _native_path_below(path, run_root) and os.path.isfile(path)
+
+    permitted = False
+    fixture_environment = {}
+    launch = [normalized, *arguments]
+    reason, operations = declarations[kind]
+    if kind == 'git':
+        permitted = (bool(arguments) and arguments[0] in operations
+                     and _native_path(cwd) == _native_path(tree) and _native_local_git(arguments))
+        # Repo-local config survives an isolated HOME; disable helpers that can
+        # run during otherwise read-only index/history operations.
+        launch[1:1] = ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false']
+    elif kind == 'python':
+        permitted = (len(arguments) == 2 and os.path.isabs(arguments[1])
+                     and _native_path(arguments[1]) == _native_path(os.path.join(tree, 'tools', 'check_dependencies.py'))
+                     and _native_path(cwd) == _native_path(tree))
+    elif kind == 'cmd':
+        permitted = (len(arguments) == 2 and arguments[0].lower() == '/c'
+                     and os.path.basename(arguments[1]).lower() == 'run.bat' and private_file(arguments[1])
+                     and _native_path(cwd) == _native_path(os.path.dirname(arguments[1]))
+                     and not any(char in arguments[1] for char in '%!&|^<>()"\r\n'))
+        launch[1:1] = ['/d', '/v:off']
+    elif kind == 'powershell' and '-File' in arguments:
+        split = arguments.index('-File')
+        if split + 1 < len(arguments):
+            script, params = arguments[split + 1], arguments[split + 2:]
+            wait_script = os.path.join(tree, 'tools', 'wait-for-local-server.ps1')
+            if (arguments[:split] == ('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass')
+                    and os.path.isabs(script) and _native_path(script) == _native_path(wait_script)):
+                permitted = (len(params) == 7 and params[0] == '-Uri'
+                             and params[2:6] == ('-TimeoutSec', '1', '-NoPopup', '-LogDir')
+                             and _native_loopback_http(params[1]) and os.path.isabs(params[-1])
+                             and _native_path_below(params[-1], run_root) and os.path.isdir(params[-1]))
+                launch.append('-NoBrowser')
+            elif (arguments[:split] == ('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass')
+                    and os.path.basename(script).lower() == 'refresh-cache.ps1' and private_file(script)):
+                permitted = (len(params) == 4 and params[::2] == ('-PythonPath', '-ServiceUrl')
+                             and os.path.isabs(params[1]) and _native_path(params[1]) in _python_paths
+                             and _native_loopback_http(params[3]))
+            elif (arguments[:split] == ('-NoProfile', '-ExecutionPolicy', 'Bypass')
+                    and os.path.basename(script).lower() == 'verify-tray.ps1' and private_file(script)):
+                requested = options.get('env') or {}
+                test_root = requested.get('TEST_ROOT', '')
+                test_script = requested.get('TEST_SCRIPT', '')
+                expected_script = os.path.join(tree, 'tools', 'firefly-desktop.ps1')
+                permitted = (not params and os.path.isabs(test_root) and os.path.isabs(test_script)
+                             and _native_path(cwd) == _native_path(test_root) == _native_path(os.path.dirname(script))
+                             and _native_path(test_script) == _native_path(expected_script))
+                fixture_environment = {'TEST_ROOT': test_root, 'TEST_SCRIPT': test_script}
+    if (not permitted or not isinstance(args, (list, tuple)) or popen_args
+            or options.get('shell') or options.get('executable') is not None):
+        _record('subprocess-executable', basename)
+        raise PermissionError(f'quality gate denied arguments for marked child: {basename}')
+    options['executable'] = normalized
+    options['env'] = _native_marked_environment(run_root, kind, fixture_environment)
+    return launch, nodeid, reason
+
+
 _real_popen = subprocess.Popen
 class _GuardedPopen(_real_popen):
     def __init__(self, args, *popen_args, **popen_kwargs):
@@ -635,6 +820,19 @@ class _GuardedPopen(_real_popen):
         if normalized in _blocked_paths or basename in _blocked_names:
             _record("provider-executable", basename or executable)
             raise PermissionError(f"quality gate denied provider executable: {basename or executable}")
+        if _marked_child_state is not None:
+            # Popen's second extra positional argument overrides the executable
+            # even when argv[0] appears to be an ordinarily trusted binary.
+            if len(popen_args) > 1:
+                _record('subprocess-executable', basename)
+                raise PermissionError('quality gate requires keyword subprocess options in a marked test')
+            marked = _native_marked_launch(normalized, basename, args, command_arguments, popen_args, popen_kwargs)
+            if marked is not None:
+                launch, nodeid, reason = marked
+                super().__init__(launch, **popen_kwargs)
+                _record_child(self.pid, normalized)
+                _record('pytest-marked-child', basename, executable=basename, nodeid=nodeid, reason=reason)
+                return
         if popen_kwargs.get("shell") or normalized not in _allowed_paths:
             _record("subprocess-executable", basename or executable)
             raise PermissionError(f"quality gate denied subprocess executable: {basename or executable}")
@@ -1472,6 +1670,8 @@ def blocking_guard_events(events: list[dict]) -> list[dict]:
         event
         for event in classified
         if event["attributed_by"] != "domain-fallback"
+        # #1194: a reviewed pytest launch is audit evidence, not egress.
+        and event.get("kind") != "pytest-marked-child"
         and not event.get("expected_probe")
         and not (event.get("kind") == "proxy-egress" and event.get("pid") in probe_pids)
     ]

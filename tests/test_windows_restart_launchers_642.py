@@ -125,6 +125,7 @@ def test_detached_helper_starts_only_after_old_handle_exits_cleanly(monkeypatch,
 
 
 @WINDOWS
+@pytest.mark.allow_child('powershell', reason='Exercise the Windows tray controller against owned fake process handles')
 def test_tray_only_replaces_owned_child_after_actual_clean_exit(tmp_path):
     script = tmp_path / "verify-tray.ps1"
     script.write_text(textwrap.dedent(r"""
