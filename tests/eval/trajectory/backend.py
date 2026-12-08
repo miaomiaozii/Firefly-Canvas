@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 from unittest.mock import patch
@@ -151,6 +152,8 @@ def serve(config):
                                                  journal=journal, async_image_route=images, egress=images))
         # Imports/startup are fenced too; they cannot launch a generator before the native allowlist exists.
         original_popen = subprocess.Popen
+        # #667：同 tests/eval/trajectory/test_pipeline.py——先缓存系统信息，WMI 查不动时 import main 不会去跑 `ver`。
+        platform.uname()
         stack.enter_context(patch.object(subprocess, 'Popen', side_effect=SafetyViolation('Pre-bootstrap subprocess blocked')))
         import main
         import uvicorn

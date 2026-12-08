@@ -5,6 +5,7 @@ from io import BytesIO
 import os
 import json
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,9 @@ def application(tmp_path, monkeypatch, *, autonomy='autonomous', images_factory=
                 journal.emit('subprocess_blocked', reason='Offline pipeline cannot launch a host or generator')
                 raise SafetyViolation('Offline pipeline subprocess blocked')
 
+            # #667：import main 经 truststore 调 platform.system()。Python 3.12 先查 WMI，机器忙时 WMI 查不动就改跑
+            # `cmd /c ver`，会被下面的拦截当成管线违规，只在并行全量里偶尔红。先把系统信息缓存住，拦截只管被测代码。
+            platform.uname()
             patch.setattr(subprocess, 'Popen', no_subprocess)
             # Cached product modules carry root constants/singletons; each real exercise gets a fresh process.
             if any(name == 'main' or name == 'app' or name.startswith(('app.', 'firefly_')) for name in sys.modules):

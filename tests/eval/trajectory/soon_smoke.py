@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 from pathlib import Path
+import platform
 import socket
 import subprocess
 import sys
@@ -133,6 +134,8 @@ def smoke_child(root):
     budget = ImageBudget(root / 'image-budget.sqlite')
     egress = SoonEgress(httpx.AsyncHTTPTransport(retries=0, http2=False, trust_env=False))
     details = {'images_returned': 0, 'asset_downloaded': False}
+    # #667：同 tests/eval/trajectory/test_pipeline.py——先缓存系统信息，WMI 查不动时 import main 不会去跑 `ver`。
+    platform.uname()
     try:
         with (ProviderFence(journal=journal, egress=egress) as fence,
               patch.object(subprocess, 'Popen', side_effect=SafetyViolation('Smoke subprocess blocked'))):
