@@ -1,19 +1,19 @@
+import ast
 import builtins
 import hashlib
 import io
 import json
 import os
 import re
-import runpy
 import shutil
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
+import zipfile
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,39 +21,36 @@ from types import FunctionType, SimpleNamespace
 from unittest import mock
 from urllib.parse import urlsplit
 
-from tests.composer_flow_fixture import write_composer_flow_runner
-from tests.edge_compatibility_fixture import write_edge_compatibility_runner
-from tests.generation_lifecycle_fixture import write_generation_lifecycle_runner
-from tests.project_linked_generation_fixture import write_project_linked_generation_runner
+from PIL import Image, ImageDraw
+
+from tests.generation_lifecycle_fixture import build_fixture as build_generation_lifecycle_fixture
 from tests.test_pre_commit_hook import git as hook_test_git
 from tools import quality_gate
+from tools.generation_lifecycle_evidence import validate_generation_lifecycle_artifacts
 from tools.install_git_hooks import HOOKS_DIR, install as install_git_hooks
-from tools.native_browser_evidence import expected_native_focus, failed_native_browser_evidence
+from tools.native_browser_evidence import (
+    expected_native_focus,
+    failed_native_browser_evidence,
+    validate_native_browser_artifacts,
+)
 from tools.native_input_evidence import double_click_evidence, selector_owner_click_evidence
 from tools.process_tree import kill_process_tree, process_alive
 from tools.quality_gate import (
     _ACTIVE_STEP_PROCESSES,
-    BROWSER_EVIDENCE_STEP_NAMES,
     EXIT_HOOKS_INSTALLED,
     GUARD_SOURCE,
+    MODE_BUDGETS,
     MODE_STEPS,
     STEP_DEFINITIONS,
-    UNIT_CONTRACT_STEP_NAMES,
     blocking_guard_events,
-    browser_step_spec,
     build_severity_findings,
     classify_guard_events,
-    compute_unit_contract_shards,
-    discover_unit_contract_modules,
-    expand_unit_contract_steps,
     execution_groups,
     merge_gate_exit_code,
     step_exit_code,
     stop_leaked_children,
     terminate_active_step_processes,
     trusted_node_executable,
-    unit_contract_modules_for_shards,
-    unit_contract_slot_for_shard,
     wait_for_process_exit,
 )
 from tools.quality_gate import BrowserDenyProxy as _ProductionBrowserDenyProxy
@@ -105,33 +102,6 @@ def assert_node_modules_unchanged(test, repo_root):
         test.assertEqual(before, node_modules_snapshot(repo_root), "步骤写到了工作仓库的 node_modules")
 
 
-def unattributable_noise_source(targets, kind):
-    """生成「归属不到任何进程」的出口噪声 fixture。
-
-    #230：出口代理只看得到目标域名，看不到发起者。真实宿主工具（Antigravity、
-    Gemini CLI 那类）不在门的进程树里，也不会被我们的进程内钩子看到，所以它们在
-    证据里的形态就是「只有 kind + target、没有 pid」。这里直接往守卫事件文件里写
-    这个形态，而不是让门的子进程去连代理——后者按 #230 的判据属于「可归属到门
-    进程树」，必须判红；用它模拟宿主噪声会把语义搞反（#227 的容忍会被误伤）。
-    """
-    lines = [
-        "import json",
-        "import os",
-        "import unittest",
-        "",
-        "class ControlPlaneNoiseContract(unittest.TestCase):",
-        "    def test_control_plane_noise_is_observed(self):",
-        "        sink = os.environ['FIREFLY_QUALITY_GATE_GUARD_EVENTS']",
-        "        targets = [" + ", ".join(repr(str(target)) for target in targets) + "]",
-        "        payload = " + repr(kind),
-        "        for target in targets:",
-        "            with open(sink, 'a', encoding='utf-8') as handle:",
-        "                handle.write(json.dumps({'kind': payload, 'target': target}) + chr(10))",
-        "",
-    ]
-    return "\n".join(lines) + "\n"
-
-
 class CanvasCouplingGateWiringTests(unittest.TestCase):
     def test_fast_parallel_groups_keep_application_and_egress_checks_separate(self):
         names = MODE_STEPS['fast']
@@ -171,15 +141,6 @@ class GateTempPaths(unittest.TestCase):
 
 
 class GateFixture(GateTempPaths):
-    @staticmethod
-    def guard_events(events):
-        # #230：守卫事件现在带发起进程 pid（进程树归属证据），所以断言只比
-        # kind + target，不再假定事件字典只有这两个键。
-        return [
-            {"kind": event.get("kind"), "target": event.get("target")}
-            for event in events or []
-        ]
-
     def setUp(self):
         super().setUp()
         (self.fixture_root / "static" / "js").mkdir(parents=True)
@@ -188,10 +149,7 @@ class GateFixture(GateTempPaths):
             "const qualityGateFixture = true;\n",
             encoding="utf-8",
         )
-        # #167：javascript-syntax 步骤现在跑 tests/test_canvas_frontend_sources.py，
-        # 所以 fixture 里的桩必须真的对 static/js/*.js 跑 node --check：
-        # 下面两个 S2 测试靠写坏 smart-canvas.js 来验证语法门会红。
-        # node 路径用受信路径写进桩里，不能拿 PATH 上的 node（伪造 node 测试会误报）。
+        # Use trusted Node so the inherited-PATH test can detect an attempted override.
         (self.fixture_root / "tests" / "test_canvas_frontend_sources.py").write_text(
             "import subprocess\n"
             "import unittest\n"
@@ -214,9 +172,7 @@ class GateFixture(GateTempPaths):
                 "    def test_wiring(self): self.assertTrue(True)\n",
                 encoding="utf-8",
             )
-        # #232：egress-attribution 步骤跑的是产品自己的取远端素材路径（app.core）。
-        # 这里合成的是最小仓库骨架，没有 app/，所以给一个不碰网络的桩：这个
-        # 套件验的是「门真的把这一步排进了每种模式」，探针行为由真门跑验。
+        # Keep the egress step present without sending any traffic in the fixture.
         (self.fixture_root / "tests" / "test_product_egress_attribution.py").write_text(
             "import unittest\n\n"
             "class EgressAttributionProbeStub(unittest.TestCase):\n"
@@ -224,9 +180,7 @@ class GateFixture(GateTempPaths):
             "        self.assertTrue(True)\n",
             encoding="utf-8",
         )
-        # #356：surface-contract 步骤新增 tests.test_tool_surface_consistency.SourceSameOriginTests
-        # （清单↔codegen freshness）。fixture 最小骨架里没有这个模块，同一套路给桩
-        # （门只验接线；同源层真实断言由真门跑/全量 pytest 验）。
+        # The minimal workspace does not include the product's codegen inputs (#356).
         (self.fixture_root / "tests" / "test_tool_surface_consistency.py").write_text(
             "import unittest\n\n"
             "class SourceSameOriginTests(unittest.TestCase):\n"
@@ -234,8 +188,6 @@ class GateFixture(GateTempPaths):
             "        self.assertTrue(True)\n",
             encoding="utf-8",
         )
-        # #261：doc-link-check（fast advisory）跑 tools/doc_link_check.py。fixture 是
-        # 最小仓库骨架没有 docs/，给一个桩（门只验接线，报告行为由真门跑/单测验）。
         (self.fixture_root / "tools").mkdir(exist_ok=True)
         (self.fixture_root / "tools" / "doc_link_check.py").write_text(
             "import sys\n"
@@ -243,35 +195,11 @@ class GateFixture(GateTempPaths):
             "sys.exit(0)\n",
             encoding="utf-8",
         )
-        # #379：i18n-validate（fast）跑 static/js/i18n/validate-i18n.js。fixture 最小
-        # 骨架没有 i18n 文件，给一个桩（门只验接线，校验器行为由真门跑验）。
         (self.fixture_root / "static" / "js" / "i18n").mkdir(parents=True, exist_ok=True)
         (self.fixture_root / "static" / "js" / "i18n" / "validate-i18n.js").write_text(
             "console.log('i18n ok: fixture stub');\n",
             encoding="utf-8",
         )
-        # #167：新接入的两个画布浏览器 runner 在 fixture 里用最小桩，
-        # 和 excel_import_browser.py 的桩同一套路（门只验接线，不验产品行为）。
-        # #269：图层面板浏览器 runner 同一套路接入（门只验接线，不验产品行为）。
-        for runner_name in (
-            "canvas_boundaries_browser.py",
-            "video_failure_browser.py",
-            "node_flow_browser.py",
-            "layers_panel_browser.py",
-            # #295：tabbit 端到端入口同一套路（门只验接线；环境未就绪时真实入口
-            # 也会 exit 0 快速跳过，桩与真实行为一致）。
-            "tabbit_e2e_evidence.py",
-            # #377：项目被删后不再反复 PATCH 的页面级证据 runner，同一套路。
-            "canvas_project_gone_browser.py",
-            # #382：/ws/stats 断线后对已删项目停止重连的页面级证据 runner，同一套路。
-            "ws_stats_reconnect_browser.py",
-        ):
-            (self.fixture_root / "tests" / runner_name).write_text(
-                "import sys\n"
-                f"print('{runner_name} fixture ok')\n"
-                "sys.exit(0)\n",
-                encoding="utf-8",
-            )
         (self.fixture_root / "tests" / "__init__.py").write_text("", encoding="utf-8")
         (self.fixture_root / "tests" / "test_product_surface_behavior.py").write_text(
             "import unittest\n\n"
@@ -284,12 +212,6 @@ class GateFixture(GateTempPaths):
             "        self.assertTrue(Path(os.environ['FIREFLY_PROJECTS_ROOT']).is_dir())\n",
             encoding="utf-8",
         )
-        (self.fixture_root / "tests" / "test_history_deletion_isolation.py").write_text(
-            "import unittest\n"
-            "class HistoryDeletionIsolation(unittest.TestCase):\n"
-            "    def test_ok(self): self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
         for module_name in ("test_excel_importer.py", "test_excel_export.py"):
             (self.fixture_root / "tests" / module_name).write_text(
                 "import unittest\n\n"
@@ -297,53 +219,13 @@ class GateFixture(GateTempPaths):
                 "    def test_ok(self): self.assertTrue(True)\n",
                 encoding="utf-8",
             )
-        (self.fixture_root / "tests" / "excel_import_browser.py").write_text(
-            "import sys\n"
-            "print('excel-import-evidence fixture ok')\n"
-            "sys.exit(0)\n",
-            encoding="utf-8",
-        )
-        for module_name in (
-            "test_project_history.py",
-            "test_project_video_generation.py",
-            "test_project_image_generation.py",
-            "test_issue40_count8_concurrency.py",
-            "test_issue41_task_state_machine.py",
-            "test_diagnostics.py",
-        ):
-            (self.fixture_root / "tests" / module_name).write_text(
-                "import unittest\n\n"
-                "class FixtureContract(unittest.TestCase):\n"
-                "    def test_ok(self): self.assertTrue(True)\n",
-                encoding="utf-8",
-            )
-        (self.fixture_root / "tests" / "test_provider_contract_template.py").write_text(
-            "import unittest\n\n"
-            "class ProviderContract(unittest.TestCase):\n"
-            "    def test_contract(self): self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        for module_name in ("test_provider_contract_registry.py", "test_provider_contract_families.py"):
-            (self.fixture_root / "tests" / module_name).write_text(
-                "import unittest\n\n"
-                "class ProviderContract(unittest.TestCase):\n"
-                "    def test_contract(self): self.assertTrue(True)\n",
-                encoding="utf-8",
-            )
-        # #369：类型检查步骤——fixture 没有类型检查配置（无 package.json/jsconfig），
-        # 真实步骤模块在这种情况下跑一个接线测试 exit 0；桩同一行为。
-        # 门只验接线；红绿有效性由
-        # test_javascript_types_step_installs_offline_and_rejects_bad_js 用完整配置仓库覆盖。
+        # The real offline type check is exercised separately against a complete workspace.
         (self.fixture_root / "tests" / "test_javascript_types.py").write_text(
             "import unittest\n\n"
             "class JavaScriptTypeCheckFixture(unittest.TestCase):\n"
             "    def test_noop_wiring(self): self.assertTrue(True)\n",
             encoding="utf-8",
         )
-        write_generation_lifecycle_runner(self.fixture_root)
-        write_composer_flow_runner(self.fixture_root)
-        write_project_linked_generation_runner(self.fixture_root)
-        write_edge_compatibility_runner(self.fixture_root)
         if self.uses_git:
             self.init_git()
 
@@ -383,198 +265,6 @@ class GateFixture(GateTempPaths):
     def report(self):
         return json.loads((self.evidence_dir / "report.json").read_text(encoding="utf-8"))
 
-    def write_native_browser_fixture(self, *, complete=True, variant=None):
-        left_click_evidence = repr(selector_owner_click_evidence())
-        right_click_evidence = repr(selector_owner_click_evidence(button="right"))
-        double_click_evidence_value = repr(double_click_evidence())
-        script = (
-            "import argparse, hashlib, json, zipfile\n"
-            "from pathlib import Path\n"
-            "from PIL import Image, ImageDraw\n"
-            f"CLICK_EVIDENCE_LEFT = {left_click_evidence}\n"
-            f"CLICK_EVIDENCE_RIGHT = {right_click_evidence}\n"
-            f"DOUBLE_CLICK_EVIDENCE = {double_click_evidence_value}\n"
-            "parser = argparse.ArgumentParser()\n"
-            "parser.add_argument('--artifacts-dir', type=Path, required=True)\n"
-            "root = parser.parse_args().artifacts_dir\n"
-            "root.mkdir(parents=True)\n"
-        )
-        if complete:
-            script += (
-                "viewports = ((1920,1080),(1440,900),(1280,720),(1024,768),(800,600))\n"
-                "attempts = []\n"
-                "for width, height in viewports:\n"
-                "    folder = root / f'viewport-{width}x{height}'\n"
-                "    folder.mkdir()\n"
-                "    operations = [\n"
-                "        {'sequence':1,'action':'click','selector':'#showCreate','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#showCreate','observed_target':'button#showCreate','observed_type':'mouseup','focus_after':'button#showCreate','trusted':True,'unobscured':True},\n"
-                "        {'sequence':2,'action':'click','selector':'#projectName','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'input#projectName','observed_target':'input#projectName','observed_type':'mouseup','focus_after':'input#projectName','trusted':True,'unobscured':True},\n"
-                "        {'sequence':3,'action':'keyboard','text_length':7,'observed_key':'e','observed_target':'input#projectName','observed_type':'keyup','focus_after':'input#projectName','trusted':True},\n"
-                "        {'sequence':4,'action':'click','selector':'#createForm button[type=\"submit\"]','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.button.primary','observed_target':'button.button.primary','observed_type':'mouseup','focus_after':'button.button.primary','trusted':True,'unobscured':True},\n"
-                "        {'sequence':5,'action':'click','selector':'#shell','button':'right','observed_button':2,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'div#shell','observed_target':'div#shell','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                "        {'sequence':6,'action':'click','selector':'#createMenu [data-create-type=\"prompt\"]','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.create-card','observed_target':'button.create-card','observed_type':'mouseup','focus_after':'button.create-card','trusted':True,'unobscured':True},\n"
-                "        {'sequence':7,'action':'click','selector':'.prompt-node-text','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'textarea.prompt-node-text','observed_target':'textarea.prompt-node-text','observed_type':'mouseup','focus_after':'textarea.prompt-node-text','trusted':True,'unobscured':True},\n"
-                "        {'sequence':8,'action':'keyboard','text_length':7,'observed_key':'e','observed_target':'textarea.prompt-node-text','observed_type':'keyup','focus_after':'textarea.prompt-node-text','trusted':True},\n"
-                "        {'sequence':9,'action':'drag','selector':'.image-node','observed_button':0,'observed_within_selector':True,'start':{'x':10,'y':10},'end':{'x':20,'y':20},'observed_point':{'x':20,'y':20},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                "        {'sequence':10,'action':'click','selector':'#smartSaveButton','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#smartSaveButton','observed_target':'button#smartSaveButton','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                "        {'sequence':11,'action':'click','selector':'.smart-back','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.smart-back','observed_target':'button.smart-back','observed_type':'mouseup','focus_after':'button.smart-back','trusted':True,'unobscured':True},\n"
-                "        {'sequence':12,'action':'click','selector':'#projectGrid .project-card:nth-child(1) .project-open','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'h2','observed_target':'h2','observed_type':'mouseup','focus_after':'button.project-open','trusted':True,'unobscured':True},\n"
-                "        {'sequence':13,'action':'drag','selector':'.image-node[data-id=generated-node]','observed_button':0,'observed_within_selector':True,'start':{'x':10,'y':10},'end':{'x':20,'y':20},'observed_point':{'x':20,'y':20},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                "        {'sequence':14,'action':'click','selector':'#smartSaveButton','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#smartSaveButton','observed_target':'button#smartSaveButton','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                "        {'sequence':15,'action':'click','selector':'.smart-back','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.smart-back','observed_target':'button.smart-back','observed_type':'mouseup','focus_after':'button.smart-back','trusted':True,'unobscured':True},\n"
-                "        {'sequence':16,'action':'click','selector':'#projectGrid .project-card:nth-child(1) .project-duplicate','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.project-action.project-duplicate','observed_target':'button.project-action.project-duplicate','observed_type':'mouseup','focus_after':'button.project-action.project-duplicate','trusted':True,'unobscured':True},\n"
-                "        {'sequence':17,'action':'click','selector':'#projectGrid .project-card:nth-child(1) .project-open','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'h2','observed_target':'h2','observed_type':'mouseup','focus_after':'button.project-open','trusted':True,'unobscured':True},\n"
-                 "    ]\n"
-                 "    for item in operations:\n"
-                 "        if item.get('action') == 'click': item.update(dict(CLICK_EVIDENCE_RIGHT if item.get('button') == 'right' else CLICK_EVIDENCE_LEFT))\n"
-                 "    (folder/'operations.jsonl').write_text(''.join(json.dumps(item)+'\\n' for item in operations), encoding='utf-8')\n"
-                 "    organization_payloads = {'landscape.png':b'landscape-source','portrait.png':b'portrait-source','square.png':b'square-source'}\n"
-                 "    organization_files = [{'name':name,'size':len(payload),'sha256':hashlib.sha256(payload).hexdigest()} for name,payload in organization_payloads.items()]\n"
-                 "    organization_operations = [\n"
-                 "        {'sequence':1,'action':'click','selector':'#canvasEmptyImport','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#canvasEmptyImport','observed_target':'button#canvasEmptyImport','observed_type':'mouseup','focus_after':'button#canvasEmptyImport','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':2,'action':'file-upload','selector':'body > input[type=\"file\"]:not(#fileInput)','files':organization_files[:2],'observed_target':'input','focus_after':'input','observed_type':'change','observed_modifiers':[],'trusted':True},\n"
-                 "        {'sequence':3,'action':'drag','selector':'.image-node[data-id=multi-image]','release_selector':'.image-node[data-id=multi-image]','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':20,'y':20},'end':{'x':80,'y':60},'observed_point':{'x':80,'y':60},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':4,'action':'click','selector':'#shell','button':'right','observed_button':2,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'div#shell','observed_target':'div#shell','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':5,'action':'click','selector':'#createMenu [data-create-type=\"image\"]','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.create-card','observed_target':'button.create-card','observed_type':'mouseup','focus_after':'button.create-card','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':6,'action':'double_click','selector':'.image-node[data-id=square-image] .node-drop','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'div.node-drop','observed_target':'div.node-drop','observed_type':'dblclick','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':7,'action':'file-upload','selector':'body > input[type=\"file\"]:not(#fileInput)','files':organization_files[2:],'observed_target':'input','focus_after':'input','observed_type':'change','observed_modifiers':[],'trusted':True},\n"
-                 "        {'sequence':8,'action':'drag','selector':'.image-node[data-id=square-image]','release_selector':'.image-node[data-id=square-image]','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':20,'y':20},'end':{'x':180,'y':100},'observed_point':{'x':180,'y':100},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':9,'action':'drag','selector':'#shell','release_selector':'#shell','modifiers':['Control'],'observed_modifiers':['Control'],'observed_button':0,'observed_within_selector':True,'start':{'x':10,'y':10},'end':{'x':400,'y':300},'observed_point':{'x':400,'y':300},'hit':'div#shell','observed_target':'div#shell','observed_type':'mouseup','focus_after':'div#shell','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':10,'action':'keyboard','key':'g','modifiers':['Control'],'observed_modifiers':['Control'],'observed_key':'g','observed_target':'div#shell','observed_type':'keyup','focus_after':'div#shell','trusted':True},\n"
-                 "        {'sequence':11,'action':'click','selector':'.image-node.smart-group-node[data-id=group-image]','observed_button':0,'point':{'x':300,'y':160},'observed_point':{'x':300,'y':160},'hit':'div.smart-group-node','observed_target':'div.smart-group-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':12,'action':'drag','selector':'.image-node.smart-group-node[data-id=group-image]','release_selector':'.image-node.smart-group-node[data-id=group-image]','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':300,'y':160},'end':{'x':300,'y':60},'observed_point':{'x':300,'y':60},'hit':'div.smart-group-node','observed_target':'div.smart-group-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':13,'action':'drag','selector':'.image-node.smart-group-node[data-id=group-image] .node-resize-handle','release_selector':'#shell','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':300,'y':200},'end':{'x':380,'y':260},'observed_point':{'x':380,'y':260},'hit':'div.node-resize-handle','observed_target':'div#shell','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':14,'action':'keyboard','key':'g','modifiers':['Control','Shift'],'observed_modifiers':['Control','Shift'],'observed_key':'g','observed_target':'body','observed_type':'keyup','focus_after':'body','trusted':True},\n"
-                 "        {'sequence':15,'action':'keyboard','key':'Escape','modifiers':[],'observed_modifiers':[],'observed_key':'Escape','observed_target':'body','observed_type':'keyup','focus_after':'body','trusted':True},\n"
-                 "        {'sequence':16,'action':'click','selector':'#smartSaveButton','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#smartSaveButton','observed_target':'button#smartSaveButton','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':17,'action':'click','selector':'.smart-back','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.smart-back','observed_target':'button.smart-back','observed_type':'mouseup','focus_after':'button.smart-back','trusted':True,'unobscured':True},\n"
-                 "        {'sequence':18,'action':'click','selector':'.project-open','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.project-open','observed_target':'button.project-open','observed_type':'mouseup','focus_after':'button.project-open','trusted':True,'unobscured':True},\n"
-                 "    ]\n"
-                 "    for item in organization_operations:\n"
-                 "        if item.get('action') == 'click': item.update(dict(CLICK_EVIDENCE_RIGHT if item.get('button') == 'right' else CLICK_EVIDENCE_LEFT))\n"
-                 "        elif item.get('action') == 'double_click': item.update(dict(DOUBLE_CLICK_EVIDENCE))\n"
-                 "    (folder/'organization-operations.jsonl').write_text(''.join(json.dumps(item)+'\\n' for item in organization_operations), encoding='utf-8')\n"
-                 "    (folder/'console-errors.json').write_text('[]\\n', encoding='utf-8')\n"
-                 "    (folder/'requests.json').write_text('[]\\n', encoding='utf-8')\n"
-                "    image = Image.new('RGB', (width, height), (15, 23, 42))\n"
-                "    ImageDraw.Draw(image).rectangle((10, 10, 100, 100), fill=(37, 99, 235))\n"
-                "    image.save(folder/'01-loaded.png', format='PNG', compress_level=1)\n"
-                "    screenshot = (folder/'01-loaded.png').read_bytes()\n"
-                "    for name in ('02-restored.png','03-organized.png','04-ungrouped.png'):\n"
-                "        (folder/name).write_bytes(screenshot)\n"
-                "    prefix = f'viewport-{width}x{height}'\n"
-                "    asset_payloads = {'asset-generated':b'generated-fixture','asset-referenced':b'referenced-fixture','asset-unreferenced':b'unreferenced-fixture'}\n"
-                "    media_items = {asset_id:{'asset_id':asset_id,'filename':asset_id+'.png','sha256':hashlib.sha256(payload).hexdigest(),'size':len(payload)} for asset_id,payload in asset_payloads.items()}\n"
-                "    canvas = {'id':'project-fixture','project_id':'project-fixture','revision':1,'nodes':[{'id':'node-fixture'},{'id':'asset-node'},{'id':'generated-node'}],'connections':[{'from':'node-fixture','to':'generated-node'}]}\n"
-                "    history = {'records':[{'id':'history-fixture','output_asset_id':'asset-generated'}]}\n"
-                "    package_files = {'project.json':json.dumps({'id':'project-fixture'}).encode(),'canvas.json':json.dumps(canvas).encode(),'history.json':json.dumps(history).encode(),'media/index.json':json.dumps({'items':media_items}).encode(),**{'media/'+asset_id+'.png':payload for asset_id,payload in asset_payloads.items()}}\n"
-                "    package_manifest = {'format':'firefly-package-v1','project_id':'project-fixture','files':[{'path':path,'size':len(payload),'sha256':hashlib.sha256(payload).hexdigest()} for path,payload in sorted(package_files.items())]}\n"
-                "    package_path = folder/'project-roundtrip.fly'\n"
-                "    with zipfile.ZipFile(package_path,'w',zipfile.ZIP_DEFLATED) as archive:\n"
-                "        archive.writestr('manifest.json',json.dumps(package_manifest))\n"
-                "        for path,payload in package_files.items(): archive.writestr(path,payload)\n"
-                 "    project_roundtrip = {'status':'passed','project_id':'project-fixture','canvas_id':'project-fixture','reopened_project_id':'project-fixture','node_id':'node-fixture','node_count':3,'position_before':{'x':120,'y':140},'position_after':{'x':220,'y':240},'revision_after_save':2,'revision_after_reopen':2,'save_status':'saved','browser_augmented_save':True,'generated_position_before':{'x':360,'y':180},'generated_position_after':{'x':391,'y':199},'connection_count':1,'media_asset_ids':['asset-generated','asset-referenced','asset-unreferenced'],'referenced_asset_id':'asset-referenced','generated_asset_id':'asset-generated','unreferenced_asset_id':'asset-unreferenced','history_output_asset_id':'asset-generated','duplicate_via_native_ui':True,'duplicate_project_id':'duplicate-fixture','duplicate_canvas_id':'duplicate-fixture','duplicate_node_count':3,'duplicate_connection_count':1,'duplicate_media_asset_ids':['asset-generated','asset-referenced','asset-unreferenced'],'duplicate_provenance_preserved':True,'duplicate_paths_independent':True,'export_project_id':'project-fixture','export_media_asset_ids':['asset-generated','asset-referenced','asset-unreferenced'],'export_package':prefix+'/project-roundtrip.fly','export_manifest_verified':True,'export_media_bytes_preserved':True,'export_history_preserved':True,'trashed_project_id':'duplicate-fixture','restored_project_id':'duplicate-fixture','source_project_preserved':True,'restored_duplicate_preserved':True,'reopened_canvas_preserved':True,'reopened_history_preserved':True,'reopened_media_preserved':True}\n"
-                 "    organization_assets = [{'asset_id':'asset-landscape','name':'landscape.png','size':len(organization_payloads['landscape.png']),'sha256':hashlib.sha256(organization_payloads['landscape.png']).hexdigest(),'source_width':600,'source_height':400},{'asset_id':'asset-portrait','name':'portrait.png','size':len(organization_payloads['portrait.png']),'sha256':hashlib.sha256(organization_payloads['portrait.png']).hexdigest(),'source_width':400,'source_height':600},{'asset_id':'asset-square','name':'square.png','size':len(organization_payloads['square.png']),'sha256':hashlib.sha256(organization_payloads['square.png']).hexdigest(),'source_width':512,'source_height':512}]\n"
-                 "    organization_hashes = {item['asset_id']:item['sha256'] for item in organization_assets}\n"
-                 "    image_organization = {'status':'passed','project_id':'organization-fixture','reopened_project_id':'organization-fixture','operations':prefix+'/organization-operations.jsonl','assets':organization_assets,'media_before':dict(organization_hashes),'media_after':dict(organization_hashes),'reopened_media_hashes':dict(organization_hashes),'ordinary_ratios':[{'asset_id':'asset-landscape','display_ratio':1.5},{'asset_id':'asset-portrait','display_ratio':0.6666667}],'group_id':'group-fixture','group_ratios':[{'asset_id':'asset-landscape','display_ratio':1.5},{'asset_id':'asset-portrait','display_ratio':0.6666667},{'asset_id':'asset-square','display_ratio':1.0}],'ungroup_ratios':[{'asset_id':'asset-landscape','display_ratio':1.5},{'asset_id':'asset-portrait','display_ratio':0.6666667},{'asset_id':'asset-square','display_ratio':1.0}],'group_size_before':{'width':500,'height':320},'group_size_after':{'width':620,'height':410},'ungrouped':[{'asset_id':'asset-landscape','display_ratio':1.5,'rect':{'x':100,'y':120,'width':300,'height':200},'clipped':False},{'asset_id':'asset-portrait','display_ratio':0.6666667,'rect':{'x':424,'y':120,'width':160,'height':240},'clipped':False},{'asset_id':'asset-square','display_ratio':1.0,'rect':{'x':608,'y':120,'width':220,'height':220},'clipped':False}],'controls_reachable':True,'page_horizontal_overflow':False,'reopened_preserved':True,'organized_screenshot':prefix+'/03-organized.png','ungrouped_screenshot':prefix+'/04-ungrouped.png'}\n"
-                 "    attempts.append({'viewport':[width,height],'observed':{'width':width,'height':height,'dpr':1,'color_scheme':'light','theme':'light','fonts':{'Inter':True,'JetBrains Mono':True,'Space Grotesk':True}},'status':'passed','operations':prefix+'/operations.jsonl','console_errors':prefix+'/console-errors.json','unexpected_console_errors':0,'requests':prefix+'/requests.json','screenshots':[prefix+'/01-loaded.png',prefix+'/02-restored.png',prefix+'/03-organized.png',prefix+'/04-ungrouped.png'],'project_roundtrip':project_roundtrip,'image_organization':image_organization})\n"
-                "manifest = {'schema_version':1,'journey':'core-canvas','status':'passed','environment':{'os':'Windows','browser':{'name':'Google Chrome','channel':'stable','version':'Chrome/fixture'},'dpr':1,'color_scheme':'light','fonts':['Inter','JetBrains Mono','Space Grotesk']},'attempts':attempts,'first_failure':None}\n"
-            )
-        else:
-            script += "manifest = {'schema_version':1,'journey':'core-canvas','status':'passed'}\n"
-        variants = {
-            None: "",
-            "untrusted": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[0]['trusted'] = False\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "outside-root": "manifest['attempts'][0]['screenshots'][0] = '../escaped.png'\n",
-            "bad-theme": "manifest['attempts'][0]['observed']['theme'] = 'dark'\n",
-            "missing-hit": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[0].pop('hit')\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "wrong-focus": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[0]['focus_after'] = 'body'\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "wrong-context-button": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[4]['observed_button'] = 0\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "missing-semantic-click": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[0]['observed_type'] = 'mouseup'\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "drag-outside-selector": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[12]['observed_within_selector'] = False\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "drag-child-to-parent": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[12]['hit'] = 'img.node-img'\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "truncated-png": "(root/'viewport-1920x1080'/'01-loaded.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\nfixture')\n",
-            "blank-png": "Image.new('RGB', (1920, 1080), (15, 23, 42)).save(root/'viewport-1920x1080'/'01-loaded.png', format='PNG')\n",
-            "missing-roundtrip": "manifest['attempts'][0].pop('project_roundtrip')\n",
-            "incomplete-project-scope": "manifest['attempts'][0]['project_roundtrip'].pop('duplicate_project_id')\n",
-            "missing-native-duplicate": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [item for item in (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()) if '.project-duplicate' not in str(item.get('selector') or '')]\n"
-                "for sequence,item in enumerate(items,start=1): item['sequence'] = sequence\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "missing-augmented-save": (
-                "path = root/'viewport-1920x1080'/'operations.jsonl'\n"
-                "items = [item for item in (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()) if item.get('sequence') != 14]\n"
-                "for sequence,item in enumerate(items,start=1): item['sequence'] = sequence\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "tampered-export-media": (
-                "path = root/'viewport-1920x1080'/'project-roundtrip.fly'\n"
-                "replacement = path.with_suffix('.tampered')\n"
-                "with zipfile.ZipFile(path,'r') as source, zipfile.ZipFile(replacement,'w',zipfile.ZIP_DEFLATED) as target:\n"
-                "    for name in source.namelist(): target.writestr(name,b'tampered' if name == 'media/asset-generated.png' else source.read(name))\n"
-                "replacement.replace(path)\n"
-            ),
-            "missing-image-organization": "manifest['attempts'][0].pop('image_organization')\n",
-            "tampered-image-media": "manifest['attempts'][0]['image_organization']['media_after']['asset-landscape'] = '0' * 64\n",
-            "missing-native-group": (
-                "path = root/'viewport-1920x1080'/'organization-operations.jsonl'\n"
-                "items = [item for item in (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()) if not (item.get('action') == 'keyboard' and item.get('key') == 'g' and item.get('modifiers') == ['Control'])]\n"
-                "for sequence,item in enumerate(items,start=1): item['sequence'] = sequence\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "wrong-upload-focus": (
-                "path = root/'viewport-1920x1080'/'organization-operations.jsonl'\n"
-                "items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]\n"
-                "items[1]['focus_after'] = 'body'\n"
-                "path.write_text(''.join(json.dumps(item)+'\\n' for item in items), encoding='utf-8')\n"
-            ),
-            "missing-group-ratio": "manifest['attempts'][0]['image_organization']['group_ratios'].pop()\n",
-            "duplicate-ungroup-ratio": "manifest['attempts'][0]['image_organization']['ungroup_ratios'][2] = dict(manifest['attempts'][0]['image_organization']['ungroup_ratios'][0])\n",
-            "tampered-reopened-hash": "manifest['attempts'][0]['image_organization']['reopened_media_hashes']['asset-landscape'] = '0' * 64\n",
-        }
-        if variant not in variants:
-            raise ValueError(f"unknown native browser fixture variant: {variant}")
-        script += variants[variant]
-        script += "(root/'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')\n"
-        (self.fixture_root / "tests" / "core_surface_browser.py").write_text(script, encoding="utf-8")
-
 
 @dataclass
 class StepResponse:
@@ -610,38 +300,11 @@ class InProcessGateFixture(GateFixture):
         shutil.copytree(repo_root, workspace_root)
         return sum(path.is_file() for path in workspace_root.rglob("*"))
 
-    # These are test-only artifact generators written by GateFixture, not the
-    # scripts from the execution workspace. Never execute a command from it.
-    browser_fixtures = frozenset({
-        "core_surface_browser.py",
-        "project_linked_generation_native_browser.py",
-        "generation_lifecycle_browser.py",
-        "composer_flow_native_browser.py",
-        "edge_compatibility_browser.py",
-    })
-
-    browser_fixture_lock = threading.Lock()
-
-    def write_browser_artifacts(self, command):
-        if len(command) < 4 or command[-2] != "--artifacts-dir":
-            return
-        fixture = self.fixture_root / "tests" / Path(command[1]).name
-        if fixture.name not in self.browser_fixtures:
-            raise AssertionError(f"No artifact fixture for {command!r}")
-        if not fixture.is_file() and fixture.name == "core_surface_browser.py":
-            self.write_native_browser_fixture()
-        # Fake parallel browser steps share argv; only one fixture can use it at a time.
-        with self.browser_fixture_lock, mock.patch.object(sys, "argv", [str(fixture), *command[2:]]):
-            runpy.run_path(str(fixture), run_name="__main__")
-
     def run_gate(self, mode="fast", evidence_dir=None, *, spawn=None, verify_git=False,
                  proxy_factory=None, **environment):
         def spawn_step(command, repo_root, step_environment):
             response = spawn(command, repo_root, step_environment) if spawn else None
-            if response is None:
-                self.write_browser_artifacts(command)
-                response = StepResponse()
-            return FixtureProcess(command, response)
+            return FixtureProcess(command, response or StepResponse())
 
         argv = [mode, "--repo-root", str(self.fixture_root), "--evidence-dir", str(evidence_dir or self.evidence_dir)]
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -668,139 +331,36 @@ class InProcessGateFixture(GateFixture):
         return subprocess.CompletedProcess(argv, returncode, stdout.getvalue(), stderr.getvalue())
 
 
-class GateWiringTests(InProcessGateFixture):
-    def test_trial_covers_every_discoverable_unit_contract_module_once(self):
-        modules = discover_unit_contract_modules(ROOT)
-        shards = compute_unit_contract_shards(ROOT)
-        covered = list(unit_contract_modules_for_shards(shards))
-        targets = [target for shard_targets in shards.values() for target in shard_targets]
-
-        # 每个被发现的模块恰好落入一片、绝不跨片重复：新模块拿到默认
-        # 估计自动进装箱，不靠人手维护列表。
-        self.assertEqual(sorted(covered), list(modules))
-        self.assertEqual(len(targets), len(set(targets)))
-        gate_targets = [
-            target
-            for name, shard_targets in shards.items()
-            if unit_contract_slot_for_shard(name) == "unit-contract-quality-gate"
-            for target in shard_targets
-        ]
-        self.assertTrue(gate_targets)
-        self.assertIn(
-            "tests.test_generation_log_reuse_ui",
-            shards["unit-contract-browser"],
-        )
-        # #204：三个 unit-contract 槽位不再直接进 STEP_DEFINITIONS——运行时由
-        # expand_unit_contract_steps 展开成具体分片（resolve_step_command 负责命令）。
-        # 这里钉死的是它们在 MODE_STEPS 里的存在与模式约束。
-        for name in UNIT_CONTRACT_STEP_NAMES:
-            self.assertNotIn(name, STEP_DEFINITIONS)
-            self.assertNotIn(name, MODE_STEPS["fast"])
-            self.assertNotIn(name, MODE_STEPS["domain"])
-            self.assertIn(name, MODE_STEPS["trial"])
-            self.assertIn(name, MODE_STEPS["release"])
-        for duplicated_contract_step in (
-            "surface-contract",
-            "project-contract",
-            "provider-contract",
-        ):
-            self.assertNotIn(duplicated_contract_step, MODE_STEPS["trial"])
-            self.assertNotIn(duplicated_contract_step, MODE_STEPS["release"])
-
-    def test_egress_attribution_probe_runs_in_every_mode(self):
-        # #232：真实门跑里 by_method 全是 domain-fallback——#230 的进程树归属
-        # 那一半从没在真实环境生效过（产品出口走浏览器/node，没钩子）。
-        # 这一步跑产品自己的取远端素材函数（装在带钩子的进程里），让每次
-        # 真门跑都必然留下一条带 pid 的产品外连证据。四个模式都要：
-        # 只靠 fixture 证明机制存在不算，换机器跑也要能对上账。
+class GateWiringTests(unittest.TestCase):
+    def test_egress_attribution_probe_runs_in_fast(self):
+        # #232: the real product probe must produce process-tree attribution evidence.
         step = "egress-attribution"
-        self.assertIn(step, STEP_DEFINITIONS)
-        joined = " ".join(STEP_DEFINITIONS[step](sys.executable))
-        self.assertIn("tests.test_product_egress_attribution", joined)
-        for mode in ("fast", "domain", "trial", "release"):
-            self.assertIn(step, MODE_STEPS[mode])
+        self.assertIn(step, MODE_STEPS["fast"])
+        self.assertIn("tests.test_product_egress_attribution", STEP_DEFINITIONS[step](sys.executable))
 
     def test_javascript_syntax_step_covers_every_canvas_module(self):
-        # #167：javascript-syntax 以前只 `node --check static/js/smart-canvas.js`，
-        # 拆出去的 canvas-*.js 语法错误在 fast/domain 完全漏网。
+        # #167: the frontend test owns the list of canvas modules checked for syntax.
         command = STEP_DEFINITIONS["javascript-syntax"](sys.executable)
-        joined = " ".join(command)
-        self.assertIn("tests.test_canvas_frontend_sources", joined)
-        self.assertNotIn("static/js/smart-canvas.js", joined)
-        for mode in ("fast", "domain", "trial", "release"):
-            self.assertIn("javascript-syntax", MODE_STEPS[mode])
+        self.assertIn("tests.test_canvas_frontend_sources", command)
+        self.assertNotIn("static/js/smart-canvas.js", " ".join(command))
+        self.assertIn("javascript-syntax", MODE_STEPS["fast"])
 
-    def test_javascript_types_step_registered_after_syntax_in_every_mode(self):
-        # #369：类型检查步骤必须紧跟语法步——语法红时类型检查没有意义，
-        # 语法绿才轮到它；四个模式都要：fast 是提交时门，类型错误要在这里免费拦住。
+    def test_javascript_types_step_registered_after_syntax_in_fast(self):
         step = "javascript-types"
-        self.assertIn(step, STEP_DEFINITIONS)
-        joined = " ".join(STEP_DEFINITIONS[step](sys.executable))
-        self.assertIn("tests.test_javascript_types", joined)
-        for mode in ("fast", "domain", "trial", "release"):
-            steps = MODE_STEPS[mode]
-            self.assertIn(step, steps)
-            self.assertEqual(steps.index(step), steps.index("javascript-syntax") + 1)
-
-    def test_canvas_boundaries_evidence_runs_only_in_trial_and_release(self):
-        # #167：runner 长期游离在门禁之外，只能手动跑。
-        step = "canvas-boundaries-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertEqual(
-            STEP_DEFINITIONS[step](sys.executable),
-            [sys.executable, "tests/canvas_boundaries_browser.py"],
-        )
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-        self.assertIn(step, BROWSER_EVIDENCE_STEP_NAMES)
-
-    def test_video_failure_evidence_runs_only_in_trial_and_release(self):
-        step = "video-failure-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertEqual(
-            STEP_DEFINITIONS[step](sys.executable),
-            [sys.executable, "tests/video_failure_browser.py"],
-        )
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-        self.assertIn(step, BROWSER_EVIDENCE_STEP_NAMES)
-
-    def test_tabbit_e2e_evidence_runs_only_in_trial_and_release(self):
-        # #295：tabbit 端到端套件接入交付门禁（#296 已落地失败自动重跑与截图归档，
-        # 入口脚本只做编排）。按 #167/#185 先例接进 trial/release，不进并行浏览器
-        # 组（它经 tabbit 自己的浏览器跑，不走门的 Chrome runner，预算另计）。
-        step = "tabbit-e2e-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertEqual(
-            STEP_DEFINITIONS[step](sys.executable),
-            [sys.executable, "tests/tabbit_e2e_evidence.py"],
-        )
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-        self.assertNotIn(step, BROWSER_EVIDENCE_STEP_NAMES)
+        self.assertIn("tests.test_javascript_types", STEP_DEFINITIONS[step](sys.executable))
+        steps = MODE_STEPS["fast"]
+        self.assertEqual(steps.index(step), steps.index("javascript-syntax") + 1)
 
     def test_tabbit_e2e_suite_wires_mouse_scenario(self):
-        # #310：#295 只接了三个套件，scenario_mouse.sh（#299 的鼠标维，m1–m6）
-        # 不在 SCENARIO_SCRIPTS 里，任何档位都不会被跑到。这里锁套件清单：
-        # #360：套件清单改为「tools/e2e/ 下所有 scenario_*.sh 自动纳入」（见
-        # tests/tabbit_e2e_evidence.py 的 _scenario_scripts）；这里钉住当时那四套的
-        # 硬编码清单已过期，改成断言：四套仍在 + 任何 scenario_*.sh 不在清单就是 bug。
-        # 门内该步恒为环境跳过（合成临时 home 看不见 tabbit-cli，#310 承认的
-        # 空步），真实留证走门外执行入口脚本，路径取舍见 #310 评论。
+        # #360: discover scenario_*.sh so adding a suite cannot leave it unwired.
         from tests import tabbit_e2e_evidence
+
         root = Path(__file__).resolve().parents[1]
         on_disk = {f"tools/e2e/{p.name}" for p in (root / "tools" / "e2e").glob("scenario_*.sh")}
         self.assertEqual(set(tabbit_e2e_evidence.SCENARIO_SCRIPTS), on_disk,
-                         "tools/e2e/ 下的 scenario_*.sh 必须全部接进门，新增套件不需要改入口")
-        # #360：五个写型入口都要在门里跑；e2e_qa.sh 不叫 scenario_*.sh，单独钉。
+                         "tools/e2e/ 下的 scenario_*.sh 必须全部接进入口，新增套件不需要改入口")
         self.assertIn(tabbit_e2e_evidence.QA_SCRIPT, tabbit_e2e_evidence.ENTRY_SCRIPTS,
-                      "e2e_qa.sh 也是写型入口（#360），不能从门里溜掉")
+                      "e2e_qa.sh 也是写型入口（#360），不能从入口漏掉")
         self.assertEqual(set(tabbit_e2e_evidence.ENTRY_SCRIPTS),
                          set(tabbit_e2e_evidence.SCENARIO_TIMEOUTS),
                          "每个入口都要有自己那份超时预算（#360：预算按套件拆）")
@@ -823,102 +383,102 @@ class GateWiringTests(InProcessGateFixture):
             self.assertTrue((root / script).is_file(), f"套件脚本缺失: {script}")
 
     def test_all_browser_runners_resolve_their_repo_root(self):
-        # 门在临时 workspace 里执行步骤（create_execution_workspace），runner 里硬编码的
-        # 仓库根会读到工作区外的源码：证据看起来绿，测的却是另一份代码。
-        # 这个坑在 #172 里实测到：在 git worktree 里跑 canvas_interactions_browser.py
-        # 仍然加载主仓 static/，导致「修复前」对照无效。
+        # A checkout must never load another checkout's assets (#172).
         offenders = []
-        for runner in sorted((Path(__file__).resolve().parents[1] / "tests").glob("*browser*.py")):
-            text = runner.read_text(encoding="utf-8")
-            if "Firefly-Canvas" in text:
+        for runner in sorted((ROOT / "tests").glob("*browser*.py")):
+            if "Firefly-Canvas" in runner.read_text(encoding="utf-8"):
                 offenders.append(runner.name)
         self.assertEqual([], offenders)
 
-    def test_wired_browser_runners_accept_zero_arguments(self):
-        # #377 首轮 trial 门：新接进去的 runner 写了 argparse required=True，
-        # 门不带参数跑，步骤 argparse exit 2（0.5s 就红）。
-        # 门的调用形式就是 `python tests/<runner>.py`，所以 runner 的目录参数必须有默认值。
-        repo_root = Path(__file__).resolve().parents[1]
-        offenders = []
-        for name in sorted(BROWSER_EVIDENCE_STEP_NAMES):
-            spec = browser_step_spec(name, sys.executable, Path(tempfile.mkdtemp(prefix="ff-gate-argv-")))
-            command = spec[0] if spec else STEP_DEFINITIONS[name](sys.executable)
-            if not command[1].startswith("tests/"):
-                continue
-            runner = repo_root / command[1]
-            if not runner.is_file():
-                continue
-            text = runner.read_text(encoding="utf-8")
-            for flag in re.findall(r'add_argument\(\s*"(--[a-z-]+)"[^)]*required=True', text, re.S):
-                if flag not in command:
-                    offenders.append(f"{name} -> {command[1]} 要 {flag}，但门的命令里没给")
-        self.assertEqual([], offenders, "门的调用形式必须给齐 runner 标了 required=True 的参数")
+    def test_standalone_browser_runner_arguments_match_their_launch_contract(self):
+        # #377: default launchers must not fail at argparse before exercising the product.
+        artifact_runners = {
+            "core_surface_browser.py",
+            "project_linked_generation_native_browser.py",
+            "generation_lifecycle_browser.py",
+            "composer_flow_native_browser.py",
+            "edge_compatibility_browser.py",
+        }
+        default_runners = {
+            "excel_import_browser.py",
+            "conversation_browser.py",
+            "layers_panel_browser.py",
+            *self.canvas_runners,
+        }
+        for name in sorted(artifact_runners | default_runners):
+            with self.subTest(runner=name):
+                tree = ast.parse((ROOT / "tests" / name).read_text(encoding="utf-8"))
+                required_flags = {
+                    node.args[0].value
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "add_argument"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and any(
+                        keyword.arg == "required"
+                        and isinstance(keyword.value, ast.Constant)
+                        and keyword.value.value is True
+                        for keyword in node.keywords
+                    )
+                }
+                self.assertLessEqual(
+                    required_flags, {"--artifacts-dir"} if name in artifact_runners else set()
+                )
 
-    def test_wired_canvas_browser_runners_resolve_their_repo_root(self):
-        # 门在临时 workspace 里执行步骤；runner 里硬编码的仓库根会读到工作区外的源码，
-        # 在非本机（例如 CI）上直接带不动。
-        repo_root = Path(__file__).resolve().parents[1]
-        for name in (
-            "canvas-boundaries-evidence",
-            "video-failure-evidence",
-            "node-flow-cascade-evidence",
-            # #377：项目被删后的画布页保存链路证据。
-            "canvas-project-gone-evidence",
-            # #382：/ws/stats 断线后对已删项目停止重连的证据。
-            "ws-stats-reconnect-evidence",
-        ):
-            command = STEP_DEFINITIONS[name](sys.executable)
-            runner = repo_root / command[1]
-            self.assertTrue(runner.is_file(), f"missing {command[1]}")
-            self.assertNotIn("Firefly-Canvas", runner.read_text(encoding="utf-8"))
-            self.assertIn("Path(__file__).resolve().parents[1]", runner.read_text(encoding="utf-8"))
+    canvas_runners = (
+        "canvas_boundaries_browser.py",
+        "video_failure_browser.py",
+        "node_flow_browser.py",
+        "canvas_project_gone_browser.py",
+        "ws_stats_reconnect_browser.py",
+    )
+
+    def test_canvas_browser_runners_resolve_their_repo_root(self):
+        for name in self.canvas_runners:
+            with self.subTest(runner=name):
+                source = (ROOT / "tests" / name).read_text(encoding="utf-8")
+                self.assertNotIn("Firefly-Canvas", source)
+                self.assertIn("Path(__file__).resolve().parents[1]", source)
 
     def test_every_browser_harness_that_spawns_kills_process_trees(self):
-        # #361：chrome 带 ``--user-data-dir`` 会拉起 GPU / renderer / crashpad 一整套，
-        # 只 `.terminate()` 直接子进程的话那些会留在后台钉着临时 profile
-        # （2026-11-14 清出来的 26 个遗留里有 8 个 headless 浏览器）。
+        # #361: terminating only the browser launcher leaves renderer/crashpad children alive.
         offenders = []
         for runner in sorted((ROOT / "tests").glob("*browser*.py")):
-            text = runner.read_text(encoding="utf-8")
             if runner.name == "test_browser_process.py":  # Contains synthetic launch examples.
                 continue
-            if ("Popen(" in text or "browser_popen(" in text) and "process_tree" not in text:
+            source = runner.read_text(encoding="utf-8")
+            if ("Popen(" in source or "browser_popen(" in source) and "process_tree" not in source:
                 offenders.append(runner.name)
         self.assertEqual([], offenders, "起子进程的 browser 夹具必须走 kill_process_tree")
 
     def test_canvas_interactions_evidence_stays_out_of_the_gate(self):
-        # #172：canvas_interactions_browser.py 长期红（两条布局断言），
-        # 接入只会让门常红并掩盖真实回归；那张票判定完再接。
         for name in ("canvas-interactions-evidence", "canvas-interactions"):
             self.assertNotIn(name, STEP_DEFINITIONS)
-            self.assertNotIn(name, BROWSER_EVIDENCE_STEP_NAMES)
-            for mode in MODE_STEPS.values():
-                self.assertNotIn(name, mode)
+            self.assertNotIn(name, MODE_STEPS["fast"])
 
-    def test_excel_import_evidence_runs_only_in_trial_and_release(self):
-        step = "excel-import-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-        self.assertIn(step, BROWSER_EVIDENCE_STEP_NAMES)
-
-    def test_excel_api_smoke_runs_in_fast_only(self):
-        # trial/release 的 unit-contract 分片会发现全部单测，excel 模块已在其中；
-        # fast 档只保留轻量 API 冒烟。
+    def test_fast_runs_only_the_excel_api_smoke(self):
         step = "excel-api-smoke"
-        self.assertIn(step, STEP_DEFINITIONS)
         self.assertIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
+        self.assertEqual(STEP_DEFINITIONS[step](sys.executable), [
+            sys.executable, "-m", "unittest", "tests.test_excel_importer", "tests.test_excel_export",
+        ])
 
-    def test_composer_flow_runs_only_in_trial_and_release(self):
-        step = "composer-flow-evidence"
-        self.assertIn(step, STEP_DEFINITIONS)
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
+    def test_gate_configures_only_fast_and_its_nine_steps(self):
+        self.assertEqual(MODE_BUDGETS, {"fast": 30})
+        self.assertEqual(MODE_STEPS, {"fast": (
+            "javascript-syntax",
+            "javascript-types",
+            "canvas-coupling",
+            "excel-api-smoke",
+            "surface-contract",
+            "egress-attribution",
+            "doc-link-check",
+            "i18n-validate",
+            "studio-color-guard",
+        )})
+        self.assertCountEqual(STEP_DEFINITIONS, MODE_STEPS["fast"])
 
     def test_native_focus_contract_recognizes_only_project_roundtrip_controls(self):
         accepted = [
@@ -951,186 +511,64 @@ class GateWiringTests(InProcessGateFixture):
             )
         )
 
-    def test_domain_runs_the_provider_registry_contract(self):
-        self.assert_provider_contract_failure(
-            "tests.test_provider_contract_registry", "registry contract sentinel"
-        )
 
-    def test_domain_runs_the_provider_family_contracts(self):
-        self.assert_provider_contract_failure(
-            "tests.test_provider_contract_families", "family contract sentinel"
-        )
-
-    def assert_provider_contract_failure(self, module, sentinel):
-        def spawn(command, _repo_root, _environment):
-            if module in command:
-                return StepResponse(returncode=1, stderr=f"AssertionError: {sentinel}\n")
-
-        result = self.run_gate("domain", spawn=spawn)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        report = self.report()
-        self.assertEqual(report["first_failure"]["name"], "provider-contract")
-        provider_step = next(step for step in report["steps"] if step["name"] == "provider-contract")
-        self.assertIn(sentinel, provider_step["stderr_tail"])
-
-    def test_all_modes_are_cumulative_and_keep_their_declared_budgets(self):
-        (self.fixture_root / "tests" / "test_project_store.py").write_text(
-            "import unittest\n\n"
-            "class ProjectContract(unittest.TestCase):\n"
-            "    def test_project_contract(self):\n"
-            "        self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        (self.fixture_root / "tests" / "conversation_browser.py").write_text(
-            "import socket\n"
-            "server = socket.socket()\n"
-            "server.bind(('127.0.0.1', 0))\n"
-            "server.listen(1)\n"
-            "client = socket.create_connection(('127.0.0.1', server.getsockname()[1]))\n"
-            "connection, _ = server.accept()\n"
-            "client.close()\n"
-            "connection.close()\n"
-            "server.close()\n",
-            encoding="utf-8",
-        )
-        (self.fixture_root / "tests" / "test_conversation_browser_harness.py").write_text(
-            "import unittest\n\n"
-            "class BrowserHarnessContract(unittest.TestCase):\n"
-            "    def test_harness_contract(self):\n"
-            "        self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        self.write_native_browser_fixture()
-        # #204：三个 unit-contract 槽位在运行时展开成具体分片步骤。这里钉死的是
-        # (a) 各模式预算、(b) MODE_STEPS 的槽位顺序、(c) 真实步骤列表恰好是
-        # 槽位按当前分片方案的确定性展开。
-        expected = {
-            "fast": (30, ("javascript-syntax", "javascript-types", "canvas-coupling", "excel-api-smoke", "surface-contract", "egress-attribution", "doc-link-check", "i18n-validate", "studio-color-guard")),
-            "domain": (180, ("javascript-syntax", "javascript-types", "surface-contract", "project-contract", "provider-contract", "native-browser-evidence", "generation-lifecycle-evidence", "egress-attribution")),
-            "trial": (300, ("javascript-syntax", "javascript-types", "unit-contract-quality-gate", "unit-contract-remainder", "native-browser-evidence", "project-linked-generation-evidence", "generation-lifecycle-evidence", "composer-flow-evidence", "excel-import-evidence", "canvas-boundaries-evidence", "layers-panel-evidence", "canvas-project-gone-evidence", "ws-stats-reconnect-evidence", "video-failure-evidence", "node-flow-cascade-evidence", "tabbit-e2e-evidence", "unit-contract-browser", "browser-tracer", "egress-attribution")),
-            "release": (
-                900,
-                (
-                    "javascript-syntax",
-                    "javascript-types",
-                    "unit-contract-quality-gate",
-                    "unit-contract-remainder",
-                    "native-browser-evidence",
-                    "project-linked-generation-evidence",
-                    "generation-lifecycle-evidence",
-                    "composer-flow-evidence",
-                    "excel-import-evidence",
-                    "edge-compatibility",
-                    "canvas-boundaries-evidence",
-                    "layers-panel-evidence",
-                    "canvas-project-gone-evidence",
-                    "ws-stats-reconnect-evidence",
-                    "video-failure-evidence",
-                    "node-flow-cascade-evidence",
-                    "tabbit-e2e-evidence",
-                    "unit-contract-browser",
-                    "browser-tracer",
-                    "browser-harness-contract",
-                    "egress-attribution",
-                ),
-            ),
-        }
-        shards = compute_unit_contract_shards(self.fixture_root)
-
-        for mode, (budget, slots) in expected.items():
-            with self.subTest(mode=mode):
-                self.assertEqual(MODE_STEPS[mode], slots)
-                self.evidence_dir = Path(self.temp_dir.name) / f"evidence-{mode}"
-                result = self.run_gate(mode)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                report = self.report()
-                self.assertEqual(report["budget_seconds"], budget)
-                self.assertEqual(
-                    [step["name"] for step in report["steps"]],
-                    list(expand_unit_contract_steps(slots, shards)),
-                )
-
-    def test_edge_compatibility_step_is_release_only(self):
-        step = "edge-compatibility"
-        self.assertNotIn(step, MODE_STEPS["fast"])
-        self.assertNotIn(step, MODE_STEPS["domain"])
-        self.assertNotIn(step, MODE_STEPS["trial"])
-        self.assertIn(step, MODE_STEPS["release"])
-
-
-class GateShardIntegrationTests(GateFixture):
-    def test_failing_dynamic_unit_contract_blocks_trial_and_preserves_first_failure(self):
-        (self.fixture_root / "tests" / "test_dynamic_contract.py").write_text(
+class GateContractIntegrationTests(GateFixture):
+    def test_real_unittest_failure_preserves_the_first_failure(self):
+        surface = self.fixture_root / "tests" / "test_product_surface_behavior.py"
+        surface.write_text(
             "import unittest\n"
-            "class DynamicContract(unittest.TestCase):\n"
-            "    def test_failure(self): self.fail('intentional unit shard failure')\n",
+            "class SurfaceContract(unittest.TestCase):\n"
+            "    def test_failure(self): self.fail('intentional surface contract failure')\n",
             encoding="utf-8",
         )
-        self.write_native_browser_fixture()
-        shards = compute_unit_contract_shards(self.fixture_root)
-        shard_name = next(
-            name
-            for name, targets in shards.items()
-            if "tests.test_dynamic_contract" in targets
+        egress = self.fixture_root / "tests" / "test_product_egress_attribution.py"
+        egress.write_text(
+            "import unittest\n"
+            "class EgressContract(unittest.TestCase):\n"
+            "    def test_failure(self): self.fail('intentional later failure')\n",
+            encoding="utf-8",
         )
 
-        result = self.run_gate(mode="trial")
+        result = self.run_gate()
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = self.report()
-        self.assertEqual(report["first_failure"]["name"], shard_name)
+        self.assertEqual(report["first_failure"]["name"], "surface-contract")
         self.assertEqual(report["first_failure"]["status"], "failed")
-        self.assertIn(
-            "tests.test_dynamic_contract",
-            report["unit_contract_inventory"]["modules"],
-        )
-        shard = next(step for step in report["steps"] if step["name"] == shard_name)
-        self.assertIn("tests.test_dynamic_contract", shard["command"])
-        if "failure_diagnostics" in shard:
-            self.assertEqual(shard["stderr_tail"], "")
-            self.assertIn("intentional unit shard failure", result.stdout + result.stderr)
-            self.assertIn(
-                "tests.test_dynamic_contract.DynamicContract.test_failure",
-                [failure["test_id"] for failure in shard["failure_diagnostics"]["failures"]],
-            )
-        else:
-            self.assertIn("intentional unit shard failure", shard["stderr_tail"])
+        steps = {step["name"]: step for step in report["steps"]}
+        self.assertIn("tests.test_product_surface_behavior", steps["surface-contract"]["command"])
+        self.assertIn("intentional surface contract failure", steps["surface-contract"]["stderr_tail"])
+        self.assertEqual(steps["egress-attribution"]["status"], "failed")
+        self.assertIn("intentional later failure", steps["egress-attribution"]["stderr_tail"])
 
-    def test_self_test_mode_denies_unrelated_subprocesses(self):
-        (self.fixture_root / "tests" / "test_quality_gate.py").write_text(
+    def test_fast_denies_and_attributes_an_unrelated_executable(self):
+        executable = "unrelated-gate-fixture.exe"
+        (self.fixture_root / "tests" / "test_product_surface_behavior.py").write_text(
             "import subprocess\n"
-            "import sys\n"
             "import unittest\n\n"
-            "class SelfTestBoundaryContract(unittest.TestCase):\n"
-            "    def test_unrelated_python_is_denied(self):\n"
-            "        subprocess.run([sys.executable, '-c', 'print(1)'], check=False)\n",
+            "class BoundaryContract(unittest.TestCase):\n"
+            "    def test_unrelated_subprocess_is_denied(self):\n"
+            "        with self.assertRaises(PermissionError):\n"
+            f"            subprocess.run([{executable!r}], check=False)\n",
             encoding="utf-8",
         )
-        self.write_native_browser_fixture()
-        shards = compute_unit_contract_shards(self.fixture_root)
-        shard_name = next(
-            name
-            for name, targets in shards.items()
-            if any("test_unrelated_python_is_denied" in target for target in targets)
-        )
 
-        result = self.run_gate(mode="trial")
+        result = self.run_gate()
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = self.report()
-        self.assertEqual(report["first_failure"]["name"], shard_name)
+        self.assertEqual(report["first_failure"]["name"], "surface-contract")
         subprocess_events = [
             event
             for event in report["guard_events"]
-            if event.get("kind") == "subprocess-executable"
-            and event.get("target") == "<redacted>"
+            if event.get("kind") == "subprocess-executable" and event.get("target") == executable
         ]
         self.assertTrue(subprocess_events, report["guard_events"])
-        # #230：证据要能回答「这条是谁发的」，所以守卫事件现在都带发起进程 pid。
         self.assertTrue(
             all(isinstance(event.get("pid"), int) and event["pid"] > 0 for event in subprocess_events),
             f'守卫事件没带 pid：{subprocess_events}',
         )
+        self.assertTrue(all(event["attributed_by"] == "process-tree" for event in subprocess_events))
 
 
 class GateTerminationTests(InProcessGateFixture):
@@ -1154,7 +592,6 @@ class GateTerminationTests(InProcessGateFixture):
             "s0_boundary_failure": False,
             "retry_detected": False,
             "worktree_changed": False,
-            "shard_budget_exceeded_steps": [],
         }
         self.assertEqual(report.get("termination"), expected | changes)
 
@@ -1211,11 +648,16 @@ class GateTerminationTests(InProcessGateFixture):
             if command == STEP_DEFINITIONS["surface-contract"](sys.executable):
                 return StepResponse(timed_out=True)
 
-        result = self.run_gate(spawn=spawn)
+        result = self.run_gate(
+            spawn=spawn, FIREFLY_TEST_MODE="1", FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS="8",
+        )
 
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         report = self.report()
+        self.assertEqual(report["budget_seconds"], 30)
+        self.assertEqual(report["effective_budget_seconds"], 8)
         self.assertEqual(report["first_failure"]["name"], "surface-contract")
+        self.assertEqual(report["first_failure"]["status"], "timed-out")
         self.assert_termination(
             report, all_configured_steps_passed=False,
             incomplete_steps=[{"name": "surface-contract", "reason": "in-flight-timeout"}],
@@ -1321,36 +763,6 @@ class GateOutcomeTests(InProcessGateFixture):
         if list(command) == STEP_DEFINITIONS["javascript-syntax"](sys.executable):
             return StepResponse(returncode=1, stderr="SyntaxError: Unexpected token ';'\n")
 
-    def test_unit_contract_shard_timeout_blocks_trial(self):
-        # Shard discovery reads this method's ID; only the fake child times out.
-        (self.fixture_root / "tests" / "test_quality_gate.py").write_text(
-            "import unittest\n"
-            "class SlowQualityGateContract(unittest.TestCase):\n"
-            "    def test_slow(self): pass\n",
-            encoding="utf-8",
-        )
-        target = "tests.test_quality_gate.SlowQualityGateContract.test_slow"
-        shards = compute_unit_contract_shards(self.fixture_root)
-        shard_name = next(name for name, targets in shards.items() if target in targets)
-
-        def spawn(command, _repo_root, _environment):
-            if target in command:
-                return StepResponse(timed_out=True)
-
-        result = self.run_gate(
-            mode="trial",
-            spawn=spawn,
-            FIREFLY_TEST_MODE="1",
-            FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS="8",
-        )
-
-        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
-        report = self.report()
-        self.assertEqual(report["budget_seconds"], 300)
-        self.assertEqual(report["effective_budget_seconds"], 8)
-        self.assertEqual(report["first_failure"]["name"], shard_name)
-        self.assertEqual(report["first_failure"]["status"], "timed-out")
-
     def test_fast_mode_runs_isolated_syntax_and_contract_steps_and_reports_dirty_tree(self):
         app_steps = ("excel-api-smoke", "surface-contract")
         observed = {}
@@ -1451,28 +863,18 @@ class GateOutcomeTests(InProcessGateFixture):
 
     def test_parallel_group_boundary_event_does_not_redden_sibling_steps(self):
         violation = {"kind": "subprocess-executable", "target": "<redacted>"}
-        (self.fixture_root / "tests" / "test_quality_gate.py").write_text(
-            "import unittest\n"
-            "class ParallelBoundaryContract(unittest.TestCase):\n"
-            "    def test_denied_subprocess_is_attributed_to_its_own_step(self): pass\n",
-            encoding="utf-8",
-        )
-        target = (
-            "tests.test_quality_gate.ParallelBoundaryContract."
-            "test_denied_subprocess_is_attributed_to_its_own_step"
-        )
-        shards = compute_unit_contract_shards(self.fixture_root)
-        offender_name = next(name for name, targets in shards.items() if target in targets)
+        offender_name = "surface-contract"
+        offender_command = STEP_DEFINITIONS[offender_name](sys.executable)
 
         def spawn(command, _repo_root, environment):
-            if target in command and environment.get("FIREFLY_QUALITY_GATE_SELF_TEST") == "1":
+            if list(command) == offender_command:
                 # A caught denial leaves a private guard record but the child exits 0 (#174).
                 self._append_outcome_event(
                     environment["FIREFLY_QUALITY_GATE_GUARD_EVENTS"],
                     {**violation, "pid": 12345, "ppid": os.getpid(), "exe": "<redacted>"},
                 )
 
-        result = self.run_gate(mode="trial", spawn=spawn)
+        result = self.run_gate(spawn=spawn)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = self.report()
@@ -1486,11 +888,8 @@ class GateOutcomeTests(InProcessGateFixture):
                 (violation["kind"], violation["target"]),
                 {(event["kind"], event["target"]) for event in offender["guard_events"]},
             )
-            for name in (
-                *(shard_name for shard_name in shards if shard_name != offender_name),
-                "excel-import-evidence",
-                "canvas-boundaries-evidence",
-            ):
+            self.assertEqual(report["first_failure"]["name"], offender_name)
+            for name in (name for name in MODE_STEPS["fast"] if name != offender_name):
                 step = steps[name]
                 self.assertEqual(
                     step["status"],
@@ -1568,32 +967,32 @@ class GateOutcomeTests(InProcessGateFixture):
         self.assertEqual(report["first_failure"]["name"], "surface-contract")
         self.assertEqual(report["retry_events"], [{"attempt": 2, "reason": "fixture retry"}])
 
-    def test_private_unit_shard_retry_evidence_fails_its_step(self):
-        (self.fixture_root / "tests" / "test_private_retry.py").write_text(
-            "import unittest\n"
-            "class RetryContract(unittest.TestCase):\n"
-            "    def test_retry(self): pass\n",
-            encoding="utf-8",
-        )
-        target = "tests.test_private_retry"
-        shard_name = next(
-            name for name, targets in compute_unit_contract_shards(self.fixture_root).items()
-            if target in targets
-        )
+    def test_parallel_step_retry_is_private_and_preserves_first_failure(self):
+        source = "surface-contract"
+        later = "egress-attribution"
+        retry_event = {"attempt": 2}
+        source_command = STEP_DEFINITIONS[source](sys.executable)
+        later_command = STEP_DEFINITIONS[later](sys.executable)
 
         def spawn(command, _repo_root, environment):
-            if target in command:
-                self._append_outcome_event(
-                    environment["FIREFLY_QUALITY_GATE_RETRY_EVENTS"], {"attempt": 2}
-                )
+            if list(command) == source_command:
+                self._append_outcome_event(environment["FIREFLY_QUALITY_GATE_RETRY_EVENTS"], retry_event)
+            if list(command) == later_command:
+                return StepResponse(returncode=7, stderr="later failure")
 
-        result = self.run_gate(mode="trial", spawn=spawn)
-        report = self.report()
-        step = next(step for step in report["steps"] if step["name"] == shard_name)
+        result = self.run_gate(spawn=spawn)
+
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(step["status"], "failed")
-        self.assertEqual(step["retry_events"], [{"attempt": 2}])
-        self.assertEqual(report["first_failure"]["name"], shard_name)
+        report = self.report()
+        steps = {step["name"]: step for step in report["steps"]}
+        self.assertTrue(steps[source]["parallel_group"])
+        self.assertEqual(steps[source]["status"], "failed")
+        self.assertEqual(steps[source]["retry_events"], [retry_event])
+        self.assertEqual(steps["excel-api-smoke"]["status"], "passed")
+        self.assertEqual(steps["excel-api-smoke"]["retry_events"], [])
+        self.assertEqual(steps[later]["status"], "failed")
+        self.assertEqual(report["retry_events"], [retry_event])
+        self.assertEqual(report["first_failure"]["name"], source)
 
     def test_utf8_step_output_is_captured_without_crashing_the_gate(self):
         expected_output = "quality evidence: \U0001f525"
@@ -1653,20 +1052,20 @@ class GateOutcomeTests(InProcessGateFixture):
         self.assertEqual(contract["unittest"]["skipped"], 1)
         self.assertEqual(report["first_failure"]["name"], "surface-contract")
 
-    def test_browser_tracer_reported_skip_is_failure_instead_of_green(self):
-        tracer_command = STEP_DEFINITIONS["browser-tracer"](sys.executable)
+    def test_explicit_skip_marker_is_failure_instead_of_green(self):
+        surface_command = STEP_DEFINITIONS["surface-contract"](sys.executable)
 
         def spawn(command, _repo_root, _environment):
-            if list(command) == tracer_command:
-                return StepResponse(stdout="SKIPPED: browser unavailable\n")
+            if list(command) == surface_command:
+                return StepResponse(stdout="SKIPPED: fixture prerequisite unavailable\n")
 
-        result = self.run_gate(mode="trial", spawn=spawn)
+        result = self.run_gate(spawn=spawn)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = self.report()
-        tracer = next(step for step in report["steps"] if step["name"] == "browser-tracer")
-        self.assertTrue(tracer["reported_skip"])
-        self.assertEqual(tracer["status"], "failed")
+        contract = next(step for step in report["steps"] if step["name"] == "surface-contract")
+        self.assertTrue(contract["reported_skip"])
+        self.assertEqual(contract["status"], "failed")
 
     def test_failed_non_critical_step_records_s2_finding_without_changing_verdict(self):
         result = self.run_gate(spawn=self._fail_javascript_syntax)
@@ -1683,38 +1082,21 @@ class GateOutcomeTests(InProcessGateFixture):
         self.assertEqual(s2_findings[0]["step"], "javascript-syntax")
         self.assertEqual(s2_findings[0]["frequency"], "FU")
         self.assertEqual(s2_findings[0]["observations"], 1)
-        self.assertFalse(report["s2_accepted"])
 
-    def test_s2_accept_flag_is_recorded_but_never_converts_failure_into_success(self):
-        result = self.run_gate(
-            spawn=self._fail_javascript_syntax, FIREFLY_QUALITY_GATE_ACCEPT_S2="1"
-        )
-
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        report = self.report()
-        self.assertEqual(report["verdict"], "failed")
-        self.assertIs(report["s2_accepted"], True)
-        self.assertEqual(report["first_failure"]["name"], "javascript-syntax")
-        self.assertIn("explicitly accepted", " ".join(report["verdict_reasons"]))
-
-    def test_guard_and_failed_critical_journey_are_classified_s0_and_s1(self):
-        provider_command = STEP_DEFINITIONS["provider-contract"](sys.executable)
+    def test_guard_and_evidence_retry_are_classified_s0_and_s1(self):
+        surface_command = STEP_DEFINITIONS["surface-contract"](sys.executable)
 
         def spawn(command, _repo_root, environment):
-            if list(command) == provider_command:
+            if list(command) == surface_command:
+                guard = _isolated_python_guard(environment)
+                with self.assertRaises(PermissionError) as denied:
+                    guard.socket.create_connection(("provider.invalid", 443), timeout=0.1)
                 self._append_outcome_event(
-                    environment["FIREFLY_QUALITY_GATE_GUARD_EVENTS"],
-                    {
-                        "kind": "network", "target": "provider.invalid",
-                        "pid": 12345, "ppid": os.getpid(), "exe": command[0],
-                    },
+                    environment["FIREFLY_QUALITY_GATE_RETRY_EVENTS"], {"attempt": 2}
                 )
-                return StepResponse(
-                    returncode=1,
-                    stderr="PermissionError: quality gate denied non-localhost network target: provider.invalid\n",
-                )
+                return StepResponse(returncode=1, stderr=str(denied.exception))
 
-        result = self.run_gate("domain", spawn=spawn)
+        result = self.run_gate(spawn=spawn)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = self.report()
@@ -1734,8 +1116,10 @@ class GateOutcomeTests(InProcessGateFixture):
             for finding in report["severity_frequency_findings"]
             if finding["severity"] == "S1"
         )
-        self.assertEqual(s1["source"], "step")
-        self.assertEqual(s1["step"], "provider-contract")
+        self.assertEqual(s1["source"], "retry")
+        self.assertEqual(s1["frequency"], "FU")
+        self.assertEqual(s1["observations"], 1)
+        self.assertIn("retries never convert failures into success", s1["message"])
 
 
 _GUARD_SINK = "FIREFLY_QUALITY_GATE_GUARD_EVENTS"
@@ -1881,8 +1265,6 @@ def _guarded_proxy_request(
 
 
 class GuardRuleTests(InProcessGateFixture):
-    # All old QualityGateTests IDs map to the same method name here, except the
-    # three #499 look-alike IDs mapped to named subTests at their destination.
     @staticmethod
     def _kind_and_target(events):
         return [
@@ -1891,7 +1273,7 @@ class GuardRuleTests(InProcessGateFixture):
         ]
 
     def _run_guard_contract(
-        self, exercise, *, mode="fast", module="tests.test_product_surface_behavior", **environment,
+        self, exercise, *, module="tests.test_product_surface_behavior", **environment,
     ):
         seen = []
 
@@ -1901,7 +1283,7 @@ class GuardRuleTests(InProcessGateFixture):
                 return exercise(step_environment)
             return None
 
-        result = self.run_gate(mode=mode, spawn=spawn, **environment)
+        result = self.run_gate(spawn=spawn, **environment)
         # A missing or redirected contract must not make a green-case test pass.
         self.assertEqual(len(seen), 1, f"Expected one launch of {module}: {seen}")
         return result
@@ -1948,23 +1330,22 @@ class GuardRuleTests(InProcessGateFixture):
             f"非探针 pid 的 hop 被一起免掉了：{blocking}",
         )
 
-    def test_domain_hard_denies_non_loopback_access_from_the_provider_contract(self):
+    def test_fast_hard_denies_non_loopback_access_from_the_surface_contract(self):
         def exercise(environment):
             guard = _isolated_python_guard(environment)
-            with self.assertRaises(PermissionError) as denied:
+            with self.assertRaises(PermissionError):
                 guard.socket.create_connection(("provider.invalid", 443), timeout=0.1)
-            # The old provider contract let the denial escape the test body.
-            return StepResponse(returncode=1, stderr=str(denied.exception))
 
-        result = self._run_guard_contract(
-            exercise, mode="domain", module="tests.test_provider_contract_template",
-        )
+        result = self._run_guard_contract(exercise)
+
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = self.report()
-        self.assertEqual(report["first_failure"]["name"], "provider-contract")
+        self.assertEqual(report["first_failure"]["name"], "surface-contract")
         network_events = [event for event in report["guard_events"] if event["kind"] == "network"]
         self.assertTrue(network_events)
         self.assertEqual(network_events[0]["target"], "provider.invalid")
+        self.assertEqual(network_events[0]["attributed_by"], "process-tree")
+
 
     def test_caught_browser_proxy_attempt_is_reported_and_fails_the_gate(self):
         def exercise(environment):
@@ -2424,10 +1805,8 @@ class GateToolIntegrationTests(GateFixture):
         self.assertNotEqual(red.returncode, 0)
         self.assertIn("TS2322", red.stderr)
 
-    def test_gate_helper_imports_exist_in_both_modes(self):
-        # 门有两个 import 分支：当包导入走 ``from tools.process_tree import``，
-        # 而门在沙箱 workspace 里把自己是当顶层脚本跑，走 ``from process_tree import``。
-        # 只修一个分支时，测试里 ``import tools.quality_gate`` 是绿的，真跑门才 NameError。
+    def test_gate_helper_imports_exist_when_run_as_a_script(self):
+        # In-tree imports can pass even when the fallback for direct CLI execution is broken.
         probe = (
             "import pathlib, sys\n"
             f"sys.path.insert(0, str(pathlib.Path(r'{ROOT}') / 'tools'))\n"
@@ -2487,291 +1866,316 @@ class GateCliIntegrationTests(GateFixture):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertEqual(self.report()["verdict"], "passed")
 
-    def test_release_reports_issue39_audit_fields_and_parallel_evidence(self):
-        (self.fixture_root / "tests" / "test_project_store.py").write_text(
-            "import unittest\nclass ProjectContract(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        (self.fixture_root / "tests" / "conversation_browser.py").write_text(
-            "import socket\n"
-            "server = socket.socket()\n"
-            "server.bind(('127.0.0.1', 0))\n"
-            "server.listen(1)\n"
-            "client = socket.create_connection(('127.0.0.1', server.getsockname()[1]))\n"
-            "connection, _ = server.accept()\n"
-            "client.close()\n"
-            "connection.close()\n"
-            "server.close()\n",
-            encoding="utf-8",
-        )
-        (self.fixture_root / "tests" / "test_conversation_browser_harness.py").write_text(
-            "import unittest\n\n"
-            "class BrowserHarnessContract(unittest.TestCase):\n"
-            "    def test_harness_contract(self):\n"
-            "        self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        self.write_native_browser_fixture()
+    def test_cli_rejects_every_retired_mode_before_creating_evidence(self):
+        for mode in ("domain", "trial", "release"):
+            with self.subTest(mode=mode):
+                result = self.run_gate(mode=mode)
 
-        result = self.run_gate(mode="release")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("invalid choice", result.stderr)
+                self.assertIn(repr(mode), result.stderr)
+                self.assertIn("fast", result.stderr)
+                self.assertFalse(self.evidence_dir.exists())
+
+
+class GatePolicyTests(InProcessGateFixture):
+    def test_fast_report_retains_severity_and_zero_retry_policy(self):
+        result = self.run_gate()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = self.report()
         self.assertEqual(report["verdict"], "passed")
         self.assertIs(report["offline_dry_run"], True)
-        self.assertEqual(
-            report["support_matrix"]["windows"]["chrome"]["stable"]["modes"],
-            ["fast", "domain", "trial", "release"],
-        )
-        self.assertEqual(
-            report["support_matrix"]["windows"]["edge"]["stable"]["modes"],
-            ["release"],
-        )
-        self.assertEqual(report["support_matrix"]["phone"], "out")
-        self.assertEqual(report["support_matrix"]["firefox"], "out")
+        self.assertEqual(report["budget_seconds"], MODE_BUDGETS["fast"])
+        self.assertEqual([step["name"] for step in report["steps"]], list(MODE_STEPS["fast"]))
         self.assertEqual(report["severity_frequency_findings"], [])
         self.assertEqual(sorted(report["severity_policy"]), ["S0", "S1", "S2", "S3"])
-        self.assertFalse(report["s2_accepted"])
         self.assertEqual(report["retry_policy"]["allowed_evidence_retries"], 0)
         self.assertIs(report["retry_policy"]["first_failure_preserved"], True)
         self.assertTrue(report["verdict_reasons"])
-        summary = report["provider_contract_summary"]
-        self.assertIn("fixture_files", summary)
-        self.assertIn("contract_test_modules", summary)
-        edge_step = next(step for step in report["steps"] if step["name"] == "edge-compatibility")
-        self.assertEqual(edge_step["status"], "passed")
-        self.assertIs(edge_step["parallel_group"], True)
-        self.assertEqual(edge_step["browser_evidence"]["status"], "validated")
-        native_step = next(
-            step for step in report["steps"] if step["name"] == "native-browser-evidence"
-        )
-        self.assertIs(native_step["parallel_group"], True)
-        shards = report["unit_contract_inventory"]["shards"]
-        self.assertTrue(shards)
-        for name in sorted(shards):
-            contract_step = next(step for step in report["steps"] if step["name"] == name)
-            self.assertIs(contract_step["parallel_group"], True)
-        self.assertTrue(report["unit_contract_inventory"]["covered_in_mode"])
-        covered_modules = [
-            module
-            for shard_modules in shards.values()
-            for module in shard_modules
+
+
+def write_native_browser_fixture(root: Path, *, variant: str | None = None) -> None:
+    root.mkdir(parents=True)
+    left_click_evidence = selector_owner_click_evidence()
+    right_click_evidence = selector_owner_click_evidence(button="right")
+    double_click = double_click_evidence()
+    viewports = ((1920,1080),(1440,900),(1280,720),(1024,768),(800,600))
+    attempts = []
+    for width, height in viewports:
+        folder = root / f'viewport-{width}x{height}'
+        folder.mkdir()
+        operations = [
+            {'sequence':1,'action':'click','selector':'#showCreate','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#showCreate','observed_target':'button#showCreate','observed_type':'mouseup','focus_after':'button#showCreate','trusted':True,'unobscured':True},
+            {'sequence':2,'action':'click','selector':'#projectName','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'input#projectName','observed_target':'input#projectName','observed_type':'mouseup','focus_after':'input#projectName','trusted':True,'unobscured':True},
+            {'sequence':3,'action':'keyboard','text_length':7,'observed_key':'e','observed_target':'input#projectName','observed_type':'keyup','focus_after':'input#projectName','trusted':True},
+            {'sequence':4,'action':'click','selector':'#createForm button[type="submit"]','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.button.primary','observed_target':'button.button.primary','observed_type':'mouseup','focus_after':'button.button.primary','trusted':True,'unobscured':True},
+            {'sequence':5,'action':'click','selector':'#shell','button':'right','observed_button':2,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'div#shell','observed_target':'div#shell','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':6,'action':'click','selector':'#createMenu [data-create-type="prompt"]','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.create-card','observed_target':'button.create-card','observed_type':'mouseup','focus_after':'button.create-card','trusted':True,'unobscured':True},
+            {'sequence':7,'action':'click','selector':'.prompt-node-text','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'textarea.prompt-node-text','observed_target':'textarea.prompt-node-text','observed_type':'mouseup','focus_after':'textarea.prompt-node-text','trusted':True,'unobscured':True},
+            {'sequence':8,'action':'keyboard','text_length':7,'observed_key':'e','observed_target':'textarea.prompt-node-text','observed_type':'keyup','focus_after':'textarea.prompt-node-text','trusted':True},
+            {'sequence':9,'action':'drag','selector':'.image-node','observed_button':0,'observed_within_selector':True,'start':{'x':10,'y':10},'end':{'x':20,'y':20},'observed_point':{'x':20,'y':20},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':10,'action':'click','selector':'#smartSaveButton','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#smartSaveButton','observed_target':'button#smartSaveButton','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':11,'action':'click','selector':'.smart-back','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.smart-back','observed_target':'button.smart-back','observed_type':'mouseup','focus_after':'button.smart-back','trusted':True,'unobscured':True},
+            {'sequence':12,'action':'click','selector':'#projectGrid .project-card:nth-child(1) .project-open','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'h2','observed_target':'h2','observed_type':'mouseup','focus_after':'button.project-open','trusted':True,'unobscured':True},
+            {'sequence':13,'action':'drag','selector':'.image-node[data-id=generated-node]','observed_button':0,'observed_within_selector':True,'start':{'x':10,'y':10},'end':{'x':20,'y':20},'observed_point':{'x':20,'y':20},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':14,'action':'click','selector':'#smartSaveButton','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#smartSaveButton','observed_target':'button#smartSaveButton','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':15,'action':'click','selector':'.smart-back','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.smart-back','observed_target':'button.smart-back','observed_type':'mouseup','focus_after':'button.smart-back','trusted':True,'unobscured':True},
+            {'sequence':16,'action':'click','selector':'#projectGrid .project-card:nth-child(1) .project-duplicate','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.project-action.project-duplicate','observed_target':'button.project-action.project-duplicate','observed_type':'mouseup','focus_after':'button.project-action.project-duplicate','trusted':True,'unobscured':True},
+            {'sequence':17,'action':'click','selector':'#projectGrid .project-card:nth-child(1) .project-open','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'h2','observed_target':'h2','observed_type':'mouseup','focus_after':'button.project-open','trusted':True,'unobscured':True},
         ]
-        self.assertEqual(
-            sorted(covered_modules),
-            report["unit_contract_inventory"]["modules"],
-        )
+        for item in operations:
+            if item.get("action") == "click":
+                item.update(right_click_evidence if item.get("button") == "right" else left_click_evidence)
+        (folder/'operations.jsonl').write_text(''.join(json.dumps(item)+'\n' for item in operations), encoding='utf-8')
+        organization_payloads = {'landscape.png':b'landscape-source','portrait.png':b'portrait-source','square.png':b'square-source'}
+        organization_files = [{'name':name,'size':len(payload),'sha256':hashlib.sha256(payload).hexdigest()} for name,payload in organization_payloads.items()]
+        organization_operations = [
+            {'sequence':1,'action':'click','selector':'#canvasEmptyImport','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#canvasEmptyImport','observed_target':'button#canvasEmptyImport','observed_type':'mouseup','focus_after':'button#canvasEmptyImport','trusted':True,'unobscured':True},
+            {'sequence':2,'action':'file-upload','selector':'body > input[type="file"]:not(#fileInput)','files':organization_files[:2],'observed_target':'input','focus_after':'input','observed_type':'change','observed_modifiers':[],'trusted':True},
+            {'sequence':3,'action':'drag','selector':'.image-node[data-id=multi-image]','release_selector':'.image-node[data-id=multi-image]','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':20,'y':20},'end':{'x':80,'y':60},'observed_point':{'x':80,'y':60},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':4,'action':'click','selector':'#shell','button':'right','observed_button':2,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'div#shell','observed_target':'div#shell','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':5,'action':'click','selector':'#createMenu [data-create-type="image"]','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.create-card','observed_target':'button.create-card','observed_type':'mouseup','focus_after':'button.create-card','trusted':True,'unobscured':True},
+            {'sequence':6,'action':'double_click','selector':'.image-node[data-id=square-image] .node-drop','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'div.node-drop','observed_target':'div.node-drop','observed_type':'dblclick','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':7,'action':'file-upload','selector':'body > input[type="file"]:not(#fileInput)','files':organization_files[2:],'observed_target':'input','focus_after':'input','observed_type':'change','observed_modifiers':[],'trusted':True},
+            {'sequence':8,'action':'drag','selector':'.image-node[data-id=square-image]','release_selector':'.image-node[data-id=square-image]','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':20,'y':20},'end':{'x':180,'y':100},'observed_point':{'x':180,'y':100},'hit':'div.image-node','observed_target':'div.image-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':9,'action':'drag','selector':'#shell','release_selector':'#shell','modifiers':['Control'],'observed_modifiers':['Control'],'observed_button':0,'observed_within_selector':True,'start':{'x':10,'y':10},'end':{'x':400,'y':300},'observed_point':{'x':400,'y':300},'hit':'div#shell','observed_target':'div#shell','observed_type':'mouseup','focus_after':'div#shell','trusted':True,'unobscured':True},
+            {'sequence':10,'action':'keyboard','key':'g','modifiers':['Control'],'observed_modifiers':['Control'],'observed_key':'g','observed_target':'div#shell','observed_type':'keyup','focus_after':'div#shell','trusted':True},
+            {'sequence':11,'action':'click','selector':'.image-node.smart-group-node[data-id=group-image]','observed_button':0,'point':{'x':300,'y':160},'observed_point':{'x':300,'y':160},'hit':'div.smart-group-node','observed_target':'div.smart-group-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':12,'action':'drag','selector':'.image-node.smart-group-node[data-id=group-image]','release_selector':'.image-node.smart-group-node[data-id=group-image]','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':300,'y':160},'end':{'x':300,'y':60},'observed_point':{'x':300,'y':60},'hit':'div.smart-group-node','observed_target':'div.smart-group-node','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':13,'action':'drag','selector':'.image-node.smart-group-node[data-id=group-image] .node-resize-handle','release_selector':'#shell','modifiers':[],'observed_modifiers':[],'observed_button':0,'observed_within_selector':True,'start':{'x':300,'y':200},'end':{'x':380,'y':260},'observed_point':{'x':380,'y':260},'hit':'div.node-resize-handle','observed_target':'div#shell','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':14,'action':'keyboard','key':'g','modifiers':['Control','Shift'],'observed_modifiers':['Control','Shift'],'observed_key':'g','observed_target':'body','observed_type':'keyup','focus_after':'body','trusted':True},
+            {'sequence':15,'action':'keyboard','key':'Escape','modifiers':[],'observed_modifiers':[],'observed_key':'Escape','observed_target':'body','observed_type':'keyup','focus_after':'body','trusted':True},
+            {'sequence':16,'action':'click','selector':'#smartSaveButton','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button#smartSaveButton','observed_target':'button#smartSaveButton','observed_type':'mouseup','focus_after':'body','trusted':True,'unobscured':True},
+            {'sequence':17,'action':'click','selector':'.smart-back','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.smart-back','observed_target':'button.smart-back','observed_type':'mouseup','focus_after':'button.smart-back','trusted':True,'unobscured':True},
+            {'sequence':18,'action':'click','selector':'.project-open','observed_button':0,'point':{'x':10,'y':10},'observed_point':{'x':10,'y':10},'hit':'button.project-open','observed_target':'button.project-open','observed_type':'mouseup','focus_after':'button.project-open','trusted':True,'unobscured':True},
+        ]
+        for item in organization_operations:
+            if item.get("action") == "click":
+                item.update(right_click_evidence if item.get("button") == "right" else left_click_evidence)
+            elif item.get("action") == "double_click":
+                item.update(double_click)
+        (folder/'organization-operations.jsonl').write_text(''.join(json.dumps(item)+'\n' for item in organization_operations), encoding='utf-8')
+        (folder/'console-errors.json').write_text('[]\n', encoding='utf-8')
+        (folder/'requests.json').write_text('[]\n', encoding='utf-8')
+        image = Image.new('RGB', (width, height), (15, 23, 42))
+        ImageDraw.Draw(image).rectangle((10, 10, 100, 100), fill=(37, 99, 235))
+        image.save(folder/'01-loaded.png', format='PNG', compress_level=1)
+        screenshot = (folder/'01-loaded.png').read_bytes()
+        for name in ('02-restored.png','03-organized.png','04-ungrouped.png'):
+            (folder/name).write_bytes(screenshot)
+        prefix = f'viewport-{width}x{height}'
+        asset_payloads = {'asset-generated':b'generated-fixture','asset-referenced':b'referenced-fixture','asset-unreferenced':b'unreferenced-fixture'}
+        media_items = {asset_id:{'asset_id':asset_id,'filename':asset_id+'.png','sha256':hashlib.sha256(payload).hexdigest(),'size':len(payload)} for asset_id,payload in asset_payloads.items()}
+        canvas = {'id':'project-fixture','project_id':'project-fixture','revision':1,'nodes':[{'id':'node-fixture'},{'id':'asset-node'},{'id':'generated-node'}],'connections':[{'from':'node-fixture','to':'generated-node'}]}
+        history = {'records':[{'id':'history-fixture','output_asset_id':'asset-generated'}]}
+        package_files = {'project.json':json.dumps({'id':'project-fixture'}).encode(),'canvas.json':json.dumps(canvas).encode(),'history.json':json.dumps(history).encode(),'media/index.json':json.dumps({'items':media_items}).encode(),**{'media/'+asset_id+'.png':payload for asset_id,payload in asset_payloads.items()}}
+        package_manifest = {'format':'firefly-package-v1','project_id':'project-fixture','files':[{'path':path,'size':len(payload),'sha256':hashlib.sha256(payload).hexdigest()} for path,payload in sorted(package_files.items())]}
+        package_path = folder/'project-roundtrip.fly'
+        with zipfile.ZipFile(package_path,'w',zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('manifest.json',json.dumps(package_manifest))
+            for path,payload in package_files.items():
+                archive.writestr(path,payload)
+        project_roundtrip = {'status':'passed','project_id':'project-fixture','canvas_id':'project-fixture','reopened_project_id':'project-fixture','node_id':'node-fixture','node_count':3,'position_before':{'x':120,'y':140},'position_after':{'x':220,'y':240},'revision_after_save':2,'revision_after_reopen':2,'save_status':'saved','browser_augmented_save':True,'generated_position_before':{'x':360,'y':180},'generated_position_after':{'x':391,'y':199},'connection_count':1,'media_asset_ids':['asset-generated','asset-referenced','asset-unreferenced'],'referenced_asset_id':'asset-referenced','generated_asset_id':'asset-generated','unreferenced_asset_id':'asset-unreferenced','history_output_asset_id':'asset-generated','duplicate_via_native_ui':True,'duplicate_project_id':'duplicate-fixture','duplicate_canvas_id':'duplicate-fixture','duplicate_node_count':3,'duplicate_connection_count':1,'duplicate_media_asset_ids':['asset-generated','asset-referenced','asset-unreferenced'],'duplicate_provenance_preserved':True,'duplicate_paths_independent':True,'export_project_id':'project-fixture','export_media_asset_ids':['asset-generated','asset-referenced','asset-unreferenced'],'export_package':prefix+'/project-roundtrip.fly','export_manifest_verified':True,'export_media_bytes_preserved':True,'export_history_preserved':True,'trashed_project_id':'duplicate-fixture','restored_project_id':'duplicate-fixture','source_project_preserved':True,'restored_duplicate_preserved':True,'reopened_canvas_preserved':True,'reopened_history_preserved':True,'reopened_media_preserved':True}
+        organization_assets = [{'asset_id':'asset-landscape','name':'landscape.png','size':len(organization_payloads['landscape.png']),'sha256':hashlib.sha256(organization_payloads['landscape.png']).hexdigest(),'source_width':600,'source_height':400},{'asset_id':'asset-portrait','name':'portrait.png','size':len(organization_payloads['portrait.png']),'sha256':hashlib.sha256(organization_payloads['portrait.png']).hexdigest(),'source_width':400,'source_height':600},{'asset_id':'asset-square','name':'square.png','size':len(organization_payloads['square.png']),'sha256':hashlib.sha256(organization_payloads['square.png']).hexdigest(),'source_width':512,'source_height':512}]
+        organization_hashes = {item['asset_id']:item['sha256'] for item in organization_assets}
+        image_organization = {'status':'passed','project_id':'organization-fixture','reopened_project_id':'organization-fixture','operations':prefix+'/organization-operations.jsonl','assets':organization_assets,'media_before':dict(organization_hashes),'media_after':dict(organization_hashes),'reopened_media_hashes':dict(organization_hashes),'ordinary_ratios':[{'asset_id':'asset-landscape','display_ratio':1.5},{'asset_id':'asset-portrait','display_ratio':0.6666667}],'group_id':'group-fixture','group_ratios':[{'asset_id':'asset-landscape','display_ratio':1.5},{'asset_id':'asset-portrait','display_ratio':0.6666667},{'asset_id':'asset-square','display_ratio':1.0}],'ungroup_ratios':[{'asset_id':'asset-landscape','display_ratio':1.5},{'asset_id':'asset-portrait','display_ratio':0.6666667},{'asset_id':'asset-square','display_ratio':1.0}],'group_size_before':{'width':500,'height':320},'group_size_after':{'width':620,'height':410},'ungrouped':[{'asset_id':'asset-landscape','display_ratio':1.5,'rect':{'x':100,'y':120,'width':300,'height':200},'clipped':False},{'asset_id':'asset-portrait','display_ratio':0.6666667,'rect':{'x':424,'y':120,'width':160,'height':240},'clipped':False},{'asset_id':'asset-square','display_ratio':1.0,'rect':{'x':608,'y':120,'width':220,'height':220},'clipped':False}],'controls_reachable':True,'page_horizontal_overflow':False,'reopened_preserved':True,'organized_screenshot':prefix+'/03-organized.png','ungrouped_screenshot':prefix+'/04-ungrouped.png'}
+        attempts.append({'viewport':[width,height],'observed':{'width':width,'height':height,'dpr':1,'color_scheme':'light','theme':'light','fonts':{'Inter':True,'JetBrains Mono':True,'Space Grotesk':True}},'status':'passed','operations':prefix+'/operations.jsonl','console_errors':prefix+'/console-errors.json','unexpected_console_errors':0,'requests':prefix+'/requests.json','screenshots':[prefix+'/01-loaded.png',prefix+'/02-restored.png',prefix+'/03-organized.png',prefix+'/04-ungrouped.png'],'project_roundtrip':project_roundtrip,'image_organization':image_organization})
+    manifest = {'schema_version':1,'journey':'core-canvas','status':'passed','environment':{'os':'Windows','browser':{'name':'Google Chrome','channel':'stable','version':'Chrome/fixture'},'dpr':1,'color_scheme':'light','fonts':['Inter','JetBrains Mono','Space Grotesk']},'attempts':attempts,'first_failure':None}
+
+    if variant == "untrusted":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[0]['trusted'] = False
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "outside-root":
+        manifest['attempts'][0]['screenshots'][0] = '../escaped.png'
+    elif variant == "bad-theme":
+        manifest['attempts'][0]['observed']['theme'] = 'dark'
+    elif variant == "missing-hit":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[0].pop('hit')
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "wrong-focus":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[0]['focus_after'] = 'body'
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "wrong-context-button":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[4]['observed_button'] = 0
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "missing-semantic-click":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[0]['observed_type'] = 'mouseup'
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "drag-outside-selector":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[12]['observed_within_selector'] = False
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "drag-child-to-parent":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[12]['hit'] = 'img.node-img'
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "truncated-png":
+        (root/'viewport-1920x1080'/'01-loaded.png').write_bytes(b'\x89PNG\r\n\x1a\nfixture')
+    elif variant == "blank-png":
+        Image.new('RGB', (1920, 1080), (15, 23, 42)).save(root/'viewport-1920x1080'/'01-loaded.png', format='PNG')
+    elif variant == "missing-roundtrip":
+        manifest['attempts'][0].pop('project_roundtrip')
+    elif variant == "incomplete-project-scope":
+        manifest['attempts'][0]['project_roundtrip'].pop('duplicate_project_id')
+    elif variant == "missing-native-duplicate":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [item for item in (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()) if '.project-duplicate' not in str(item.get('selector') or '')]
+        for sequence,item in enumerate(items,start=1):
+            item['sequence'] = sequence
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "missing-augmented-save":
+        path = root/'viewport-1920x1080'/'operations.jsonl'
+        items = [item for item in (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()) if item.get('sequence') != 14]
+        for sequence,item in enumerate(items,start=1):
+            item['sequence'] = sequence
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "tampered-export-media":
+        path = root/'viewport-1920x1080'/'project-roundtrip.fly'
+        replacement = path.with_suffix('.tampered')
+        with zipfile.ZipFile(path,'r') as source, zipfile.ZipFile(replacement,'w',zipfile.ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                target.writestr(name,b'tampered' if name == 'media/asset-generated.png' else source.read(name))
+        replacement.replace(path)
+    elif variant == "missing-image-organization":
+        manifest['attempts'][0].pop('image_organization')
+    elif variant == "tampered-image-media":
+        manifest['attempts'][0]['image_organization']['media_after']['asset-landscape'] = '0' * 64
+    elif variant == "missing-native-group":
+        path = root/'viewport-1920x1080'/'organization-operations.jsonl'
+        items = [item for item in (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()) if not (item.get('action') == 'keyboard' and item.get('key') == 'g' and item.get('modifiers') == ['Control'])]
+        for sequence,item in enumerate(items,start=1):
+            item['sequence'] = sequence
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "wrong-upload-focus":
+        path = root/'viewport-1920x1080'/'organization-operations.jsonl'
+        items = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        items[1]['focus_after'] = 'body'
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items), encoding='utf-8')
+    elif variant == "missing-group-ratio":
+        manifest['attempts'][0]['image_organization']['group_ratios'].pop()
+    elif variant == "duplicate-ungroup-ratio":
+        manifest['attempts'][0]['image_organization']['ungroup_ratios'][2] = dict(manifest['attempts'][0]['image_organization']['ungroup_ratios'][0])
+    elif variant == "tampered-reopened-hash":
+        manifest['attempts'][0]['image_organization']['reopened_media_hashes']['asset-landscape'] = '0' * 64
+    elif variant is not None:
+        raise ValueError(f"unknown native browser fixture variant: {variant}")
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-class GateEvidenceIntegrationTests(GateFixture):
-    def test_domain_validates_and_reports_native_browser_artifacts(self):
-        (self.fixture_root / "tests" / "test_project_store.py").write_text(
-            "import unittest\nclass ProjectContract(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        self.write_native_browser_fixture()
+class GenerationLifecycleEvidenceTests(GateTempPaths):
+    def test_validates_generation_lifecycle_evidence(self):
+        build_generation_lifecycle_fixture(self.evidence_dir)
 
-        result = self.run_gate("domain")
+        evidence = validate_generation_lifecycle_artifacts(self.evidence_dir)
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        report = self.report()
-        browser_step = next(step for step in report["steps"] if step["name"] == "native-browser-evidence")
-        self.assertEqual(browser_step["status"], "passed")
-        evidence = browser_step["browser_evidence"]
+        self.assertEqual(evidence["status"], "validated")
+        self.assertEqual(evidence["viewport_count"], 5)
+
+    def test_rejects_invalid_generation_lifecycle_evidence(self):
+        cases = {
+            "bad-retention": "lifecycle retention or identity",
+            "bad-hash": "lifecycle retention or identity",
+            "bad-output-identity": "lifecycle retention or identity",
+            "short-phase-chain": "lifecycle retention or identity",
+            "missing-dialog": "native lifecycle operation",
+            "missing-cancel": "lifecycle retention or identity",
+            "duplicate-record-request": "lifecycle API request evidence",
+            "destructive-api": "lifecycle API request evidence",
+        }
+        for variant, message in cases.items():
+            with self.subTest(variant=variant):
+                root = self.evidence_dir / variant
+                build_generation_lifecycle_fixture(root, variant)
+                with self.assertRaisesRegex(ValueError, message):
+                    validate_generation_lifecycle_artifacts(root)
+
+
+class NativeBrowserEvidenceTests(GateTempPaths):
+    def test_validates_native_browser_artifacts(self):
+        write_native_browser_fixture(self.evidence_dir)
+
+        evidence = validate_native_browser_artifacts(self.evidence_dir)
+
         self.assertEqual(evidence["status"], "validated")
         self.assertEqual(evidence["viewport_count"], 5)
         self.assertTrue(Path(evidence["manifest"]).is_file())
-        self.assertTrue(Path(evidence["root"]).is_relative_to(self.evidence_dir.resolve()))
-        lifecycle_step = next(
-            step for step in report["steps"] if step["name"] == "generation-lifecycle-evidence"
-        )
-        self.assertEqual(lifecycle_step["status"], "passed")
-        self.assertEqual(lifecycle_step["browser_evidence"]["viewport_count"], 5)
+        self.assertEqual(Path(evidence["root"]), self.evidence_dir.resolve())
 
-    def test_domain_fails_closed_when_native_browser_manifest_is_incomplete(self):
-        (self.fixture_root / "tests" / "test_project_store.py").write_text(
-            "import unittest\nclass ProjectContract(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        self.write_native_browser_fixture(complete=False)
+    def test_rejects_incomplete_native_browser_manifest(self):
+        self.evidence_dir.mkdir()
+        manifest = {"schema_version": 1, "journey": "core-canvas", "status": "passed"}
+        (self.evidence_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-        result = self.run_gate("domain")
+        with self.assertRaisesRegex(ValueError, "manifest environment is missing"):
+            validate_native_browser_artifacts(self.evidence_dir)
 
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        report = self.report()
-        self.assertEqual(report["first_failure"]["name"], "native-browser-evidence")
-        self.assertIn("native browser evidence invalid", report["first_failure"]["stderr_tail"])
+    def assert_invalid_native_fixture(self, variant, message):
+        write_native_browser_fixture(self.evidence_dir, variant=variant)
+        with self.assertRaisesRegex(ValueError, message):
+            validate_native_browser_artifacts(self.evidence_dir)
 
+    def test_rejects_native_evidence_without_project_roundtrip(self):
+        self.assert_invalid_native_fixture("missing-roundtrip", "project roundtrip")
 
-class GateEvidenceTests(InProcessGateFixture):
-    def setUp(self):
-        GateTempPaths.setUp(self)
-        (self.fixture_root / "tests").mkdir(parents=True)
+    def test_rejects_project_roundtrip_without_full_project_scope(self):
+        self.assert_invalid_native_fixture("incomplete-project-scope", "project roundtrip")
 
-    def evaluate_evidence(self, name="native-browser-evidence"):
-        spec = browser_step_spec(name, sys.executable, self.evidence_dir)
-        self.write_browser_artifacts(spec[0])
-        step = {"name": name, "status": "passed", "exit_code": 0, "stderr_tail": ""}
-        quality_gate._finalize_step(step, spec, [], [], [], [])
-        code, first_failure = quality_gate.final_failure_verdict(
-            [step], step_exit_code(step), [], [], changed_during_run=False,
-            mode="domain", run_budget=quality_gate.MODE_BUDGETS["domain"],
-        )
-        return code, step, first_failure
+    def test_rejects_project_roundtrip_without_native_duplicate_operation(self):
+        self.assert_invalid_native_fixture("missing-native-duplicate", "native project journey")
 
-    def test_domain_rejects_invalid_generation_lifecycle_evidence(self):
-        for variant in (
-            "bad-retention",
-            "bad-hash",
-            "bad-output-identity",
-            "short-phase-chain",
-            "missing-dialog",
-            "missing-cancel",
-            "duplicate-record-request",
-            "destructive-api",
-        ):
-            with self.subTest(variant=variant):
-                self.evidence_dir = Path(self.temp_dir.name) / f"evidence-{variant}"
-                write_generation_lifecycle_runner(self.fixture_root, variant=variant)
-                code, step, first_failure = self.evaluate_evidence("generation-lifecycle-evidence")
-                self.assertEqual(code, 1, step["stderr_tail"])
-                self.assertEqual(first_failure["name"], "generation-lifecycle-evidence")
-                self.assertEqual(step["status"], "failed")
+    def test_rejects_project_roundtrip_without_augmented_browser_save(self):
+        self.assert_invalid_native_fixture("missing-augmented-save", "native project journey")
 
-    def test_domain_rejects_native_evidence_without_project_roundtrip(self):
-        self.write_native_browser_fixture(variant="missing-roundtrip")
+    def test_rejects_context_menu_evidence_from_the_wrong_mouse_button(self):
+        self.assert_invalid_native_fixture("wrong-context-button", "mouse button")
 
-        code, browser_step, _ = self.evaluate_evidence()
+    def test_rejects_click_evidence_without_a_browser_semantic_event(self):
+        self.assert_invalid_native_fixture("missing-semantic-click", "click evidence")
 
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("project roundtrip", browser_step["stderr_tail"])
+    def test_rejects_drag_evidence_released_outside_the_selected_element(self):
+        self.assert_invalid_native_fixture("drag-outside-selector", "selected element")
 
-    def test_domain_rejects_project_roundtrip_without_full_project_scope(self):
-        self.write_native_browser_fixture(variant="incomplete-project-scope")
+    def test_accepts_drag_evidence_from_a_child_to_its_selected_parent(self):
+        write_native_browser_fixture(self.evidence_dir, variant="drag-child-to-parent")
 
-        code, browser_step, _ = self.evaluate_evidence()
+        self.assertEqual(validate_native_browser_artifacts(self.evidence_dir)["status"], "validated")
 
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("project roundtrip", browser_step["stderr_tail"])
+    def test_rejects_project_roundtrip_with_tampered_export_media(self):
+        self.assert_invalid_native_fixture("tampered-export-media", "export package")
 
-    def test_domain_rejects_project_roundtrip_without_native_duplicate_operation(self):
-        self.write_native_browser_fixture(variant="missing-native-duplicate")
+    def test_rejects_native_evidence_without_image_organization(self):
+        self.assert_invalid_native_fixture("missing-image-organization", "image organization")
 
-        code, browser_step, _ = self.evaluate_evidence()
+    def test_rejects_image_organization_with_changed_original_media(self):
+        self.assert_invalid_native_fixture("tampered-image-media", "original media")
 
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("native project journey", browser_step["stderr_tail"])
+    def test_rejects_image_organization_without_native_group_shortcut(self):
+        self.assert_invalid_native_fixture("missing-native-group", "native image organization")
 
-    def test_domain_rejects_project_roundtrip_without_augmented_browser_save(self):
-        self.write_native_browser_fixture(variant="missing-augmented-save")
+    def test_rejects_image_upload_without_focus_on_the_file_input(self):
+        self.assert_invalid_native_fixture("wrong-upload-focus", "upload focus")
 
-        code, browser_step, _ = self.evaluate_evidence()
+    def test_rejects_image_organization_with_a_missing_group_ratio(self):
+        self.assert_invalid_native_fixture("missing-group-ratio", "group ratios")
 
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("native project journey", browser_step["stderr_tail"])
+    def test_rejects_image_organization_with_a_duplicate_ungroup_ratio(self):
+        self.assert_invalid_native_fixture("duplicate-ungroup-ratio", "ungroup ratio identities")
 
-    def test_domain_rejects_context_menu_evidence_from_the_wrong_mouse_button(self):
-        self.write_native_browser_fixture(variant="wrong-context-button")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("mouse button", browser_step["stderr_tail"])
-
-    def test_domain_rejects_click_evidence_without_a_browser_semantic_event(self):
-        self.write_native_browser_fixture(variant="missing-semantic-click")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("click evidence", browser_step["stderr_tail"])
-
-    def test_domain_rejects_drag_evidence_released_outside_the_selected_element(self):
-        self.write_native_browser_fixture(variant="drag-outside-selector")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("selected element", browser_step["stderr_tail"])
-
-    def test_domain_accepts_drag_evidence_from_a_child_to_its_selected_parent(self):
-        self.write_native_browser_fixture(variant="drag-child-to-parent")
-
-        code, step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 0, step["stderr_tail"])
-
-    def test_domain_rejects_project_roundtrip_with_tampered_export_media(self):
-        self.write_native_browser_fixture(variant="tampered-export-media")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertEqual(browser_step["status"], "failed")
-        self.assertIn("export package", browser_step["stderr_tail"])
-
-    def test_domain_rejects_native_evidence_without_image_organization(self):
-        self.write_native_browser_fixture(variant="missing-image-organization")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertIn("image organization", browser_step["stderr_tail"])
-
-    def test_domain_rejects_image_organization_with_changed_original_media(self):
-        self.write_native_browser_fixture(variant="tampered-image-media")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertIn("original media", browser_step["stderr_tail"])
-
-    def test_domain_rejects_image_organization_without_native_group_shortcut(self):
-        self.write_native_browser_fixture(variant="missing-native-group")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertIn("native image organization", browser_step["stderr_tail"])
-
-    def test_domain_rejects_image_upload_without_focus_on_the_file_input(self):
-        self.write_native_browser_fixture(variant="wrong-upload-focus")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertIn("upload focus", browser_step["stderr_tail"])
-
-    def test_domain_rejects_image_organization_with_a_missing_group_ratio(self):
-        self.write_native_browser_fixture(variant="missing-group-ratio")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertIn("group ratios", browser_step["stderr_tail"])
-
-    def test_domain_rejects_image_organization_with_a_duplicate_ungroup_ratio(self):
-        self.write_native_browser_fixture(variant="duplicate-ungroup-ratio")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertIn("ungroup ratio identities", browser_step["stderr_tail"])
-
-    def test_domain_rejects_image_organization_with_a_tampered_reopened_hash(self):
-        self.write_native_browser_fixture(variant="tampered-reopened-hash")
-
-        code, browser_step, _ = self.evaluate_evidence()
-
-        self.assertEqual(code, 1, browser_step["stderr_tail"])
-        self.assertIn("reopened media hashes", browser_step["stderr_tail"])
+    def test_rejects_image_organization_with_a_tampered_reopened_hash(self):
+        self.assert_invalid_native_fixture("tampered-reopened-hash", "reopened media hashes")
 
     def test_failed_native_browser_evidence_validates_diagnostic_paths(self):
         root = Path(self.temp_dir.name) / "failed-browser"
@@ -2809,8 +2213,8 @@ class GateEvidenceTests(InProcessGateFixture):
         self.assertEqual(invalid["status"], "invalid")
         self.assertIn("outside", invalid["artifact_error"])
 
-    def test_domain_rejects_untrusted_or_out_of_root_native_browser_evidence(self):
-        variants = (
+    def test_rejects_untrusted_or_out_of_root_native_browser_evidence(self):
+        cases = (
             "untrusted",
             "outside-root",
             "bad-theme",
@@ -2819,15 +2223,12 @@ class GateEvidenceTests(InProcessGateFixture):
             "truncated-png",
             "blank-png",
         )
-        for name in variants:
-            with self.subTest(name=name):
-                self.evidence_dir = Path(self.temp_dir.name) / f"evidence-{name}"
-                self.write_native_browser_fixture(variant=name)
-
-                code, step, first_failure = self.evaluate_evidence()
-
-                self.assertEqual(code, 1, step["stderr_tail"])
-                self.assertEqual(first_failure["name"], "native-browser-evidence")
+        for variant in cases:
+            with self.subTest(variant=variant):
+                root = self.evidence_dir / variant
+                write_native_browser_fixture(root, variant=variant)
+                with self.assertRaises(ValueError):
+                    validate_native_browser_artifacts(root)
 
 
 class GatePythonGuardIntegrationTests(GateFixture):
@@ -3179,9 +2580,7 @@ class GateProcessRuleTests(GateTempPaths):
         self.assertFalse(guard_events.exists())
 
     def test_node_children_get_the_same_long_shutdown_grace(self):
-        # #226：node.exe 的退出尾巴（V8 卸载、stdout 冲刷）在并行负载下会超过 1s。
-        # 1s 窗口内没退完就被判 S0 subprocess-leak，守卫还会 taskkill 一个正在
-        # 正常退出的测试子进程，而红会落到当时正在跑的无关 shard 上。
+        # Node's normal V8 and stdout shutdown can exceed the one-second grace period (#226).
         guard_events = self.evidence_dir / "guard-events.jsonl"
         guard_events.parent.mkdir(parents=True, exist_ok=True)
         with mock.patch("tools.quality_gate.wait_for_process_exit", return_value=True) as wait:
@@ -3397,10 +2796,7 @@ class GateProcessIntegrationTests(GateFixture):
         self.assertEqual(report["budget_seconds"], 30)
         self.assertEqual(report["effective_budget_seconds"], 1)
         self.assertEqual(report["first_failure"]["status"], "timed-out")
-        # 判据是「门在 1 秒预算处杀掉子进程」而不是「放它跑完 5 秒 sleep」。
-        # 原先写死 <3 秒：trial/release 把步骤跑成有界并行组（tools/quality_gate.py:493、
-        # :3275），fixture 子门要跟同组其他步骤抢 CPU，实测一次 3.015 秒就红了。
-        # 所以阈值绑到夹具自身的 5 秒 sleep：跑完必然 >=5 秒，提前杀掉则远小于它。
+        # A completed five-second sleep would mean the gate did not enforce its budget.
         self.assertLess(report["duration_seconds"], 5)
         # #361：报告要说清楚本轮子进程到底挂进作业了没有。挂不上不是错（受限环境），
         # 但不能闭着不说——那样只有主动杀树在兜底，没人知道。
@@ -3507,7 +2903,7 @@ class GuardAttributionConsistencyTests(unittest.TestCase):
                 "guard_events": [{"kind": "network", "target": "203.0.113.1", "pid": 11}],
             },
             {
-                "name": "project-contract",
+                "name": "excel-api-smoke",
                 "status": "passed",
                 "guard_events": [{"kind": "network", "target": "203.0.113.1", "pid": 22}],
             },
@@ -3516,7 +2912,7 @@ class GuardAttributionConsistencyTests(unittest.TestCase):
         findings = [finding for finding in build_severity_findings(steps, merged, []) if finding["severity"] == "S0"]
         self.assertEqual(
             sorted(finding.get("step") for finding in findings),
-            ["project-contract", "surface-contract"],
+            ["excel-api-smoke", "surface-contract"],
             f'两条同名目标的违规没能各自归到自己的 step：{findings}',
         )
 
@@ -3531,9 +2927,6 @@ class ProcessLifecycleHooksTests(unittest.TestCase):
         self.assertTrue(EXIT_HOOKS_INSTALLED, "进模块就要把 atexit / 信号钩子装好")
 
     def test_terminate_active_step_processes_kills_whole_tree(self):
-        if os.environ.get("FIREFLY_QUALITY_GATE_SELF_TEST") == "1":
-            self.skipTest("门自测沙箱里守卫会 deny 无关子进程（sitecustomize 的 Popen 包装），"
-                          "这条要验真实现场，只能在门外跑")
         with tempfile.TemporaryDirectory(prefix="firefly-lifecycle-hook-") as temporary:
             child = Path(temporary) / "child.py"
             child.write_text("import time\nwhile True:\n    time.sleep(0.2)\n", encoding="utf-8")

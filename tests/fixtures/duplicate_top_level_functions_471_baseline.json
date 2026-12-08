@@ -1666,7 +1666,7 @@
     },
     "main": {
       "category": "逻辑已经分叉",
-      "basis": "存在 88 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 87 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": ".qa/351-gate-limit-probe.py",
@@ -2081,12 +2081,7 @@
         {
           "module": "tools/quality_gate.py",
           "ordinal": 1,
-          "ast_sha256": "a2b0e5bb900f93dcc68754fbc987ccee658e8d6ef2dbd6050ef97ee2b8d56115"
-        },
-        {
-          "module": "tools/quality_gate_profile.py",
-          "ordinal": 1,
-          "ast_sha256": "da4d0ab25a0c7677871870d6acd6444b0c120954a42f7a855769cd581420848f"
+          "ast_sha256": "9b78533f1e900d973910a8f53c1f0a9b0e58ab413e7b15bb6ee1041e98317d0e"
         },
         {
           "module": "tools/run_agent_eval.py",
@@ -2128,22 +2123,6 @@
           "module": "tests/test_agent_generation_settings_396.py",
           "ordinal": 1,
           "ast_sha256": "7cf657c0468879300b27e8ce5f266b7fe85c0da4b34f8b871a7106cd9a110412"
-        }
-      ]
-    },
-    "measure": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "tests/eval/trajectory/metrics.py",
-          "ordinal": 1,
-          "ast_sha256": "f490ec24818869a25cdc526b56c3d1b43283aac8d0984d2d92296a848b82edcf"
-        },
-        {
-          "module": "tools/quality_gate_profile.py",
-          "ordinal": 1,
-          "ast_sha256": "967fdc7b4b84b4547a61e8da3b1d2e994aac10f970e185cfe76600ee0b74fe74"
         }
       ]
     },

@@ -10,7 +10,6 @@ import datetime as dt
 import hashlib
 import http.server
 import json
-import math
 import os
 import re
 import shlex
@@ -23,7 +22,6 @@ import tempfile
 import textwrap
 import threading
 import time
-from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -37,29 +35,6 @@ if __package__:
         remove_execution_workspace,
         select_reapable_orphans,
     )
-    from tools.composer_flow_evidence import (
-        failed_composer_flow_evidence,
-        validate_composer_flow_artifacts,
-    )
-    from tools.edge_compatibility_evidence import (
-        failed_edge_compatibility_evidence,
-        validate_edge_compatibility_artifacts,
-    )
-    from tools.generation_lifecycle_evidence import (
-        failed_generation_lifecycle_evidence,
-        validate_generation_lifecycle_artifacts,
-    )
-    from tools.native_browser_evidence import (
-        NATIVE_BROWSER_VIEWPORTS,
-        expected_native_focus,
-        failed_native_browser_evidence,
-        native_evidence_path_is_within,
-        validate_native_browser_artifacts,
-    )
-    from tools.project_linked_generation_evidence import (
-        failed_project_linked_generation_evidence,
-        validate_project_linked_generation_artifacts,
-    )
 else:
     from process_tree import (
         ProcessJob,
@@ -69,318 +44,15 @@ else:
         remove_execution_workspace,
         select_reapable_orphans,
     )
-    from composer_flow_evidence import (
-        failed_composer_flow_evidence,
-        validate_composer_flow_artifacts,
-    )
-    from edge_compatibility_evidence import (
-        failed_edge_compatibility_evidence,
-        validate_edge_compatibility_artifacts,
-    )
-    from generation_lifecycle_evidence import (
-        failed_generation_lifecycle_evidence,
-        validate_generation_lifecycle_artifacts,
-    )
-    from native_browser_evidence import (
-        NATIVE_BROWSER_VIEWPORTS,
-        expected_native_focus,
-        failed_native_browser_evidence,
-        native_evidence_path_is_within,
-        validate_native_browser_artifacts,
-    )
-    from project_linked_generation_evidence import (
-        failed_project_linked_generation_evidence,
-        validate_project_linked_generation_artifacts,
-    )
 
 
-# Declared budgets from MISSION.md and issue #21: 30s / 2min / 5min / 15min.
-MODE_BUDGETS = {
-    "fast": 30,
-    "domain": 180,  # Increased from 120s to 180s to accommodate slower test environments
-    "trial": 300,
-    "release": 900,
-}
-
-# #204：unit/contract 步骤槽位。MODE_STEPS 保留槽位名，运行前由
-# expand_unit_contract_steps() 把每个槽位展开成具体分片步骤。
-# 旧切法形同虚设：quality-gate 片只装 tests.test_quality_gate（1 个模块），
-# browser 片只装 1 个模块，1150+ 个测试全挤在 remainder 一片，单片耗时爬到
-# 预算边缘后整个 trial 撞墙钟。现在：remainder 按实测耗时 LPT 贪心装箱均衡
-# 切多片，tests.test_quality_gate（元测试，反复把 gate 当子进程跑，很贵）
-# 按方法切分（文件里只有 1 个 class，按 class 切不动）。
-UNIT_CONTRACT_STEP_NAMES = (
-    "unit-contract-quality-gate",
-    "unit-contract-remainder",
-    "unit-contract-browser",
-)
-UNIT_CONTRACT_PARALLEL_STEP_NAMES = UNIT_CONTRACT_STEP_NAMES
-UNIT_CONTRACT_QUALITY_GATE_MODULE = "tests.test_quality_gate"
-UNIT_CONTRACT_BROWSER_MODULE = "tests.test_generation_log_reuse_ui"
-UNIT_CONTRACT_PROFILE_FILENAME = "quality_gate_shard_durations.json"
-# 未实测的新模块/新方法的耗时估计。估计偏低会由守卫测试兜底
-# （单片实测耗时不得超过 trial 预算的 UNIT_CONTRACT_SHARD_BUDGET_RATIO）。
-UNIT_CONTRACT_UNKNOWN_TARGET_SECONDS = 5.0
-# 装箱后单片的目标上限（秒）：留出远大于守卫比例的余量。
-UNIT_CONTRACT_TARGET_SHARD_SECONDS = 45.0
-# 每组分片数上限，防止大量小测试把分片数量撑爆。
-# 2026-10-28 上调 12→24：模块数 191 后 LPT 被旧上限压成 12 片（每片估 70-80s），
-# 并行组内争抢再膨胀，实测 remainder-1 达 194.7s 超守卫上限 180s（60%×300s）
-# ——trial 连败 20261028-132753/141026 实证。目标 45s 只在片数不被上限压死时成立。
-UNIT_CONTRACT_MAX_SHARDS = 24
-# #204 守卫：任何单片的实测耗时不得超过 trial 预算的这个比例。
-UNIT_CONTRACT_SHARD_BUDGET_RATIO = 0.6
-
-
-def discover_unit_contract_modules(repo_root: Path) -> tuple[str, ...]:
-    tests_root = repo_root / "tests"
-    return tuple(
-        f"tests.{path.stem}"
-        for path in sorted(tests_root.glob("test*.py"))
-        if path.is_file()
-    )
-
-
-def quality_gate_unit_test_targets(root: Path) -> tuple[str, ...]:
-    """#204：AST 枚举 tests/test_quality_gate.py 里的全部测试方法。
-
-    前缀 "test" 与 unittest.TestLoader 的默认发现规则一致。枚举结果排序，
-    确定性且无需维护手工列表：新增方法自动经装箱落入某片。文件缺失或
-    不可解析时返回空元组（该模块退回整模块运行，见 unit_contract_shards）。
-    """
-    path = root / "tests" / "test_quality_gate.py"
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError):
-        return ()
-    targets = []
-    for node in tree.body:
-        if not isinstance(node, ast.ClassDef):
-            continue
-        for item in node.body:
-            if isinstance(item, ast.FunctionDef) and item.name.startswith("test"):
-                targets.append(f"tests.test_quality_gate.{node.name}.{item.name}")
-    return tuple(sorted(targets))
-
-
-def load_unit_contract_durations(root: Path) -> dict[str, float]:
-    """读取每个分片目标的实测耗时（tools/quality_gate_shard_durations.json，
-    由 tools/quality_gate_profile.py 生成）。
-
-    文件缺失或格式无效时返回空 dict —— 全部按默认估计装箱，保证 fixture
-    仓库（没有 tools/ 目录）和任何新克隆仍能得到确定性切分。
-    """
-    try:
-        payload = json.loads(
-            (root / "tools" / UNIT_CONTRACT_PROFILE_FILENAME).read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return {}
-    targets = payload.get("targets") if isinstance(payload, dict) else None
-    if not isinstance(targets, dict):
-        return {}
-    durations: dict[str, float] = {}
-    for name, value in targets.items():
-        try:
-            seconds = float(value)
-        except (TypeError, ValueError):
-            continue
-        if seconds > 0:
-            durations[str(name)] = seconds
-    return durations
-
-
-def pack_unit_contract_shards(
-    targets: tuple[str, ...],
-    durations: dict[str, float],
-    prefix: str,
-) -> dict[str, tuple[str, ...]]:
-    """#204：贪心装箱（LPT）把目标均衡切成分片；输入相同则切法相同。
-
-    按（耗时降序、名字升序）逐个放入当前最轻的分片（同载取编号小者）。
-    分片数 = 总估计耗时 / 目标上限，夹在 [1, UNIT_CONTRACT_MAX_SHARDS]。
-    78 个模块里有重块（如 test_canvas_coupling_report 约 110s），
-    简单轮询会把它和别的重块堆到同一片，所以必须按耗时装箱。
-
-    片内执行顺序保持字母序（与 unittest discover 一致）：LPT 只决定
-    目标落在哪一片，不决定片内先后。这不是美学选择——仓库里有跨模块
-    状态污染（例如 test_conversation_browser_harness 先跑会破坏
-    test_agent_node_settings/test_agent_concurrency，
-    test_conversation_nodes 先跑会破坏 test_agent_tui 的事件循环），
-    它们在 discover 字母序下从不暴露；若按装箱顺序（重块在前）执行，
-    门会因与 #204 无关的既有 bug 变红。
-    """
-    if not targets:
-        return {}
-    estimates = {
-        target: durations.get(target, UNIT_CONTRACT_UNKNOWN_TARGET_SECONDS)
-        for target in targets
-    }
-    total = sum(estimates.values())
-    shard_count = min(
-        UNIT_CONTRACT_MAX_SHARDS,
-        max(1, math.ceil(total / UNIT_CONTRACT_TARGET_SHARD_SECONDS)),
-    )
-    bins: list[list[str]] = [[] for _ in range(shard_count)]
-    loads = [0.0] * shard_count
-    for target in sorted(targets, key=lambda item: (-estimates[item], item)):
-        index = min(range(shard_count), key=lambda i: (loads[i], i))
-        bins[index].append(target)
-        loads[index] += estimates[target]
-    return {
-        f"{prefix}-{index + 1}": tuple(sorted(bin_targets))
-        for index, bin_targets in enumerate(bins)
-        if bin_targets
-    }
-
-
-def unit_contract_shards(
-    modules: tuple[str, ...],
-    durations: dict[str, float],
-    root: Path,
-) -> dict[str, tuple[str, ...]]:
-    """#204：把发现的测试模块变成 具体分片名 -> unittest 目标 的映射。
-
-    - tests.test_quality_gate 按方法切（目标形如
-      tests.test_quality_gate.<Class>.<method>）；枚举不到方法时退回整模块
-      运行，保证它不脱离门禁；
-    - tests.test_generation_log_reuse_ui 单独成片（浏览器 UI 契约，耗时短）；
-    - 其余装进 unit-contract-remainder-N 分片。
-    每个被发现的模块恰好落入一片：新模块自动获得默认估计并被装箱。
-    """
-    shards: dict[str, tuple[str, ...]] = {}
-    remainder = [
-        module
-        for module in modules
-        if module
-        not in {UNIT_CONTRACT_QUALITY_GATE_MODULE, UNIT_CONTRACT_BROWSER_MODULE}
-    ]
-    if UNIT_CONTRACT_QUALITY_GATE_MODULE in modules:
-        quality_gate_targets = quality_gate_unit_test_targets(root)
-        if quality_gate_targets:
-            shards.update(
-                pack_unit_contract_shards(
-                    quality_gate_targets,
-                    durations,
-                    "unit-contract-quality-gate",
-                )
-            )
-        else:
-            remainder.append(UNIT_CONTRACT_QUALITY_GATE_MODULE)
-    shards.update(
-        pack_unit_contract_shards(
-            tuple(remainder), durations, "unit-contract-remainder"
-        )
-    )
-    if UNIT_CONTRACT_BROWSER_MODULE in modules:
-        shards["unit-contract-browser"] = (UNIT_CONTRACT_BROWSER_MODULE,)
-    return shards
-
-
-def compute_unit_contract_shards(
-    root: Path,
-    modules: tuple[str, ...] | None = None,
-) -> dict[str, tuple[str, ...]]:
-    """按给定根目录（工作区或仓库根）的模块集合与实测 profile 计算分片。"""
-    if modules is None:
-        modules = discover_unit_contract_modules(root)
-    return unit_contract_shards(modules, load_unit_contract_durations(root), root)
-
-
-def unit_contract_slot_for_shard(name: str) -> str:
-    """具体分片名所属的 MODE_STEPS 槽位名。"""
-    for slot in UNIT_CONTRACT_STEP_NAMES:
-        if name == slot or name.startswith(f"{slot}-"):
-            return slot
-    raise ValueError(f"unknown unit contract shard: {name}")
-
-
-def unit_contract_module_for_target(target: str) -> str:
-    """#204：把 unittest 目标（模块名或 tests.test_quality_gate.<Class>.<method>
-    方法目标）归一成它覆盖的模块名，供审计清单做覆盖率核对。"""
-    prefix = UNIT_CONTRACT_QUALITY_GATE_MODULE + "."
-    return UNIT_CONTRACT_QUALITY_GATE_MODULE if target.startswith(prefix) else target
-
-
-def unit_contract_modules_for_shards(
-    shards: dict[str, tuple[str, ...]],
-) -> tuple[str, ...]:
-    """#204：全部分片覆盖到的模块集合（去重、排序）。"""
-    return tuple(
-        sorted({unit_contract_module_for_target(target) for targets in shards.values() for target in targets})
-    )
-
-
-def is_unit_contract_shard(name: str | None) -> bool:
-    return bool(name) and name.startswith("unit-contract-")
-
-
-def _unit_shard_sort_key(shard: str):
-    suffix = shard.rsplit("-", 1)[1]
-    return (0, int(suffix)) if suffix.isdigit() else (1, suffix)
-
-
-def expand_unit_contract_steps(
-    mode_steps: tuple[str, ...],
-    shards: dict[str, tuple[str, ...]],
-) -> tuple[str, ...]:
-    """把 MODE_STEPS 里的三个 unit-contract 槽位展开成具体分片步骤（保持位置）。"""
-    expanded: list[str] = []
-    for name in mode_steps:
-        if name not in UNIT_CONTRACT_STEP_NAMES:
-            expanded.append(name)
-            continue
-        expanded.extend(
-            sorted(
-                (
-                    shard
-                    for shard in shards
-                    if unit_contract_slot_for_shard(shard) == name
-                ),
-                key=_unit_shard_sort_key,
-            )
-        )
-    return tuple(expanded)
-
-
-def executed_unit_contract_modules(repo_root: Path) -> tuple[str, ...]:
-    """Modules that actually run inside the isolated execution workspace.
-
-    The workspace copy only contains ``git ls-files`` output (tracked plus
-    untracked-but-not-ignored files), so the audit inventory must match that
-    set exactly. A plain filesystem glob would also list gitignored
-    ``tests/test*.py`` files and report them as covered even though they are
-    never executed.
-    """
-    discovered = discover_unit_contract_modules(repo_root)
-    try:
-        process = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-            cwd=repo_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return discovered
-    if process.returncode != 0:
-        return discovered
-    tracked_files = {
-        item.decode("utf-8", errors="surrogateescape")
-        for item in process.stdout.split(b"\0")
-        if item
-    }
-    return tuple(
-        module
-        for module in discovered
-        if f"tests/{module.split('.', 1)[1]}.py" in tracked_files
-    )
+# MISSION.md requires the pre-commit gate to finish within 30 seconds.
+MODE_BUDGETS = {"fast": 30}
 
 
 STEP_DEFINITIONS = {
     # #167：语法门必须覆盖全部画布前端模块。以前只 `node --check static/js/smart-canvas.js`，
-    # 拆出去的 canvas-*.js 语法错误在 fast/domain 完全漏网。
+    # 拆出去的 canvas-*.js 语法错误也必须在 pre-commit 拦住。
     # 直接跑 tests/test_canvas_frontend_sources.py：文件列表（CANVAS_SCRIPTS）只维护一处。
     "javascript-syntax": lambda python: [
         python,
@@ -397,8 +69,7 @@ STEP_DEFINITIONS = {
     # 门全离线（deny 代理、workspace 无 node_modules），步骤模块不碰 npm：
     # 对 package-lock.json 的 sha512 integrity 校验后把 packages/npm/*.tgz
     # 用标准库 tarfile 解进 node_modules/，再经受信 node 调仓内 tsc。
-    # 无类型检查配置的仓库（门的最小 fixture）跑一个接线测试后 exit 0，
-    # 同 tabbit-e2e 门内快跳约定（#295：门验接线，有配置处验行为）。
+    # 最小 fixture 没有类型检查配置时仅验证门的接线。
     "javascript-types": lambda python: [
         python,
         "-m",
@@ -420,59 +91,6 @@ STEP_DEFINITIONS = {
     # #356：codegen freshness（清单↔canvas-tools.generated.ts 重跑 diff 为空）进 fast 门
     # （拍板 a）；DualPathEquivalenceTests 较慢（≈18s）留在全量 pytest，不在 fast。
     "surface-contract": lambda python: [python, "-m", "unittest", "tests.test_product_surface_behavior", "tests.test_tool_surface_consistency.SourceSameOriginTests"],
-    "project-contract": lambda python: [
-        python,
-        "-m",
-        "unittest",
-        "tests.test_project_store",
-        "tests.test_history_deletion_isolation",
-        "tests.test_project_history",
-        "tests.test_project_video_generation",
-        "tests.test_project_image_generation",
-        "tests.test_issue40_count8_concurrency",
-        "tests.test_issue41_task_state_machine",
-        "tests.test_diagnostics",
-    ],
-    "provider-contract": lambda python: [
-        python,
-        "-m",
-        "unittest",
-        "tests.test_provider_contract_registry",
-        "tests.test_provider_contract_families",
-        "tests.test_provider_contract_template",
-    ],
-    "native-browser-evidence": lambda python: [python, "tests/core_surface_browser.py"],
-    "project-linked-generation-evidence": lambda python: [python, "tests/project_linked_generation_native_browser.py"],
-    "generation-lifecycle-evidence": lambda python: [python, "tests/generation_lifecycle_browser.py"],
-    "composer-flow-evidence": lambda python: [python, "tests/composer_flow_native_browser.py"],
-    "excel-import-evidence": lambda python: [python, "tests/excel_import_browser.py"],
-    # #167：两个画布浏览器 runner 以前只能手动跑，零断言假绿也没人接。现在接进 trial/release
-    # （fast/domain 要保持快）。canvas_interactions_browser.py 因 #172 长期红，判定完再接。
-    "node-flow-cascade-evidence": lambda python: [python, "tests/node_flow_browser.py"],
-    "canvas-boundaries-evidence": lambda python: [python, "tests/canvas_boundaries_browser.py"],
-    # #269：#255 图层面板的浏览器证据（多层创建→显隐切换→拖拽重排→合成 PNG 像素断言）。
-    # 按 #167/#185 先例接进 trial/release（并行组），fast/domain 保持快。
-    "layers-panel-evidence": lambda python: [python, "tests/layers_panel_browser.py"],
-    # #377：项目被删后的画布页不能再反复 PATCH（真走 HTTP 删项目、真等防抖窗口、数 PATCH 次数）。
-    # 修好前 patch_statuses=[404×6]、10 条断言红；修好后只发一次 404 并出现常驻提示。实测 ~30s。
-    # 按 #167/#185/#269 先例只接 trial/release：domain 预算 180s、存量已用 141s，再加一个 ~30s
-    # 浏览器步骤会顶到预算（#346 那条只 6.8s 才能进 domain）。runner 自带临时 ProjectStore 与
-    # 临时端口，所以同时进并行组。
-    "canvas-project-gone-evidence": lambda python: [python, "tests/canvas_project_gone_browser.py"],
-    # #382：/ws/stats 断线后对已删项目停止重连（包 WebSocket 构造器数请求、真走 HTTP 删项目、
-    # 等超 2 个重连周期验计数停止增长；项目存在时断线仍重连的对照也在内）。实测 ~30s。
-    # 按 #377 先例只接 trial/release（自带临时 ProjectStore 与临时端口，可进并行组）。
-    "ws-stats-reconnect-evidence": lambda python: [python, "tests/ws_stats_reconnect_browser.py"],
-    "video-failure-evidence": lambda python: [python, "tests/video_failure_browser.py"],
-    # #295：tabbit 端到端套件接进交付门禁（失败自动重跑+证据归档已在 #296 落地，
-    # 入口脚本只做编排）。按 #167/#185 先例接进 trial/release；无 tabbit/app 没开时
-    # 入口打印原因并 exit 0，不炸门（行首刻意避开 skip——output_reports_skip 会把
-    # skip 行首+exit 0 判成 failed）。门内 LOCALAPPDATA 是临时 home，tabbit 不可见，
-    # 所以门内恒为快速跳过，真跑发生在本机直接执行入口脚本时。
-    "tabbit-e2e-evidence": lambda python: [python, "tests/tabbit_e2e_evidence.py"],
-    "edge-compatibility": lambda python: [python, "tests/edge_compatibility_browser.py"],
-    "browser-tracer": lambda python: [python, "tests/conversation_browser.py"],
-    "browser-harness-contract": lambda python: [python, "-m", "unittest", "tests.test_conversation_browser_harness"],
     # #232：跑产品自己的取远端素材函数（装在带钩子的进程里）。这一步的产出
     # 不是「又测了一次网络」，而是真实门跑里唯一一类能按进程树归属的产品
     # 外连证据；没有它，#230 的进程树判据只能从 fixture 里看到。
@@ -525,111 +143,13 @@ def step_exit_code(step: dict) -> int:
 
 MODE_STEPS = {
     "fast": ("javascript-syntax", "javascript-types", "canvas-coupling", "excel-api-smoke", "surface-contract", "egress-attribution", "doc-link-check", "i18n-validate", "studio-color-guard"),
-    "domain": (
-        "javascript-syntax",
-        "javascript-types",
-        "surface-contract",
-        "project-contract",
-        "provider-contract",
-        "native-browser-evidence",
-        "generation-lifecycle-evidence",
-        "egress-attribution",
-    ),
-    "trial": (
-        "javascript-syntax",
-        "javascript-types",
-        "unit-contract-quality-gate",
-        "unit-contract-remainder",
-        "native-browser-evidence",
-        "project-linked-generation-evidence",
-        "generation-lifecycle-evidence",
-        "composer-flow-evidence",
-        "excel-import-evidence",
-        "canvas-boundaries-evidence",
-        "layers-panel-evidence",
-        # #377：项目被删后的画布页不能再反复 PATCH（真走 HTTP 删项目、真等防抖窗口、数 PATCH 次数）。
-        "canvas-project-gone-evidence",
-        # #382：/ws/stats 断线后对已删项目停止重连。
-        "ws-stats-reconnect-evidence",
-        "video-failure-evidence",
-        "node-flow-cascade-evidence",
-        # #295：tabbit 端到端套件（#167/#185 先例，接进 trial/release）。
-        "tabbit-e2e-evidence",
-        "unit-contract-browser",
-        "browser-tracer",
-        "egress-attribution",
-    ),
-    "release": (
-        "javascript-syntax",
-        "javascript-types",
-        "unit-contract-quality-gate",
-        "unit-contract-remainder",
-        "native-browser-evidence",
-        "project-linked-generation-evidence",
-        "generation-lifecycle-evidence",
-        "composer-flow-evidence",
-        "excel-import-evidence",
-        "edge-compatibility",
-        "canvas-boundaries-evidence",
-        "layers-panel-evidence",
-        # #377：同 trial。
-        "canvas-project-gone-evidence",
-        # #382：同 trial。
-        "ws-stats-reconnect-evidence",
-        "video-failure-evidence",
-        "node-flow-cascade-evidence",
-        # #295：tabbit 端到端套件（#167/#185 先例，接进 trial/release）。
-        "tabbit-e2e-evidence",
-        "unit-contract-browser",
-        "browser-tracer",
-        "browser-harness-contract",
-        "egress-attribution",
-    ),
 }
 
-# Browser evidence journeys and isolated unit/contract shards own independent
-# temporary state, so trial/release run them as one bounded parallel group.
-BROWSER_EVIDENCE_STEP_NAMES = frozenset(
-    (
-        "native-browser-evidence",
-        "project-linked-generation-evidence",
-        "generation-lifecycle-evidence",
-        "composer-flow-evidence",
-        "excel-import-evidence",
-        "edge-compatibility",
-        "browser-tracer",
-        "canvas-boundaries-evidence",
-        "layers-panel-evidence",
-        # #377：同上（自带临时 ProjectStore 与临时端口）。
-        "canvas-project-gone-evidence",
-        # #382：同上。
-        "ws-stats-reconnect-evidence",
-        "video-failure-evidence",
-        "node-flow-cascade-evidence",
-    )
-)
-PARALLEL_STEP_NAMES = BROWSER_EVIDENCE_STEP_NAMES | frozenset(
-    UNIT_CONTRACT_PARALLEL_STEP_NAMES
-)
 FAST_APP_STEPS = ("excel-api-smoke", "surface-contract")
 FAST_PARALLEL_GROUPS = (
     ("javascript-syntax", "javascript-types", "canvas-coupling"),
     FAST_APP_STEPS,
     ("doc-link-check", "i18n-validate", "studio-color-guard"),
-)
-
-# Issue #39 severity policy: a failed critical release journey is always an S1
-# blocker; every other failed step is S2 (blocks release by default, recorded
-# in trial), guard violations are S0, evidence retries are S1, and
-# non-blocking observations (e.g. browser background networking) are S3.
-CRITICAL_JOURNEY_STEPS = frozenset(
-    (
-        "native-browser-evidence",
-        "provider-contract",
-        "project-linked-generation-evidence",
-        "generation-lifecycle-evidence",
-        *UNIT_CONTRACT_STEP_NAMES,
-    )
 )
 
 SENSITIVE_ENV_MARKERS = (
@@ -2541,106 +2061,11 @@ def effective_budget(declared_budget: int) -> float:
         return float(declared_budget)
 
 
-def native_browser_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "native-browser-core"
-    command = STEP_DEFINITIONS["native-browser-evidence"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
-def project_linked_generation_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "project-linked-generation"
-    command = STEP_DEFINITIONS["project-linked-generation-evidence"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
-def generation_lifecycle_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "generation-lifecycle"
-    command = STEP_DEFINITIONS["generation-lifecycle-evidence"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
-def composer_flow_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "composer-flow"
-    command = STEP_DEFINITIONS["composer-flow-evidence"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
-def edge_compatibility_step_command(python: str, evidence_dir: Path) -> tuple[list[str], Path]:
-    artifact_root = evidence_dir / "edge-compatibility"
-    command = STEP_DEFINITIONS["edge-compatibility"](python)
-    command.extend(["--artifacts-dir", str(artifact_root)])
-    return command, artifact_root
-
-
-BrowserStepSpec = tuple[list[str], Path, Callable[[Path], dict], Callable[[Path], dict], str]
-
-
-def browser_step_spec(
-    name: str,
-    python: str,
-    evidence_dir: Path,
-) -> BrowserStepSpec | None:
-    """Resolve a browser evidence step to (command, artifact_root, validator,
-    failed-evidence reader, display name); None for non-browser steps."""
-    if name == "native-browser-evidence":
-        command, artifact_root = native_browser_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_native_browser_artifacts,
-            failed_native_browser_evidence,
-            "native browser",
-        )
-    if name == "project-linked-generation-evidence":
-        command, artifact_root = project_linked_generation_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_project_linked_generation_artifacts,
-            failed_project_linked_generation_evidence,
-            "project linked generation",
-        )
-    if name == "generation-lifecycle-evidence":
-        command, artifact_root = generation_lifecycle_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_generation_lifecycle_artifacts,
-            failed_generation_lifecycle_evidence,
-            "generation lifecycle",
-        )
-    if name == "composer-flow-evidence":
-        command, artifact_root = composer_flow_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_composer_flow_artifacts,
-            failed_composer_flow_evidence,
-            "Composer flow",
-        )
-    if name == "edge-compatibility":
-        command, artifact_root = edge_compatibility_step_command(python, evidence_dir)
-        return (
-            command,
-            artifact_root,
-            validate_edge_compatibility_artifacts,
-            failed_edge_compatibility_evidence,
-            "Edge compatibility",
-        )
-    return None
-
-
 def _finalize_step(
     step: dict,
-    spec: BrowserStepSpec | None,
     guard_events: list[dict],
     retry_events: list[dict],
     child_events: list[dict],
-    sensitive_values: list[str],
     *,
     parallel: bool = False,
 ) -> bool:
@@ -2654,22 +2079,6 @@ def _finalize_step(
     if (blocking_guard_events(guard_events) or retry_events) and step["status"] == "passed":
         step["status"] = "failed"
         step["exit_code"] = 1
-    if spec is None:
-        return step_failed
-    _command, artifact_root, validator, failed_evidence, evidence_name = spec
-    if step["status"] == "passed":
-        try:
-            step["browser_evidence"] = validator(artifact_root)
-        except (OSError, ValueError) as error:
-            step["status"] = "failed"
-            step["exit_code"] = 1
-            step["stderr_tail"] = redact_text(
-                f"{evidence_name} evidence invalid: {error}", sensitive_values
-            )
-            step["browser_evidence"] = failed_evidence(artifact_root)
-            return True
-    else:
-        step["browser_evidence"] = failed_evidence(artifact_root)
     return step_failed
 
 
@@ -2682,8 +2091,6 @@ def execution_groups(names: tuple[str, ...], *, fast: bool = False) -> list[tupl
     previous_group = None
     for name in names:
         group = fast_group_ids.get(name)
-        if not fast and (name in PARALLEL_STEP_NAMES or is_unit_contract_shard(name)):
-            group = 0
         if group is None:
             groups.append(("sequential", [name]))
         elif group == previous_group:
@@ -2697,45 +2104,13 @@ def execution_groups(names: tuple[str, ...], *, fast: bool = False) -> list[tupl
 # Issue #39 severity policy.  Frequencies F4/F3/F2/F1/FU are recorded per
 # finding (default FU with the observation count) and never modify severity.
 SEVERITY_POLICY = {
-    "S0": {
-        "blocks": ["fast", "domain", "trial", "release"],
-        "source": "isolated environment guard violations",
-    },
-    "S1": {
-        "blocks": ["fast", "domain", "trial", "release"],
-        "source": "evidence retries and failed critical release journeys",
-    },
-    "S2": {
-        "blocks": ["release"],
-        "accepted_by": "FIREFLY_QUALITY_GATE_ACCEPT_S2=1",
-        "source": "failed non-critical steps (recorded in trial)",
-    },
+    "S0": {"blocks": ["fast"], "source": "isolated environment guard violations"},
+    "S1": {"blocks": ["fast"], "source": "evidence retries"},
+    "S2": {"blocks": ["fast"], "source": "failed fast steps"},
     "S3": {
         "blocks": [],
         "source": "recorded observations (browser background networking, host tool control plane)",
     },
-}
-
-SUPPORT_MATRIX = {
-    "windows": {
-        "chrome": {
-            "stable": {
-                "modes": ["fast", "domain", "trial", "release"],
-                "viewports": [list(viewport) for viewport in NATIVE_BROWSER_VIEWPORTS],
-            }
-        },
-        "edge": {
-            "stable": {
-                "modes": ["release"],
-                "viewports": [[1440, 900]],
-            }
-        },
-    },
-    "phone": "out",
-    "touch": "out",
-    "firefox": "out",
-    "safari": "out",
-    "non_windows": "out",
 }
 
 RETRY_POLICY = {
@@ -2825,15 +2200,9 @@ def build_severity_findings(
         status = step.get("status")
         if status == "passed":
             continue
-        severity = (
-            "S1"
-            if step.get("name") in CRITICAL_JOURNEY_STEPS
-            or is_unit_contract_shard(step.get("name"))
-            else "S2"
-        )
         findings.append(
             {
-                "severity": severity,
+                "severity": "S2",
                 "source": "step",
                 "step": step.get("name"),
                 "status": status,
@@ -2845,14 +2214,6 @@ def build_severity_findings(
     return findings
 
 
-def _over_budget_unit_shards(steps: list[dict], run_budget: float) -> Iterator[dict]:
-    # #204: a shard can get too close to the deadline without actually timing out.
-    shard_budget_limit = run_budget * UNIT_CONTRACT_SHARD_BUDGET_RATIO
-    for step in steps:
-        if is_unit_contract_shard(step["name"]) and (step.get("duration_seconds") or 0) > shard_budget_limit:
-            yield step
-
-
 def final_failure_verdict(
     steps: list[dict],
     final_exit_code: int,
@@ -2860,8 +2221,6 @@ def final_failure_verdict(
     retry_events: list[dict],
     *,
     changed_during_run: bool,
-    mode: str,
-    run_budget: float,
 ) -> tuple[int, dict | None]:
     """Keep the first failed step ahead of any run-level failure."""
     first_failure = next((step for step in steps if step["status"] != "passed"), None)
@@ -2873,20 +2232,6 @@ def final_failure_verdict(
                 "status": "failed",
                 "exit_code": 1,
                 "message": "blocking guard or retry evidence without a failing step",
-            }
-    overshot_shard = next(_over_budget_unit_shards(steps, run_budget), None)
-    if overshot_shard is not None:
-        if final_exit_code == 0:
-            final_exit_code = 1
-        if first_failure is None:
-            first_failure = {
-                "name": "unit-contract-shard-budget",
-                "status": "failed",
-                "exit_code": 1,
-                "message": (
-                    f"{overshot_shard['name']} 单片耗时 {overshot_shard.get('duration_seconds')}s "
-                    f"超过 {mode} 预算 {run_budget}s 的 {UNIT_CONTRACT_SHARD_BUDGET_RATIO:.0%}"
-                ),
             }
     if changed_during_run:
         if final_exit_code == 0:
@@ -2924,7 +2269,6 @@ def _report_termination(
     failed_steps: list[str],
     budget_prevented: dict[str, str],
     *,
-    run_budget: float,
     mode_budget_exceeded: bool,
     mode_budget_only: bool,
     s0_boundary_failure: bool,
@@ -2933,7 +2277,6 @@ def _report_termination(
 ) -> dict:
     statuses = {step["name"]: step["status"] for step in steps}
     precondition_failures = [name for name, status in statuses.items() if status == "precondition-failed"]
-    shard_budget_exceeded_steps = [step["name"] for step in _over_budget_unit_shards(steps, run_budget)]
     omission = (
         "omitted-after-workspace-precondition" if "execution-workspace" in precondition_failures
         else "omitted-after-budget-break"
@@ -2954,7 +2297,7 @@ def _report_termination(
     # A timeout can leave work unfinished without proving that the work failed.
     no_failures = not any((
         failed_steps, precondition_failures, s0_boundary_failure, retry_detected,
-        worktree_changed, shard_budget_exceeded_steps,
+        worktree_changed,
     ))
     return {
         "all_configured_steps_passed": all_passed,
@@ -2967,37 +2310,22 @@ def _report_termination(
         "s0_boundary_failure": s0_boundary_failure,
         "retry_detected": retry_detected,
         "worktree_changed": worktree_changed,
-        "shard_budget_exceeded_steps": shard_budget_exceeded_steps,
     }
 
 
 def verdict_reasons(
     mode: str,
     final_exit_code: int,
-    accept_s2: bool,
-    s2_findings: list[dict],
     blocking_events: list[dict] | None = None,
 ) -> list[str]:
     reasons = [
         "fully offline dry run; no real provider traffic is possible inside the isolated envelope",
-        "support matrix: Windows stable Chrome for all modes, Windows stable Edge for release only; phone/touch/Firefox/Safari/non-Windows are out of scope",
-        "S0/S1 always block; S2 blocks release by default; S3 is recorded only",
+        "S0/S1/S2 block; S3 is recorded only",
         "evidence retry policy: zero retries allowed, first failure always preserved",
         f"budget {MODE_BUDGETS[mode]}s ({mode} mode)",
     ]
     if final_exit_code != 0:
         reasons.append(f"gate failed with exit code {final_exit_code}")
-    if s2_findings:
-        if accept_s2:
-            reasons.append(
-                f"{len(s2_findings)} S2 finding(s) explicitly accepted via "
-                "FIREFLY_QUALITY_GATE_ACCEPT_S2=1 (failure evidence preserved, verdict unchanged)"
-            )
-        else:
-            reasons.append(
-                f"{len(s2_findings)} S2 finding(s) block release by default; set "
-                "FIREFLY_QUALITY_GATE_ACCEPT_S2=1 to accept them explicitly"
-            )
     # Issue #174: a blocking boundary event must name the step that produced it,
     # otherwise the report blames whichever step happened to share the group.
     for event in blocking_events or []:
@@ -3009,47 +2337,11 @@ def verdict_reasons(
     return reasons
 
 
-def provider_contract_summary(repo_root: Path) -> dict:
-    """Summarize the provider contract fixtures the gate exercises (issue #39
-    evidence contract: provider contract summaries must be part of the audit)."""
-    fixtures_dir = repo_root / "tests" / "fixtures" / "provider_contracts"
-    fixture_files = (
-        sorted(path.name for path in fixtures_dir.glob("*.json"))
-        if fixtures_dir.is_dir()
-        else []
-    )
-    declared_families = 0
-    for name in fixture_files:
-        try:
-            data = json.loads((fixtures_dir / name).read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            family_keys = data.get("family_keys")
-            contracts = data.get("contracts")
-            if isinstance(family_keys, list):
-                declared_families += len(family_keys)
-            elif isinstance(contracts, list):
-                declared_families += len(contracts)
-    return {
-        "fixture_files": fixture_files,
-        "declared_families": declared_families,
-        "contract_test_modules": [
-            "tests.test_provider_contract_template",
-            "tests.test_provider_contract_registry",
-            "tests.test_provider_contract_families",
-        ],
-        "hard_deny_guard": (
-            "sitecustomize guard denies non-loopback networking and blocks provider executables"
-        ),
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo_root = args.repo_root.resolve()
     evidence_dir = (args.evidence_dir or default_evidence_dir(args.mode)).resolve()
-    if native_evidence_path_is_within(evidence_dir, repo_root):
+    if evidence_dir.is_relative_to(repo_root):
         print(
             "quality gate evidence directory must be outside the repository: "
             f"{evidence_dir}",
@@ -3073,8 +2365,6 @@ def main(argv: list[str] | None = None) -> int:
     child_events = []
     workspace_info = {"isolated": True, "copied_files": 0}
     findings: list[dict] = []
-    accept_s2 = False
-    s2_findings: list[dict] = []
     unattributed_blocking_events: list[dict] = []
     blocking_event_attribution: list[dict] = []
 
@@ -3117,36 +2407,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 retry_events_file = Path(environment["FIREFLY_QUALITY_GATE_RETRY_EVENTS"])
                 child_events_file = Path(environment["FIREFLY_QUALITY_GATE_CHILD_EVENTS"])
-                # #204：默认 8 个 worker，给 trial 的总预算留出余量。
                 parallel_workers = max(
                     1,
                     int(os.environ.get("FIREFLY_QUALITY_GATE_PARALLEL_WORKERS", "8")),
                 )
 
-                unit_shards = compute_unit_contract_shards(workspace_root)
-                configured_steps = expand_unit_contract_steps(configured_steps, unit_shards)
-
-                def resolve_step_command(name: str):
-                    spec = browser_step_spec(name, sys.executable, evidence_dir)
-                    if spec is not None:
-                        return spec[0], spec
-                    if is_unit_contract_shard(name):
-                        targets = unit_shards.get(name)
-                        if not targets:
-                            return [
-                                sys.executable,
-                                "-c",
-                                f"print('empty unit/contract shard: {name}')",
-                            ], None
-                        return [sys.executable, "-m", "unittest", "-b", *targets], None
-                    return STEP_DEFINITIONS[name](sys.executable), None
-
-                for group_kind, group_names in execution_groups(configured_steps, fast=args.mode == "fast"):
+                for group_kind, group_names in execution_groups(configured_steps, fast=True):
                     remaining = run_budget - (time.monotonic() - started)
                     if remaining <= 0:
                         for name in group_names:
                             budget_prevented[name] = "budget-before-group"
-                            command, _spec = resolve_step_command(name)
+                            command = STEP_DEFINITIONS[name](sys.executable)
                             steps.append(
                                 {
                                     "name": name,
@@ -3167,7 +2438,7 @@ def main(argv: list[str] | None = None) -> int:
                         break
                     if group_kind == "sequential":
                         name = group_names[0]
-                        command, spec = resolve_step_command(name)
+                        command = STEP_DEFINITIONS[name](sys.executable)
                         previous_guard_count = len(
                             read_guard_events(guard_events_file, sensitive_values)
                         )
@@ -3199,8 +2470,7 @@ def main(argv: list[str] | None = None) -> int:
                             sensitive_values,
                         )[previous_retry_count:]
                         if _finalize_step(
-                            step, spec, step_guard_events, step_retry_events, step_child_events,
-                            sensitive_values,
+                            step, step_guard_events, step_retry_events, step_child_events,
                         ):
                             failed_steps.append(name)
                         steps.append(step)
@@ -3213,12 +2483,7 @@ def main(argv: list[str] | None = None) -> int:
                     previous_guard_count = len(
                         read_guard_events(guard_events_file, sensitive_values)
                     )
-                    specs = {}
-                    commands = {}
-                    for name in group_names:
-                        command, spec = resolve_step_command(name)
-                        specs[name] = spec
-                        commands[name] = command
+                    commands = {name: STEP_DEFINITIONS[name](sys.executable) for name in group_names}
                     step_sinks = {
                         name: step_event_sinks(guard_events_file.parent, name)
                         for name in group_names
@@ -3240,18 +2505,13 @@ def main(argv: list[str] | None = None) -> int:
                                 **({'failure_diagnostics': {'completeness': 'incomplete', 'failures': []}} if is_private_test_step(name, commands[name]) else {}),
                             }, "budget-before-worker"
                         step_environment = dict(environment)
-                        if args.mode == "fast" and name in FAST_APP_STEPS:
+                        if name in FAST_APP_STEPS:
                             # App steps must not share settings, project files or temporary state.
                             step_environment.update(writable_runtime_roots(run_root / "steps" / name))
                         sinks = step_sinks[name]
                         step_environment["FIREFLY_QUALITY_GATE_GUARD_EVENTS"] = str(sinks["guard"])
                         step_environment["FIREFLY_QUALITY_GATE_RETRY_EVENTS"] = str(sinks["retry"])
                         step_environment["FIREFLY_QUALITY_GATE_CHILD_EVENTS"] = str(sinks["child"])
-                        if name.startswith("unit-contract-quality-gate"):
-                            step_environment["FIREFLY_QUALITY_GATE_SELF_TEST"] = "1"
-                            step_environment["FIREFLY_QUALITY_GATE_SELF_TEST_SCRIPT"] = str(
-                                (workspace_root / "tools" / "quality_gate.py").resolve()
-                            )
                         return run_step(
                             name,
                             commands[name],
@@ -3299,7 +2559,6 @@ def main(argv: list[str] | None = None) -> int:
                         step, prevention_reason = group_steps[name]
                         if prevention_reason is not None:
                             budget_prevented[name] = prevention_reason
-                        spec = specs[name]
                         sinks = step_sinks[name]
                         step_child_events = read_child_events(sinks["child"], sensitive_values)
                         stop_leaked_children(step_child_events, sinks["guard"])
@@ -3309,8 +2568,8 @@ def main(argv: list[str] | None = None) -> int:
                         merge_event_lines(sinks["child"], child_events_file)
                         merge_event_lines(sinks["retry"], retry_events_file)
                         if _finalize_step(
-                            step, spec, step_guard_events, step_retry_events, step_child_events,
-                            sensitive_values, parallel=True,
+                            step, step_guard_events, step_retry_events, step_child_events,
+                            parallel=True,
                         ):
                             failed_steps.append(name)
                         steps.append(step)
@@ -3324,8 +2583,6 @@ def main(argv: list[str] | None = None) -> int:
             findings = build_severity_findings(
                 steps, step_guard_stream, retry_events, shared_proxy_events=shared_proxy_stream,
             )
-            accept_s2 = os.environ.get("FIREFLY_QUALITY_GATE_ACCEPT_S2") == "1"
-            s2_findings = [finding for finding in findings if finding["severity"] == "S2"]
             blocking_event_attribution = (
                 attribute_blocking_guard_events(steps)
                 + blocking_guard_attribution(unattributed_blocking_events, None)
@@ -3336,17 +2593,13 @@ def main(argv: list[str] | None = None) -> int:
     changed_during_run = before != after
     final_exit_code, first_failure = final_failure_verdict(
         steps, final_exit_code, guard_events, retry_events,
-        changed_during_run=changed_during_run, mode=args.mode, run_budget=run_budget,
+        changed_during_run=changed_during_run,
     )
     elapsed = time.monotonic() - started
     budget_failure = _mode_budget_failure(final_exit_code, elapsed, run_budget)
     if budget_failure is not None:
         final_exit_code = budget_failure["exit_code"]
         first_failure = budget_failure
-    unit_contract_modules = executed_unit_contract_modules(repo_root)
-    unit_contract_inventory = unit_contract_shards(
-        unit_contract_modules, load_unit_contract_durations(repo_root), repo_root
-    )
     # #361：删不掉的临时目录是进程泄漏线索，但也可能只是退出竞态，不改变 verdict。
     workspace_leftovers = remove_execution_workspace(run_root)
     report = {
@@ -3369,25 +2622,6 @@ def main(argv: list[str] | None = None) -> int:
             "workspace_leftovers": workspace_leftovers,
         },
         "steps": steps,
-        "unit_contract_inventory": {
-            "modules": list(unit_contract_modules),
-            "shards": {
-                name: sorted({
-                    unit_contract_module_for_target(target)
-                    for target in unit_contract_inventory[name]
-                })
-                for name in sorted(unit_contract_inventory)
-            },
-            "targets": {
-                name: list(unit_contract_inventory[name])
-                for name in sorted(unit_contract_inventory)
-            },
-            "covered_in_mode": args.mode in {"trial", "release"},
-        },
-        "browser_evidence": next(
-            (step.get("browser_evidence") for step in steps if step.get("browser_evidence") is not None),
-            None,
-        ),
         "guard_events": guard_events,
         "guard_event_counts": summarize_guard_events(guard_events),
         "guard_attribution": {
@@ -3403,26 +2637,20 @@ def main(argv: list[str] | None = None) -> int:
             "after": after,
             "changed_during_run": changed_during_run,
         },
-        "support_matrix": SUPPORT_MATRIX,
         "offline_dry_run": True,
         "verdict_reasons": verdict_reasons(
             args.mode,
             final_exit_code,
-            accept_s2,
-            s2_findings,
             blocking_event_attribution,
         ),
         "severity_frequency_findings": findings,
         "severity_policy": SEVERITY_POLICY,
-        "s2_accepted": accept_s2 and bool(s2_findings),
         "retry_policy": RETRY_POLICY,
-        "provider_contract_summary": provider_contract_summary(repo_root),
     }
     report = redact_data(report, sensitive_values)
     # This object contains only configured step names and fixed classifications, not diagnostic payloads.
     termination = _report_termination(
         configured_steps, steps, failed_steps, budget_prevented,
-        run_budget=run_budget,
         mode_budget_exceeded=elapsed > run_budget,
         mode_budget_only=budget_failure is not None,
         s0_boundary_failure=bool(blocking_event_attribution) or any(

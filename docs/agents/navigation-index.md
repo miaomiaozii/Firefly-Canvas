@@ -52,7 +52,7 @@
 - 稳定符号：`tests/provider_contract.py`（`load_provider_contract`、`normalize_captured_request`、`ProviderContractCapture`）；fixtures `tests/fixtures/provider_contracts/openai-comfly-banana-image.json`、`supported-image-request-families.json`。
 - 最相关测试：`tests/test_provider_contract_template.py`、`tests/test_provider_contract_registry.py`、`tests/test_provider_contract_families.py`。
 - 权威 ADR：0006「模型路由不得修改用户生成参数」。
-- 不变量：出站前捕获最终 payload 与 final_request_golden 逐字节契约相等（无静默改写）；fixture 记录 provider/model family/请求响应 shape/primary doc URL+检索日期；hard-deny 由 domain gate 的 sitecustomize 证明（非 loopback 与真实 provider 可执行文件全阻断）。
+- 不变量：出站前捕获最终 payload 与 final_request_golden 逐字节契约相等（无静默改写）；fixture 记录 provider/model family/请求响应 shape/primary doc URL+检索日期；测试进程复用门禁的 sitecustomize（默认拒绝非 loopback 连接与真实 provider 可执行文件）。
 
 ### ComfyUI 服务商连接与任务真相
 
@@ -70,10 +70,10 @@
 
 ### 质量门（quality gates）
 
-- 稳定符号：`tools/quality_gate.py` `MODE_BUDGETS`:92（fast 30s / domain 120s / trial 300s / release 900s）、`MODE_STEPS`:133、`BROWSER_EVIDENCE_STEP_NAMES`:181、`CRITICAL_JOURNEY_STEPS`:198、`browser_step_spec`:1265、`execution_groups`:1347（浏览器证据步并行分组）、`SUPPORT_MATRIX`:1384、`RETRY_POLICY`:1406、`build_severity_findings`:1416（S0/S1/S2/S3 频率分层）、`verdict_reasons`:1478、`provider_contract_summary`:1507、`GUARD_SOURCE`（sitecustomize 非 loopback 拒绝+provider 可执行阻断）、`validate_native_browser_artifacts`:1996、`main`:2383。
-- 最相关测试：`tests/test_quality_gate.py`（含 hard-deny、retry 漂白、预算超限判罚契约、severity findings、S2 显式接受 flag、Edge 控制面白名单、并行分组）。#39 起 release 模式额外跑 `tests/edge_compatibility_browser.py`（Windows stable Edge，校验器 `tools/edge_compatibility_evidence.py`）。
-- 权威依据：MISSION.md（声明预算）与 issue #21/#39。
-- #370 起：门不再在首个失败处 `break`（顺序步与并行组都是）——一个模式里的所有步骤都跑完并进 `report["steps"]`，逐步结果也打到 stderr（`[failed] 步骤名`）；退出码按最严重累积：`EXIT_CODE_SEVERITY`:496、`merge_gate_exit_code`:499、`step_exit_code`:506（超时 124 > 前置不成立 2 > 步骤红 1）。
+- 稳定符号：`tools/quality_gate.py` 的 `MODE_BUDGETS`、`MODE_STEPS`（fast 30 秒、九步）、`execution_groups`（#661 的并行组）、`GUARD_SOURCE`（硬拒绝）、`build_severity_findings`（S0/S1/S2/S3）、`RETRY_POLICY` 与 `main`。
+- 最相关测试：`tests/test_quality_gate.py`（外连拒绝、重试不能转绿、首败保留、预算和子树回收、写入隔离与归属）。
+- 权威依据：MISSION.md 与 issue #21/#39/#655。
+- #370：剩余预算允许时继续跑后续步骤；`report["steps"]` 和 stderr 都保留逐步结果。退出码累积最严重值：124 超时 > 2 前置不成立 > 1 步骤红。
 - 提交前 hook（#370）：`tools/hooks/pre-commit`（跑 `python tools/quality_gate.py fast`，模式是位置参数不是 `--mode`），一次性绕过 `FIREFLY_SKIP_PRECOMMIT=1 git commit ...`；安装/检查：`python tools/install_git_hooks.py`（= `git config core.hooksPath tools/hooks`，`--check` / `--uninstall`）。hook 文件跟着代码走，不要往 `.git/hooks/` 拷副本。
 - 最相关测试（#370）：`tests/test_quality_gate.py::test_fast_mode_keeps_running_later_steps_after_an_early_failure`、`::test_fast_mode_reports_every_failing_step_not_just_the_first`、`ContinueOnFailureExitCodeTests`；`tests/test_pre_commit_hook.py`（真 `git commit` 被红门拦住 / 绿门放行 / 幂等安装 / 缺 hook 文件时拒绝安装）。
 - Windows 进程回收（#361）：`tools/process_tree.py` 的 `ProcessJob` 负责门级兜底；`kill_process_tree` 在启动器先退出时从原始进程句柄取得生存窗口，`select_orphan_children(children, root_started_at, root_exited_at)` 筛选该窗口内创建的候选。回收证据不足的进程会有误杀风险，因此不做猜测。
