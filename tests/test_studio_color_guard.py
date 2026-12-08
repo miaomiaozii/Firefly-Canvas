@@ -1,8 +1,9 @@
 """#378/#417: prevent new literal colors outside the shared token file.
 
 The fixture is a per-path, per-literal occurrence budget, not a palette allowlist.
-Regenerate only from the agreed baseline with ``python -m tests.test_studio_color_guard --generate``;
-verify it independently with ``python -m tests.test_studio_color_guard --check-baseline``.
+After removing literals, run ``python -m tests.test_studio_color_guard --tighten`` so the freed
+budget cannot be spent again. The tool never raises or adds a budget (#658): rebuilding from the
+baseline commit would hand back everything tightened since.
 This heuristic scans CSS declarations and recognizable JS styling contexts, not a
 full CSS/JS parser: computed strings, dynamically assembled values, unusual JS
 sinks and ambiguous identifiers can escape detection or require review. Color
@@ -15,7 +16,6 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 import unittest
 
@@ -163,24 +163,15 @@ def sources() -> dict[str, str]:
             if p.is_file() and p.suffix.lower() in ('.css', '.js')}
 
 
-def baseline_fixture() -> dict:
-    names = subprocess.check_output(['git', 'ls-files', '--with-tree=' + BASELINE, '-z', '--', 'static'], cwd=ROOT).decode().split('\0')
-    budgets = {}
-    for path in sorted(names):
-        if not path.endswith(('.css', '.js')) or path == TOKEN_FILE:
-            continue
-        blob = subprocess.run(['git', 'show', f'{BASELINE}:{path}'], cwd=ROOT, capture_output=True)
-        if blob.returncode:
-            continue
-        found = scan(path, blob.stdout.decode('utf-8'))
-        if found:
-            budgets[path] = {literal: {'count': count, 'issues': ['#378', '#417']}
-                             for literal, count in sorted(found.items())}
-    return {'issues': ['#378', '#417'], 'baseline': BASELINE, 'occurrences': budgets}
-
-
-def generate() -> None:
-    FIXTURE.write_text(json.dumps(baseline_fixture(), indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+def tighten(budgets: dict, files: dict[str, str]) -> dict:
+    result = {}
+    for path, literals in budgets.items():
+        found = scan(path, files.get(path, ''))
+        kept = {literal: {**item, 'count': min(item['count'], found[literal])}
+                for literal, item in literals.items() if found[literal]}
+        if kept:
+            result[path] = kept
+    return result
 
 
 class StudioColorGuardTests(unittest.TestCase):
@@ -203,6 +194,20 @@ class StudioColorGuardTests(unittest.TestCase):
         self.assertTrue(violations({'static/css/a.css': 'a{color:hotpink}'}, budget))
         self.assertTrue(violations({'static/css/b.css': 'a{color:#abc}'}, budget))
         self.assertEqual(violations({'static/css/a.css': 'a{color:var(--text)}'}, budget), {})
+
+    def test_tighten_only_lowers_budgets(self):
+        def item(count, **extra):
+            return {'count': count, 'issues': ['#378', '#417'], **extra}
+
+        budgets = {
+            'static/css/a.css': {'#abc': item(3), '#def': item(1, note='keep'), 'red': item(1), 'blue': item(2)},
+            'static/css/deleted.css': {'#abc': item(1)},
+        }
+        files = {'static/css/a.css': 'a{color:#abc;background:#def;outline-color:red;border-color:red;fill:lime}'}
+        tightened = tighten(budgets, files)
+        self.assertEqual(tightened, {'static/css/a.css': {'#abc': item(1), '#def': item(1, note='keep'), 'red': item(1)}})
+        self.assertEqual(list(tightened['static/css/a.css']), ['#abc', '#def', 'red'])
+        self.assertEqual(violations(files, tightened), {'static/css/a.css': {'lime': 1, 'red': 1}})
 
     def test_css_syntax_and_false_positives(self):
         source = '''/* color: red */ #abc, #red:hover { color: #abcd; background: rgb(1 2 3 / 50%); border: 1px solid hsl(4 5% 6%); box-shadow: 0 0 1px ReD; --x: #12345678; content: "blue"; background-image: url(#fff); }'''
@@ -303,11 +308,9 @@ class StudioColorGuardTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--generate']:
-        generate()
-    elif sys.argv[1:] == ['--check-baseline']:
-        if json.loads(FIXTURE.read_text(encoding='utf-8')) != baseline_fixture():
-            raise SystemExit('fixture differs from baseline scan')
-        print('fixture matches baseline scan')
+    if sys.argv[1:] == ['--tighten']:
+        fixture = json.loads(FIXTURE.read_text(encoding='utf-8'))
+        fixture['occurrences'] = tighten(fixture['occurrences'], sources())
+        FIXTURE.write_text(json.dumps(fixture, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
     else:
         unittest.main()

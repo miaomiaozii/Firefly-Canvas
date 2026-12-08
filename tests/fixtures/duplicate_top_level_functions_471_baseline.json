@@ -1031,7 +1031,7 @@
     },
     "generate": {
       "category": "逻辑已经分叉",
-      "basis": "存在 3 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/test_agent_legacy_image_refs_460.py",
@@ -1042,11 +1042,6 @@
           "module": "tests/test_comfyui_generation_472.py",
           "ordinal": 1,
           "ast_sha256": "7a0951b57b79efbab56d95741b11e383aecc780f65162110cf70b35fadd3c103"
-        },
-        {
-          "module": "tests/test_studio_color_guard.py",
-          "ordinal": 1,
-          "ast_sha256": "b9f4fa5a1b59dd6e9b645ca4377803e7e8a99388b728afa2079c080caea69561"
         }
       ]
     },
