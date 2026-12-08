@@ -20,6 +20,14 @@ from weakref import WeakValueDictionary
 
 import pytest
 
+from app.services.generation_failures import (
+    ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure,
+    describe_failure, provider_failure, redact_failure_detail,
+)
+from app.services.multipart_edit_budget import multipart_edit_budget_scope
+from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
+from firefly_projects import ProjectStore
+
 BASE = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('_auth493_runtime', BASE / 'tests/test_soon_url_default_493.py')
 previous = importlib.util.module_from_spec(SPEC)
@@ -34,26 +42,39 @@ AMBIGUOUS = '无法核验原生成请求身份，不能安全取回；不会重�
 
 def bind_result_auth_ast(path, names, ns):
     tree = ast.parse((BASE / path).read_text(encoding='utf-8-sig'))
-    chosen = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-              and node.name in names]
-    assert {node.name for node in chosen} == names
-    exec(compile(ast.Module(body=chosen, type_ignores=[]), str(BASE / path), 'exec',
+    # Include explicitly named assignments so the isolated code uses the production binding without app bootstrap.
+    def binding(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return node.name
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            return node.targets[0].id
+        return None
+
+    bindings = [(binding(node), node) for node in tree.body]
+    chosen = [(name, node) for name, node in bindings if name in names]
+    assert len(chosen) == len(names) and {name for name, _ in chosen} == names
+    exec(compile(ast.Module(body=[node for _, node in chosen], type_ignores=[]), str(BASE / path), 'exec',
                  dont_inherit=True, flags=__import__('__future__').annotations.compiler_flag), ns)
 
 
 @pytest.fixture
 def auth(runtime, monkeypatch, tmp_path):
     ns = runtime
-    bind_result_auth_ast('app/core.py', {'strip_auth_scheme', 'bearer_auth_value'}, ns)
-    bind_result_auth_ast('app/services/providers.py', {'api_headers'}, ns)
-    bind_result_auth_ast('app/services/generation.py', {'image_task_url_for_provider', 'fetch_image_task_payload',
-        'open_reference_preparation', 'record_reference_preparation', 'snapshot_reference_preparation', 'clear_reference_preparation'}, ns)
-    ns['_REFERENCE_PREPARATION'] = ContextVar('auth493_refprep', default=None)  # 上述助手编译进 ns，其模块级 ContextVar 必须由 ns 提供
+    ns['ContextVar'] = ContextVar
+    bind_result_auth_ast('app/core.py', {'strip_auth_scheme', 'bearer_auth_value', 'extract_task_id_from_text'}, ns)
+    bind_result_auth_ast('app/services/providers.py', {'_AGENT_BATCH_QUOTA_AUTH', 'api_headers'}, ns)
+    bind_result_auth_ast('app/services/generation.py', {'IMAGE_POLL_RECEIPT', '_REFERENCE_PREPARATION',
+        'image_task_url_for_provider', 'fetch_image_task_payload', 'open_reference_preparation',
+        'record_reference_preparation', 'snapshot_reference_preparation', 'clear_reference_preparation'}, ns)
     ns['_open_reference_preparation'] = ns['open_reference_preparation']
     ns['_snapshot_reference_preparation'] = ns['snapshot_reference_preparation']  # api_project_library 以导入别名引用
     bind_result_auth_ast('app/services/misc.py', {'run_routed_image_candidate'}, ns)
     ns.update(_api_headers=ns['api_headers'], _image_upload_retry_scope=contextlib.nullcontext,
-              UpstreamImageFailure=type('UpstreamImageFailure', (Exception,), {}), provider_failure=lambda e: None,
+              ImageSubmitNotSent=ImageSubmitNotSent, MultipartSizeFailure=MultipartSizeFailure,
+              SoonH3SubmitRejected=SoonH3SubmitRejected, UpstreamImageFailure=UpstreamImageFailure,
+              provider_failure=provider_failure, describe_failure=describe_failure, redact_failure_detail=redact_failure_detail,
+              multipart_edit_budget_scope=multipart_edit_budget_scope,
+              image_candidate_timeout=image_candidate_timeout, settle_with_readable_history=settle_with_readable_history,
               functools=functools, threading=threading, copy=copy, hashlib=hashlib, datetime=datetime,
               timezone=timezone, math=math, MAX_BYTES=1024**3, EXPIRED='expired',
               WeakValueDictionary=WeakValueDictionary)
@@ -83,6 +104,7 @@ def auth(runtime, monkeypatch, tmp_path):
     modules['firefly_generation'].is_soon_provider = ns['is_soon_provider']
     modules['app.services.generation'].image_task_url_for_provider = ns['image_task_url_for_provider']
     modules['app.services.generation'].Image429RetryBudget = ns['Image429RetryBudget']
+    ns['_image_generation'] = modules['app.services.generation']
     modules['app.services.providers']._soon_url_auto_provider = ns['_soon_url_auto_provider']
     modules['app.services.result_downloads']._PRIVATE_DOWNLOAD = ContextVar('auth493_private', default=False)
     requests, memory, checkpoint_providers, store_calls = [], {}, [], []
@@ -100,18 +122,31 @@ def auth(runtime, monkeypatch, tmp_path):
     async def resolve(url):
         return url, {}, {}
     modules['app.core'].ensure_public_generation_target = resolve
+    pending = {'taskId': 'local-task'}
+    canvas = {'nodes': [{'id': 'result', 'pendingTasks': [pending]}], 'history': []}
     def store_call(op, *args, **kwargs):
         store_calls.append(op)
         if op == 'open_project':
-            return {'canvas': {'nodes': [], 'history': []}}
+            return {'canvas': copy.deepcopy(canvas)}
         if op == 'list_media':
             return []
+        if op == 'attach_media_generation_provider_task':
+            project_id, task_id, receipt = args
+            assert project_id == 'project' and task_id == pending['taskId']
+            slot = receipt['slots']['0']
+            if slot == {'dispatching': True}:
+                assert not requests, 'dispatch marker must precede the mock POST'
+            else:
+                assert slot.get('task_id') == 'original-task-493' or slot.get('settled') is True
+            pending['provider_task'] = copy.deepcopy(receipt)
+            return copy.deepcopy(canvas)
         assert op in {'flush', 'checkpoint_image_result_download', 'image_result_download_path'}
         return str(tmp_path / 'projects/result.tmp')
+    store = types.SimpleNamespace(root=tmp_path / 'projects', result_download_io=threading.RLock(),
+        is_image_result_download_retired=lambda project, history: (tmp_path / 'retired' / project / history).exists())
+    store.image_result_download_projects_identity = functools.partial(ProjectStore.image_result_download_projects_identity, store)
     app = types.SimpleNamespace(api_headers=ns['api_headers'], get_api_provider_required=lambda *a, **k: current[0],
-        project_store_call=store_call, now_ms=lambda: int(time.time()*1000),
-        FIREFLY_PROJECT_STORE=types.SimpleNamespace(root=tmp_path / 'projects', result_download_io=threading.RLock(),
-            is_image_result_download_retired=lambda project, history: (tmp_path / 'retired' / project / history).exists()))
+        project_store_call=store_call, now_ms=lambda: int(time.time()*1000), FIREFLY_PROJECT_STORE=store)
     ns['_svc']._main = lambda name: {'provider_env_key_value': lambda pid: key[0],
         'get_api_provider_exact': lambda pid: current[0], 'get_api_provider_required': lambda pid: current[0],
         'api_headers': ns['api_headers'], 'run_provider_generation_with_backoff': ns['run_provider_generation_with_backoff'],
@@ -136,10 +171,13 @@ def auth(runtime, monkeypatch, tmp_path):
         PROJECT_MEDIA_ADAPTER_PROJECT=ContextVar('auth493_project', default=None),
         AGENT_IMAGE_ACCEPTED=ContextVar('auth493_accepted', default=False), project_image_references=lambda *a: [],
         project_image_executed_prompt=lambda p: p.prompt, update_project_image_task_progress=lambda *a, **k: None,
-        raise_if_project_image_task_cancelled=lambda *a: None, image_generation_task_timeout_seconds=lambda: 10,
+        image_generation_task_timeout_seconds=lambda: 10,
         PROJECT_IMAGE_PROGRESS_PHASES={}, recover_project_image_task=lambda *a, **k: ({}, {'status': 'download_failed'}),
         extract_images=lambda raw: [raw['image']], _CandidateWriteFailure=type('_CandidateWriteFailure', (Exception,), {}))
-    bind_result_auth_ast('app/routers/api_project_library.py', {'run_project_image_task', '_recover_project_image_result_link'}, ns)
+    bind_result_auth_ast('app/routers/api_project_library.py', {
+        '_IMAGE_RECEIPT_KIND', 'run_project_image_task', '_recover_project_image_result_link',
+        'project_image_task_cancel_requested', 'raise_if_project_image_task_cancelled', 'ImageGenerationTaskTimeout',
+    }, ns)
     async def submit(provider=None):
         saved = copy.deepcopy(PROVIDER if provider is None else provider)
         current[0] = copy.deepcopy(saved)
@@ -194,7 +232,7 @@ def test_actual_auto_submission_checkpoint_and_recovery_match(auth):
 
 @pytest.mark.parametrize('guard', ['provider_identity', 'model_identity', 'invocation_identity',
                                    'account', 'credential', 'protocol', 'mode', 'profile'])
-def test_config_model_account_and_invocation_guards_precede_get(auth, guard):
+def test_config_model_account_and_invocation_guards_precede_get(auth, guard, monkeypatch):
     async def run():
         q = await auth.submit()
         if guard.endswith('_identity'):
@@ -208,7 +246,8 @@ def test_config_model_account_and_invocation_guards_precede_get(auth, guard):
         elif guard == 'mode':
             auth.current[0]['model_request_modes'] = {MODEL: 'openai-video-proxy'}
         else:
-            auth.modules['app.services.providers']._soon_url_auto_provider = lambda provider, model: provider
+            # The router imports the resolver once; patch the binding the extracted handler actually calls.
+            monkeypatch.setitem(auth.ns, '_soon_url_auto_provider', lambda provider, model: provider)
         with pytest.raises(auth.ns['ResultLinkExpired']):
             await auth.recover(q)
         assert [r.method for r in auth.requests] == ['POST'], 'guard failure must never query or regenerate'

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import main
 from app.core import CANVAS_TASKS, CANVAS_TASK_LOCK
@@ -83,19 +85,33 @@ class GlobalTasksConsoleTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["project"]
 
-    def _add_history(self, project_id, record):
-        opened = self.store.open_project(project_id)
-        canvas = opened["canvas"]
-        history = list(canvas.get("history") or [])
-        history.append(record)
-        response = self.client.patch(
-            f"/api/project-library/{project_id}/canvas",
-            json={
-                "mutations": [{"op": "set_canvas_meta", "history": history}],
-                "base_revision": int(canvas.get("revision") or 0),
-            },
+    def _begin_task(self, project_id, node_id, task_id):
+        canvas = self.store.open_project(project_id)["canvas"]
+        if not any(node["id"] == node_id for node in canvas["nodes"]):
+            canvas = self.store.apply_mutations(project_id, [
+                {"op": "upsert_node", "node": {"id": node_id, "type": "image", "x": 0, "y": 0}},
+            ], base_revision=canvas["revision"])
+        self.store.begin_image_generation(
+            project_id, node_id, {"taskId": task_id, "count": 1}, base_revision=canvas["revision"],
         )
-        self.assertEqual(response.status_code, 200, response.text)
+
+    def _add_history(self, project_id, record):
+        # Browser metadata saves cannot establish server-owned tasks or terminal rows.
+        task_id, node_id = record["task_id"], record["result_node_id"]
+        self._begin_task(project_id, node_id, task_id)
+        if record["status"] == "succeeded":
+            png = BytesIO()
+            Image.new("RGB", (1, 1)).save(png, format="PNG")
+            asset = self.store.import_media(project_id, png.getvalue(), "fixture.png", "image/png")
+            image = {"asset_id": asset["asset_id"], "kind": "image"}
+            self.store.complete_image_generation(
+                project_id, node_id, [image], {**record, "outputs": [image]},
+                task_id=task_id, require_pending=True,
+            )
+        elif record["status"] == "cancelled":
+            self.store.cancel_image_generation(project_id, node_id, task_id, record)
+        else:
+            self.store.fail_image_generation(project_id, node_id, task_id, record, require_pending=True)
 
     def test_empty_console_has_no_tasks_and_no_projects(self):
         data = self.client.get("/api/global-tasks").json()
@@ -164,20 +180,7 @@ class GlobalTasksConsoleTests(unittest.TestCase):
     def test_live_inmemory_task_shown_and_cancel_reuses_project_endpoint(self):
         p1 = self._create_project("Alpha")
         pid = p1["id"]
-        opened = self.store.open_project(pid)
-        canvas = opened["canvas"]
-        response = self.client.patch(
-            f"/api/project-library/{pid}/canvas",
-            json={
-                "mutations": [
-                    {"op": "upsert_node", "node": {"id": "n1", "type": "prompt", "x": 0, "y": 0,
-                                                 "pendingTasks": [{"taskId": "live-1", "count": 1}], "pending": 1}},
-                    {"op": "set_canvas_meta", "history": []},
-                ],
-                "base_revision": int(canvas.get("revision") or 0),
-            },
-        )
-        self.assertEqual(response.status_code, 200, response.text)
+        self._begin_task(pid, "n1", "live-1")
         now = time.time()
         with CANVAS_TASK_LOCK:
             CANVAS_TASKS["live-1"] = {

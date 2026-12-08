@@ -21,6 +21,7 @@ import httpx
 import pytest
 
 from app.services.agent_ops_async import run_blocking_to_completion
+from app.services.generation_failures import has_image_acceptance_evidence, openai_image_submit_boundary
 from app.services.model_specs import load_specs
 from firefly_generation import (
     is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
@@ -35,16 +36,27 @@ SPEC.loader.exec_module(SDK)
 
 def bind_poll_download_ast(path, names, ns):
     tree = ast.parse((BASE / path).read_text(encoding='utf-8'))
-    selected = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
-    assert {n.name for n in selected} == set(names)
-    exec(compile(ast.Module(body=selected, type_ignores=[]), path, 'exec'), ns)
+    # Keep production module bindings without importing an app that can read local configuration.
+    def binding(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node.name
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            return node.targets[0].id
+        return None
+
+    bindings = [(binding(node), node) for node in tree.body]
+    selected = [(name, node) for name, node in bindings if name in names]
+    assert len(selected) == len(names) and {name for name, _ in selected} == set(names)
+    exec(compile(ast.Module(body=[node for _, node in selected], type_ignores=[]), path, 'exec'), ns)
 
 
 @pytest.fixture
 def ns():
-    scope = dict(httpx=httpx, asyncio=asyncio, Path=Path, Dict=typing.Dict, Any=typing.Any,
+    scope = dict(httpx=httpx, asyncio=asyncio, Path=Path, ContextVar=ContextVar, Dict=typing.Dict, Any=typing.Any,
                  Tuple=typing.Tuple, re=re, urllib=urllib, ipaddress=ipaddress, math=math,
                  load_specs=load_specs, run_blocking_to_completion=run_blocking_to_completion,
+                 has_image_acceptance_evidence=has_image_acceptance_evidence,
+                 openai_image_submit_boundary=openai_image_submit_boundary,
                  is_soon_provider=is_soon_provider,
                  is_comfly_image_provider=is_comfly_image_provider, match_seedream_image_spec=match_seedream_image_spec,
                  match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
@@ -60,7 +72,8 @@ def ns():
                  _GENERATION_DOWNLOAD_CHUNK_BYTES=1024**2, _GENERATION_DOWNLOAD_MAX_WORKERS=6)
     bind_poll_download_ast('app/core.py', {'ensure_public_generation_target', 'effective_protocol', 'effective_image_request_mode',
                         'normalize_image_request_mode', 'httpx_request_with_transient_retries', 'image_task_data', 'image_task_status',
-                        'bounded_seedream_size'}, scope)
+                        'bounded_seedream_size', 'image_task_fail_reason', 'IMAGE_TASK_SUCCESS_STATUSES',
+                        'IMAGE_TASK_FAILED_STATUSES'}, scope)
     scope.update(provider_protocol=lambda p: (p or {}).get('protocol', 'openai'), FIXED_PROTOCOL_PROVIDER_IDS=set(),
                  PER_MODEL_PROTOCOL_OPTIONS={'openai','gemini'}, PER_MODEL_REQUEST_MODE_OPTIONS={'openai-json','openai-video-proxy'},
                  SUPPORTED_IMAGE_REQUEST_MODES={'openai','openai-json','openai-video-proxy'},
@@ -71,13 +84,13 @@ def ns():
     scope['Mapping'] = typing.Mapping
     bind_poll_download_ast('app/services/media.py', {'_generation_reference_value', 'is_explicit_image_mask'}, scope)
     bind_poll_download_ast('app/services/generation.py', {'_download_generation_asset', '_parallel_range_download', 'image_task_url_for_provider',
-          'fetch_image_task_payload', 'wait_for_image_task', '_generate_soon_url_candidate',
+          'fetch_image_task_payload', 'image_query_outcome', 'wait_for_image_task', '_generate_soon_url_candidate',
           '_soon_seedream_wire_profile', 'image_request_wire_spec', '_generate_ai_image_impl',
           '_extract_generation_image', '_split_image_reference_roles', '_require_image_reference_limit',
           '_raise_unavailable_image_reference',
           'open_reference_preparation', 'record_reference_preparation', 'snapshot_reference_preparation', 'clear_reference_preparation',
           '_seedream_reference_pixel_limit', '_budgeted_prepared_references', '_prepare_json_image_references',
-          '_reference_report', '_budgeted_json_send'}, scope)
+          '_reference_report', '_budgeted_json_send', 'IMAGE_POLL_RECEIPT'}, scope)
     import importlib.util as _ilu
     _bspec = _ilu.spec_from_file_location('image_request_budget_poll493', 'app/services/image_request_budget.py')
     _budget_mod = _ilu.module_from_spec(_bspec)
@@ -89,7 +102,9 @@ def ns():
                  _reference_projection=_budget_mod.reference_projection,
                  _temporary_413_target=_budget_mod.temporary_413_target,
                  _REFERENCE_PREPARATION=ContextVar('poll493_refprep', default=None))
-    bind_poll_download_ast('app/services/providers.py', {'api_headers', '_soon_url_verified_target', '_soon_url_auto_provider'}, scope)
+    bind_poll_download_ast('app/services/providers.py', {
+        '_AGENT_BATCH_QUOTA_AUTH', 'api_headers', '_soon_url_verified_target', '_soon_url_auto_provider',
+    }, scope)
     scope.update(is_codex_provider=lambda p: False, is_gemini_cli_provider=lambda p: False,
                  is_apimart_provider=lambda p: (p or {}).get('protocol') == 'apimart',
                  bearer_auth_value=lambda key: 'Bearer '+key)
@@ -213,7 +228,6 @@ def configure_generation(ns):
               is_gpt_image_2_model=lambda m: False, model_spec_for=lambda m: {}, AI_REQUEST_TIMEOUT=30,
               APIMART_IMAGE_TASK_TIMEOUT=1, IMAGE_TASK_TIMEOUT=1, APIMART_IMAGE_POLL_INTERVAL=0,
               IMAGE_POLL_INTERVAL=0, APIMART_IMAGE_INITIAL_POLL_DELAY=0,
-              IMAGE_TASK_SUCCESS_STATUSES={'SUCCESS'}, IMAGE_TASK_FAILED_STATUSES={'FAILED'},
               IMAGE_TASK_UNKNOWN_STATUSES={'NOT_FOUND','UNKNOWN'}, IMAGE_TASK_UNKNOWN_TERMINAL_AFTER=2,
               extract_task_id=lambda p:p.get('task_id',''))
     for name in ('is_comfyui_provider','is_runninghub_provider','is_volcengine_provider','is_minimax_provider'):
