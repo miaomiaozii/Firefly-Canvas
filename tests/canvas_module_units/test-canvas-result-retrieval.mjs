@@ -79,6 +79,22 @@ function retrievalStatus(html,id) {
 }
 const retrievalNode = (api,node={id:'n',images:[]}) => api.nodeHtml(node,{cols:2,thumb:192,gridHeight:300},()=>'<saved/>');
 
+test('#639 R08 canonical archived output updates the project count before the queue refresh', async () => {
+    const items = ['saved','other'].map((output_id,index) => ({id:`slot-${index}`,index,output_id,status:'pending',can_retrieve:true}));
+    const {api,harness,state,calls} = await setup(dto({items}));
+    const badge = harness.element('smartRetrievalToggle');
+    const panel = await openRetrievalPanel(api,harness);
+    assert.equal(badge.getAttribute('aria-label'),'2 张待取回');
+    const requests = calls.length;
+    state.history = [{...log,outputs:[{output_id:'saved',asset_id:'asset-existing'}]}];
+    api.sync();
+    assert.equal(badge.getAttribute('aria-label'),'1 张待取回');
+    assert.equal(retrievalStatus(panel.innerHTML,'slot-0'),'第 1 张原图 · 已保存');
+    assert.equal(retrievalStatus(panel.innerHTML,'slot-1'),'第 2 张原图 · 待取回');
+    await api.retrieve('h',['slot-0']);
+    assert.equal(calls.length,requests,'the stale slot cannot be downloaded again');
+});
+
 test('#614 node and panel label sparse, mixed originals by their batch slots, not the presented order',async()=>{
     const group=dto({total:4,items:[
         {...dto().items[2],index:6,candidate_index:0,status:'retrying',can_retrieve:false},
@@ -287,12 +303,14 @@ test('partial success updates batch count without covering unavailable sibling',
 
 test('actual node body renderer prioritizes retrieval over failed generation actions and preserves 192×144 gap12',async()=>{
     const {ctx,api}=await setup(dto({items:dto().items.map(i=>({...i,status:'failed',can_retrieve:true,output_id:null}))}));
-    for(const name of ['projectVideoFailure','nodeBodyHtml']) {const start=source.indexOf(`function ${name}(`); evaluate(ctx,source.slice(start,source.indexOf('\n}',start)+2));}
+    loadModules(ctx,['canvas-generation-tasks.js']);
+    for(const name of ['generationTimeMs','projectGenerationTaskInfo','deriveImageNodeState','nodeBodyHtml']) {const start=source.indexOf(`function ${name}(`); evaluate(ctx,source.slice(start,source.indexOf('\n}',start)+2));}
     evaluate(ctx,'canvas={history:[{type:"online-image",result_node_id:"n",status:"failed"}],format:"firefly-canvas-v1"}');
     Object.assign(ctx,{isSmartAgentTaskNode:()=>false,isSmartConversationNode:()=>false,isSmartAgentNode:()=>false,imageForDisplay:x=>x});
     const node={id:'n',type:'smart-image',images:[],pendingTasks:[{taskId:'t',download:{history_id:'h'}}],failedGenerationTasks:[{error:'failed'}]};
     const before=JSON.stringify(node);
-    const html=ctx.nodeBodyHtml(node,{cols:2,rows:2,thumb:192,gridHeight:300});
+    const view=ctx.deriveImageNodeState({node,retrieval:api.nodeView(node)});
+    const html=ctx.nodeBodyHtml(node,{cols:2,rows:2,thumb:192,gridHeight:300},view);
     assert.equal((html.match(/data-retrieval-slot=/g)||[]).length,4);
     assert.match(html,/width:192px;height:144px/); assert.match(html,/gap:12px/);
     assert.doesNotMatch(html,/data-image-task-retry|重新生成<\/button>/);

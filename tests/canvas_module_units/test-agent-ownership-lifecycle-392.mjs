@@ -40,7 +40,7 @@ function editor(initial=seed()){
         pendingRemoteUpdatedAt:0,pendingAgentMergeFingerprint:'',pendingAgentMergeUndo:false,
         conversationCanvasLastAcceptedRevision:0,smartGenerationNodeRevisions:new Map(),smartNodeRunTokens:new Map(),smartRunTokens:new Map(),
         projectMediaImportCache:new Map(),activeProjectMediaImports:0,projectMediaImportWaiters:[],
-        savedImageSubmissionScope:null,
+        savedImageSubmissionScope:null, smartProjectImageFailureScopes:new Map(),
         SMART_LOG_PREVIEW_NODE_ID:'__preview__',DEBOUNCED_SAVE_MS:3000,viewport:{x:0,y:0,scale:1},canvasDefaultSmartSettings:{},initialSmartSettings:{},
         smartSaveButton:null,smartHistoryModal:null,smartSettingsModal:null,assetLibraryOpen:false,
         // Rendering and unrelated background polling are browser I/O, not the

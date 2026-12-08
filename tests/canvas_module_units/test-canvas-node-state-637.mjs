@@ -8,30 +8,31 @@ function stateFor(){
     const {ctx} = createCanvasContext();
     loadModules(ctx, ['i18n-core.js', 'canvas-node-types.js', 'canvas-core.js', 'canvas-state.js', 'canvas-layout-utils.js', 'canvas-generation-tasks.js']);
     evaluate(ctx, declarations('smart-canvas.js'));
-    return globalFunction(ctx, 'nodeStateFor');
+    const derive = globalFunction(ctx, 'deriveImageNodeState');
+    return (node, items, review) => derive({node, review, retrieval:{group:{items}}}).badge;
 }
 
 test('#637 in-progress nodes never expose charged or regen', () => {
     const nodeStateFor = stateFor();
     const charged = {unverified:[{id:'t1'}]};
-    assert.equal(nodeStateFor({pending:2, needsRegeneration:true}, [], charged, true), '');
-    assert.equal(nodeStateFor({running:true, resultDeleted:true}, [], charged, true), '');
-    assert.equal(nodeStateFor({queued:true, needsRegeneration:true}, [], charged, true), '');
+    assert.equal(nodeStateFor({pending:2, needsRegeneration:true}, [], charged), '');
+    assert.equal(nodeStateFor({running:true, resultDeleted:true}, [], charged), '');
+    assert.equal(nodeStateFor({queued:true, needsRegeneration:true}, [], charged), '');
 });
 
 test('#637 settled nodes keep the existing state precedence', () => {
     const nodeStateFor = stateFor();
-    assert.equal(nodeStateFor({needsRegeneration:true}, [], null, false), 'regen');
-    assert.equal(nodeStateFor({resultDeleted:true}, [], null, false), 'regen');
-    assert.equal(nodeStateFor({}, [], {abandoned:true}, false), 'charged');
-    assert.equal(nodeStateFor({}, [], {unverified:[{id:'t1'}]}, false), 'charged');
-    assert.equal(nodeStateFor({}, [], null, false), '');
+    assert.equal(nodeStateFor({needsRegeneration:true}, [], null), 'regen');
+    assert.equal(nodeStateFor({resultDeleted:true}, [], null), 'regen');
+    assert.equal(nodeStateFor({}, [], {abandoned:true}), '');
+    assert.equal(nodeStateFor({}, [], {unverified:[{id:'t1'}]}), 'charged');
+    assert.equal(nodeStateFor({}, [], null), '');
 });
 
 test('#637 fetching wins over in-progress and over charged', () => {
     const nodeStateFor = stateFor();
     const fetching = [{status:'downloading', downloaded_bytes:10, total_bytes:100}];
-    assert.equal(nodeStateFor({pending:1}, fetching, {unverified:[{id:'t1'}]}, true), 'fetch');
-    assert.equal(nodeStateFor({}, [{status:'retrying'}], null, false), 'fetch');
-    assert.equal(nodeStateFor({}, [{status:'recovering'}], null, false), 'fetch');
+    assert.equal(nodeStateFor({pending:1}, fetching, {unverified:[{id:'t1'}]}), 'fetch');
+    assert.equal(nodeStateFor({}, [{status:'retrying'}], null), 'fetch');
+    assert.equal(nodeStateFor({}, [{status:'recovering'}], null), 'fetch');
 });

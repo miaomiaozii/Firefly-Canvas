@@ -2473,21 +2473,9 @@ for (const scenario of ['no outputs', 'cancelled', 'http error', 'network error'
     const failures = [{taskId:'failed-1', error:'provider failed', at:123}];
     const node = {id:'branch', type:'smart-image', images:[], failedGenerationTasks:failures};
     const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
-    const source = readFileSync('static/js/smart-canvas.js', 'utf8');
-    for(const name of ['nodeBodyHtml', 'failedGenerationBodyHtml', 'projectImageRecoveryButtonHtml', 'projectImageRecoveryActionsHtml']){
-        const start = source.indexOf(`function ${name}(`);
-        const end = source.indexOf('\n}', start) + 2;
-        assert.ok(start >= 0 && end > start);
-        evaluate(ctx, source.slice(start, end));
-    }
-    Object.assign(ctx, {
-        isSmartAgentTaskNode:()=>false, isSmartConversationNode:()=>false,
-        isSmartAgentNode:()=>false, isSmartImageNode:()=>true,
-        smartRecoverableImageTask:()=>null, imageForDisplay:image=>image,
-        escapeHtml:String, escapeAttr:String,
-    });
+    const card = bindFailedImageCard(ctx, harness, node);
     let rendered = '';
-    ctx.render = () => { rendered = globalFunction(ctx, 'nodeBodyHtml')(node, {width:100, height:100}); };
+    ctx.render = () => { rendered = card().html; };
     ctx.render();
     const before = rendered;
     assert.match(before, /data-image-task-retry="branch"/);
@@ -2509,7 +2497,9 @@ for (const scenario of ['no outputs', 'cancelled', 'http error', 'network error'
 function bindFailedImageCard(ctx, harness, node){
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
     loadHostFunctions(ctx, source, ['nodeBodyHtml', 'failedGenerationBodyHtml', 'smartRecoverableImageTask',
-        'projectImageRecoveryButtonHtml', 'projectImageRecoveryActionsHtml', 'imageTaskRecoverBodyHtml', 'bindNodeEvents']);
+        'projectImageRecoveryButtonHtml', 'projectImageRecoveryActionsHtml', 'imageTaskRecoverBodyHtml', 'bindNodeEvents',
+        'deriveImageNodeState', 'readImageNodeState', 'generationTimeMs', 'latestGenerationByNode',
+        'projectGenerationTaskInfo', 'projectVideoFailure']);
     const el = harness.makeElement();
     el.dataset.id = node.id;
     Object.assign(ctx, {
@@ -2521,10 +2511,9 @@ function bindFailedImageCard(ctx, harness, node){
         world:{querySelectorAll:selector=>selector === '.image-node' ? [el] : []},
     });
     const render = globalFunction(ctx, 'nodeBodyHtml');
-    const recoveryState = globalFunction(ctx, 'smartProjectImageRecoveries');
     const bind = globalFunction(ctx, 'bindNodeEvents');
     return () => {
-        const html = render(node, {width:100, height:100}, recoveryState(node));
+        const html = render(node, {width:100, height:100});
         const buttons = [...html.matchAll(/<button\b[^>]*>/g)].map(([tag]) => {
             const button = harness.makeElement('button');
             for(const [,name,value] of tag.matchAll(/data-([\w-]+)="([^"]*)"/g)){
@@ -2673,6 +2662,147 @@ function imageHistoryFixture(taskCount=1){
         url:`/api/project-library/proj-1/image-generation-tasks/${taskId}`,
         card:bindFailedImageCard(ctx, harness, node)};
 }
+
+function historyReceiptFixture(specs){
+    const f = imageHistoryFixture(specs.length);
+    const records = Array.from(evaluate(f.ctx, 'canvas.history'), (row, i) => ({...row,
+        id:`receipt-${i}`, type:'online-image', outputs:[], download_generation:`first-${i}`, ...specs[i]}));
+    let server = {...evaluate(f.ctx, 'canvas'), history:records};
+    const adopt = (history, {acceptedDeletedHistoryIds, ...fields} = {}) => {
+        const nextCanvas = {...server, history, revision:server.revision + 1, ...fields};
+        const view = {...nextCanvas, nodes:[f.node]};
+        f.ctx.__receiptView = view;
+        evaluate(f.ctx, 'canvas = __receiptView');
+        globalFunction(f.ctx, 'reconcileSmartImageHistory')({view, projectId:'proj-1', previousCanvas:server,
+            nextCanvas, acceptedDeletedHistoryIds});
+        server = nextCanvas;
+        return view;
+    };
+    f.ctx.__receiptView = server;
+    evaluate(f.ctx, 'canvas = __receiptView');
+    return {...f, records, adopt};
+}
+
+const receiptStatus = error => fakeResponse({data:{status:'failed', submission_unknown:true, can_recover:true, error}});
+
+test('#639 R04a: accepted deletion clears only the matching card/cache and rejects late manual recovery after Undo', async () => {
+    const {ctx, node, harness, calls, card, records:[target, sibling], adopt} = historyReceiptFixture([{}, {}]);
+    const standalone = {taskId:'project_img_standalone', error:'standalone failure', at:100};
+    const charge = {taskId:target.task_id, error:'possible charge', submissionUnknown:true, at:1};
+    node.failedGenerationTasks = [standalone, charge];
+    node.generationSubmissions = [{idempotencyKey:'independent-paid-intent'}];
+    let finishOld, finishRestored;
+    harness.fetchResponder = (url) => {
+        if(url.endsWith('?recover=0')) return receiptStatus(url.includes(sibling.task_id) ? 'sibling' : 'current receipt');
+        return new Promise(resolve => {
+            if(!finishOld) finishOld = resolve;
+            else finishRestored = resolve;
+        });
+    };
+    const scan = () => globalFunction(ctx, 'resumeSmartProjectImageFailures')();
+    const recoveries = () => globalFunction(ctx, 'smartProjectImageRecoveries')(node);
+    scan();
+    await tick();
+    card().click('[data-image-task-query]', target.task_id);
+    await tick();
+    assert.ok(finishOld);
+    adopt([sibling], {acceptedDeletedHistoryIds:[target.id]});
+    assert.deepEqual(Array.from(recoveries(), item => item.taskId), [sibling.task_id], 'only the retired receipt loses its recovery');
+    assert.deepEqual(node.failedGenerationTasks, [standalone, charge]);
+    assert.equal(node.generationSubmissions[0].idempotencyKey, 'independent-paid-intent');
+    assert.match(card().html, /standalone failure/);
+    adopt([{...target, download_generation:'restored'}, sibling]);
+    scan();
+    await tick();
+    assert.equal(harness.fetchLog.filter(({url}) => url.includes(sibling.task_id)).length, 1, 'preserve sibling checked cache');
+    assert.equal(harness.fetchLog.filter(({url}) => url.endsWith(`${target.task_id}?recover=0`)).length, 2);
+    card().click('[data-image-task-query]', target.task_id);
+    await tick();
+    assert.ok(finishRestored);
+    const before = calls.length;
+    finishOld(fakeResponse({data:{status:'succeeded', result:{history_recorded:true, result_node_id:node.id,
+        history_record:target, final_node:{id:node.id, images:[{url:'/old-aba.png'}]}}}}));
+    await tick();
+    assert.equal(calls.length, before, 'late recovery must not render or save');
+    assert.equal(node.images.length, 0);
+    assert.equal(recoveries().find(item => item.taskId === target.task_id).querying, true, 'old finally cannot clear replacement');
+    finishRestored(receiptStatus('restored response'));
+    await tick();
+    assert.equal(recoveries().find(item => item.taskId === target.task_id).error, 'restored response');
+});
+
+test('#639 R04b: contiguous uncapped deletion cancels only its backoff and ignores stale status JSON after Undo', async () => {
+    const {ctx, node, harness, advance, records:[target, sibling], adopt, resume} = historyReceiptFixture([{}, {}]);
+    let finishOld;
+    harness.fetchResponder = url => url.includes(sibling.task_id)
+        ? fakeResponse({ok:false, status:503})
+        : harness.fetchLog.filter(({url:read}) => read.includes(target.task_id)).length === 1
+            ? {ok:true, json:() => new Promise(resolve => { finishOld = resolve; })}
+            : receiptStatus('restored authoritative response');
+    resume();
+    await tick();
+    assert.ok(finishOld);
+    const siblingTimer = harness.timers.find(timer => timer.due === 1000);
+    assert.ok(siblingTimer);
+    adopt([sibling]);
+    adopt([{...target, download_generation:'restored'}, sibling]);
+    resume();
+    await tick();
+    finishOld({status:'failed', submission_unknown:true, can_recover:true, error:'stale JSON'});
+    await tick();
+    const [recovery] = globalFunction(ctx, 'smartProjectImageRecoveries')(node);
+    assert.equal(recovery.error, 'restored authoritative response');
+    assert.equal(siblingTimer.cancelled, false);
+    await advance(1000);
+    assert.equal(harness.fetchLog.filter(({url}) => url.includes(sibling.task_id)).length, 2);
+    assert.equal(harness.fetchLog.filter(({url}) => url.includes(target.task_id)).length, 2);
+});
+
+test('#639 R04b: cancel precisely the retired receipt backoff; preserve capped, unavailable and skipped-revision absence', async () => {
+    const {ctx, harness, records:[target, sibling], adopt, resume} = historyReceiptFixture([{}, {}]);
+    harness.fetchResponder = () => fakeResponse({ok:false, status:503});
+    resume();
+    await tick();
+    const retries = harness.timers.filter(timer => timer.due === 1000);
+    assert.equal(retries.length, 2);
+    const capped = Array.from({length:5000}, (_, i) => ({id:`unrelated-${i}`}));
+    adopt(capped);
+    adopt([], {history_unavailable:true});
+    adopt([target, sibling], {history_unavailable:false});
+    adopt([sibling], {revision:15});
+    assert.equal(retries.filter(timer => timer.cancelled).length, 0);
+    adopt([sibling], {acceptedDeletedHistoryIds:[target.id]});
+    assert.equal(retries.filter(timer => timer.cancelled).length, 1, 'explicit acknowledgement still resolves a previously seen receipt');
+    assert.equal(evaluate(ctx, 'projectImageFailureScope().reads.size'), 1);
+});
+
+test('#639 R04a: an approval for an old normal failure cannot authorize retry after same-ID Undo', async () => {
+    const {ctx, node, harness, card, records:[target, sibling], adopt, resume} = historyReceiptFixture([
+        {submission_unknown:false, can_recover:false, completed_at:4}, {submission_unknown:false, can_recover:false},
+    ]);
+    const ordinary = {taskId:target.task_id, error:'normal projection', at:9};
+    const other = {taskId:sibling.task_id, error:'sibling projection', at:1};
+    node.failedGenerationTasks = [ordinary, other];
+    let approve;
+    ctx.ffDialog = {ask:() => new Promise(resolve => { approve = resolve; })};
+    harness.fetchResponder = () => fakeResponse({data:{status:'failed', can_recover:false,
+        request_payload:{result_node_id:node.id, prompt:'test'}}});
+    resume();
+    await tick();
+    card().click('[data-image-task-retry]', target.task_id);
+    await tick();
+    assert.ok(approve);
+    adopt([target, sibling], {nodes:[{...node, failedGenerationTasks:[ordinary, other]}]});
+    adopt([sibling], {acceptedDeletedHistoryIds:[target.id], nodes:[{...node, failedGenerationTasks:[other]}]});
+    assert.deepEqual(Array.from(node.failedGenerationTasks), [other]);
+    node.failedGenerationTasks = [ordinary, other];
+    adopt([{...target, download_generation:'restored'}, sibling], {nodes:[{...node, failedGenerationTasks:[ordinary, other]}]});
+    resume();
+    await tick();
+    approve(true);
+    await tick();
+    assert.deepEqual(harness.fetchLog.map(({options}) => options?.method ?? 'GET'), ['GET']);
+});
 
 for(const [name, fail] of [
     ['503', () => fakeResponse({ok:false, status:503})],
@@ -2860,6 +2990,24 @@ test('#543 return3: retry reads only the failure named by the current card', asy
     assert.equal(harness.fetchLog.length, 1, 'a stale button cannot retry a newer task');
     node.failedGenerationTasks.pop();
     assert.deepEqual(fromContext(node.failedGenerationTasks), [{taskId:'project_img_old', at:10}, latest]);
+});
+
+test('#639 R02 records the new failure on the canonical node even when the terminal broadcast replaced the polled node', async () => {
+    const taskId = 'project_img_new_failure';
+    const prior = {id:'result', type:'smart-image', images:[], resultDeleted:true, pendingTasks:[{taskId, kind:'image'}]};
+    const canonical = {id:prior.id, type:prior.type, images:[], resultDeleted:true};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[prior], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[prior], history:[]}});
+    ctx.__terminalOwner = canonical;
+    harness.fetchResponder = () => {
+        evaluate(ctx, 'canvasState.nodes = canvas.nodes = [__terminalOwner]');
+        return fakeResponse({data:{status:'failed', can_recover:false, error:'terminal refusal'}});
+    };
+    const settled = globalFunction(ctx, 'resumeSmartPendingNode')(prior);
+    harness.advanceTimers();
+    await settled;
+    assert.equal(canonical.failedGenerationTasks?.[0]?.taskId, taskId);
+    assert.equal(prior.failedGenerationTasks, undefined);
 });
 
 for(const mode of ['poll', 'reload', 'dispatching']) test(`#543 return2: ${mode} manual image recovery`, async () => {

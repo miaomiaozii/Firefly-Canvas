@@ -329,11 +329,10 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("title=\"${escapeAttr(modelMeta.raw)}\"", self.source)
 
     def test_generation_has_persistent_pending_feedback_and_result_entry_effect(self):
-        # #236：即梦已退役，pending 判定只剩 node.pending / 排队态。
-        self.assertIn("const isPending = Boolean(node.pending || isQueued);", self.source)
+        self.assertIn("const isPending = state?.pending ??", self.source)
         self.assertIn("function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId='', activeBatch=null){", self.source)
-        self.assertIn("if(node.pending && !partialBatch){", self.source)
-        self.assertNotIn("if(node.pending && imgs.length === 0){", self.source)
+        self.assertIn("if(body === 'generating'){", self.source)
+        self.assertIn("generationPlaceholderHtml(layout, count, false, progress, imgs,", self.source)
         self.assertIn("generation-placeholder", self.source)
         self.assertIn(".generation-placeholder-copy", self.styles)
         # #637 A：恢复 121ce2c3 的无限循环动效，#597 的静态断言改为断言动效存在；

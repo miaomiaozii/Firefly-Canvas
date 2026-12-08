@@ -238,7 +238,7 @@ for (const lateEdit of [false, true]) {
     debouncedSaveTimer:null, canvasSyncInFlight:false, canvasProjectGone:false,
     pendingRemoteUpdatedAt:0, pendingAgentMergeFingerprint:'', pendingAgentMergeUndo:false,
     // Only function declarations are loaded above; module state they read must be seeded here.
-    savedImageSubmissionScope:null,
+    savedImageSubmissionScope:null, smartProjectImageFailureScopes:new Map(),
     conversationCanvasLastAcceptedRevision:0, smartGenerationNodeRevisions:new Map(),
     smartNodeRunTokens:new Map(), smartRunTokens:new Map(), SMART_LOG_PREVIEW_NODE_ID:'__preview__',
     DEBOUNCED_SAVE_MS:3000, viewport:{x:0,y:0,scale:1}, canvasDefaultSmartSettings:{},

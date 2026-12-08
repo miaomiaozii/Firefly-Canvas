@@ -26,7 +26,7 @@ async function retrieval(count, lang='en', bytes=0) {
     const e = fixture([node]);
     loadModules(e.ctx,['canvas-result-retrieval.js']);
     e.ctx.StudioI18n = {lang:() => lang};
-    const group = {project_id:'unit-392',history_id:'history',task_id:'task',node_id:node.id,items:Array.from({length:count},(_,index) => ({id:`item-${index}`,index,output_id:`out-${index}`,status:'failed',can_retrieve:true,remaining_seconds:90,downloaded_bytes:bytes,total_bytes:1024,error:'Long <failure> '.repeat(80)}))};
+    const group = {project_id:'unit-392',history_id:'history',task_id:'task',node_id:node.id,generation_active:false,items:Array.from({length:count},(_,index) => ({id:`item-${index}`,index,output_id:`out-${index}`,status:'failed',can_retrieve:true,remaining_seconds:90,downloaded_bytes:bytes,total_bytes:1024,error:'Long <failure> '.repeat(80)}))};
     const api = e.ctx.canvasResultRetrieval;
     api.configure({getProjectId:() => 'unit-392',getHistory:() => [{id:'history',task_id:'task',result_node_id:node.id}],fetch:async() => ({ok:true,json:async() => ({groups:[group]})})});
     await api.refresh();

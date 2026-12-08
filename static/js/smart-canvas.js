@@ -1862,14 +1862,69 @@ function nodeGrowthBlocked(node, width, height){
         return x < otherX + otherW && x + width > otherX && y < otherY + otherH && y + height > otherY;
     });
 }
-// #637 E：节点状态钩子（review 949）。取回中以取回模块的 working 状态为准；进行中
-// （生成中 / 排队中）不再输出 charged 与 regen，避免与运行中的金色环同时出现两种状态。
-function nodeStateFor(node, retrievalItems, reviewState, inProgress){
-    if((retrievalItems || []).some(item => ['downloading','retrying','recovering'].includes(item?.status))) return 'fetch';
-    if(inProgress) return '';
-    if((reviewState?.unverified?.length > 0) || reviewState?.abandoned === true || smartFailedGenerationTasks(node).some(task => task?.submissionUnknown === true)) return 'charged';
-    if(node?.needsRegeneration === true || node?.resultDeleted === true) return 'regen';
-    return '';
+function generationTimeMs(value){
+    const stamp = Number(value);
+    // Project receipts use epoch seconds in createdAt but epoch milliseconds in stage progress and canvas data.
+    return stamp >= 1e9 && stamp < 1e11 ? stamp * 1000 : Number.isFinite(stamp) && stamp > 0 ? stamp : 0;
+}
+function deriveImageNodeState({node, tasks=[], latest=null, failures=[], recoveries=[], recoverTask=null,
+    review=null, retrieval=null, partial=null, videoFailure=null, editable=true, now}){
+    const images = node.images || [];
+    const generationTasks = tasks.filter(task => task.taskId !== retrieval?.retiredTaskId);
+    const retrievalOnly = Boolean(retrieval?.retiredTaskId && !generationTasks.length);
+    const pending = !partial && !retrievalOnly && Boolean(node.pending);
+    const queued = !partial && !retrievalOnly && !pending && !images.length && Boolean(node.queued);
+    const running = !partial && !retrievalOnly && Boolean(node.running || pending);
+    const active = running || queued || generationTasks.some(task => !task.failed);
+    const cancelled = !active && latest?.status === 'cancelled';
+    const superseded = task => cancelled && task && !task.submissionUnknown && !task.statusUnavailable
+        && (task.taskId === latest.taskId || (generationTimeMs(task.at) > 0 && generationTimeMs(task.at) <= latest.at));
+    let failure = latestSmartImageFailure(node, failures);
+    if(superseded(failure)) failure = null;
+    if(superseded(recoverTask)) recoverTask = null;
+    // #81: cancellation and the elapsed label must refer to the same project generation, never to a download receipt.
+    const originalTask = projectGenerationTaskInfo(generationTasks, node.runStartedAt);
+    const progress = (originalTask ? generationTasks.find(task => task.taskId === originalTask.taskId)
+        : generationTasks.find(task => task.progress))?.progress || {};
+    const reviewInBody = !images.length && !active;
+    const callsForReview = review?.waiting || review?.unverified?.length;
+    const retrievalItems = partial ? [] : retrieval?.group.items || [];
+    const fetching = retrievalItems.some(item => ['downloading','retrying','recovering'].includes(item.status));
+    const videoCard = videoFailure?.status === 'failed' && (!images.some(img => img?.url && !img.loopInputPreview)
+        || videoFailure.can_recover === true || videoFailure.code === 'video_registration_unsent');
+    const body = reviewInBody && callsForReview ? 'review'
+        : videoCard && !images.length && !pending ? 'video'
+        : !partial && retrieval?.settled && retrieval.hasMissing ? 'retrieval'
+        : running ? 'generating' : queued ? 'queued'
+        : recoverTask && !images.length ? 'recover'
+        : failure && !images.length ? 'failure'
+        : partial ? 'partial' : images.length ? 'media'
+        : node.resultDeleted === true || node.needsRegeneration === true ? 'regen' : 'empty';
+    // An abandon note is not an unverified submission. Sibling receipts can still own charge evidence.
+    const charged = review?.unverified?.length || failure?.submissionUnknown || recoveries.some(task => task.submissionUnknown) || partial?.unknown && !partial.abandoned;
+    // #597/#637: the existing badge and ring consume one state; an active generation cannot also look charged or deleted.
+    const badge = fetching ? 'fetch' : active ? '' : charged ? 'charged' : body === 'regen' ? 'regen' : '';
+    const storedStart = generationTimeMs(node.runStartedAt);
+    const useReceiptTime = !active && latest?.startedAt > 0 && latest.startedAt >= storedStart
+        && latest.at >= latest.startedAt && ['succeeded','partial_failed'].includes(latest.status);
+    // An accepted retry can finish on a node that still carries the replaced run's start.
+    const start = active && originalTask ? originalTask.startedAt : useReceiptTime ? latest.startedAt : storedStart;
+    const end = active ? 0 : useReceiptTime ? latest.at : generationTimeMs(node.runFinishedAt);
+    const elapsed = end ? (useReceiptTime ? latest.runMs ?? end - start : Number(node.runElapsedMs) || end - start) : now - start;
+    const clock = !cancelled && !node.runTimerHidden && start && !retrievalOnly && (running || end && elapsed > 0)
+        && (elapsed >= 1000 || !retrieval) ? {elapsed:Math.max(0, elapsed), running} : null;
+    return {body, badge, clock, cancelled, pending:pending || queued, running:Boolean(node.running && running),
+        review, reviewInBody, retrieval, retrievalItems, partial, progress, videoCard, videoFailure,
+        actions:{task:originalTask, failure, recoverTask, recoveries:partial ? recoveries.filter(task => task.taskId !== partial.taskId) : recoveries,
+            regenerate:body === 'regen' && !active && !callsForReview && !recoveries.length}, editable};
+}
+function readImageNodeState(node, latest=undefined, partial=undefined, recoveries=undefined){
+    return deriveImageNodeState({node, tasks:smartPendingTasks(node),
+        latest:latest === undefined ? latestGenerationByNode(canvas?.history).get(node.id) : latest,
+        failures:smartFailedGenerationTasks(node, {all:true}), recoveries:recoveries ?? smartProjectImageRecoveries(node),
+        recoverTask:smartRecoverableImageTask(node), review:savedImageSubmissionReview(node),
+        retrieval:window.canvasResultRetrieval?.nodeView?.(node), partial:partial === undefined ? smartPartialBatch(node) : partial,
+        videoFailure:projectVideoFailure(node.id), editable:!canvas?.versionRestoreRequiresReload, now:nowMs()});
 }
 function imageLayout(images, scale=1, node=null){
     if(node?.type === NODE_TYPE_GROUP){
@@ -5751,7 +5806,10 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     rememberLocalEditReceipts(serverCanvas);
     const remoteNodes = hydrateProjectMediaReferences((Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean));
     const serverRevision = Number(serverCanvas.revision || 0);
-    const previousServer = smartCanvasPendingState().server;
+    const {server:previousServer, journal} = smartCanvasPendingState();
+    const pruneRetired = isProjectCanvasData(serverCanvas) && options.historyAvailabilityAuthoritative !== false
+        ? canvasCore.reconcileSmartImageHistory?.({view:canvas, projectId:smartProjectId(), previousCanvas:previousServer,
+            nextCanvas:serverCanvas, journal, acceptedDeletedHistoryIds:options.acceptedDeletedHistoryIds}) : null;
     if(isProjectCanvasData(serverCanvas) && serverRevision > Number(previousServer?.revision || 0)){
         rememberRemovedImageSubmissions(previousServer, remoteNodes);
     }
@@ -5786,6 +5844,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
         if(Object.prototype.hasOwnProperty.call(serverCanvas, key)) canvas[key] = serverCanvas[key];
     }
     replaySmartCanvasPending();
+    pruneRetired?.(canvas);
     canvas.history = sortSmartHistoryLogs(canvas.history || []);
     let createdRemoteTaskCards = false;
     canvasState.nodes.forEach(node => {
@@ -6588,10 +6647,10 @@ function smartProjectId(){
 // materialize + 刷新 persistedCoreSnapshot/persistedDurableSnapshot + render。
 // 项目画布变更端点的 409 冲突恢复与成功响应统一走这里（此前 deleteSmartProjectOriginal
 // 一处两份、其他路径各写各的轻量版，已漂移）。
-async function adoptServerCanvas(serverCanvasData, {activeTaskLogs = null, settleMs = 0} = {}){
+async function adoptServerCanvas(serverCanvasData, {activeTaskLogs = null, settleMs = 0, acceptedDeletedHistoryIds} = {}){
     // No materialize await and no destructive fallback on ignored/error:
     // all dedicated responses use the same stale guard and pending replay.
-    if(!serverCanvasData || !applyMergedServerCanvas(serverCanvasData)) return Number(canvas?.revision || 0);
+    if(!serverCanvasData || !applyMergedServerCanvas(serverCanvasData, {acceptedDeletedHistoryIds})) return Number(canvas?.revision || 0);
     if(activeTaskLogs !== null) canvas.history = mergeSmartActiveHistoryTaskLogs(canvas.history, activeTaskLogs);
     settleSmartCanvasPendingView();
     rebuildMarkedAssetIdsFromNodes();
@@ -9432,7 +9491,7 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
         }
         const data = result.data;
         if(projectHistory && data.canvas){
-            await adoptServerCanvas(data.canvas, {activeTaskLogs});
+            await adoptServerCanvas(data.canvas, {activeTaskLogs, acceptedDeletedHistoryIds:[historyId]});
             if(!isCurrent()) return;
         } else {
             canvas.history = mergeSmartActiveHistoryTaskLogs(
@@ -10408,20 +10467,20 @@ function localEditBodyHtml(node){
         </div>
     </div>`;
 }
-function smartProjectTaskInfo(node){
-    // #81：节点上是否存在项目级生成任务（图片/视频）——供占位面板渲染取消按钮与已等待时长。
-    if(!node) return null;
-    for(const task of smartPendingTasks(node)){
+function projectGenerationTaskInfo(tasks, legacyStart){
+    for(const task of tasks){
         const tid = String(task?.taskId || '');
-        if(tid.startsWith('project_img_') || tid.startsWith('project_vid_')){
-            return {
-                taskId:tid,
-                kind:tid.startsWith('project_vid_') ? 'video' : 'image',
-                startedAt:Number(task?.progress?.started_at) || Number(node?.runStartedAt) || Number(task?.createdAt) || 0
-            };
-        }
+        if(task.failed || !(tid.startsWith('project_img_') || tid.startsWith('project_vid_'))) continue;
+        const kind = tid.startsWith('project_vid_') ? 'video' : 'image';
+        // A retry can inherit the node's old clock. Its own receipt is the only start authority for an image task.
+        const startedAt = generationTimeMs(task.progress?.started_at) || generationTimeMs(task.createdAt ?? task.created_at)
+            || (kind === 'video' ? generationTimeMs(legacyStart) : 0);
+        return {taskId:tid, kind, startedAt};
     }
     return null;
+}
+function smartProjectTaskInfo(node){
+    return node ? projectGenerationTaskInfo(smartPendingTasks(node), node.runStartedAt) : null;
 }
 async function cancelNodeGenerationTask(nodeId, button=null){
     const node = canvasState.nodes.find(item => String(item?.id || '') === String(nodeId || ''));
@@ -10735,7 +10794,7 @@ function unverifiedImageSubmissionsHtml(node, review, overlay){
     </div>`;
 }
 
-function nodeBodyHtml(node, layout, recoveries=[]){
+function nodeBodyHtml(node, layout, state=null){
     if(isSmartAgentTaskNode(node)) return agentTaskNodeBodyHtml(node);
     if(node.type === NODE_TYPE_GROUP) return smartGroupBodyHtml(node);
     if(isSmartConversationNode(node)) return conversationNodeBodyHtml(node);
@@ -10744,35 +10803,23 @@ function nodeBodyHtml(node, layout, recoveries=[]){
     if(node.type === NODE_TYPE_LOOP) return smartLoopBodyHtml(node);
     if(node.type === NODE_TYPE_LOCAL_EDIT) return localEditBodyHtml(node);
     const imgs = (node.images || []).map(imageForDisplay);
-    const partialBatch = layout.partialBatch;
-    if(partialBatch) recoveries = recoveries.filter(task => task.taskId !== partialBatch.taskId);
-    const videoFailure = projectVideoFailure(node.id);
-    const showVideoFailure = videoFailure?.status === 'failed' && (!smartNodeHasDisplayResult(node)
-        || videoFailure.can_recover === true || videoFailure.code === 'video_registration_unsent');
-    const videoCard = showVideoFailure ? projectVideoFailureHtml(node, videoFailure) : '';
+    state ||= readImageNodeState(node, undefined, layout.partialBatch || null);
+    const {body, partial:partialBatch, retrieval, progress, actions} = state;
+    const {task:taskInfo, failure, recoverTask, recoveries} = actions;
+    const videoCard = state.videoCard ? projectVideoFailureHtml(node, state.videoFailure) : '';
     const recoveryOverlay = videoCard + (recoveries.length ? projectImageRecoveryActionsHtml(node, recoveries, true) : '');
-    if(videoCard && !imgs.length && !node.pending) return recoveryOverlay;
-    const retrievalBody = !partialBatch && window.canvasResultRetrieval?.nodeHtml(node, layout, (source, index, style) => {
+    if(body === 'review') return unverifiedImageSubmissionsHtml(node, state.review, false);
+    if(body === 'video') return recoveryOverlay;
+    if(body === 'retrieval') return recoveryOverlay + window.canvasResultRetrieval.nodeHtml(node, layout, (source, index, style) => {
         const img = imageForDisplay(source);
         return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
-    });
-    if(retrievalBody) return recoveryOverlay + retrievalBody;
-    const recoverTask = smartRecoverableImageTask(node);
-    if(recoverTask && imgs.length === 0){
-        return recoveryOverlay + imageTaskRecoverBodyHtml(node, recoverTask, layout);
-    }
-    const [failure] = !node.pending && !smartPendingTasks(node).length ? smartFailedGenerationTasks(node) : [];
-    if(failure && imgs.length === 0) return failedGenerationBodyHtml(node, failure, layout, recoveries);
-    if(node.queued && imgs.length === 0 && !node.pending){
-        const queuedProgress = smartPendingTasks(node).find(task => task?.progress)?.progress || {};
-        return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, queuedProgress, [], [], smartProjectTaskInfo(node), node.id);
-    }
-    if(node.pending && !partialBatch){
+    }, retrieval.group);
+    if(body === 'recover') return recoveryOverlay + imageTaskRecoverBodyHtml(node, recoverTask, layout);
+    if(body === 'failure') return failedGenerationBodyHtml(node, failure, layout, recoveries);
+    if(body === 'queued') return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, progress, [], [], taskInfo, node.id);
+    if(body === 'generating'){
         // 按提交时固化的 _batchTotal 渲染占位格，写回期间格子数和几何不变，已写回的图按候选位置填入。
         const count = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node.pending) || 1));
-        const taskInfo = smartProjectTaskInfo(node);
-        const tasks = smartPendingTasks(node);
-        const progress = (taskInfo ? tasks.find(task => task.taskId === taskInfo.taskId) : tasks.find(task => task?.progress))?.progress || {};
         const activeBatch = taskInfo?.kind === 'image' ? window.canvasResultRetrieval?.activeSlots(node, taskInfo.taskId, count) : null;
         return recoveryOverlay + generationPlaceholderHtml(layout, count, false, progress, imgs, progress.candidate_phases, taskInfo, node.id, activeBatch);
     }
@@ -10804,8 +10851,8 @@ function nodeBodyHtml(node, layout, recoveries=[]){
         return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${slots}${otherImages}${partialBatch ? '' : emptySlotHtml}</div>`;
     }
     if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
-    if(isSmartImageNode(node) && (node.resultDeleted === true || node.needsRegeneration === true)){
-        const action = !recoveries.length && !smartNodeInFlight(node)
+    if(body === 'regen'){
+        const action = actions.regenerate
             ? `<button type="button" class="generation-failed-url" data-regenerate-node>${ico('refresh-cw')}<span>${escapeHtml(tr('smart.regenerate'))}</span></button>` : '';
         return `${recoveryOverlay}<div class="generation-failed-panel" data-regeneration-placeholder>
             <span>${escapeHtml(nodeStateBadgeLabel('regen', [], node, false))}</span>${action}
@@ -11261,11 +11308,14 @@ function formatRunDuration(ms){
     const sec = total % 60;
     return min ? `${min}:${String(sec).padStart(2, '0')}s` : `${sec}s`;
 }
-function nodeRunElapsedMs(node){
-    if(!node) return 0;
-    if(node.runFinishedAt && node.runStartedAt) return Number(node.runElapsedMs) || (Number(node.runFinishedAt) - Number(node.runStartedAt));
-    if(node.runStartedAt) return nowMs() - Number(node.runStartedAt);
-    return 0;
+function nodeRunClock(node){
+    if(!node || node.runTimerHidden || node.type === NODE_TYPE_PROMPT) return null;
+    if(isSmartImageNode(node)) return readImageNodeState(node).clock;
+    const running = Boolean(node.pending || node.running);
+    const start = generationTimeMs(node.runStartedAt);
+    const end = generationTimeMs(node.runFinishedAt);
+    const elapsed = !start ? 0 : end ? Number(node.runElapsedMs) || end - start : nowMs() - start;
+    return running || end && elapsed > 0 ? {elapsed, running} : null;
 }
 function nodeReferenceNoteHtml(node){
     // #493 §4.4：发送副本压缩标注是后端预渲染数据；前端只转义渲染，不重复阶梯语义、不新增文案。
@@ -11273,33 +11323,27 @@ function nodeReferenceNoteHtml(node){
     if(!note) return '';
     return `<div class="node-reference-prepared" role="status" title="${escapeHtml(note)}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(note)}</span></div>`;
 }
-function runTimePillHtml(node){
-    if(!node || node.runTimerHidden || node.type === NODE_TYPE_PROMPT) return '';
-    const running = Boolean(node.pending || node.running);
-    if(!running && !node.runFinishedAt) return '';
-    const elapsed = nodeRunElapsedMs(node);
-    // Retrieval placeholders have no generation clock; real nonzero run durations remain visible.
-    if(elapsed < 1000 && window.canvasResultRetrieval?.nodeGroup(node)) return '';
-    if(!running && elapsed <= 0) return '';
-    const cls = running ? '' : ' done';
-    return `<span class="run-time-pill${cls}" data-run-timer="${escapeHtml(node.id)}">${formatRunDuration(elapsed)}</span>`;
+function runTimePillHtml(node, clock=nodeRunClock(node)){
+    if(!clock) return '';
+    const cls = clock.running ? '' : ' done';
+    return `<span class="run-time-pill${cls}" data-run-timer="${escapeHtml(node.id)}">${formatRunDuration(clock.elapsed)}</span>`;
 }
 function hideRunTimerForNode(node){
-    if(!node || node.runTimerHidden || node.pending || node.running || !node.runFinishedAt) return false;
+    const clock = nodeRunClock(node);
+    if(!clock || clock.running) return false;
     node.runTimerHidden = true;
     scheduleStateSave();
     return true;
 }
 function refreshRunTimerPills(){
-    const active = canvasState.nodes.some(n => n.type !== NODE_TYPE_PROMPT && !n.runTimerHidden && (n.pending || n.running || n.runFinishedAt));
-    document.querySelectorAll('[data-run-timer]').forEach(el => {
-        const node = canvasState.nodes.find(n => n.id === el.dataset.runTimer);
-        if(!node || node.runTimerHidden || node.type === NODE_TYPE_PROMPT) {
-            el.remove();
-            return;
-        }
-        el.textContent = formatRunDuration(nodeRunElapsedMs(node));
-        el.classList.toggle('done', Boolean(!node.pending && !node.running && node.runFinishedAt));
+    const timers = document.querySelectorAll('[data-run-timer]');
+    let active = false;
+    timers.forEach(el => {
+        const clock = nodeRunClock(canvasState.nodes.find(n => n.id === el.dataset.runTimer));
+        if(!clock){ el.remove(); return; }
+        active ||= clock.running;
+        el.textContent = formatRunDuration(clock.elapsed);
+        el.classList.toggle('done', !clock.running);
     });
     if(active && !runTimerInterval) runTimerInterval = setInterval(refreshRunTimerPills, 1000);
     if(!active && runTimerInterval){ clearInterval(runTimerInterval); runTimerInterval = null; }
@@ -11319,18 +11363,23 @@ function rememberInlineVideoActivations(){
         if(image && mediaKindForItem(image) === 'video') image._inlineVideoActive = true;
     });
 }
-function cancelledGenerationNodeIds(history){
+function latestGenerationByNode(history){
     const latest = new Map();
     for(const record of history || []){
         if(record?.type !== 'online-image' && record?.type !== 'online-video') continue;
         const nodeId = String(record.result_node_id || record.nodeId || '');
         if(!nodeId) continue;
-        const at = Number(record.completed_at || record.created_at || record.createdAt || 0) || 0;
+        const at = generationTimeMs(record.completed_at || record.created_at || record.createdAt);
         const previous = latest.get(nodeId);
         // #614: History may be reordered; equal timestamps use the later stored receipt.
-        if(!previous || at >= previous.at) latest.set(nodeId, {at, status:record.status});
+        if(!previous || at >= previous.at){
+            const startedAt = generationTimeMs(record.created_at || record.createdAt);
+            const runMs = record.runMs;
+            latest.set(nodeId, {at, startedAt, runMs:Number.isFinite(runMs) && runMs >= 0 ? runMs : null,
+                status:record.status, taskId:record.task_id || record.taskId || record.request?.task_id});
+        }
     }
-    return new Set([...latest].filter(([, record]) => record.status === 'cancelled').map(([nodeId]) => nodeId));
+    return latest;
 }
 function render(){
     window.dispatchEvent(new CustomEvent('studio-canvas-selection-sync', {detail:{locate:focusRevealNode}}));
@@ -11354,7 +11403,7 @@ function render(){
         const recoveryScroll = el.querySelector('[data-image-recovery-list][open] [data-thumb-scroll]');
         if(recoveryScroll) openRecoveryLists.set(el.dataset.id, recoveryScroll.scrollTop);
     });
-    const cancelledGenerationNodes = cancelledGenerationNodeIds(canvas?.history);
+    const latestGeneration = latestGenerationByNode(canvas?.history);
     const nodeHtmlEntries = canvasState.nodes
         .filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID)
         // #407 D1：停靠中的 Agent 节点不进 #world（由 syncAgentDock 渲染进停靠槽，不随画布缩放/平移）
@@ -11384,32 +11433,28 @@ function render(){
         const isSmartGroup = node.type === NODE_TYPE_GROUP;
         const isLayoutFrame = isSmartLayoutFrame(node);
         const isCompactMember = isSmartGroupCompactMember(node);
-        const isImageNode = node.type === NODE_TYPE_IMAGE || !node.type;
-        const isQueued = Boolean(node.queued && imgs.length === 0 && !node.pending);
-        const isEmpty = isImageNode && imgs.length === 0 && !node.pending && !isQueued;
+        const isImageNode = isSmartImageNode(node);
+        const state = isImageNode ? readImageNodeState(node, latestGeneration.get(node.id) || null, layout.partialBatch || null) : null;
+        const isPending = state?.pending ?? Boolean(node.pending || (node.queued && !imgs.length));
+        const isOriginalResult = state?.body === 'retrieval';
+        const isEmpty = isImageNode && !imgs.length && !isPending && !isOriginalResult;
         const isHistory = isHistoryGroupNode(node);
         const isGroup = isImageNode && hasImageGroup;
-        const isPending = Boolean(node.pending || isQueued);
-        const reviewInBody = isImageNode && !imgs.length && !smartPendingTasks(node).length;
-        const reviewState = isImageNode ? savedImageSubmissionReview(node) : null;
-        const review = reviewState ? unverifiedImageSubmissionsHtml(node, reviewState, !reviewInBody) : '';
+        const reviewState = state?.review;
+        const review = reviewState && !state.reviewInBody ? unverifiedImageSubmissionsHtml(node, reviewState, true) : '';
         const abandoned = reviewState?.abandoned ? `<div class="image-submission-abandoned">
             <span role="status">${escapeHtml(tr('smart.abandonedSubmissionNote'))}</span>
             <button type="button" class="mini-x" data-image-submission-dismiss="${escapeAttr(node.id)}" aria-label="${escapeAttr(tr('common.close'))}">×</button>
         </div>` : '';
-        // #597：节点状态钩子，三态互斥且同一节点只输出一个，供 CSS 状态环/徽标使用，不改结构与选择器。
-        // 取回中以取回模块的 working 状态为准（本地在飞 POST 未导出，不猜）；可能已扣费只认未确认提交与失败任务的 submissionUnknown。
-        // #637 E：进行中（生成中 / 排队中）不输出 charged 与 regen，判定收进纯函数 nodeStateFor。
-        const retrievalItems = window.canvasResultRetrieval?.nodeGroup?.(node)?.items || [];
-        const nodeState = nodeStateFor(node, retrievalItems, reviewState, Boolean(node.pending || node.running || isQueued));
+        const nodeState = state?.badge || '';
         const nodeStateAttr = nodeState ? ` data-state="${nodeState}"` : '';
-        // 用户 2026-12-07 裁定：主体已经显示「原图已删除 / 需要重新生成」面板时，不再在外面挂同一句话的状态药丸。
-        const regenPanelShown = nodeState === 'regen' && isSmartImageNode(node) && imgs.length === 0;
-        const nodeStateLabel = regenPanelShown ? '' : nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending);
+        // #637: The regen body already names the status; do not duplicate it in a pill.
+        const nodeStateLabel = state?.body === 'regen' || !state ? ''
+            : nodeStateBadgeLabel(nodeState, state.retrievalItems, node, isPending || state.running);
         const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
-        const body = (reviewInBody && review ? review : nodeBodyHtml(node, layout, smartProjectImageRecoveries(node))) + abandoned;
+        const body = nodeBodyHtml(node, layout, state) + abandoned;
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
-        const hint = isLayoutFrame ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (hasImageGroup ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
+        const hint = isLayoutFrame || isOriginalResult ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (hasImageGroup ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
         const deletedInputCount = Array.isArray(node.deletedInputTombstones) ? node.deletedInputTombstones.length : 0;
         const deletedInputMarker = deletedInputCount
             ? `<div class="node-upstream-deleted-marker" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>`
@@ -11417,25 +11462,25 @@ function render(){
         const missingRestoreMedia = Array.isArray(node.missingMediaAssetIds) ? node.missingMediaAssetIds : [];
         const archiveReasons = smartCanvasPendingState.current?.mediaFailures?.get(`nodes:${node.id}`);
         const headStatus = isAgent ? agentCardStatusHtml(node.id)
-            : isImageNode && !isPending && cancelledGenerationNodes.has(node.id)
+            : state?.cancelled
                 ? `<span class="agent-task-status" data-generation-cancelled role="status">${escapeHtml(tr('smart.stCancelled'))}</span>` : '';
         const titleKind = isAgent ? '<span class="agent-title-kind">Agent</span>' : '';
         const headActions = isAgent ? agentHeadActionButtonsHtml(node) : deleteBtn;
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}"${nodeStateAttr}${nodeStateLabelAttr} style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
+        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${(state?.running ?? node.running) ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}"${nodeStateAttr}${nodeStateLabelAttr} style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
             <div class="node-head"><div class="node-title">${titleKind}${escapeHtml(title)}</div><div class="node-head-meta">${headStatus}</div><div class="node-actions">${headActions}</div></div>
             ${!isAgent && !isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button></div>` : ''}
             ${smartGroupToolbarHtml(node)}
-            ${runTimePillHtml(node)}
+            ${runTimePillHtml(node, state ? state.clock : undefined)}
             ${deletedInputMarker}
             ${missingRestoreMedia.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(missingRestoreMedia.join('、'))}">${escapeHtml(tr('smart.versionRestoreMediaMissing').replace('{count}', String(missingRestoreMedia.length)))}</div>` : ''}
             ${Array.isArray(node.unavailableUndoMedia) && node.unavailableUndoMedia.length ? `<div class="node-media-save-warning" role="status">${escapeHtml(tr('smart.undoMediaMissingLabel'))}：${escapeHtml(node.unavailableUndoMedia.join('、'))}</div>` : ''}
             ${archiveReasons?.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(archiveReasons.join('\n'))}">${escapeHtml(tr('smart.mediaNotSaved'))}：${escapeHtml(archiveReasons[0])}</div>` : ''}
             ${nodeReferenceNoteHtml(node)}
             <div class="node-body">${body}</div>
-            ${reviewInBody ? '' : review}
+            ${review}
             ${isCompactMember && (isPrompt || isLoop) ? '<div class="smart-group-member-grab" title="' + escapeHtml(tr('smart.dragToUngroup')) + '"></div>' : ''}
             <div class="node-hint">${hint}</div>
-            ${!isLayoutFrame && (node.type === NODE_TYPE_IMAGE || imgs.length || node.pending || isQueued || isPrompt || isLoop || isConversation || isAgent || isAgentTask || isLocalEdit || isSmartGroup) && !isLockedBatchGenNode(node) ? '<div class="node-resize-handle" data-resize="1"></div>' : ''}
+            ${!isLayoutFrame && (node.type === NODE_TYPE_IMAGE || imgs.length || isPending || isPrompt || isLoop || isConversation || isAgent || isAgentTask || isLocalEdit || isSmartGroup) && !isLockedBatchGenNode(node) ? '<div class="node-resize-handle" data-resize="1"></div>' : ''}
             ${isLayoutFrame ? '' : `<div class="node-port port-in" data-port="in" title="input"></div>
             <div class="node-port port-out" data-port="out" title="output"></div>`}
         </div>`;

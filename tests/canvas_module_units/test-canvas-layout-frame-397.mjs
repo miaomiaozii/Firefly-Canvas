@@ -6,7 +6,7 @@ import {evaluate, fromContext, JS_DIR, loadModules} from './harness.mjs';
 import {editor} from './smart-human-handlers-harness-392.mjs';
 
 const source = readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8');
-const start = source.indexOf('    const cancelledGenerationNodes = cancelledGenerationNodeIds');
+const start = source.indexOf('    const latestGeneration = latestGenerationByNode');
 const end = source.indexOf('    const tpl = document.createElement', start);
 assert.ok(start >= 0 && end > start);
 // Use the actual render() template without needing focus, media or layout APIs from a browser.

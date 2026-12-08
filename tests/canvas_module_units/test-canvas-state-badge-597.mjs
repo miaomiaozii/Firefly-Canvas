@@ -55,7 +55,7 @@ test('#613 only a known original deletion is labelled as deleted', () => {
 });
 
 test('#597 render() rebuilds the badge attribute and the language listener re-renders', () => {
-    assert.match(smartCanvas, /const nodeStateLabel = regenPanelShown \? '' : nodeStateBadgeLabel\(nodeState, retrievalItems, node, isPending\);/);
+    assert.match(smartCanvas, /nodeStateBadgeLabel\(nodeState, state\.retrievalItems, node, isPending \|\| state\.running\)/);
     assert.match(smartCanvas, /data-state-label="\$\{escapeHtml\(nodeStateLabel\)\}"/);
     // smart-canvas.js 在工作树里是 CRLF，行尾要同时允许 \n 与 \r\n。
     assert.match(smartCanvas, /window\.addEventListener\('studio-lang-change', \(\) => \{[\s\S]*?\r?\n {4}render\(\);\r?\n\}\);/);

@@ -224,26 +224,29 @@ class CanvasCouplingReportTests(unittest.TestCase):
         rev = _cached_reverse()
         # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
         # #637 / #641: share batch geometry; project partial slots and settle pending tasks (ADR 0020).
-        self.assertEqual(rev["reverse_names"], 292)
-        self.assertEqual(rev["reverse_core_refs"], 1097)
-        self.assertEqual(rev["core_dominant_names"], 194)
-        self.assertEqual(rev["core_dominant_core_refs"], 901)
+        # #639: adopt retired image receipts through the task owner and share one render projection.
+        self.assertEqual(rev["reverse_names"], 294)
+        self.assertEqual(rev["reverse_core_refs"], 1092)
+        self.assertEqual(rev["core_dominant_names"], 195)
+        self.assertEqual(rev["core_dominant_core_refs"], 895)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
-        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 38)
+        self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 35)
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
-        for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 2, 1),
+        for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),
                                            ("clearSmartFailedGenerationTasks", 2, 2),
                                            ("smartProjectImageRecoveries", 2, 0),
                                            ("savedImageSubmissionState", 1, 2),
                                            ("savedImageSubmissionReview", 2, 0),
                                            ("resolveSavedImageSubmission", 1, 0),
                                            ("rememberRemovedImageSubmissions", 1, 0),
-                                           ("smartPartialBatch", 1, 1),
-                                           ("actOnSmartPartialBatch", 1, 0)):
+                                           ("smartPartialBatch", 2, 1),
+                                           ("actOnSmartPartialBatch", 1, 0),
+                                           ("reconcileSmartImageHistory", 1, 0),
+                                           ("latestSmartImageFailure", 1, 1)):
             row = rows[("canvas-generation-tasks.js", name)]
             self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
         self.assertEqual(rows[("canvas-generation-cascade.js", "composer")]["core_refs"], 67)
@@ -251,7 +254,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
         self.assertEqual((prompt["core_refs"], prompt["owner_refs"], prompt["category"]), (2, 2, "unclassified"))
         self.assertEqual(rows[("canvas-node-types.js", "NODE_TYPE_IMAGE")], {
             "name": "NODE_TYPE_IMAGE", "owner": "canvas-node-types.js",
-            "core_refs": 19, "owner_refs": 1, "category": "unclassified",
+            "core_refs": 18, "owner_refs": 1, "category": "unclassified",
         })
         self.assertEqual(rows[("canvas-media-history.js", "mediaReferencesForStorage")], {
             "name": "mediaReferencesForStorage", "owner": "canvas-media-history.js",
@@ -267,7 +270,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
         })
         self.assertEqual(rows[("canvas-result-retrieval.js", "canvasResultRetrieval")], {
             "name": "canvasResultRetrieval", "owner": "canvas-result-retrieval.js",
-            "core_refs": 14, "owner_refs": 0, "category": "hub",
+            "core_refs": 13, "owner_refs": 0, "category": "hub",
         })
         self.assertEqual(rows[("canvas-media-history.js", "scheduleSmartHistoryWindowRender")]["core_refs"], 3)
         # canvas-core.js 是合法下层，不能当「寄居在模块里」的 owner。

@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {editor} from './smart-human-handlers-harness-392.mjs';
+import {evaluate, loadModules} from './harness.mjs';
+
+const latest = {id:'cancelled', type:'online-image', result_node_id:'result', task_id:'project_img_latest', status:'cancelled', completed_at:1800000002000};
+const stale = {taskId:'project_img_previous', error:'previous failure', at:1800000001000};
+const layout = {single:true, width:192, height:192, cols:1, rows:1, thumb:192};
+
+function setup(fields={}, history=[]){
+    const f = editor([{id:'result', images:[], ...fields}]);
+    loadModules(f.ctx, ['canvas-node-ops.js', 'canvas-agent-tui.js']);
+    f.ctx.projectVideoFailure = () => null;
+    f.ctx.setTimeout = () => 1;
+    f.ctx.clearTimeout = () => {};
+    evaluate(f.ctx, `canvas.history=${JSON.stringify(history)}; Date.now=()=>1800000005000;`);
+    return f;
+}
+
+test('#639 R01 latest cancellation preserves the node but suppresses older ordinary retry actions', () => {
+    const {ctx,node} = setup({failedGenerationTasks:[stale]}, [latest]);
+    assert.match(ctx.nodeBodyHtml(node(),layout), /data-upload-action="files"/);
+    assert.doesNotMatch(ctx.nodeBodyHtml(node(),layout), /generation-failed-panel|data-image-task-retry/);
+});
+
+test('#639 R02 and R04b distinguish ordinary node failures from older history on a deleted-result node', () => {
+    const historical = {...stale, taskId:'project_img_history', at:stale.at + 1, fromHistory:true};
+    const {ctx,node} = setup({resultDeleted:true, failedGenerationTasks:[stale]});
+    const derive = (fields, failures) => ctx.deriveImageNodeState({node:fields, failures, now:1800000005000});
+    for(const flag of ['resultDeleted','needsRegeneration']){
+        const deleted = {id:'result', [flag]:true};
+        const r02 = derive(deleted, [stale, historical]);
+        assert.equal(r02.body, 'failure');
+        assert.equal(r02.actions.failure?.taskId, stale.taskId);
+        assert.equal(r02.badge, '');
+        const r04b = derive(deleted, [historical]);
+        assert.equal(r04b.body, 'regen');
+        assert.equal(r04b.badge, 'regen');
+        assert.equal(r04b.actions.failure, null);
+        const paid = derive(deleted, [{...historical, submissionUnknown:true}]);
+        assert.equal(paid.body, 'failure');
+        assert.equal(paid.badge, 'charged');
+    }
+    assert.equal(derive({id:'result'}, [historical]).body, 'failure');
+    assert.match(ctx.nodeBodyHtml(node(),layout), /generation-failed-panel/);
+    assert.equal(ctx.readImageNodeState(node()).badge, '');
+    const {ctx:old,node:deleted} = setup({resultDeleted:true}, [{id:'generation-old', type:'online-image', status:'failed',
+        result_node_id:'result', task_id:historical.taskId, error:historical.error, completed_at:historical.at, outputs:[]}]);
+    old.resumeSmartProjectImageFailures();
+    assert.equal(old.readImageNodeState(deleted()).body, 'regen');
+    assert.equal(evaluate(old, 'canvas.history[0].task_id'), historical.taskId);
+    old.projectImageFailureState(old.projectImageFailureScope(), deleted().id).set(historical.taskId,
+        {...historical, fromHistory:false, confirmedFailure:true, error:'live error'});
+    old.resumeSmartProjectImageFailures();
+    const live = old.readImageNodeState(deleted());
+    assert.equal(live.body, 'failure');
+    assert.equal(live.actions.failure.error, 'live error');
+});
+
+test('#639 R03 pending retry uses its own seconds-based start, never the prior run clock', () => {
+    const {ctx,node} = setup({pending:1, runStartedAt:1800000000000 - 86400000, runFinishedAt:1800000000000 - 86390000, runElapsedMs:10000,
+        failedGenerationTasks:[stale], pendingTasks:[{taskId:'project_img_retry', createdAt:1800000002} ]});
+    const body = ctx.nodeBodyHtml(node(),layout);
+    assert.match(body,/data-elapsed-since="1800000002000"/);
+    assert.match(body,/data-node-cancel-task="project_img_retry"/);
+    assert.match(ctx.runTimePillHtml(node()), />3s<\/span>/);
+    evaluate(ctx, 'Date.now=()=>1800000008000;');
+    assert.match(ctx.runTimePillHtml(node()), />6s<\/span>/);
+});
+
+test('#639 R03 completed retry keeps the latest receipt duration across clock ticks', () => {
+    const done = {id:'generation-retry', type:'online-image', result_node_id:'result', task_id:'project_img_retry',
+        status:'succeeded', created_at:1800000002000, completed_at:1800000005000, runMs:3000};
+    const {ctx,node} = setup({images:[{url:'/saved.png'}], runStartedAt:1799600000000,
+        runFinishedAt:done.completed_at, runElapsedMs:400005000}, [done]);
+    assert.match(ctx.runTimePillHtml(node()), />3s<\/span>/);
+    evaluate(ctx, 'Date.now=()=>1800000018000;');
+    assert.match(ctx.runTimePillHtml(node()), />3s<\/span>/);
+});
+
+async function retrieval({status, saved, pending}){
+    const taskId = 'project_img_latest', historyId = 'retrieval-639';
+    const item = {id:'slot', index:0, output_id:'output-exact', status, can_retrieve:status !== 'unavailable'};
+    const group = {project_id:'unit-392', task_id:taskId, history_id:historyId, node_id:'result', download_generation:7,
+        status:status === 'unavailable' ? 'unavailable' : 'downloading', generation_active:false, items:[item]};
+    const output = {url:'/saved.png', output_id:'output-exact'};
+    const history = [{id:historyId, task_id:taskId, result_node_id:'result', download_generation:7, type:'online-image', outputs:saved ? [output] : []}];
+    const fixture = setup({pending, runStartedAt:1800000001000, images:saved ? [output] : [],
+        pendingTasks:pending ? [{taskId, download:{history_id:historyId}}] : []}, history);
+    const {ctx} = fixture;
+    loadModules(ctx, ['canvas-result-retrieval.js']);
+    ctx.canvasResultRetrieval.configure({getProjectId:()=> 'unit-392',getHistory:()=>history,
+        fetch:async()=>({ok:true,json:async()=>({groups:[group]})})});
+    await ctx.canvasResultRetrieval.refresh();
+    return fixture;
+}
+
+test('#639 R07 unavailable original is a settled result even while the durable download marker remains', async () => {
+    const {ctx,node} = await retrieval({status:'unavailable', pending:1, saved:false});
+    const body = ctx.nodeBodyHtml(node(),layout);
+    assert.match(body,/已确认无法取回/);
+    assert.doesNotMatch(body,/generation-placeholder|data-node-cancel-task/);
+    assert.equal(ctx.runTimePillHtml(node()), '');
+});
+
+test('#639 R08 exact saved output wins before stale retrieval status can count it as missing', async () => {
+    const {ctx,node} = await retrieval({status:'downloading', pending:0, saved:true});
+    const body = ctx.nodeBodyHtml(node(),layout);
+    assert.match(body,/data-output-id="output-exact"/);
+    assert.doesNotMatch(body,/retrieval-summary|张待取回|data-retrieval-slot/);
+});
+
+test('#639 R11 abandoned marker leaves local notice, not possible-charge state', () => {
+    const {ctx,node} = setup({resultDeleted:true});
+    const badge = unverified => ctx.deriveImageNodeState({node:node(), review:{abandoned:true, unverified}}).badge;
+    assert.equal(badge([]), 'regen');
+    assert.equal(badge([{idempotencyKey:'other'}]), 'charged');
+});

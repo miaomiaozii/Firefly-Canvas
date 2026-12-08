@@ -9,8 +9,7 @@ const canvasStyles = readFileSync(path.join(JS_DIR, '..', 'css', 'smart-canvas.c
 const listStyles = readFileSync(path.join(JS_DIR, '..', 'css', 'project-list.css'), 'utf8');
 
 test('a regeneration panel in the node body is not repeated by an outside state badge', () => {
-    assert.match(smartCanvas, /const regenPanelShown = nodeState === 'regen' && isSmartImageNode\(node\) && imgs\.length === 0;/);
-    assert.match(smartCanvas, /const nodeStateLabel = regenPanelShown \? '' : nodeStateBadgeLabel\(/);
+    assert.match(smartCanvas, /const nodeStateLabel = state\?\.body === 'regen' \|\| !state \? ''\s*: nodeStateBadgeLabel\(/);
     assert.match(canvasStyles, /\.image-node\[data-state="regen"\]:not\(\[data-state-label\]\)::before \{ content: none; \}/);
 });
 

@@ -72,12 +72,16 @@ class OrphanPendingFrontendTests(unittest.TestCase):
 
     def _poll(self, nodes: list, history: list) -> dict:
         source = GENERATION_TASKS_JS.read_text(encoding="utf-8")
-        functions = [_function(source, name) for name in ("pollSmartCanvasTask", "smartPendingTasks")]
+        functions = [_function(source, name) for name in (
+            "pollSmartCanvasTask", "smartPendingTasks", "projectImageFailureScope",
+            "smartImageReceiptFence", "smartImageReceiptTaskKey",
+        )]
         if "function smartTaskSettledByServer(" in source:
             functions.append(_function(source, "smartTaskSettledByServer"))
         script = "\n".join([
             "globalThis.setTimeout = fn => { fn(); return 0; };",
             "const activeSmartTaskPolls = new Map();",
+            "const smartProjectImageFailureScopes = new Map();",
             f"const canvasState = {{nodes: {json.dumps(nodes)}}};",
             f"const canvas = {{format: 'firefly-canvas-v1', project_id: 'p', history: {json.dumps(history)}}};",
             "let fetches = 0;",

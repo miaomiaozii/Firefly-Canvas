@@ -2,8 +2,8 @@
 var canvasResultRetrieval = (function () {
     'use strict';
     let services = {}, project = '', epoch = 0, version = 0, timer = null, loading = null;
-    let groups = new Map(), pending = new Set(), chains = new Map(), notices = new Map();
-    let listError = '', panelOpen = false, paintedKey = '', unverifiedLabel = '';
+    let groups = new Map(), pending = new Set(), chains = new Map(), notices = new Map(), incarnations = new Map();
+    let listError = '', panelOpen = false, paintedKey = '', unverifiedLabel = '', paintedHistory;
     const working = new Set(['downloading', 'retrying', 'recovering']);
     const originalItems = new WeakMap();
     const phaseCopy = new Map([
@@ -28,12 +28,16 @@ var canvasResultRetrieval = (function () {
     const owner = log => String(log?.result_node_id || log?.nodeId || '');
     const key = (history, id) => `${history}:${id}`;
     const current = (p, e) => services.getProjectId?.() === p && project === p && epoch === e;
-    function historyGroup(log) {
+    function historyGroup(log, images = log?.outputs?.filter(output => output?.asset_id) || []) {
         const group = groups.get(String(log?.id || ''));
         if (!group || group.project_id !== project || group.task_id !== task(log) || group.node_id !== owner(log)) return null;
         const deleted = new Set((log.deletedOutputTombstones || []).map(item => item.deleted_output_id || item.output_id).filter(Boolean));
-        if (!deleted.size) return group;
-        const visible = {...group, items:group.items.filter(item => !deleted.has(item.output_id))};
+        // Indexes describe presentation, not ownership. Only an exact archived output can settle a stale queue item.
+        const saved = new Set(images.map(image => image?.output_id).filter(Boolean));
+        if (!deleted.size && !group.items.some(item => item.status !== 'succeeded' && saved.has(item.output_id))) return group;
+        const items = group.items.filter(item => !deleted.has(item.output_id)).map(item => saved.has(item.output_id)
+            ? {...item, status:'succeeded', can_retrieve:false} : item);
+        const visible = {...group, items};
         originalItems.set(visible, group.items);
         return visible;
     }
@@ -51,8 +55,7 @@ var canvasResultRetrieval = (function () {
         const items = originalItems.get(group) ?? group.items;
         return items.some(sibling => sibling.id !== item.id && sibling.index === index) ? null : index;
     }
-    function listedGroups() {
-        const logs = services.getHistory?.() || [];
+    function listedGroups(logs) {
         return [...groups.values()].map(group => {
             const log = logs.find(entry => entry.id === group.history_id);
             return log ? historyGroup(log) : group;
@@ -62,7 +65,7 @@ var canvasResultRetrieval = (function () {
         const tasks = node?.pendingTasks || [];
         // Canonical reloads drop pendingTasks; the trusted listing and canonical history own the result.
         // A still-present task list must agree, so an in-flight replacement cannot inherit old actions.
-        return (services.getHistory?.() || []).map(historyGroup).find(group => group && group.node_exists !== false && group.node_id === node?.id
+        return (services.getHistory?.() || []).map(log => historyGroup(log, node?.images)).find(group => group && group.node_exists !== false && group.node_id === node?.id
             && (!taskId || group.task_id === taskId)
             && (!tasks.length || tasks.some(item => item.taskId === group.task_id && item.download?.history_id === group.history_id))) || null;
     }
@@ -155,17 +158,18 @@ var canvasResultRetrieval = (function () {
         }
         return {group, rows};
     }
-    function settledNodeGroup(node) {
-        if(!node.pending && !node.queued) return nodeGroup(node);
-        const running = (node.pendingTasks || []).filter(item => String(item?.taskId || '').startsWith('project_img_'));
-        if(!running.length) return nodeGroup(node);
-        if(running.length > 1) return null;
-        const group = nodeGroup(node, running[0].taskId);
-        // Manual retrieval can keep the original task marker without a live generation.
-        return group && (group.generation_active === false || ['download_failed', 'unavailable'].includes(group.status)) ? group : null;
+    function nodeView(node) {
+        const group = nodeGroup(node);
+        if (!group) return null;
+        const tasks = node.pendingTasks || [];
+        // A download marker can outlive generation. It never suppresses a different live task on the node.
+        const retiredTaskId = (group.generation_active ?? !['download_failed', 'unavailable'].includes(group.status)) === false
+            ? group.task_id : '';
+        const active = tasks.some(task => task.taskId !== retiredTaskId);
+        const settled = (!node.pending && !node.queued) || (retiredTaskId && !active);
+        return {group, retiredTaskId, settled: Boolean(settled), hasMissing:missing(group).length > 0};
     }
-    function nodeHtml(node, layout, renderSaved) {
-        const group = settledNodeGroup(node);
+    function nodeHtml(node, layout, renderSaved, group = nodeView(node)?.settled ? nodeGroup(node) : null) {
         if (!group || !missing(group).length) return '';
         const rows = slots(group, node.images || []);
         // A singleton shares the image's inner viewport, not the padded outer node box (#493).
@@ -175,9 +179,9 @@ var canvasResultRetrieval = (function () {
         return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map(row => row.output ? renderSaved(row.output,row.outputIndex,style) : slotHtml(group,row.item,style)).join('')}</div></div>`;
     }
     function batchHeight(node, grid) {
-        const group = settledNodeGroup(node);
+        const view = nodeView(node);
         // The settled retrieval footer replaces the generation status area, not the active grid.
-        return group && missing(group).length && group.items.length > 1
+        return view?.settled && view.hasMissing && view.group.items.length > 1
             ? grid.gridH + SMART_GROUP_LAYOUT.PADDING * 2 + BATCH_STATUSBAR_H : 0;
     }
     function viewKey(list) {
@@ -223,7 +227,9 @@ var canvasResultRetrieval = (function () {
     function paintToolbar() {
         const badge = document.getElementById('smartRetrievalToggle');
         if (!badge) return;
-        const n = listedGroups().reduce((sum,group) => sum + remaining(group).length, 0);
+        paintedHistory = services.getHistory?.();
+        const listed = listedGroups(paintedHistory || []);
+        const n = listed.reduce((sum,group) => sum + remaining(group).length, 0);
         // Local submission markers are not authoritative original slots and cannot change that count.
         unverifiedLabel = services.getUnverifiedSubmissionLabel?.() || '';
         badge.hidden = !groups.size && !listError && !unverifiedLabel;
@@ -250,7 +256,7 @@ var canvasResultRetrieval = (function () {
         if (!panelOpen) return;
         const expanded = new Set([...panel.querySelectorAll('details')].filter(details => details.open).map(panelIdentity));
         const scrollTop = panel.scrollTop;
-        panel.innerHTML = `<header><strong>${text('本项目待取回','Project retrievals')}</strong><button type="button" data-retrieval-close aria-label="${text('关闭','Close')}">×</button></header>${unverifiedLabel ? `<p role="status">${esc(unverifiedLabel)}</p>` : ''}${listError ? `<p role="alert">${esc(listError)}</p><button type="button" data-retrieval-refresh>${text('重新读取','Reload')}</button>` : ''}${listedGroups().filter(group => missing(group).length).map((group,index) => `<section data-retrieval-group="${esc(group.history_id)}"><h3>${esc(groupHeading(group,index))}</h3>${summaryHtml(group)}<div class="retrieval-project-slots">${group.items.map(item => slotHtml(group,item)).join('')}</div></section>`).join('') || `<p>${text('没有待取回原件','No pending originals')}</p>`}`;
+        panel.innerHTML = `<header><strong>${text('本项目待取回','Project retrievals')}</strong><button type="button" data-retrieval-close aria-label="${text('关闭','Close')}">×</button></header>${unverifiedLabel ? `<p role="status">${esc(unverifiedLabel)}</p>` : ''}${listError ? `<p role="alert">${esc(listError)}</p><button type="button" data-retrieval-refresh>${text('重新读取','Reload')}</button>` : ''}${listed.filter(group => missing(group).length).map((group,index) => `<section data-retrieval-group="${esc(group.history_id)}"><h3>${esc(groupHeading(group,index))}</h3>${summaryHtml(group)}<div class="retrieval-project-slots">${group.items.map(item => slotHtml(group,item)).join('')}</div></section>`).join('') || `<p>${text('没有待取回原件','No pending originals')}</p>`}`;
         panel.querySelector('[data-retrieval-close]').onclick = () => { panelOpen=false; paintToolbar(); badge.focus(); };
         const retry = panel.querySelector('[data-retrieval-refresh]');
         if(retry) retry.onclick = () => void refresh();
@@ -293,7 +299,7 @@ var canvasResultRetrieval = (function () {
                 if (changed) paint();
                 else if (!document.getElementById('smartRetrievalToggle')?.onclick) paintToolbar();
             } catch(error) {
-                if(current(p,e)) {listError=String(error.message || error); paintToolbar();}
+                if(current(p,e) && version === v) {listError=String(error.message || error); paintToolbar();}
             } finally { if(current(p,e)) {loading=null; schedule();} }
         })();
         loading=run; return run;
@@ -305,11 +311,23 @@ var canvasResultRetrieval = (function () {
     function syncProject() {
         const p=services.getProjectId?.() || '';
         if(p === project) return;
-        project=p; epoch++; version++; groups=new Map(); pending=new Set(); chains=new Map(); notices=new Map(); loading=null; listError=''; panelOpen=false; paintedKey=''; clearTimeout(timer); timer=null; paintToolbar();
+        project=p; epoch++; version++; groups=new Map(); pending=new Set(); chains=new Map(); notices=new Map(); incarnations=new Map(); loading=null; listError=''; panelOpen=false; paintedKey=''; clearTimeout(timer); timer=null; paintToolbar();
+    }
+    function retireHistory(projectId, historyIds) {
+        if(project !== projectId) return;
+        for(const historyId of historyIds){
+            incarnations.set(historyId, (incarnations.get(historyId) || 0) + 1);
+            groups.delete(historyId);
+            notices.delete(historyId);
+            for(const id of pending){ if(id.startsWith(`${historyId}:`)) pending.delete(id); }
+        }
+        // Retain chains: #594 Undo must wait for requests on the retired lease to settle.
+        version++;
     }
     function sync() {
         syncProject();
-        if((services.getUnverifiedSubmissionLabel?.() || '') !== unverifiedLabel) paintToolbar();
+        if((services.getUnverifiedSubmissionLabel?.() || '') !== unverifiedLabel
+            || (groups.size && services.getHistory?.() !== paintedHistory)) paintToolbar();
         if(project && !loading && !timer) void refresh();
     }
     async function resumeRestoredHistory(projectId, historyId, generation, isCurrent) {
@@ -352,6 +370,8 @@ var canvasResultRetrieval = (function () {
         const readLog=()=>(services.getHistory?.() || []).find(entry => entry.id === historyId);
         const log=readLog();
         const group=log ? historyGroup(log) : groups.get(historyId), p=project, e=epoch;
+        const incarnation=incarnations.get(historyId);
+        const sameIncarnation = () => current(p,e) && incarnations.get(historyId) === incarnation;
         // Server-listed groups outlive the client's bounded history window; canonical tombstones still veto every surface.
         if(!group || !valid(group) || (!projectList && !log)) return;
         const allowed=new Set(actionable(group).map(item => item.id));
@@ -360,23 +380,23 @@ var canvasResultRetrieval = (function () {
         selected.forEach(id => pending.add(key(historyId,id))); version++; paint(); schedule();
         const previous=chains.get(historyId) || Promise.resolve();
         const run=previous.then(async () => {
-            if(!current(p,e)) return;
-            const sameView = () => !services.writeLocked?.() && current(p,e) && (!restore || restore.isCurrent());
+            // #594: a queued selection for a retired generation must not drive its replacement.
+            const sameView = () => sameIncarnation() && !services.writeLocked?.()
+                && (!log?.download_generation || readLog()?.download_generation === log.download_generation)
+                && (!restore || (restore.isCurrent() && restore.restored()));
             try {
                 if(!sameView()) return;
-                // A queued selection for a retired generation must not drive its replacement (#594).
-                if((log?.download_generation && readLog()?.download_generation !== log.download_generation) || (restore && !restore.restored())) return;
                 const result=await request(`${base(p)}/${encodeURIComponent(historyId)}/redownload`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_ids:selected})});
-                if(!sameView() || (restore && !restore.restored())) return;
+                if(!sameView()) return;
                 if(result.history_id !== historyId || (result.items && (!valid(result) || result.task_id !== group.task_id || result.node_id !== group.node_id))) throw new Error(text('取回响应身份不匹配','Retrieval response identity mismatch'));
-                if(!await services.adoptCanonical?.(p, restore?.isCurrent)) throw new Error(text('原件状态已更新，画布同步未确认；请稍后刷新','Original state updated; canvas synchronization not confirmed'));
+                if(!await services.adoptCanonical?.(p, sameView)) throw new Error(text('原件状态已更新，画布同步未确认；请稍后刷新','Original state updated; canvas synchronization not confirmed'));
                 if(!sameView()) return;
                 if(result.items) groups.set(historyId,result);
                 else if(result.status === 'succeeded') groups.delete(historyId);
                 else throw new Error(text('取回响应缺少逐项状态','Retrieval response lacks item states'));
                 notices.delete(historyId);
             } catch(error) { if(sameView()) notices.set(historyId,String(error.message || error)); }
-            finally { if(current(p,e)) {selected.forEach(id => pending.delete(key(historyId,id))); version++; paint(); schedule();} }
+            finally { if(sameIncarnation()) {selected.forEach(id => pending.delete(key(historyId,id))); version++; paint(); schedule();} }
         });
         chains.set(historyId,run); return run;
     }
@@ -394,5 +414,5 @@ var canvasResultRetrieval = (function () {
             };
         });
     }
-    return {configure(next) {services={...services,...next};}, sync, refresh, retrieve, resumeRestoredHistory, bind, historyGroup, nodeGroup, activeSlots, nodeHtml, batchHeight, slotHtml, slots, summaryHtml, generatedText};
+    return {configure(next) {services={...services,...next};}, sync, refresh, retrieve, retireHistory, resumeRestoredHistory, bind, historyGroup, nodeGroup, nodeView, activeSlots, nodeHtml, batchHeight, slotHtml, slots, summaryHtml, generatedText};
 })();

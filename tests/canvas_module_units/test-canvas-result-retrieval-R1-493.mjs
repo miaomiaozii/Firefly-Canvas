@@ -76,9 +76,10 @@ test('R1 actual imageLayout and renderer spend one footer budget and symmetric20
 test('R1 retrieval 0s pill disappears but genuine generation and completed timings remain',async()=>{
     const {ctx,node}=await setup();
     assert.equal(ctx.runTimePillHtml(node),'');
-    assert.match(ctx.runTimePillHtml({...node,id:'ordinary'}),/>0s<\/span>/);
-    assert.match(ctx.runTimePillHtml({...node,runStartedAt:234}),/>1s<\/span>/);
-    assert.match(ctx.runTimePillHtml({...node,id:'ordinary',pending:0,runStartedAt:1,runFinishedAt:2001,runElapsedMs:2000}),/>2s<\/span>/);
+    const ordinary = {...node,id:'ordinary',pendingTasks:[]};
+    assert.match(ctx.runTimePillHtml({...ordinary,runStartedAt:1234}),/>0s<\/span>/);
+    assert.match(ctx.runTimePillHtml({...ordinary,runStartedAt:234}),/>1s<\/span>/);
+    assert.match(ctx.runTimePillHtml({...ordinary,pending:0,runStartedAt:1,runFinishedAt:2001,runElapsedMs:2000}),/>2s<\/span>/);
 });
 
 test('R1 idle TTL polling never runs each second or repaints when only seconds change in same display minute',async()=>{

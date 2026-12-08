@@ -150,6 +150,8 @@ CATEGORY_BY_NAME = {
     "rememberRemovedImageSubmissions": "hub",
     "smartPartialBatch": "hub",
     "actOnSmartPartialBatch": "hub",
+    "reconcileSmartImageHistory": "hub",
+    "latestSmartImageFailure": "hub",
     # #392: classify the actual owner responsibilities, never filter the counts.
     "finalizePendingCanvasUndo": "hub",
     "reconcileCanvasDeltaMediaReferences": "util",

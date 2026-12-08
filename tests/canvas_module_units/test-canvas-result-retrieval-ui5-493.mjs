@@ -130,8 +130,8 @@ test('in-flight batch remains disabled with its count, while every mixed outcome
     assert.ok('disabled' in batch.attrs);
     assert.equal(all(markup, node => node.attrs.role === 'status' && text(node) === 'Downloading').length, 2);
     const mixed = await setup('en', group => {
-        Object.assign(group.items[0], {status: 'failed', can_retrieve: true});
-        Object.assign(group.items[1], {status: 'unavailable', can_retrieve: false});
+        Object.assign(group.items[0], {status: 'failed', can_retrieve: true, output_id:null});
+        Object.assign(group.items[1], {status: 'unavailable', can_retrieve: false, output_id:null});
         Object.assign(group.items[2], {status: 'unknown', can_retrieve: false});
     });
     const summary = text(all(tree(mixed.render()), classIs('retrieval-summary'))[0]);
