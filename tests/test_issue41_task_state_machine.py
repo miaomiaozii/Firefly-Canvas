@@ -64,8 +64,9 @@ def _rate_limited_error(text="rate limited"):
 class ConcurrencyFake:
     """全成功并发计测 fake：记录最大在飞数 max_concurrent。"""
 
-    def __init__(self, hold=0.03):
+    def __init__(self, hold=0.03, overlap_patience=3.0):
         self.hold = hold
+        self.overlap_patience = overlap_patience
         self.attempts = 0
         self.successes = 0
         self.in_flight = 0
@@ -76,6 +77,15 @@ class ConcurrencyFake:
         self.in_flight += 1
         self.max_concurrent = max(self.max_concurrent, self.in_flight)
         try:
+            # #664：一笔调用要等到另一笔也在飞才结束。每个候选调服务商之前先落一次盘，被 Store 的锁
+            # 串起来，8 笔是隔 100 多毫秒一笔出去的；只占 hold 这点时间的话前一笔早结束了，量到的
+            # 永远是 1，只有两笔碰巧落在同一个定时器刻度上才算「并发」。产品真的串行时等到上限就
+            # 放行，后面几笔不再等，断言照常报 max_concurrent=1。
+            waited_until = time.monotonic() + self.overlap_patience
+            while self.max_concurrent < 2 and time.monotonic() < waited_until:
+                await asyncio.sleep(0.005)
+            if self.max_concurrent < 2:
+                self.overlap_patience = 0
             await asyncio.sleep(self.hold)
             self.successes += 1
             return fake_image_payload(tiny_png_base64())
