@@ -25,6 +25,8 @@ function helpers(){
         dotVisible: globalFunction(ctx, 'nodeStateDotVisible'),
         groupEntries: globalFunction(ctx, 'groupStateDotEntries'),
         groupLabel: globalFunction(ctx, 'groupStateDotLabel'),
+        groupDotHtml: globalFunction(ctx, 'groupStateDotHtml'),
+        fillGroupDot: globalFunction(ctx, 'fillGroupStateDot'),
     };
 }
 
@@ -126,7 +128,6 @@ test('#643 成员不出自己的圆点，组框出聚合圆点，条目可定位
     assert.match(smartCanvas, /function nodeStateDotVisible\(state, inGroup\)\{/);
     // 成员条目在 map 里收集，组框圆点在 map 之后回填（分组节点排在成员前面渲染）。
     assert.match(smartCanvas, /const entries = groupStateDotEntries\(smartGroupMembers\(group\)\.map\(member => stateDotEntryMap\.get\(member\.id\)\)\);/);
-    assert.match(smartCanvas, /entry\.html = entry\.html\.replace\('<!--state-dot-group-->', dot\);/);
     assert.match(smartCanvas, /data-state-dot-group="1" data-state-dot-items="\$\{escapeAttr\(JSON\.stringify\(items\)\)\}"/);
     // 不重新推导成员状态：那条路会给核心新增跨模块引用，耦合守卫钉死了总数。
     assert.doesNotMatch(smartCanvas, /function memberStateEntry/);
@@ -199,4 +200,25 @@ test('#643 有图 + resultDeleted 的节点保留圆点，aria-label 是「原�
     assert.equal(failed.body, 'failure');
     assert.equal(failed.badge, '');
     assert.equal(dotVisible(failed, false), false);
+});
+
+test('#643 组框圆点的颜色跟成员里最需要处理的状态走：有「可能已扣费」就不是中性灰', () => {
+    const {groupDotHtml, entries} = helpers();
+    const charged = {id: 'a', title: 'Image', state: 'charged', label: entries.zh['smart.stateCharged'], cardShown: false};
+    const regen = {id: 'b', title: 'Image', state: 'regen', label: entries.zh['smart.stateOriginalDeleted'], cardShown: false};
+    assert.match(groupDotHtml('g', [regen, charged]), / data-state-dot-tone="charged"/);
+    assert.match(groupDotHtml('g', [regen]), / data-state-dot-tone="regen"/);
+    assert.equal(groupDotHtml('g', []), '');
+    assert.match(styles, /\.image-node > \.node-state-dot\[data-state-dot-tone="charged"\] \{ background: var\(--charged\); \}/);
+});
+
+test('#643 回填组框圆点时，成员标题里的 $ 序列按原样进属性，不展开成节点自己的 HTML', () => {
+    const {groupDotHtml, fillGroupDot, entries} = helpers();
+    const head = '<div class="image-node" data-id="g">';
+    const tail = '<div class="node-body">body</div></div>';
+    for(const title of ["A$'B", 'A$&B', 'A$$B', 'A$`B']){
+        const dot = groupDotHtml('g', [{id: 'a', title, state: 'charged', label: entries.zh['smart.stateCharged'], cardShown: false}]);
+        assert.equal(fillGroupDot(`${head}<!--state-dot-group-->${tail}`, dot), head + dot + tail, title);
+    }
+    assert.equal(fillGroupDot(`${head}<!--state-dot-group-->${tail}`, ''), head + tail);
 });

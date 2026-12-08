@@ -5007,6 +5007,7 @@ button.agent-tui-more:hover,
   top: min(var(--state-dot-inset), calc(var(--state-dot-band) - var(--state-dot-size)));
 }
 .image-node[data-state="charged"] > .node-state-dot { background: var(--charged); }
+.image-node > .node-state-dot[data-state-dot-tone="charged"] { background: var(--charged); }
 .image-node > .node-state-dot:focus-visible {
   outline: var(--state-dot-halo) solid var(--accent);
   outline-offset: max(1px, calc(1px / var(--canvas-scale, 1)));

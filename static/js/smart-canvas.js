@@ -2438,6 +2438,20 @@ function groupStateDotLabel(entries){
     const labels = [...new Set(list.map(entry => entry.label))];
     return `${list.length} ${tr('smart.agentPresentDiffNodes')}：${labels.join(' / ')}`;
 }
+// #643：组框聚合圆点的按钮。颜色跟成员里最需要处理的状态走：有「可能已扣费」就用 --charged，
+// 只有「原图已删除」才用中性色——涉及钱的状态不能被聚合成一个灰点（review 2026-12-08 裁定）。
+function groupStateDotHtml(groupId, entries){
+    const list = entries || [];
+    if(!list.length) return '';
+    const label = groupStateDotLabel(list);
+    const items = list.map(item => ({id: item.id, text: `${item.title ? `${item.title} · ` : ''}${item.label}`}));
+    const tone = list.some(item => item.state === 'charged') ? 'charged' : 'regen';
+    return `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(groupId)}" data-state-dot-group="1" data-state-dot-items="${escapeAttr(JSON.stringify(items))}" data-state-dot-tone="${tone}" aria-label="${escapeAttr(label)}" title="${escapeAttr(label)}"></button>`;
+}
+// 替换值必须是函数：字符串形式的替换值会展开 $& $' $` $$，条目文字里一旦带这些序列，节点自己的 HTML 会被塞进属性。
+function fillGroupStateDot(html, dot){
+    return html.replace('<!--state-dot-group-->', () => dot);
+}
 // #643：圆点浮层。挂 document.body，render() 重建节点后重新贴锚；节点没有圆点了就关掉。
 let stateDotPopover = null;
 function closeStateDotPopover(){
@@ -11625,13 +11639,7 @@ function render(){
     });
     nodeHtmlEntries.forEach(entry => {
         if(!entry.html.includes('<!--state-dot-group-->')) return;
-        const entries = groupStateDotMap.get(entry.node.id) || [];
-        const label = entries.length ? groupStateDotLabel(entries) : '';
-        const items = entries.map(item => ({id: item.id, text: `${item.title ? `${item.title} · ` : ''}${item.label}`}));
-        const dot = label
-            ? `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(entry.node.id)}" data-state-dot-group="1" data-state-dot-items="${escapeAttr(JSON.stringify(items))}" aria-label="${escapeAttr(label)}" title="${escapeAttr(label)}"></button>`
-            : '';
-        entry.html = entry.html.replace('<!--state-dot-group-->', dot);
+        entry.html = fillGroupStateDot(entry.html, groupStateDotHtml(entry.node.id, groupStateDotMap.get(entry.node.id)));
     });
     const tpl = document.createElement('template');
     tpl.innerHTML = nodeHtmlEntries.map(entry => entry.html).join('');
