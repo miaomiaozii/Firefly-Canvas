@@ -2723,6 +2723,8 @@ function renderSmartHistoryWindow(force=false){
     smartHistoryVirtualState.signature = signature;
     smartHistoryVirtualState.focusCard = null;
     smartHistoryVirtualState.focusElement = null;
+    // 首次挂载前量不到卡片宽度，只能先放一个保守窗口；量到之后视口若比它宽，补一次才不会在右侧留空白。
+    if(!previousStride && smartHistoryVirtualState.stride) scheduleSmartHistoryWindowRender();
 }
 
 function renderSmartCanvasHistory(){

@@ -7,7 +7,7 @@ import {editor} from './smart-human-handlers-harness-392.mjs';
 function historyDrawer() {
     const rail = new Element();
     const modal = new Element();
-    const {ctx} = editor([], harness => {
+    const {ctx, harness} = editor([], harness => {
         modal.classList = harness.makeElement().classList;
         harness.elementsById.set('smartHistoryList', rail);
         harness.elementsById.set('smartHistoryModal', modal);
@@ -16,7 +16,7 @@ function historyDrawer() {
     evaluate(ctx, `canvas.history = Array.from({length:2000}, (_, i) => ({
         id:'history-' + i, status:'cancelled', type:'online-image', prompt:'Example ' + i, createdAt:1700000000000-i,
     }))`);
-    return {ctx, rail, modal};
+    return {ctx, rail, modal, harness};
 }
 
 const historyCard = (rail, id) => rail.querySelector(`[data-canvas-history-id="${id}"]`);
@@ -70,4 +70,14 @@ test('#603 removing and restoring an earlier record does not move the visible mi
     evaluate(ctx, 'canvas.history.splice(998, 0, globalThis.removedHistory)');
     ctx.renderSmartCanvasHistory();
     assert.equal(anchorOffset(), -123, 'undo keeps the same visible record at the same pixel');
+});
+
+const lastCardInView = rail => Math.ceil((rail.scrollLeft + rail.clientWidth) / 246) - 1;
+
+test('#603 a first mount wider than the unmeasured window is filled once a card has been measured', () => {
+    const {ctx, rail, harness} = historyDrawer();
+    rail.clientWidth = 6400;
+    ctx.openSmartCanvasLog();
+    harness.flushRafs();
+    assert.ok(historyCard(rail, `history-${lastCardInView(rail)}`), 'no blank space at the right edge of a very wide rail');
 });
