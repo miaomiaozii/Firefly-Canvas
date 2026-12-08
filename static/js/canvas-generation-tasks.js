@@ -850,6 +850,11 @@ function latestSmartImageFailure(node, candidates){
             && !task.submissionUnknown && !task.canRecover && !task.statusUnavailable) continue;
         if(!latest || (task.at || 0) >= (latest.at || 0)) latest = task;
     }
+    // 节点投影只存 taskId/error/at，「服务商已确认失败」的证据在同一任务的页面内存或历史条目里。
+    // 只取时间最新的一条会让提交页显示「无需取回」、刷新后同一笔失败少这一句（#639 要求 A/B/刷新一致）。
+    // 证据只认同一个 taskId；可能已扣费的条目不套用。
+    if(latest && !latest.confirmedFailure && !latest.submissionUnknown
+        && candidates.some(task => task.taskId === latest.taskId && task.confirmedFailure)) latest = {...latest, confirmedFailure:true};
     return latest;
 }
 

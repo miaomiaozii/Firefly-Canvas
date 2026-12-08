@@ -116,3 +116,27 @@ test('#639 R11 abandoned marker leaves local notice, not possible-charge state',
     assert.equal(badge([]), 'regen');
     assert.equal(badge([{idempotencyKey:'other'}]), 'charged');
 });
+
+test('#639 a refreshed page keeps the confirmed-failure note on the projected failure it shows', () => {
+    const record = {id:'generation-new', type:'online-image', status:'failed', result_node_id:'result', task_id:'project_img_new',
+        error:'invalid_size', completed_at:1800000002000, outputs:[]};
+    const note = /confirmedImageNoResult|无需取回|no result to retrieve/i;
+    const projection = {taskId:record.task_id, error:'invalid_size', at:record.completed_at + 1000};
+    for(const fields of [{}, {resultDeleted:true}]){
+        const {ctx,node} = setup({...fields, failedGenerationTasks:[projection]}, [record]);
+        ctx.resumeSmartProjectImageFailures();
+        const failure = ctx.readImageNodeState(node()).actions.failure;
+        assert.equal(failure.taskId, record.task_id);
+        assert.equal(failure.at, projection.at);
+        assert.equal(failure.confirmedFailure, true);
+        assert.match(ctx.nodeBodyHtml(node(),layout), note);
+    }
+    // Proof belongs to one receipt: another task's confirmed history cannot vouch for this failure.
+    const {ctx,node} = setup({failedGenerationTasks:[{...projection, taskId:'project_img_other'}]}, [record]);
+    ctx.resumeSmartProjectImageFailures();
+    assert.equal(ctx.readImageNodeState(node()).actions.failure.taskId, 'project_img_other');
+    assert.doesNotMatch(ctx.nodeBodyHtml(node(),layout), note);
+    const unknown = setup({failedGenerationTasks:[{...projection, submissionUnknown:true}]}, [record]);
+    unknown.ctx.resumeSmartProjectImageFailures();
+    assert.doesNotMatch(unknown.ctx.nodeBodyHtml(unknown.node(),layout), note);
+});
