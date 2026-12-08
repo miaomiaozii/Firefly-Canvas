@@ -102,7 +102,9 @@ var canvasResultRetrieval = (function () {
         const status = `<span>${ordinal ? `<span aria-hidden="true">${esc(ordinal)} · </span>` : ''}<span role="status">${esc(phase(group,item))}</span></span>`;
         const mb = value => `${(Number(value) / (1024 * 1024)).toFixed(1)} MB`;
         const bytes = Number.isFinite(item.downloaded_bytes) ? `${mb(item.downloaded_bytes)}${Number.isFinite(item.total_bytes) ? ` / ${mb(item.total_bytes)}` : ''}` : '';
-        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" role="group" aria-label="${esc(label)}">${status}${terminal(item) || item.status === 'succeeded' ? '' : button(group,item)}<small>${esc(ttl(item))}</small>${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
+        const settled = terminal(item) || item.status === 'succeeded';
+        const actions = settled ? '' : `${button(group,item)}<small>${esc(ttl(item))}</small>`;
+        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" role="group" aria-label="${esc(label)}">${status}${actions}${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
     }
     function batchHtml(group) {
         const n = remaining(group).length;

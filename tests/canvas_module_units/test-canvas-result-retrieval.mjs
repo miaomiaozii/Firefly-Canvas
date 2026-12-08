@@ -291,6 +291,30 @@ test('mixed expiry independently renders recoverable, confirmed unavailable, byt
     assert.match(api.summaryHtml(group),/全部取回（2）/);
 });
 
+test('#660 panel shows expiry only while retrieval is unresolved', async () => {
+    const cases = [
+        ['unavailable', false, 0, '已确认无法取回', ''],
+        ['expired', false, 5400, '链接已过期', ''],
+        ['succeeded', false, null, '已保存', ''],
+        ['pending', true, 5400, '待取回', '剩余约 1 小时 30 分'],
+        ['expired', true, 0, '链接已过期，仍可查询原结果', '即将过期'],
+        ['downloading', false, null, '下载中', '有效期未知'],
+        ['failed', true, 90, '取回失败，可重试', '剩余 2 分钟'],
+    ];
+    const items = cases.map(([status,can_retrieve,remaining_seconds],index) => ({
+        id:`expiry-${index}`, index, status, can_retrieve, remaining_seconds,
+        output_id:status === 'succeeded' ? 'already-saved' : null,
+    }));
+    const {api,harness,state} = await setup(dto({items}));
+    state.history = [{...log,outputs:[{output_id:'already-saved',asset_id:'asset-saved'}]}];
+    const panel = await openRetrievalPanel(api,harness);
+    assert.deepEqual(cases.map((_, index) => {
+        const id = `expiry-${index}`;
+        const slot = panel.innerHTML.split(`data-retrieval-slot="${id}"`)[1]?.split('</div>')[0] ?? '';
+        return [retrievalStatus(panel.innerHTML,id)?.split(' · ').at(-1), slot.match(/<small>([^<]*)<\/small>/)?.[1] ?? ''];
+    }), cases.map(([, , , phase, expiry]) => [phase, expiry]));
+});
+
 test('partial success updates batch count without covering unavailable sibling',async()=>{
     const {api,state}=await setup();
     assert.match(api.summaryHtml(state.group),/全部取回（3）/);
