@@ -51,14 +51,14 @@ test('canonical ownership rejects missing or foreign history/task/node/project w
     }
     state.group={...state.group,project_id:'other'};await api.refresh();assert.equal(api.historyGroup({...original,id:'other'}),null);
 });
-test('visible toolbar badge changes 2 to 1 to 0, preserves icon/accessibility and project hidden semantics',async()=>{
+test('toolbar badge changes from two originals to one, then hides when none are retrievable',async()=>{
     const {ctx,harness,api,state}=await classic(),badge=harness.element('smartRetrievalToggle');
     const label=()=>harness.element('smartRetrievalCount');
     assert.equal(badge.hidden,false);assert.equal(label()?.textContent,'2 张待取回');
     // Keep the real list polling and canonical merge bridge; do not manually configure module services.
     Object.assign(state.group.items[2],{status:'unavailable',can_retrieve:false});await api.refresh();assert.equal(label()?.textContent,'1 张待取回');
-    Object.assign(state.group.items[3],{status:'unavailable',can_retrieve:false});await api.refresh();assert.equal(label()?.textContent,'0 张待取回');
-    assert.equal(badge.hidden,false);assert.equal(badge.getAttribute('aria-label'),'0 张待取回');assert.equal(badge.getAttribute('aria-expanded'),'false');
+    Object.assign(state.group.items[3],{status:'unavailable',can_retrieve:false});await api.refresh();assert.equal(label()?.textContent,'');
+    assert.equal(badge.hidden,true);assert.equal(badge.getAttribute('aria-label'),'');assert.equal(badge.getAttribute('aria-expanded'),'false');
     assert.match(html,/id="smartRetrievalToggle"[^>]*><svg[^>]*aria-hidden="true"/);
     state.group=null;await api.refresh();assert.equal(badge.hidden,true);
     assert.equal(typeof ctx.canvasCore.refreshIcons,'function');

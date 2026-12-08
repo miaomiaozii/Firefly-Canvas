@@ -394,6 +394,38 @@ test('#606 retiring a local submission changes the badge without touching four s
     assert.ok(calls.every(call=>call.options?.method !== 'POST'));
 });
 
+for(const [status,expectedOriginals] of [['expired',''],['unavailable',''],['succeeded',''],['pending','4 张待取回']]){
+    test(`#646 toolbar badge with all originals ${status}`,async()=>{
+        const group=dto({items:dto().items.map(item=>({...item,status,can_retrieve:status==='pending'}))});
+        const {api,ctx,harness,calls}=await setup(group),badge=harness.element('smartRetrievalToggle');
+        const label=harness.element('smartRetrievalCount');
+        await api.refresh();
+        const hint='取回面板（Alt+R）';
+        function expectBadge(expected, title){
+            assert.equal(label.textContent,expected);
+            assert.equal(badge.getAttribute('aria-label'),expected);
+            assert.equal(badge.title,title);
+            assert.equal(badge.hidden,expected==='');
+            assert.equal(badge.getAttribute('aria-keyshortcuts'),'Alt+R');
+        }
+        expectBadge(expectedOriginals,expectedOriginals ? `${expectedOriginals} · ${hint}` : hint);
+
+        let unverified='4 笔提交待确认';
+        api.configure({getUnverifiedSubmissionLabel:()=>unverified});
+        api.sync();
+        const combined=expectedOriginals ? `${expectedOriginals} · 4 笔提交待确认` : '4 笔提交待确认';
+        expectBadge(combined,`${combined} · ${hint}`);
+
+        ctx.fetch=async()=>({ok:false,json:async()=>({detail:'offline for this test'})});
+        await api.refresh();
+        expectBadge('取回列表读取失败 · 4 笔提交待确认',`取回列表读取失败 · 4 笔提交待确认 · ${hint}`);
+        unverified='';
+        api.sync();
+        expectBadge('取回列表读取失败',`取回列表读取失败 · ${hint}`);
+        assert.ok(calls.every(call=>!call.options.method));
+    });
+}
+
 test('three saved plus confirmed unavailable is an outcome, not one awaiting retrieval',async()=>{
     const group=dto();group.items.forEach((item,index)=>Object.assign(item,{status:index===3?'unavailable':'succeeded',can_retrieve:false}));
     const {api}=await setup(group),html=api.summaryHtml(group);

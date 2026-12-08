@@ -238,11 +238,11 @@ var canvasResultRetrieval = (function () {
         const n = listed.reduce((sum,group) => sum + remaining(group).length, 0);
         // Local submission markers are not authoritative original slots and cannot change that count.
         unverifiedLabel = services.getUnverifiedSubmissionLabel?.() || '';
-        badge.hidden = !groups.size && !listError && !unverifiedLabel;
-        if(badge.hidden) panelOpen = false;
         const originals = listError ? text('取回列表读取失败','Retrieval list unavailable')
-            : groups.size ? `${n} ${text('张待取回','awaiting retrieval')}` : '';
+            : n ? `${n} ${text('张待取回','awaiting retrieval')}` : '';
         const label = [originals, unverifiedLabel].filter(Boolean).join(' · ');
+        badge.hidden = !label;
+        if(badge.hidden) panelOpen = false;
         let count = document.getElementById('smartRetrievalCount') || badge.querySelector('.retrieval-count');
         if (!count) {
             count = document.createElement('span');
