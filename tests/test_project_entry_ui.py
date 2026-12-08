@@ -130,7 +130,7 @@ class ProjectEntryUiTests(unittest.TestCase):
         page = (ROOT / "static" / "project-list.html").read_text(encoding="utf-8")
         self.assertIn('class="project-action project-cleanup-preview"', script)
         self.assertIn("if(project.cleanup_preview_available)", script)
-        self.assertIn("/${encodeURIComponent(project.id)}/cleanup-preview`", script)
+        self.assertIn("cleanupButton.addEventListener('click', () => showCleanupPreview(project))", script)
         self.assertIn("id=\"cleanupPreviewDialog\"", page)
         self.assertIn("id=\"cleanupCandidateCount\"", page)
         self.assertIn("id=\"cleanupCandidateList\"", page)
@@ -139,36 +139,54 @@ class ProjectEntryUiTests(unittest.TestCase):
         self.assertIn("candidate.kind === 'video'", script)
         self.assertIn("thumbnail.preload = 'metadata'", script)
         self.assertIn("candidate.source_category", script)
-        preview_flow = script[
-            script.index("async function showCleanupPreview"):
-            script.index("function addProjectCover(")
-        ]
-        self.assertIn("method:'GET'", preview_flow)
-        self.assertNotIn("method:'DELETE'", preview_flow)
-        self.assertNotIn("confirm(", preview_flow)
+        cleanup_flow = script[script.index("async function showCleanupPreview"):script.index("function addProjectCover(")]
+        preview_flow = cleanup_flow[:cleanup_flow.index("cleanupConfirmButton.addEventListener")]
+        self.assertIn("const session = {projectId: project.id, confirmation: null};", preview_flow)
+        self.assertIn("cleanupSession = session;", preview_flow)
+        self.assertRegex(
+            preview_flow,
+            r"`/api/project-library/\$\{encodeURIComponent\(session\.projectId\)\}/cleanup-preview`,\s*\{method:'GET'\}",
+        )
+        self.assertNotIn("method:'POST'", preview_flow)
+        self.assertNotIn("/cleanup-execute", preview_flow)
+        self.assertNotIn("method:'DELETE'", cleanup_flow)
+        self.assertNotIn("confirm(", cleanup_flow)
 
     def test_cleanup_confirm_posts_only_preview_bound_state_and_never_builds_paths(self):
         script = (ROOT / "static" / "js" / "project-list.js").read_text(encoding="utf-8")
         page = (ROOT / "static" / "project-list.html").read_text(encoding="utf-8")
-        self.assertIn('id="confirmCleanup"', page)
+        self.assertRegex(page, r'<button id="confirmCleanup"[^>]*\bdisabled hidden>')
         self.assertIn('id="cleanupConfirmArea"', page)
         self.assertIn('id="cleanupConfirmNote"', page)
         self.assertIn('id="cleanupConfirmError"', page)
-        self.assertIn("/cleanup-execute`", script)
-        self.assertIn("method:'POST'", script)
-        # 确认负载只由预览返回的数据构造：版本、所有权证明和候选身份。
-        self.assertIn("revision: Number(preview.revision || 0)", script)
-        self.assertIn("ownership_proof: String(preview.ownership_proof || '')", script)
-        self.assertIn("candidate_asset_ids: candidates.map(item => String(item.asset_id || ''))", script)
-        self.assertIn("body: JSON.stringify(state)", script)
+        confirm_start = script.index("cleanupConfirmButton.addEventListener('click'")
+        preview_flow = script[script.index("async function showCleanupPreview"):confirm_start]
+        confirm_flow = script[confirm_start:script.index("function addProjectCover(")]
+        # #549: 只有当前预览会话能授权清理；请求体只包含预览返回的版本、所有权证明和候选身份。
+        self.assertRegex(
+            preview_flow,
+            r"session\.confirmation = \{\s*"
+            r"revision: Number\(preview\.revision \|\| 0\),\s*"
+            r"ownership_proof: String\(preview\.ownership_proof \|\| ''\),\s*"
+            r"candidate_asset_ids: candidates\.map\(item => String\(item\.asset_id \|\| ''\)\),\s*\};",
+        )
+        self.assertIn("session.confirmation = null;", preview_flow)
+        self.assertIn("cleanupConfirmButton.hidden = true", preview_flow)
+        self.assertIn("cleanupConfirmButton.disabled = false", preview_flow)
+        self.assertIn("const session = cleanupSession;", confirm_flow)
+        self.assertIn("if(!session?.confirmation || !isCurrentCleanup(session)){", confirm_flow)
+        self.assertLess(confirm_flow.index("!isCurrentCleanup(session)"), confirm_flow.index("await fetch("))
+        self.assertIn("cleanupSession === session && cleanupDialog.dataset.projectId === session.projectId", script)
+        self.assertRegex(
+            confirm_flow,
+            r"`/api/project-library/\$\{encodeURIComponent\(session\.projectId\)\}/cleanup-execute`,\s*"
+            r"\{\s*method:'POST',\s*headers:\{'Content-Type':'application/json'\},\s*"
+            r"body: JSON\.stringify\(session\.confirmation\),\s*\}",
+        )
         self.assertNotIn("../", script)
-        # 未取得有效预览时确认按钮不可用。
-        self.assertIn("cleanupConfirmButton.disabled = false", script)
-        self.assertIn("cleanupConfirmButton.hidden = true", script)
-        self.assertIn("cleanupConfirmState = null", script)
-        # 服务器要求重新预览时给出明确提示而不是重试删除。
-        self.assertIn("cleanupRepreview", script)
-        self.assertIn("重新预览", script)
+        self.assertIn("cleanupRepreview", confirm_flow)
+        self.assertIn("const expired = detail.includes('重新预览');", confirm_flow)
+        self.assertIn("cleanupConfirmButton.disabled = expired;", confirm_flow)
 
     def test_project_entry_exposes_project_duplication(self):
         script = (ROOT / "static" / "js" / "project-list.js").read_text(encoding="utf-8")
@@ -196,7 +214,6 @@ class ProjectEntryUiTests(unittest.TestCase):
         self.assertIn("/api/project-library/${encodeURIComponent", script)
         self.assertIn("materializeProjectMediaReferences", script)
         self.assertIn("hydrateProjectMediaReferences", script)
-        self.assertIn("/media/import", script)
         self.assertIn("tr('smart.projectDirty')", script)
         self.assertIn('"smart.projectDirty": { zh: "有未保存修改", en: "Unsaved changes" }', translations)
         self.assertIn("if(await saveCanvas() === false) return", script)
@@ -204,9 +221,13 @@ class ProjectEntryUiTests(unittest.TestCase):
         self.assertIn("const clean = {...item, asset_id:media.asset_id", script)
         self.assertIn("tr('smart.projectImporting')", script)
         self.assertIn('"smart.projectImporting": { zh: "正在归档项目媒体…", en: "Importing project media…" }', translations)
-        self.assertIn("/media/import/${encodeURIComponent(taskId)}", script)
-        self.assertIn("activeProjectMediaImports >= 3", script)
-        self.assertIn("Math.min(1500", script)
+        media_import = script[script.index("async function importProjectMediaReference("):script.index("const PROJECT_MEDIA_FIELDS")]
+        self.assertIn("const endpoint = `/api/project-library/${encodeURIComponent(projectId)}/media/import`;", media_import)
+        self.assertIn("request(`${endpoint}/${encodeURIComponent(taskId)}`, {}, true)", media_import)
+        self.assertIn("Math.min(1500", media_import)
+        # #550: Three slow imports must leave a fourth slot without exhausting HTTP/1.1 connections.
+        import_slots = script[script.index("async function withProjectMediaImportSlot("):script.index("const PROJECT_MEDIA_CONTENT_ERRORS")]
+        self.assertIn("activeProjectMediaImports >= 4", import_slots)
 
     def test_canvas_history_entry_and_view_only_navigation_do_not_persist(self):
         page = (ROOT / "static" / "smart-canvas.html").read_text(encoding="utf-8")

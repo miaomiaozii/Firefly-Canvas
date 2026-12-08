@@ -70,11 +70,39 @@ class UiIntegrityContractTests(unittest.TestCase):
         self.assertLess(body.index("createMenu.classList.add('open')"), body.index("createMenu.getBoundingClientRect()"))
 
     def test_smallest_supported_desktop_keeps_selection_actions_reachable(self):
+        toolbar = (ROOT / "static" / "js" / "canvas-image-toolbar.js").read_text(encoding="utf-8")
+        toolbar_styles = (ROOT / "static" / "css" / "canvas-image-toolbar.css").read_text(encoding="utf-8")
+
+        # #514: both toolbars need accessible names when their narrow layout hides
+        # visible labels. Image actions outside the compact bar remain in More.
         self.assertIn("@media (max-width: 1100px){\n    .smart-node-floating-menu", STYLES)
-        self.assertGreaterEqual(
-            SCRIPT.count('aria-label="${escapeAttr(action.label)}"'),
-            2,
+        self.assertRegex(
+            SCRIPT,
+            r'<button\b[^>]*\bdata-smart-group-action="[^"]+"'
+            r'[^>]*\baria-label="\$\{escapeAttr\(action\.label\)\}"',
         )
+        self.assertRegex(
+            toolbar_styles,
+            r"@media \(max-width:1100px\)\s*\{\s*"
+            r"\.ff-image-toolbar__bar \.ff-image-toolbar__label\s*\{\s*display:none;\s*\}\s*"
+            r"\.ff-image-toolbar__bar \.ff-image-toolbar__button\s*\{\s*width:36px;\s*padding:0;",
+        )
+        self.assertRegex(
+            toolbar,
+            r'<button\b[^>]*\bdata-image-toolbar-control="\$\{control\}"'
+            r'[^>]*\baria-label="\$\{escape\(label\)\}"',
+        )
+        for marker in (
+            "const actionButton = (action, stop, withStatus = false) => button({",
+            "label:[action.label,",
+            "${actionButton(action, barStop)}",
+            "const items = all.filter(action => inGroup(action, group));",
+            "${actionButton(action, moreStop, true)}",
+            "const more = panel('more', t('more'), `${moreSections}",
+            "${trigger('more', t('more'),",
+            "${more}${flip}</div>",
+        ):
+            self.assertIn(marker, toolbar)
 
     def test_selection_menu_is_hidden_from_keyboard_and_clamped_to_the_viewport(self):
         # 字符串快照断言：钉的是浮动工具排的可见性/定位契约（选择器与函数名）而非实现细节，

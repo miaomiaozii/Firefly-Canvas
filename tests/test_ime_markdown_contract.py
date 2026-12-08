@@ -1,10 +1,13 @@
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
+from tools.quality_gate import trusted_node_executable
+
 ROOT = Path(__file__).resolve().parents[1]
 SMART = (ROOT / "static" / "js" / "smart-canvas.js").read_text(encoding="utf-8")
-TUI = (ROOT / "static" / "js" / "canvas-agent-tui.js").read_text(encoding="utf-8")
 
 # 注意：条件内正则只追到第一个 ")"，imeComposing(event) 的尾括号会落在 cond 外，
 # 所以守卫形式匹配用前缀（"imeComposing("）而不是带尾括号的全串。
@@ -56,14 +59,32 @@ class ImeMarkdownContractTests(unittest.TestCase):
                     f"{name}: unguarded Enter line: {match[0].strip()[:80]}",
                 )
 
-    def test_markdown_fence_placeholder_flow(self):
-        self.assertIn("mdBlocks.push", TUI)
-        # 恢复必须发生在 \n→<br> 之后：restore 的 replace 位于函数末尾。
-        restore = TUI.index("\\u0000MDB(\\d+)")
-        br = TUI.index("html.replace(/\\n/g, '<br>')")
-        self.assertGreater(restore, br)
-        # 未闭合围栏兜底：(?:```|$)
-        self.assertIn("(?:```|$)", TUI)
+    def test_markdown_fences_preserve_code_newlines_even_before_closing(self):
+        # #252: an incomplete streaming fence must stay code, not become a paragraph.
+        script = r"""
+const assert = require('node:assert/strict');
+(async () => {
+    const {createCanvasContext, loadModules, globalFunction} = await import('./tests/canvas_module_units/harness.mjs');
+    const {ctx} = createCanvasContext();
+    loadModules(ctx, ['canvas-node-types.js', 'canvas-state.js', 'canvas-core.js',
+                      'canvas-agent-navigation.js', 'canvas-agent-tui.js']);
+    const render = globalFunction(ctx, 'renderMarkdown');
+    const fence = '`'.repeat(3);
+    const start = `first prose\nsecond prose\n${fence}js\n<tag>\n**literal**`;
+    for (const [input, suffix] of [[start, ''], [`${start}\n${fence}\nafter`, '<p>after</p>']]) {
+        const html = render(input);
+        assert.ok(html.startsWith('<p>first prose<br>second prose</p>'), html);
+        assert.ok(html.endsWith(`<pre class="agent-md-code-block" data-lang="js"><code>&lt;tag&gt;\n**literal**</code></pre></div>${suffix}`), html);
+    }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        node = trusted_node_executable()
+        if not Path(node).is_file():
+            node = shutil.which("node") or node
+        completed = subprocess.run(
+            [node, "-e", script], cwd=ROOT, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
 
 
 if __name__ == "__main__":

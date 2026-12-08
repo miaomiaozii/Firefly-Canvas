@@ -329,10 +329,10 @@ class PhotoshopRoundTripApiTests(unittest.TestCase):
         data = png((8, 9, 10, 255))
         original_write = project_module._write_json_atomic
 
-        def fail_media_index(path, value, *, keep_backup):
+        def fail_media_index(path, value, **write_options):
             if Path(path).name == "index.json" and Path(path).parent.name == "media":
                 raise RuntimeError("media index failure")
-            return original_write(path, value, keep_backup=keep_backup)
+            return original_write(path, value, **write_options)
 
         with patch.object(project_module, "_write_json_atomic", side_effect=fail_media_index):
             response = self.client.post(
@@ -344,7 +344,7 @@ class PhotoshopRoundTripApiTests(unittest.TestCase):
                     "bytes_base64": base64.b64encode(data).decode("ascii"),
                 },
             )
-        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.status_code, 500, response.text)
         self.assertEqual(len(self.store.list_media(self.project["id"])), 1)
         media_files = list((Path(self.store.root) / self.project["id"] / "media").glob("*"))
         self.assertEqual(len([path for path in media_files if path.name != "index.json"]), 1)

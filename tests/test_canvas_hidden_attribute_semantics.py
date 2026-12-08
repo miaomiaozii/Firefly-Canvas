@@ -25,7 +25,7 @@ PAGES = ("static/smart-canvas.html", "static/project-list.html", "static/global-
 
 GLOBAL_HIDDEN_RULE = re.compile(r"\[hidden\]\s*\{\s*display:\s*none\s*!important\s*;?\s*\}")
 HIDDEN_SELECTOR = re.compile(r"(?:^|(?<=[{}]))\s*(?P<selector>[^{}]*\[hidden\][^{}]*)\{")
-VISIBLE_COMPONENT = re.compile(r"\.[\w-]+:not\(\s*\[hidden\]\s*\)")
+VISIBLE_COMPONENT = re.compile(r"(?:\.[\w-]+ )*(?:\.[\w-]+|\[data-[\w-]+\]):not\(\s*\[hidden\]\s*\)")
 CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 
 
@@ -36,9 +36,8 @@ def css_without_comments(name: Path) -> str:
 def component_hidden_patches(source: str):
     for match in HIDDEN_SELECTOR.finditer(source):
         selector = " ".join(match["selector"].split())
-        # #448/#449 (0f766868c952): :not([hidden]) on the component itself
-        # styles the visible state; it cannot match a hidden box. Check the
-        # entire selector so lists and ancestor negations cannot hide patches.
+        # #448/#449 (0f766868c952): only :not([hidden]) on the subject guarantees a visible-state rule.
+        # Match the entire selector so another list branch or a hidden ancestor cannot pass.
         if selector != "[hidden]" and not VISIBLE_COMPONENT.fullmatch(selector):
             yield match.start("selector"), selector
 
@@ -83,6 +82,9 @@ class HiddenAttributeSemanticsTests(unittest.TestCase):
         source = """
             [hidden] { display:none !important }
             .notice:not([hidden]) { display:flex }
+            .agent-completion [data-completion-body]:not([hidden]) { padding-top:.2rem }
+            .agent-completion[hidden] [data-completion-body]:not([hidden]) { display:none }
+            .agent-completion [data-completion-body]:not([hidden]), .notice[hidden] { display:none }
             .notice[hidden] { display:none }
             .notice[hidden],
             .notice:not([hidden]) { display:none }
@@ -92,6 +94,8 @@ class HiddenAttributeSemanticsTests(unittest.TestCase):
         self.assertEqual(
             [selector for _, selector in component_hidden_patches(source)],
             [
+                ".agent-completion[hidden] [data-completion-body]:not([hidden])",
+                ".agent-completion [data-completion-body]:not([hidden]), .notice[hidden]",
                 ".notice[hidden]",
                 ".notice[hidden], .notice:not([hidden])",
                 ".parent:not([hidden]) > .notice",

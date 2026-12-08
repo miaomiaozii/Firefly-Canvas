@@ -351,13 +351,42 @@ SCOPED_EXCEPTIONS = {
         "return {skip: 'KNOWN-GAP: 无本地生成失败夹具；未发送生成请求，未验证占位卡终态写回'};",
         "return {skip: 'KNOWN-GAP: 无本地生成成功夹具；未发送生成请求，未验证成功写回'};",
     },
-    # #421 (d111f625), #364 (23310c5) and #458 (2f0d553): actual log directories, not history keys.
+    # #553/#561: create and detect the obsolete disk key to test its migration, not its continued use.
+    ("tests/test_project_document_reads_553.py", LOGS_PATTERN): {
+        "canvas['logs'] = inline",
+        "assert 'logs' not in view and project not in reopened._histories",
+        "assert json.loads(canvas_file.read_bytes())['logs'] == inline",
+        "assert 'logs' not in json.loads(canvas_file.read_bytes())",
+    },
+    ("tests/test_project_legacy_migration_561.py", LOGS_PATTERN): {
+        'def _seed_legacy561_canvas(tmp_path, monkeypatch, *, viewport, inline_key="logs"):',
+        'assert {"logs", "viewport"}.isdisjoint(json.loads((directory / "canvas.json").read_bytes()))',
+        '@pytest.mark.parametrize("inline_key", ["logs", "history"])',
+        'assert {"history", "logs"}.isdisjoint(json.loads((directory / "canvas.json").read_bytes()))',
+        'assert "logs" not in opened and "viewport" not in opened',
+        'assert {"viewport", "logs"}.isdisjoint(json.loads((directory / "canvas.json").read_bytes()))',
+        'original = json.dumps({**json.loads(primary.read_bytes()), "logs": records}).encode("utf-8")',
+    },
+    # #543: mocked Fal status responses must retain the upstream diagnostics field.
+    ("tests/test_project_fal_recovery_543.py", LOGS_PATTERN): {
+        "h.status_responses.append({'status': 'ERRORED', 'logs': ['provider rejected the image']})",
+    },
+    ("tests/test_project_image_partial_return4_543.py", LOGS_PATTERN): {
+        "return httpx.Response(200, json={'status': 'FAILED', 'logs': ['fixture job rejected']})",
+    },
+    # Actual log directories (#421/#364/#458/#539/#476/#642), not history keys.
     ("app/services/agent_model_capabilities.py", LOGS_PATTERN): {
         '"sqlite_home=" + _toml_value(str(folder / "sqlite")), "log_dir=" + _toml_value(str(folder / "logs"))]',
     },
     ("tests/test_server_logging.py", LOGS_PATTERN): {
-        'self.assertEqual(directory, Path(tmp) / "logs")',
-        'self.assertTrue(str(directory).endswith(os.path.join("logs")))',
+        'self.assertEqual(firefly_server_log.log_dir(), Path(tmp) / "logs")',
+        'self.assertEqual(firefly_server_log.log_dir(), Path(firefly_server_log.__file__).resolve().parent / "logs")',
+    },
+    ("tests/test_windows_launcher.py", LOGS_PATTERN): {
+        'stdout, = (root / "logs").glob("boot-*.stdout.log")',
+    },
+    ("tools/restart-service.py", LOGS_PATTERN): {
+        'log_dir = runtime / "logs"',
     },
     ("tools/firefly-boot-logs.ps1", LOGS_PATTERN): {
         "return [IO.Path]::GetFullPath((Join-Path $runtimeRoot.Trim() 'logs'))",
@@ -543,7 +572,10 @@ class TerminologyGuardTests(unittest.TestCase):
             ("app/services/generation.py", "ComfyUI", "detail = f'ComfyUI {stage}超时'", 'label = "ComfyUI 生图模式"'),
             ("tests/test_comfyui_generation_472.py", "ComfyUI", "assert 'ComfyUI' in error.value.detail", 'label = "ComfyUI 生图模式"'),
             ("app/services/generation.py", "外链", "现在全部走 store / 本地媒体解析，只有真正的外部 http(s) 外链才允许下网。", 'label = "项目媒体原件：外链"'),
-            ("tests/test_server_logging.py", LOGS_PATTERN, 'self.assertEqual(directory, Path(tmp) / "logs")', 'history = data["logs"]'),
+            ("tests/test_server_logging.py", LOGS_PATTERN, 'self.assertEqual(firefly_server_log.log_dir(), Path(tmp) / "logs")', 'history = data["logs"]'),
+            ("tools/restart-service.py", LOGS_PATTERN, 'log_dir = runtime / "logs"', 'history = data["logs"]'),
+            ("tests/test_project_document_reads_553.py", LOGS_PATTERN, "canvas['logs'] = inline", 'history = data["logs"]'),
+            ("tests/test_project_fal_recovery_543.py", LOGS_PATTERN, "h.status_responses.append({'status': 'ERRORED', 'logs': ['provider rejected the image']})", 'history = data["logs"]'),
             ("app/backend_source.py", LOGS_PATTERN, '_SKIP_DIRS = {"__pycache__", "node_modules", "data", "assets", "output", "logs", "tmp", "runtime", "projects", "venv", "browser-profiles"}', 'history = data["logs"]'),
         ]
         with tempfile.TemporaryDirectory() as tmpdir:

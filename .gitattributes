@@ -3,3 +3,6 @@
 # “bad interpreter”。所以 hook（以及任何 sh 脚本）强制 eol=lf。
 tools/hooks/* text eol=lf
 *.sh text eol=lf
+
+# #363：cmd.exe 会把只有 LF 行尾的批处理命令拆坏。
+*.bat text eol=crlf

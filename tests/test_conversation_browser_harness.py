@@ -195,7 +195,7 @@ class ConversationBrowserHarnessTests(unittest.TestCase):
         client = (ROOT / "tests" / "conversation_browser_client.js").read_text(encoding="utf-8")
         self.assertIn("setAttribute('role', 'menu')", source)
         self.assertIn("role=\"menuitem\"", source)
-        self.assertIn("menu.querySelector('[data-extract-prompt-action]')?.focus()", source)
+        self.assertIn("menu.querySelector('[data-extract-prompt-action]')?.focus({preventScroll:true})", source)
         self.assertIn("if(event.key === 'Escape')", source)
         self.assertIn("if(!event.target.closest('[data-extract-prompt-selection]')) closeConversationExtractionMenu()", source)
         self.assertIn("let conversationSelectionCandidate = null", source)

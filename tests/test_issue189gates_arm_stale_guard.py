@@ -4,8 +4,8 @@ The #189 gate runners arm N stale-base 409 rewrites to force a canvas-save
 conflict. The meaning of N is DERIVED from two product constants in
 static/js/smart-canvas.js:
 
-  * saveProjectCanvasUntilSettled maxAttempts=4  (smart-canvas.js:6619)
-  * flushProjectCanvasMutations maxConflictRetries=2  (smart-canvas.js:6662)
+  * maxAttempts=4 in the saveProjectCanvasUntilSettled declaration
+  * maxConflictRetries=2 in the flushProjectCanvasMutations call
 
 One settle absorbs at most maxAttempts * (1 + maxConflictRetries) = 4 * 3 = 12
 armed 409s (each saveCanvas attempt's mutation flush rebases up to
@@ -36,8 +36,11 @@ PRODUCT_JS = ROOT / "static" / "js" / "smart-canvas.js"
 GATES_RUNNER = ROOT / "tests" / "issue189gates_pending_resume_native_browser.py"
 SINGULAR_RUNNER = ROOT / "tests" / "issue189_gate_flush_native_browser.py"
 
-# Anchored to the unique product locations (see the module docstring).
-MAX_ATTEMPTS_RE = r"saveProjectCanvasUntilSettled\(\{maxAttempts=(\d+)\}=\{\}\)\{"
+# Unrelated save options can change without affecting the retry budget.
+MAX_ATTEMPTS_RE = (
+    r"(?m)^async\s+function\s+saveProjectCanvasUntilSettled\s*\(\s*\{\s*"
+    r"maxAttempts\s*=\s*(\d+)(?:\s*,[^{}]*)?\s*\}\s*=\s*\{\s*\}\s*\)\s*\{"
+)
 MAX_CONFLICT_RETRIES_RE = r"maxConflictRetries:(\d+)"
 
 
