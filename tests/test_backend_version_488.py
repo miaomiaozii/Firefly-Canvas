@@ -158,7 +158,6 @@ def test_digest_tracks_names_additions_removals_bytes_not_static_or_data(tmp_pat
     assert source_digest(tmp_path) == before
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS junction between two directories in the temporary source-digest fixture')
 def test_digest_excludes_links_junctions_and_protected_roots(tmp_path, monkeypatch):
     from app.backend_version import source_digest
 
@@ -171,8 +170,8 @@ def test_digest_excludes_links_junctions_and_protected_roots(tmp_path, monkeypat
     (outside / "secret.py").write_bytes(b"private")
     junction = app / "linked"
     if sys.platform == "win32":
-        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(junction), str(outside)], capture_output=True, timeout=10)
-        assert result.returncode == 0, result.stderr
+        from _winapi import CreateJunction
+        CreateJunction(str(outside), str(junction))
     else:
         junction.symlink_to(outside, target_is_directory=True)
     try:
@@ -194,7 +193,6 @@ def test_digest_excludes_links_junctions_and_protected_roots(tmp_path, monkeypat
     assert source_digest(tmp_path) == before
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS junction inside the temporary source tree to verify it is never resolved')
 def test_digest_never_resolves_a_link_even_when_it_is_a_protected_root(tmp_path, monkeypatch):
     from app.backend_source import source_digest
 
@@ -207,8 +205,8 @@ def test_digest_never_resolves_a_link_even_when_it_is_a_protected_root(tmp_path,
     (outside / "secret.py").write_bytes(b"private")
     link = app / "linked"
     if sys.platform == "win32":
-        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True, timeout=10)
-        assert result.returncode == 0, result.stderr
+        from _winapi import CreateJunction
+        CreateJunction(str(outside), str(link))
     else:
         link.symlink_to(outside, target_is_directory=True)
     original_resolve = Path.resolve

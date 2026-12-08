@@ -42,8 +42,8 @@ def _test_export_open_570(project, export_id="a1"):
 
 def _redirect(link, target):
     if os.name == "nt" and target.is_dir():
-        assert subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
-                              capture_output=True).returncode == 0
+        from _winapi import CreateJunction
+        CreateJunction(str(target), str(link))
     else:
         link.symlink_to(target, target_is_directory=target.is_dir())
 
@@ -107,7 +107,6 @@ def test_duplicate_member_names_are_rejected_case_insensitively(project):
         _test_export_write_570(project, entries=[one, two])
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS junction inside the temporary media input fixture')
 def test_media_directory_and_nested_redirect_are_refused(project, tmp_path):
     store, project_id, directory, source, record = project
     outside = tmp_path / "outside"
@@ -133,7 +132,6 @@ def test_media_directory_and_nested_redirect_are_refused(project, tmp_path):
         saved.rename(source.parent)
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS junction inside the temporary source-file fixture')
 def test_regular_file_symlink_refused(project, tmp_path):
     source = project[3]
     outside = tmp_path / "external.png"
@@ -156,7 +154,6 @@ def test_hardlinked_source_refused(project, tmp_path):
         storage.inspect_export_source(*project[:2], project[4])
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS junction inside the temporary final-validation fixture')
 def test_source_redirect_at_final_validation_never_publishes(project, tmp_path):
     _, _, directory, source, _ = project
     outside = tmp_path / "outside"
@@ -261,7 +258,6 @@ def test_discard_only_unlinks_exact_owned_unopened_archive(project):
     assert unknown.is_file()
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS junction inside the temporary media output fixture')
 def test_output_directory_redirect_cannot_publish_or_reap(project, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()

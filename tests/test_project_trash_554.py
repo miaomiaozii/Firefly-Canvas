@@ -1,6 +1,5 @@
 import json
 import os
-import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
@@ -99,13 +98,12 @@ def test_metadata_backup_can_be_recovered_after_trash_restore(trash_library):
 
 def create_trash_link(link, target):
     if sys.platform == 'win32':
-        subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', str(link), str(target)],
-                       check=True, capture_output=True)
+        from _winapi import CreateJunction
+        CreateJunction(str(target), str(link))
     else:
         link.symlink_to(target, target_is_directory=True)
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS redirect inside the temporary damaged project fixture when requested')
 @pytest.mark.parametrize('with_redirect', [False, True])
 def test_permanent_delete_of_confirmed_damaged_project(trash_library, tmp_path, with_redirect):
     store, client = trash_library
@@ -152,7 +150,6 @@ def test_permanent_delete_rejects_unconfirmed_damaged_directory(trash_library):
 
 
 @pytest.mark.parametrize('position', ['live-delete', 'live-restore', 'trashed-source', 'trash-root'])
-@pytest.mark.allow_child('cmd', reason='Create an NTFS redirect entirely inside the temporary trash fixture')
 def test_trash_lifecycle_does_not_follow_directory_redirects(trash_library, tmp_path, position):
     store, client = trash_library
     outside = tmp_path / 'unrelated'

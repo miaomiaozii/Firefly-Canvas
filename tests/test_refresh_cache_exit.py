@@ -226,7 +226,6 @@ def test_source_read_error_is_unverified_and_preserves_other_failures(isolated_r
     assert "后端已更新，需要重启服务" not in stdout
 
 
-@pytest.mark.allow_child('cmd', reason='Create an NTFS junction entirely inside the temporary refresh fixture')
 @pytest.mark.allow_child('powershell', reason='Run the copied refresh launcher on the temporary junction fixture and its owned loopback server')
 def test_refresh_never_follows_junction_or_embedded_project_root(isolated_refresh, monkeypatch):
     repo, _, projects, service = isolated_refresh
@@ -239,8 +238,8 @@ def test_refresh_never_follows_junction_or_embedded_project_root(isolated_refres
     embedded.write_bytes(b"preserve project bytecode")
     monkeypatch.setenv("FIREFLY_PROJECTS_ROOT", str(embedded.parents[1]))
     if sys.platform == "win32":
-        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(linked), str(external.parent)], capture_output=True, timeout=10)
-        assert result.returncode == 0, result.stderr
+        from _winapi import CreateJunction
+        CreateJunction(str(external.parent), str(linked))
     else:
         linked.symlink_to(external.parent, target_is_directory=True)
     try:
