@@ -1908,9 +1908,11 @@ function deriveImageNodeState({node, tasks=[], latest=null, failures=[], recover
     const badge = fetching ? 'fetch' : active ? '' : charged ? 'charged' : body === 'regen' || flaggedMedia ? 'regen' : '';
     const storedStart = generationTimeMs(node.runStartedAt);
     // #647: an external terminal failure cannot inherit this node's previous run clock.
+    // 只认不早于节点当前计时起点的失败收据。更早的失败属于上一轮：之后在本页跑完的运行继续用节点自己的计时，不能被旧收据的时长顶掉。
+    const failedLatest = Boolean(latest?.imageFailure) && latest.at >= storedStart;
     const unmatchedFailure = failure && (!latest || (failure.taskId !== latest.taskId && generationTimeMs(failure.at) >= latest.at));
-    const failedRun = !active && (latest?.imageFailure || unmatchedFailure);
-    const failedReceipt = failedRun && latest?.imageFailure && !unmatchedFailure;
+    const failedRun = !active && (failedLatest || unmatchedFailure);
+    const failedReceipt = failedRun && failedLatest && !unmatchedFailure;
     // #639 R03: an accepted retry can finish on a node that still carries the replaced run's start.
     const useReceiptTime = failedReceipt ? latest.startedAt > 0 && latest.completedAt >= latest.startedAt
         : !failedRun && !active && latest?.startedAt > 0 && latest.startedAt >= storedStart
@@ -5708,16 +5710,10 @@ function hideCompletedRunTimers(latestGeneration=latestGenerationByNode(canvas?.
     let changed = false;
     (canvasState.nodes || []).forEach(node => {
         if(!node || node.type === NODE_TYPE_PROMPT) return;
-        const receipt = isSmartImageNode(node) ? latestGeneration.get(node.id) : null;
-        if(receipt?.imageFailure){
-            // #647: a hide flag from an earlier completed run cannot hide this receipt on reload.
-            if(node.runTimerHidden && receipt.startedAt > generationTimeMs(node.runFinishedAt)){
-                node.runTimerHidden = false;
-                changed = true;
-            }
-            return;
-        }
-        if(node.pending || node.running || !node.runFinishedAt || node.runTimerHidden) return;
+        // #647：失败、超时的计时取自历史收据，节点上不一定存着 runFinishedAt。刷新后和其它已结束的运行一样不再显示计时，
+        // 否则这枚计时每次刷新都会回来，点掉也没用。
+        const failedReceipt = isSmartImageNode(node) && latestGeneration.get(node.id)?.imageFailure;
+        if(node.pending || node.running || (!node.runFinishedAt && !failedReceipt) || node.runTimerHidden) return;
         node.runTimerHidden = true;
         changed = true;
     });
@@ -7684,7 +7680,6 @@ async function loadCanvas(){
         migrateSmartBatchSizes();
         canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
         const terminalTaskIds = terminalSmartGenerationTaskIds(canvas.history);
-        const restoredGeneration = latestGenerationByNode(canvas.history);
         canvasState.nodes.forEach(n => {
             pruneRegisteredSmartSubmissions(n, terminalTaskIds);
             pruneSettledSmartPendingTasks(n, terminalTaskIds);
@@ -7694,14 +7689,14 @@ async function loadCanvas(){
                 n.running = false;
                 ensureSmartPendingHistoryLogs(n, pendingTasks);
             } else if(smartNodeHasDisplayResult(n)){
-                markSmartNodeComplete(n, {hideTimer:!isSmartImageNode(n) || !restoredGeneration.get(n.id)?.imageFailure});
+                markSmartNodeComplete(n, {hideTimer:true});
             } else if(n.pending || n.queued){
                 clearSmartNodeBusyState(n);
             }
         });
         const cleanedCompletedState = clearCompletedNodeBusyStates();
         const recoveredLoopOutputs = recoverStuckLoopOutputsFromHistory();
-        const hiddenCompletedTimers = hideCompletedRunTimers(restoredGeneration);
+        const hiddenCompletedTimers = hideCompletedRunTimers();
         const cleanedDetachedInputs = cleanupDetachedRunInputRefs();
         canvas.nodes = canvasState.nodes;
         rebuildMarkedAssetIdsFromNodes();

@@ -79,7 +79,7 @@ test('#639 R03 completed retry keeps the latest receipt duration across clock ti
 });
 
 for(const status of ['failed', 'timeout']){
-    test(`#647 ${status} shows this receipt's duration in open and reloaded pages`, () => {
+    test(`#647 ${status} shows this receipt's duration in an open page and no timer after a reload`, () => {
         const previousRun = 1800000000000 - 75 * 86400000;
         const receipt = {id:`generation-external-${status}`, type:'online-image', result_node_id:'result',
             task_id:'project_img_external', status, created_at:1800000002, completed_at:1800000005000, outputs:[]};
@@ -87,23 +87,39 @@ for(const status of ['failed', 'timeout']){
             runElapsedMs:receipt.completed_at - previousRun};
         const failure = {taskId:receipt.task_id, error:'provider failure', at:receipt.completed_at + 300};
         const activePage = setup({...oldClock, failedGenerationTasks:[failure]}, [receipt]);
-        const reloadedPage = setup({...oldClock, runFinishedAt:previousRun + 3000, runElapsedMs:3000,
-            runTimerHidden:true, resultDeleted:true}, [receipt]);
-        evaluate(reloadedPage.ctx, 'hideCompletedRunTimers()');
-        for(const page of [activePage, reloadedPage]){
-            const actual = page.ctx.readImageNodeState(page.node());
-            assert.equal(actual.body, page === activePage ? 'failure' : 'regen');
-            assert.equal(actual.clock?.elapsed, 3000);
-            assert.equal(actual.clock?.running, false);
-            assert.match(page.ctx.runTimePillHtml(page.node()), />3s<\/span>/);
-            evaluate(page.ctx, 'Date.now=()=>1800000018000;');
-            assert.match(page.ctx.runTimePillHtml(page.node()), />3s<\/span>/);
+        const actual = activePage.ctx.readImageNodeState(activePage.node());
+        assert.equal(actual.body, 'failure');
+        assert.equal(actual.clock?.elapsed, 3000);
+        assert.equal(actual.clock?.running, false);
+        assert.match(activePage.ctx.runTimePillHtml(activePage.node()), />3s<\/span>/);
+        evaluate(activePage.ctx, 'Date.now=()=>1800000018000;');
+        assert.match(activePage.ctx.runTimePillHtml(activePage.node()), />3s<\/span>/);
+        // 刷新后和其它已结束的运行一样不显示计时；三种落盘状态都要守住，否则这枚计时每次刷新都会回来。
+        const reloaded = {
+            'the node still carries the previous run':{...oldClock, runFinishedAt:previousRun + 3000, runElapsedMs:3000,
+                runTimerHidden:true, resultDeleted:true},
+            'this page saved its own finish':{runStartedAt:1800000002000, runFinishedAt:failure.at, runElapsedMs:3300,
+                failedGenerationTasks:[failure]},
+            'no run fields were saved':{resultDeleted:true},
+        };
+        for(const [name, fields] of Object.entries(reloaded)){
+            const page = setup(fields, [receipt]);
+            evaluate(page.ctx, 'hideCompletedRunTimers()');
+            assert.equal(page.ctx.runTimePillHtml(page.node()), '', name);
+            assert.equal(page.node().runTimerHidden, true, name);
         }
-        const sameRunHidden = setup({...oldClock, runTimerHidden:true}, [receipt]);
-        evaluate(sameRunHidden.ctx, 'hideCompletedRunTimers()');
-        assert.equal(sameRunHidden.ctx.runTimePillHtml(sameRunHidden.node()), '');
     });
 }
+
+test('#647 an older failed receipt does not replace the clock of a later run on this page', () => {
+    const receipt = {id:'generation-old-failure', type:'online-image', result_node_id:'result', task_id:'project_img_old',
+        status:'failed', created_at:1800000002000, completed_at:1800000005000, outputs:[]};
+    const {ctx,node} = setup({images:[{url:'/saved.png'}], runStartedAt:1800000100000, runFinishedAt:1800000105000,
+        runElapsedMs:5000}, [receipt]);
+    evaluate(ctx, 'Date.now=()=>1800000105000;');
+    assert.equal(ctx.readImageNodeState(node()).clock?.elapsed, 5000);
+    assert.match(ctx.runTimePillHtml(node()), />5s<\/span>/);
+});
 
 test('#647 a terminal without its own usable start cannot use a previous run timer', () => {
     const oldClock = {runStartedAt:1793520000000, runFinishedAt:1800000005000, runElapsedMs:6480005000};
