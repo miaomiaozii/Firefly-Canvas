@@ -4957,9 +4957,6 @@ button.agent-tui-more:hover,
 .image-node[data-state="fetch"] { --ring-color: var(--fetch); }
 .image-node[data-state="charged"] { --ring-color: var(--charged); --ring-style: dashed; }
 .image-node[data-state="regen"] { --ring-color: var(--regen); --ring-style: dashed; }
-.image-node[data-state="regen"] > .node-body {
-  background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--regen) 18%, var(--transparent)) 0 6px, var(--transparent) 6px 12px);
-}
 .image-node.selected {
   --select-outer: 0 0 0 calc(1px + var(--ring-extra)) var(--select-halo), 0 0 0 calc(3px + var(--ring-extra)) var(--select);
 }
@@ -4971,61 +4968,92 @@ button.agent-tui-more:hover,
   /* 用户 2026-12-07 裁定：选中的小图只画一道 2px 琥珀边（边框加紧贴的 1px 外环），不要中间隔一道暗缝的双层框。 */
   box-shadow: 0 0 0 1px var(--select);
 }
-/* #597 状态徽标：8px 状态色点 + 文案（JS 写 data-state-label，走 i18n）。
-   #620：位置从节点左下外侧移到节点内部左上方（节点根相对 left:10px; top:70px，色点 left:18px; top:77px）。
-   原来挂在节点底边下方 2-24px 时，节点上下挨近（自动排版最小间距 56px，DOM 高度超过排版用的
-   rect.height 时真实间距更小）就会被下方节点整块盖住：.image-node 自身是 z-index:2 的层叠上下文、
-   .image-node.selected 是 z-index:10，伪元素的 z-index 只在自身节点内有效，所以只提高伪元素层级无效，
-   提高整节点层级又会压过相邻节点。放在节点内、文件名徽标那一行的下方，不与 head（标题/meta/计时药丸/
-   删除按钮）和 body 底部的运行中状态栏冲突，也不遮挡相邻节点的标题与端口。失败节点只有色点。 */
-.image-node[data-state]::before,
-.image-node.node-running::before,
-.image-node.node-pending::before,
-.image-node:has(> .node-body > .generation-failed)::before {
-  content: "";
+/* #643 状态圆点（用户 2026-12-08 裁定：状态用小圆点表示，点开再展开信息）。
+   圆点是真按钮而不是伪元素：#637 D 已经占用 ::before 做在飞节点的整框呼吸环，伪元素也拿不到焦点。
+   可见直径按 --canvas-scale 补偿，屏幕上恒为 8px（上限 32px，缩到 25% 仍是 8 屏幕 px）；
+   位置在节点框左上角的内边距或框线上：普通节点没有内边距，圆点落在框外左上角；分组节点有 16px 内边距，
+   圆点落在内边距带里。--state-dot-band 取 padding + --ring-px（环线宽按缩放补偿），25% 下带宽度自动变 20px。
+   媒体尺寸、位置与节点外框都不动。
+   颜色：可能已扣费用 --charged；原图已删除用中性 --muted（review 1054：低优先级提示不该比扣费更显眼）。
+   两种颜色对深/浅页面与卡片底色的对比度实测都 ≥ 5.9:1（浅 5.98 / 6.14，深 9.53 / 8.22），
+   再加一圈 --card 光环，保证压在同色状态环上时仍能辨认。 */
+.image-node {
+  --state-dot-size: clamp(4px, calc(8px / var(--canvas-scale, 1)), 32px);
+  --state-dot-halo: max(2px, calc(2px / var(--canvas-scale, 1)));
+  --state-dot-inset: 0px;
+  --state-dot-band: 0px;
+}
+.image-node.group-node,
+.image-node.history-group-node,
+.image-node.smart-group-node {
+  --state-dot-inset: 3px;
+  --state-dot-band: calc(16px + var(--ring-px, 1px));
+}
+.image-node > .node-state-dot {
   position: absolute;
-  left: 18px;
-  top: 77px;
-  width: 8px;
-  height: 8px;
+  z-index: 12;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-sizing: border-box;
+  width: var(--state-dot-size);
+  height: var(--state-dot-size);
   border-radius: 50%;
-  background: var(--ring-color);
-  pointer-events: none;
-  z-index: 9;
+  background: var(--muted);
+  box-shadow: 0 0 0 var(--state-dot-halo) var(--card);
+  cursor: pointer;
+  pointer-events: auto;
+  left: min(var(--state-dot-inset), calc(var(--state-dot-band) - var(--state-dot-size)));
+  top: min(var(--state-dot-inset), calc(var(--state-dot-band) - var(--state-dot-size)));
 }
-.image-node[data-state-label]::after {
-  content: attr(data-state-label);
-  position: absolute;
-  left: 10px;
-  top: 70px;
-  height: 22px;
-  padding: 0 10px 0 22px;
-  display: inline-flex;
-  align-items: center;
-  border-radius: 999px;
+.image-node[data-state="charged"] > .node-state-dot { background: var(--charged); }
+.image-node > .node-state-dot:focus-visible {
+  outline: var(--state-dot-halo) solid var(--accent);
+  outline-offset: max(1px, calc(1px / var(--canvas-scale, 1)));
+}
+/* 单图节点有框外文件名时，圆点与文件名同一行、垂直居中、放在文件名左边（间距 4px），不贴着文件名开头。 */
+.image-node:has(> .node-body > .image-wrap > .image-name-badge.image-name-badge-outside) > .node-state-dot {
+  left: calc(-1 * (var(--state-dot-size) + 4px));
+  top: calc(-20px + (14px - var(--state-dot-size)) / 2);
+}
+/* 浮层挂 document.body（position:fixed），不会被节点或世界的 overflow 裁掉；层级高于节点与顶栏、低于 Agent 面板。 */
+.node-state-popover {
+  position: fixed;
+  z-index: 120;
+  max-width: 260px;
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-image);
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-overlay);
   font-size: var(--font-caption);
-  font-weight: var(--weight-medium);
   line-height: var(--line-compact);
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 8;
-  color: var(--ring-color);
-  background: color-mix(in srgb, var(--ring-color) 12%, var(--card));
-  border: 1px solid color-mix(in srgb, var(--ring-color) 28%, var(--line));
-  transition: opacity var(--dur-fast) var(--ease);
 }
-.image-node[data-state="regen"]::after { color: var(--page); background: var(--text); border-color: var(--text); }
-.image-node[data-state="regen"]::before { background: var(--page); }
-/* 主体已显示重新生成面板时 JS 不写 data-state-label，色点也一起去掉，只留节点外环。 */
-.image-node[data-state="regen"]:not([data-state-label])::before { content: none; }
+.node-state-popover b { display: block; font-weight: var(--weight-strong); margin-bottom: var(--space-2); }
+.node-state-popover ul { margin: 0; padding: 0; list-style: none; }
+.node-state-popover li + li { margin-top: var(--space-2); }
+.node-state-popover button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: var(--space-2) var(--space-6);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-image);
+  background: var(--soft);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.node-state-popover button:hover { border-color: var(--line-strong); }
+.node-state-popover button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* #597 低缩放：有效字号 < 9px（12px × 0.75）时淡出文字，只留状态色点与环。 */
 .image-node .image-name-badge,
 .image-node .node-hint,
 .image-node .run-time-pill { transition: opacity var(--dur-fast) var(--ease); }
 .canvas-low-zoom .image-node .image-name-badge,
 .canvas-low-zoom .image-node .node-hint,
-.canvas-low-zoom .image-node .run-time-pill,
-.canvas-low-zoom .image-node[data-state-label]::after { opacity: 0; }
+.canvas-low-zoom .image-node .run-time-pill { opacity: 0; }
 .canvas-low-zoom .image-node .node-title,
 .canvas-low-zoom .image-node .node-head-meta { visibility: hidden; }
 /* #597 连线：颜色/线宽/透明度改由 CSS 决定（JS 只输出类名）；状态类写在色调类之后，优先级相同故后者生效。 */
@@ -5437,7 +5465,6 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 .image-node.node-running:has(> .node-body > .generation-failed), .image-node.node-pending:has(> .node-body > .generation-failed) { --ring-color: var(--accent); }
 .image-node[data-state="fetch"], .image-node[data-state="fetch"].node-pending, .image-node[data-state="fetch"].node-running, .image-node[data-state="fetch"]:has(> .node-body > .generation-failed) { --ring-color: var(--accent); --ring-style: solid; --ring-extra: 0px; --ring-outer: 0 0 0 0 var(--transparent); }
 .image-node.node-running::before, .image-node.node-pending::before, .image-node[data-state="fetch"]::before { content: none; }
-.image-node.node-running[data-state-label]::after, .image-node.node-pending[data-state-label]::after, .image-node[data-state="fetch"][data-state-label]::after { content: none; }
 .run-time-pill { background: var(--accent); color: var(--accent-text); }
 .generation-placeholder-spinner { border-color: color-mix(in srgb, var(--accent) 24%, var(--transparent)); border-top-color:var(--accent); }
 .cell-stage-seg.active { background: var(--accent); box-shadow: 0 0 6px var(--accent-soft); }

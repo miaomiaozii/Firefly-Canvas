@@ -25,13 +25,14 @@ test('用户 2026-12-07 裁定：去掉「已选中」铭牌，选中只靠外�
     assert.match(smartCanvas, /data-state-label="\$\{escapeHtml\(nodeStateLabel\)\}"/);
 });
 
-test('#620 状态徽标在节点内部，低缩放只留色点与环', () => {
+test('#643 状态圆点取代节点内的状态药丸，低缩放只留圆点与环', () => {
     assert.doesNotMatch(styles, /bottom: -24px;/);
     assert.doesNotMatch(styles, /bottom: -17px;/);
-    assert.match(styles, /\.image-node\[data-state-label\]::after \{[^}]*left: 10px;[^}]*top: 70px;/);
-    assert.match(styles, /\.image-node:has\(> \.node-body > \.generation-failed\)::before \{[^}]*left: 18px;[^}]*top: 77px;/);
-    assert.match(styles, /\.image-node\[data-state="regen"\]::after \{ color: var\(--page\); background: var\(--text\); border-color: var\(--text\); \}/);
-    assert.match(styles, /\.canvas-low-zoom \.image-node\[data-state-label\]::after \{ opacity: 0; \}/);
+    // 用户 2026-12-08 裁定：压在图上的药丸与节点内的状态行都不做了，改成框角的小圆点。
+    assert.doesNotMatch(styles, /\.image-node\[data-state-label\]::after/);
+    assert.doesNotMatch(styles, /\.image-node:has\(> \.node-body > \.generation-failed\)::before/);
+    assert.match(styles, /\.image-node > \.node-state-dot \{/);
+    assert.match(styles, /\.canvas-low-zoom \.image-node \.image-name-badge,\r?\n\.canvas-low-zoom \.image-node \.node-hint,\r?\n\.canvas-low-zoom \.image-node \.run-time-pill \{ opacity: 0; \}/);
 });
 
 test('选中的小图只有一道琥珀边，图片按边框内径切圆角', () => {

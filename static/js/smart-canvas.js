@@ -2411,6 +2411,121 @@ function nodeStateBadgeLabel(nodeState, retrievalItems, node, isPending){
     }
     return '';
 }
+// #643：主体里已有卡片说明该状态时，节点外不再放状态指示。
+// #639 起状态由 deriveImageNodeState 一次推导：有卡片的 body 直接读 state.body，挂在主体外的未确认提交卡与放弃卡
+// 读 state.review / state.reviewInBody——不再匹配 HTML 字符串，HTML 一改文案或类名匹配就会悄悄失效。
+function nodeStateCardShown(state){
+    if(!state) return false;
+    if(['failure', 'review', 'regen', 'retrieval', 'recover', 'video', 'partial'].includes(state.body)) return true;
+    const review = state.review;
+    if(!review) return false;
+    return Boolean(review.abandoned) || (!state.reviewInBody && Boolean(review.waiting || review.unverified?.length));
+}
+// #643：圆点只给「有 charged / regen 状态、主体没有卡片说明、且没被收进分组」的节点；生成中与取回中不出圆点。
+function nodeStateDotVisible(state, inGroup){
+    const nodeState = state?.badge || '';
+    if(nodeState !== 'charged' && nodeState !== 'regen') return false;
+    if(inGroup) return false;
+    return !nodeStateCardShown(state);
+}
+// #643：分组聚合圆点的条目——成员里处于 charged / regen 且主体没有卡片说明的节点。
+function groupStateDotEntries(memberEntries){
+    return (memberEntries || []).filter(entry => entry && (entry.state === 'charged' || entry.state === 'regen') && !entry.cardShown && entry.label);
+}
+// #643：分组聚合圆点的无障碍名称与浮层标题：「N 个节点：可能已扣费 / 原图已删除，可重新生成」。
+function groupStateDotLabel(entries){
+    const list = entries || [];
+    const labels = [...new Set(list.map(entry => entry.label))];
+    return `${list.length} ${tr('smart.agentPresentDiffNodes')}：${labels.join(' / ')}`;
+}
+// #643：圆点浮层。挂 document.body，render() 重建节点后重新贴锚；节点没有圆点了就关掉。
+let stateDotPopover = null;
+function closeStateDotPopover(){
+    stateDotPopover?.el?.remove();
+    stateDotPopover = null;
+}
+// #643：浮层内容直接读圆点上的数据属性，不重新推导节点状态——render() 已经算过一遍，重新推导会给核心
+// 新增对 canvas-generation-tasks / canvas-result-retrieval / canvas-node-types 的引用（耦合守卫钉死总数），
+// 还可能和实际渲染出来的状态分叉。
+function stateDotPopoverContent(dotEl){
+    const title = dotEl.getAttribute('aria-label') || '';
+    const hint = dotEl.dataset.stateDotHint || '';
+    if(hint) return {title, hint};
+    let items = [];
+    try{ items = JSON.parse(dotEl.dataset.stateDotItems || '[]'); }
+    catch{ items = []; }
+    return items.length ? {title, items} : null;
+}
+// 浮层贴在节点外侧（右 → 上 → 左 → 下），不压媒体；越界时夹回视口。
+function placeStateDotPopover(el, anchor){
+    const rect = (anchor.closest('.image-node') || anchor).getBoundingClientRect();
+    const size = el.getBoundingClientRect();
+    const gap = 8;
+    const spots = [
+        {left: rect.right + gap, top: rect.top},
+        {left: rect.left, top: rect.top - size.height - gap},
+        {left: rect.left - size.width - gap, top: rect.top},
+        {left: rect.left, top: rect.bottom + gap},
+    ];
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const spot = spots.find(item => item.left >= 0 && item.top >= 0 && item.left + size.width <= vw && item.top + size.height <= vh) || spots[0];
+    el.style.left = `${Math.max(0, Math.min(vw - size.width, spot.left))}px`;
+    el.style.top = `${Math.max(0, Math.min(vh - size.height, spot.top))}px`;
+}
+function openStateDotPopover(dotEl){
+    const nodeId = dotEl.dataset.stateDot || '';
+    const content = stateDotPopoverContent(dotEl);
+    if(!content) return;
+    closeStateDotPopover();
+    const el = document.createElement('div');
+    el.className = 'node-state-popover';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-label', content.title);
+    el.innerHTML = `<b>${escapeHtml(content.title)}</b>` + (content.hint
+        ? `<span>${escapeHtml(content.hint)}</span>`
+        : `<ul>${content.items.map(item => `<li><button type="button" data-state-dot-locate="${escapeAttr(item.id)}">${escapeHtml(item.text)}</button></li>`).join('')}</ul>`);
+    document.body.appendChild(el);
+    stateDotPopover = {nodeId, el};
+    placeStateDotPopover(el, dotEl);
+}
+function syncStateDotPopover(){
+    // 单测用 vm 只抽取顶层 function 声明，模块级 let 不会被注入；render() 末尾的同步在缺状态时必须静默返回。
+    if(typeof stateDotPopover === 'undefined' || !stateDotPopover) return;
+    const dot = world.querySelector(`.node-state-dot[data-state-dot="${CSS.escape(stateDotPopover.nodeId)}"]`);
+    if(!dot){ closeStateDotPopover(); return; }
+    placeStateDotPopover(stateDotPopover.el, dot);
+}
+// #643：圆点不参与画布的选中 / 拖拽 / 快捷键——捕获阶段在 world 上拦掉，节点与 shell 的处理器都收不到。
+['mousedown', 'pointerdown', 'click', 'dblclick', 'keydown', 'contextmenu'].forEach(type => {
+    world.addEventListener(type, event => {
+        const dot = event.target?.closest?.('.node-state-dot');
+        if(!dot) return;
+        event.stopPropagation();
+        if(type !== 'click') return;
+        event.preventDefault();
+        if(stateDotPopover?.nodeId === dot.dataset.stateDot) closeStateDotPopover();
+        else openStateDotPopover(dot);
+    }, true);
+});
+document.addEventListener('pointerdown', event => {
+    if(!stateDotPopover) return;
+    if(event.target?.closest?.('.node-state-popover, .node-state-dot')) return;
+    closeStateDotPopover();
+}, true);
+document.addEventListener('keydown', event => {
+    if(event.key === 'Escape' && stateDotPopover) closeStateDotPopover();
+}, true);
+// 分组聚合圆点：点哪一条就定位到对应节点（选中并居中）。
+document.addEventListener('click', event => {
+    const locate = event.target?.closest?.('[data-state-dot-locate]');
+    if(!locate) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const nodeId = locate.dataset.stateDotLocate || '';
+    closeStateDotPopover();
+    if(nodeId) focusRevealNode(nodeId);
+}, true);
 function applyViewport(){
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
     schedulePreviewLodRefresh();
@@ -11406,6 +11521,10 @@ function render(){
         if(recoveryScroll) openRecoveryLists.set(el.dataset.id, recoveryScroll.scrollTop);
     });
     const latestGeneration = latestGenerationByNode(canvas?.history);
+    // #643：圆点要用的节点状态摘要。成员条目在 map 里顺手收集（state.badge / nodeStateLabel / state 都已算好），
+    // 不另起一遍重新推导——那会给核心新增对 canvas-generation-tasks / canvas-result-retrieval / canvas-node-types 的引用，
+    // 而耦合守卫钉死了核心对模块的引用总数。
+    const stateDotEntryMap = new Map();
     const nodeHtmlEntries = canvasState.nodes
         .filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID)
         // #407 D1：停靠中的 Agent 节点不进 #world（由 syncAgentDock 渲染进停靠槽，不随画布缩放/平移）
@@ -11455,6 +11574,15 @@ function render(){
             : nodeStateBadgeLabel(nodeState, state.retrievalItems, node, isPending || state.running);
         const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
         const body = nodeBodyHtml(node, layout, state) + abandoned;
+        // #643：状态圆点。节点自己有状态、主体没有卡片说明、且没被收进分组时才出；分组的聚合圆点在 map 之后回填。
+        // 主体里有没有卡片直接读 state.body，挂在主体外的未确认提交卡读 state.review / state.reviewInBody。
+        const stateGroup = smartGroupContainingNode(node.id);
+        const stateDotVisible = nodeStateDotVisible(state, Boolean(stateGroup));
+        stateDotEntryMap.set(node.id, {id: node.id, title, state: nodeState, label: nodeStateLabel, cardShown: nodeStateCardShown(state)});
+        const stateDotHint = stateDotVisible ? (nodeState === 'charged' ? tr('smart.submissionUnconfirmed') : tr('smart.regenerateNewCharge')) : '';
+        const stateDotHtml = stateDotVisible
+            ? `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(node.id)}" data-state-dot-hint="${escapeAttr(stateDotHint)}" aria-label="${escapeAttr(nodeStateLabel)}" title="${escapeAttr(nodeStateLabel)}"></button>`
+            : (isSmartGroup ? '<!--state-dot-group-->' : '');
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
         const hint = isLayoutFrame || isOriginalResult ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (hasImageGroup ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
         const deletedInputCount = Array.isArray(node.deletedInputTombstones) ? node.deletedInputTombstones.length : 0;
@@ -11468,7 +11596,7 @@ function render(){
                 ? `<span class="agent-task-status" data-generation-cancelled role="status">${escapeHtml(tr('smart.stCancelled'))}</span>` : '';
         const titleKind = isAgent ? '<span class="agent-title-kind">Agent</span>' : '';
         const headActions = isAgent ? agentHeadActionButtonsHtml(node) : deleteBtn;
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${(state?.running ?? node.running) ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}"${nodeStateAttr}${nodeStateLabelAttr} style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">
+        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isConversation ? 'conversation-smart-node' : ''} ${isAgent ? 'agent-smart-node' : ''} ${isAgentTask ? 'agent-task-node' : ''} ${isLocalEdit ? 'local-edit-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isLayoutFrame ? 'smart-layout-frame-node' : ''} ${hasIndependentSmartGroupImages(node) ? 'smart-independent-image-group' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${(state?.running ?? node.running) ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" data-source-node-id="${escapeHtml(sourceNodeId)}" data-source-message-id="${escapeHtml(sourceMessageId)}"${nodeStateAttr}${nodeStateLabelAttr} style="left:${layout.x ?? (node.x || 0)}px;top:${layout.y ?? (node.y || 0)}px;width:${layout.width}px;height:${layout.height}px">${stateDotHtml}
             <div class="node-head"><div class="node-title">${titleKind}${escapeHtml(title)}</div><div class="node-head-meta">${headStatus}</div><div class="node-actions">${headActions}</div></div>
             ${!isAgent && !isEmpty && !isGroup ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button></div>` : ''}
             ${smartGroupToolbarHtml(node)}
@@ -11487,6 +11615,23 @@ function render(){
             <div class="node-port port-out" data-port="out" title="output"></div>`}
         </div>`;
         return {node, html};
+    });
+    // #643：分组聚合圆点。成员自己不出圆点（见 nodeStateDotVisible），组里有成员处于状态时在组框上出一个，
+    // 浮层列出各成员状态并可定位。分组节点排在成员前面渲染，所以成员条目在 map 里收集、组框圆点在这里回填。
+    const groupStateDotMap = new Map();
+    canvasState.nodes.filter(node => isSmartGroupNode(node)).forEach(group => {
+        const entries = groupStateDotEntries(smartGroupMembers(group).map(member => stateDotEntryMap.get(member.id)));
+        if(entries.length) groupStateDotMap.set(group.id, entries);
+    });
+    nodeHtmlEntries.forEach(entry => {
+        if(!entry.html.includes('<!--state-dot-group-->')) return;
+        const entries = groupStateDotMap.get(entry.node.id) || [];
+        const label = entries.length ? groupStateDotLabel(entries) : '';
+        const items = entries.map(item => ({id: item.id, text: `${item.title ? `${item.title} · ` : ''}${item.label}`}));
+        const dot = label
+            ? `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(entry.node.id)}" data-state-dot-group="1" data-state-dot-items="${escapeAttr(JSON.stringify(items))}" aria-label="${escapeAttr(label)}" title="${escapeAttr(label)}"></button>`
+            : '';
+        entry.html = entry.html.replace('<!--state-dot-group-->', dot);
     });
     const tpl = document.createElement('template');
     tpl.innerHTML = nodeHtmlEntries.map(entry => entry.html).join('');
@@ -11544,6 +11689,7 @@ function render(){
     syncAgentDock();
     // World nodes are rebuilt while dock DOM survives; paint both from the accepted live view.
     smartCanvasAgentActivityBridge()?.sync();
+    syncStateDotPopover();
 }
 function measureSmartNodeImages(){
     world.querySelectorAll('.image-node img,.image-node video').forEach(imgEl => {
