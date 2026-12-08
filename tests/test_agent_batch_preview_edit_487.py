@@ -3,7 +3,6 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import asyncio
 import threading
-import time
 from types import SimpleNamespace
 
 import main
@@ -12,6 +11,7 @@ import pytest
 
 from app.services.agent_ops_store import list_operations
 from firefly_opsdb import OpsDb
+from tests.agent_batch_wait import batch_poll_attempts, wait_for_batch
 from tests.test_agent_batch_400 import fx, mcp, patch_node, rest, status_until
 from tests.test_agent_batch_confirmation_transports_487 import (
     dispatch, gate_handler, initialize_mcp, preview_url, read_gate, _transports_start_batch_487,
@@ -30,7 +30,7 @@ def _preview_edit_mutate_487(fx, receipt, current, action='edit', *, item=None, 
 
 def next_gate(fx):
     while True:
-        event = fx.events.get(timeout=3)
+        event = wait_for_batch(fx.events.get)
         if event['type'] == 'confirm':
             return event
 
@@ -64,7 +64,7 @@ def test_prompt_override_repreflights_effective_text_and_preserves_refs(fx):
     assert replacement['params']['approval_stage'] == event['params']['approval_stage'] == 'pay_batch'
     final = approve_current(fx, receipt)
     assert final['status'] == 'done' and final['spent'] == 1, final
-    assert fx.calls.get(timeout=3)[0] == new['preflight']['items'][0]['final_prompt']
+    assert wait_for_batch(fx.calls.get)[0] == new['preflight']['items'][0]['final_prompt']
 
 
 def test_parameter_edit_revalidates_route_ratio_count_and_cost(fx):
@@ -88,7 +88,7 @@ def test_parameter_edit_revalidates_route_ratio_count_and_cost(fx):
     assert current['preflight']['snapshot_sha256'] != old['preflight']['snapshot_sha256']
     final = approve_current(fx, receipt)
     assert final['spent'] == final['approved_count'] == 3 and final['status'] == 'done', final
-    calls = [fx.calls.get(timeout=3) for _ in range(3)]
+    calls = [wait_for_batch(fx.calls.get) for _ in range(3)]
     assert all(call[2:4] == ('other-model', 'other-provider') for call in calls)
     assert all(call[5]['image_parameters']['aspect_ratio'] == '1:1' for call in calls)
 
@@ -111,7 +111,7 @@ def test_remove_one_item_revises_snapshot_not_canvas(fx):
     final = approve_current(fx, receipt)
     assert final['status'] == 'done' and final['spent'] == final['approved_count'] == 1, final
     assert [row['item_id'] for row in final['items']] == [preview['items'][1]['item_id']]
-    assert fx.calls.get(timeout=3)[0] == 'Minimalist art' and fx.calls.empty()
+    assert wait_for_batch(fx.calls.get)[0] == 'Minimalist art' and fx.calls.empty()
 
 
 def test_preview_edits_and_removals_never_write_canvas(fx):
@@ -164,7 +164,7 @@ def test_invalid_patch_is_atomic_and_keeps_original_confirmation(fx, patch, expe
     assert fx.store.canvas(fx.pid) == before and fx.calls.empty() and fx.events.empty()
     final = approve_current(fx, receipt)
     assert final['status'] == 'done' and final['spent'] == 1, final
-    assert fx.calls.get(timeout=3)[0] == 'Minimalist art'
+    assert wait_for_batch(fx.calls.get)[0] == 'Minimalist art'
 
 
 def test_noop_edit_keeps_snapshot_confirmation_and_expiry(fx):
@@ -213,7 +213,7 @@ def provider_io_barrier(fx, monkeypatch, call_number=2, parties=1):
                 if len(waiting) == parties:
                     entered.set()
         if block:
-            assert release.wait(5), 'test did not release provider configuration IO'
+            assert wait_for_batch(release.wait), 'test did not release provider configuration IO'
         return snapshot
 
     monkeypatch.setattr(main, 'load_api_providers', load)
@@ -226,7 +226,7 @@ def test_unrelated_task_can_finish_during_batch_validation(fx, monkeypatch, acti
     fx.release.clear()
     status, task = rest(fx, 'trigger', {'node_id': 'b'})
     assert status == 200 and task.get('task_id'), task
-    first = fx.calls.get(timeout=2)
+    first = wait_for_batch(fx.calls.get)
     assert first[0] == 'Minimalist art'
     _, receipt, _ = _transports_start_batch_487(fx, ['a'])
     old = read_gate(fx, receipt)
@@ -236,19 +236,19 @@ def test_unrelated_task_can_finish_during_batch_validation(fx, monkeypatch, acti
     with ThreadPoolExecutor(max_workers=1) as pool:
         work = pool.submit(apply)
         try:
-            assert entered.wait(3), 'must pause outside the install lock after the source snapshot'
+            assert wait_for_batch(entered.wait), 'must pause outside the install lock after the source snapshot'
             revision = fx.store.canvas(fx.pid)['revision']
             fx.release.set()
-            deadline = time.monotonic() + 3
-            while not main.CANVAS_TASKS[task['task_id']].get('agent_settled') and time.monotonic() < deadline:
-                time.sleep(.01)
+            for _ in batch_poll_attempts(interval=.01):
+                if main.CANVAS_TASKS[task['task_id']].get('agent_settled'):
+                    break
             assert main.CANVAS_TASKS[task['task_id']]['agent_settled']
             assert fx.store.canvas(fx.pid)['revision'] > revision
             assert fx.store.find_canvas_node(fx.pid, 'b')['agentStatus'] == 'succeeded'
         finally:
             release.set()
             fx.release.set()
-        result = work.result(5)
+        result = wait_for_batch(work.result)
     if action == 'edit':
         assert result.status_code == 200, result.text
         assert result.json()['preflight']['items'][0]['user_prompt'] == 'Revised body'
@@ -274,7 +274,7 @@ def test_batch_decision_rejects_source_changes_after_fresh_resolution(fx, monkey
     with ThreadPoolExecutor(max_workers=1) as pool:
         work = pool.submit(dispatch, fx, 'http', {'confirm_id': old['confirm_id'], 'approved': True})
         try:
-            assert entered.wait(3)
+            assert wait_for_batch(entered.wait)
             if change == 'prompt':
                 patch_node(fx, 'a', prompt='Changed')
             elif change == 'reference':
@@ -288,7 +288,7 @@ def test_batch_decision_rejects_source_changes_after_fresh_resolution(fx, monkey
                 patch_node(fx, 'a', runSettings={**settings, 'count': 2})
         finally:
             release.set()
-        status, result = work.result(5)
+        status, result = wait_for_batch(work.result)
     assert status == 409 and result['code'] == 'PREFLIGHT_STALE', result
     assert read_gate(fx, receipt)['confirm_id'] == old['confirm_id']
     assert fx.calls.empty()
@@ -302,10 +302,10 @@ def test_two_edits_compete_on_one_preview_cas(fx, monkeypatch):
         jobs = [pool.submit(_preview_edit_mutate_487, fx, receipt, old, patch=patch) for patch in (
             {'prompt': 'Winner body'}, {'runSettings': {'count': 2}})]
         try:
-            assert entered.wait(3), 'both actual preflights must reach external configuration IO'
+            assert wait_for_batch(entered.wait), 'both actual preflights must reach external configuration IO'
         finally:
             release.set()
-        responses = [job.result(5) for job in jobs]
+        responses = [wait_for_batch(job.result) for job in jobs]
     assert sorted(r.status_code for r in responses) == [200, 409], [r.text for r in responses]
     current = read_gate(fx, receipt)
     assert current['preflight']['preview_revision'] == 2
@@ -323,16 +323,17 @@ def test_repreflight_install_does_not_hold_locks_across_external_io(fx, monkeypa
     with ThreadPoolExecutor(max_workers=2) as pool:
         change = pool.submit(_preview_edit_mutate_487, fx, receipt, old)
         try:
-            assert entered.wait(3), 'final original-input validation must reach real provider IO'
+            assert wait_for_batch(entered.wait), 'final original-input validation must reach real provider IO'
             read = pool.submit(read_gate, fx, receipt)
+            # A short completion window tests responsiveness while IO stays blocked.
             try:
                 responsive = read.result(.5) == old
             except TimeoutError:
                 pass
         finally:
             release.set()
-        response = change.result(5)
-        read.result(5)
+        response = wait_for_batch(change.result)
+        wait_for_batch(read.result)
     assert responsive, 'current preview must remain readable while external preflight IO is paused'
     assert response.status_code == 200, response.text
     assert approve_current(fx, receipt)['spent'] == 1
@@ -353,7 +354,7 @@ def test_source_or_provider_changes_during_repreflight_invalidate_install(fx, mo
     with ThreadPoolExecutor(max_workers=1) as pool:
         job = pool.submit(_preview_edit_mutate_487, fx, receipt, old)
         try:
-            assert entered.wait(3)
+            assert wait_for_batch(entered.wait)
             if change == 'provider':
                 fx.providers[0]['base_url'] = 'https://changed.invalid/v1'
             elif change == 'source':
@@ -364,7 +365,7 @@ def test_source_or_provider_changes_during_repreflight_invalidate_install(fx, mo
                 fx.session.input_epoch = 'new-input-epoch'
         finally:
             release.set()
-        response = job.result(5)
+        response = wait_for_batch(job.result)
     assert response.status_code == 409, response.text
     if change != 'origin':
         current = read_gate(fx, receipt)
@@ -391,7 +392,7 @@ def test_edit_approve_remove_races_cannot_execute_stale_plan(fx, monkeypatch, ac
         else:
             pending = pool.submit(_preview_edit_mutate_487, fx, receipt, old, action)
         try:
-            assert entered.wait(3)
+            assert wait_for_batch(entered.wait)
             if winner == 'mutation':
                 competing = pool.submit(_preview_edit_mutate_487, fx, receipt, old, action)
                 try:
@@ -404,13 +405,13 @@ def test_edit_approve_remove_races_cannot_execute_stale_plan(fx, monkeypatch, ac
                 assert competing.result(3)[0] == 200
         finally:
             release.set()
-        loser, other = pending.result(5), competing.result(5)
+        loser, other = wait_for_batch(pending.result), wait_for_batch(competing.result)
     if winner == 'mutation':
         assert responsive, 'snapshot install must not wait for another decision external IO or its locks'
         assert loser[0] == 409, loser
         final = approve_current(fx, receipt)
         assert final['spent'] == (1 if action == 'remove' else 2)
-        calls = [fx.calls.get(timeout=3)[0] for _ in range(final['spent'])]
+        calls = [wait_for_batch(fx.calls.get)[0] for _ in range(final['spent'])]
         if action == 'remove':
             assert calls == ['Minimalist art']
         else:
@@ -420,7 +421,7 @@ def test_edit_approve_remove_races_cannot_execute_stale_plan(fx, monkeypatch, ac
         assert loser.status_code == 409, loser.text
         final = status_until(fx, receipt['batch_id'], lambda row: row['status'] == 'done')
         assert final['spent'] == final['approved_count'] == 2
-        assert [fx.calls.get(timeout=3)[0] for _ in range(2)] == [r['final_prompt'] for r in preview['items']]
+        assert [wait_for_batch(fx.calls.get)[0] for _ in range(2)] == [r['final_prompt'] for r in preview['items']]
     assert final['status'] == 'done' and fx.calls.empty()
 
 
@@ -433,10 +434,10 @@ def test_replaced_waiter_waits_for_new_confirmation_without_deadlock(fx, mode, a
     old = read_gate(fx, receipt)
     response = _preview_edit_mutate_487(fx, receipt, old, action)
     assert response.status_code == 200, response.text
-    resolved = fx.events.get(timeout=3)
+    resolved = wait_for_batch(fx.events.get)
     assert resolved['type'] == 'confirm_resolved' and resolved['confirm_id'] == event['confirm_id']
     assert resolved['reason'] == 'replaced' and resolved['approved'] is False
-    gate = fx.events.get(timeout=3)
+    gate = wait_for_batch(fx.events.get)
     current = response.json()
     assert gate['type'] == 'confirm' and gate['confirm_id'] == current['confirm_id'] != event['confirm_id']
     assert gate['params']['preflight'] == current['preflight']
@@ -563,10 +564,10 @@ def test_two_removals_compete_on_one_preview_cas(fx, monkeypatch):
         jobs = [pool.submit(_preview_edit_mutate_487, fx, receipt, old, 'remove', item=row['item_id'])
                 for row in old['preflight']['items']]
         try:
-            assert entered.wait(3)
+            assert wait_for_batch(entered.wait)
         finally:
             release.set()
-        results = [job.result(5) for job in jobs]
+        results = [wait_for_batch(job.result) for job in jobs]
     assert sorted(r.status_code for r in results) == [200, 409], [r.text for r in results]
     current = read_gate(fx, receipt)
     assert len(current['preflight']['items']) == 1 and current['preflight']['preview_revision'] == 2
@@ -579,7 +580,7 @@ def test_running_items_use_existing_cancel_not_preview_mutation(fx, action):
     _, receipt, event = _transports_start_batch_487(fx, ['b'])
     old = read_gate(fx, receipt)
     assert dispatch(fx, 'http', {'confirm_id': event['confirm_id'], 'approved': True})[0] == 200
-    fx.calls.get(timeout=3)
+    wait_for_batch(fx.calls.get)
     running = status_until(fx, receipt['batch_id'], lambda row: row['items'][0]['status'] == 'running')
     before = fx.store.canvas(fx.pid)
     response = _preview_edit_mutate_487(fx, receipt, old, action)
@@ -677,28 +678,28 @@ def test_candidate_from_transient_source_cannot_be_installed_as_fresh(fx, monkey
         calls.append(index)
         if index < 2:
             entered[index].set()
-            assert release[index].wait(5)
+            assert wait_for_batch(release[index].wait)
         return deepcopy(fx.providers)
 
     monkeypatch.setattr(main, 'load_api_providers', load)
     with ThreadPoolExecutor(max_workers=1) as pool:
         job = pool.submit(_preview_edit_mutate_487, fx, receipt, old, patch={'runSettings': {'count': 2}})
         try:
-            assert entered[0].wait(3)
+            assert wait_for_batch(entered[0].wait)
             patch_node(fx, 'b', prompt='Transient input never approved')
             release[0].set()
-            assert entered[1].wait(3)
+            assert wait_for_batch(entered[1].wait)
             fx.store.apply_mutations(fx.pid, [{'op': 'upsert_node', 'node': original_node}],
                                      base_revision=fx.store.canvas(fx.pid)['revision'])
             assert fx.store.find_canvas_node(fx.pid, 'b') == original_node
         finally:
             for signal in release:
                 signal.set()
-        response = job.result(5)
+        response = wait_for_batch(job.result)
     assert response.status_code == 409, response.text
     assert read_gate(fx, receipt) == old and fx.calls.empty() and fx.events.empty()
     assert approve_current(fx, receipt)['spent'] == 1
-    assert fx.calls.get(timeout=3)[0] == 'Minimalist art'
+    assert wait_for_batch(fx.calls.get)[0] == 'Minimalist art'
 
 
 def test_candidate_from_transient_provider_cannot_be_installed_as_fresh(fx, monkeypatch):
@@ -715,22 +716,22 @@ def test_candidate_from_transient_provider_cannot_be_installed_as_fresh(fx, monk
         calls.append(index)
         if index < 2:
             entered[index].set()
-            assert release[index].wait(5)
+            assert wait_for_batch(release[index].wait)
         return snapshot
 
     monkeypatch.setattr(main, 'load_api_providers', load)
     with ThreadPoolExecutor(max_workers=1) as pool:
         job = pool.submit(_preview_edit_mutate_487, fx, receipt, old, patch={'runSettings': {'count': 2}})
         try:
-            assert entered[0].wait(3)
+            assert wait_for_batch(entered[0].wait)
             fx.providers[0]['base_url'] = 'https://transient.invalid/v1'
             release[0].set()
-            assert entered[1].wait(3)
+            assert wait_for_batch(entered[1].wait)
             fx.providers[0]['base_url'] = original_url
         finally:
             for signal in release:
                 signal.set()
-        response = job.result(5)
+        response = wait_for_batch(job.result)
     assert response.status_code == 409, response.text
     assert read_gate(fx, receipt) == old and fx.calls.empty() and fx.events.empty()
     assert approve_current(fx, receipt)['spent'] == 1
@@ -751,7 +752,7 @@ def test_prompt_body_override_keeps_saved_mention_reference_map(fx):
     assert revised['final_prompt'].endswith('用户需求：\nReplacement body only')
     assert revised['user_prompt'] == 'Replacement body only' and revised['refs'] == preview['items'][0]['refs']
     assert approve_current(fx, receipt)['spent'] == 1
-    call = fx.calls.get(timeout=3)
+    call = wait_for_batch(fx.calls.get)
     assert call[0] == revised['final_prompt'] and len(call[4]) == 9
 
 

@@ -6,6 +6,7 @@ import socket
 import httpx
 import pytest
 
+from tests.agent_batch_wait import wait_for_batch
 from tests.test_result_downloads_493 import isolated_app, URL, _REAL_CLIENT
 
 
@@ -44,21 +45,27 @@ def test_approved_batch_settles_download_failure_and_runs_next(fx, monkeypatch, 
     preview = rest(fx, 'preflight', {'node_ids': ['a', 'b']})[1]
     receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id'], 'max_retries': max_retries})[1]
     batch = agent_batch._BATCHES[receipt['batch_id']]
-    confirm(fx, fx.events.get(timeout=2))
+    confirm(fx, wait_for_batch(fx.events.get))
+
     async def settled():
-        async def poll():
-            while batch.status not in agent_batch.TERMINAL:
-                await asyncio.sleep(.01)
-            return batch.status_dict()
-        return await asyncio.wait_for(poll(), 30)
-    final = asyncio.run_coroutine_threadsafe(settled(), batch.loop).result(timeout=35)
+        while batch.status not in agent_batch.TERMINAL:
+            await asyncio.sleep(.01)
+        return batch.status_dict()
+
+    future = asyncio.run_coroutine_threadsafe(settled(), batch.loop)
+    try:
+        final = wait_for_batch(future.result)
+    finally:
+        # Don't strand the polling coroutine on the application loop if the test times out.
+        future.cancel()
     assert final['status'] == 'done'
     first, second = final['items']
     assert first['status'] == 'download_failed' and second['status'] == 'succeeded', final
     assert first['attempts'] == second['attempts'] == 1
     assert len(generated) == 2 and len(requests) == 4
     assert final['spent'] == final['approved_count'] == 2
-    status = asyncio.run_coroutine_threadsafe(agent.get_task_status(fx.pid, first['task_id']), batch.loop).result(timeout=2)
+    task_status = asyncio.run_coroutine_threadsafe(agent.get_task_status(fx.pid, first['task_id']), batch.loop)
+    status = wait_for_batch(task_status.result)
     assert first['failure'] == status['failure'] == {'code': 'RESULT_DOWNLOAD_FAILED', 'message': '图片已生成，待取回（不会重新生成、不扣费）'}
     actual, expected = copy.deepcopy(first['retrieval']), copy.deepcopy(status['retrieval'])
     # 下一个获批项运行时倒计时会变化，但原结果归属必须保持。

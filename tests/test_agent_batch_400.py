@@ -21,6 +21,7 @@ from app.services.agent_host import AgentSession, agent_host_manager as host
 from app.services.agent_ops_store import list_operations
 from firefly_opsdb import OpsDb
 from firefly_projects import ProjectStore
+from tests.agent_batch_wait import BATCH_WAIT_SECONDS, batch_poll_attempts, wait_for_batch
 
 
 @pytest.fixture
@@ -41,7 +42,7 @@ def fx(tmp_path, monkeypatch):
 
     async def provider(prompt, size, quality, model, refs, provider_id, **kw):
         calls.put((prompt, size, model, provider_id, [r['url'] for r in refs], kw))
-        assert await asyncio.to_thread(release.wait, 5)
+        assert await asyncio.to_thread(wait_for_batch, release.wait)
         return {'type': 'b64', 'value': base64.b64encode(data).decode(), 'mime_type': 'image/png'}, {}
 
     monkeypatch.setattr(main, 'generate_ai_image', provider)
@@ -112,10 +113,8 @@ def tree(fx):
             if p.is_file() and 'agent-events' not in p.parts}
 
 
-def status_until(fx, batch, pred, *, timeout=30):
-    # #655: Allow for eight-shard load; a settled batch still returns immediately.
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+def status_until(fx, batch, pred, *, timeout=BATCH_WAIT_SECONDS):
+    for _ in batch_poll_attempts(timeout=timeout):
         status, data = rest(fx, 'batch_status', {'batch_id': batch, 'wait_seconds': .1})
         assert status == 200, data
         if pred(data):
@@ -145,7 +144,7 @@ def test_read_only_preview_matches_executed_provider_and_journals_after_turn(fx)
     status, receipt = replies[0]
     assert status == 200 and receipt['status'] == 'awaiting_confirmation' and replies == [replies[0]] * 6
     batch = receipt['batch_id']
-    event = fx.events.get(timeout=2)
+    event = wait_for_batch(fx.events.get)
     gate = fx.client.get(f'/api/projects/{fx.pid}/agent-nodes/actor/batches/{batch}/preview',
                          headers={'X-Agent-Project': fx.pid}).json()
     assert gate['preflight']['snapshot_sha256'] != preview['snapshot_sha256']
@@ -164,7 +163,7 @@ def test_read_only_preview_matches_executed_provider_and_journals_after_turn(fx)
     final = status_until(fx, batch, lambda d: d['status'] == 'done')
     assert final['approved_count'] == final['spent'] == 2 and final['concurrency'] == 1
     for entry, expected in zip(final['items'], preview['items']):
-        prompt, size, model, provider, refs, kw = fx.calls.get(timeout=2)
+        prompt, size, model, provider, refs, kw = wait_for_batch(fx.calls.get)
         assert (prompt, model, provider, refs) == (expected['final_prompt'], expected['model'],
                                                  expected['provider'], [r['thumb'] for r in expected['refs']])
         # The stub sees the internal size; the OpenAI adapter sends aspect_ratio instead.
@@ -174,7 +173,7 @@ def test_read_only_preview_matches_executed_provider_and_journals_after_turn(fx)
         assert entry['attempts'] == 1 and entry['status'] == 'succeeded'
         assert fx.store.find_canvas_node(fx.pid, entry['result_node_id'])['images']
     assert fx.calls.empty()
-    assert fx.events.get(timeout=2)['type'] == 'confirm_resolved' and fx.events.empty()
+    assert wait_for_batch(fx.events.get)['type'] == 'confirm_resolved' and fx.events.empty()
     assert agent._GENERATION_COUNTS[(fx.pid, 'actor')] == 2
     ops = list_operations(OpsDb(fx.store.root), fx.pid)
     family = [row for row in ops if row['tool'] == 'generate.request_batch']
@@ -191,7 +190,7 @@ def test_pending_terminal_no_charge_or_submission(fx, monkeypatch, ending):
     ok, receipt = mcp(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert ok and receipt['status'] == 'awaiting_confirmation'
     batch = receipt['batch_id']
-    event = fx.events.get(timeout=2)
+    event = wait_for_batch(fx.events.get)
     if ending == 'stop':
         assert mcp(fx, 'stop_batch', {'batch_id': batch})[1]['status'] == 'stopped'
         assert confirm(fx, event, expected=409)['detail']['code'] == 'CONFIRM_STALE'
@@ -211,8 +210,7 @@ def test_pending_terminal_no_charge_or_submission(fx, monkeypatch, ending):
         assert confirm(fx, event, expected=409)['detail']['code'] == 'PREFLIGHT_STALE'
         assert mcp(fx, 'batch_status', {'batch_id': batch})[1]['status'] == 'awaiting_confirmation'
         confirm(fx, event, False)
-    deadline = time.monotonic() + 4
-    while time.monotonic() < deadline:
+    for _ in batch_poll_attempts():
         ok, final = mcp(fx, 'batch_status', {'batch_id': batch, 'wait_seconds': .1})
         assert ok
         if final['status'] in ('rejected', 'stopped'):
@@ -220,7 +218,7 @@ def test_pending_terminal_no_charge_or_submission(fx, monkeypatch, ending):
     assert final['reason'] == ('stopped' if ending == 'stop' else 'rejected')
     assert final['approved_count'] == final['spent'] == 0 and fx.calls.empty()
     assert not agent._GENERATION_COUNTS.get((fx.pid, 'actor'))
-    assert fx.events.get(timeout=2)['type'] == 'confirm_resolved'
+    assert wait_for_batch(fx.events.get)['type'] == 'confirm_resolved'
     assert tree(fx) == before
     assert mcp(fx, 'request_batch', {'preflight_id': preview['preflight_id']})[1]['batch_id'] == batch
 
@@ -233,26 +231,25 @@ def test_external_mcp_approved_matches_preview_and_wait_is_bounded(fx):
     ok, receipt = mcp(fx, 'request_batch', args)
     assert ok
     batch = {'batch_id': receipt['batch_id']}
-    event = fx.events.get(timeout=2)
+    event = wait_for_batch(fx.events.get)
     begin = time.monotonic()
     assert mcp(fx, 'batch_status', {**batch, 'wait_seconds': .05})[1]['status'] == 'awaiting_confirmation'
     assert .04 <= time.monotonic() - begin < 1
     assert mcp(fx, 'batch_status', {**batch, 'wait_seconds': 601})[1]['code'] == 'INVALID_ARGUMENT'
     confirm(fx, event)
-    prompt, size, model, provider, refs, kw = fx.calls.get(timeout=4)
+    prompt, size, model, provider, refs, kw = wait_for_batch(fx.calls.get)
     expected = pre['items'][0]
     assert (prompt, model, provider, refs) == (expected['final_prompt'], expected['model'], expected['provider'], [])
     assert size == '1024x1024' and expected['size'] is None
     assert kw['image_parameters']['aspect_ratio'] == expected['aspect_ratio']
     assert mcp(fx, 'request_batch', args) == (True, {**receipt, 'status': 'approved'})
     fx.release.set()
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+    for _ in batch_poll_attempts():
         ok, final = mcp(fx, 'batch_status', {**batch, 'wait_seconds': .1})
         if ok and final['status'] == 'done':
             break
     assert final['status'] == 'done' and final['items'][0]['status'] == 'succeeded'
-    assert fx.calls.empty() and fx.events.get(timeout=2)['type'] == 'confirm_resolved' and fx.events.empty()
+    assert fx.calls.empty() and wait_for_batch(fx.events.get)['type'] == 'confirm_resolved' and fx.events.empty()
 
 
 def test_stale_before_request_and_session_shutdown_do_not_submit(fx):
@@ -262,7 +259,7 @@ def test_stale_before_request_and_session_shutdown_do_not_submit(fx):
     assert fx.events.empty()
     pre = rest(fx, 'preflight', {'node_ids': ['b']})[1]['preflight_id']
     batch = {'batch_id': rest(fx, 'request_batch', {'preflight_id': pre})[1]['batch_id']}
-    event = fx.events.get(timeout=2)
+    event = wait_for_batch(fx.events.get)
     fx.client.portal.call(agent.shutdown_agent_ops_lifetime)
     assert not fx.session.confirm_handlers
     confirm(fx, event, expected=409)
@@ -284,7 +281,7 @@ def test_session_and_project_isolation_and_guard(fx):
     _, receipt = mcp(fx, 'request_batch', args)
     batch = {'batch_id': receipt['batch_id']}
     assert mcp(fx, 'stop_batch', batch, sid='other')[1]['code'] == 'BATCH_NOT_FOUND'
-    event = fx.events.get(timeout=2)
+    event = wait_for_batch(fx.events.get)
     confirm(fx, event, actor='second-actor', expected=409)
     assert mcp(fx, 'batch_status', batch)[1]['status'] == 'awaiting_confirmation'
     agent.reset_generation_counts(fx.pid, 'actor')
@@ -300,11 +297,11 @@ def test_stop_preserves_in_flight_and_shared_approved_budget(fx, monkeypatch):
     p2 = rest(fx, 'preflight', {'node_ids': ['b']})[1]['preflight_id']
     one = rest(fx, 'request_batch', {'preflight_id': p1})[1]['batch_id']
     two = rest(fx, 'request_batch', {'preflight_id': p2})[1]['batch_id']
-    gates = [fx.events.get(timeout=2) for _ in range(2)]
+    gates = [wait_for_batch(fx.events.get) for _ in range(2)]
     assert {event['params']['batch_id'] for event in gates} == {one, two}
     confirm(fx, next(event for event in gates if event['params']['batch_id'] == one))
-    fx.calls.get(timeout=4)
-    resolved = fx.events.get(timeout=2)
+    wait_for_batch(fx.calls.get)
+    resolved = wait_for_batch(fx.events.get)
     assert resolved['type'] == 'confirm_resolved'
     confirm(fx, next(event for event in gates if event['params']['batch_id'] == two))
     denied = status_until(fx, two, lambda d: d['status'] == 'rejected')
@@ -329,10 +326,10 @@ def test_batch_429_with_no_approved_retries_does_not_use_legacy_backoff(fx, monk
     monkeypatch.setenv('FIREFLY_PROVIDER_429_BACKOFF_SECONDS', '.001')
     pre = rest(fx, 'preflight', {'node_ids': ['b']})[1]['preflight_id']
     batch = rest(fx, 'request_batch', {'preflight_id': pre, 'fallback_models': ['other'], 'max_retries': 0})[1]['batch_id']
-    confirm(fx, fx.events.get(timeout=2))
+    confirm(fx, wait_for_batch(fx.events.get))
     final = status_until(fx, batch, lambda d: d['status'] == 'done')
     assert final['items'][0]['status'] == 'failed' and final['items'][0]['attempts'] == 1
-    assert fx.calls.get(timeout=1) == 'fixture' and fx.calls.empty()
+    assert wait_for_batch(fx.calls.get) == 'fixture' and fx.calls.empty()
 
 
 def test_product_preset_metadata_and_allowed_unclassified_art(fx, tmp_path, monkeypatch):
@@ -357,19 +354,17 @@ def test_blockers_and_legacy_batch_keeps_its_own_gate(fx):
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(fx.client.post, f'/api/projects/{fx.pid}/canvas/batch_edit?agent_node_id=actor',
                            json={'node_ids': ['b'], 'prompt': 'Legacy batch prompt'}, headers={'X-Agent-Project': fx.pid})
-        event = fx.events.get(timeout=2)
+        event = wait_for_batch(fx.events.get)
         assert event['tool'] == 'canvas.batch_edit'
         assert fx.store.find_canvas_node(fx.pid, 'b')['prompt'] == 'Minimalist art'
-        response = call.result(5)
+        response = wait_for_batch(call.result)
         assert response.is_success and response.json()['code'] == 'CONFIRM_PENDING'
         confirm(fx, event)
-    assert fx.events.get(timeout=2)['type'] == 'confirm_resolved'
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+    assert wait_for_batch(fx.events.get)['type'] == 'confirm_resolved'
+    for _ in batch_poll_attempts(interval=.01):
         history = fx.store.canvas(fx.pid).get('history', [])
         if history and history[-1].get('status') == 'succeeded':
             break
-        time.sleep(.01)
     assert history and history[-1]['status'] == 'succeeded'
     assert fx.store.find_canvas_node(fx.pid, 'b')['prompt'] == 'Legacy batch prompt'
     assert fx.calls.qsize() == 1

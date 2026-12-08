@@ -14,6 +14,7 @@ import main
 from app.project_sessions import register_project_session, unregister_project_session
 from app.services.agent_host import AgentHostManager
 from firefly_projects import ProjectStore
+from tests.agent_batch_wait import wait_for_batch
 
 
 @pytest.fixture
@@ -203,7 +204,7 @@ def test_legacy_batch_uses_same_confirmation_before_any_write_or_task(canvas, mc
     assert 'replacement' not in seen[0]['message']
     if result.get('code') == 'CONFIRM_PENDING':
         assert result['status'] == 'awaiting_confirmation' and result['confirm_id'] == seen[0]['confirm_id']
-        result = completed.get(timeout=5)
+        result = wait_for_batch(completed.get)
         result = result.get('error', result)
     if not approved:
         assert result['code'] == 'CONFIRM_REJECTED' and '用户已取消' in result['message']

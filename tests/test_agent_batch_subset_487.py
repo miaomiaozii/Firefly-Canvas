@@ -7,6 +7,7 @@ import pytest
 
 from app.services.agent_ops_store import list_operations
 from firefly_opsdb import OpsDb
+from tests.agent_batch_wait import wait_for_batch
 from tests.test_agent_batch_400 import fx, patch_node, rest, status_until
 
 
@@ -20,7 +21,7 @@ def test_prepared_items_publish_stable_identity_and_snapshot(fx):
     assert re.fullmatch('[a-f0-9]{64}', preview['snapshot_sha256'])
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     assert event['params']['preflight']['items'] == preview['items']
     assert event['params']['preflight']['snapshot_sha256'] == preview['snapshot_sha256']
     code, status = rest(fx, 'batch_status', {'batch_id': receipt['batch_id']})
@@ -43,7 +44,7 @@ def test_only_selected_items_execute_and_consume_their_counts(fx):
     assert not preview['blockers'], preview
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     chosen = preview['items'][1]['item_id']
     response = fx.client.post(f'/api/projects/{fx.pid}/agent-nodes/actor/confirm',
                               headers={'X-Agent-Project': fx.pid},
@@ -78,7 +79,7 @@ def test_subset_canonicalization_and_overlimit_full_preview(fx, monkeypatch):
     assert any(row['code'] == 'BUDGET_EXCEEDED' for row in preview['warnings'])
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     first, _, last = [row['item_id'] for row in preview['items']]
     response = fx.client.post(f'/api/projects/{fx.pid}/agent-nodes/actor/confirm',
                               headers={'X-Agent-Project': fx.pid},
@@ -98,7 +99,7 @@ def test_subset_canonicalization_and_overlimit_full_preview(fx, monkeypatch):
     code, another = rest(fx, 'request_batch', {'preflight_id': second['preflight_id']})
     assert code == 200, another
     while True:
-        pending = fx.events.get(timeout=3)
+        pending = wait_for_batch(fx.events.get)
         if pending['type'] == 'confirm':
             break
     response = fx.client.post(f'/api/projects/{fx.pid}/agent-nodes/actor/confirm',
@@ -121,7 +122,7 @@ def test_forged_empty_duplicate_foreign_removed_ids_are_stale(fx, kind):
     assert code == 200, foreign
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     item_id = preview['items'][0]['item_id']
     invalid = {'empty': [], 'duplicate': [item_id, item_id], 'unknown': ['item-not-issued'],
                'foreign': [foreign['items'][0]['item_id']]}[kind]
@@ -152,7 +153,7 @@ def test_stale_or_tampered_snapshot_cannot_authorize(fx, kind):
     assert code == 200, preview
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     body = {'confirm_id': event['confirm_id'], 'approved': True,
             'approved_item_ids': [preview['items'][0]['item_id']], 'snapshot_sha256': preview['snapshot_sha256']}
     if kind == 'hash':
@@ -190,7 +191,7 @@ def test_legacy_whole_approval_uses_current_real_gate_in_every_mode(fx, mode):
     assert code == 200, receipt
     assert receipt['status'] == 'awaiting_confirmation', receipt
     assert receipt['confirm_id']
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     assert event['type'] == 'confirm' and event['confirm_id'] == receipt['confirm_id']
     assert event['params']['preflight']['items'] == preview['items']
     assert event['params']['preflight']['snapshot_sha256'] == preview['snapshot_sha256']
@@ -205,7 +206,7 @@ def test_legacy_whole_approval_uses_current_real_gate_in_every_mode(fx, mode):
     if mode == 'cautious':
         for index, item in enumerate(preview['items']):
             while True:
-                gate = fx.events.get(timeout=3)
+                gate = wait_for_batch(fx.events.get)
                 if gate['type'] == 'confirm':
                     break
             assert gate['confirm_id'] != event['confirm_id']
@@ -288,7 +289,7 @@ def test_edited_snapshot_rejects_previous_gate_or_content(fx, transport, stale):
     assert dispatch(fx, 'http', {'confirm_id': current['confirm_id'], 'approved': True})[0] == 200
     final = status_until(fx, receipt['batch_id'], lambda row: row['status'] == 'done')
     assert final['spent'] == final['approved_count'] == 1
-    assert fx.calls.get(timeout=3)[0] == 'Human revised body'
+    assert wait_for_batch(fx.calls.get)[0] == 'Human revised body'
 
 
 def test_simultaneous_batches_share_actual_session_quota(fx, monkeypatch):
@@ -307,10 +308,10 @@ def test_simultaneous_batches_share_actual_session_quota(fx, monkeypatch):
             'approved_item_ids': [preview['items'][0]['item_id']], 'snapshot_sha256': preview['snapshot_sha256']})
             for preview, _, event in batches]
         try:
-            assert entered.wait(3), 'both real decisions must reach external provider IO simultaneously'
+            assert wait_for_batch(entered.wait), 'both real decisions must reach external provider IO simultaneously'
         finally:
             release.set()
-        replies = [job.result(5) for job in jobs]
+        replies = [wait_for_batch(job.result) for job in jobs]
     assert all(code == 200 for code, _ in replies), replies
     finals = [status_until(fx, receipt['batch_id'], lambda s: s['status'] in ('done', 'rejected'))
               for _, receipt, _ in batches]
@@ -368,7 +369,7 @@ def test_snapshot_seals_request_options_without_replacing_original_lookup(fx):
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id'],
         'fallback_models': ['alternate'], 'max_retries': 0})
     assert code == 200
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     current = read_gate(fx, receipt)
     assert current['preflight']['snapshot_sha256'] != preview['snapshot_sha256']
     assert event['params']['preflight'] == current['preflight']

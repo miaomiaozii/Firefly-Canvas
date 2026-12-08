@@ -14,6 +14,7 @@ import main
 from app.services.agent_ops_store import list_operations
 from firefly_opsdb import OpsDb
 
+from tests.agent_batch_wait import BATCH_WAIT_SECONDS, wait_for_batch
 from tests.test_agent_batch_400 import fx, patch_node, rest, status_until
 from tests.test_agent_batch_confirmation_transports_487 import dispatch, read_gate, _transports_start_batch_487
 
@@ -168,7 +169,7 @@ def test_running_stop_is_audited_and_failure_remains_visible(fx, monkeypatch):
     fx.release.clear()
     _, receipt, event = _transports_start_batch_487(fx, ['b'])
     assert dispatch(fx, 'http', {'confirm_id': event['confirm_id'], 'approved': True})[0] == 200
-    fx.calls.get(timeout=3)
+    wait_for_batch(fx.calls.get)
     running = status_until(fx, receipt['batch_id'], lambda row: row['spent'] == 1)
     try:
         with monkeypatch.context() as patch:
@@ -188,13 +189,13 @@ def test_running_stop_receipt_is_replayed_with_original_grant(fx):
     fx.release.clear()
     _, receipt, event = _transports_start_batch_487(fx, ['b'])
     assert dispatch(fx, 'http', {'confirm_id': event['confirm_id'], 'approved': True})[0] == 200
-    fx.calls.get(timeout=3)
+    wait_for_batch(fx.calls.get)
     status_until(fx, receipt['batch_id'], lambda row: row['spent'] == 1)
-    resolved = fx.events.get(timeout=3)
+    resolved = wait_for_batch(fx.events.get)
     assert resolved['type'] == 'confirm_resolved'
     try:
         assert rest(fx, 'stop_batch', {'batch_id': receipt['batch_id']})[0] == 200
-        stopped = fx.events.get(timeout=3)
+        stopped = wait_for_batch(fx.events.get)
         assert stopped['type'] == 'batch_stopped' and stopped['turn_id'] == 'initiating-turn'
         assert stopped['approval_sha256'] == resolved['approval_sha256']
         assert stopped['approved_item_ids'] == resolved['approved_item_ids']
@@ -254,7 +255,7 @@ def test_pending_write_failure_is_visible_from_request(fx, monkeypatch):
         assert hits and not fx.session.confirm_handlers and fx.calls.empty() and fx.events.empty()
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     assert dispatch(fx, 'http', {'confirm_id': event['confirm_id'], 'approved': False})[0] == 200
     assert status_until(fx, receipt['batch_id'], lambda row: row['status'] == 'rejected')['spent'] == 0
 
@@ -267,17 +268,17 @@ def test_live_and_replayed_journal_bind_revisions_and_approved_subset(fx):
     response = _preview_edit_mutate_487(fx, receipt, old, patch={'prompt': 'Audited selected body'})
     assert response.status_code == 200, response.text
     edited = response.json()
-    live += [fx.events.get(timeout=3), fx.events.get(timeout=3)]
+    live += [wait_for_batch(fx.events.get), wait_for_batch(fx.events.get)]
     response = _preview_edit_mutate_487(fx, receipt, edited, 'remove', item=edited['preflight']['items'][1]['item_id'])
     assert response.status_code == 200, response.text
     current = response.json()
-    live += [fx.events.get(timeout=3), fx.events.get(timeout=3)]
+    live += [wait_for_batch(fx.events.get), wait_for_batch(fx.events.get)]
     assert list_operations(OpsDb(fx.store.root), fx.pid) == []
     assert dispatch(fx, 'http', {'confirm_id': current['confirm_id'], 'approved': True,
         'approved_item_ids': [current['preflight']['items'][0]['item_id']],
         'snapshot_sha256': current['preflight']['snapshot_sha256']})[0] == 200
     final = status_until(fx, receipt['batch_id'], lambda row: row['status'] == 'done')
-    live.append(fx.events.get(timeout=3))
+    live.append(wait_for_batch(fx.events.get))
     records = [json.loads(line) for line in journal_path(fx).read_text(encoding='utf-8').splitlines()]
     assert [row['event'] for row in records] == live
     for suffix in ('events', 'events/page'):
@@ -313,7 +314,7 @@ def test_external_terminal_audit_keeps_original_source_and_turn(fx, ending):
     assert ok
     ok, receipt = mcp_call(fx, sid, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert ok
-    initial = fx.events.get(timeout=3)
+    initial = wait_for_batch(fx.events.get)
     generation = fx.session.generation
     if ending == 'reject':
         assert dispatch(fx, 'http', {'confirm_id': initial['confirm_id'], 'approved': False})[0] == 200
@@ -321,7 +322,7 @@ def test_external_terminal_audit_keeps_original_source_and_turn(fx, ending):
         fx.session._generation += 1
     else:
         assert mcp_call(fx, sid, 'stop_batch', {'batch_id': receipt['batch_id']})[0]
-    resolved = fx.events.get(timeout=3)
+    resolved = wait_for_batch(fx.events.get)
     assert resolved['type'] == 'confirm_resolved' and not resolved['approved']
     assert resolved['reason'] == {'reject': 'rejected', 'stale': 'session_ended', 'stop': 'stopped'}[ending]
     records = [json.loads(line) for line in journal_path(fx).read_text(encoding='utf-8').splitlines()]
@@ -344,7 +345,7 @@ def test_admitted_selected_task_settles_after_origin_is_invalidated(fx, change):
     assert dispatch(fx, 'http', {'confirm_id': event['confirm_id'], 'approved': True,
         'approved_item_ids': [current['preflight']['items'][1]['item_id']],
         'snapshot_sha256': current['preflight']['snapshot_sha256']})[0] == 200
-    fx.calls.get(timeout=3)
+    wait_for_batch(fx.calls.get)
     running = status_until(fx, receipt['batch_id'], lambda row: any(i['task_id'] for i in row['items']))
     task_id = running['items'][1]['task_id']
     try:
@@ -354,7 +355,8 @@ def test_admitted_selected_task_settles_after_origin_is_invalidated(fx, change):
             invalidate_fixture_origin(fx, change)
     finally:
         fx.release.set()
-    response = fx.client.get(f'/api/projects/{fx.pid}/generate/tasks/{task_id}/wait?timeout=5')
+    response = fx.client.get(f'/api/projects/{fx.pid}/generate/tasks/{task_id}/wait',
+                             params={'timeout': BATCH_WAIT_SECONDS})
     assert response.status_code == 200 and response.json()['status'] == 'succeeded', response.text
     result = response.json()['result']
     assert result['history_record']['outputs'] and result['prompt'] == 'Minimalist art'
@@ -534,11 +536,11 @@ def test_replacement_journal_targets_only_surviving_items(fx):
     _, receipt, _ = _transports_start_batch_487(fx)
     response = _preview_edit_mutate_487(fx, receipt, read_gate(fx, receipt), 'remove')
     assert response.status_code == 200, response.text
-    old_resolution, new_pending = fx.events.get(timeout=3), fx.events.get(timeout=3)
+    old_resolution, new_pending = wait_for_batch(fx.events.get), wait_for_batch(fx.events.get)
     assert old_resolution['target_node_ids'] == ['a', 'b']
     assert new_pending['target_node_ids'] == ['b']
     assert dispatch(fx, 'http', {'confirm_id': new_pending['confirm_id'], 'approved': False})[0] == 200
-    resolved = fx.events.get(timeout=3)
+    resolved = wait_for_batch(fx.events.get)
     assert resolved['target_node_ids'] == ['b']
 
 
@@ -548,7 +550,7 @@ def test_empty_removal_journal_never_publishes_an_approvable_empty_gate(fx):
     old = read_gate(fx, receipt)
     response = _preview_edit_mutate_487(fx, receipt, old, 'remove')
     assert response.status_code == 200 and response.json()['status'] == 'stopped', response.text
-    resolved = fx.events.get(timeout=3)
+    resolved = wait_for_batch(fx.events.get)
     records = [json.loads(line)['event'] for line in journal_path(fx).read_text(encoding='utf-8').splitlines()]
     assert [e['type'] for e in records] == ['confirm', 'confirm_resolved'], records
     assert records[-1] == resolved and resolved['reason'] == 'empty_batch'

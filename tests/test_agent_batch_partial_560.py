@@ -17,6 +17,7 @@ from app.project_sessions import register_project_session, unregister_project_se
 from app.services import generation, image_transport, secret_store
 from app.services.agent_host import AgentSession, agent_host_manager
 from firefly_projects import ProjectStore
+from tests.agent_batch_wait import wait_for_batch
 from tests.test_agent_batch_400 import confirm, rest, status_until
 from tests.test_agent_batch_recovery_501 import human, recovery_body
 from tests.test_agent_generation_failures_401 import start_batch, wait_task
@@ -187,12 +188,12 @@ def test_partial_paid_retry_confirms_and_only_posts_missing_count(paid, monkeypa
     for approved in (False, True):
         response = human(paid, batch, 'retry', body)
         assert response.status_code == 200, response.text
-        gate = paid.events.get(timeout=2)
+        gate = wait_for_batch(paid.events.get)
         assert gate['confirm_id'] == response.json()['confirm_id'] and gate['tool'] == 'generate.retry'
         assert gate['params']['n'] == 1 and gate['params']['task_id'] == row['task_id']
         assert_paid_batch_posts(paid, *['D560 primary'] * 3)
         confirm(paid, gate, approved)
-        assert paid.events.get(timeout=2)['type'] == 'confirm_resolved'
+        assert wait_for_batch(paid.events.get)['type'] == 'confirm_resolved'
         status = status_until(paid, batch, lambda s: not s['items'][0]['retry_pending'])
         if not approved:
             assert status['items'][0]['can_retry'] is True
@@ -242,7 +243,7 @@ def test_quota_partial_survives_transient_accepted_url_retrieval(paid):
         paid.responses.put(outcome)
     paid.get_failures.add(1)
     batch = start_batch(paid, ('b', 'a'))
-    status = status_until(paid, batch, lambda s: s['status'] in ('paused', 'done'), timeout=25)
+    status = status_until(paid, batch, lambda s: s['status'] in ('paused', 'done'))
     assert_paid_batch_posts(paid, *['D560 primary'] * 3)
     assert paid.gets == [1] * 4
     assert status['status'] == 'paused' and status['reason'] == 'QUOTA_EXHAUSTED', status
@@ -292,12 +293,12 @@ def test_quota_partial_survives_transient_accepted_url_retrieval(paid):
     assert row['status'] == 'partial_failed' and row['output_count'] == '2/3' and row['can_retry']
     assert 'retrieval' not in row
     retry = human(paid, batch, 'retry', recovery_body(recovered, row))
-    gate = paid.events.get(timeout=2)
+    gate = wait_for_batch(paid.events.get)
     assert retry.status_code == 200 and gate['confirm_id'] == retry.json()['confirm_id']
     assert gate['tool'] == 'generate.retry' and gate['params']['n'] == 1
     assert_paid_batch_posts(paid, *['D560 primary'] * 3)
     confirm(paid, gate, True)
-    assert paid.events.get(timeout=2)['type'] == 'confirm_resolved'
+    assert wait_for_batch(paid.events.get)['type'] == 'confirm_resolved'
     status = status_until(paid, batch, lambda s: bool(s['items'][0].get('retry_result')))
     assert status['items'][0]['retry_result']['status'] == 'succeeded'
     assert_paid_batch_posts(paid, *['D560 primary'] * 4)

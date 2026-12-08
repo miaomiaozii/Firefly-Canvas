@@ -2,12 +2,12 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
+from tests.agent_batch_wait import batch_poll_attempts, wait_for_batch
 from tests.eval.trajectory.live import submit_confirmation
 from tests.test_agent_batch_400 import fx, patch_node, rest, status_until
 
@@ -18,7 +18,7 @@ def _transports_start_batch_487(fx, nodes=None):
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200, receipt
     while True:
-        event = fx.events.get(timeout=3)
+        event = wait_for_batch(fx.events.get)
         if event['type'] == 'confirm':
             return preview, receipt, event
 
@@ -177,7 +177,7 @@ def test_reject_stale_and_double_decision_never_execute(fx, transport, ending):
         barrier = threading.Barrier(2)
 
         def decide(approved):
-            barrier.wait(timeout=3)
+            wait_for_batch(barrier.wait)
             return approved, dispatch(fx, transport, {**body, 'approved': approved}, handler=handler, token=token)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -253,7 +253,7 @@ def test_ws_whole_uses_new_token_for_each_real_cautious_gate(fx):
                             token=selection['decision_token'])
     assert code == 200, result
     while True:
-        item_gate = fx.events.get(timeout=3)
+        item_gate = wait_for_batch(fx.events.get)
         if item_gate['type'] == 'confirm':
             break
     current = read_gate(fx, receipt)
@@ -348,11 +348,11 @@ def test_lifecycle_invalidates_gate_and_token_across_repreflight(fx, monkeypatch
         with ThreadPoolExecutor(max_workers=1) as pool:
             job = pool.submit(_preview_edit_mutate_487, fx, receipt, current)
             try:
-                assert entered.wait(3)
+                assert wait_for_batch(entered.wait)
                 invalidate_fixture_origin(fx, change)
             finally:
                 release.set()
-            response = job.result(5)
+            response = wait_for_batch(job.result)
         assert response.status_code == 409, response.text
     else:
         invalidate_fixture_origin(fx, change)
@@ -373,7 +373,7 @@ def test_actor_rebind_resolves_old_gate_without_another_decision(fx):
     _, receipt, event = _transports_start_batch_487(fx, ['b'])
     invalidate_fixture_origin(fx, 'actor')
     try:
-        resolved = fx.events.get(timeout=1)
+        resolved = wait_for_batch(fx.events.get)
     except Empty:
         resolved = None
     assert resolved is not None and resolved['type'] == 'confirm_resolved', 'rebound actor must invalidate the real waiter'
@@ -389,7 +389,7 @@ def test_external_origin_session_release_never_wakes_another_host(fx):
     assert ok
     ok, receipt = mcp_call(fx, sid, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert ok
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     old = read_gate(fx, receipt)
     handler = gate_handler(fx, event)
     invalidate_fixture_origin(fx, 'session-drop')
@@ -419,7 +419,7 @@ def test_multiple_pending_batches_receive_independent_audited_receipts(fx):
             pass
         finally:
             assert dispatch(fx, 'http', {'confirm_id': first_event['confirm_id'], 'approved': False})[0] == 200
-        code, second = job.result(5)
+        code, second = wait_for_batch(job.result)
     assert code == 200
     current = read_gate(fx, second)
     assert dispatch(fx, 'http', {'confirm_id': current['confirm_id'], 'approved': False})[0] == 200
@@ -491,7 +491,7 @@ def test_external_sid_scope_and_human_decision_keep_original_identity(fx):
     assert not ok and wrong['code'] == 'PREFLIGHT_NOT_FOUND', wrong
     ok, receipt = mcp_call(fx, sid, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert ok, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     ok, wrong = mcp_call(fx, other_sid, 'batch_status', {'batch_id': receipt['batch_id']})
     assert not ok and wrong['code'] == 'BATCH_NOT_FOUND', wrong
     ok, wrong = mcp_call(fx, other_sid, 'stop_batch', {'batch_id': receipt['batch_id']})
@@ -502,8 +502,7 @@ def test_external_sid_scope_and_human_decision_keep_original_identity(fx):
                                         'approved_item_ids': [preview['items'][0]['item_id']],
                                         'snapshot_sha256': preview['snapshot_sha256']})
     assert code == 200, result
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+    for _ in batch_poll_attempts():
         ok, final = mcp_call(fx, sid, 'batch_status', {'batch_id': receipt['batch_id'], 'wait_seconds': .1})
         assert ok, final
         if final['status'] == 'done':
@@ -596,7 +595,7 @@ def test_fixed_human_source_cannot_be_forged(fx, boundary, field):
     assert ok, preview
     ok, receipt = mcp_call(fx, sid, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert ok, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     current = read_gate(fx, receipt)
     if boundary == 'human-get':
         response = fx.client.get(preview_url(fx, receipt), params={field: 'human'},
@@ -610,8 +609,7 @@ def test_fixed_human_source_cannot_be_forged(fx, boundary, field):
     assert code == 400 and result['code'] == 'INVALID_ARGUMENT', result
     assert read_gate(fx, receipt) == current and fx.calls.empty()
     assert dispatch(fx, 'http', {'confirm_id': event['confirm_id'], 'approved': False})[0] == 200
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+    for _ in batch_poll_attempts():
         ok, final = mcp_call(fx, sid, 'batch_status', {'batch_id': receipt['batch_id'], 'wait_seconds': .1})
         assert ok, final
         if final['status'] == 'rejected':
@@ -682,7 +680,7 @@ def test_confirmation_payload_is_strict_at_every_boundary(fx, transport, malform
     assert code == 200, preview
     code, receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})
     assert code == 200, receipt
-    event = fx.events.get(timeout=3)
+    event = wait_for_batch(fx.events.get)
     valid = {'confirm_id': event['confirm_id'], 'approved': True,
              'approved_item_ids': [preview['items'][0]['item_id']],
              'snapshot_sha256': preview['snapshot_sha256']}
@@ -772,7 +770,7 @@ def revise_gate(fx, receipt, action):
     current = response.json()
     assert current['confirm_id'] != old['confirm_id'] and current['decision_token'] != old['decision_token']
     while True:
-        event = fx.events.get(timeout=3)
+        event = wait_for_batch(fx.events.get)
         if event['type'] == 'confirm':
             assert event['confirm_id'] == current['confirm_id']
             break

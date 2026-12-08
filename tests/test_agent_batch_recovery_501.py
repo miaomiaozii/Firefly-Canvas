@@ -3,13 +3,13 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 import json
-import time
 
 import pytest
 
 import main
 from app.routers import api_agent_tools as agent
 from app.services.agent_host import agent_host_manager as host
+from tests.agent_batch_wait import batch_poll_attempts, wait_for_batch
 from tests.test_agent_batch_400 import confirm, fx, mcp, patch_node, rest, status_until
 from tests.test_agent_generation_failures_401 import upstream
 
@@ -40,16 +40,15 @@ def paused_batch(fx, monkeypatch, *, external=False, cautious=False):
     preflight = tool('preflight', {'node_ids': ['a', 'b']})
     receipt = tool('request_batch', {'preflight_id': preflight['preflight_id']})
     batch = receipt['batch_id']
-    confirm(fx, fx.events.get(timeout=2))
-    assert fx.events.get(timeout=2)['type'] == 'confirm_resolved'
+    confirm(fx, wait_for_batch(fx.events.get))
+    assert wait_for_batch(fx.events.get)['type'] == 'confirm_resolved'
     if cautious:
-        gate = fx.events.get(timeout=2)
+        gate = wait_for_batch(fx.events.get)
         assert gate['params']['approval_stage'] == 'pay_item'
         assert gate['params']['preflight']['items'][0]['node_id'] == 'a'
         confirm(fx, gate)
-        assert fx.events.get(timeout=2)['type'] == 'confirm_resolved'
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+        assert wait_for_batch(fx.events.get)['type'] == 'confirm_resolved'
+    for _ in batch_poll_attempts():
         status = tool('batch_status', {'batch_id': batch, 'wait_seconds': .1})
         if status['status'] == 'paused':
             assert calls == ['fixture']
@@ -105,7 +104,7 @@ def test_skip_is_idempotent_and_preserves_payment_and_failure_history(fx, monkey
     assert final['items'][1 - index] == status['items'][1 - index]
     assert final['items'][index] == {**item, 'status': 'paused' if index == 0 else 'skipped',
                                     'user_skipped': True, 'can_skip': False, 'can_retry': False}
-    event = fx.events.get(timeout=2)
+    event = wait_for_batch(fx.events.get)
     assert event['type'] == 'batch_item_skipped'
     assert event['batch_id'] == batch and event['item_id'] == item['item_id'] and event['source'] == 'mcp'
     events = fx.client.get(f'/api/projects/{fx.pid}/agent-nodes/actor/events').json()
@@ -133,7 +132,7 @@ def test_skip_audit_failure_or_stale_origin_does_not_change_row(fx, monkeypatch)
 def test_skip_cannot_bypass_pending_approval(fx):
     preview = rest(fx, 'preflight', {'node_ids': ['b']})[1]
     receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})[1]
-    gate = fx.events.get(timeout=2)
+    gate = wait_for_batch(fx.events.get)
     body = {'item_id': preview['items'][0]['item_id'], 'snapshot_sha256': gate['params']['preflight']['snapshot_sha256']}
     response = human(fx, receipt['batch_id'], 'skip', body)
     assert response.status_code == 409
@@ -177,9 +176,9 @@ def test_cautious_resume_waits_for_the_queued_items_own_paid_gate(fx, monkeypatc
     monkeypatch.setattr(main, 'generate_ai_image', good)
     response = human(fx, batch, 'resume', recovery_body(status))
     assert response.status_code == 200, response.text
-    resumed = fx.events.get(timeout=2)
+    resumed = wait_for_batch(fx.events.get)
     assert resumed['type'] == 'batch_resumed' and resumed['item_ids'] == [status['items'][1]['item_id']]
-    gate = fx.events.get(timeout=2)
+    gate = wait_for_batch(fx.events.get)
     assert gate['params']['approval_stage'] == 'pay_item'
     assert [row['item_id'] for row in gate['params']['preflight']['items']] == [status['items'][1]['item_id']]
     waiting = human(fx, batch).json()
@@ -213,7 +212,7 @@ def test_paid_retry_is_separate_from_resume_in_original_mcp_scope(fx, monkeypatc
     assert human(fx, batch, 'retry', recovery_body(status, status['items'][1])).status_code == 409
     reply = human(fx, batch, 'retry', body)
     assert reply.status_code == 200, reply.text
-    gate = fx.events.get(timeout=2)
+    gate = wait_for_batch(fx.events.get)
     assert gate['type'] == 'confirm' and gate['tool'] == 'generate.retry'
     assert gate['batch_id'] == batch and gate['item_id'] == body['item_id']
     assert gate['confirm_id'] == reply.json()['confirm_id'] and gate['params']['task_id'] == status['items'][0]['task_id']
@@ -224,21 +223,19 @@ def test_paid_retry_is_separate_from_resume_in_original_mcp_scope(fx, monkeypatc
     assert missing_scope.status_code == 403
     assert calls == ['fixture'] and agent._GENERATION_COUNTS[fx.pid, 'actor'] == 2
     confirm(fx, gate, False)
-    assert fx.events.get(timeout=2)['type'] == 'confirm_resolved'
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and human(fx, batch).json()['items'][0]['retry_pending']:
-        time.sleep(.02)
+    assert wait_for_batch(fx.events.get)['type'] == 'confirm_resolved'
+    for _ in batch_poll_attempts(interval=.02):
+        if not human(fx, batch).json()['items'][0]['retry_pending']:
+            break
     assert calls == ['fixture'] and agent._GENERATION_COUNTS[fx.pid, 'actor'] == 2
     monkeypatch.setattr(main, 'generate_ai_image', good)
     assert human(fx, batch, 'retry', body).status_code == 200
-    gate = fx.events.get(timeout=2)
+    gate = wait_for_batch(fx.events.get)
     confirm(fx, gate)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+    for _ in batch_poll_attempts(interval=.02):
         result = human(fx, batch).json()
         if not result['items'][0]['retry_pending']:
             break
-        time.sleep(.02)
     assert result['status'] == 'paused' and result['items'][1]['status'] == 'queued'
     still_failed = result['items'][0]
     assert still_failed['task_id'] == status['items'][0]['task_id'] and still_failed['failure'] == status['items'][0]['failure']
@@ -283,7 +280,7 @@ def test_quota_continuation_requires_durable_rejection_and_independent_route(fx,
     monkeypatch.setattr(main, 'generate_ai_image', provider)
     preview = rest(fx, 'preflight', {'node_ids': ['a', 'b']})[1]
     receipt = rest(fx, 'request_batch', {'preflight_id': preview['preflight_id']})[1]
-    confirm(fx, fx.events.get(timeout=2))
+    confirm(fx, wait_for_batch(fx.events.get))
     result = status_until(fx, receipt['batch_id'], lambda s: s['status'] in ('paused', 'done'))
     assert result['status'] == final
     failed, remaining = result['items']
