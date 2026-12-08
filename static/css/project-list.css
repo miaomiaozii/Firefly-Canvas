@@ -94,6 +94,13 @@ input:focus-visible {
   border-radius: var(--radius-image);
 }
 
+/* #644：深色主题下 logo 底板 #14213D 与工具栏 --card #1B1B1B 只有 1.08:1，轮廓看不见。
+   外描边取 --text 与 --card 的混色（深色下约 #AEAEAD，7.76:1），宽度走 --space-1；
+   box-shadow 不参与布局，logo 图形、尺寸、位置与字样都不变；浅色主题不受影响。 */
+html.studio-theme-dark .project-brand-logo {
+  box-shadow: 0 0 0 var(--space-1) color-mix(in srgb, var(--text) 70%, var(--card));
+}
+
 .project-bar-divider {
   flex: none;
   inline-size: var(--space-1);
