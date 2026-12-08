@@ -43,6 +43,11 @@ test('645 批量槽位展开「失败说明」用覆盖层：内容不再顶出�
     assert.equal(rule(BATCH).position, 'relative');
     const span = rule(`${BATCH} details[open] span`);
     assert.deepEqual([span.position, span.inset, span['z-index'], span.padding, span.background, span.overflow, span['text-align']], ['absolute', '0', '1', '24px 8px 8px', 'var(--panel)', 'auto', 'left']);
+    // 覆盖层的圆角 = 槽位圆角减去边框，方角会盖掉槽位虚线框的四个圆角。
+    const slot = rule('.retrieval-slot');
+    assert.equal(slot['border-radius'], '10px');
+    assert.match(slot.border, /^1px /);
+    assert.equal(span['border-radius'], '9px');
     const summary = rule(`${BATCH} details[open] summary`);
     assert.deepEqual([summary.position, summary['z-index'], summary.cursor], ['relative', '2', 'pointer']);
 });
