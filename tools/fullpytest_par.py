@@ -258,6 +258,7 @@ def run_workers(
                 # #655: Match direct pytest; a locale-default parent must not decode forced UTF-8 child output.
                 env.pop('PYTHONUTF8', None)
                 env.pop('PYTHONIOENCODING', None)
+                env.pop('PYTEST_CURRENT_TEST', None)
                 env['PYTHONPATH'] = str(root / 'guard')
                 env.update(PYTHONDONTWRITEBYTECODE='1', FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS='1',
                            FIREFLY_QUALITY_GATE_FULLPYTEST='1',
@@ -352,6 +353,7 @@ def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> di
         summary, counts = '', Counter()
         incomplete = incomplete or 'worker log missing'
     events = gate.read_guard_events(root / 'guard-events.jsonl', [])
+    blocked = gate.blocking_guard_events(events)
     retries = gate.read_retry_events(root / 'retry-events.jsonl', [])
     return {
         **execution, 'incomplete': incomplete, 'summary': summary, 'counts': counts,
@@ -360,7 +362,9 @@ def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> di
         'guard_events': gate.summarize_guard_events(events),
         'marked_children': [{key: event[key] for key in ('nodeid', 'executable', 'reason') if key in event}
                             for event in events if event.get('kind') == 'pytest-marked-child'],
-        'blocking_guard_events': gate.summarize_guard_events(gate.blocking_guard_events(events)),
+        'blocking_guard_events': gate.summarize_guard_events(blocked),
+        'blocking_guard_details': [{'kind': event['kind'], 'nodeid': event.get('nodeid'), 'stack': event.get('stack', [])}
+                                   for event in blocked],
         'retry_events': len(retries),
     }
 

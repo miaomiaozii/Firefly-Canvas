@@ -362,9 +362,33 @@ _guard_environment_names = {
 }
 
 
+def _fullpytest_event_context():
+    # #670: The pytest process's active item is diagnostic, never permission to spawn.
+    nodeid, _, phase = os.environ.get('PYTEST_CURRENT_TEST', '').rpartition(' ')
+    frames = []
+    if _fullpytest_tree:
+        root = os.path.realpath(_fullpytest_tree)
+        frame = sys._getframe(1)
+        for _ in range(32):
+            if frame is None or len(frames) == 6:
+                break
+            filename = frame.f_code.co_filename
+            if os.path.isabs(filename):
+                try:
+                    relative = os.path.relpath(os.path.realpath(filename), root)
+                except (OSError, ValueError):
+                    relative = os.pardir
+                if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
+                    frames.append({'file': relative.replace(os.sep, '/'), 'line': frame.f_lineno})
+            frame = frame.f_back
+    return {'nodeid': nodeid if phase in ('(setup)', '(call)', '(teardown)') else None, 'stack': frames}
+
+
 def _record(kind, target='', **details):
     if not _event_file:
         return
+    if _fullpytest_guard and kind != 'pytest-marked-child':
+        details = {**_fullpytest_event_context(), **details}
     # #230：证据要能回答「这条连接是谁发的」。pid / ppid / 可执行路径都由
     # 钩子所在进程自己报，不依赖端口→pid 的表查询（实测短命连接在快照
     # 间就消失了，不可靠）。pid 每台都变，ppid 和 exe 才能给换机器时对账。
@@ -736,7 +760,7 @@ def _fullpytest_child_environment(environment, *, python=False, node=False, git=
     # Only the harness can set up the nested fast exception and per-item declarations.
     for name in tuple(child):
         key = name.upper() if os.name == 'nt' else name
-        if key.startswith('FIREFLY_QUALITY_GATE_SELF_TEST') or key == 'FIREFLY_QUALITY_GATE_ALLOW_CHILD':
+        if key.startswith('FIREFLY_QUALITY_GATE_SELF_TEST') or key in {'FIREFLY_QUALITY_GATE_ALLOW_CHILD', 'PYTEST_CURRENT_TEST'}:
             child.pop(name)
     required = {name for name in _guard_environment_names
                 if name.startswith('FIREFLY_QUALITY_GATE_') and 'SELF_TEST' not in name}
@@ -755,6 +779,9 @@ def _fullpytest_child_environment(environment, *, python=False, node=False, git=
             child.setdefault(name, startup[name])
     if 'FIREFLY_TEST_DISABLE_CLI_PROBES' in startup:
         child.setdefault('FIREFLY_TEST_DISABLE_CLI_PROBES', startup['FIREFLY_TEST_DISABLE_CLI_PROBES'])
+    current_test = os.environ.get('PYTEST_CURRENT_TEST')
+    if current_test is not None:
+        child['PYTEST_CURRENT_TEST'] = current_test
     if python or git:
         # Local Git hooks can invoke Python, too.
         paths = child.get('PYTHONPATH', '').split(os.pathsep)
@@ -1171,16 +1198,20 @@ function appendEvent(file, event) {
     fs.appendFileSync(file, JSON.stringify(event) + '\n', {encoding: 'utf8', mode: 0o600});
   } catch (_) {}
 }
+let eventContext = () => ({});
 function record(kind, target) {
   // #232：和 Python 钩子一样带 pid/ppid/可执行路径。少了这三个，node 触发的
   // 边界事件在证据里归属不到发起进程（kind=network 又不在只记不判红的
   // 噪声清单里），会被归成 unattributed 直接 S0，而读证据的人不知道是谁。
+  let context;
+  try { context = eventContext(); } catch (_) { /* diagnostics must not interrupt a denial */ }
   appendEvent(eventFile, {
     kind,
     target: privateTestEvents && target && target !== 'egress-attribution-probe.invalid' ? '<redacted>' : String(target),
     pid: process.pid,
     ppid: process.ppid,
     exe: privateTestEvents ? '<redacted>' : process.execPath,
+    ...context,
   });
 }
 function endpoint(prefix, value) {
@@ -1213,6 +1244,38 @@ for (const name of ['exec', 'execFile', 'execFileSync', 'execSync', 'fork', 'spa
 }
 if (process.env.FIREFLY_QUALITY_GATE_FULLPYTEST === '1') {
   const path = require('node:path');
+  const {fileURLToPath} = require('node:url');
+  const tree = process.env.FIREFLY_QUALITY_GATE_FULLPYTEST_TREE;
+  let root;
+  try { if (tree) root = fs.realpathSync(tree); } catch (_) {}
+  eventContext = () => {
+    const nodeid = (process.env.PYTEST_CURRENT_TEST || '').match(/^(.*) \((?:setup|call|teardown)\)$/)?.[1] ?? null;
+    const stack = [];
+    if (!root) return {nodeid, stack};
+    // Structured sites avoid retaining error messages, arguments or absolute paths.
+    const prepare = Error.prepareStackTrace;
+    const limit = Error.stackTraceLimit;
+    try {
+      Error.prepareStackTrace = (_error, sites) => sites;
+      Error.stackTraceLimit = 32;
+      for (const site of new Error().stack) {
+        try {
+          let filename = site.getFileName();
+          if (!filename || filename === __filename) continue;
+          if (filename.startsWith('file:')) filename = fileURLToPath(filename);
+          if (!path.isAbsolute(filename)) continue;
+          const relative = path.relative(root, fs.realpathSync(filename));
+          if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${path.sep}`)) continue;
+          stack.push({file: relative.split(path.sep).join('/'), line: site.getLineNumber()});
+          if (stack.length === 6) break;
+        } catch (_) {}
+      }
+    } finally {
+      Error.prepareStackTrace = prepare;
+      Error.stackTraceLimit = limit;
+    }
+    return {nodeid, stack};
+  };
   const windows = process.platform === 'win32';
   const interpreter = process.env.FIREFLY_QUALITY_GATE_FULLPYTEST_PYTHON || '';
   const childEventFile = process.env.FIREFLY_QUALITY_GATE_CHILD_EVENTS || '';
@@ -1259,6 +1322,8 @@ if (process.env.FIREFLY_QUALITY_GATE_FULLPYTEST === '1') {
     ]) {
       if (!(key in env) && Object.hasOwn(startup, key)) env[key] = startup[key];
     }
+    if (process.env.PYTEST_CURRENT_TEST === undefined) delete env.PYTEST_CURRENT_TEST;
+    else env.PYTEST_CURRENT_TEST = process.env.PYTEST_CURRENT_TEST;
     // The Node preload and sitecustomize are colocated: never take the bootstrap from child input.
     const pythonPath = String(env.PYTHONPATH ?? '');
     if (pythonPath.split(path.delimiter, 1)[0] !== __dirname) {

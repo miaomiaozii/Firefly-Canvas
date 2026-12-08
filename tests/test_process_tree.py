@@ -6,6 +6,8 @@ node/python/chrome 就全留在后台（2026-11-14 清出 26 个遗留进程）�
 """
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import subprocess
 import sys
@@ -174,6 +176,73 @@ class FullPytestNativeChildTests(unittest.TestCase):
 
 
 class FullPytestGuardReturnTests(unittest.TestCase):
+    @unittest.skipIf(os.getenv('FIREFLY_QUALITY_GATE') == '1', 'requires its own independent sitecustomize')
+    def test_fullpytest_reports_item_and_repo_stack_for_python_and_node(self):
+        node = fullpytest_par.gate.trusted_node_executable()
+        if not node:
+            self.skipTest('requires Node')
+        with tempfile.TemporaryDirectory(prefix='firefly-fullpytest-context-') as temporary:
+            root = Path(temporary).resolve()
+            tree = root / 'repo'
+            tree.mkdir()
+            (root / 'foreign.cjs').write_text(
+                "module.exports = () => require('node:child_process').spawn('missing-fixture-executable');\n",
+                encoding='utf-8',
+            )
+            (tree / 'node-probe.cjs').write_text(textwrap.dedent('''\
+                try {
+                  require('../foreign.cjs')();
+                  throw new Error('expected the guard to deny the native child');
+                } catch (error) {
+                  if (error.code !== 'FIREFLY_QUALITY_GATE_DENIED') throw error;
+                }
+                '''), encoding='utf-8')
+            probe = tree / 'test_guard_context.py'
+            probe.write_text(textwrap.dedent(f'''\
+                import os, subprocess
+                from unittest import mock
+
+                import pytest
+                import sitecustomize as guard
+
+                @pytest.mark.parametrize('case', ['offline'])
+                def test_python_denial(case):
+                    with (mock.patch.object(guard._real_popen, '__init__', side_effect=AssertionError('unexpected spawn')),
+                          pytest.raises(PermissionError)):
+                        subprocess.Popen(['missing-fixture-executable'])
+
+                def test_node_denial():
+                    env = {{key: value for key, value in os.environ.items() if key != 'PYTEST_CURRENT_TEST'}}
+                    subprocess.run([{node!r}, 'node-probe.cjs'], env=env, check=True)
+
+                # A collection-time event has a real stack but no active item.
+                with (mock.patch.object(guard._real_popen, '__init__', side_effect=AssertionError('unexpected spawn')),
+                      pytest.raises(PermissionError)):
+                    subprocess.Popen(['missing-fixture-executable'])
+                '''), encoding='utf-8')
+            output = root / 'output'
+            output.mkdir()
+            args = argparse.Namespace(label='context', limit=60, shards=1, no_rerun=True,
+                                      baseline=None, match='', suite='nonagent')
+            self.assertEqual(fullpytest_par.run_suite(args, tree, output, [probe.name], {}, set()), 1)
+            report = json.loads((output / 'context.json').read_text(encoding='utf-8'))
+            shard, = report['shards']
+            self.assertEqual(shard['collected'], 2, (output / 'context-s0.log').read_text(encoding='utf-8'))
+            self.assertEqual(shard['failed'], [], (output / 'context-s0.log').read_text(encoding='utf-8', errors='replace'))
+            self.assertEqual(shard['blocking_guard_events'], {'subprocess-executable': 3})
+            self.assertTrue(report['policy_violation'])
+            details = {row['nodeid']: row for row in shard['blocking_guard_details']}
+            self.assertEqual(set(details), {
+                None, 'test_guard_context.py::test_python_denial[offline]', 'test_guard_context.py::test_node_denial',
+            })
+            self.assertEqual(details[None]['stack'], [{'file': probe.name, 'line': 20}])
+            for suffix, frame in [('test_python_denial[offline]', {'file': probe.name, 'line': 11}),
+                                  ('test_node_denial', {'file': 'node-probe.cjs', 'line': 2})]:
+                detail = details[f'{probe.name}::{suffix}']
+                self.assertEqual(detail['kind'], 'subprocess-executable')
+                self.assertEqual(detail['stack'], [frame])
+                self.assertNotIn(str(root), json.dumps(detail))
+
     @unittest.skipIf(os.getenv('FIREFLY_QUALITY_GATE') == '1', 'requires its own independent sitecustomize')
     def test_fullpytest_guards_provider_identity_and_child_environment(self):
         tree = Path(__file__).resolve().parents[1]
