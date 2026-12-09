@@ -36,7 +36,7 @@ test('R1 public slot renderer uses human minute TTL across all boundaries, never
     const {api,group}=await setup();
     for(const [seconds,label] of [[28619,'剩余约 7 小时 57 分'],[3600,'剩余约 1 小时 0 分'],[3599,'剩余 60 分钟'],[65,'剩余 2 分钟'],[60,'剩余 1 分钟'],[59,'即将过期'],[0,'即将过期']]) {
         const html=api.slotHtml(group,{...group.items[0],remaining_seconds:seconds});
-        assert.ok(html.includes(`<small>${label}</small>`),`${seconds}: ${html}`);
+        assert.ok(html.replace(/<span class="retrieval-seg">([^<]*)<\/span>/g,'$1').includes(`<small>${label}</small>`),`${seconds}: ${html}`);
         assert.doesNotMatch(html,/\d+s\b|\d+m\b/);
     }
 });

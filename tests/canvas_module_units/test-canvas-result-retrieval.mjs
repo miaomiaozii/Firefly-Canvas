@@ -310,7 +310,7 @@ test('#660 panel shows expiry only while retrieval is unresolved', async () => {
     const panel = await openRetrievalPanel(api,harness);
     assert.deepEqual(cases.map((_, index) => {
         const id = `expiry-${index}`;
-        const slot = panel.innerHTML.split(`data-retrieval-slot="${id}"`)[1]?.split('</div>')[0] ?? '';
+        const slot = (panel.innerHTML.split(`data-retrieval-slot="${id}"`)[1]?.split('</div>')[0] ?? '').replace(/<span class="retrieval-seg">([^<]*)<\/span>/g, '$1');
         return [retrievalStatus(panel.innerHTML,id)?.split(' · ').at(-1), slot.match(/<small>([^<]*)<\/small>/)?.[1] ?? ''];
     }), cases.map(([, , , phase, expiry]) => [phase, expiry]));
 });

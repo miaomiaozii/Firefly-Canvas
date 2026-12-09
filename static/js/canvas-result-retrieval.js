@@ -90,6 +90,8 @@ var canvasResultRetrieval = (function () {
         if (item.status === 'expired' && item.can_retrieve) return retrievalText('StatusExpiredRecoverable', '链接已过期，仍可查询原结果', 'Link expired; original recoverable');
         return retrievalText(...(phaseCopy.get(item.status) || ['StatusUnknown', '等待状态更新', 'Awaiting status']));
     }
+    // 不可拆开的一段；只有 Agent 任务卡给它加 nowrap（#665，不出现单字行）。
+    const segment = html => `<span class="retrieval-seg">${html}</span>`;
     function actionHtml(button) {
         return `<span class="retrieval-action">${button}<span class="retrieval-no-charge">${text('不扣费','No charge')}</span></span>`;
     }
@@ -105,7 +107,7 @@ var canvasResultRetrieval = (function () {
         const mb = value => `${(Number(value) / (1024 * 1024)).toFixed(1)} MB`;
         const bytes = Number.isFinite(item.downloaded_bytes) ? `${mb(item.downloaded_bytes)}${Number.isFinite(item.total_bytes) ? ` / ${mb(item.total_bytes)}` : ''}` : '';
         const settled = terminal(item) || item.status === 'succeeded';
-        const actions = settled ? '' : `${button(group,item)}<small>${esc(ttl(item))}</small>`;
+        const actions = settled ? '' : `${button(group,item)}<small>${esc(ttl(item)).replace(/\d+ 小时 \d+ 分$/, segment('$&'))}</small>`;
         return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" data-retrieval-slot-history="${esc(group.history_id)}" role="group" aria-label="${esc(label)}">${status}${actions}${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
     }
     function batchHtml(group, offerSingle) {
@@ -122,10 +124,13 @@ var canvasResultRetrieval = (function () {
         const n = remaining(group).length, terminal = unavailable(group).length;
         const saved = group.items.length - missing(group).length, unresolved = missing(group).length - n - terminal;
         const lead = esc(text('原图已生成','Original generated'));
-        const parts = [n ? `${n} ${text('张待取回','awaiting retrieval')}` : '', saved ? `${saved} ${text('张已保存','saved')}` : '', terminal ? `${terminal} ${text('张无法取回','unavailable')}` : '', unresolved ? `${unresolved} ${text('张等待状态确认','awaiting status')}` : ''].filter(Boolean).join(' · ');
+        const counts = [n ? `${n} ${text('张待取回','awaiting retrieval')}` : '', saved ? `${saved} ${text('张已保存','saved')}` : '', terminal ? `${terminal} ${text('张无法取回','unavailable')}` : '', unresolved ? `${unresolved} ${text('张等待状态确认','awaiting status')}` : ''].filter(Boolean);
+        const parts = counts.join(' · ');
+        // 「·」跟在前一段末尾，换行时不会出现在行首。
+        const full = [lead, ...counts].map((part, i) => segment(i < counts.length ? `${part} ·` : part)).join(' ');
         // #645：批量节点和排版框节点的汇总条放不下完整文案，会折行、末行只剩一个字（#665）；
         // 视觉上只留状态段，完整文案留给 title 与读屏保留的 lead（review 1104、1259）。
-        const label = compact ? `<span class="retrieval-summary-lead">${lead} · </span>${parts}` : `${lead} · ${parts}`;
+        const label = compact ? `<span class="retrieval-summary-lead">${lead} · </span>${parts}` : full;
         const strongAttr = compact ? ` class="retrieval-summary-compact" title="${lead} · ${parts}"` : '';
         return `<div class="retrieval-summary" role="status"><strong${strongAttr}>${label}</strong>${batchHtml(group, offerSingle)}<small>${text('只取回原结果，不会重新生成、不扣费','Original results only; no generation or charge')}</small>${notices.has(group.history_id) ? `<span role="alert">${esc(notices.get(group.history_id))}</span>` : ''}</div>`;
     }

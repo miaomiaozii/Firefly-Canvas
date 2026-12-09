@@ -126,3 +126,14 @@ test('665 Agent 任务卡两列的窄格：收内边距、去下载图标，放�
     assert.equal(find(list, '.retrieval-slot > .retrieval-action button .ico').display, 'none');
     assert.ok(!list.some(rule => rule.body.display === 'none' && rule.selectors.some(s => s.endsWith('.retrieval-action'))), '取回入口保留');
 });
+
+test('665 Agent 任务卡不出单字行：汇总行按「·」分段、时长整段不拆、格内文字均衡换行', async () => {
+    const mixed = await setup(['failed', 'unavailable', 'unavailable', 'unavailable']);
+    const seg = value => `<span class="retrieval-seg">${value}</span>`;
+    assert.ok(mixed.api.summaryHtml(mixed.group).includes(`<strong>${seg('原图已生成 ·')} ${seg('1 张待取回 ·')} ${seg('3 张无法取回')}</strong>`));
+    assert.ok(mixed.api.slotHtml(mixed.group, mixed.group.items[0]).includes(`<small>剩余约 ${seg('7 小时 57 分')}</small>`));
+    const list = rules(retrievalCss);
+    assert.equal(find(list, '.agent-task-card .retrieval-seg')['white-space'], 'nowrap');
+    assert.equal(find(list, '.agent-task-card .retrieval-slot small')['word-break'], 'keep-all');
+    assert.equal(find(list, '.agent-task-card .retrieval-project-slots > .retrieval-slot')['text-wrap'], 'balance');
+});

@@ -54,7 +54,11 @@
 /* #665：Agent 任务卡两列时格宽只有 125–135px，「按钮 + 不扣费」比格子宽、末尾被切。
    默认卡宽要排一行：收左右内边距和间距、窄格去下载图标；最小卡宽仍放不下，让「不扣费」换到下一行。
    容器另起名字：smart-canvas.css 里 slot 容器的负外边距和藏按钮规则不能套到这里。 */
-.agent-task-card .retrieval-project-slots > .retrieval-slot { container:taskslot / inline-size; padding-inline:4px; }
+.agent-task-card .retrieval-project-slots > .retrieval-slot { container:taskslot / inline-size; padding-inline:4px; text-wrap:balance; }
+/* 不出现单字行（#665）：汇总行只在「·」处换行、时长不拆开；格内其余文字让各行均衡。 */
+.agent-task-card .retrieval-seg { white-space:nowrap; }
+/* 只在空格处换行，否则均衡换行会把「剩余约」拆开。 */
+.agent-task-card .retrieval-slot small { word-break:keep-all; }
 @container taskslot (max-width: 170px) {
   .retrieval-slot > .retrieval-action { flex-wrap:wrap; gap:2px; }
   .retrieval-slot > .retrieval-action button { padding-inline:4px; }

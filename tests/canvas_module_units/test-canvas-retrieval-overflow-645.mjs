@@ -89,7 +89,7 @@ test('645 批量取回卡输出紧凑汇总条；面板与单图布局保持完�
     assert.equal(ctx.runTimePillHtml(node), '');
     // 面板里的汇总条不是 280px 的批量条，保持完整文案。
     const panel = api.summaryHtml(group);
-    assert.match(panel, /<strong>原图已生成 · 4 张待取回<\/strong>/);
+    assert.match(panel.replace(/<span class="retrieval-seg">([^<]*)<\/span>/g, '$1'), /<strong>原图已生成 · 4 张待取回<\/strong>/);
     assert.doesNotMatch(panel, /retrieval-summary-compact|retrieval-summary-lead/);
 });
 
