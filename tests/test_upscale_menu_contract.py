@@ -30,7 +30,7 @@ class UpscaleMenuContract(unittest.TestCase):
             self.assertIn(f'data-upscale-tier="{tier}"', source, f"缺少 {tier} 档位按钮")
         self.assertIn('class="smart-log-detail-copy-2k"', source, "2K 按钮类名必须保持（ui_integrity 证据按它点击）")
         self.assertIn("smart-log-detail-upscale-size", source, "档位必须显示目标尺寸")
-        self.assertIn("img.addEventListener('load'", source, "目标尺寸要在原图真实像素可得后同步")
+        self.assertIn("img.onload = () => syncSmartHistoryUpscaleButtons(", source, "目标尺寸要在原图真实像素可得后同步")
 
     def test_copy_path_is_generalized(self):
         source = SMART_CANVAS_JS.read_text(encoding="utf-8")
