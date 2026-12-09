@@ -1,4 +1,4 @@
-// #665 第 1 处 / #668：窄取回格的排法，以及汇总条在只剩 1 张时仍给取回入口（review 1240）。
+// #665 第 1 处 / #668：窄取回格的排法，以及画布节点汇总条在只剩 1 张时仍给取回入口（review 1252）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -44,19 +44,38 @@ async function setup(statuses) {
     const api = ctx.canvasResultRetrieval;
     api.configure({getProjectId: () => data.id, getHistory: () => data.history, adoptCanonical: async () => true, repaint: () => {}, fetch: async () => ({ok: true, json: async () => ({groups: [structuredClone(group)]})})});
     await api.refresh();
-    return {api, group: api.historyGroup(data.history[0])};
+    return {api, node, group: api.historyGroup(data.history[0])};
 }
 const summaryButtons = html => [...html.matchAll(/<button[^>]*data-retrieval-all="1"([^>]*)>([^<]*)<\/button>/g)].map(m => ({disabled: /\sdisabled\b/.test(m[1]), label: m[2]}));
 
-test('668 汇总条：只剩 1 张时给「取回」，2 张及以上仍是「全部取回」，没有待取回时不给', async () => {
+const batch = {single: false, thumb: 192, cols: 2};
+const frame = {single: false, thumb: 136, cols: 2, batchThumbHeight: 102};
+const frameSingle = {single: true, thumb: 136, cols: 1, batchThumbHeight: 102};
+const single = {single: true, thumb: 296, cols: 1};
+const card = (state, layout) => state.api.nodeHtml(state.node, layout, () => '', state.group);
+
+test('668 只剩 1 张：画布批量节点和排版框节点的汇总条给「取回」', async () => {
     const one = await setup(['failed', 'succeeded', 'unavailable']);
-    assert.deepEqual(summaryButtons(one.api.summaryHtml(one.group)), [{disabled: false, label: '取回'}]);
-    const two = await setup(['failed', 'pending', 'succeeded']);
-    assert.deepEqual(summaryButtons(two.api.summaryHtml(two.group, true)), [{disabled: false, label: '全部取回（2）'}]);
+    for (const layout of [batch, frame, frameSingle]) assert.deepEqual(summaryButtons(card(one, layout)), [{disabled: false, label: '取回'}]);
     const busy = await setup(['downloading', 'succeeded']);
-    assert.deepEqual(summaryButtons(busy.api.summaryHtml(busy.group)), [{disabled: true, label: '取回'}]);
+    assert.deepEqual(summaryButtons(card(busy, batch)), [{disabled: true, label: '取回'}]);
+});
+
+test('668 只剩 1 张：单图节点、取回面板、生成历史、Agent 任务卡的汇总条不给按钮', async () => {
+    const one = await setup(['failed', 'succeeded', 'unavailable']);
+    assert.deepEqual(summaryButtons(card(one, single)), []);
+    assert.deepEqual(summaryButtons(one.api.summaryHtml(one.group)), []);
+    // 这三处都按默认参数调用；传了第三个参数就会多出一个和格内按钮重复的入口。
+    assert.match(read('static/js/canvas-result-retrieval.js'), /<\/h3>\$\{summaryHtml\(group\)\}/);
+    assert.match(read('static/js/canvas-media-history.js'), /retrieval\.summaryHtml\(retrievalGroup\) : ''/);
+    assert.match(read('static/js/canvas-agent-tui.js'), /\$\{retrieval\.summaryHtml\(retrievalGroup\)\}/);
+});
+
+test('668 汇总条：2 张及以上各处都是「全部取回」，没有待取回时都不给', async () => {
+    const two = await setup(['failed', 'pending', 'succeeded']);
+    for (const html of [two.api.summaryHtml(two.group), card(two, batch), card(two, single)]) assert.deepEqual(summaryButtons(html), [{disabled: false, label: '全部取回（2）'}]);
     const none = await setup(['unavailable', 'succeeded']);
-    assert.deepEqual(summaryButtons(none.api.summaryHtml(none.group)), []);
+    for (const html of [none.api.summaryHtml(none.group), card(none, batch)]) assert.deepEqual(summaryButtons(html), []);
 });
 
 test('668 格宽 170px 以内：去下载图标，按钮和「不扣费」不换行', () => {

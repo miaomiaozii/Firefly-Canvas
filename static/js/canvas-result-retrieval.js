@@ -108,16 +108,16 @@ var canvasResultRetrieval = (function () {
         const actions = settled ? '' : `${button(group,item)}<small>${esc(ttl(item))}</small>`;
         return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" data-retrieval-slot-history="${esc(group.history_id)}" role="group" aria-label="${esc(label)}">${status}${actions}${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
     }
-    function batchHtml(group) {
+    function batchHtml(group, offerSingle) {
         const n = remaining(group).length;
-        // 窄格只放状态和说明（#668），画布上的取回入口靠汇总条，所以只剩 1 张时也要给（review 1240）。
         const label = n === 1 ? text('取回','Retrieve') : `${text('全部取回','Retrieve all')}（${n}）`;
-        return n ? actionHtml(`<button type="button" data-retrieval-history="${esc(group.history_id)}" data-retrieval-all="1" ${actionable(group).length ? '' : 'disabled'} title="${text('只取回原结果，不会重新生成、不扣费','Retrieve original only; no generation or charge')}">${label}</button>`) : '';
+        return n >= (offerSingle ? 1 : 2) ? actionHtml(`<button type="button" data-retrieval-history="${esc(group.history_id)}" data-retrieval-all="1" ${actionable(group).length ? '' : 'disabled'} title="${text('只取回原结果，不会重新生成、不扣费','Retrieve original only; no generation or charge')}">${label}</button>`) : '';
     }
     function generatedText(group) {
         return remaining(group).length ? text('原图已生成，待取回','Original generated; awaiting retrieval') : text('原图已生成','Original generated');
     }
-    function summaryHtml(group, compact = false) {
+    // offerSingle 只给画布上的批量和排版框节点：它们的窄格藏掉了格内按钮（#668）。别处每格都有按钮，再给就是重复入口（review 1252）。
+    function summaryHtml(group, compact = false, offerSingle = false) {
         if (!group || !missing(group).length) return '';
         const n = remaining(group).length, terminal = unavailable(group).length;
         const saved = group.items.length - missing(group).length, unresolved = missing(group).length - n - terminal;
@@ -127,7 +127,7 @@ var canvasResultRetrieval = (function () {
         // 完整文案留给 title 与读屏保留的 lead（review 1104）。
         const label = compact ? `<span class="retrieval-summary-lead">${lead} · </span>${parts}` : `${lead} · ${parts}`;
         const strongAttr = compact ? ` class="retrieval-summary-compact" title="${lead} · ${parts}"` : '';
-        return `<div class="retrieval-summary" role="status"><strong${strongAttr}>${label}</strong>${batchHtml(group)}<small>${text('只取回原结果，不会重新生成、不扣费','Original results only; no generation or charge')}</small>${notices.has(group.history_id) ? `<span role="alert">${esc(notices.get(group.history_id))}</span>` : ''}</div>`;
+        return `<div class="retrieval-summary" role="status"><strong${strongAttr}>${label}</strong>${batchHtml(group, offerSingle)}<small>${text('只取回原结果，不会重新生成、不扣费','Original results only; no generation or charge')}</small>${notices.has(group.history_id) ? `<span role="alert">${esc(notices.get(group.history_id))}</span>` : ''}</div>`;
     }
     function slots(group, outputs) {
         const used = new Set();
@@ -188,7 +188,7 @@ var canvasResultRetrieval = (function () {
         const width = layout.thumb;
         const height = layout.batchThumbHeight || Math.round(width * 3 / 4);
         const style = layout.single ? 'width:100%;height:100%' : `--thumb-w:${width}px;--thumb-h:${height}px;width:${width}px;height:${height}px`;
-        return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group, !layout.single && !layout.batchThumbHeight).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map(row => row.output ? renderSaved(row.output,row.outputIndex,style) : slotHtml(group,row.item,style)).join('')}</div></div>`;
+        return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group, !layout.single && !layout.batchThumbHeight, !layout.single || Boolean(layout.batchThumbHeight)).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map(row => row.output ? renderSaved(row.output,row.outputIndex,style) : slotHtml(group,row.item,style)).join('')}</div></div>`;
     }
     function batchHeight(node, grid) {
         const view = nodeView(node);
