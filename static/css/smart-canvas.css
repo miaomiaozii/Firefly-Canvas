@@ -3226,10 +3226,11 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
 /* Share the drawer geometry with panels; collapsing must release the reserved lane. */
 :root {
     --history-rail-inset:16px;
-    /* 用户 2026-12-08 裁定：提示词摘要只留一行（#656）。卡片实测 338px（失败卡 348px），加表头 37px、列表内边距 12px 取 412px；
-       「100dvh - 32px」沿用 #631（review 932）的上限写法。面板自身和浮动面板的让位（#638）都只读这个变量：
-       #631 曾在后面单独把 .log-modal 覆盖成 460px 而没改这里，浮动面板因此被历史面板盖住 128px。 */
-    --history-rail-expanded:min(412px, calc(100dvh - 32px));
+    /* 高度按用户线上最常见的成功卡定（#697）：服务商 soon、原始模型名、4K、输出 2 张的卡 318px（提示词摘要只留一行，#656），
+       加表头 38px（含面板边框）、列表上下内边距 16px 取 372px。比这张卡高的卡由缩略图让位，比它矮的卡由文字区吃掉余量，
+       两种都不裁按钮、不在列表底部留空。「100dvh - 32px」沿用 #631（review 932）的上限写法。
+       面板自身和浮动面板的让位（#638）都只读这个变量：#631 曾在后面单独把 .log-modal 覆盖成 460px 而没改这里，浮动面板因此被历史面板盖住 128px。 */
+    --history-rail-expanded:min(372px, calc(100dvh - 32px));
     --history-rail-collapsed:46px;
 }
 @media (max-width:759px) { :root { --history-rail-inset:12px; } }
@@ -3242,22 +3243,25 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
 .log-head { flex-basis:36px; min-height:36px; height:36px; }
 .log-title { font-size:16px; letter-spacing:-.01em; color:var(--designer-accent-strong); }
 .log-hint { font-size:12px; }
-.log-list { padding:7px 8px 5px; }
+/* #697：四边内边距相等；卡片拉满列表内容区的高度（同一行等高、下边留白与左上一致），不再自带固定高度。 */
+.log-list { padding:8px; align-items:stretch; }
 .log-item,
 .log-item.failed {
     flex:0 0 238px;
     width:238px;
-    height:274px;
-    min-height:274px;
+    height:auto;
+    min-height:0;
     gap:3px;
     padding:5px;
 }
+/* 缩略图是卡片里唯一可压缩的部分：内容多的卡先压它（收缩权重远大于文字区），压到 48px 为止；不放大，余量归文字区。 */
 .log-thumb-square,
 .log-item.failed .log-thumb-square,
 .theme-dark .log-item.failed .log-thumb-square {
-    flex:0 0 168px;
+    flex:0 999 168px;
     width:100%;
     height:168px;
+    min-height:48px;
     max-width:none;
 }
 .log-main { gap:2px; }
@@ -5145,10 +5149,6 @@ button.agent-tui-more:hover,
 .log-chip.status-pending { color: var(--run); background: var(--run-bg); border-color: color-mix(in srgb, var(--run) 28%, var(--line)); }
 .log-chip.status-partial { color:var(--warn); background:var(--warn-bg); border-color:color-mix(in srgb, var(--warn) 30%, var(--line)); }
 /* Preserve the rail's fixed card geometry: media gives up space before the status, reason or actions. */
-/* #659：卡片自 #631 起高度自适应，必须自己限在轨道内容区的高度里，上面这条才生效；缩略图的收缩权重远大于文字区，文字不被裁。 */
-.log-item.partial { max-height:100%; }
-.log-item.partial .log-thumb-square { flex:1 999 168px; min-height:80px; height:auto; }
-.log-item.partial .log-main { flex:0 1 auto; min-height:20px; }
 .log-item.partial .log-meta { flex:none; align-items:center; min-height:20px; max-height:none; }
 .log-item.partial .log-meta > .log-chip:first-child {
     flex:none; max-width:none; height:auto; padding:1px 4px; line-height:16px; overflow:visible;
@@ -5816,7 +5816,6 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 .smart-marked-name-meta { color:var(--muted); font-size:var(--font-caption); white-space:normal; overflow-wrap:anywhere; }
 .smart-marked-export-file span { white-space:normal; overflow-wrap:anywhere; text-overflow:clip; }
 .log-list { overflow-y:auto; }
-.log-item, .log-item.failed { height:auto; min-height:274px; }
 .log-meta { max-height:none; flex-wrap:wrap; row-gap:2px; }
 .log-chip { max-width:none; height:auto; min-height:14px; line-height:1.35; white-space:normal; overflow:visible; text-overflow:clip; overflow-wrap:anywhere; }
 .log-chip.model-chip { display:block; flex:0 1 auto; min-width:0; max-width:none; height:auto; min-height:14px; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }

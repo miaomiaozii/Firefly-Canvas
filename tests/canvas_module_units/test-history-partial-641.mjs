@@ -179,3 +179,23 @@ test('#641: mixed ambiguous charge stays on the existing failed-history path', (
     assert.equal(card.querySelector('[data-history-retry-task]'), null);
     assert.deepEqual(mediaIds(card), ['parent-output']);
 });
+
+test('#697: the retrieval-summary cell of a partial record keeps time, output count and ID in a title; other cells and plain partial cards carry none', () => {
+    const {ctx, render} = setup();
+    ctx.canvasResultRetrieval = {
+        historyGroup:() => ({items:[]}),
+        summaryHtml:() => '<div class="retrieval-summary" role="status"><strong>x</strong></div>',
+        slots:() => [],
+    };
+    const cell = first => ({...parent, _retrievalFirst:first, _retrievalRow:{output:{outputIndex:0, output_id:'parent-output'}, item:{id:'slot-1', output_id:'parent-output'}}});
+    const mainOf = html => /<div class="log-main"([^>]*)>/.exec(html)?.[1] ?? null;
+    const firstHtml = ctx.smartHistoryLogCardHtml(cell(true), 0);
+    const title = /title="([^"]*)"/.exec(mainOf(firstHtml) || '')?.[1] || '';
+    assert.match(title, /ID project_img_parent/);
+    assert.ok(title.split(' · ').length >= 3, title);
+    assert.ok(firstHtml.includes('log-partial-reason'), 'the first cell keeps its own per-slot result text');
+    assert.equal((mainOf(ctx.smartHistoryLogCardHtml(cell(false), 0)) || '').includes('title='), false);
+    ctx.canvasResultRetrieval = undefined;
+    render([parent]);
+    assert.equal((mainOf(ctx.smartHistoryLogCardHtml(parent, 0)) || '').includes('title='), false);
+});

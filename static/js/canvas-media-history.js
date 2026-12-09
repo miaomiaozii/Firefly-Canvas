@@ -2173,6 +2173,9 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const errorLabel = tr('smart.generationErrorFull');
         const pending = log.status === 'pending';
         const partial = log.status === 'partial_failed' && !originalDeleted;
+        // #697：带汇总条的部分成功卡放不下「时间/输出数/ID」行，canvas-result-retrieval.css 把它收掉，内容并进文字区 title，悬停仍可见。
+        const subLineTitle = partial && retrievalSummary && (!retrievalRow || log._retrievalFirst)
+            ? ` title="${escapeAttr(subParts.map(part => typeof part === 'string' ? part : part.title).join(' · '))}"` : '';
         const repaired = partial && smartHistoryHasCompletedRetry(log);
         const partialReasons = partial ? smartHistoryPartialReasons(log) : [];
         const partialReasonTitle = partialReasons.length ? tr('smart.historyPartialReasonFull') : '';
@@ -2264,7 +2267,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
         return `<div class="log-item ${retrievalRow ? 'retrieval-history-cell ' : ''}${partial ? 'partial' : failed ? 'failed' : cancelled ? 'cancelled' : pending ? 'pending' : ''}" data-canvas-history-id="${escapeAttr(log.id || '')}" data-history-cell="${escapeAttr(cellId)}" data-history-index="${historyIndex}">
             ${thumbHtml}
             <div class="log-prompt-data" hidden data-prompt="${escapeAttr(log.prompt || '')}"></div>
-            <div class="log-main">
+            <div class="log-main"${subLineTitle}>
                 ${!retrievalRow || log._retrievalFirst ? retrievalSummary : ''}
                 <div class="log-meta">
                     <span class="log-chip ${statusClass}">${escapeHtml(statusText)}</span>

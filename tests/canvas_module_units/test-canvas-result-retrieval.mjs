@@ -605,10 +605,16 @@ test('#665 panel and history cells keep their text off the dashed border; node-c
     assert.doesNotMatch(css,/\.log-thumb-square \.retrieval-slot \{[^}]*(padding:|padding-block)/);
     // 行宽收窄后状态会在词中间断开，所以这两处的序号单独占一行；节点卡不受影响。
     assert.match(css,/\n\.retrieval-project-slots > \.retrieval-slot > span:first-child > span\[aria-hidden\], \.log-thumb-square \.retrieval-slot > span:first-child > span\[aria-hidden\] \{ display:block; \}/);
-    // 部分成功记录里带取回汇总条的那张缩略图会被压矮，多出的序号行要靠收掉格内间距放下。
-    assert.match(css,/\n\.log-item\.partial:has\(\.retrieval-summary\) \.log-thumb-square \.retrieval-slot \{ gap:0; \}/);
-    // 同一张压矮格里按钮降到 28px，最长状态才离框至少 4px。
-    assert.match(css,/\n\.log-item\.partial:has\(\.retrieval-summary\) \.log-thumb-square \.retrieval-slot button \{ min-height:28px; \}/);
+    // #697：历史面板按最常见的成功卡定高，带取回格的卡缩略图会被压到约 130px：格内不留间距、按钮 28px，
+    // 字节进度行与汇总条里和按钮 title 重复的提示收掉，剩余时间（第一个 small）必须一直可见。
+    assert.match(css,/\.log-thumb-square \.retrieval-slot \{[^}]*gap:0;/);
+    assert.match(css,/\n\.log-thumb-square \.retrieval-slot button \{ min-height:28px;/);
+    assert.match(css,/\n\.log-thumb-square \.retrieval-slot small \+ small \{ display:none; \}/);
+    assert.match(css,/\n\.log-main > \.retrieval-summary > small \{ display:none; \}/);
+    // review 1366：部分成功记录里非首格不重复结果说明，带汇总条的首格收掉时间/输出数/ID 行（内容在 title 里）。
+    assert.match(css,/\n\.retrieval-history-cell:not\(:has\(\.retrieval-summary\)\) \.log-partial-reason { display:none; }/);
+    assert.match(css,/\n\.log-item\.partial:has\(\.retrieval-summary\) \.log-subline { display:none; }/);
+    assert.doesNotMatch(css,/\.log-thumb-square \.retrieval-slot > small \{[^}]*display:none/);
     // 批量节点格子内宽只有 132px，通用类加内边距会让文字多折行、内容更高。
     assert.doesNotMatch(css,/(^|\n)\.retrieval-slot \{[^}]*padding/);
 });

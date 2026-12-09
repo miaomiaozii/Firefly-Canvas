@@ -234,9 +234,9 @@
         const drawerRect = drawer.getBoundingClientRect();
         const minimapRect = minimap.getBoundingClientRect();
         const arrangeRect = arrange.getBoundingClientRect();
-        // 用户 2026-12-08 裁定提示词摘要只留一行（#656），抽屉高度随之收到 min(412px, calc(100dvh - 32px))；100dvh 在无头 Chrome 里就是 innerHeight。
+        // 抽屉高度按最常见的成功卡定为 min(372px, calc(100dvh - 32px))（#697，见 smart-canvas.css 的 --history-rail-expanded）；100dvh 在无头 Chrome 里就是 innerHeight。
         const viewportHeight = window.innerHeight;
-        const defaultHeight = Math.min(412, viewportHeight - 32);
+        const defaultHeight = Math.min(372, viewportHeight - 32);
         assertion('drawer uses the fixed image-first height contract', Math.abs(drawerRect.height - defaultHeight) <= 1, {actual:drawerRect.height, expected:defaultHeight, viewportHeight, shellHeight:shell.clientHeight});
         assertion('drawer stays attached to the bottom rail of the canvas', Math.abs((shellRect.bottom - drawerRect.bottom) - 16) <= 1, {drawerBottom:drawerRect.bottom, shellBottom:shellRect.bottom, gutter:shellRect.bottom - drawerRect.bottom});
         const drawerSideGutter = shell.clientWidth <= 620 ? 12 : 16;

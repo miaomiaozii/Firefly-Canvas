@@ -52,14 +52,19 @@
    面板格内间距 2px：8 张的记录卡要放进默认面板高度。历史格左右 6px：8px 时最长状态差 1px，会折出单字行。 */
 .retrieval-project-slots > .retrieval-slot { min-height:144px; width:100%; padding:8px; gap:2px; }
 .log-thumb-square .retrieval-history-slot { flex:0 0 100%; }
-.log-thumb-square .retrieval-slot { width:100%; height:100%; border-radius:inherit; gap:2px; padding-inline:6px; }
+.log-thumb-square .retrieval-slot { width:100%; height:100%; border-radius:inherit; gap:0; padding-inline:6px; }
 /* #665：行宽收窄后状态会在词中间断开、末行只剩一个字；序号单独占一行，状态整句排下。 */
 .retrieval-project-slots > .retrieval-slot > span:first-child > span[aria-hidden], .log-thumb-square .retrieval-slot > span:first-child > span[aria-hidden] { display:block; }
-/* #665：部分成功记录里带取回汇总条的那张缩略图会被压矮（#659），多出的序号行要靠收掉格内间距放下。 */
-.log-item.partial:has(.retrieval-summary) .log-thumb-square .retrieval-slot { gap:0; }
-/* 缩略图压到 129.5px 时，按钮 32px 会让最长状态贴框（离框要至少 4px）。 */
-.log-item.partial:has(.retrieval-summary) .log-thumb-square .retrieval-slot button { min-height:28px; }
-.log-thumb-square .retrieval-slot button { min-height:32px; padding:3px 5px; }
+/* #697：历史面板高度按最常见的成功卡（318px）定，带取回格的卡内容更多，缩略图被压到约 130px（review 1363）。
+   放得进去的办法按取舍顺序：收掉字节进度行（第二个 small）和汇总条里与按钮 title 重复的提示、格内不留间距、按钮 28px，
+   最长状态离虚线框至少 4px（#665）。剩余时间（第一个 small）一直可见：它决定结果还能不能取回，不能只留在悬停提示里。 */
+.log-thumb-square .retrieval-slot small + small { display:none; }
+.log-main > .retrieval-summary > small { display:none; }
+/* 部分成功记录的每个取回格都单独成卡，文字区约 202px，318px 的卡里缩略图会被压到 103px 以下（review 1366）：
+   非首格不重复「第 N 张：失败·未扣费」（首格那份保留），首格收掉「时间/输出数/ID」行（内容已并进 canvas-media-history.js 给 .log-main 加的 title）。 */
+.retrieval-history-cell:not(:has(.retrieval-summary)) .log-partial-reason { display:none; }
+.log-item.partial:has(.retrieval-summary) .log-subline { display:none; }
+.log-thumb-square .retrieval-slot button { min-height:28px; padding:3px 5px; }
 /* #623: 取回卡片并入 #597 的状态色，失败用 fail 档，等待态回到中性描边；取回中由节点根的 data-state="fetch"（#597 写入）表达，
    失败由槽位里已有的「失败说明」details 表达，都不新增 DOM。
    #637 B: 取回中改回品牌金色（--accent），不再用 --fetch 青绿；按钮与焦点环仍走中性描边。 */
