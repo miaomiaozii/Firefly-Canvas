@@ -56,7 +56,7 @@ def soon_nb3_provider(base_url="https://api.soonstudio.ai/v1", **extra):
     }
 
 
-def _preflight(provider, *, ratio="1:1", tier="1k", dimensions=(1024, 1024), refs=0):
+def _nb3_preflight(provider, *, ratio="1:1", tier="1k", dimensions=(1024, 1024), refs=0):
     width, height = dimensions
     request = ImageGenerationRequest(
         prompt="nb3", size=f"{width}x{height}", width=width, height=height,
@@ -114,14 +114,14 @@ def test_nb3_model_spec_entry():
     ("3:2", "4k", (3520, 2352)),
 ])
 def test_nb3_canvas_preflight_accepts_flash_ratios_and_tiers(ratio, tier, dimensions):
-    route = _preflight(soon_nb3_provider(), ratio=ratio, tier=tier, dimensions=dimensions)
+    route = _nb3_preflight(soon_nb3_provider(), ratio=ratio, tier=tier, dimensions=dimensions)
     assert route.model == NB3
 
 
 def test_nb3_canvas_preflight_caps_references_at_14():
-    assert _preflight(soon_nb3_provider(), refs=14).model == NB3
+    assert _nb3_preflight(soon_nb3_provider(), refs=14).model == NB3
     with pytest.raises(Exception) as caught:
-        _preflight(soon_nb3_provider(), refs=15)
+        _nb3_preflight(soon_nb3_provider(), refs=15)
     assert "reference" in str(caught.value).lower() or "参考图" in str(caught.value)
 
 
