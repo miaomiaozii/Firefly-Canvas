@@ -26,6 +26,9 @@ $script:ready = $false
 $script:wantBrowser = -not $AutoStart
 $script:transition = ''
 $script:deadline = $null
+$script:graceDeadline = $null
+$script:forceOffer = $null
+$script:forcePromptOpen = $false
 $script:timer = $null
 $script:tray = $null
 $script:context = $null
@@ -50,6 +53,8 @@ function Clear-FireflyReadyFile {
 
 function Stop-FireflyDesktopTree {
     $script:ready = $false
+    $script:forceOffer = $null
+    $script:graceDeadline = $null
     Clear-FireflyDesktopControl
     if ($script:server) {
         $script:server.Dispose()
@@ -88,9 +93,14 @@ function Show-FireflyDesktopError([string]$Message) {
 }
 
 function Update-FireflyDesktopMenu {
-    $available = $script:ready -and -not $script:transition -and -not $script:control
+    $idle = -not $script:control -and -not $script:forcePromptOpen
+    $available = $script:ready -and -not $script:transition -and $idle
     if ($restartItem) { $restartItem.Enabled = $available }
     if ($exitItem) { $exitItem.Enabled = $available }
+    if ($forceItem) {
+        $forceItem.Available = [bool]$script:forceOffer
+        $forceItem.Enabled = $forceItem.Available -and $idle
+    }
 }
 
 function New-FireflyDesktopControlClient {
@@ -119,10 +129,9 @@ function Send-FireflyDesktopControl($Request) {
     return ,$script:controlClient.SendAsync($Request)
 }
 
-function New-FireflyDesktopDiscardDialog([string]$Action, [long]$Count, [switch]$Final) {
-    $verb = if ($Action -eq 'exit') { '退出' } else { '重启' }
+function New-FireflyDesktopConfirmationDialog([string]$Title, [string]$Message, [string]$DangerText) {
     $dialog = [Windows.Forms.Form]::new()
-    $dialog.Text = if ($Final) { "确认放弃修改并${verb}" } else { "暂时无法${verb}" }
+    $dialog.Text = $Title
     $dialog.AutoScaleMode = [Windows.Forms.AutoScaleMode]::Font
     $dialog.AutoSize = $true
     $dialog.AutoSizeMode = [Windows.Forms.AutoSizeMode]::GrowAndShrink
@@ -137,11 +146,7 @@ function New-FireflyDesktopDiscardDialog([string]$Action, [long]$Count, [switch]
     $label = [Windows.Forms.Label]::new()
     $label.AutoSize = $true
     $label.MaximumSize = [Drawing.Size]::new(360, 0)
-    $label.Text = if ($Final) {
-        "这 $Count 个项目的最近修改会丢失，将使用上次已保存版本。"
-    } else {
-        "有 $Count 个项目未保存到磁盘。你可以取消，回到画布重试保存。"
-    }
+    $label.Text = $Message
     $buttons = [Windows.Forms.FlowLayoutPanel]::new()
     $buttons.AutoSize = $true
     $buttons.Anchor = [Windows.Forms.AnchorStyles]::Right
@@ -151,7 +156,7 @@ function New-FireflyDesktopDiscardDialog([string]$Action, [long]$Count, [switch]
     $cancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
     $danger = [Windows.Forms.Button]::new()
     $danger.AutoSize = $true
-    $danger.Text = "仍然${verb}"
+    $danger.Text = $DangerText
     $danger.DialogResult = [Windows.Forms.DialogResult]::Yes
     $buttons.Controls.AddRange(@($cancel, $danger))
     $body.Controls.AddRange(@($label, $buttons))
@@ -161,10 +166,33 @@ function New-FireflyDesktopDiscardDialog([string]$Action, [long]$Count, [switch]
     return $dialog
 }
 
+function New-FireflyDesktopDiscardDialog([string]$Action, [long]$Count, [switch]$Final) {
+    $verb = if ($Action -eq 'exit') { '退出' } else { '重启' }
+    $title = if ($Final) { "确认放弃修改并${verb}" } else { "暂时无法${verb}" }
+    $message = if ($Final) {
+        "这 $Count 个项目的最近修改会丢失，将使用上次已保存版本。"
+    } else {
+        "有 $Count 个项目未保存到磁盘。你可以取消，回到画布重试保存。"
+    }
+    New-FireflyDesktopConfirmationDialog $title $message "仍然${verb}"
+}
+
+function New-FireflyDesktopForceDialog([string]$Reason) {
+    New-FireflyDesktopConfirmationDialog '确认强制结束服务' "$Reason`n`n强制结束服务后，未保存的修改会丢失。" '强制结束'
+}
+
 function Show-FireflyDesktopDiscardDialog([string]$Action, [long]$Count, [switch]$Final) {
     if ($NoPopup) { return $false }
-    $dialog = New-FireflyDesktopDiscardDialog $Action $Count -Final:$Final
-    $script:controlDialog = $dialog
+    Show-FireflyDesktopConfirmationDialog (New-FireflyDesktopDiscardDialog $Action $Count -Final:$Final)
+}
+
+function Show-FireflyDesktopForceDialog([string]$Reason) {
+    if ($NoPopup) { return $false }
+    Show-FireflyDesktopConfirmationDialog (New-FireflyDesktopForceDialog $Reason)
+}
+
+function Show-FireflyDesktopConfirmationDialog($Dialog) {
+    $script:controlDialog = $Dialog
     try { return $dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::Yes }
     finally {
         $script:controlDialog = $null
@@ -198,18 +226,59 @@ function Complete-FireflyDesktopControl([string]$Message) {
     finally { if ($script:control -eq $control) { Clear-FireflyDesktopControl } }
 }
 
-function Start-FireflyDesktopControlRequest($Control, [string]$DiscardToken) {
-    try {
-        $Control.Request = New-FireflyDesktopControlRequest $Control.Action $Control.Owner.ControlToken $DiscardToken
-        $Control.Task = Send-FireflyDesktopControl $Control.Request
-    } catch {
-        Complete-FireflyDesktopControl '无法确认服务是否已受理请求。托盘不会强制停止服务。'
+function Request-FireflyDesktopForce {
+    $offer = $script:forceOffer
+    if (-not $offer -or $script:control -or $script:forcePromptOpen -or
+            -not [object]::ReferenceEquals($offer.Owner, $script:server) -or $offer.Owner.HasExited) { return }
+    $script:forcePromptOpen = $true
+    Update-FireflyDesktopMenu
+    $approved = $false
+    try { $approved = Show-FireflyDesktopForceDialog $offer.Reason }
+    catch { Show-FireflyDesktopNotice '无法显示强制结束确认窗口，未强制结束服务。' }
+    finally {
+        $script:forcePromptOpen = $false
+        Update-FireflyDesktopMenu
     }
+    # WinForms pumps tray ticks in the modal loop; approval never transfers to a different owner or state.
+    if (-not $approved -or $script:forceOffer -ne $offer -or
+            -not [object]::ReferenceEquals($offer.Owner, $script:server) -or $offer.Owner.HasExited) { return }
+    if ((-not $script:transition -and ((Test-Path -LiteralPath $script:restartPath -PathType Leaf) -or
+            (Test-Path -LiteralPath $script:exitPath -PathType Leaf))) -or
+            (-not $script:ready -and (Test-Path -LiteralPath $script:readyPath -PathType Leaf))) { return }
+    # Disposal closes only this instance's private Job; a forced stop never authorizes a clean restart.
+    $script:timer.Stop()
+    if ($script:tray) { $script:tray.Visible = $false }
+    Stop-FireflyDesktopTree
+    $script:context.ExitThread()
+}
+
+function Offer-FireflyDesktopForce($Owner, [string]$Reason) {
+    if (-not $Owner -or -not [object]::ReferenceEquals($Owner, $script:server) -or $Owner.HasExited) { return }
+    $script:forceOffer = [pscustomobject]@{ Owner = $Owner; Reason = $Reason }
+    if ($script:tray) { $script:tray.Visible = $true }
+    Update-FireflyDesktopMenu
+    Request-FireflyDesktopForce
+}
+
+function Complete-FireflyDesktopUnresponsiveControl($Control, [string]$Reason) {
+    Clear-FireflyDesktopControl
+    Offer-FireflyDesktopForce $Control.Owner $Reason
+}
+
+function Start-FireflyDesktopControlRequest($Control, [string]$DiscardToken) {
+    try { $Control.Request = New-FireflyDesktopControlRequest $Control.Action $Control.Owner.ControlToken $DiscardToken }
+    catch {
+        Complete-FireflyDesktopControl '无法确认服务是否已受理请求。托盘不会强制停止服务。'
+        return
+    }
+    try { $Control.Task = Send-FireflyDesktopControl $Control.Request }
+    catch { Complete-FireflyDesktopUnresponsiveControl $Control '无法连接服务，无法确认是否已受理请求。' }
 }
 
 function Request-FireflyDesktopAction([ValidateSet('exit', 'restart')][string]$Action) {
-    if (-not $script:ready -or $script:transition -or $script:control -or
+    if (-not $script:ready -or $script:transition -or $script:control -or $script:forcePromptOpen -or
             -not $script:server -or $script:server.HasExited) { return }
+    $script:forceOffer = $null
     $script:control = [pscustomobject]@{ Action = $Action; Owner = $script:server; Request = $null; Task = $null; AckDeadline = $null }
     Update-FireflyDesktopMenu
     Start-FireflyDesktopControlRequest $script:control
@@ -219,15 +288,14 @@ function Update-FireflyDesktopControl {
     $control = $script:control
     if (-not $control) { return }
     if ($control.AckDeadline -and [DateTime]::UtcNow -ge $control.AckDeadline) {
-        $control.AckDeadline = $null
-        Complete-FireflyDesktopControl '未收到服务关闭标记，无法确认服务会停止。托盘不会强制停止服务。'
+        Complete-FireflyDesktopUnresponsiveControl $control '未收到服务关闭标记，无法确认服务会停止。'
         return
     }
     if (-not $control.Task -or -not $control.Task.IsCompleted) { return }
     $task = $control.Task
     $control.Task = $null
     $message = '无法确认服务是否已受理请求。托盘不会强制停止服务。'
-    $response = $detail = $null
+    $response = $detail = $unresponsive = $null
     try {
         $response = $task.GetAwaiter().GetResult()
         switch ([int]$response.StatusCode) {
@@ -239,11 +307,16 @@ function Update-FireflyDesktopControl {
             { $_ -ge 400 -and $_ -lt 500 } { $message = '服务未同意此请求。托盘不会强制停止服务。' }
         }
     } catch {
-        if ($task.IsCanceled) { $message = '检查保存状态的请求超时，无法确认服务是否已受理。托盘不会强制停止服务。' }
+        if ($task.IsCanceled) { $unresponsive = '检查保存状态的请求超时，无法确认服务是否已受理。' }
+        elseif ($task.IsFaulted) { $unresponsive = '未收到服务响应，无法确认服务是否已受理请求。' }
     } finally {
         if ($response) { $response.Dispose() }
         $control.Request.Dispose()
         $control.Request = $null
+    }
+    if ($unresponsive) {
+        Complete-FireflyDesktopUnresponsiveControl $control $unresponsive
+        return
     }
     if ($detail -isnot [pscustomobject] -or $detail.code -isnot [string] -or $detail.code -cne 'UNSAVED_PROJECTS' -or
             ($detail.count -isnot [int] -and $detail.count -isnot [long]) -or $detail.count -le 0 -or
@@ -252,7 +325,7 @@ function Update-FireflyDesktopControl {
         return
     }
     try {
-        # 用户 2026-12-09 裁定：每次放弃都需两次确认；新的冲突回执不能沿用旧授权。
+        # #650：每次放弃都需两次确认；新的冲突回执不能沿用旧授权。
         $approved = (Show-FireflyDesktopDiscardDialog $control.Action $detail.count) -and $script:control -eq $control -and
             (Show-FireflyDesktopDiscardDialog $control.Action $detail.count -Final)
     } catch {
@@ -271,7 +344,9 @@ function Request-FireflyTransition([string]$Action) {
     $script:transition = $Action
     # Only the owned server's marker authorizes EOF, even when its HTTP response was lost.
     $script:deadline = $null
+    $script:forceOffer = $null
     $script:server.RequestStop()
+    $script:graceDeadline = [DateTime]::UtcNow.AddSeconds(30)
     Clear-FireflyDesktopControl
     if ($Action -eq 'exit' -and $script:tray) { $script:tray.Visible = $false }
 }
@@ -283,7 +358,13 @@ function Update-FireflyDesktop {
         elseif (Test-Path -LiteralPath $script:exitPath -PathType Leaf) { Request-FireflyTransition 'exit' }
     }
     if ($script:transition) {
-        if (-not $script:server.HasExited) { return }
+        if (-not $script:server.HasExited) {
+            if ($script:graceDeadline -and [DateTime]::UtcNow -ge $script:graceDeadline) {
+                $script:graceDeadline = $null
+                Offer-FireflyDesktopForce $script:server '等待服务正常停止超时。'
+            }
+            return
+        }
         if ($script:transition -eq 'restart' -and
                 (Get-Content -LiteralPath $script:restartPath -Raw -Encoding ASCII -ErrorAction SilentlyContinue) -cne 'clean') {
             throw '服务未正常完成关闭，已取消自动重启。'
@@ -301,10 +382,12 @@ function Update-FireflyDesktop {
     if (-not $script:ready) {
         if (Test-Path -LiteralPath $script:readyPath -PathType Leaf) {
             $script:ready = $true
+            $script:forceOffer = $null
             Clear-FireflyReadyFile
-            Update-FireflyDesktopMenu
-        } elseif ([DateTime]::UtcNow -ge $script:deadline) {
-            throw "等待服务就绪超时（端口 $Port）。"
+            Clear-FireflyDesktopControl
+        } elseif ($script:deadline -and [DateTime]::UtcNow -ge $script:deadline) {
+            $script:deadline = $null
+            Offer-FireflyDesktopForce $script:server '等待服务就绪超时。'
         }
     }
     Update-FireflyDesktopControl
@@ -344,9 +427,11 @@ try {
     $restartItem = $menu.Items.Add('重启服务')
     $autoItem = $menu.Items.Add('开机自启')
     $exitItem = $menu.Items.Add('退出')
+    $forceItem = $menu.Items.Add('强制结束（未保存的修改会丢失）')
     $openItem.add_Click({ $script:wantBrowser = $true })
     $restartItem.add_Click({ Request-FireflyDesktopAction 'restart' })
     $exitItem.add_Click({ Request-FireflyDesktopAction 'exit' })
+    $forceItem.add_Click({ Request-FireflyDesktopForce })
     $autoItem.Enabled = [bool]$startupFolder
     if ($autoItem.Enabled) {
         $autoItem.Checked = Test-FireflyAutoStart -RepoRoot $root -Folder $startupFolder
