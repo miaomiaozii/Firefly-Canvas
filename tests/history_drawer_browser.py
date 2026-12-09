@@ -113,6 +113,13 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
         "image/png",
         {"type": "online_generation", "name": "downstream.png"},
     )
+    partial_media = store.import_media(
+        first_project["id"],
+        image_bytes("PARTIAL", (150, 110, 50)),
+        "partial.png",
+        "image/png",
+        {"type": "online_generation", "name": "partial.png"},
+    )
     other_media = store.import_media(
         other_project["id"],
         image_bytes("OTHER", (101, 63, 139)),
@@ -185,6 +192,26 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
             "outputs": [{"asset_id": imported_media["asset_id"], "kind": "image", "name": "imported.png"}],
             "result_node_id": "imported-node",
         },
+        # #697：内容比普通成功卡多的一类卡（带每张失败说明的部分成功）。抽屉的等高、填满断言靠它和失败卡守住按钮行不被裁。
+        {
+            "id": "history-partial",
+            "type": "online-image",
+            "status": "partial_failed",
+            "prompt": "部分成功历史提示词",
+            "createdAt": 3500000,
+            "actual_provider_id": "history-provider",
+            "actual_provider_name": "comfly",
+            "actual_model": "gemini-3.1-flash-image-preview",
+            "runMs": 104319,
+            "params": {"provider_id": "history-provider", "model": "offline-browser-model", "size": "1024x1024", "resolution": "4k"},
+            "outputs": [{"output_id": "partial-output", "asset_id": partial_media["asset_id"], "kind": "image", "name": "partial.png"}],
+            "result_node_id": "partial-node",
+            "candidate_outcomes": [
+                {"candidate_index": 0, "status": "succeeded", "possible_charge": False, "output_ids": ["partial-output"]},
+                {"candidate_index": 1, "status": "failed", "possible_charge": False, "reason": "上游超时，已确认未扣费，请稍后重试", "output_ids": []},
+                {"candidate_index": 2, "status": "not_sent", "possible_charge": False, "reason": "请求从未发出", "output_ids": []},
+            ],
+        },
     ]
     history_records.extend(
         {
@@ -196,11 +223,11 @@ def seed_store(store: ProjectStore) -> dict[str, str]:
             "error": "测试失败记录：模型不支持当前生成参数" if index == 0 else "",
             "outputs": [],
         }
-        for index in range(4996)
+        for index in range(4995)
     )
     # The project store returns append order (oldest to newest).
-    featured = history_records[:4]
-    history_records = [*history_records[4:], *featured[1:], featured[0]]
+    featured = history_records[:5]
+    history_records = [*history_records[5:], *featured[1:], featured[0]]
     store.apply_mutations(
         first_project["id"],
         [

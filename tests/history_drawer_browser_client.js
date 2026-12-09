@@ -243,6 +243,40 @@
         assertion('drawer spans the bottom rail with symmetric safe gutters', Math.abs(drawerRect.left - drawerSideGutter) <= 1 && Math.abs((shellRect.right - drawerRect.right) - drawerSideGutter) <= 1, {left:drawerRect.left, rightGap:shellRect.right - drawerRect.right, expected:drawerSideGutter});
         assertion('top-right minimap stays above the history drawer', minimapRect.bottom + 8 <= drawerRect.top, {minimapBottom:minimapRect.bottom, drawerTop:drawerRect.top});
         assertion('top-right arrange control stays above the history drawer', arrangeRect.bottom + 8 <= drawerRect.top, {arrangeBottom:arrangeRect.bottom, drawerTop:drawerRect.top});
+        // #697：卡片填满列表——同一行等高，上、下、左留白一致，列表不竖向滚动；内容多的卡（失败、部分成功）不裁按钮行。
+        // 全部取相对量，不依赖字体的绝对字高。
+        const fitRect = element => element.getBoundingClientRect();
+        const fitCards = [...historyRail.querySelectorAll('.log-item')];
+        const fitBox = fitRect(historyRail);
+        const fitStyle = getComputedStyle(historyRail);
+        const fitHeights = fitCards.map(card => fitRect(card).height);
+        const fitContent = historyRail.clientHeight - parseFloat(fitStyle.paddingTop) - parseFloat(fitStyle.paddingBottom);
+        const fitGap = {
+            top: fitRect(fitCards[0]).top - fitBox.top,
+            left: fitRect(fitCards[0]).left - fitBox.left,
+            bottom: fitBox.bottom - Math.max(...fitCards.map(card => fitRect(card).bottom))
+        };
+        const fitRows = fitCards.map(card => {
+            const box = fitRect(card);
+            const main = card.querySelector('.log-main');
+            const bar = card.querySelector('.log-buttons');
+            const barBox = bar && fitRect(bar);
+            const clipped = [];
+            if(card.scrollHeight - card.clientHeight > 1) clipped.push('card');
+            if(main && main.scrollHeight - main.clientHeight > 1) clipped.push('main');
+            if(main && barBox) for(const child of main.children){
+                if(child !== bar && fitRect(child).bottom > barBox.top + 0.5) clipped.push(child.className || child.tagName);
+            }
+            const inside = Boolean(bar) && [...bar.querySelectorAll('button')].every(button => fitRect(button).top >= box.top - 0.5 && fitRect(button).bottom <= box.bottom + 0.5);
+            return {id:card.dataset.canvasHistoryId, height:box.height, clipped, inside, barGap:barBox ? box.bottom - barBox.bottom : null, thumb:card.querySelector('.log-thumb-square')?.getBoundingClientRect().height};
+        });
+        const fitBarGaps = fitRows.map(row => row.barGap).filter(gap => gap !== null);
+        assertion('history fixture renders ordinary, partial-success and failed cards side by side', Boolean(historyCard('history-first')) && historyCard('history-partial')?.classList.contains('partial') && Boolean(historyCard('history-partial')?.querySelector('.log-partial-reason')) && Boolean(document.querySelector('.log-item.failed')) && fitCards.length >= 6, {cards:fitCards.length, partial:historyCard('history-partial')?.className, reason:Boolean(historyCard('history-partial')?.querySelector('.log-partial-reason')), failed:Boolean(document.querySelector('.log-item.failed')), thumbs:Object.fromEntries(fitRows.slice(0, 6).map(row => [row.id, row.thumb]))});
+        assertion('history cards in one row share the same height', Math.max(...fitHeights) - Math.min(...fitHeights) <= 0.5, {min:Math.min(...fitHeights), max:Math.max(...fitHeights), first:fitRows.slice(0, 6).map(row => [row.id, row.height])});
+        assertion('history cards fill the list height instead of hugging their content', Math.abs(Math.max(...fitHeights) - fitContent) <= 1, {card:Math.max(...fitHeights), content:fitContent});
+        assertion('history list keeps equal gaps above, below and left of the cards', Math.abs(fitGap.bottom - fitGap.left) <= 1 && Math.abs(fitGap.top - fitGap.left) <= 1, fitGap);
+        assertion('history list does not scroll vertically', historyRail.scrollHeight - historyRail.clientHeight <= 1, {scrollHeight:historyRail.scrollHeight, clientHeight:historyRail.clientHeight});
+        assertion('history cards keep their content and button rows unclipped and aligned at the bottom', fitRows.every(row => row.inside && !row.clipped.length) && Math.max(...fitBarGaps) - Math.min(...fitBarGaps) <= 0.5, {barGaps:[Math.min(...fitBarGaps), Math.max(...fitBarGaps)], bad:fitRows.filter(row => !row.inside || row.clipped.length).slice(0, 6).map(row => [row.id, row.inside, row.clipped.join('+')])});
 
         const collapse = document.getElementById('smartHistoryCollapse');
         collapse.click();
