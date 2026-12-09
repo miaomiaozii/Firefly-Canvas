@@ -65,7 +65,7 @@ Priority records both severity and frequency. S0 and S1 never become releasable 
 - Real-provider certification is manual and explicitly authorized; it is never part of routine regression and must not be inferred from a fake-provider pass.
 - Test processes deny non-localhost network and real-provider access by default; exceptions require explicit authorization. S0 and S1 findings block regardless of frequency.
 - The user accepts the initial visual baseline. Intentional visual changes update it with an explicit reason; failures never overwrite the accepted baseline silently.
-- Windows stable Chrome is the primary browser gate. Stable Edge runs in the release compatibility gate. Both use fixed DPR, fonts, light theme, and the five supported desktop window sizes; Firefox, Safari, phone, and touch are out of scope.
+- Windows stable Chrome is the primary browser gate. It uses fixed DPR, fonts, light theme, and the five supported desktop window sizes; Firefox, Safari, phone, and touch are out of scope.
 - A retry may collect evidence but cannot erase the first failure or turn a failing run into a pass. Any flaky release-critical journey blocks until its cause is removed or a deterministic replacement covers the behavior; unlimited green-seeking retries are forbidden.
 - The quality gate enforces the retry rule strictly with zero evidence retries (`allowed_evidence_retries = 0`, `first_failure_preserved = true`): any retry evidence fails its owning step and never converts a failure into success, so gate evidence must be a clean single-pass run. A retry may still collect diagnostic evidence outside the gate.
 
