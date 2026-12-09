@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""#277 便携版硬验证器：对 zip 全新解压 → 自带解释器启动 → 探测 → 真实生成出图。
+"""#277 便携版硬验证器：对 zip 全新解压 → 用随包的 启动Firefly.bat 启动 → 探测。
 
-用法: python tools/verify_portable.py <zip路径> [--keep]
+用法: python tools/verify_portable.py <zip路径> [--keep] [--real-generation]
+--real-generation 会用开发机的 MOSS 密钥真出一张图（扣费），默认不跑。
 退出码 0 = 全链通过；打印逐项 PASS/FAIL。
 """
 from __future__ import annotations
@@ -20,7 +21,6 @@ import uuid
 import zipfile
 from pathlib import Path
 
-PORT = 3101
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -41,6 +41,33 @@ def _offline_port() -> int:
                 continue
             return port
     raise OSError('3100–3199 无可用端口')
+
+
+def _launcher_env(port: int) -> dict[str, str]:
+    # 同事机器上没有开发机的 FIREFLY_* / PYTHON* 变量，带进来就测不到双击时的真实情况。
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('FIREFLY_', 'PYTHON'))}
+    env.update(FIREFLY_PORT=str(port), FIREFLY_LAUNCHER_NO_BROWSER='1')
+    return env
+
+
+def _launcher_command(bat: Path) -> str:
+    # 资源管理器双击 .bat 就是 cmd /c ""路径" "；外层引号保住带空格、括号、中文的路径。
+    return f'cmd.exe /c ""{bat}" "'
+
+
+def _run_launcher_once(bat: Path, port: int) -> subprocess.CompletedProcess:
+    return subprocess.run(_launcher_command(bat), cwd=str(bat.parent), env=_launcher_env(port),
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    # 启动器是 cmd，Python 是它的子进程；terminate 只杀 cmd，服务会留在后台占着端口。
+    if proc.poll() is None:
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _offline_env(work: Path) -> dict[str, str]:
@@ -160,6 +187,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('zip_path', nargs='?')
     ap.add_argument('--keep', action='store_true')
+    ap.add_argument('--real-generation', action='store_true',
+                    help='用开发机 API/.env 里的 MOSS 密钥真出一张图（扣费）')
     ap.add_argument('--offline-install', action='store_true',
                     help='#362 离线安装演练（不验 zip）：干净 venv + --no-index 装锁文件 + 服务起来')
     ap.add_argument('--wheel-dir', default=str(REPO / 'packages'),
@@ -172,7 +201,8 @@ def main() -> None:
         raise SystemExit('需要 zip 路径，或用 --offline-install 跑离线安装演练')
     zip_path = Path(args.zip_path).resolve()
 
-    work = Path(tempfile.mkdtemp(prefix='ff-portable-verify-'))
+    # 同事常把包解压到带空格、中文、「(1)」的目录，启动器要在这种路径下也能起来。
+    work = Path(tempfile.mkdtemp(prefix='ff 便携 (1) verify-'))
     with zipfile.ZipFile(zip_path) as z:
         z.extractall(work)
     tops = [p for p in work.iterdir() if p.is_dir()]
@@ -213,36 +243,37 @@ def main() -> None:
                     leaks.append(name + ' (KEY)')
         log('无密钥/个人数据泄漏', not leaks, f'leaks={leaks}')
 
-    # 启动（bat 逻辑的直译：解释器直跑 main.py，环境等价）
+    # 必须经随包的 启动Firefly.bat 启动：直跑 main.py 时启动器本身坏了也全绿（#677）。
     app_dir = root / 'app'
-    env = dict(os.environ)
-    env.update({
-        # 启动器 set 的同一个变量；这里直跑 main.py，必须照抄，否则服务会退回仓库里的扩展目录。
-        'FIREFLY_CHAT_DOCK_EXTENSION_DIR': str(root / 'env' / 'chat-dock'),
-        'FIREFLY_PORT': str(PORT),
-        'FIREFLY_PROJECTS_ROOT': str(root / 'projects'),
-        'PATH': str(root / 'env') + os.pathsep + env.get('PATH', ''),
-    })
-    (root / 'projects').mkdir(exist_ok=True)
-    # 模拟用户配密钥：从开发机 API/.env 把 MOSS key 注入实例的 API/.env（仅验证用，zip 本身不含密钥）
-    dev_env = Path('D:/Firefly-Canvas/API/.env')
+    bat = root / '启动Firefly.bat'
+    raw = bat.read_bytes()
+    log('启动器是 ASCII + CRLF', raw.isascii() and b'\n' not in raw.replace(b'\r\n', b''), f'{len(raw)}B')
+    messages = sorted(p.name for p in (root / 'env' / 'launcher').glob('*.txt'))
+    log('启动器中文提示随包', messages == ['already-running.txt', 'port-busy.txt', 'starting.txt', 'stopped.txt'],
+        str(messages))
     moss_key = ''
-    if dev_env.exists():
-        for line in dev_env.read_text(encoding='utf-8', errors='ignore').splitlines():
-            if line.startswith('API_PROVIDER_MOSS_KEY=') and len(line.split('=', 1)[1].strip()) > 10:
-                moss_key = line.split('=', 1)[1].strip()
-    (app_dir / 'API').mkdir(exist_ok=True)
-    (app_dir / 'API' / '.env').write_text(f'API_PROVIDER_MOSS_KEY={moss_key}\n', encoding='utf-8')
-    proc = subprocess.Popen([str(env_py), '-X', 'utf8', 'main.py'], cwd=str(app_dir), env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if args.real_generation:
+        # 模拟用户配密钥：从开发机 API/.env 把 MOSS key 注入实例的 API/.env（仅验证用，zip 本身不含密钥）
+        dev_env = Path('D:/Firefly-Canvas/API/.env')
+        if dev_env.exists():
+            for line in dev_env.read_text(encoding='utf-8', errors='ignore').splitlines():
+                if line.startswith('API_PROVIDER_MOSS_KEY=') and len(line.split('=', 1)[1].strip()) > 10:
+                    moss_key = line.split('=', 1)[1].strip()
+        (app_dir / 'API').mkdir(exist_ok=True)
+        (app_dir / 'API' / '.env').write_text(f'API_PROVIDER_MOSS_KEY={moss_key}\n', encoding='utf-8')
+    port = _offline_port()
+    launcher_log = work / 'launcher.log'
+    with open(launcher_log, 'wb') as launcher_out:
+        proc = subprocess.Popen(_launcher_command(bat), cwd=str(root), env=_launcher_env(port),
+                                stdin=subprocess.DEVNULL, stdout=launcher_out, stderr=subprocess.STDOUT)
     try:
-        base = f'http://127.0.0.1:{PORT}'
-        deadline = time.time() + 120
+        base = f'http://127.0.0.1:{port}'
+        deadline = time.time() + 180
         index = None
         while time.time() < deadline:
             if proc.poll() is not None:
-                out = proc.stdout.read()
-                log('服务启动', False, out[-1500:])
+                out = launcher_log.read_bytes().decode('utf-8', errors='replace')
+                log('服务启动', False, f'启动器退出 rc={proc.returncode}: {out[-1500:]}')
             try:
                 with urllib.request.urlopen(base + '/', timeout=3) as r:
                     if r.status == 200:
@@ -250,7 +281,9 @@ def main() -> None:
                         break
             except Exception:
                 time.sleep(2)
-        log('服务启动并响应', index is not None)
+        log('双击启动器后服务响应', index is not None, f'port={port}')
+        if not args.real_generation:
+            log('启动器从 .env.example 生成了 app/API/.env', (app_dir / 'API' / '.env').is_file())
         def _fetch(path):
             req = urllib.request.Request(base + path, method='GET',
                                          headers={'Origin': base, 'Referer': base + '/'})
@@ -287,7 +320,7 @@ def main() -> None:
         log('健康端点应答', st_h == 200, f'health={st_h}')
 
         # 真实生成（MOSS 出图，端到端验证可用）
-        if moss_key:
+        if args.real_generation and moss_key:
             gen = post('/api/online-image', {'prompt': '一只戴宇航员头盔的猫', 'provider_id': 'moss',
                                              'model': 'moss-image-sft-1.0', 'size': '1024x1024'})
             items = gen.get('image_items') or []
@@ -302,8 +335,10 @@ def main() -> None:
                 ok = st_img == 200 and exists
                 detail = f'url={url} http={st_img} bytes={f.stat().st_size if exists else 0}'
             log('真实生成出图（MOSS 端到端）', ok, detail or json.dumps(gen, ensure_ascii=False)[:160])
+        elif args.real_generation:
+            log('真实生成出图（MOSS 端到端）', False, '开发机 API/.env 里没有 MOSS 密钥')
         else:
-            print('SKIP  真实生成（开发机无 MOSS 私钥）')
+            print('SKIP  真实生成（扣费，需要 --real-generation）')
 
         log('ffmpeg 随包', (root / 'env' / 'ffmpeg.exe').exists(), '')
 
@@ -322,12 +357,18 @@ def main() -> None:
         dock_info = json.loads(dock_body) if st_dock == 200 else {'http': st_dock}
         log('服务端读到随包扩展', dock_info.get('available') is True and dock_info.get('version') == repo_version
             and Path(dock_info.get('directory') or '.').resolve() == dock.resolve(), json.dumps(dock_info, ensure_ascii=False))
+
+        again = _run_launcher_once(bat, port)
+        log('服务已在运行时再双击：直接退出，不再起第二个服务', again.returncode == 0 and proc.poll() is None,
+            f'rc={again.returncode}')
+        busy_port = _offline_port()
+        with socket.socket() as holder:
+            holder.bind(('127.0.0.1', busy_port))
+            holder.listen()
+            busy = _run_launcher_once(bat, busy_port)
+        log('端口被别的程序占用：提示后退出', busy.returncode == 2, f'rc={busy.returncode} port={busy_port}')
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _kill_tree(proc)
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
     print('ALL PASS', flush=True)

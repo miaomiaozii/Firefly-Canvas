@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """#277 便携打包：Firefly-Canvas 自含运行时发布版构建器。
 
-用法: python tools/build_portable.py [--out D:/ff-builds]
+用法: python tools/build_portable.py [--out D:/ff-builds] [--version <名字>]
 产物: Firefly-Canvas-Portable-<version>.zip（不入库）
-结构: app/(代码+种子数据) + FireflyEnv/(embeddable Python3.12 + site-packages + ffmpeg) + 启动Firefly.bat
+结构: app/(代码+种子数据) + env/(embeddable Python3.12 + site-packages + ffmpeg + chat-dock + launcher/提示文字) + 启动Firefly.bat
 """
 from __future__ import annotations
 
@@ -173,35 +173,127 @@ def stage_app(stage: Path) -> None:
     log(f'app 就位：{len(list(app.rglob("*")))} 文件')
 
 
-LAUNCHER = """@echo off
+# 启动器只能是 ASCII：cmd 在 chcp 65001 下读到含多字节 UTF-8 的行后会算错下一行的位置，
+# 把半行当命令执行（run.bat 注释里记过）。中文提示放在 env\launcher\*.txt，由 type 输出。
+# 服务在本窗口前台运行，报错留在窗口里，关窗口就停服务；端口能连上才开浏览器。
+# 后台起服务 + 固定等几秒的写法，在同事机器上会先开出一个打不开的页面（#677）。
+# 不加 -ExecutionPolicy：-Command 不受执行策略限制，加了反而容易被杀毒软件当可疑命令。
+# 不用 ( ) 代码块：解压目录名常带括号（如「Firefly (1)」），%~dp0 展开进块里会打断解析。
+LAUNCHER = r"""@echo off
+setlocal EnableExtensions
 chcp 65001 >nul
-rem Firefly-Canvas 便携版启动器（自带运行时，无需安装任何东西）
-cd /d "%~dp0app"
+set "FF_PY=%~dp0env\python.exe"
+set "FF_MSG=%~dp0env\launcher"
+if not defined FIREFLY_PORT set "FIREFLY_PORT=3000"
+set "FF_URL=http://127.0.0.1:%FIREFLY_PORT%/"
+if not exist "%FF_PY%" goto :not_extracted
+cd /d "%~dp0app" || goto :not_extracted
 set "PATH=%~dp0env;%PATH%"
 set "FIREFLY_PROJECTS_ROOT=%~dp0projects"
-set "FIREFLY_CHAT_DOCK_EXTENSION_DIR=%~dp0env\\chat-dock"
+set "FIREFLY_CHAT_DOCK_EXTENSION_DIR=%~dp0env\chat-dock"
 if not exist "%~dp0projects" mkdir "%~dp0projects"
-if not exist ".\\API\\.env" if exist ".\\API\\.env.example" copy ".\\API\\.env.example" ".\\API\\.env" >nul
-start "" /b "" "%~dp0env\\python.exe" -X utf8 main.py
-timeout /t 2 /nobreak >nul
-start "" http://127.0.0.1:3000/
-echo Firefly-Canvas 便携版已启动：http://127.0.0.1:3000/  （关闭本窗口即停止）
+if not exist ".\API\.env" if exist ".\API\.env.example" copy ".\API\.env.example" ".\API\.env" >nul
+rem Port probe: 0 = Firefly already answers, 1 = port free, 2 = another program holds it.
+rem 3 and above (e.g. 9009, PowerShell unavailable) just tries to start.
+powershell -NoProfile -Command "$p=[int]$env:FIREFLY_PORT; try{$c=New-Object Net.Sockets.TcpClient('127.0.0.1',$p);$c.Close()}catch{exit 1}; try{$r=Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 ('http://127.0.0.1:'+$p+'/api/healthz'); if($r.StatusCode -eq 200){exit 0}}catch{}; exit 2" >nul 2>&1
+if errorlevel 3 goto :start
+if errorlevel 2 goto :port_busy
+if errorlevel 1 goto :start
+goto :already_running
+
+:start
+type "%FF_MSG%\starting.txt"
+echo     %FF_URL%
+echo.
+if not defined FIREFLY_LAUNCHER_NO_BROWSER start "" /min powershell -NoProfile -Command "$p=[int]$env:FIREFLY_PORT; for($i=0;$i -lt 180;$i++){try{$c=New-Object Net.Sockets.TcpClient('127.0.0.1',$p);$c.Close();Start-Process $env:FF_URL;break}catch{Start-Sleep 1}}"
+"%FF_PY%" -X utf8 main.py
+set "FF_EXIT=%ERRORLEVEL%"
+echo.
+type "%FF_MSG%\stopped.txt"
+pause >nul
+exit /b %FF_EXIT%
+
+:already_running
+type "%FF_MSG%\already-running.txt"
+echo     %FF_URL%
+if not defined FIREFLY_LAUNCHER_NO_BROWSER start "" "%FF_URL%"
+ping -n 6 127.0.0.1 >nul
+exit /b 0
+
+:port_busy
+echo.
+echo     127.0.0.1:%FIREFLY_PORT%
+type "%FF_MSG%\port-busy.txt"
+pause >nul
+exit /b 2
+
+:not_extracted
+echo.
+echo [Firefly-Canvas] env\python.exe was not found next to this file.
+echo Extract the whole zip first (right-click the zip, Extract All),
+echo then double-click the launcher inside the extracted folder.
+echo.
 pause
+exit /b 1
 """
+
+LAUNCHER_MESSAGES = {
+    'starting.txt': '正在启动 Firefly-Canvas……\n'
+                    '使用期间请不要关闭这个窗口，关闭窗口就会停止服务。\n'
+                    '服务就绪后会自动打开浏览器；如果没有自动打开，请在浏览器里访问：\n',
+    'stopped.txt': 'Firefly-Canvas 服务已停止。\n'
+                   '如果上面有报错（例如 Traceback、ERROR），请把这个窗口截图发给维护者。\n'
+                   '按任意键关闭本窗口。\n',
+    'already-running.txt': 'Firefly-Canvas 已经在运行，已为你打开浏览器，这个窗口几秒后自动关闭。地址：\n',
+    'port-busy.txt': '上面这个端口被其他程序占用，Firefly-Canvas 无法启动。\n'
+                     '办法一：关掉占用这个端口的程序，再双击 启动Firefly.bat。\n'
+                     '办法二：用记事本打开 启动Firefly.bat，把 FIREFLY_PORT=3000 里的 3000 改成别的数字'
+                     '（例如 3010），保存后再双击。\n'
+                     '按任意键关闭本窗口。\n',
+}
+
+USAGE = (
+    'Firefly-Canvas 便携版\n\n'
+    '1. 先把整个压缩包解压（右键压缩包 → 全部解压缩），再双击解压出来的文件夹里的「启动Firefly.bat」。'
+    '不要在压缩包里直接双击。\n'
+    '   建议解压到桌面或 D:\\ 这类短路径；不要直接解压在微信、QQ 的接收文件夹里，路径太长会解压失败。\n'
+    '2. 双击后会出现一个黑色窗口，服务就绪后浏览器会自动打开 http://127.0.0.1:3000/ 。'
+    '使用期间不要关闭黑色窗口，关闭它就会停止服务。\n'
+    '   如果 Windows 弹出安全警告，选「运行」；如果提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。\n'
+    '3. 服务商密钥：首次启动后会生成 app\\API\\.env，用记事本打开，在对应的等号后面填入密钥，'
+    '保存后关闭黑色窗口，再双击启动。\n'
+    '4. 整个文件夹可以任意拷贝或改名，画布和数据都在文件夹内部。\n'
+    '5. 对话扩展在 env\\chat-dock：按「全局设置 → 对话扩展」里的步骤加载到 Chrome 或 Edge。'
+    '浏览器记住的是文件夹路径，移动或改名本文件夹后需要重新加载扩展。\n'
+)
+
+
+def write_launcher(final: Path) -> None:
+    # encode('ascii') 让含中文的启动器在构建时就失败，不等到同事机器上才乱码。
+    (final / '启动Firefly.bat').write_bytes(LAUNCHER.replace('\n', '\r\n').encode('ascii'))
+    messages = final / 'env' / 'launcher'
+    messages.mkdir(parents=True, exist_ok=True)
+    for name, text in LAUNCHER_MESSAGES.items():
+        # 不带 BOM：type 会把 BOM 原样输出到控制台。
+        (messages / name).write_bytes(text.replace('\n', '\r\n').encode('utf-8'))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default='D:/ff-builds')
     ap.add_argument('--skip-deps', action='store_true', help='复用已有 site-packages（调试用）')
+    ap.add_argument('--version', help='产物名里的版本，默认用当前提交的短哈希')
     args = ap.parse_args()
 
-    version = 'dev'
-    try:
-        version = subprocess.run(['git', 'describe', '--tags', '--abbrev=0'], cwd=str(REPO),
-                                 capture_output=True, text=True).stdout.strip() or 'dev'
-    except Exception:
-        pass
+    # 标签停在 v1.13.3 以后就没再打，用 describe --tags 会给新包起旧名字；同事报问题时要能对上提交。
+    version = args.version
+    if not version:
+        try:
+            version = subprocess.run(['git', 'rev-parse', '--short=8', 'HEAD'], cwd=str(REPO),
+                                     capture_output=True, text=True).stdout.strip()
+        except OSError:
+            version = ''
+    version = version or 'dev'
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -225,13 +317,8 @@ def main() -> None:
     final.mkdir()
     shutil.copytree(stage / 'app_root', final / 'app')
     shutil.move(str(stage_env), str(final / 'env'))
-    (final / '启动Firefly.bat').write_text(LAUNCHER.replace('\\r\\n', '\n'), encoding='utf-8', newline='\r\n')
-    (final / '使用说明.txt').write_text(
-        'Firefly-Canvas 便携版\n\n1. 双击 启动Firefly.bat 即可，无需安装 Python 或任何环境。\n'
-        '2. 服务商密钥：编辑 API\\.env.example 填入后另存为 .env（或首次启动后编辑自动生成的 API\\.env）。\n'
-        '3. 整个文件夹可以任意拷贝/改名，数据都在文件夹内部。\n'
-        '4. 对话扩展在 env\\chat-dock：按「全局设置 → 对话扩展」里的步骤加载到 Chrome 或 Edge。'
-        '浏览器记住的是文件夹路径，移动或改名本文件夹后需要重新加载扩展。\n', encoding='utf-8-sig')
+    write_launcher(final)
+    (final / '使用说明.txt').write_text(USAGE, encoding='utf-8-sig', newline='\r\n')
 
     zip_path = out_dir / f'Firefly-Canvas-Portable-{version}.zip'
     if zip_path.exists():

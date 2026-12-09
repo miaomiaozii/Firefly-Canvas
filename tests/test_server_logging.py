@@ -301,6 +301,29 @@ class PortableBundleTests(unittest.TestCase):
             self.assertEqual(
                 (dest / "manifest.json").read_bytes(), (source / "manifest.json").read_bytes())
 
+    def test_launcher_is_ascii_crlf_and_keeps_the_service_in_the_foreground(self):
+        # #677：cmd 在 chcp 65001 下会把含中文的行后面一行读歪；后台起服务 + 固定等待会让浏览器先开。
+        # 真双击的行为由 tools/verify_portable.py 验。
+        import re
+
+        launcher = self.build_portable.LAUNCHER
+        self.assertTrue(launcher.isascii())
+        self.assertIn('\n"%FF_PY%" -X utf8 main.py\n', launcher)
+        self.assertNotIn('start "" /b', launcher)
+        self.assertNotIn("timeout /t", launcher)
+        referenced = set(re.findall(r"%FF_MSG%\\([\w-]+\.txt)", launcher))
+        self.assertEqual(referenced, set(self.build_portable.LAUNCHER_MESSAGES))
+        with tempfile.TemporaryDirectory() as tmp:
+            final = Path(tmp)
+            self.build_portable.write_launcher(final)
+            raw = (final / "启动Firefly.bat").read_bytes()
+            self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+            for name in referenced:
+                text = (final / "env" / "launcher" / name).read_bytes()
+                self.assertFalse(text.startswith(b"\xef\xbb\xbf"), name)
+                self.assertEqual(text.count(b"\n"), text.count(b"\r\n"), name)
+                text.decode("utf-8")
+
 
 if __name__ == "__main__":
     unittest.main()
