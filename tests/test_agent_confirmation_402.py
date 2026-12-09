@@ -12,6 +12,7 @@ from app.services import agent_batch
 from app.services.agent_host import AgentHostManager, AgentSession, DEFAULT_SYSTEM_PROMPT, AUTONOMY_SYSTEM_PROMPT_SUFFIXES, agent_host_manager
 from app.services.agent_ops_store import list_operations
 from firefly_opsdb import OpsDb
+from tests.agent_batch_wait import BATCH_WAIT_SECONDS
 from tests.test_agent_batch_400 import fx, rest, mcp, confirm, status_until, patch_node, tree
 from tests.test_agent_generation_failures_401 import operation_results
 
@@ -50,7 +51,7 @@ def test_standard_fifteen_images_one_prepared_confirmation_and_original_turn(fx)
     assert event['params']['total_images'] == 15
     fx.session._current_turn_id = None
     confirm(fx, event)
-    result = status_until(fx, receipt['batch_id'], lambda s: s['status'] == 'done', timeout=20)
+    result = status_until(fx, receipt['batch_id'], lambda s: s['status'] == 'done', timeout=BATCH_WAIT_SECONDS)
     assert result['spent'] == result['approved_count'] == 15 and fx.calls.qsize() == 15
     assert len([e for e in replay(fx) if e['type'] == 'confirm']) == 1
     ops = list_operations(OpsDb(fx.store.root), fx.pid, limit=100)
