@@ -346,6 +346,8 @@ def fail_project_image_task_progress(task_id: str):
 
 
 _IMAGE_UNKNOWN = '无法确认服务商是否已完成生成，可能已扣费；系统不会自动重发。'
+# A slot the provider already completed only lacks its original; retrieving it never generates again (#682).
+_IMAGE_RETRIEVAL = '原图已生成，取回失败，可重新取回（不会重新生成、不扣费）'
 _IMAGE_RECEIPT_KIND = 'image-poll-v1'
 _MANUAL_IMAGE_POLLS = set()
 
@@ -357,6 +359,10 @@ def _bound_image_receipt(task):
 
 def _image_slot_unresolved(slot):
     return not (slot.get('settled') or slot.get('failure'))
+
+
+def _image_slot_retrievable(slot):
+    return bool(slot.get('completed')) and _image_slot_unresolved(slot)
 
 
 def _image_slot_outcomes(slots):
@@ -397,10 +403,10 @@ def _public_image_task(task):
     slots = _bound_image_receipt(task).get('slots') or {}
     if str(task.get('task_id') or task.get('id') or '').startswith('agent_img_'):
         task = _agent_image_public_snapshot(task)
-    return {**task, 'can_recover': bool(task.get('submission_unknown')
-        and task.get('status') in {'failed', 'timeout'}
-        and any((slot.get('task_id') or slot.get('download_pending')) and _image_slot_unresolved(slot)
-                for slot in slots.values()))}
+    return {**task, 'can_recover': bool(task.get('status') in {'failed', 'timeout'} and any(
+        (slot.get('task_id') or slot.get('download_pending')) and _image_slot_unresolved(slot)
+        and (task.get('submission_unknown') or slot.get('completed'))
+        for slot in slots.values()))}
 
 
 def _image_poll_receipt(canvas, task_id):
@@ -1161,8 +1167,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             progress_history_id = receipt['history_id']
             deadline = time.time() + timeout_seconds
             if restart:
+                # A completed slot only needs its result fetched; its poll deadline no longer applies (#682).
                 saved_deadlines = [slot['deadline'] for slot in receipt['slots'].values()
-                                   if slot.get('task_id') and _image_slot_unresolved(slot)]
+                                   if slot.get('task_id') and _image_slot_unresolved(slot) and not slot.get('completed')]
                 if saved_deadlines:
                     timeout_seconds = min(timeout_seconds, max(0.001, max(saved_deadlines) - time.time()))
 
@@ -1235,11 +1242,19 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             if slot:
                                 raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
                             raise ProjectStoreError('服务重启前未提交这张图片')
-                        async with asyncio.timeout(max(0.0, slot['deadline'] - time.time())):
-                            image_data, raw = await _reopen_image_poll(
-                                project_id, route.provider_id, receipt['history_id'], candidate_index, slot,
-                                **({'before_poll': lambda: raise_if_project_image_task_cancelled(task_id)}
-                                   if slot.get('soon_h3') else {}))
+                        if slot.get('completed'):
+                            # One status/result GET only; the provider already finished this slot (#682).
+                            outcome, raw = await _reopen_image_poll(
+                                project_id, route.provider_id, receipt['history_id'], candidate_index, slot, manual=True)
+                            if outcome != 'completed':
+                                raise ProjectStoreError(_IMAGE_RETRIEVAL)
+                            image_data = extract_image(raw)
+                        else:
+                            async with asyncio.timeout(max(0.0, slot['deadline'] - time.time())):
+                                image_data, raw = await _reopen_image_poll(
+                                    project_id, route.provider_id, receipt['history_id'], candidate_index, slot,
+                                    **({'before_poll': lambda: raise_if_project_image_task_cancelled(task_id)}
+                                       if slot.get('soon_h3') else {}))
                         if isinstance(raw, dict):
                             raw = {**raw, 'task_id': slot['task_id']}
                     else:
@@ -1318,6 +1333,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     AGENT_IMAGE_ACCEPTED.reset(accepted_token)
                     AGENT_IMAGE_ATTEMPT.reset(token)
                 raise_if_project_image_task_cancelled(task_id)
+                done_slot = receipt['slots'].get(str(candidate_index), {})
+                if not hooks and done_slot.get('task_id') and not done_slot.get('completed'):
+                    # From here on a failed download or restart is "retrieve again, no charge",
+                    # never an unknown submission (#682). The in-memory marker still counts if the write fails.
+                    try:
+                        await record_slot(candidate_index, {**done_slot, 'completed': True}, observed=True)
+                    except _ImageOutcomeUnknown:
+                        pass
                 try:
                     candidates = extract_images(raw) if isinstance(raw, dict) else []
                 except HTTPException:
@@ -1675,10 +1698,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         unresolved = {index: slot for index, slot in receipt['slots'].items()
                       if _image_slot_unresolved(slot) and (slot.get('task_id') or index in uncertain_dispatches
                           or isinstance(exc, ImageGenerationTaskTimeout))}
-        unknown = (not hooks or agent_poll) and (bool(unresolved) or getattr(cause, 'submission_unknown', False))
+        # Only slots the provider never confirmed keep the unknown-charge rule (#682).
+        retrieval_only = not hooks and bool(unresolved) and all(map(_image_slot_retrievable, unresolved.values()))
+        unknown = (not hooks or agent_poll) and not retrieval_only and (
+            bool(unresolved) or getattr(cause, 'submission_unknown', False))
         # Keep the sanitized sibling summary; the separate uncertainty flag carries the charge warning.
-        if unknown and not (browser_batch and written_slots and exc is browser_batch_failure):
-            detail = _IMAGE_UNKNOWN
+        if (unknown or retrieval_only) and not (browser_batch and written_slots and exc is browser_batch_failure):
+            detail = _IMAGE_RETRIEVAL if retrieval_only else _IMAGE_UNKNOWN
         bound_poll = (not hooks or agent_poll) and (restart is not None or bool(accepted))
         upstream_task_id = str(getattr(cause, 'upstream_task_id', '') or
                                next((slot['task_id'] for slot in unresolved.values() if slot.get('task_id')),
@@ -2653,8 +2679,9 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 outputs = [*(prior.get('outputs') or []), *_history_output_entries(recovered, 'image')]
                 written = sum(bool(item.get('settled')) for item in updated_outcomes.values())
                 succeeded = not outstanding and written == total
+                retrieval_only = bool(outstanding) and all(map(_image_slot_retrievable, outstanding.values()))
                 if outstanding:
-                    error = _IMAGE_UNKNOWN
+                    error = _IMAGE_RETRIEVAL if retrieval_only else _IMAGE_UNKNOWN
                 elif succeeded:
                     error = ''
                 else:
@@ -2670,7 +2697,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
                           'upstream_task_id': next((item['task_id'] for item in outstanding.values()
                                                     if item.get('task_id')), slot['task_id']),
                           'status': 'succeeded' if succeeded else 'failed',
-                          'submission_unknown': bool(outstanding),
+                          'submission_unknown': bool(outstanding) and not retrieval_only,
                           'bound_image_poll': not succeeded,
                           **({'provider_confirmed_failure': True}
                              if queued and outcome == 'failed' and not outstanding else {}),
@@ -2692,7 +2719,10 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 diagnostics['unknown'] = str(exc)
                 continue
             except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
-                diagnostics.setdefault('unknown', _IMAGE_UNKNOWN)
+                if slot.get('completed'):
+                    diagnostics.setdefault('retrieval', _IMAGE_RETRIEVAL)
+                else:
+                    diagnostics.setdefault('unknown', _IMAGE_UNKNOWN)
                 continue
             remaining = outstanding
             outcomes = updated_outcomes
@@ -2722,7 +2752,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
             except Exception:
                 pass
         if snapshot['status'] != 'succeeded':
-            status = next((value for value in ('unknown', 'running', 'failed') if value in diagnostics), 'unknown')
+            status = next((value for value in ('unknown', 'running', 'retrieval', 'failed') if value in diagnostics), 'unknown')
             return {**snapshot, 'recover': {'status': status, 'error': diagnostics.get(status, _IMAGE_UNKNOWN)}}
         return snapshot
     finally:

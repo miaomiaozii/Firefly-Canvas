@@ -57,6 +57,15 @@ _MISSING = object()
 
 
 @pytest.fixture(autouse=True)
+def result_downloads_ignore_machine_proxy(monkeypatch):
+    # #682：直连下载停滞或连不上时会改走系统代理。开发机注册表/环境里常有代理，测试多用 MockTransport
+    # 打桩 httpx.AsyncClient，带 proxy= 的客户端会绕开桩、真的连到本机代理。需要代理的测试自己再打桩。
+    # 无条件导入：测试体内才 import app 的文件单跑时也要先打上这个桩。
+    from app.services import download_route
+    monkeypatch.setattr(download_route, "proxy_for", lambda url: None)
+
+
+@pytest.fixture(autouse=True)
 def main_globals_are_restored():
     # #667：服务层在运行时从 main 模块读这些名字（app/services/_base.py 的 _DYN_NAMES）。测试把其中
     # 一个改掉不还原，同一进程里后面的测试就读到它——比如输出目录指向已经删掉的临时目录，后面的视频

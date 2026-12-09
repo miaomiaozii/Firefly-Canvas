@@ -25,6 +25,7 @@ import httpx
 
 from firefly_json_io import write_json_atomic
 from firefly_projects import InvalidMutation, ProjectHistoryUnavailable, ProjectNotFound, ProjectStoreError
+from app.services import download_route
 from app.services.project_history_settlement import settle_with_readable_history
 
 MAX_BYTES = 1024 * 1024 * 1024
@@ -157,6 +158,7 @@ async def _stream_original(client, url, resolve, range_headers, before_request):
         async with limit, AsyncExitStack() as stack:
             if before_request is not None:
                 before_request()
+            download_route.request_started()
             request = client.stream('GET', target, headers={**headers, 'Accept-Encoding': 'identity', **range_headers},
                                     extensions=extensions)
             # Waiting for a host slot is not an on-wire stall. A verified range may reconnect even before headers.
@@ -228,6 +230,7 @@ class _ReadWindow:
                     raise _StalledRead from None
                 added += len(chunk)
                 window_bytes += len(chunk)
+                download_route.received(len(chunk))
                 if offset + added > goal:
                     raise ProjectStoreError('结果长度超过声明或 1GB 限制')
                 handle.write(chunk)
@@ -329,6 +332,7 @@ async def _read_segments(client, url, resolve, path, state, save, before_request
         await asyncio.gather(*tasks, return_exceptions=True)
     # The completed parts remain restartable until the assembled file replaces its path atomically.
     from app.services.agent_ops_async import run_blocking_to_completion
+    download_route.transfer_finished()
     await run_blocking_to_completion(_join_segments, path, parts, total)
     _clear_segments(path, state)
     state.update(downloaded_bytes=total, assembled=True)
@@ -338,17 +342,25 @@ async def _read_segments(client, url, resolve, path, state, save, before_request
 
 async def stream_result(url, path, state, save, *, client_factory=None, resolve=None, before_request=None):
     """Resume only a validated representation; immutable responses can use a serial range without an ETag."""
-    from app.services.image_transport import create_image_transport_client
     if resolve is None:
         from app.core import ensure_public_generation_target
         resolve = ensure_public_generation_target
+    # The proxy route resumes the direct route's validated partial file or segments.
+    return await download_route.direct_then_proxy(
+        url, lambda: _stream_result(url, path, state, save, client_factory, resolve, before_request),
+        lambda proxy: _stream_result(url, path, state, save, client_factory, download_route.proxied(resolve),
+                                     before_request, proxy=proxy))
+
+
+async def _stream_result(url, path, state, save, client_factory, resolve, before_request, **route):
+    from app.services.image_transport import create_image_transport_client
     window = _ReadWindow()
     allow_segments = True
     ready = None
     async with create_image_transport_client(client_factory=client_factory, phase_tag='download',
                               timeout=httpx.Timeout(connect=20, read=_READ_TIMEOUT, write=60, pool=20),
                               limits=httpx.Limits(max_keepalive_connections=0),
-                              follow_redirects=False, trust_env=False) as client:
+                              follow_redirects=False, trust_env=False, **route) as client:
         while True:
             offset = path.stat().st_size if path.exists() else 0
             etag = state.get('etag', '')
@@ -943,6 +955,11 @@ class ResultDownloads:
                         item.update(status='expired', error='原任务查询暂不可用，可重新取回')
                         save()
                         raise ResultRecoveryPending(item['error']) from None
+                except download_route.DownloadTooSlow as exc:
+                    # Another direct attempt would stall for the same window again (#682).
+                    item.update(status='failed', error=str(exc))
+                    save()
+                    raise
                 except (httpx.HTTPError, ProjectStoreError, OSError):
                     if attempt == 3:
                         item.update(status='failed', error='下载失败，可重新取回（不会重新生成、不扣费）')

@@ -1008,10 +1008,16 @@ async function actOnSmartPartialBatch(nodeId, taskId, action){
     }
 }
 
+// #682：服务商已完成、只是原图没取回的槽位不带 submission_unknown，但仍可凭回执重新取回。
+function retrievableImageRecord(record){
+    return ['failed', 'timeout'].includes(record?.status) && Object.values(record.image_poll?.slots || {})
+        .some(slot => slot?.completed === true && slot.task_id && !slot.settled && !slot.failure);
+}
+
 function isConfirmedImageFailure(task){
     // Retaining the original ID does not imply a recoverable result after a bound terminal rejection.
     return task.status === 'failed' && !task.termination_reason
-        && task.submission_unknown !== true && task.can_recover !== true
+        && task.submission_unknown !== true && task.can_recover !== true && !retrievableImageRecord(task)
         && ((!task.upstream_task_id && !task.bound_image_poll)
             || (task.submission_unknown === false && task.bound_image_poll === true));
 }
@@ -1052,11 +1058,12 @@ function resumeSmartProjectImageFailures(){
             }
             continue;
         }
-        if(!failed || record.submission_unknown !== true || current?.confirmedFailure){
+        const recoverable = record.submission_unknown === true || retrievableImageRecord(record);
+        if(!failed || !recoverable || current?.confirmedFailure){
             if((!failed || current?.fromHistory || current?.confirmedFailure) && scope.byNode.get(owner.id)?.delete(taskId)) removed = true;
-            if(current?.confirmedFailure && record.submission_unknown === true) scope.checked.delete(key);
+            if(current?.confirmedFailure && recoverable) scope.checked.delete(key);
         }
-        if(!failed || record.submission_unknown !== true || pending) continue;
+        if(!failed || !recoverable || pending) continue;
         candidates.set(key, task);
     }
     scope.candidates = candidates;
@@ -1140,8 +1147,9 @@ async function readSmartImageHistoryStatus(scope, key, taskUrl, read){
     }
     scope.checked.add(key);
     scope.reads.delete(key);
-    if(body?.submission_unknown !== true || !['failed', 'timeout'].includes(body.status)) return;
-    showSmartImageHistoryFailure(scope, current, {canRecover:body.can_recover === true, submissionUnknown:true, error:body.error || current.error});
+    if((body?.submission_unknown !== true && body?.can_recover !== true) || !['failed', 'timeout'].includes(body.status)) return;
+    showSmartImageHistoryFailure(scope, current, {canRecover:body.can_recover === true,
+        submissionUnknown:body.submission_unknown === true, error:body.error || current.error});
 }
 
 function showSmartImageHistoryFailure(scope, task, details){

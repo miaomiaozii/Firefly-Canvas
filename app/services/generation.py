@@ -3393,11 +3393,14 @@ _GENERATION_DOWNLOAD_MAX_WORKERS = 6
 
 async def _download_generation_asset(value: str, temporary_path: Path, timeout: httpx.Timeout) -> None:
     """Keep the first full response unless safe, representation-bound ranges are proven."""
-    try:
-        async with _create_image_transport_client(client_factory=httpx.AsyncClient, phase_tag='download', max_upload_retries=0, timeout=timeout, follow_redirects=False, trust_env=False) as client:
+    from app.services import download_route
+
+    async def fetch(resolve, **route):
+        async with _create_image_transport_client(client_factory=httpx.AsyncClient, phase_tag='download', max_upload_retries=0, timeout=timeout, follow_redirects=False, trust_env=False, **route) as client:
             current_url = value
             for redirect_count in range(6):
-                request_url, request_headers, request_extensions = await ensure_public_generation_target(current_url)
+                request_url, request_headers, request_extensions = await resolve(current_url)
+                download_route.request_started()
                 async with client.stream('GET', request_url, headers=request_headers, extensions=request_extensions) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get('location')
@@ -3421,8 +3424,10 @@ async def _download_generation_asset(value: str, temporary_path: Path, timeout: 
                         break
                     received = 0
                     with temporary_path.open('wb') as handle:
-                        async for chunk in response.aiter_bytes(1024 * 1024):
+                        # Unbuffered chunks: the direct-route probe must see bytes as they arrive (#682).
+                        async for chunk in response.aiter_bytes():
                             received += len(chunk)
+                            download_route.received(len(chunk))
                             if received > _GENERATION_DOWNLOAD_MAX_BYTES:
                                 raise ProjectStoreError('在线模型返回的图片超过 1GB 限制')
                             handle.write(chunk)
@@ -3432,6 +3437,11 @@ async def _download_generation_asset(value: str, temporary_path: Path, timeout: 
             else:
                 raise ProjectStoreError('在线模型返回的图片地址重定向过多')
             await _parallel_range_download(client, request_url, request_headers, request_extensions, temporary_path, total, validator=validator)
+
+    try:
+        await download_route.direct_then_proxy(
+            value, lambda: fetch(ensure_public_generation_target),
+            lambda proxy: fetch(download_route.proxied(ensure_public_generation_target), proxy=proxy))
     except BaseException:
         try:
             temporary_path.unlink(missing_ok=True)
@@ -3442,6 +3452,7 @@ async def _download_generation_asset(value: str, temporary_path: Path, timeout: 
 
 async def _parallel_range_download(client: httpx.AsyncClient, request_url: str, request_headers: Dict[str, str], request_extensions: Dict[str, Any], temporary_path: Path, total: int, validator: str = '') -> None:
     """Bound memory to one worker window and reject mixed/ambiguous representations."""
+    from app.services import download_route
     if total <= 0 or total > _GENERATION_DOWNLOAD_MAX_BYTES:
         raise ProjectStoreError('在线模型返回的图片大小无效或超过 1GB 限制')
     if not re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', validator):
@@ -3469,7 +3480,8 @@ async def _parallel_range_download(client: httpx.AsyncClient, request_url: str, 
             if length is not None and length != str(expected):
                 raise ProjectStoreError('在线模型返回的图片分块大小无效')
             content = bytearray()
-            async for part in response.aiter_bytes(_GENERATION_DOWNLOAD_CHUNK_BYTES):
+            async for part in response.aiter_bytes():
+                download_route.received(len(part))
                 if len(content) + len(part) > expected:
                     raise ProjectStoreError('在线模型返回的图片分块大小无效')
                 content.extend(part)
@@ -3511,8 +3523,9 @@ async def _parallel_range_download(client: httpx.AsyncClient, request_url: str, 
             raise ProjectStoreError('在线模型返回的完整图片响应无法验证')
         received = 0
         with temporary_path.open('wb') as handle:
-            async for chunk in response.aiter_bytes(_GENERATION_DOWNLOAD_CHUNK_BYTES):
+            async for chunk in response.aiter_bytes():
                 received += len(chunk)
+                download_route.received(len(chunk))
                 if received > total:
                     raise ProjectStoreError('在线模型返回的图片大小已变化')
                 handle.write(chunk)
@@ -3547,8 +3560,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
             filename = generated_image_filename(index, mime_type)
             record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, mime_type, {**source_info, 'name': filename, 'locator': value})
         elif value.startswith(('http://', 'https://')):
-            # 回传图通常几 MB，正常网络数秒内完成；read 超时收紧到 90s，避免慢 CDN
-            # 时单张图挂住 5 分钟导致整批任务「写入画布」阶段十几分钟不推进。
+            # read 只兜底完全断流；涓流由直连进展探针改走代理或判定过慢（#682）。
             timeout = httpx.Timeout(connect=20.0, read=90.0, write=60.0, pool=20.0)
             descriptor, temporary_name = tempfile.mkstemp(prefix='firefly-generated-', suffix='.tmp')
             os.close(descriptor)
@@ -3559,8 +3571,10 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
                     try:
                         await _download_generation_asset(value, temporary_path, timeout)
                         break
-                    except ProjectStoreError:
-                        if attempt + 1 >= download_attempts:
+                    except ProjectStoreError as exc:
+                        from app.services.download_route import DownloadTooSlow
+                        # Another direct attempt would stall for the same window again (#682).
+                        if attempt + 1 >= download_attempts or isinstance(exc, DownloadTooSlow):
                             raise
                         log_net_error(f'在线生图结果下载失败，重试 attempt={attempt + 1}', sys.exc_info()[1])
                         await asyncio.sleep(min(8.0, 1.5 * (attempt + 1)))

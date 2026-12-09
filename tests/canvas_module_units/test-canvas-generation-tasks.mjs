@@ -2572,6 +2572,36 @@ test('#543 return3: manual URL clears the real history-derived failure card with
     assert.equal(harness.fetchLog.filter(({url})=>url.endsWith('?recover=0')).length, 1);
 });
 
+for(const completed of [true, false]) test(`#682: history failure with ${completed ? 'a completed' : 'an unconfirmed'} slot and no charge warning`, async () => {
+    const taskId = 'project_img_retrieval';
+    const node = {id:'img', type:'smart-image', images:[]};
+    const retrieval = '原图已生成，取回失败，可重新取回（不会重新生成、不扣费）';
+    const slot = {task_id:'up-1', ...(completed ? {completed:true} : {})};
+    const history = [{task_id:taskId, result_node_id:node.id, type:'online-image', status:'failed',
+        submission_unknown:false, bound_image_poll:true, upstream_task_id:'up-1', error:retrieval, outputs:[],
+        image_poll:{kind:'image-poll-v1', history_id:'generation-1', slots:{0:slot}}}];
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history}});
+    const card = bindFailedImageCard(ctx, harness, node);
+    harness.fetchResponder = () => fakeResponse({data:{status:'failed', submission_unknown:false,
+        bound_image_poll:true, can_recover:completed, error:retrieval}});
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    await tick();
+    const html = card().html;
+    assert.doesNotMatch(html, /smart\.submissionUnconfirmed/);
+    if(!completed){
+        // Without the provider's completion marker this stays the bound terminal failure it was before #682.
+        assert.doesNotMatch(html, /data-image-task-query/);
+        assert.equal(harness.fetchLog.length, 0);
+        return;
+    }
+    assert.match(html, /data-image-task-query="img"/, html);
+    const [recovery] = globalFunction(ctx, 'smartProjectImageRecoveries')(node);
+    assert.equal(recovery.canRecover, true);
+    assert.equal(recovery.error, retrieval);
+    assert.equal(harness.fetchLog.filter(({url})=>url.endsWith(`${taskId}?recover=0`)).length, 1);
+});
+
 for(const check of ['concurrency', 'eligibility', 'deduplication']) test(`#543 return3: 200 history failures: ${check}`, async () => {
     const node = {id:'img', type:'smart-image', images:[]};
     const history = Array.from({length:200}, (_, i) => ({task_id:`project_img_${i}`, result_node_id:node.id,
