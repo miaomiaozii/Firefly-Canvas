@@ -3976,7 +3976,7 @@ function sourceSizePickerOption(prefix, capability){
     const adaptive = tr('smart.sizeRatioSourceAdaptive');
     if(capability?.aspect_ratio_mode === 'enumerated'){
         const actual = boundedImageAspectRatio({ratio:'source', customRatio:source}, capability);
-        if(actual && actual !== source) return ['source', adaptive, trf('smart.sizeRatioSourceActual', {ratio:actual})];
+        if(actual && actual !== source) return ['source', actual, tr('smart.sizeRatioSourceNearest')];
     }
     return ['source', source || tr('smart.sizeRatioSource'), adaptive];
 }

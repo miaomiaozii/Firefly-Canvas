@@ -98,7 +98,9 @@ test('source and custom shapes follow the same ordered enumeration as Agent', ()
 test('source option and run use the same table ratio at 2K and 4K without rewriting the saved choice', async () => {
     const {ctx, calls, run, settings, setSource} = fixture({ratio:'source', customRatio:'3029:2488', resolution:'2k'});
     setSource(3029, 2488);
-    assert.match(ctx.renderSizePickerControl('', true), /data-smart-value="source"><span>适配输入<\/span><small>按 5:4 生成<\/small>/);
+    const picker = ctx.renderSizePickerControl('', true);
+    assert.match(picker, /data-smart-value="source"><span>5:4<\/span><small>适配 · 最接近<\/small>/);
+    assert.match(picker, /data-smart-value="landscape45"><span>5:4<\/span><small>近方横图<\/small>/);
     assert.match(ctx.sizePickerLabel(), /5:4 · 2K/);
     await run(1);
     assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['5:4', spec.size_table['2k']['5:4']]);
@@ -118,7 +120,7 @@ test('an exact source keeps its original option, a changed source shows its new 
     setSource(100, 1000);
     const snapshot = ctx.smartSettingsForNode(resultNode);
     assert.deepEqual([settings.ratio, settings.customRatio], ['source', '4:3']);
-    assert.match(ctx.renderSizePickerControl('', true), /data-smart-value="source"><span>适配输入<\/span><small>按 1:8 生成<\/small>/);
+    assert.match(ctx.renderSizePickerControl('', true), /data-smart-value="source"><span>1:8<\/span><small>适配 · 最接近<\/small>/);
     assert.match(ctx.sizePickerLabel(), /1:8 · 2K/);
     await run(1, snapshot);
     assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['1:8', spec.size_table['2k']['1:8']]);
