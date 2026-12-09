@@ -107,6 +107,44 @@ def css_colors(source: str) -> Counter:
     return result
 
 
+THEMED_BACKGROUNDS = frozenset({
+    '--panel', '--card', '--card-solid', '--soft', '--soft-2', '--page', '--bg', '--bg-base',
+    '--accent', '--designer-accent', '--designer-accent-strong',
+})
+# The percentage output and buttons are transparent children of the themed zoom toolbar (#706).
+THEMED_CONTROL_CHILDREN = {
+    '.smart-log-detail-zoom-label': '--panel',
+    '.smart-log-detail-zoom-tools button': '--panel',
+}
+CSS_RULE = re.compile(r'([^;{}]+)\{([^{}]*)\}')
+CSS_VARIABLE = re.compile(r'\b(?i:var)\(\s*(--[\w-]+)')
+
+
+def on_media_surface_violations(source: str) -> list[str]:
+    # #706: Theme surfaces need theme foregrounds. Fixed image scrims do not match, and no theme surface is exempt.
+    source = CSS_PARTS.sub(lambda match: re.sub(r'[^\n]', ' ', match.group()), source)
+    violations = []
+    for rule in CSS_RULE.finditer(source):
+        selector, body = rule.groups()
+        declarations = [part.partition(':') for part in body.split(';')]
+        has_media_ink = any(name.strip().lower() == 'color' and '--on-media' in CSS_VARIABLE.findall(value)
+                            for name, _, value in declarations)
+        if not has_media_ink:
+            continue
+        backgrounds = {token for name, _, value in declarations
+                       if name.strip().lower() in {'background', 'background-color', 'background-image'}
+                       for token in CSS_VARIABLE.findall(value)}
+        label = ' '.join(selector.split())
+        themed = backgrounds & THEMED_BACKGROUNDS
+        if label in THEMED_CONTROL_CHILDREN:
+            themed.add(THEMED_CONTROL_CHILDREN[label])
+        if themed:
+            start = rule.start() + len(selector) - len(selector.lstrip())
+            line = source.count('\n', 0, start) + 1
+            violations.append(f'{line}: {label} uses --on-media on {", ".join(sorted(themed))}')
+    return violations
+
+
 def js_colors(source: str) -> Counter:
     result = Counter()
     for match in JS_PARTS.finditer(source):
@@ -314,6 +352,32 @@ class StudioColorGuardTests(unittest.TestCase):
         for name in ('--on-media', '--on-solid', '--surface-highlight'):
             self.assertEqual(re.findall(rf'(?m)^\s*{re.escape(name)}:\s*([^;]+);', tokens), ['#FFFFFF'],
                              f'#630: {name} must be declared exactly once, as #FFFFFF')
+
+    def test_theme_surfaces_do_not_use_fixed_media_foregrounds(self):
+        failures = []
+        for path in sorted((ROOT / 'static/css').rglob('*.css')):
+            failures.extend(f'{path.relative_to(ROOT).as_posix()}:{error}'
+                            for error in on_media_surface_violations(path.read_text(encoding='utf-8')))
+        self.assertEqual(failures, [], '#706: use theme foreground on a theme background:\n' + '\n'.join(failures))
+
+    def test_media_foreground_rule_checks_local_backgrounds_and_known_children(self):
+        source = '''/* .example { background:var(--panel); color:var(--on-media) } */
+            @media (max-width: 700px) {
+                .panel { COLOR:color-mix(in srgb, var(--on-media) 80%, transparent);
+                         background-image:linear-gradient(var(--panel), transparent); }
+                .card { background-color:var(--soft); color:var(--on-media) }
+            }
+            .scrim { color:var(--on-media); background:var(--modal-backdrop) }
+            .text { color:var(--text); background:var(--panel) }
+            .shadow { color:var(--on-media); box-shadow:0 0 1px var(--panel) }
+            .unrelated { border-color:var(--on-media); background:var(--panel) }
+            .label { content:"color:var(--on-media); background:var(--panel)"; }
+            .smart-log-detail-zoom-label { color:var(--on-media); }
+        '''
+        self.assertEqual(on_media_surface_violations(source), [
+            '3: .panel uses --on-media on --panel', '5: .card uses --on-media on --soft',
+            '12: .smart-log-detail-zoom-label uses --on-media on --panel',
+        ])
 
     def test_fast_gate_wiring(self):
         from tools.quality_gate import MODE_STEPS, STEP_DEFINITIONS
