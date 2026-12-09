@@ -1,4 +1,5 @@
 """Public Pi lifecycle against the native RPC boundary, without making model requests."""
+import asyncio
 import json
 import time
 
@@ -150,20 +151,51 @@ def test_abort_without_native_terminal_stops_only_this_runtime_and_next_input_re
 
 def test_native_abort_terminal_disarms_watchdog_before_later_user_turn(binding_http, pi_rpc, monkeypatch):
     http = binding_http
-    commands, control = pi_rpc
-    control['abort_terminal'] = True
-    monkeypatch.setattr(agent_host, 'PI_ABORT_GRACE_SECONDS', .25)
+    commands, _ = pi_rpc
     session = http.prime()
     old_process = session.process
     initial = http.wait_event('actor', 'agent_start')['event']
+    sleeping, deadline = asyncio.Event(), asyncio.Event()
+
+    class AbortClock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay, result=None):
+            # Gate only the watchdog's grace sleep so its real timeout path can still run.
+            if asyncio.current_task() is session._pi_abort_watchdog and not sleeping.is_set():
+                sleeping.set()
+                await deadline.wait()
+                return result
+            return await asyncio.sleep(delay, result)
+
+    async def armed_watchdog():
+        await asyncio.wait_for(sleeping.wait(), timeout=5)
+        watchdog = session._pi_abort_watchdog
+        assert watchdog is not None and not watchdog.done()
+        return watchdog
+
+    async def expire_deadline(watchdog):
+        deadline.set()
+        done, _ = await asyncio.wait({watchdog}, timeout=5)
+        assert watchdog in done, 'Abort watchdog did not finish after the grace period'
+        return watchdog.cancelled()
+
+    monkeypatch.setattr(agent_host, 'asyncio', AbortClock())
     node_request(http, 'abort', {})
+    watchdog = http.client.portal.call(armed_watchdog)
+    finish_pi_response(old_process)
     ended = http.wait_event('actor', 'agent_end', after_seq=initial['seq'])['event']
+    http.wait_event('actor', 'agent_settled', after_seq=ended['seq'])
+    assert session._pi_abort_watchdog is None
+
     node_request(http, 'prompt', {'message': 'Keep the native runtime for the next turn'})
     started = http.wait_event('actor', 'agent_start', after_seq=ended['seq'])['event']
-    time.sleep(.3)
+    assert http.client.portal.call(expire_deadline, watchdog), 'Native terminal did not cancel the watchdog'
     current = pi_public_status(http)
     assert current['is_running'] and current['is_busy'] and not current['stop_error']
-    assert session.process is old_process
+    assert session.process is old_process and old_process.poll() is None
     assert [cmd['type'] for cmd in commands] == ['prompt', 'abort', 'prompt']
-    finish_pi_response(session.process)
+    finish_pi_response(old_process)
     assert http.wait_event('actor', 'agent_end', after_seq=started['seq'])['event']['turn_id'] != ended['turn_id']
+    assert not any(row['event'].get('code') == 'PI_ABORT_TIMEOUT' for row in http.records(http.project, 'actor'))
