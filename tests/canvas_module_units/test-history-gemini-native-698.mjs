@@ -151,6 +151,79 @@ test('#701: B4 #698 details show requested 1:1 · 8K and actual 8192 × 8192 wit
     assert.equal(info.warning.hidden, true);
 });
 
+const formatLog = {
+    ...b4,
+    id:'nb3-formats',
+    request:{...b4.request, output_format:'png'},
+    outputs:[
+        {...b4.outputs[0], output_id:'jpeg-returned', requested_format:'png', actual_format:'jpeg'},
+        output('png-returned', 8192, 8192, {asset_id:'future-png', requested_format:'png', actual_format:'png'}),
+        {...b4.outputs[0], output_id:'jpeg-legacy'},
+    ],
+};
+const warningCopy = '上游返回的是 JPEG（你选的是 PNG）。soon 原生通道目前通常返回 JPEG，需要 PNG 请改用 Nano Banana 3（Runware 通道）。';
+
+function formatWarningFrom(root, outputId){
+    const item = root.querySelector(`[data-output-id="${outputId}"]`);
+    assert.ok(item, outputId);
+    return item.querySelector('.image-format-warning');
+}
+
+test('#705: result node and history card warn on that output only, not matching PNG or legacy JPEG', () => {
+    const {ctx} = detailHarness([formatLog]);
+    loadModules(ctx, ['canvas-node-ops.js','canvas-agent-tui.js']);
+    ctx.MEDIA_GROUP_MAX_VISIBLE_ROWS = 2;
+    const saved = evaluate(ctx, 'canvas.history[0]');
+    const single = new Element();
+    const node = {id:'result',type:'smart-image',images:[saved.outputs[0]]};
+    const state = {body:'results',actions:{recoveries:[]}};
+    single.innerHTML = ctx.nodeBodyHtml(node, {width:260,height:260}, state);
+    assert.equal(formatWarningFrom(single, 'jpeg-returned')?.textContent, warningCopy);
+
+    const active = new Element();
+    active.innerHTML = ctx.generationPlaceholderHtml({}, 2, false, {}, saved.outputs.slice(0, 1));
+    const warning = formatWarningFrom(active, 'jpeg-returned');
+    assert.equal(warning?.textContent, warningCopy);
+    assert.equal(warning.getAttribute('role'), 'status');
+    assert.equal(warning.parentNode.getAttribute('role'), 'group', 'the preview does not hide the warning from assistive technology');
+
+    const batch = new Element(), history = new Element();
+    batch.innerHTML = ctx.nodeBodyHtml({...node,images:saved.outputs}, {cols:3,rows:1,thumb:192,gridHeight:144,naturalBatch:true}, state);
+    history.innerHTML = ctx.smartHistoryLogCardHtml(saved, 0);
+    for(const surface of [batch, history]){
+        assert.equal(formatWarningFrom(surface, 'jpeg-returned')?.textContent, warningCopy);
+        assert.equal(formatWarningFrom(surface, 'png-returned'), null);
+        assert.equal(formatWarningFrom(surface, 'jpeg-legacy'), null);
+    }
+});
+
+test('#705: history detail updates the localized mismatch warning as the selected output changes', () => {
+    const log = {...formatLog, outputs:[...formatLog.outputs,
+        output('webp-request', 8192, 8192, {asset_id:'webp-fallback', requested_format:'webp', actual_format:'jpeg'}),
+        output('not-an-asset', 8192, 8192, {requested_format:'png', actual_format:'jpeg'}),
+        output('png-mismatch', 8192, 8192, {asset_id:'other-format', requested_format:'webp', actual_format:'png'}),
+    ]};
+    const {open} = detailHarness([log], 'en');
+    const box = open(log);
+    const warning = box.querySelector('.smart-log-detail-format-warning');
+    assert.ok(warning);
+    assert.match(warning.textContent, /returned JPEG.*requested PNG.*use Nano Banana 3 \(Runware\)/);
+    assert.equal(warning.hidden, false);
+    const buttons = box.querySelectorAll('.smart-log-detail-output');
+    for(const index of [1,2,4]){
+        buttons[index].onclick(event(buttons[index]));
+        assert.equal(warning.hidden, true, `output ${index}`);
+        assert.equal(warning.textContent, '');
+    }
+    buttons[3].onclick(event(buttons[3]));
+    assert.equal(warning.hidden, false);
+    assert.match(warning.textContent, /returned JPEG.*requested WebP.*For WebP/);
+    buttons[5].onclick(event(buttons[5]));
+    assert.equal(warning.hidden, false);
+    assert.match(warning.textContent, /returned PNG.*requested WebP/);
+    assert.doesNotMatch(warning.textContent, /Runware/);
+});
+
 function watchMedia(el, requests){
     const listeners = new Map();
     Object.defineProperties(el, {

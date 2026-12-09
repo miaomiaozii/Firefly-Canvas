@@ -785,6 +785,15 @@
           "default": "1K",
           "note": "soon 原生 generateContent 的 imageConfig.imageSize"
         },
+        "output_format": {
+          "type": "enum",
+          "options": [
+            "png",
+            "jpeg",
+            "webp"
+          ],
+          "default": "jpeg"
+        },
         "image": {
           "type": "array",
           "description": "参考图列表（图生图），每项为 URL 或 base64，最多 14 张"

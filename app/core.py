@@ -69,7 +69,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
-from firefly_generation import GEMINI_NATIVE_NB3_MODEL, ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_gemini_nb3_8k_route, is_soon_gemini_native_image_model, normalize_video_model_capabilities
+from firefly_generation import GEMINI_NATIVE_NB3_MODEL, ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_gemini_nb3_native_route, is_soon_gemini_native_image_model, normalize_video_model_capabilities
 from firefly_generation import checked_image_model, checked_image_models, match_seedream_image_spec
 from firefly_generation import normalize_image_model_capabilities as _normalize_image_model_capabilities
 from firefly_generation import route_image_generation as _route_image_generation, route_video_generation
@@ -1363,7 +1363,7 @@ class ProjectImageGenerationRequest(BaseModel):
     aspect_ratio: str = '1:1'
     resolution: str = '1k'
     quality: str = 'auto'
-    # 只有声明了 output_format 参数的模型（MiniMax H3）会读；空串 = 适配器缺省。
+    # 只有声明了 output_format 参数的模型会读；空串保留各适配器自身的缺省行为。
     output_format: str = Field(default='', max_length=16)
     n: int = 1
     reference_asset_ids: List[str] = Field(default_factory=list)
@@ -6131,7 +6131,7 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
     字段 key 直接对应 OnlineImageRequest 的字段名（size/quality/n/reference_images）。"""
     gpt_auto_size = engine == 'api' and is_gpt_image_2_model(model)
     image_resolutions = [{'value': 'auto', 'label': '自动'}] + IMAGE_PARAM_RESOLUTIONS if gpt_auto_size else IMAGE_PARAM_RESOLUTIONS
-    if engine == 'api' and is_gemini_nb3_8k_route(provider, model):
+    if engine == 'api' and is_gemini_nb3_native_route(provider, model):
         image_resolutions = [*image_resolutions, {'value': '8k', 'label': '8K'}]
     size_field = {'key': 'size', 'type': 'size', 'label': '尺寸', 'ratios': IMAGE_PARAM_RATIOS, 'resolutions': image_resolutions, 'default': {'ratio': '1:1', 'resolution': 'auto' if gpt_auto_size else '1k'}}
     count_field = {'key': 'n', 'type': 'int', 'label': '数量', 'control': 'chips', 'options': [1, 2, 3, 4], 'default': 1}

@@ -25,7 +25,7 @@ from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.generation_failures import has_image_acceptance_evidence, openai_image_submit_boundary
 from app.services.model_specs import load_specs
 from firefly_generation import (
-    SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
+    SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_gemini_nb3_native_route, is_soon_provider, match_bounded_image_model_spec,
     match_seedream_image_spec, soon_image_size_alignment,
 )
 
@@ -59,6 +59,7 @@ def ns():
                  has_image_acceptance_evidence=has_image_acceptance_evidence,
                  openai_image_submit_boundary=openai_image_submit_boundary,
                  is_soon_provider=is_soon_provider, SOON_RUNWARE_NB3_MODEL=SOON_RUNWARE_NB3_MODEL,
+                 is_gemini_nb3_native_route=is_gemini_nb3_native_route,
                  is_comfly_image_provider=is_comfly_image_provider, match_seedream_image_spec=match_seedream_image_spec,
                  match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
                  load_upstream_direct=lambda: True,
@@ -87,6 +88,7 @@ def ns():
     bind_poll_download_ast('app/services/generation.py', {'_download_generation_asset', '_parallel_range_download', 'image_task_url_for_provider',
           'fetch_image_task_payload', 'image_query_outcome', 'wait_for_image_task', '_generate_soon_url_candidate',
           '_soon_seedream_wire_profile', 'image_request_wire_spec', '_generate_ai_image_impl',
+          '_native_nb3_requested_format', '_NATIVE_NB3_OUTPUT_FORMATS', '_with_soon_reference_nb3_format',
           '_extract_generation_image', '_split_image_reference_roles', '_require_image_reference_limit',
           '_raise_unavailable_image_reference',
           'open_reference_preparation', 'record_reference_preparation', 'snapshot_reference_preparation', 'clear_reference_preparation',

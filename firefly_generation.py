@@ -294,7 +294,7 @@ def is_soon_gemini_native_image_model(provider: Mapping[str, Any] | None, model:
     return value.startswith("gemini-") and ("image" in value or "nano-banana" in value)
 
 
-def is_gemini_nb3_8k_route(provider: Mapping[str, Any] | None, model: str) -> bool:
+def is_gemini_nb3_native_route(provider: Mapping[str, Any] | None, model: str) -> bool:
     if str(model or "").strip().casefold() != GEMINI_NATIVE_NB3_MODEL or not provider:
         return False
     protocol = _effective_protocol(provider, model)
@@ -338,8 +338,8 @@ def is_soon_openrouter_video_model(provider: Mapping[str, Any] | None, model: st
 
 
 def _soon_gemini_native_capabilities(model: str) -> dict[str, Any]:
-    # 原生 imageConfig.imageSize 收 1K/2K/4K，不靠 -2k/-4k 变体模型名（soon 的 /v1/models
-    # 没有这些变体，查询返回 model_not_found）。实测 gemini-nano-banana-2.1 imageSize=4K 出 5056x3392。
+    # 用原生 imageConfig.imageSize 而非 -2k/-4k 变体模型名：soon 的 /v1/models 不提供这些变体。
+    # 1K/2K/4K 是共用档；8K 只由通过原生 NB3 路由校验的调用者补入。
     identifier = str(model or "").strip().lower()
     capability: dict[str, Any] = {
         "aspect_ratios": _banana_aspect_ratios(identifier),
@@ -548,7 +548,7 @@ def normalize_image_model_capabilities(
         if (runware := specs.get(SOON_RUNWARE_NB3_MODEL)) and is_soon_runware_nb3_route(provider, model):
             normalized.pop("sizes", None)
             normalized.update(_soon_runware_nb3_capability(runware, raw))
-        if is_gemini_nb3_8k_route(provider, model):
+        if is_gemini_nb3_native_route(provider, model):
             # The canonical native capability supersedes a saved pre-8K catalog, including on explicit Gemini providers.
             normalized.update(_soon_gemini_native_capabilities(model))
             normalized["resolutions"].append("8k")
@@ -803,7 +803,7 @@ def route_image_generation(
             candidates_to_check.extend(models)
         for current_model in candidates_to_check:
             mismatches = _incompatible_parameters(request_snapshot, capabilities[current_model])
-            if resolution_tag == "8k" and not is_gemini_nb3_8k_route(provider, current_model) and "resolution" not in mismatches:
+            if resolution_tag == "8k" and not is_gemini_nb3_native_route(provider, current_model) and "resolution" not in mismatches:
                 mismatches.append("resolution")
             candidates.append((provider, current_model, capabilities[current_model], mismatches))
             if not mismatches:

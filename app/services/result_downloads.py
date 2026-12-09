@@ -26,6 +26,7 @@ import httpx
 
 from firefly_json_io import write_json_atomic
 from firefly_projects import InvalidMutation, ProjectHistoryUnavailable, ProjectNotFound, ProjectStoreError
+from app.media_types import TRACKED_IMAGE_OUTPUT_FORMATS, validated_image_format_metadata
 from app.services import download_route
 from app.services.project_history_settlement import settle_with_readable_history
 
@@ -911,6 +912,8 @@ class ResultDownloads:
                     item['candidate_index'] = candidate_index
                 if candidate in remote:
                     item.update(result_metadata(candidate, raw, now))
+                    if (requested_format := candidate.get('requested_format')) in TRACKED_IMAGE_OUTPUT_FORMATS:
+                        item['requested_format'] = requested_format
                 # Inline siblings also own checkpoint slots; journal suspension must not rebind either kind.
                 ids[id(candidate)] = item_id
                 queue['items'].append(item)
@@ -1029,7 +1032,8 @@ class ResultDownloads:
                     item['output'] = {'asset_id': record['asset_id'], 'kind': 'image', 'name': record['name'],
                                       'natural_w': width, 'natural_h': height,
                                       'output_id': item.get('output_id', 'output-' + item_id),
-                                      'output_order': item.get('index', queue['items'].index(item))}
+                                      'output_order': item.get('index', queue['items'].index(item)),
+                                      **validated_image_format_metadata(item.get('requested_format'), mime)}
                     item.update(actual_sha256=digest, status='succeeded', error='', downloaded_bytes=path.stat().st_size)
                     save()
                     path.unlink(missing_ok=True)

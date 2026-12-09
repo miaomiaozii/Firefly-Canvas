@@ -28,7 +28,7 @@ from local_edit import FLIP_DIRECTIONS
 from app.core import (AIReference, Any, BackgroundTask, BaseModel, CANVAS_TASKS, CANVAS_TASK_LOCK, CanvasMutationBatch, CanvasVideoRequest, Dict, FLY_IMPORT_UPLOAD_LOCK, Field, FileResponse, FireflyProjectCreateRequest, Future, GLOBAL_LOOP, HTTPException, Image, ImageGenerationRequest, InvalidMutation, JSONResponse, LLM_MESSAGE_MAX_LENGTH, LimitedFlyMultipartParser, List, Lock, Mapping, ModelRoutingError, MultiPartException, MultiPartParser, NODE_TYPE_CONVERSATION, NODE_TYPE_IMAGE, NODE_TYPE_LOCAL_EDIT, NODE_TYPE_PROMPT, NODE_TYPE_TASK, ONLINE_IMAGE_PROMPT_MAX_LENGTH, ONLINE_IMAGE_REFERENCE_MAX, ONLINE_VIDEO_REFERENCE_MAX, Optional, PHOTOSHOP_ROUND_TRIP_LOCK, PHOTOSHOP_ROUND_TRIP_MAX_MEDIA_BYTES, PHOTOSHOP_ROUND_TRIP_MAX_REQUESTS, PHOTOSHOP_ROUND_TRIP_REQUESTS, PHOTOSHOP_ROUND_TRIP_RETENTION_MS, PROJECT_AGENT_ADMISSION_LOCK, PROJECT_AGENT_EXECUTION_LOCKS, PROJECT_AGENT_EXECUTION_LOCKS_GUARD, PROJECT_AGENT_FUTURES, PROJECT_AGENT_MAX_PER_PROJECT, PROJECT_AGENT_RUNNING_IDS, PROJECT_AGENT_TASKS, PROJECT_AGENT_TASKS_LOCK, PROJECT_CONVERSATION_TASKS, PROJECT_CONVERSATION_TASKS_LOCK, PROJECT_IMAGE_GENERATION_FUTURES, PROJECT_IMAGE_GENERATION_MAX_PENDING, PROJECT_IMAGE_GENERATION_MAX_PER_PROJECT, PROJECT_IMAGE_GENERATION_ORPHANS, PROJECT_LIBRARY_SWITCH_LOCK, PROJECT_MEDIA_ADAPTER_PROJECT, PROJECT_MEDIA_IMPORT_FUTURES, PROJECT_MEDIA_IMPORT_MAX_PENDING, PROJECT_MEDIA_IMPORT_TASKS, PROJECT_MEDIA_IMPORT_TASKS_LOCK, PROJECT_VIDEO_CANDIDATE_INCOMPATIBLE_KEY, PROJECT_VIDEO_GENERATION_FUTURES, PROJECT_VIDEO_GENERATION_ORPHANS, Path, PhotoshopRoundTripCreateRequest, PhotoshopRoundTripReturnRequest, ProjectHistoryDeleteRequest, ProjectImageGenerationRequest, ProjectLocalEditRequest, ProjectMediaImportActive, ProjectMediaImportRequest, ProjectNotFound, ProjectOriginalDeleteRequest, ProjectStore, ProjectStoreError, ProjectVideoGenerationRequest, Request, RevisionConflict, StarletteUploadFile, Tuple, VIDEO_PROMPT_MAX_LENGTH, VideoGenerationRequest, _AGENT_FORBIDDEN_VALUE_TOKENS, _AGENT_IMAGE_PARAM_SCHEMA, _AGENT_PROMPT_PARAM_SCHEMA, _AGENT_TASK_INPUT_KEYS, _AGENT_VIDEO_PARAM_SCHEMA, _agent_clean_params, _agent_execution_tasks_from_plan, _agent_find_task_node, _agent_forbidden_value, _agent_memory_task_active, _agent_nodes_by_id, _agent_normalize_task, _agent_plan_from_node, _agent_plan_hash, _agent_plan_response, _agent_public_task, _agent_recovery_payload, _agent_task_canonical, _agent_task_layout, _agent_task_specs, _ensure_photoshop_loopback, _local_upload_kind_ext, _os, _photoshop_protocol_error, _photoshop_public_request, _photoshop_reset_processing, _photoshop_validate_display_name, _photoshop_validate_media_type, _sys, acquire_fly_import_slot, apply_angle_preset, as_rgba, asyncio, base64, canvas_has_pending_conversation, composite_preserve, composite_rect, content_type_for_path, conversation_node_by_id, conversation_task_response, conversation_task_snapshot, copy, encode_png, ensure_project_image_generation_executor, ensure_project_media_import_executor, ensure_same_origin_request, extract_images, extract_task_id_from_text, forget_project_conversation_ready_result, forget_project_conversation_task, functools, hashlib, httpx, inspect, is_agnes_provider, is_apimart_provider, is_runninghub_provider, is_volcengine_provider, is_yuli_provider, json, mimetypes, nullcontext, os, parse_size_pair, project_agent_execution_lock, project_agent_node, project_canvas_video_payload, project_has_active_image_generation, project_has_active_media_import, project_has_active_video_generation, project_has_recoverable_conversation_sidecars, project_lifecycle_lock, project_media_adapter_reference, project_video_candidate_preflight_incompatible_parameters, project_video_mark_candidate_incompatible, public_project_media_import_task, rasterize_preserve_mask, re, require_project_media_adapter_scope, reserve_project_image_task, reserve_project_video_task, runninghub_configured_video_model_definition, runninghub_is_image_to_video, runninghub_video_incompatible_parameters, selection_json, shutil, tempfile, time, urllib, uuid, validate_generated_image, validate_generated_video, validate_project_media_source)
 from app.core import _AGENT_FORBIDDEN_VALUE_TOKENS, _AGENT_IMAGE_PARAM_SCHEMA, _AGENT_PROMPT_PARAM_SCHEMA, _AGENT_TASK_INPUT_KEYS, _AGENT_VIDEO_PARAM_SCHEMA, _agent_clean_params, _agent_execution_tasks_from_plan, _agent_find_task_node, _agent_forbidden_value, _agent_memory_task_active, _agent_nodes_by_id, _agent_normalize_task, _agent_plan_from_node, _agent_plan_hash, _agent_plan_response, _agent_public_task, _agent_recovery_payload, _agent_task_canonical, _agent_task_layout, _agent_task_specs, _ensure_photoshop_loopback, _local_upload_kind_ext, _photoshop_protocol_error, _photoshop_public_request, _photoshop_reset_processing, _photoshop_validate_display_name, _photoshop_validate_media_type, image_generation_task_timeout_seconds, ProjectOriginalProjectWideRequest, ProjectOriginalRestoreRequest
 from app.media_responses import SafeMediaFileResponse, media_response_headers
-from app.media_types import sniff_media_type
+from app.media_types import TRACKED_IMAGE_OUTPUT_FORMATS, sniff_media_type
 from app.services.agent_host import agent_host_manager
 from app.services.agent_errors import agent_error
 from app.services.agent_refs import with_role_prefix
@@ -557,6 +557,8 @@ def _history_output_entries(generated_items: Any, kind: str = '') -> List[Dict[s
             for key in ('natural_w', 'natural_h'):
                 if type(item.get(key)) is int and item[key] > 0:
                     entry[key] = item[key]
+            if all(item.get(key) in TRACKED_IMAGE_OUTPUT_FORMATS for key in ('requested_format', 'actual_format')):
+                entry.update(requested_format=item['requested_format'], actual_format=item['actual_format'])
         entries.append(entry)
     return entries
 
@@ -1302,6 +1304,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                     project_id, route.provider_id, receipt['history_id'], candidate_index, slot,
                                     **({'before_poll': lambda: raise_if_project_image_task_cancelled(task_id)}
                                        if slot.get('soon_h3') else {}))
+                        image_data = _image_generation._with_soon_reference_nb3_format(
+                            image_data, slot['model'], image_parameters, slot.get('soon_reference_edit'))
                         if isinstance(raw, dict):
                             raw = {**raw, 'task_id': slot['task_id']}
                     else:
@@ -1394,6 +1398,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     candidates = []
                 if not candidates:
                     candidates = [image_data]
+                if (requested_format := image_data.get('requested_format')) in TRACKED_IMAGE_OUTPUT_FORMATS:
+                    # The chosen format belongs to the invocation, not untrusted response metadata.
+                    candidates = [{**candidate, 'requested_format': requested_format} for candidate in candidates]
                 if wire_config := image_data.get('gemini_image_config'):
                     gemini_config = wire_config
                 provider_elapsed = _app_main.now_ms() - candidate_start
@@ -2602,6 +2609,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                                 if existing:
                                     recovered[ordinal] = existing
                                     continue
+                                candidate = _image_generation._with_soon_reference_nb3_format(
+                                    candidate, slot['model'], task['request_payload'], slot.get('soon_reference_edit'))
                                 archived = await archive_project_generated_image(project_id, candidate, ordinal)
                                 recovered[ordinal] = {**archived, 'output_id': output_id,
                                                       **({'output_order': item['index']} if 'index' in item else {})}
@@ -2767,6 +2776,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                         await asyncio.to_thread(_app_main.project_store_call, 'merge_image_generation_usage',
                             project_id, snapshot['result_node_id'], task_id, receipt['history_id'], index, observed)
                     for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
+                        candidate = _image_generation._with_soon_reference_nb3_format(
+                            candidate, slot['model'], snapshot['request_payload'], slot.get('soon_reference_edit'))
                         item = await archive_project_generated_image(project_id, candidate, ordinal)
                         identity = _image_slot_output_key(task_id, index, ordinal)
                         recovered.append({**item, 'output_id': f'output-{identity}'})

@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {createCanvasContext, evaluate, JS_DIR, loadModules} from './harness.mjs';
 import {declarations} from './smart-human-handlers-harness-392.mjs';
+import {Element} from './history-dom-493.mjs';
 
 const shared = JSON.parse(readFileSync(new URL('../fixtures/enum-image-ratio-686.json', import.meta.url), 'utf8'));
 const {model} = shared;
@@ -82,11 +83,56 @@ const nativeModel = 'gemini-nano-banana-3';
 const nativeRatios = specs.image_models[nativeModel].parameters.aspect_ratio.options;
 const nativeCapability = {aspect_ratios:nativeRatios, resolutions:['1k','2k','4k','8k']};
 
+test('#705: existing format picker reads the native spec and explains PNG and WebP only on the native route', () => {
+    const {ctx, settings} = fixture({model:nativeModel}, nativeCapability);
+    const spec = ctx.modelSpecs.image_models[nativeModel];
+    const {output_format, ...paramsWithoutFormat} = spec.parameters;
+    ctx.modelSpecs = {image_models:{...specs.image_models, [nativeModel]:{...spec, parameters:paramsWithoutFormat}}};
+    assert.equal(ctx.renderOutputFormatControl(), '', 'no spec parameter means no picker');
+    assert.equal(ctx.apiImageOutputFormat(settings), '', 'no spec parameter means no derived format');
+    assert.equal(settings.outputFormat, undefined, 'rendering does not persist a fallback');
+
+    ctx.modelSpecs.image_models[nativeModel].parameters.output_format = output_format;
+    const root = new Element();
+    const buttons = () => {
+        root.innerHTML = ctx.renderOutputFormatControl();
+        const control = root.querySelector('.output-format-control');
+        assert.ok(control);
+        return control.querySelectorAll('[data-smart-param="outputFormat"]');
+    };
+    assert.equal(ctx.apiImageOutputFormat(settings), 'jpeg');
+    const options = buttons();
+    assert.deepEqual(options.map(button => button.dataset.smartValue).sort(), ['jpeg','png','webp']);
+    for(const button of options){
+        const jpeg = button.dataset.smartValue === 'jpeg';
+        assert.equal(button.getAttribute('aria-pressed'), String(jpeg));
+        const note = button.querySelector('.native-format-option-note');
+        assert.equal(note?.textContent, jpeg ? undefined : '目前上游实际返回 JPEG，上游支持后自动生效');
+    }
+    settings.outputFormat = 'webp';
+    assert.equal(buttons().find(button => button.dataset.smartValue === 'webp').getAttribute('aria-pressed'), 'true');
+
+    const openai = fixture({model:nativeModel, outputFormat:'png'}, {...nativeCapability, resolutions:['1k','2k','4k']});
+    openai.ctx.modelSpecs = ctx.modelSpecs;
+    openai.ctx.providers[0].model_protocols = {[nativeModel]:'openai'};
+    assert.equal(openai.ctx.renderOutputFormatControl(), '');
+    assert.equal(openai.ctx.apiImageOutputFormat(openai.settings), '');
+
+    const runware = fixture();
+    assert.equal(runware.ctx.apiImageOutputFormat(runware.settings), 'png');
+    assert.match(runware.ctx.renderOutputFormatControl(), /output-format-control/);
+    assert.doesNotMatch(runware.ctx.renderOutputFormatControl(), /native-format-option-note/);
+});
+
 test('#701: only the advertised native NB3 picker offers 8K with a nearby non-modal hint', () => {
     const {ctx, settings} = fixture({model:nativeModel, resolution:'8k'}, nativeCapability);
     const picker = ctx.renderSizePickerControl();
     for(const tier of nativeCapability.resolutions) assert.match(picker, new RegExp(`data-smart-value="${tier}"`));
-    assert.match(picker, /class="size-picker-option active"[^>]*data-smart-value="8k"><span>8K<\/span><small[^>]*>约 2–3 分钟，单张约 20–40 MB<\/small>/);
+    assert.match(picker, /class="size-picker-option active"[^>]*data-smart-value="8k"><span>8K<\/span><small[^>]*>约 2–3 分钟，按当前返回的 JPEG 估算，单张约 20–40 MB<\/small>/);
+    for(const requested of ['png','webp']){
+        settings.outputFormat = requested;
+        assert.equal(ctx.renderSizePickerControl(), picker, '8K estimate is for JPEG returned today, not the request');
+    }
     assert.doesNotMatch(picker, /<dialog|role="(?:alertdialog|dialog)"/);
     assert.match(ctx.sizePickerLabel(), /1:1 · 8K/);
 

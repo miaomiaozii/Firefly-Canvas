@@ -11,9 +11,10 @@ from ._base import *  # noqa: F401,F403
 import app.services as _svc  # noqa: E402
 from app.core import _local_upload_kind_ext, banana_model_family, bounded_seedream_size, clamp_size_to_spec, looks_like_gemini_image_model, model_spec_for  # noqa: E402,F401
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
-from app.media_types import MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_BYTES as _MEDIA_PROBE_BYTES, sniff_media_type as _sniff_media_type
+from app.media_types import (MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_BYTES as _MEDIA_PROBE_BYTES,
+                             sniff_media_type as _sniff_media_type, validated_image_format_metadata)
 from firefly_diagnostics import emit as _diag_emit
-from firefly_generation import (SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_gemini_nb3_8k_route, is_soon_openrouter_video_model, is_soon_provider,
+from firefly_generation import (GEMINI_NATIVE_NB3_MODEL, SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_gemini_nb3_native_route, is_soon_openrouter_video_model, is_soon_provider,
                                 match_bounded_image_model_spec, match_seedream_image_spec,
                                 soon_gemini_native_model, soon_image_size_alignment)
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, GeminiImageMissing, UpstreamImageFailure, classify_generation_failure,
@@ -1894,6 +1895,27 @@ def _gemini_generation_reference_part(r) -> dict:
         return {'fileData': {'fileUri': r.passthrough_value}}
     return {'inlineData': {'mimeType': r.current_mime, 'data': base64.b64encode(r.current_raw()).decode('ascii')}}
 
+# #591: Soon 标准分辨率参考图走原 multipart，不带格式字段；下表只用于 generateContent。
+_NATIVE_NB3_OUTPUT_FORMATS = {
+    'jpeg': (None, None),
+    'png': ('IMAGE_PNG', 'image/png'),
+    # Gemini ImageResponseFormat documents only JPEG and PNG (#705); don't send an unknown enum.
+    'webp': (None, 'image/webp'),
+}
+
+
+def _native_nb3_requested_format(image_parameters):
+    parameters = image_parameters if isinstance(image_parameters, dict) else {}
+    value = str(parameters.get('output_format') or '').strip().casefold()
+    return value if value in _NATIVE_NB3_OUTPUT_FORMATS else 'jpeg'
+
+
+def _with_soon_reference_nb3_format(image, model, image_parameters, soon_reference_edit):
+    if soon_reference_edit and str(model or '').strip().casefold() == GEMINI_NATIVE_NB3_MODEL:
+        return {**image, 'requested_format': _native_nb3_requested_format(image_parameters)}
+    return image
+
+
 async def generate_gemini_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None):
     model_name = gemini_model_name(soon_gemini_native_model(provider, model))
     endpoint = _svc.gemini_endpoint_url(provider, model_name)
@@ -1902,6 +1924,14 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     prepared_refs = _budgeted_prepared_references((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX])
     image_config = gemini_image_config(size, image_parameters, model=model_name)
     generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
+    requested_format = None
+    if model_name.casefold() == GEMINI_NATIVE_NB3_MODEL:
+        requested_format = _native_nb3_requested_format(image_parameters)
+        gemini_mime, vertex_mime = _NATIVE_NB3_OUTPUT_FORMATS[requested_format]
+        if vertex_mime:
+            generation_config['imageConfig'] = {**image_config, 'imageOutputOptions': {'mimeType': vertex_mime}}
+        if gemini_mime:
+            generation_config['responseFormat'] = {'image': {'mimeType': gemini_mime}}
 
     def build_gemini_request(refs_list):
         parts = [{'text': prompt.strip()}]
@@ -1928,7 +1958,10 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
         except HTTPException as exc:
             raise GeminiImageMissing(_gemini_no_image_detail(raw, prompt, provider, _sent_request.headers)) from exc
         # Keep wire parameters separate from provider-controlled response data (ADR 0006).
-        return ({**image, 'gemini_image_config': image_config}, raw)
+        result = {**image, 'gemini_image_config': image_config}
+        if requested_format is not None:
+            result['requested_format'] = requested_format
+        return result, raw
 
 
 def _gemini_no_image_detail(raw, prompt, provider, headers):
@@ -3043,7 +3076,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     provider = approved_provider if approved_provider is not None else (
         _svc._main('get_api_provider_exact')(provider_id) if preserve_model else _svc._main('get_api_provider_required')(provider_id))
     if image_requests_8k(size, image_parameters):
-        if not is_gemini_nb3_8k_route(provider, model):
+        if not is_gemini_nb3_native_route(provider, model):
             raise HTTPException(status_code=400, detail='只有原生 Nano Banana 3 支持 8K。')
         # The legacy Soon multipart edit endpoint only sends 1K/2K/4K. Keep 8K on generateContent even with references.
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
@@ -3063,6 +3096,9 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     if any(not is_explicit_image_mask(ref) for ref in reference_images or []):
         edit_provider = _soon_reference_edit_provider(provider, model)
     soon_reference_edit = edit_provider is not provider
+    if (not soon_reference_edit and is_gemini_nb3_native_route(provider, model)
+            and _native_nb3_requested_format(image_parameters) != 'jpeg'):
+        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
     runtime_provider = edit_provider if soon_reference_edit else _soon_url_auto_provider(provider, model)
     if runtime_provider is not provider:
         provider = runtime_provider
@@ -3405,7 +3441,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 raise HTTPException(status_code=502, detail=f'{provider_name} 图片接口返回了未完成的 keepalive 响应，未返回图片数据。请重试或降低尺寸；响应片段：{resp_text[:200]}') from exc
             raise HTTPException(status_code=502, detail=f'{provider_name} 图片接口返回非 JSON 响应（状态 {response.status_code}）：{resp_text}') from exc
         try:
-            return (_extract_generation_image(raw, response), raw)
+            image = _extract_generation_image(raw, response)
+            return (_with_soon_reference_nb3_format(image, model, image_parameters, soon_reference_edit), raw)
         except HTTPException as exc:
             if image_request_mode == 'openai-responses':
                 fallback_image = responses_output_text_image(raw)
@@ -3434,7 +3471,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             # The poll response may omit the submission id; retrieval must retain its original identity (#493).
             if isinstance(task_result, dict) and not extract_task_id(task_result):
                 task_result = {**task_result, 'task_id': task_id}
-            return (extract_image(task_result), task_result)
+            image = _with_soon_reference_nb3_format(extract_image(task_result), model, image_parameters, soon_reference_edit)
+            return image, task_result
         except Exception as exc:
             if isinstance(exc, HTTPException) or AGENT_IMAGE_ATTEMPT.get():
                 setattr(exc, 'upstream_task_id', task_id)
@@ -3610,7 +3648,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
         width, height, mime_type = await asyncio.to_thread(validate_generated_image, BytesIO(content))
         _record_current_image_decode('image', (time.perf_counter() - started) * 1000, len(content))
         filename = generated_image_filename(index, mime_type)
-        record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media', project_id, content, filename, mime_type, source_info)
+        record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media', project_id, content, filename, mime_type, {**source_info, 'name': filename})
     else:
         value = str(image_data.get('value') or '').strip()
         local_path = _svc._main('output_file_from_url')(value)
@@ -3647,7 +3685,9 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
             raise ProjectStoreError('在线模型没有返回可归档的图片')
     store = _svc._main('FIREFLY_PROJECT_STORE')
     await asyncio.to_thread(store.prewarm_project_cover, project_id, record['asset_id'])
-    return {'asset_id': record['asset_id'], 'kind': 'image', 'name': record.get('name') or filename, 'natural_w': width, 'natural_h': height}
+    return {'asset_id': record['asset_id'], 'kind': 'image', 'name': record.get('name') or filename,
+            'natural_w': width, 'natural_h': height,
+            **validated_image_format_metadata(image_data.get('requested_format'), mime_type)}
 
 async def archive_project_generated_video(project_id: str, video_data: Dict[str, Any], index: int, *, store_io=asyncio.to_thread, source_locator=None) -> Dict[str, Any]:
     """Verify and atomically archive one online-video result as project media."""

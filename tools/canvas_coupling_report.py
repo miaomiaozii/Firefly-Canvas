@@ -178,6 +178,7 @@ CATEGORY_BY_NAME = {
     "syncAgentDock": "hub",
     "rebuildMarkedAssetIdsFromNodeFlags": "hub",
     "syncProjectMarkedMediaView": "hub",  # #568: project receipt replay refreshes the media module’s star view.
+    "imageFormatWarningHtml": "hub",  # #705: node and history share the same verified-format warning.
     "toggleGroupRefFrame": "hub",
     "canvasUndoConversationIntentsAllowed": "hub",
     "pushAgentHostSettingsUndo": "hub",

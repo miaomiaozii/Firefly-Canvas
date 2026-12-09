@@ -3,12 +3,25 @@ from pathlib import Path
 
 MEDIA_PROBE_BYTES = 8192
 UNKNOWN_MEDIA_TYPE = 'application/octet-stream'
+TRACKED_IMAGE_OUTPUT_FORMATS = ('jpeg', 'png', 'webp')
 MEDIA_EXTENSIONS = {
     'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp',
     'image/gif': '.gif', 'video/mp4': '.mp4', 'video/webm': '.webm',
     'video/quicktime': '.mov', 'audio/mpeg': '.mp3', 'audio/wav': '.wav',
     'audio/mp4': '.m4a',
 }
+
+
+def validated_image_format_metadata(requested_format: object, mime_type: str) -> dict[str, str]:
+    """Attach provenance only for opted-in requests and byte-validated MIME types."""
+    if not isinstance(requested_format, str) or requested_format not in TRACKED_IMAGE_OUTPUT_FORMATS:
+        return {}
+    if not mime_type.startswith('image/'):
+        return {}
+    actual_format = mime_type.removeprefix('image/')
+    if actual_format not in TRACKED_IMAGE_OUTPUT_FORMATS:
+        return {}
+    return {'requested_format': requested_format, 'actual_format': actual_format}
 
 
 def _ebml_number(data: bytes, offset: int, *, keep_marker: bool = False) -> tuple[int, int]:

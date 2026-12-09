@@ -37,7 +37,8 @@ from app.services.generation_failures import (
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.model_specs import load_specs
 from firefly_generation import (
-    SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
+    GEMINI_NATIVE_NB3_MODEL, SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_gemini_nb3_native_route,
+    is_soon_provider, match_bounded_image_model_spec,
     match_seedream_image_spec, soon_image_size_alignment,
 )
 
@@ -49,7 +50,11 @@ SPEC.loader.exec_module(transport)
 
 def bodies(path, names, ns):
     tree = ast.parse((BASE / path).read_text(encoding='utf-8'))
-    chosen = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in names]
+    chosen = [node for node in tree.body if (
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names
+        or isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names
+    )]
     exec(compile(ast.Module(body=chosen, type_ignores=[]), path, 'exec'), ns)
     return ns
 
@@ -96,7 +101,8 @@ def pipeline(monkeypatch, tmp_path):
     bodies('app/services/media.py', {'_generation_reference_value', 'generation_reference_bytes', 'generation_reference_to_data_url', 'is_explicit_image_mask'}, media.__dict__)
     bodies('app/services/conversation.py', {'gemini_generation_reference_part'}, ns)
     ns.update(httpx=httpx, asyncio=asyncio, time=time, random=random, json=json, uuid=uuid, Path=Path,
-              SOON_RUNWARE_NB3_MODEL=SOON_RUNWARE_NB3_MODEL,
+              GEMINI_NATIVE_NB3_MODEL=GEMINI_NATIVE_NB3_MODEL, SOON_RUNWARE_NB3_MODEL=SOON_RUNWARE_NB3_MODEL,
+              is_gemini_nb3_native_route=is_gemini_nb3_native_route,
               tempfile=tempfile, urllib=urllib, logger=logging.getLogger('pipeline493'),
               ProjectStoreError=RuntimeError, ONLINE_IMAGE_REFERENCE_MAX=16,
               gemini_model_name=lambda m: m, soon_gemini_native_model=lambda p,m: m,
@@ -138,7 +144,9 @@ def pipeline(monkeypatch, tmp_path):
     bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider',
            '_soon_reference_edit_provider'}, ns)
     bodies('app/services/generation.py', {'generate_gemini_provider_image', 'Image429RetryBudget', 'run_provider_generation_with_backoff',
-           '_gemini_generation_reference_part', '_split_image_reference_roles', '_require_image_reference_limit', '_spec_reference_limit', '_raise_unavailable_image_reference',
+           '_native_nb3_requested_format', '_NATIVE_NB3_OUTPUT_FORMATS', '_with_soon_reference_nb3_format',
+           '_gemini_generation_reference_part',
+           '_split_image_reference_roles', '_require_image_reference_limit', '_spec_reference_limit', '_raise_unavailable_image_reference',
            '_extract_generation_image', '_soon_seedream_wire_profile', 'image_request_wire_spec',
            '_generate_ai_image_impl', '_generate_soon_url_candidate', 'save_ai_image_to_output', '_download_generation_asset', '_parallel_range_download'}, ns)
     ns.update(math=math, load_specs=load_specs, run_blocking_to_completion=run_blocking_to_completion,

@@ -7,6 +7,7 @@ import asyncio
 import threading
 from io import BytesIO
 
+import httpx
 import pytest
 from PIL import Image
 from fastapi import HTTPException
@@ -182,6 +183,58 @@ def test_nb3_posts_native_generate_content_with_image_config(parameters, expecte
     assert body["generationConfig"]["imageConfig"] == expected
     assert body["generationConfig"]["responseModalities"] == ["TEXT", "IMAGE"]
     assert "model" not in body and "aspect_ratio" not in body and "image_size" not in body
+
+
+def test_nb3_705_declares_native_format_options_and_jpeg_default():
+    declared = get_model_spec(NB3)['parameters']['output_format']
+    assert declared['options'] == ['png', 'jpeg', 'webp']
+    assert declared['default'] == 'jpeg'
+
+
+@pytest.mark.parametrize('output_format,tier,with_reference', [
+    (None, '1k', False), ('jpeg', '1k', False),
+    ('png', '1k', False), ('webp', '1k', False),
+    ('png', '1k', True), ('webp', '8k', True),
+])
+def test_nb3_705_format_fields_on_exact_native_wire(monkeypatch, output_format, tier, with_reference):
+    provider = (soon_nb3_provider(model_protocols={NB3: 'gemini'})
+                if with_reference and tier == '1k' else soon_nb3_provider())
+    seen = []
+
+    def upstream(request):
+        seen.append(request)
+        return httpx.Response(200, json=NATIVE_RESPONSE)
+
+    def client_for_nb3_705(*args, **kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+
+    reference_url = 'https://refs.invalid/nb3-705.png'
+    refs = [{'url': reference_url, 'role': 'image'}] if with_reference else []
+    parameters = {'aspect_ratio': '1:1', 'resolution': tier}
+    if output_format is not None:
+        parameters['output_format'] = output_format
+    monkeypatch.setattr(generation, '_create_image_transport_client', client_for_nb3_705)
+    monkeypatch.setattr(APP, 'get_api_provider_exact', lambda _provider_id: provider)
+    monkeypatch.setattr(APP, 'provider_env_key_value', lambda *_: 'fake-nb3-705')
+    image, _ = asyncio.run(APP.generate_ai_image(
+        'offline output format', '1K' if tier == '1k' else '8K', 'auto', NB3, refs,
+        provider['id'], preserve_model=True, image_parameters=parameters,
+    ))
+    request, = seen
+    assert request.url.path == '/v1beta/models/gemini-nano-banana-3:generateContent'
+    image_config = {'aspectRatio': '1:1', 'imageSize': tier.upper()}
+    expected_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
+    if output_format in {'png', 'webp'}:
+        image_config['imageOutputOptions'] = {'mimeType': f'image/{output_format}'}
+    if output_format == 'png':
+        expected_config['responseFormat'] = {'image': {'mimeType': 'IMAGE_PNG'}}
+    parts = [{'text': 'offline output format'}]
+    if with_reference:
+        parts.append({'fileData': {'fileUri': reference_url}})
+    expected_body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': expected_config}
+    assert request.content == httpx.Request('POST', request.url, json=expected_body).content
+    assert image['gemini_image_config'] == {'aspectRatio': '1:1', 'imageSize': tier.upper()}
+    assert image['requested_format'] == (output_format or 'jpeg')
 
 
 def test_nb3_701_reference_request_keeps_8k_on_native_wire_and_read_budget():

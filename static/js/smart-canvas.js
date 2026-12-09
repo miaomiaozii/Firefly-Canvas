@@ -3379,9 +3379,13 @@ function apiImageModelSpec(sourceSettings=settings){
     const specModel = capability?.spec_model || String(sourceSettings?.model || '').trim();
     return modelSpecs?.image_models?.[specModel] || null;
 }
-// 只有 model_specs 声明了 output_format 的模型才发该字段（#330 MiniMax H3）；其他协议不读。
+function apiImageOutputFormatParam(sourceSettings=settings){
+    // #705: #701's native route capability excludes OpenAI overrides of the same model ID.
+    if(String(sourceSettings?.model || '').trim() === 'gemini-nano-banana-3' && !apiImageSupportsNativeNb3EightK(sourceSettings)) return null;
+    return apiImageModelSpec(sourceSettings)?.parameters?.output_format;
+}
 function apiImageOutputFormat(sourceSettings=settings){
-    const param = apiImageModelSpec(sourceSettings)?.parameters?.output_format;
+    const param = apiImageOutputFormatParam(sourceSettings);
     if(!param || !Array.isArray(param.options)) return '';
     const value = String(sourceSettings.outputFormat || '');
     return param.options.includes(value) ? value : String(param.default || '');
@@ -4080,15 +4084,22 @@ function renderSizePickerControl(prefix='', includeSource=false){
     </div>`;
 }
 function renderOutputFormatControl(){
-    const param = apiImageModelSpec(settings)?.parameters?.output_format;
+    const param = apiImageOutputFormatParam(settings);
     if(!param || !Array.isArray(param.options)) return '';
     const value = apiImageOutputFormat(settings);
+    const native = apiImageSupportsNativeNb3EightK(settings);
+    const options = param.options.map(k => {
+        const selected = k === value;
+        const note = native && (k === 'png' || k === 'webp') ? `<small class="native-format-option-note">${escapeHtml(tr('smart.nativeFormatOptionNote'))}</small>` : '';
+        const label = escapeHtml(String(k).toUpperCase());
+        return `<button type="button" class="${selected ? 'active' : ''}" data-smart-param="outputFormat" data-smart-value="${escapeAttr(k)}"${native ? ` aria-pressed="${selected}"` : ''}>${label}${note}</button>`;
+    }).join('');
     return `<div class="smart-control output-format-control">
         <button class="smart-pill" type="button" ${imageParamNameAttributes(value.toUpperCase())}><svg class="ico" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg><span>${escapeHtml(value.toUpperCase())}</span></button>
         <div class="smart-popover compact-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.outputFormat'))}</div>
-            <div class="seg-row">
-                ${param.options.map(k => `<button type="button" class="${k === value ? 'active' : ''}" data-smart-param="outputFormat" data-smart-value="${escapeHtml(k)}">${escapeHtml(String(k).toUpperCase())}</button>`).join('')}
+            <div class="seg-row${native ? ' native-format-options' : ''}">
+                ${options}
             </div>
         </div>
     </div>`;
@@ -10950,9 +10961,6 @@ setInterval(() => {
     });
 }, 1000);
 function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, completedImgs=[], candidatePhases=[], taskInfo=null, nodeId='', activeBatch=null){
-    // #90：待出图格子可点击 → 任务详情弹窗（nodeId 空时不挂点击属性）。
-    // 占位数量按真实并发数渲染（上限 8），与 pendingBoxSize 的网格公式保持一致，
-    // 避免「8 张并发只显示 4 个占位」以及框尺寸与网格不一致。
     // #581: a retrieval card replaces one cell, never the active grid or its sizing.
     const total = Math.max(1, Math.min(8, Number(count) || 1));
     const label = queued ? tr('smart.queuedWaiting') : tr('canvas.generating');
@@ -10970,7 +10978,7 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
         const row = slot(0);
         if(row?.item) return downloadCell(row, 0, 'width:100%;height:100%');
         const first = row?.output ? imageForDisplay(row.output) : null;
-        if(first?.url) return `<div class="loading-cell single filled generation-filled-cell" style="width:100%;height:100%" data-image-index="${row.outputIndex}">${thumbMediaHtml(first)}</div>`;
+        if(first?.url) return `<div class="loading-cell single filled generation-filled-cell" style="width:100%;height:100%" data-image-index="${row.outputIndex}" data-output-id="${escapeAttr(first.output_id || '')}">${thumbMediaHtml(first)}${imageFormatWarningHtml(first)}</div>`;
         // node-body 已包含外边距；不能再用节点外框尺寸，否则占位框越界。
         return `<div class="loading-cell single generation-placeholder${queued ? ' queued' : ''}${nodeId ? ' batch-cell-clickable' : ''}" style="width:100%;height:100%" role="status" aria-label="${escapeAttr(label)}"${nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="0" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : ''}>${copy}</div>`;
     }
@@ -10985,7 +10993,9 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
         if(row?.item) return downloadCell(row, index, `width:${w}px;height:${h}px`);
         const doneImg = row?.output ? imageForDisplay(row.output) : null;
         if(doneImg?.url){
-            return `<div class="loading-cell filled generation-filled-cell" data-image-index="${row.outputIndex}" role="img" aria-label="${escapeAttr(`${index + 1}/${total}`)}">${thumbMediaHtml(doneImg)}</div>`;
+            // The image role flattens descendants; a mismatch needs its own accessible status.
+            const warning = imageFormatWarningHtml(doneImg);
+            return `<div class="loading-cell filled generation-filled-cell" data-image-index="${row.outputIndex}" data-output-id="${escapeAttr(doneImg.output_id || '')}" role="${warning ? 'group' : 'img'}" aria-label="${escapeAttr(`${index + 1}/${total}`)}">${thumbMediaHtml(doneImg)}${warning}</div>`;
         }
         // #90: unopened generation cells retain access to task details.
         const cellDetail = nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="${index}" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : '';
@@ -11146,7 +11156,7 @@ function nodeBodyHtml(node, layout, state=null){
     if(body === 'video') return recoveryOverlay;
     if(body === 'retrieval') return recoveryOverlay + window.canvasResultRetrieval.nodeHtml(node, layout, (source, index, style) => {
         const img = imageForDisplay(source);
-        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
+        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
     }, retrieval.group);
     if(body === 'recover') return recoveryOverlay + imageTaskRecoverBodyHtml(node, recoverTask, layout);
     if(body === 'failure') return failedGenerationBodyHtml(node, failure, layout, recoveries);
@@ -11160,31 +11170,27 @@ function nodeBodyHtml(node, layout, state=null){
     if(partialBatch || imgs.length > 1 || (imgs.length === 1 && Number(node?._batchTotal) > 1)){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
         const maxHeight = Number(layout.gridHeight) || mediaGroupGridHeight(imgs, layout.cols, visibleRows, layout.thumb);
-        // 固化比例（_generationAspect）存在时，缩略格尺寸锁定为 thumb×cellH，
-        // 图在格内 contain 居中——行高不再由图片自身比例决定，卡片尺寸与占位阶段一致。
-        // 批量节点没有固化比例时（旧数据），按批量缩略格规范 4:3 兜底。
-        // 批量结果格与占位格共用几何；历史抽屉不共享这套尺寸。
-        // #637 C：完成态自然比例（naturalBatch）不锁 4:3，格子按每张图自身比例，列宽取 layout.colWidths。
+        // 固化比例保证结果与占位的卡片尺寸一致；旧批次缺比例时按 4:3 兜底。
+        // #637：完成态允许各列采用实际比例，不再锁 4:3。
         const fixedAspect = node?._generationAspect || (Number(node?._batchTotal) > 1 ? {w:BATCH_THUMB.ASPECT.w, h:BATCH_THUMB.ASPECT.h} : null);
         const isBatchSpec = !layout.naturalBatch && (Boolean(layout.batchThumbHeight) || Number(layout.thumb) === BATCH_THUMB.WIDTH && (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0));
         const fixedCellH = layout.naturalBatch ? 0 : isBatchSpec ? (layout.batchThumbHeight || BATCH_THUMB.HEIGHT) : (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0) ? Math.round(layout.thumb * Number(fixedAspect.h) / Math.max(1, Number(fixedAspect.w))) : 0;
         const thumbItemStyleFor = img => fixedCellH > 0 ? `--thumb-w:${layout.thumb}px;--thumb-h:${fixedCellH}px` : thumbItemStyle(img, layout.thumb);
         const gridGapStyle = (isBatchSpec || layout.batchGap) ? `; gap:${layout.batchGap ?? BATCH_THUMB.GAP}px` : '';
-        // 自然比例列宽必须与 imageLayout 的实际列宽一致；固化比例使用等宽列。
         const gridColStyle = (fixedCellH > 0 || !Array.isArray(layout.colWidths) || layout.colWidths.length !== layout.cols) ? '' : `grid-template-columns:${layout.colWidths.map(w => `${Math.round(w)}px`).join(' ')};`;
         // 批量生图终态（未运行中）若只成功部分张数：补齐缺失的格子为虚线空位，
         // 让网格几何与占位/生图阶段完全一致，避免 3/8 时只浮 3 张图、框内大片空白。
         const batchSlots = !node.pending && Number(node?._batchTotal) > 1 ? Math.min(8, Number(node._batchTotal)) : 0;
         const missingSlots = isBatchSpec && fixedCellH > 0 || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
         const emptySlotHtml = Array.from({length:missingSlots}, () => `<div class="thumb-empty-slot" style="${thumbItemStyleFor(imgs[0])}" aria-hidden="true"></div>`).join('');
-        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
+        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
         const slots = partialBatch ? partialBatch.slots.map(slot => slot.imageIndex >= 0
             ? thumbHtml(imgs[slot.imageIndex], slot.imageIndex, partialBatch.slotImages[slot.index])
             : smartPartialBatchSlotHtml(partialBatch, slot, thumbItemStyleFor(partialBatch.slotImages[slot.index]))).join('') : '';
         const otherImages = imgs.map((img, i) => partialBatch?.used.has(i) ? '' : thumbHtml(img, i)).join('');
         return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${slots}${otherImages}${partialBatch ? '' : emptySlotHtml}</div>`;
     }
-    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
+    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}${imageFormatWarningHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
     if(body === 'regen'){
         const action = actions.regenerate
             ? `<button type="button" class="generation-failed-url" data-regenerate-node>${ico('refresh-cw')}<span>${escapeHtml(tr('smart.regenerate'))}</span></button>` : '';

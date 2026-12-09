@@ -9,7 +9,7 @@ from app.core import (
 )
 from app.services import generation, soon_h3_fal as h3
 from app.services.providers import _soon_url_auto_provider
-from firefly_generation import SOON_RUNWARE_NB3_MODEL
+from firefly_generation import SOON_RUNWARE_NB3_MODEL, is_gemini_nb3_native_route
 
 
 def agent_image_wire_fields(provider, model, size, quality, image_parameters, *, has_images=False, has_masks=False) -> dict | None:
@@ -34,7 +34,11 @@ def agent_image_wire_fields(provider, model, size, quality, image_parameters, *,
         return None
     if effective_protocol(provider, model) == 'gemini':
         image_config = gemini_image_config(size, image_parameters, model=model)
-        return {'aspect_ratio': image_config['aspectRatio'], 'resolution': image_config['imageSize']}
+        fields = {'aspect_ratio': image_config['aspectRatio'], 'resolution': image_config['imageSize']}
+        if is_gemini_nb3_native_route(provider, model) and (image_parameters or {}).get('output_format'):
+            # Explicit JPEG selects the native default without sending a MIME hint.
+            fields['output_format'] = generation._native_nb3_requested_format(image_parameters)
+        return fields
     if is_volcengine_provider(provider):
         return {'size': normalize_volcengine_size(size, model, preserve_size=True, image_parameters=image_parameters)}
     if is_minimax_provider(provider):

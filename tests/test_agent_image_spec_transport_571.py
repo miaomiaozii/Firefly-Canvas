@@ -15,13 +15,14 @@ import pytest
 import main
 from app.routers import api_project_library
 from app.services import generation
-from tests.test_agent_batch_400 import confirm, fx, patch_node, rest, status_until  # noqa: F401
+from tests.test_agent_batch_400 import confirm, fx, mcp, patch_node, rest, status_until  # noqa: F401
 from tests.test_agent_batch_confirmation_transports_487 import _transports_start_batch_487, dispatch, read_gate
 from tests.test_agent_batch_preview_edit_487 import _preview_edit_mutate_487, next_gate
 from tests.test_agent_generation_failures_401 import operation_results, wait_task  # noqa: F401
 
 
 GPT = 'gpt-image-2'
+NB3 = 'gemini-nano-banana-3'
 H3 = 'MiniMax-H3-Image'
 DIRECT, MINIMAX, SOON = 'spec571-direct', 'spec571-h3', 'spec571-soon'
 HOSTS = {'direct571.invalid': DIRECT, 'minimax571.invalid': MINIMAX, 'api.soonstudio.ai': SOON}
@@ -370,6 +371,91 @@ def test_soon_catalog_quality_is_rejected_without_post(fx, spec_wire_capture, qu
     assert re.search(r'不(?:会|能)?发送|未发送|不下发|does not send|not sent|not serialize', message, re.IGNORECASE), detail
     assert re.search(r'无(?:可选|支持)|(?:选项|可选值).*(?:空|无)|\[\]|no (?:supported |available )?options',
                      json.dumps(detail, ensure_ascii=False), re.IGNORECASE), detail
+
+
+def seed_native_nb3(fx):
+    fx.providers[:] = [{'id': SOON, 'enabled': True, 'primary': True, 'protocol': 'openai',
+                        'base_url': 'https://api.soonstudio.ai/v1', 'api_key': 'offline', 'image_models': [NB3]}]
+    seed_image_spec_canvas(fx, provider=SOON, model=NB3, resolution='1k')
+
+
+@pytest.mark.parametrize('requested_format', ['png', 'jpeg', 'webp', None])
+def test_native_nb3_agent_write_is_visible_in_preflight(fx, requested_format):
+    seed_native_nb3(fx)
+    if requested_format:
+        response = update(fx, {'outputFormat': requested_format})
+        assert response.status_code == 200 and response.json()['success'], response.text
+    preview = call_image_spec_route(fx, 'preflight', node_ids=['b'])
+    row, = preview['items']
+    assert row['output_format'] == requested_format
+    event = pending(fx, 'trigger', node_id='b')
+    assert event['params']['preflight']['output_format'] == requested_format
+    assert fx.calls.empty()
+
+
+@pytest.mark.parametrize('actual_format,autonomy', [('jpeg', 'standard'), ('png', 'autonomous'), ('webp', 'autonomous')])
+def test_native_nb3_agent_tools_report_archived_format_after_restart(
+    fx, monkeypatch, operation_results, actual_format, autonomy,
+):
+    seed_native_nb3(fx)
+    response = update(fx, {'outputFormat': 'png'})
+    assert response.status_code == 200 and response.json()['success'], response.text
+    fx.session.autonomy = autonomy
+    image = io.BytesIO()
+    Image.new('RGB', (8, 8), '#336699').save(image, actual_format)
+    raw = image.getvalue()
+    body = base64.b64encode(raw).decode('ascii')
+    posts = []
+
+    def receive(request):
+        assert request.method == 'POST' and request.url.host == 'api.soonstudio.ai'
+        assert request.url.path == f'/v1beta/models/{NB3}:generateContent'
+        posts.append(json.loads(request.content))
+        # The advertised type is deliberately wrong for JPEG and WebP.
+        return httpx.Response(200, json={'candidates': [{'content': {'parts': [
+            {'inlineData': {'mimeType': 'image/png', 'data': body}}]}}]})
+
+    def client(provider, **options):
+        return httpx.AsyncClient(transport=httpx.MockTransport(receive), trust_env=False, timeout=options['timeout'])
+
+    def deny(*args, **kwargs):
+        pytest.fail('provider HTTP must use MockTransport')
+
+    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', deny)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', deny)
+    monkeypatch.setattr(main, 'provider_env_key_value', lambda provider_id: 'offline')
+    monkeypatch.setattr(main, 'generate_ai_image', generation.generate_ai_image)
+    monkeypatch.setattr(generation, '_create_image_transport_client', client)
+
+    if autonomy == 'standard':
+        event = pending(fx, 'trigger', node_id='b')
+        assert event['params']['preflight']['output_format'] == 'png'
+        assert not posts
+        confirm(fx, event)
+        receipt = operation_results.get(timeout=5)
+    else:
+        receipt = call_image_spec_route(fx, 'trigger', node_id='b')
+    task_id = receipt['task_id']
+    live = task(fx, receipt)
+    output, = live['result']['image_items']
+    archive = fx.client.get(output['url'])
+    assert archive.status_code == 200 and archive.content == raw
+    expected = {'requested_format': 'png', 'actual_format': actual_format}
+    assert {key: output.get(key) for key in expected} == expected
+    assert fx.calls.empty() and len(posts) == 1
+    assert posts[0]['generationConfig']['imageConfig']['imageOutputOptions']['mimeType'] == 'image/png'
+    assert posts[0]['generationConfig']['responseFormat']['image']['mimeType'] == 'IMAGE_PNG'
+
+    with main.CANVAS_TASK_LOCK:
+        main.CANVAS_TASKS.pop(task_id)
+    ok, replayed = mcp(fx, 'wait', {'task_id': task_id, 'timeout_seconds': 5})
+    assert ok and replayed['status'] == 'succeeded', replayed
+    replayed_output, = replayed['result']['image_items']
+    replayed_history, = replayed['result']['history_record']['outputs']
+    assert replayed_output['asset_id'] == replayed_history['asset_id'] == output['asset_id']
+    assert {key: replayed_output.get(key) for key in expected} == expected
+    assert {key: replayed_history.get(key) for key in expected} == expected
+    assert len(posts) == 1, 'replayed metadata must not resubmit generation'
 
 
 def test_latest_settings_change_after_approval_before_first_post(fx, spec_wire_capture, operation_results, monkeypatch):

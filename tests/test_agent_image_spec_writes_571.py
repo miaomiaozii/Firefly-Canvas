@@ -81,6 +81,31 @@ def test_8k_is_a_proven_agent_tool_setting_only_on_the_native_route(model, base_
         _invalid_details(caught, "resolution", options)
 
 
+@pytest.mark.parametrize('model,protocols,formats', [
+    ('gemini-nano-banana-3', {}, ['png', 'jpeg', 'webp']),
+    ('gemini-nano-banana-3', {'gemini-nano-banana-3': 'openai'}, []),
+    ('runware/google-gemini-nano-banana-3', {}, ['png', 'jpeg', 'webp']),
+    ('gemini-nano-banana-2.1', {}, []),
+])
+def test_agent_output_format_options_follow_the_selected_nb3_route(monkeypatch, model, protocols, formats):
+    provider = _image_spec_provider(model, base_url='https://api.soonstudio.ai/v1', model_protocols=protocols)
+    monkeypatch.setattr(main, 'load_api_providers', lambda *, read_only: [provider] if read_only else pytest.fail('read_only required'))
+    monkeypatch.setattr(main, 'provider_env_key_value', lambda provider_id: 'offline')
+    row, = list_agent_image_models()
+    assert row['output_formats'] == formats
+    node = _image_node(model)
+    options = agent_image_spec_validation.validate_spec_patch(node, {}, [provider], {}, options_for='outputFormat')
+    assert options == formats
+    if formats:
+        for fmt in formats:
+            patch = {'outputFormat': fmt}
+            agent_image_spec_validation.validate_spec_patch(node, {}, [provider], patch)
+    else:
+        with pytest.raises(HTTPException) as caught:
+            agent_image_spec_validation.validate_spec_patch(node, {}, [provider], {'outputFormat': 'png'})
+        _invalid_details(caught, 'outputFormat', [])
+
+
 def test_auto_cannot_use_8k_to_narrow_the_agent_model_candidates():
     native, other = "gemini-nano-banana-3", "gemini-nano-banana-2.1"
     providers = [_image_spec_provider(native, other, base_url="https://api.soonstudio.ai/v1")]

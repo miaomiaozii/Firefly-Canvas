@@ -225,11 +225,13 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
         # #637 / #641: share batch geometry; project partial slots and settle pending tasks (ADR 0020).
         # #639: adopt retired image receipts through the task owner and share one render projection.
-        self.assertEqual(rev["reverse_names"], 294)
-        self.assertEqual(rev["reverse_core_refs"], 1092)
-        self.assertEqual(rev["core_dominant_names"], 195)
-        self.assertEqual(rev["core_dominant_core_refs"], 895)
+        self.assertEqual(rev["reverse_names"], 295)
+        self.assertEqual(rev["reverse_core_refs"], 1097)
+        self.assertEqual(rev["core_dominant_names"], 196)
+        self.assertEqual(rev["core_dominant_core_refs"], 900)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
+        warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]
+        self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (5, 1, "hub"))
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))

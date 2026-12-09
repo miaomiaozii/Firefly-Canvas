@@ -1191,6 +1191,25 @@ function smartHistoryOutputItem(output){
     });
 }
 
+function imageFormatWarningText(item){
+    // #705: only native result assets carry the pair; request settings, extensions and MIME alone are not evidence.
+    const requested = item?.requested_format;
+    const actual = item?.actual_format;
+    if(!item?.asset_id || requested === actual || typeof requested !== 'string' || typeof actual !== 'string') return '';
+    const labels = {jpeg:'JPEG', png:'PNG', webp:'WebP'};
+    if(!Object.hasOwn(labels, requested) || !Object.hasOwn(labels, actual)) return '';
+    const formats = {requested:labels[requested], actual:labels[actual]};
+    const mismatch = canvasCore.trf('smart.imageFormatMismatch', formats);
+    if(actual !== 'jpeg') return mismatch;
+    const hint = canvasCore.trf('smart.nativeFormatRunwareHint', formats);
+    return `${mismatch}${window.StudioI18n?.lang?.() === 'en' ? ' ' : ''}${hint}`;
+}
+
+function imageFormatWarningHtml(item){
+    const message = imageFormatWarningText(item);
+    return message ? `<span class="image-format-warning" role="status">${escapeHtml(message)}</span>` : '';
+}
+
 function smartHistoryEntryById(historyId){
     return (canvas?.history || []).find(log => String(log?.id || '') === String(historyId || '')) || null;
 }
@@ -1659,6 +1678,7 @@ function ensureSmartHistoryDetail(){
                 </div>
                 <div class="smart-log-detail-filename" hidden><dt>${escapeHtml(tr('imageToolbar.fileName'))}</dt><dd></dd></div>
             </dl>
+            <p class="smart-log-detail-format-warning" role="status" hidden></p>
             <section class="smart-log-detail-outputs" aria-labelledby="smartHistoryDetailOutputsTitle"><div class="smart-log-detail-output-head"><h3 id="smartHistoryDetailOutputsTitle">${escapeHtml(tr('smart.generationOutputs'))}</h3><output class="smart-log-detail-output-position" aria-live="polite"></output></div><div class="smart-log-detail-output-strip" role="group"></div></section>
             <section class="smart-log-detail-modes" aria-label="${escapeAttr(tr('canvas.editImage'))}">
                 <button type="button" data-smart-log-detail-mode="preview"><svg class="ico" aria-hidden="true"><use href="#i-eye"/></svg><span>${escapeHtml(tr('smart.modePreview'))}</span></button>
@@ -1767,6 +1787,12 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     filename.hidden = !item.derived;
     const filenameValue = filename.querySelector('dd');
     filenameValue.textContent = filenameValue.title = item.derived ? item.name : '';
+    const formatWarning = box.querySelector('.smart-log-detail-format-warning');
+    if(formatWarning){
+        const message = imageFormatWarningText(item);
+        formatWarning.hidden = !message;
+        formatWarning.textContent = message;
+    }
     box.querySelectorAll('.smart-log-detail-output').forEach(button => {
         const selected = Number(button.dataset.outputIndex) === item.outputIndex;
         button.classList.toggle('is-selected', selected);
@@ -2249,7 +2275,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                 const actionsHtml = item.asset_id && canvas?.format === 'firefly-canvas-v1'
                     ? `<button type="button" class="log-media-download-original" data-history-download-original="${outputIndex}" title="${escapeAttr(tr('smart.downloadOriginal'))}" aria-label="${escapeAttr(tr('smart.downloadOriginal'))}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span>${escapeHtml(tr('smart.downloadOriginal'))}</span></button><button type="button" class="log-media-mark image-mark${getMarkedAssetIds().includes(String(item.asset_id)) ? ' image-marked' : ''}" data-history-mark="${escapeAttr(String(item.asset_id))}" data-marked-asset="${escapeAttr(String(item.asset_id))}" data-marked-title="1" title="${escapeAttr(tr(getMarkedAssetIds().includes(String(item.asset_id)) ? 'smart.unmarkImage' : 'smart.markImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-star"/></svg></button>`
                     : '';
-                return `<article class="log-media-card ${kind === 'image' ? 'is-image' : ''}${selected ? ' is-selected' : ''}" draggable="false" data-history-output-index="${outputIndex}" data-output-id="${escapeAttr(item.output_id || '')}" data-url="${safe}" data-asset-id="${escapeAttr(item.asset_id || '')}" data-kind="${escapeAttr(kind)}" data-name="${escapeAttr(name)}"${selected ? ' data-history-selected="true"' : ''}>${kind === 'video' ? `<button class="log-media-preview" type="button" data-history-preview title="${escapeAttr(label || tr('canvas.originalImage'))}">${preview}</button>` : preview}${actionsHtml}</article>`;
+                return `<article class="log-media-card ${kind === 'image' ? 'is-image' : ''}${selected ? ' is-selected' : ''}" draggable="false" data-history-output-index="${outputIndex}" data-output-id="${escapeAttr(item.output_id || '')}" data-url="${safe}" data-asset-id="${escapeAttr(item.asset_id || '')}" data-kind="${escapeAttr(kind)}" data-name="${escapeAttr(name)}"${selected ? ' data-history-selected="true"' : ''}>${kind === 'video' ? `<button class="log-media-preview" type="button" data-history-preview title="${escapeAttr(label || tr('canvas.originalImage'))}">${preview}</button>` : preview}${kind === 'image' ? imageFormatWarningHtml(item) : ''}${actionsHtml}</article>`;
             });
             const outputCards = outputCardRows.join('');
             const outputPreviews = outputs.length > 1 ? outputs.map((item, index) => {
