@@ -3286,7 +3286,7 @@
         {
           "module": "tests/history_drawer_browser.py",
           "ordinal": 1,
-          "ast_sha256": "c67485212d81ea2aa8c1d120ea2948f221b8e31e0d2f1843ac767200a8c127e5"
+          "ast_sha256": "ac679f3bc36af122324f95be20b715a1e96076c5cbb69b5a1c17e481c11cf917"
         },
         {
           "module": "tests/history_time_browser.py",
