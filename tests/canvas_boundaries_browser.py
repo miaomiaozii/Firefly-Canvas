@@ -77,7 +77,7 @@ def main():
     browser = harness.find_browser()
     results = []
     with tempfile.TemporaryDirectory(prefix='canvas-boundaries-') as root:
-        store = ProjectStore(Path(root) / 'projects', snapshot_delay=0)
+        store = ProjectStore(Path(root) / 'projects', snapshot_delay=0.05)
         project_id = seed_store(store)
         app = load_app(Path(root) / 'runtime', store)
         server = harness.ConversationBrowserServer(store, app, client_script=CLIENT_SCRIPT)

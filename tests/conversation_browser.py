@@ -721,7 +721,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="firefly-issue13-project-library-") as root:
         results = []
         for index, viewport in enumerate(VIEWPORTS):
-            store = ProjectStore(Path(root) / f"projects-{index}", snapshot_delay=0)
+            store = ProjectStore(Path(root) / f"projects-{index}", snapshot_delay=0.05)
             fixture = seed_store(store)
             print(f"seeded {fixture['project_id']}", flush=True)
             app = load_production_app(Path(root) / f"runtime-{index}", store)

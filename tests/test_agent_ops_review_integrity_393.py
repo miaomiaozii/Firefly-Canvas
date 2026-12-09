@@ -35,6 +35,7 @@ def env(tmp_path, monkeypatch):
     }}], base_revision=0)
     store.flush(project)
     yield store, project, OpsDb(store.root)
+    monkeypatch.undo()
     store.close()
 
 

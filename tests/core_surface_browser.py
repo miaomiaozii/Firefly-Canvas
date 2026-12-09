@@ -1367,7 +1367,7 @@ def run_viewport(
     server = None
     started = time.monotonic()
     try:
-        store = ProjectStore(run_root / "projects", snapshot_delay=0)
+        store = ProjectStore(run_root / "projects", snapshot_delay=0.05)
         project_id = seed_store(store)
         cleanup_project_id, cleanup_asset_id = seed_cleanup_preview(store)
         cleanup_project_root = store.root / cleanup_project_id

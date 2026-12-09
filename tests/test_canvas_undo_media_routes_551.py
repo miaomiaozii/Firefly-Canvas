@@ -17,7 +17,7 @@ from firefly_projects import ProjectStore
 def missing_media_recovery_get(project_id: str) -> str:
     source = (Path(main.STATIC_DIR) / "js/smart-canvas.js").read_text(encoding="utf-8")
     # Bind the contract to the actual missing-media recovery branch, not another project fetch.
-    branch = source.split("if(flushResult.response?.invalidMutation){", 1)[1].split("if(!flushResult.saved){", 1)[0]
+    branch = source.split("if(flushResult.response?.invalidMutation){", 1)[1].split("if(!flushResult.accepted){", 1)[0]
     urls = re.findall(r"fetch\(`(/api/project-library/\$\{encodeURIComponent\(projectId\)\}[^`]*)`", branch)
     if len(urls) != 1:
         raise AssertionError(f"Expected one project GET in missing-media recovery, got {urls!r}")

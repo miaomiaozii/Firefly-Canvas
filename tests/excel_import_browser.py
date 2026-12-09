@@ -63,7 +63,7 @@ def main() -> int:
     png = harness.image_bytes("excel prior node", (46, 92, 138))
     with tempfile.TemporaryDirectory(prefix="firefly-excel-e2e-") as root:
         projects = Path(root) / "projects"
-        store = ProjectStore(projects, snapshot_delay=0)
+        store = ProjectStore(projects, snapshot_delay=0.05)
         fixture = seed_store(store)
         print(f"excel e2e browser={browser} project={fixture['project_id']} xlsx_bytes={len(xlsx)}", flush=True)
         app = harness.load_production_app(Path(root) / "runtime", store)

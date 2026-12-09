@@ -139,7 +139,7 @@ def main():
     results = []
     with tempfile.TemporaryDirectory(prefix='firefly-node-flow-library-') as root:
         for index, viewport in enumerate(VIEWPORTS):
-            store = ProjectStore(Path(root) / f'projects-{index}', snapshot_delay=0)
+            store = ProjectStore(Path(root) / f'projects-{index}', snapshot_delay=0.05)
             project_id = seed_store(store)
             app = load_app(Path(root) / f'runtime-{index}', store)
             server = harness.ConversationBrowserServer(store, app)

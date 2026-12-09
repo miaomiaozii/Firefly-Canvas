@@ -349,7 +349,7 @@ def run_lifecycle_viewport(
     console_path = viewport_root / "console-errors.json"
     screenshots: list[str] = []
     sessions: list[dict] = []
-    store = ProjectStore(run_root / "projects", snapshot_delay=0)
+    store = ProjectStore(run_root / "projects", snapshot_delay=0.05)
     fixture = seed_project(store, run_root)
     original_path = Path(store.media_record(fixture["project_id"], fixture["original_asset_id"])["path"])
     record_path = Path(store.media_record(fixture["project_id"], fixture["record_asset_id"])["path"])
@@ -626,7 +626,7 @@ def run_lifecycle_viewport(
         store.flush(fixture["project_id"])
         store.close()
 
-        store = ProjectStore(run_root / "projects", snapshot_delay=0)
+        store = ProjectStore(run_root / "projects", snapshot_delay=0.05)
         app = load_production_app(run_root / "app-restarted", store)
         set_fake_task(app, "receiving")
         server = AsgiBrowserServer(app)

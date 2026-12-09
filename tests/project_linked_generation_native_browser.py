@@ -351,7 +351,7 @@ def linked_generation_main() -> int:
             steps["linked-inputs-saved"] = True
 
             # Reopen from disk so the browser cannot inherit the seed store's cached canvas.
-            store = ProjectStore(projects, snapshot_delay=0)
+            store = ProjectStore(projects, snapshot_delay=0.05)
             reopened_canvas = store.open_project(project_id)["canvas"]
             target = next(node for node in reopened_canvas["nodes"] if node["id"] == "target")
             reopened_provider = target["runSettings"].get("provider_id")

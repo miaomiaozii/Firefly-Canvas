@@ -2669,8 +2669,6 @@ body { color:var(--text); background:var(--page); }
 .project-save-state { left:auto; right:auto; top:auto; color:var(--faint); font-size:var(--font-caption); }
 .project-save-state[data-state="saved"],
 .project-save-state[data-state="error"] { color:var(--muted); }
-.project-save-state[hidden],
-.project-save-state [hidden] { display:none; }
 .project-save-state[data-state="disk-failed"] { color:var(--danger); flex-wrap:wrap; white-space:normal; }
 .project-save-retry {
     pointer-events:auto;

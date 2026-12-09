@@ -117,7 +117,7 @@ def test_idle_launch_has_no_confirmation_and_failed_signal_can_retry(monkeypatch
 
 @pytest.fixture
 def private_shutdown_650(tmp_path, monkeypatch):
-    store = ProjectStore(tmp_path / 'projects', snapshot_delay=0)
+    store = ProjectStore(tmp_path / 'projects', snapshot_delay=0.01)
     callbacks = {'restart': Mock(), 'exit': Mock()}
     monkeypatch.delenv('FIREFLY_TEST_MODE', raising=False)
     monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', store)
