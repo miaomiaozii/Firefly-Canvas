@@ -5829,6 +5829,7 @@ button.log-prompt-preview svg { width:14px; height:14px; }
 .log-prompt-preview { align-items: flex-start; }
 button.log-prompt-preview { text-align: left; }
 button.log-prompt-preview svg { align-self: flex-start; margin-top: 1px; }
+button.log-prompt-preview svg.log-prompt-charge-marker { color:var(--charged); }
 /* #631 返工（review 943）：失败原因最多 2 行 + 渐隐，不用省略号；完整原因仍从同一个 long-content 入口打开。
    渐隐终点色必须等于按钮自身底色，所以先把按钮底色从不透明的 danger 6% 叠 --card 写出来。 */
 .log-error.long-content-trigger { flex: 0 0 auto; min-height: 0; max-height: none; align-items: flex-start; line-height: 1.35; white-space: normal; background: color-mix(in srgb, var(--danger) 6%, var(--card)); }
@@ -5837,9 +5838,4 @@ button.log-prompt-preview svg { align-self: flex-start; margin-top: 1px; }
 .log-error.long-content-trigger svg { align-self: flex-start; margin-top: 1px; }
 .log-item.failed .log-error.long-content-trigger,
 .log-item.failed:hover .log-error.long-content-trigger,
-.log-item.failed:focus-within .log-error.long-content-trigger,
-.log-item.cancelled .log-error.cancellation-charge-warning { display: flex; -webkit-line-clamp: none; }
-.log-item.cancelled .log-error.cancellation-charge-warning {
-    color: var(--charged); border-color: var(--charged); background: var(--card);
-}
-.log-error.cancellation-charge-warning span::after { content: none; }
+.log-item.failed:focus-within .log-error.long-content-trigger { display: flex; -webkit-line-clamp: none; }

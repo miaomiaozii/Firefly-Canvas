@@ -7,32 +7,58 @@ import {Element} from './history-dom-493.mjs';
 
 const savedFixture=JSON.parse(readFileSync(new URL('./fixtures/retrieval-canonical-case10-493.json',import.meta.url),'utf8'));
 
-test('#684: only cancelled online images with possible provider charges expose a charge detail control',()=>{
-    const {ctx}=editor([]);
-    const catalog={};
+test('#684: the cancelled image charge warning shares the prompt row and reader without changing prompt copy',async()=>{
+    const rail=new Element();
+    const {ctx}=editor([],h=>h.elementsById.set('smartHistoryList',rail));
+    const catalog={}, opened=[], copied=[];
     let locale='zh';
     ctx.window.StudioI18n={register:entries=>Object.assign(catalog,entries),t:key=>catalog[key]?.[locale]??key,lang:()=>locale};
     evaluate(ctx,readFileSync(new URL('../../static/js/i18n/smart-canvas.js',import.meta.url),'utf8'));
-    Object.assign(ctx,{smartHistorySizeSummary:()=>'',smartHistoryResolutionTier:()=>'',historyLogModelMeta:()=>({}),formatRunDuration:()=>'',ico:()=>''});
-    const record={id:'cancelled',type:'online-image',status:'cancelled',outputs:[]};
+    Object.assign(ctx,{smartHistorySizeSummary:()=>'',smartHistoryResolutionTier:()=>'',historyLogModelMeta:()=>({}),formatRunDuration:()=>'',ico:()=>'',
+        openLongContentReader:options=>opened.push(options),copyTextToClipboard:async text=>{copied.push(text);return true;},setTimeout:()=>0});
+    const prompt='画一张 "萤火" <night> 海报\n保留下一行和 & 符号';
+    const record={id:'cancelled',type:'online-image',status:'cancelled',outputs:[],prompt};
     const render=changes=>{
-        const root=new Element();
-        root.innerHTML=ctx.smartHistoryLogCardHtml({...record,...changes},0);
-        return root;
+        const log={...record,...changes};
+        evaluate(ctx,`canvas.history=[${JSON.stringify(log)}]`);
+        rail.innerHTML=ctx.smartHistoryLogCardHtml(log,0);
+        ctx.bindSmartHistoryWindow();
+        return rail.querySelector('[data-long-content-open="history-prompt"]');
     };
-    for(const error of ['任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。','任务已取消；仅停止本地取回，服务商可能已扣费。']){
-        const root=render({error});
-        const warning=root.querySelector('.cancellation-charge-warning');
-        assert.ok(warning,'possible charges must be readable from the cancelled card');
-        assert.ok(root.querySelector('.log-item.cancelled'));
-        assert.equal(warning.dataset.longContentOpen,'history-error');
-        assert.match(warning.querySelector('span').textContent,/服务商可能/u);
+    const mayFinish='任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。';
+    const alreadyCharged='任务已取消；仅停止本地取回，服务商可能已扣费。';
+    const event={preventDefault(){},stopPropagation(){}};
+    for(const [lang,error,warning] of [
+        ['zh',mayFinish,'服务商可能仍会完成任务并扣费；仅停止了本地取回。'],
+        ['zh',alreadyCharged,'服务商可能已扣费；仅停止了本地取回。'],
+        ['en',mayFinish,'The provider may still finish and charge you. Only local retrieval stopped.'],
+    ]){
+        locale=lang;
+        const row=render({error});
+        assert.ok(rail.querySelector('.log-item.cancelled'));
+        assert.equal(rail.querySelector('[data-long-content-open="history-error"]'),null,'no separate warning row on a cancelled card');
+        for(const attr of ['title','aria-label']){
+            assert.ok(row.getAttribute(attr).includes(warning),`${attr} includes the full charge warning`);
+            assert.ok(row.getAttribute(attr).includes(prompt),`${attr} still exposes the prompt`);
+        }
+        assert.equal(row.querySelector('.log-prompt-text').textContent,prompt);
+        row.onclick(event);
+        assert.equal(opened.at(-1).text,`${warning}\n\n${prompt}`);
+        assert.equal(opened.at(-1).trigger,row);
+        await rail.querySelector('[data-history-copy-prompt]').onclick(event);
+        assert.equal(copied.at(-1),prompt,'copy excludes the warning');
     }
-    assert.equal(render({error:'任务已取消'}).querySelector('.cancellation-charge-warning'),null);
-    assert.equal(render({type:'online-video',error:'任务已取消；仅停止本地取回，服务商可能已扣费。'}).querySelector('.cancellation-charge-warning'),null);
-    locale='en';
-    const warning=render({error:'任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。'}).querySelector('.cancellation-charge-warning');
-    assert.match(warning.querySelector('span').textContent,/may still finish and charge/u);
+    for(const changes of [{error:'任务已取消'},{type:'online-video',error:alreadyCharged}]){
+        const row=render(changes);
+        assert.equal(row.getAttribute('aria-label'),'Full generation prompt');
+        row.onclick(event);
+        assert.equal(opened.at(-1).text,prompt);
+    }
+    const noPrompt=render({error:mayFinish,prompt:''});
+    assert.ok(noPrompt.getAttribute('aria-label').includes('The provider may still finish and charge you.'));
+    assert.ok(rail.querySelector('[data-history-copy-prompt]').disabled);
+    noPrompt.onclick(event);
+    assert.equal(opened.at(-1).text,'The provider may still finish and charge you. Only local retrieval stopped.');
 });
 const cases=process.env.FIREFLY_HISTORY_CANONICAL
     ? JSON.parse(readFileSync(process.env.FIREFLY_HISTORY_CANONICAL,'utf8'))

@@ -2128,8 +2128,8 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const failed = log.status === 'failed';
         const cancelled = log.status === 'cancelled';
         const cancelWarning = smartHistoryImageCancelWarning(log);
-        const errorMessage = log.status === 'partial_failed' ? '' : (cancelWarning || smartHistoryFailureText(log));
-        const errorLabel = tr(cancelWarning ? 'smart.imageCancelChargeDetails' : 'smart.generationErrorFull');
+        const errorMessage = log.status === 'partial_failed' || cancelWarning ? '' : smartHistoryFailureText(log);
+        const errorLabel = tr('smart.generationErrorFull');
         const pending = log.status === 'pending';
         const partial = log.status === 'partial_failed' && !originalDeleted;
         const repaired = partial && smartHistoryHasCompletedRetry(log);
@@ -2203,8 +2203,14 @@ function smartHistoryLogCardHtml(log, historyIndex){
                 thumbHtml = `<div class="log-thumb-square"><div class="log-thumb-placeholder log-history-failed-placeholder">${ico(cancelled ? 'x' : 'image-off')}${log.progress ? generationStageProgressHtml({...log.progress, failed}, log) : ''}</div></div>`;
             }
         }
-        const promptPreview = prompt
-            ? `<button class="log-prompt-preview long-content-trigger" type="button" data-long-content-open="history-prompt" aria-haspopup="dialog" title="${escapeAttr(tr('smart.historyPromptFull'))}" aria-label="${escapeAttr(tr('smart.historyPromptFull'))}"><span class="log-prompt-label">${escapeHtml(tr('canvas.prompt'))}</span><span class="log-prompt-text">${escapeHtml(prompt)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>`
+        const promptTitle = tr('smart.historyPromptFull');
+        const promptLabel = cancelWarning ? [promptTitle, cancelWarning, prompt].filter(Boolean).join('\n') : promptTitle;
+        // Swap the prompt icon rather than adding a row or taking more width from the prompt (#684).
+        const promptIcon = cancelWarning
+            ? '<svg class="ico log-prompt-charge-marker" aria-hidden="true"><use href="#i-triangle-alert"/></svg>'
+            : '<svg class="ico" aria-hidden="true"><use href="#i-library"/></svg>';
+        const promptPreview = prompt || cancelWarning
+            ? `<button class="log-prompt-preview long-content-trigger${prompt ? '' : ' is-empty'}" type="button" data-long-content-open="history-prompt" aria-haspopup="dialog" title="${escapeAttr(promptLabel)}" aria-label="${escapeAttr(promptLabel)}"><span class="log-prompt-label">${escapeHtml(tr('canvas.prompt'))}</span><span class="log-prompt-text">${escapeHtml(prompt || tr('canvas.noPromptMeta'))}</span>${promptIcon}</button>`
             : `<div class="log-prompt-preview is-empty">${escapeHtml(tr('canvas.noPromptMeta'))}</div>`;
         // 只要记录上仍存活原图就保留「彻底删除记录和原图」按钮：单张原图删除（occurrence 删除）
         // 会给记录写入 deletedOutputTombstones 并出现「恢复原图」按钮，此时不能连带隐藏彻底删除
@@ -2229,7 +2235,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                  ${promptPreview}
                  ${upstreamDeleted ? `<div class="log-reference-deleted" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>` : ''}
                  ${log.reference_note ? `<div class="log-reference-prepared" role="status"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(String(log.reference_note))}</span></div>` : ''}
-                 ${errorMessage ? `<button class="log-error long-content-trigger${cancelWarning ? ' cancellation-charge-warning' : ''}" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(errorLabel)}" aria-label="${escapeAttr(errorLabel)}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
+                 ${errorMessage ? `<button class="log-error long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(errorLabel)}" aria-label="${escapeAttr(errorLabel)}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              </div>
              ${partialReasons.length ? `<button class="log-partial-reason long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(partialReasonTitle)}" aria-label="${escapeAttr(partialReasonTitle)}"><span class="log-partial-reason-lines">${partialReasons.slice(0, 2).map(row => `<span>${escapeHtml(row.label)}</span>`).join('')}${partialReasons.length > 2 ? `<span class="log-partial-reason-more">${escapeHtml(canvasCore.trf('smart.historyPartialReasonMore', {count:partialReasons.length - 2}))}</span>` : ''}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              <div class="log-buttons">
@@ -2406,14 +2412,16 @@ function bindLongContentHistoryTriggers(){
                 // The partial contract exposes only per-slot, server-sanitized reasons in this reader.
                 title = 'smart.historyPartialReasonFull';
                 text = smartHistoryPartialReasons(log).map(({label, reason}) => reason ? `${label}\n${reason}` : label).join('\n\n');
-            } else {
-                const cancelWarning = isError ? smartHistoryImageCancelWarning(log) : '';
-                if(cancelWarning) title = 'smart.imageCancelChargeDetails';
-                const value = isError ? (cancelWarning || (log?.type === 'online-image' && log.submission_unknown === true
-                    ? smartHistoryFailureText(log) : log?.error)) : log?.prompt;
+            } else if(isError){
+                const value = log?.type === 'online-image' && log.submission_unknown === true ? smartHistoryFailureText(log) : log?.error;
                 const message = String(value || '');
-                const raw = isError && log?.failure?.code === 'IMAGE_SUBMIT_NOT_SENT' ? log.details?.raw : null;
+                const raw = log?.failure?.code === 'IMAGE_SUBMIT_NOT_SENT' ? log.details?.raw : null;
                 text = message && typeof raw === 'string' && raw ? `${message}\n\n${raw}` : message;
+            } else {
+                const cancelWarning = smartHistoryImageCancelWarning(log);
+                const prompt = String(log?.prompt || '');
+                if(cancelWarning) title = 'smart.imageCancelChargeDetails';
+                text = cancelWarning ? [cancelWarning, prompt.trim() ? prompt : ''].filter(Boolean).join('\n\n') : prompt;
             }
             if(!text) return;
             openLongContentReader({
