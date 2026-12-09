@@ -298,22 +298,23 @@ def test_580_host_connection_limit_is_shared_across_histories(retrieval_580):
     f = retrieval_580
 
     async def run_case():
+        cap = f.rd._HOST_CONNECTIONS
         gate = threading.Event()
         runs = [await _checkpoint_580(f, [_png_580(4 * h + i) for i in range(4)], gates=[gate] * 4)
-                for h in range(2)]
+                for h in range(cap // 4 + 1)]
         workers = asyncio.gather(*(_resume_580(f, run) for run in runs))
         try:
-            # Both histories finish real ownership checks and sidecar writes before opening connections.
-            six_arrived = await asyncio.to_thread(f.origin.wait_for_active_580, 6, 7)
-            if six_arrived:
-                assert not await asyncio.to_thread(f.origin.wait_for_active_580, 7, 0.5)
+            # Every history finishes real ownership checks and sidecar writes before opening connections.
+            filled = await asyncio.to_thread(f.origin.wait_for_active_580, cap, 7)
+            if filled:
+                assert not await asyncio.to_thread(f.origin.wait_for_active_580, cap + 1, 0.5)
         finally:
             gate.set()
             results = await workers
         for run, result in zip(runs, results, strict=True):
             _assert_archived_580(f, run, result)
-        assert six_arrived, f'Expected both histories to fill the six host slots, peak={f.origin.peak}'
-        assert f.origin.peak == 6
+        assert filled, f'Expected the histories to fill all {cap} host slots, peak={f.origin.peak}'
+        assert f.origin.peak == cap
 
     asyncio.run(run_case())
 
@@ -333,7 +334,7 @@ def test_580_large_result_uses_disjoint_conditional_ranges(retrieval_580):
             result = await worker
         _assert_archived_580(f, run, result)
         segments = f.origin.ranged_580()
-        assert 2 <= len(segments) <= 4, 'Eligible large result never used multiple bounded Range requests'
+        assert 2 <= len(segments) <= f.rd.SEGMENT_COUNT, 'Eligible large result never used multiple bounded Range requests'
         assert overlapped, 'Segments were downloaded serially'
         assert all(r.span is not None and r.span[1] is not None and r.status == 206
                    and r.validator == '"w580-original"' for r in segments)

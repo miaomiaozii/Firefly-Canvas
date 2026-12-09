@@ -126,7 +126,15 @@ class _AsyncLimit:
 
 _HOST_LIMITS = WeakValueDictionary()
 _HOST_GUARD = threading.Lock()
-_RANGE_FLOOR = 4 * 1024 * 1024
+# #692: im.runware.ai measured 50 KB/s on one direct connection; 8 ranges through the system proxy
+# reached 1295 KB/s and 16 direct ranges hit the line's total bandwidth.
+SEGMENT_COUNT = 8
+SEGMENT_MIN_BYTES = 4 * 1024 * 1024
+SEGMENT_RETRIES = 3
+_SEGMENT_RETRY_DELAY = 0.5
+_MAX_SEGMENTS = 16
+# All segments of one result must run at once; the cap still bounds concurrent results on a host.
+_HOST_CONNECTIONS = SEGMENT_COUNT
 _STALL_BYTES = 32 * 1024
 STALL_SECONDS = 15.0
 _READ_TIMEOUT = 90.0
@@ -141,8 +149,34 @@ class _StalledRead(Exception):
     pass
 
 
+class _SegmentDropped(Exception):
+    pass
+
+
 def _strong_etag(value):
     return isinstance(value, str) and bool(re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', value))
+
+
+def _range_validator(etag, last_modified):
+    """If-Range value for segments, or '' when the representation cannot be pinned.
+
+    Last-Modified counts only when the origin sends no ETag at all. im.runware.ai sends no ETag and a
+    Last-Modified about a week after its Date header, so RFC 9110's strong-date rule would never let
+    it segment (#692). Each segment must still echo that exact Last-Modified and Content-Range, and the
+    joined file must decode before it is used.
+    """
+    if etag:
+        return etag if _strong_etag(etag) else ''
+    return last_modified or ''
+
+
+def _segment_plan(state):
+    manifest = state.get('segments')
+    if manifest == 'v1':
+        # Receipts written before #692 used four parts.
+        return 4
+    count = state.get('segment_count')
+    return count if manifest == 'v2' and type(count) is int and 2 <= count <= _MAX_SEGMENTS else None
 
 
 @asynccontextmanager
@@ -154,7 +188,7 @@ async def _stream_original(client, url, resolve, range_headers, before_request):
         with _HOST_GUARD:
             limit = _HOST_LIMITS.get(host)
             if limit is None:
-                limit = _HOST_LIMITS[host] = _AsyncLimit(6)
+                limit = _HOST_LIMITS[host] = _AsyncLimit(_HOST_CONNECTIONS)
         async with limit, AsyncExitStack() as stack:
             if before_request is not None:
                 before_request()
@@ -185,8 +219,8 @@ def _content_length(response):
     return int(value) if value is not None else None
 
 
-def _segment_layout(total):
-    return [(i * total // 4, (i + 1) * total // 4 - 1) for i in range(4)]
+def _segment_layout(total, count):
+    return [(i * total // count, (i + 1) * total // count - 1) for i in range(count)]
 
 
 def _segment_path(path, index):
@@ -197,10 +231,10 @@ def _segment_path(path, index):
 
 
 def _clear_segments(path, state):
-    for index in range(4):
+    for index in range(_MAX_SEGMENTS):
         _segment_path(path, index).unlink(missing_ok=True)
-    state.pop('segments', None)
-    state.pop('assembled', None)
+    for key in ('segments', 'segment_count', 'assembled'):
+        state.pop(key, None)
 
 
 class _ReadWindow:
@@ -245,13 +279,16 @@ class _ReadWindow:
 def _clear_result_prefix(path, state, save):
     path.unlink(missing_ok=True)
     state.pop('immutable_url_sha256', None)
+    state.pop('last_modified', None)
     state.update(etag='', encoding='identity', total_bytes=None, downloaded_bytes=0)
     save()
 
 
-async def _read_segment(client, url, resolve, part, start, end, total, etag, progress, before_request):
+async def _read_segment(client, url, resolve, part, start, end, total, validators, progress, before_request):
+    etag, last_modified = validators
     window = _ReadWindow()
     length = end - start + 1
+    drops = 0
     while True:
         count = part.stat().st_size if part.exists() else 0
         if count == length:
@@ -259,7 +296,7 @@ async def _read_segment(client, url, resolve, part, start, end, total, etag, pro
         if count > length:
             raise _InvalidSegment('结果分段长度不匹配')
         low = start + count
-        headers = {'Range': f'bytes={low}-{end}', 'If-Range': etag}
+        headers = {'Range': f'bytes={low}-{end}', 'If-Range': _range_validator(etag, last_modified)}
         try:
             async with _stream_original(client, url, resolve, headers, before_request) as (response, _):
                 if response.status_code not in {200, 206, 412, 416}:
@@ -268,18 +305,29 @@ async def _read_segment(client, url, resolve, part, start, end, total, etag, pro
                     declared = _content_length(response)
                 except ProjectStoreError as exc:
                     raise _InvalidSegment('结果分段长度声明无效') from exc
-                if (response.status_code != 206 or response.headers.get('etag') != etag
+                if (response.status_code != 206 or response.headers.get('etag', '') != etag
+                        or (not etag and response.headers.get('last-modified') != last_modified)
                         or response.headers.get('content-encoding', 'identity').lower() != 'identity'
                         or response.headers.get('content-range') != f'bytes {low}-{end}/{total}'
                         or (declared is not None and declared != end - low + 1)):
                     raise _InvalidSegment('结果分段校验失败')
-                added = await window.consume(response, part, count, length, progress, resumable=True)
+                try:
+                    added = await window.consume(response, part, count, length, progress, resumable=True)
+                except ProjectStoreError as exc:
+                    raise _InvalidSegment('结果分段长度不匹配') from exc
                 if count + added != length:
-                    raise ProjectStoreError('结果下载不完整')
+                    raise _SegmentDropped
                 return response
         except _StalledRead:
             progress()
             window.reconnect()
+        except (httpx.TransportError, _SegmentDropped) as exc:
+            # Only this range reconnects; the caller restarts as one whole GET once retries run out.
+            drops += 1
+            if drops > SEGMENT_RETRIES:
+                raise _InvalidSegment('结果分段重试已用尽') from exc
+            progress()
+            await asyncio.sleep(_SEGMENT_RETRY_DELAY)
 
 
 def _join_segments(path, parts, total):
@@ -317,13 +365,27 @@ def _download_progress(state, size_on_disk, save, total):
     return progress
 
 
-async def _read_segments(client, url, resolve, path, state, save, before_request):
-    total, etag = state['total_bytes'], state['etag']
-    parts = [_segment_path(path, i) for i in range(4)]
+async def _assemble_checked(path, state, save):
+    from app.core import validate_generated_image
+    from app.services.agent_ops_async import run_blocking_to_completion
+    # Equal lengths do not prove the ranges came from one image (#692).
+    try:
+        await run_blocking_to_completion(validate_generated_image, path)
+    except ProjectStoreError as exc:
+        raise _InvalidSegment('结果分段拼接后无法解码') from exc
+    _clear_segments(path, state)
+    state.update(downloaded_bytes=state['total_bytes'], assembled=True)
+    save()
+
+
+async def _read_segments(client, url, resolve, path, state, save, before_request, count):
+    total, validators = state['total_bytes'], (state.get('etag', ''), state.get('last_modified', ''))
+    parts = [_segment_path(path, i) for i in range(count)]
     progress = _download_progress(state, lambda: sum(p.stat().st_size for p in parts if p.exists()), save, total)
 
-    tasks = [asyncio.create_task(_read_segment(client, url, resolve, path, start, end, total, etag, progress, before_request))
-             for path, (start, end) in zip(parts, _segment_layout(total))]
+    tasks = [asyncio.create_task(_read_segment(client, url, resolve, part, start, end, total, validators, progress,
+                                               before_request))
+             for part, (start, end) in zip(parts, _segment_layout(total, count))]
     try:
         responses = await asyncio.gather(*tasks)
     finally:
@@ -334,9 +396,7 @@ async def _read_segments(client, url, resolve, path, state, save, before_request
     from app.services.agent_ops_async import run_blocking_to_completion
     download_route.transfer_finished()
     await run_blocking_to_completion(_join_segments, path, parts, total)
-    _clear_segments(path, state)
-    state.update(downloaded_bytes=total, assembled=True)
-    save()
+    await _assemble_checked(path, state, save)
     return next((response for response in responses if response is not None), None)
 
 
@@ -367,19 +427,18 @@ async def _stream_result(url, path, state, save, client_factory, resolve, before
             total = state.get('total_bytes')
             if state.get('assembled') and offset and offset == total:
                 break
-            manifest = state.get('segments')
-            if manifest:
+            if state.get('segments'):
                 try:
-                    if (manifest != 'v1' or type(total) is not int or not _RANGE_FLOOR <= total <= MAX_BYTES
-                            or not _strong_etag(etag) or state.get('expected_bytes') not in (None, total)):
+                    count = _segment_plan(state)
+                    if (count is None or type(total) is not int or not SEGMENT_MIN_BYTES <= total <= MAX_BYTES
+                            or not _range_validator(etag, state.get('last_modified', ''))
+                            or state.get('expected_bytes') not in (None, total)):
                         raise _InvalidSegment('结果分段收据无效')
                     if offset == total:
                         # Interrupted after atomic assembly, before retiring the manifest.
-                        _clear_segments(path, state)
-                        state.update(downloaded_bytes=total, assembled=True)
-                        save()
+                        await _assemble_checked(path, state, save)
                     else:
-                        ready = await _read_segments(client, url, resolve, path, state, save, before_request)
+                        ready = await _read_segments(client, url, resolve, path, state, save, before_request, count)
                     break
                 except _InvalidSegment:
                     _clear_segments(path, state)
@@ -429,14 +488,17 @@ async def _stream_result(url, path, state, save, client_factory, resolve, before
                         offset = 0
                         new_total = declared if encoding == 'identity' else None
                         accept_ranges = response.headers.get('accept-ranges', '').strip().lower() == 'bytes'
-                        if (allow_segments and not was_resuming and accept_ranges and _strong_etag(new_etag)
-                                and new_total is not None and _RANGE_FLOOR <= new_total <= MAX_BYTES
+                        last_modified = '' if new_etag else response.headers.get('last-modified', '')
+                        if (allow_segments and not was_resuming and accept_ranges
+                                and _range_validator(new_etag, last_modified)
+                                and new_total is not None and SEGMENT_MIN_BYTES <= new_total <= MAX_BYTES
                                 and state.get('expected_bytes') in (None, new_total)):
                             _clear_segments(path, state)
                             path.unlink(missing_ok=True)
                             state.pop('immutable_url_sha256', None)
-                            state.update(etag=new_etag, encoding='identity', total_bytes=new_total,
-                                         downloaded_bytes=0, segments='v1')
+                            state.update(etag=new_etag, last_modified=last_modified, encoding='identity',
+                                         total_bytes=new_total, downloaded_bytes=0, segments='v2',
+                                         segment_count=SEGMENT_COUNT)
                             save()
                             continue
                         if (new_etag == '' and accept_ranges and new_total is not None and 0 < new_total <= MAX_BYTES
@@ -455,6 +517,7 @@ async def _stream_result(url, path, state, save, client_factory, resolve, before
                         state['immutable_url_sha256'] = new_immutable_url
                     else:
                         state.pop('immutable_url_sha256', None)
+                    state.pop('last_modified', None)
                     state.update(etag=new_etag, encoding=encoding, total_bytes=new_total, downloaded_bytes=offset)
                     save()
                     progress = _download_progress(state, lambda: path.stat().st_size, save, new_total)

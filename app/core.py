@@ -5891,7 +5891,8 @@ def validate_generated_image(source) -> Tuple[int, int, str]:
             decoded.load()
             width, height = decoded.size
             image_format = str(decoded.format or image_format).upper()
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+    # Pillow reports a PNG chunk checksum error from verify() as SyntaxError.
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ProjectStoreError('在线模型返回的内容不是有效图片') from exc
     mime_types = {'PNG': 'image/png', 'JPEG': 'image/jpeg', 'WEBP': 'image/webp', 'GIF': 'image/gif'}
     mime_type = mime_types.get(image_format)
