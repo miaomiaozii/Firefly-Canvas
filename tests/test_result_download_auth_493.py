@@ -20,6 +20,7 @@ from weakref import WeakValueDictionary
 
 import pytest
 
+from app.media_types import TRACKED_IMAGE_OUTPUT_FORMATS, validated_image_format_metadata
 from app.services import soon_h3_fal, soon_runware
 from app.services.generation_failures import (
     ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure,
@@ -76,7 +77,8 @@ def auth(runtime, monkeypatch, tmp_path):
               provider_failure=provider_failure, describe_failure=describe_failure, redact_failure_detail=redact_failure_detail,
               multipart_edit_budget_scope=multipart_edit_budget_scope,
               image_candidate_timeout=image_candidate_timeout, settle_with_readable_history=settle_with_readable_history,
-              functools=functools, threading=threading, copy=copy, hashlib=hashlib, datetime=datetime,
+              TRACKED_IMAGE_OUTPUT_FORMATS=TRACKED_IMAGE_OUTPUT_FORMATS,
+              validated_image_format_metadata=validated_image_format_metadata, functools=functools, threading=threading, copy=copy, hashlib=hashlib, datetime=datetime,
               timezone=timezone, math=math, MAX_BYTES=1024**3, EXPIRED='expired',
               WeakValueDictionary=WeakValueDictionary)
     class StoreError(Exception):
@@ -178,7 +180,7 @@ def auth(runtime, monkeypatch, tmp_path):
         PROJECT_IMAGE_PROGRESS_PHASES={}, recover_project_image_task=lambda *a, **k: ({}, {'status': 'download_failed'}),
         extract_images=lambda raw: [raw['image']], _CandidateWriteFailure=type('_CandidateWriteFailure', (Exception,), {}))
     bind_result_auth_ast('app/routers/api_project_library.py', {
-        '_IMAGE_RECEIPT_KIND', 'run_project_image_task', '_recover_project_image_result_link',
+        '_IMAGE_RECEIPT_KIND', '_image_slot_unresolved', 'run_project_image_task', '_recover_project_image_result_link',
         'project_image_task_cancel_requested', 'raise_if_project_image_task_cancelled', 'ImageGenerationTaskTimeout',
     }, ns)
     async def submit(provider=None):
