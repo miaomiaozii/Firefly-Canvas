@@ -698,14 +698,28 @@ function syncMarkedImageButtons(){
         if(el.dataset.markedTitle) el.title = marked ? tr('smart.unmarkImage') : tr('smart.markImage');
     });
 }
-// #89 第四轮：生成详情/生图历史的 output 项 → 画布节点 {nodeId,index}（优先 asset_id 匹配，回退 url）。
+function sameSmartHistoryDetailMedia(first, second){
+    if(!first?.url || !second?.url) return false;
+    if(first.asset_id && second.asset_id) return String(first.asset_id) === String(second.asset_id);
+    return smartOriginalMediaUrl(first) === smartOriginalMediaUrl(second);
+}
 
 function smartHistoryDetailNodeImageRef(item){
+    const nodes = canvasState.nodes;
+    if(item?.canvasImageRef){
+        const {nodeId,index,sourceUrl} = item.canvasImageRef;
+        const live = nodes.find(candidate => candidate.id === nodeId)?.images?.[index];
+        // #700: A canvas preview owns one occurrence; never send an editor to a different node with the same bytes.
+        if(!live || String(item.output_id || '') !== String(live.output_id || '')) return null;
+        const assetId = String(item.asset_id || '');
+        if(assetId !== String(live.asset_id || '') || (!assetId && sourceUrl !== live.url)) return null;
+        return item.canvasImageRef;
+    }
     const assetId = String(item?.asset_id || '');
     const url = String(item?.url || '');
     let ref = null;
     let urlRef = null;
-    for(const node of canvasState.nodes){
+    for(const node of nodes){
         (node.images || []).forEach((img, index) => {
             if(!img) return;
             if(assetId && String(img.asset_id || '') === assetId) ref = {nodeId:node.id, index};
@@ -1599,10 +1613,10 @@ function closeSmartHistoryLightbox(){
     box.classList.remove('open');
     box.setAttribute('aria-hidden', 'true');
     const img = box.querySelector('.smart-log-detail-image');
-    if(img){ img.onerror = null; img.removeAttribute('src'); }
+    if(img){ img.onload = img.onerror = null; img.removeAttribute('src'); }
     smartHistoryDetailSession = {historyId:'', outputs:[], outputIndex:0, outputId:''};
     box.querySelector('.smart-log-detail-output-strip')?.replaceChildren();
-    // #207：openTrashMediaPreview 注入的回收区「恢复」按钮随面板关闭统一清理。
+    // #207: The trash action is scoped to its own preview, never to the next session.
     box.querySelector('.smart-trash-detail-restore')?.remove();
     resetSmartHistoryDetailView();
     const restore = smartHistoryDetailLastFocus;
@@ -1643,6 +1657,7 @@ function ensureSmartHistoryDetail(){
                         <span class="smart-log-detail-size-warning" hidden></span>
                     </dd>
                 </div>
+                <div class="smart-log-detail-filename" hidden><dt>${escapeHtml(tr('imageToolbar.fileName'))}</dt><dd></dd></div>
             </dl>
             <section class="smart-log-detail-outputs" aria-labelledby="smartHistoryDetailOutputsTitle"><div class="smart-log-detail-output-head"><h3 id="smartHistoryDetailOutputsTitle">${escapeHtml(tr('smart.generationOutputs'))}</h3><output class="smart-log-detail-output-position" aria-live="polite"></output></div><div class="smart-log-detail-output-strip" role="group"></div></section>
             <section class="smart-log-detail-modes" aria-label="${escapeAttr(tr('canvas.editImage'))}">
@@ -1670,7 +1685,7 @@ function ensureSmartHistoryDetail(){
             switchSmartHistoryDetailOutput(button.dataset.smartLogDetailOutputNav === 'previous' ? -1 : 1);
         });
     });
-    // #89：详情工具与画布共用选中原图的编辑器。
+    // #89: Reuse the canvas editor so details cannot create a separate edit workflow.
     box.querySelectorAll('[data-smart-log-detail-mode]').forEach(button => {
         button.addEventListener('click', event => {
             event.preventDefault();
@@ -1711,7 +1726,8 @@ function syncSmartHistoryDetailGeometry(box, config, item){
     const ratio = /^(\d{1,6}):(\d{1,6})$/.exec(config?.aspectRatio);
     const tier = /^([1248])K$/.exec(config?.imageSize);
     const {natural_w:width, natural_h:height} = item;
-    row.hidden = !ratio || !tier || !(Number(ratio[1]) > 0 && Number(ratio[2]) > 0)
+    // #700: A canvas derivative cannot verify the provider's original output against the request.
+    row.hidden = Boolean(item.derived) || !ratio || !tier || !(Number(ratio[1]) > 0 && Number(ratio[2]) > 0)
         || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0;
     if(row.hidden){
         requested.textContent = actual.textContent = warning.textContent = '';
@@ -1747,8 +1763,12 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     if(positionOutput) positionOutput.textContent = position;
     const log = smartHistoryEntryById(smartHistoryDetailSession.historyId);
     syncSmartHistoryDetailGeometry(box, log?.gemini_image_config, item);
+    const filename = box.querySelector('.smart-log-detail-filename');
+    filename.hidden = !item.derived;
+    const filenameValue = filename.querySelector('dd');
+    filenameValue.textContent = filenameValue.title = item.derived ? item.name : '';
     box.querySelectorAll('.smart-log-detail-output').forEach(button => {
-        const selected = String(button.dataset.outputId || '') === String(item.output_id || '');
+        const selected = Number(button.dataset.outputIndex) === item.outputIndex;
         button.classList.toggle('is-selected', selected);
         button.setAttribute('aria-current', selected ? 'true' : 'false');
         if(selected && focus) requestAnimationFrame(() => button.focus({preventScroll:true}));
@@ -1760,11 +1780,13 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     download.dataset.outputIndex = String(item.outputIndex);
     download.dataset.outputId = String(item.output_id || '');
     download.dataset.assetId = String(item.asset_id || '');
-    download.title = `${tr('smart.downloadOriginal')} · ${position}`;
+    const downloadLabel = tr(item.derived ? 'canvas.download' : 'smart.downloadOriginal');
+    download.querySelector('span').textContent = downloadLabel;
+    download.title = [downloadLabel, item.derived && item.name, position].filter(Boolean).join(' · ');
     download.setAttribute('aria-label', download.title);
     download.onclick = event => {
         event.preventDefault();
-        canvasCore.downloadPreviewFile(item);
+        canvasCore.downloadPreviewFile(item, item.derived ? {name:item.name} : undefined);
     };
     const deleteOriginal = box.querySelector('.smart-log-detail-delete-original');
     deleteOriginal.dataset.outputIndex = String(item.outputIndex);
@@ -1772,11 +1794,16 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     deleteOriginal.dataset.assetId = String(item.asset_id || '');
     deleteOriginal.title = `${tr('canvas.deleteSelectedOriginal')} · ${position}`;
     deleteOriginal.setAttribute('aria-label', deleteOriginal.title);
-    // #87：「删除当前原图」需要 log 墓碑上下文，无 log（简化形态）时隐藏。
-    deleteOriginal.hidden = !item.asset_id || !log || canvas?.format !== 'firefly-canvas-v1';
-    deleteOriginal.onclick = event => {
+    // #87 / #700: Only the displayed original can modify its history tombstone.
+    const historyId = smartHistoryDetailSession.historyId;
+    const stillOriginal = () => {
+        const original = smartHistoryOutputItem(smartHistoryEntryById(historyId)?.outputs?.[item.outputIndex]);
+        return item.asset_id && original?.asset_id === item.asset_id && String(original.output_id || '') === String(item.output_id || '');
+    };
+    deleteOriginal.hidden = item.derived || canvas?.format !== 'firefly-canvas-v1' || !stillOriginal();
+    deleteOriginal.onclick = deleteOriginal.hidden ? null : event => {
         event.preventDefault();
-        void deleteSmartProjectOriginal(smartHistoryDetailSession.historyId, item.outputIndex);
+        if(stillOriginal()) void deleteSmartProjectOriginal(historyId, item.outputIndex);
     };
     // #89：编辑工具依赖画布节点，历史独有的原图不能直接编辑。
     const modesSection = box.querySelector('.smart-log-detail-modes');
@@ -1796,7 +1823,7 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
         syncMarkedImageButtons();
     }
     const copy2k = box.querySelector('.smart-log-detail-copy-2k');
-    // #260: Keep the existing copy-2k hook while sharing the binding across all three tiers.
+    // #260: Preserve the 2K selector used by #249's integrity evidence.
     box.querySelectorAll('[data-upscale-tier]').forEach(button => {
         const tier = SMART_UPSCALE_TIERS.find(entry => entry.key === button.dataset.upscaleTier);
         if(!tier) return;
@@ -1815,8 +1842,10 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
             } catch(error){
                 toast(error?.message || tr('smart.pairCopyFailed'));
             } finally {
-                button.removeAttribute('aria-busy');
-                syncSmartHistoryUpscaleButtons(box, item, position);
+                if(smartHistoryDetailSession.outputs === outputs && smartHistoryDetailSession.outputIndex === item.outputIndex){
+                    button.removeAttribute('aria-busy');
+                    syncSmartHistoryUpscaleButtons(box, item, position);
+                }
             }
         };
     });
@@ -1834,12 +1863,12 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
         const fallback = smartMediaPreviewUrl(item, 2048);
         if(fallback && fallback !== img.getAttribute('src')) img.src = fallback;
     };
-    // #260：档位标签里的目标尺寸要等原图真实像素知道后才能算，加载完再同步一次。
-    img.addEventListener('load', () => syncSmartHistoryUpscaleButtons(box, item, position));
+    // #260: Recalculate from the selected image's decoded dimensions, not from the previous slot.
+    img.onload = () => syncSmartHistoryUpscaleButtons(box, item, position);
     img.dataset.outputIndex = String(item.outputIndex);
     img.dataset.outputId = String(item.output_id || '');
     img.dataset.assetId = String(item.asset_id || '');
-    img.alt = `${tr('canvas.originalImage')} · ${position}`;
+    img.alt = `${(item.derived && item.name) || tr('canvas.originalImage')} · ${position}`;
     img.src = canvasCore.displayMediaUrl(item);
     return true;
 }
@@ -1871,15 +1900,24 @@ function renderSmartHistoryDetailOutputs(box){
     });
 }
 
-function openSmartHistoryDetail({url, kind='image', historyId='', outputIndex=0}={}){
+function openSmartHistoryDetail({url, kind='image', historyId='', outputIndex=0, canvasImage=null}={}){
     if(!url) return;
     if(kind === 'video' || outputUrlLooksVideo(url)){ window.open(canvasCore.displayMediaUrl({url}), '_blank'); return; }
     const log = smartHistoryEntryById(historyId);
-    const fallback = smartHistoryOutputItem({url, kind, name:smartImageNameFromUrl(url)});
     const outputs = smartHistoryImageOutputs(log);
     const requestedIndex = Number(outputIndex);
-    if(!outputs.some(output => output.outputIndex === requestedIndex) && fallback?.url){
-        outputs.push({...fallback, outputIndex:requestedIndex, kind:'image'});
+    const slot = outputs.findIndex(output => output.outputIndex === requestedIndex);
+    const current = smartHistoryOutputItem(canvasImage?.item);
+    if(current || slot < 0){
+        const name = current?.name || smartImageNameFromUrl(current?.url || url);
+        const shown = {...(current || {url}), kind:'image', name, outputIndex:requestedIndex};
+        if(current){
+            // #700: Keep history identity and siblings, but never inherit the old asset's locators into the current image.
+            shown.canvasImageRef = {nodeId:canvasImage.nodeId, index:canvasImage.index, sourceUrl:canvasImage.sourceUrl};
+            shown.derived = slot >= 0 && !sameSmartHistoryDetailMedia(current, outputs[slot]);
+        }
+        if(slot < 0) outputs.push(shown);
+        else outputs[slot] = shown;
     }
     if(!outputs.length) return;
     const modelMeta = historyLogModelMeta(log);
@@ -1898,15 +1936,9 @@ function openSmartHistoryDetail({url, kind='image', historyId='', outputIndex=0}
         ? new Date(timestamp).toLocaleString(window.StudioI18n?.lang() === 'en' ? 'en-US' : 'zh-CN')
         : tr('canvas.historyUnrecorded');
     box.querySelector('.smart-log-detail-prompt').textContent = String(log?.prompt || tr('canvas.historyNoPrompt'));
-    // #87：无 log（手动导入图等）→ 同一面板的简化形态：隐藏模型/时间/提示词行，
-    // 不是另一套 UI；「删除当前原图」需要 log 墓碑上下文，无 log 时隐藏。
     const hasLogContext = Boolean(log);
     box.querySelector('.smart-log-detail-meta').style.display = hasLogContext ? '' : 'none';
     box.querySelector('.smart-log-detail-prompt-wrap').style.display = hasLogContext ? '' : 'none';
-    if(!hasLogContext){
-        const deleteOriginal = box.querySelector('.smart-log-detail-delete-original');
-        if(deleteOriginal) deleteOriginal.hidden = true;
-    }
     renderSmartHistoryDetailOutputs(box);
     box.classList.add('open');
     box.setAttribute('aria-hidden', 'false');

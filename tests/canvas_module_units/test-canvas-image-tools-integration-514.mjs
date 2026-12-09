@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {createCanvasContext, evaluate, fromContext, loadModules} from './harness.mjs';
+import {Element} from './history-dom-493.mjs';
 
 const project = 'project-514';
 const media = (id, projectId = project) => `/api/project-library/${projectId}/media/${id}`;
@@ -270,6 +272,185 @@ test('color persists provenance, reopens and encodes from full original pixels, 
     assert.equal(first.images[1].source_media_id, 'a');
     assert.deepEqual(h.ctx.canvas.markedAssetIds, ['a']);
     assert.equal(h.undo.length, 3);
+});
+
+const detailSource = readFileSync(new URL('../../static/js/smart-canvas.js', import.meta.url), 'utf8');
+const detailStart = detailSource.indexOf('function openSmartImageDetail(');
+const openCanvasDetailSource = detailSource.slice(detailStart, detailSource.indexOf('\n}', detailStart) + 2);
+const imageAppearance = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+
+function detailElement(element){
+    const events = new Map();
+    Object.defineProperties(element, {
+        dataset:{value:element.dataset},
+        disabled:{value:element.disabled, writable:true},
+        innerHTML:{get(){return imageAppearance.get.call(this);}, set(html){
+            imageAppearance.set.call(this, html);
+            const bind = parent => parent.children.forEach(child => { detailElement(child); bind(child); });
+            bind(this);
+        }},
+    });
+    element.classList.add = name => { element.attrs.class = `${element.attrs.class || ''} ${name}`; };
+    element.classList.remove = name => { element.attrs.class = (element.attrs.class || '').split(' ').filter(c => c !== name).join(' '); };
+    element.addEventListener = (type, run) => events.set(type, run);
+    element.replaceChildren = () => {element.children = [];};
+    element.click = () => !element.disabled && !element.hidden && (element.onclick || events.get('click'))?.({preventDefault(){},stopPropagation(){}});
+    return element;
+}
+
+function detailBoot(nodes, history){
+    const h = boot(nodes);
+    const {ctx} = h;
+    const calls = {download:[],copy:[],editor:[],deleted:[]};
+    ctx.canvas.history = history;
+    ctx.StudioI18n.lang = () => 'en';
+    ctx.document.body = detailElement(new Element('body'));
+    ctx.document.createElement = tag => detailElement(new Element(tag));
+    ctx.document.getElementById = id => id === 'smartHistoryLightbox' ? ctx.document.body.children[0] || null : h.harness.elementsById.get(id) || null;
+    ctx.document.querySelector = selector => selector === '#smartHistoryLightbox.open' && ctx.document.body.children[0]?.matches('.open') ? ctx.document.body.children[0] : null;
+    ctx.document.querySelectorAll = selector => ctx.document.body.querySelectorAll(selector);
+    Object.assign(ctx, {
+        imageForDisplay:item => item, displayMediaUrl:item => item.url, modelDisplayName:model => model,
+        copyMediaSizeFields:(_source, target) => target,
+        smartPreviewImgHtml:item => `<img src="${item.url}">`, smartImageNameFromUrl:url => url.split('/').at(-1),
+        bindSmartPreviewImageFallbacks(){}, esc:value => String(value), escapeAttr:value => String(value), escapeHtml:value => String(value),
+        smartMediaPreviewUrl:item => item.preview_url,
+        refreshIcons(){},
+        downloadPreviewFile:(item, ...options) => calls.download.push({item, options}),
+        copySmartHistoryImageUpscaled:async(item, edge) => calls.copy.push({item,edge}),
+        openImageEditor:(id, index) => calls.editor.push([id, ctx.canvasState.nodes.find(n => n.id === id).images[index].asset_id]),
+        setImageEditMode(){},
+        deleteSmartProjectOriginal:(...args) => calls.deleted.push(args),
+    });
+    evaluate(ctx, openCanvasDetailSource);
+    return {...h,calls, box:() => ctx.document.getElementById('smartHistoryLightbox'),
+        find:selector => ctx.document.getElementById('smartHistoryLightbox').querySelector(selector),
+        shown:() => ctx.document.getElementById('smartHistoryLightbox').querySelector('.smart-log-detail-image').src};
+}
+
+const generated = image('a', 'generated-1.png', {output_id:'output-a'});
+const sibling = image('b', 'generated-2.png', {output_id:'output-b'});
+const log = {id:'log-700', type:'online-image', prompt:'Recorded generation prompt', createdAt:100000,
+    model:'Recorded-model', outputs:[generated,sibling]};
+
+for(const op of ['color','mirror']) test(`#700: ${op} detail preserves source metadata and acts on the displayed image`, async () => {
+    const n = node('n1', [{...generated},{...sibling}]);
+    const h = detailBoot([n], [log]);
+    if(op === 'mirror') assert.equal(await h.ctx.flipImageToolSelection('n1','horizontal'),true);
+    else {
+        h.dimensions.set(media('a'),[2400,1600]);
+        h.transport(() => json({file:file('a','a-colored')}));
+        h.ctx.openImageToolColor('n1');
+        const {options} = h.panels[0];
+        const [target] = options.targets;
+        await options.loadImage(target.url,target);
+        const encoded = await options.encode(target,new Blob(['adjusted pixels'],{type:'image/png'}));
+        await options.commit([colorChange(target,encoded)]);
+    }
+    const current = n.images[0];
+    assert.equal(current.output_id,generated.output_id);
+    assert.notEqual(current.asset_id,generated.asset_id);
+    h.ctx.canvasState.nodes.push(node('another-copy',[{...current}]));
+    h.ctx.openSmartImageDetail(n.id,0);
+    assert.equal(h.shown(),current.url);
+    assert.equal(h.find('.smart-log-detail-prompt').textContent,log.prompt);
+    assert.equal(h.find('.smart-log-detail-model').textContent,log.model);
+    assert.equal(h.find('.smart-log-detail-filename').querySelector('dd').textContent,current.name);
+    assert.notEqual(h.find('.smart-log-detail-time').textContent,'canvas.historyUnrecorded');
+    assert.ok(h.find('.smart-log-detail-delete-original').hidden);
+    h.find('.smart-log-detail-delete-original').click();
+    assert.deepEqual(h.calls.deleted,[]);
+    h.find('.smart-log-detail-download').click();
+    assert.equal(h.calls.download[0].item.url,current.url);
+    assert.equal(h.calls.download[0].item.name,current.name);
+    assert.equal(h.calls.download[0].options[0].name,current.name);
+    await h.find('[data-upscale-tier="2k"]').click();
+    await h.find('[data-upscale-tier="4k"]').click();
+    assert.deepEqual(h.calls.copy.map(({item,edge}) => [item.url,edge]),[[current.url,2048],[current.url,4096]]);
+    h.find('[data-smart-log-detail-mode="preview"]').click();
+    h.find('[data-smart-log-detail-mode="crop"]').click();
+    assert.deepEqual(h.calls.editor,[[n.id,current.asset_id],[n.id,current.asset_id]]);
+    n.images[0] = generated;
+    h.find('[data-smart-log-detail-mode="preview"]').click();
+    assert.equal(h.calls.editor.length,2);
+    n.images[0] = current;
+
+    h.find('[data-smart-log-detail-output-nav="next"]').click();
+    assert.equal(h.shown(),sibling.url);
+    assert.ok(h.find('.smart-log-detail-filename').hidden);
+    assert.equal(h.find('.smart-log-detail-delete-original').hidden,false);
+    h.find('[data-smart-log-detail-output-nav="previous"]').click();
+    assert.equal(h.shown(),current.url);
+    assert.equal(h.find('.smart-log-detail-delete-original').hidden,true);
+
+    h.ctx.closeSmartHistoryLightbox();
+    h.ctx.openSmartHistoryDetail({url:generated.url,historyId:log.id,outputIndex:0});
+    assert.equal(h.shown(),generated.url);
+    assert.equal(h.find('.smart-log-detail-delete-original').hidden,false);
+});
+
+test('#700: a cropped detail hides upstream geometry while its original sibling still reports drift', () => {
+    const original = {...generated,natural_w:1024,natural_h:1024};
+    const other = {...sibling,natural_w:1536,natural_h:1024};
+    const cropped = image('a-crop','cropped.png',{output_id:original.output_id,natural_w:512,natural_h:1024});
+    const record = {...log,gemini_image_config:{aspectRatio:'1:1',imageSize:'1K'},outputs:[original,other]};
+    const n = node('n1',[cropped,other]);
+    const h = detailBoot([n],[record]);
+
+    h.ctx.openSmartImageDetail(n.id,0);
+    assert.equal(h.shown(),cropped.url);
+    const geometry = h.find('.smart-log-detail-geometry');
+    const requested = h.find('.smart-log-detail-requested-size');
+    const actual = h.find('.smart-log-detail-actual-size');
+    const warning = h.find('.smart-log-detail-size-warning');
+    assert.equal(geometry.hidden,true,'a derivative is not evidence of provider geometry');
+    assert.equal(warning.hidden,true);
+    assert.equal(warning.textContent,'');
+
+    h.find('[data-smart-log-detail-output-nav="next"]').click();
+    assert.equal(h.shown(),other.url);
+    assert.equal(geometry.hidden,false);
+    assert.ok(requested.textContent);
+    assert.ok(actual.textContent);
+    assert.equal(warning.hidden,false,'the original still reports a real ratio mismatch');
+
+    h.find('[data-smart-log-detail-output-nav="previous"]').click();
+    assert.equal(h.shown(),cropped.url);
+    assert.equal(geometry.hidden,true);
+    assert.equal(warning.hidden,true);
+    assert.equal(warning.textContent,'');
+    assert.equal(requested.textContent,'');
+    assert.equal(actual.textContent,'');
+});
+
+test('#700: undo, redo and a fresh canvas load use their own stored image without mutating history', async () => {
+    const n = node('n1',[{...generated}]);
+    const h = detailBoot([n],[log]);
+    assert.equal(await h.ctx.flipImageToolSelection(n.id,'vertical'),true);
+    const edited = n.images[0];
+    h.transport(url => {
+        assert.ok(url.endsWith('/media'));
+        return json({items:[{asset_id:generated.asset_id},{asset_id:edited.asset_id}]});
+    });
+    await h.ctx.performUndo();
+    h.ctx.openSmartImageDetail(n.id,0);
+    assert.equal(h.shown(),generated.url);
+    assert.equal(h.find('.smart-log-detail-delete-original').hidden,false);
+    h.ctx.closeSmartHistoryLightbox();
+    await h.ctx.performRedo();
+    h.ctx.openSmartImageDetail(n.id,0);
+    assert.equal(h.shown(),edited.url);
+    assert.equal(h.find('.smart-log-detail-delete-original').hidden,true);
+
+    const saved = JSON.parse(JSON.stringify(h.ctx.mediaReferencesForStorage({nodes:h.ctx.canvasState.nodes,history:h.ctx.canvas.history})));
+    assert.equal(saved.nodes[0].images[0].output_id,generated.output_id);
+    assert.equal(saved.nodes[0].images[0].url,undefined);
+    const hydrated = h.ctx.hydrateProjectMediaReferences(saved);
+    const loaded = detailBoot(hydrated.nodes,hydrated.history);
+    loaded.ctx.openSmartImageDetail(n.id,0);
+    assert.equal(loaded.shown(),edited.url);
+    assert.equal(loaded.find('.smart-log-detail-prompt').textContent,log.prompt);
+    assert.equal(hydrated.history[0].outputs[0].url,generated.url);
 });
 
 test('color cannot partially publish a selected batch if a mask changes after encode', async () => {

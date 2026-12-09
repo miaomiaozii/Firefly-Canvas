@@ -252,13 +252,14 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         self.assertIn("saveProjectCanvasUntilSettled", settle.group("body"))
 
     def test_generation_detail_contains_metadata_and_sharing_actions(self):
-        self.assertIn("function openSmartHistoryDetail({url, kind='image', historyId='', outputIndex=0}={})", SCRIPT)
+        self.assertRegex(SCRIPT, r"function openSmartHistoryDetail\(\{[^}]*\burl\b[^}]*\bhistoryId\b[^}]*\boutputIndex\b")
         for selector in (
             "smart-log-detail-frame",
             "smart-log-detail-zoom-tools",
             "smart-log-detail-output-strip",
             "smart-log-detail-model",
             "smart-log-detail-time",
+            "smart-log-detail-filename",
             "smart-log-detail-prompt",
             "smart-log-detail-download",
             "smart-log-detail-copy-2k",

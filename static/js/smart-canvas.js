@@ -9532,9 +9532,10 @@ function downloadPreviewImage(){
     const image = node?.images?.[previewNavState.index];
     return downloadPreviewFile(image);
 }
-async function downloadPreviewFile(item){
+async function downloadPreviewFile(item, {name:preferredName}={}){
     if(!item?.url){ toast(tr('smart.noExportableMedia')); return; }
-    const name = downloadNameForMediaItem(item, 'output');
+    const fallbackName = downloadNameForMediaItem(item, 'output');
+    const name = preferredName ? safeExportFileName(preferredName, fallbackName) : fallbackName;
     try{
         const response = await fetch(`/api/download-output?url=${encodeURIComponent(item.url)}&name=${encodeURIComponent(name)}`);
         const {blob} = await canvasReceiveBlob(response);
@@ -9731,7 +9732,8 @@ function openSmartImageDetail(nodeId, imageIndex=0){
         url:item.url,
         kind:'image',
         historyId:ctx?.historyId || '',
-        outputIndex:ctx?.outputIndex ?? 0
+        outputIndex:ctx?.outputIndex ?? 0,
+        canvasImage:{nodeId, index:imageIndex, sourceUrl:source?.url, item}
     });
 }
 async function restoreDeletedCanvasHistory(projectId, historyId, undoId, isCurrent){

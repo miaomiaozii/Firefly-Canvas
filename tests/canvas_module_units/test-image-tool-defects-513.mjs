@@ -101,11 +101,12 @@ test('Photoshop action stays in the toolbar but cannot send a video asset', asyn
 });
 
 test('single preview download reports an unsuccessful HTTP response and saves a valid result', async () => {
-    const events=[];
+    const events=[], requests=[];
     let ok=false;
     const ctx = vm.createContext({
         document:{createElement:()=>({click(){events.push('unverified-link');},remove(){}}),body:{appendChild(){}}},
-        downloadNameForMediaItem:()=> 'out.png', fetch:async()=>({ok}),
+        downloadNameForMediaItem:()=> 'out.png', safeExportFileName:name => name,
+        fetch:async url=>{requests.push(new URL(url,'http://127.0.0.1').searchParams); return {ok};},
         canvasReceiveBlob:async response=>{if(!response.ok) throw new Error('server message'); return {blob:'verified'};},
         canvasSaveBlobAsFile:(blob,name)=>events.push([blob,name]),
         console:{warn(){}}, toast:text=>events.push(text), tr:key=>key,
@@ -115,7 +116,9 @@ test('single preview download reports an unsuccessful HTTP response and saves a 
     assert.deepEqual(events,['smart.previewDownloadFailed']);
     ok=true;
     await ctx.downloadPreviewFile({url:'/source'});
-    assert.deepEqual(events,['smart.previewDownloadFailed',['verified','out.png']]);
+    await ctx.downloadPreviewFile({url:'/derived'}, {name:'derived.png'});
+    assert.deepEqual(events,['smart.previewDownloadFailed',['verified','out.png'],['verified','derived.png']]);
+    assert.deepEqual([...requests.at(-1)],[['url','/derived'],['name','derived.png']]);
 });
 
 test('mask application and image-editor toolbar controls use bilingual action labels', () => {
