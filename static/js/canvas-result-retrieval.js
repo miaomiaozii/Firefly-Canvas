@@ -110,7 +110,9 @@ var canvasResultRetrieval = (function () {
     }
     function batchHtml(group) {
         const n = remaining(group).length;
-        return n >= 2 ? actionHtml(`<button type="button" data-retrieval-history="${esc(group.history_id)}" data-retrieval-all="1" ${actionable(group).length ? '' : 'disabled'} title="${text('只取回原结果，不会重新生成、不扣费','Retrieve original only; no generation or charge')}">${text('全部取回','Retrieve all')}（${n}）</button>`) : '';
+        // 窄格只放状态和说明（#668），画布上的取回入口靠汇总条，所以只剩 1 张时也要给（review 1240）。
+        const label = n === 1 ? text('取回','Retrieve') : `${text('全部取回','Retrieve all')}（${n}）`;
+        return n ? actionHtml(`<button type="button" data-retrieval-history="${esc(group.history_id)}" data-retrieval-all="1" ${actionable(group).length ? '' : 'disabled'} title="${text('只取回原结果，不会重新生成、不扣费','Retrieve original only; no generation or charge')}">${label}</button>`) : '';
     }
     function generatedText(group) {
         return remaining(group).length ? text('原图已生成，待取回','Original generated; awaiting retrieval') : text('原图已生成','Original generated');

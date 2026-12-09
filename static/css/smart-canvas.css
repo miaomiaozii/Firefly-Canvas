@@ -5735,29 +5735,39 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 .retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .thumb-grid:has(> :nth-child(3)) > .retrieval-slot {
   max-height: calc((100cqh - 12px) / 2);
 }
-/* 窄槽位：按钮与「不扣费」允许换行，不做图标裁切 */
+/* 用户 2026-12-09 裁定（#665）：窄格去掉下载图标，按钮和「不扣费」排回一行，文案不变。 */
 @container slot (max-width: 170px) {
-  .retrieval-slot > .retrieval-action {
-    flex-wrap: wrap;
-    justify-content: center;
-    max-width: 100%;
-  }
   .retrieval-slot > .retrieval-action button {
     min-height: 24px;
-    padding: 2px 6px;
-    white-space: normal;
+    padding: 2px 4px;
   }
-  .retrieval-slot > .retrieval-action .retrieval-no-charge {
-    white-space: normal;
+  .retrieval-slot > .retrieval-action button .ico {
+    display: none;
   }
+}
+/* 格宽 157px 及以下状态折成三行，带字节数和说明时 5px 块间距会超出 144px。
+   容器查询改不到容器自己的 gap，用负外边距抵掉。 */
+@container slot (max-width: 155.9px) {
+  .retrieval-slot > * + * {
+    margin-top: -5px;
+  }
+}
+/* 用户 2026-12-09 裁定（#668）：窄格只放状态和失败说明，取回走汇总条与取回面板。
+   分界按实测：格宽 130px 以下「按钮 + 不扣费」一行放不下、有效期折行，这里取 132px 留余量。 */
+@container slot (max-width: 129.9px) {
+  .retrieval-slot > .retrieval-action,
+  .retrieval-slot > small {
+    display: none;
+  }
+}
+/* 排版框里的格子高只有 102px，放不下按钮和有效期，不看宽度（#668）。 */
+.retrieval-node.retrieval-frame .retrieval-slot > .retrieval-action,
+.retrieval-node.retrieval-frame .retrieval-slot > small {
+  display: none;
 }
 .retrieval-node:not(.retrieval-single):not(.retrieval-frame) > .retrieval-summary {
   height: auto;
   min-height: 40px;
-}
-/* 展开「失败说明」时才允许网格滚动：默认不靠 overflow 藏内容 */
-.retrieval-node:not(.retrieval-single):not(.retrieval-frame):has(details[open]) > .thumb-grid {
-  overflow: auto;
 }
 /* #631：放大适配。追加在末尾，覆盖前面同特异性的旧规则（同一选择器多代并存时后者胜）。 */
 .smart-marked-records-toggle { flex:none; display:inline-flex; align-items:center; gap:5px; height:26px; padding:0 10px; border-radius:var(--radius-utility); border:var(--space-1) solid var(--control-line); background:var(--card); color:var(--text); font-size:var(--font-caption); font-weight:var(--weight-medium); cursor:pointer; }

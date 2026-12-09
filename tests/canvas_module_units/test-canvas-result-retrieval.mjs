@@ -598,12 +598,17 @@ test('#665 panel and history cells keep their text off the dashed border; node-c
     const css=readFileSync(new URL('../../static/css/canvas-result-retrieval.css',import.meta.url),'utf8');
     // 面板行高随内容增长，四边都留；历史缩略格尺寸固定，只能留左右。
     assert.match(css,/\.retrieval-project-slots > \.retrieval-slot \{[^}]*padding:8px;/);
-    assert.match(css,/\.log-thumb-square \.retrieval-slot \{[^}]*padding-inline:8px;/);
+    // 6px 是最长状态整句排进 224px 缩略格的上限，8px 会折出单字行。
+    assert.match(css,/\.log-thumb-square \.retrieval-slot \{[^}]*padding-inline:6px;/);
+    // 面板格内间距收到 2px，8 张的记录卡才放得进默认面板高度。
+    assert.match(css,/\.retrieval-project-slots > \.retrieval-slot \{[^}]*gap:2px;/);
     assert.doesNotMatch(css,/\.log-thumb-square \.retrieval-slot \{[^}]*(padding:|padding-block)/);
     // 行宽收窄后状态会在词中间断开，所以这两处的序号单独占一行；节点卡不受影响。
     assert.match(css,/\n\.retrieval-project-slots > \.retrieval-slot > span:first-child > span\[aria-hidden\], \.log-thumb-square \.retrieval-slot > span:first-child > span\[aria-hidden\] \{ display:block; \}/);
     // 部分成功记录里带取回汇总条的那张缩略图会被压矮，多出的序号行要靠收掉格内间距放下。
     assert.match(css,/\n\.log-item\.partial:has\(\.retrieval-summary\) \.log-thumb-square \.retrieval-slot \{ gap:0; \}/);
+    // 同一张压矮格里按钮降到 28px，最长状态才离框至少 4px。
+    assert.match(css,/\n\.log-item\.partial:has\(\.retrieval-summary\) \.log-thumb-square \.retrieval-slot button \{ min-height:28px; \}/);
     // 批量节点格子内宽只有 132px，通用类加内边距会让文字多折行、内容更高。
     assert.doesNotMatch(css,/(^|\n)\.retrieval-slot \{[^}]*padding/);
 });
