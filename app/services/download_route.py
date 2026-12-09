@@ -84,7 +84,13 @@ def transfer_finished():
 
 
 def proxy_for(url):
-    """System/environment proxy that urllib would use for this URL, or None."""
+    """System/environment proxy that urllib would use for this URL, or None.
+
+    Deliberately ignores the global ``upstream_direct`` preference and the provider's
+    ``image_bypass_system_proxy``: those govern calls to the model provider, while a result image
+    whose direct download stalls goes through the system proxy because users asked for faster
+    downloads (#682).
+    """
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ''
     try:
@@ -106,7 +112,8 @@ def proxied(resolve):
 
     The public-address check still runs locally and rejects private or loopback targets, but the
     proxy resolves the host again and the connection cannot be pinned to the checked IP. A DNS
-    answer that changes between the two lookups is a known residual risk of the fallback (#682).
+    answer that changes between the two lookups is a known residual risk of the fallback (#682):
+    被 DNS 重绑定时，代理可能连到本机或内网；这条路线只允许 GET、不带凭据，响应必须是图片。
     """
     async def public_only(url):
         await resolve(url)

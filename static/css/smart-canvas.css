@@ -4995,6 +4995,7 @@ button.agent-tui-more:hover,
 .image-node[data-state="fetch"] { --ring-color: var(--fetch); }
 .image-node[data-state="charged"] { --ring-color: var(--charged); --ring-style: dashed; }
 .image-node[data-state="regen"] { --ring-color: var(--regen); --ring-style: dashed; }
+.image-node[data-state="retrieve"] { --ring-color: var(--fetch); --ring-style: dashed; }
 .image-node.selected {
   --select-outer: 0 0 0 calc(1px + var(--ring-extra)) var(--select-halo), 0 0 0 calc(3px + var(--ring-extra)) var(--select);
 }
@@ -5178,12 +5179,33 @@ button.agent-tui-more:hover,
   --ring-extra: 0px;
   --ring-outer: 0 0 0 0 var(--transparent);
 }
+.image-node[data-state="retrieve"],
+.image-node[data-state="retrieve"].node-pending,
+.image-node[data-state="retrieve"].node-running,
+.image-node[data-state="retrieve"]:has(> .node-body > .generation-failed) {
+  --ring-color: var(--fetch);
+  --ring-style: dashed;
+  --ring-extra: 0px;
+  --ring-outer: 0 0 0 0 var(--transparent);
+}
 /* 可能已扣费：「重新提交」可能再次扣费，不得与普通失败重试同权重；这张卡上不出现琥珀主按钮。 */
 .image-node[data-state="charged"] .generation-failed-retry,
 .image-node[data-state="charged"] .generation-failed-url {
   border-color: var(--control-line);
   background: var(--card);
   color: var(--text);
+}
+/* #682 原图已生成、只是取回失败：「重新生成」会再扣一次费，降为次按钮；不扣费的「取回」接过主按钮。 */
+.image-node[data-state="retrieve"] .generation-failed-retry {
+  border-color: var(--control-line);
+  background: var(--card);
+  color: var(--text);
+}
+.image-node[data-state="retrieve"] .generation-failed-url[data-image-task-query],
+.image-node[data-state="retrieve"] summary.generation-failed-url {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
 }
 /* 取回中：卡片内的状态条跟随 --fetch。 */
 .image-node[data-state="fetch"] .batch-statusbar {

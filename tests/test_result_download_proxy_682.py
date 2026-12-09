@@ -20,6 +20,7 @@ from app.services import result_downloads as rd
 from firefly_projects import ProjectStore, ProjectStoreError
 from tests.test_soon_async_edits_590 import _ASSET_IP, _ASSET_PATH, soon_edits_590  # noqa: F401
 from tests.test_soon_h3_fal_585 import _RESULT, _STATUS, _submit_browser, h3_fal_585  # noqa: F401
+from tests.test_soon_runware_nb3_680 import _nb3_submit, _set_agent_nb3, nb3_680  # noqa: F401
 
 _PAYLOAD = os.urandom(96 * 1024)
 _HOST = 'slow-682.test'
@@ -73,8 +74,8 @@ def _serve(handler):
     return server
 
 
-@pytest.fixture
-def wire(monkeypatch):
+@pytest.fixture(name="wire")
+def r682_proxy_wire(monkeypatch):
     origin, proxy = _serve(_Trickle), _serve(_ProxyStub)
     monkeypatch.setattr(download_route, 'DIRECT_STALL_SECONDS', 1.0)
     monkeypatch.setattr(download_route, 'DIRECT_STALL_BYTES', 32 * 1024)
@@ -108,7 +109,7 @@ def _route_a(monkeypatch, resolve):
     monkeypatch.setattr(generation, 'ensure_public_generation_target', resolve)
 
 
-async def _download(route, wire, path, resolve=None):
+async def _r682_download(route, wire, path, resolve=None):
     resolve = resolve or wire.resolve
     if route == 'result-queue':
         await rd.stream_result(wire.url, path, {}, lambda: None, resolve=resolve)
@@ -125,7 +126,7 @@ def test_682_stalled_direct_download_retries_once_through_proxy(wire, monkeypatc
     _route_a(monkeypatch, wire.resolve)
     path = tmp_path / 'result.png'
     started = time.monotonic()
-    asyncio.run(_download(route, wire, path))
+    asyncio.run(_r682_download(route, wire, path))
     elapsed = time.monotonic() - started
 
     assert path.read_bytes() == _PAYLOAD
@@ -149,7 +150,7 @@ def test_682_unreachable_direct_origin_retries_through_proxy(wire, monkeypatch, 
     _use_proxy(monkeypatch, wire)
     _route_a(monkeypatch, resolve)
     path = tmp_path / 'result.png'
-    asyncio.run(_download(route, wire, path, resolve))
+    asyncio.run(_r682_download(route, wire, path, resolve))
     assert path.read_bytes() == _PAYLOAD
     assert wire.proxy.hits == [wire.url]
 
@@ -160,7 +161,7 @@ def test_682_stalled_direct_download_without_proxy_fails_fast_as_retrievable(wir
     path = tmp_path / 'result.png'
     started = time.monotonic()
     with pytest.raises(download_route.DownloadTooSlow) as raised:
-        asyncio.run(_download(route, wire, path))
+        asyncio.run(_r682_download(route, wire, path))
     elapsed = time.monotonic() - started
 
     message = str(raised.value)
@@ -184,7 +185,7 @@ def test_682_private_address_is_rejected_with_or_without_proxy(wire, monkeypatch
     _private_dns(monkeypatch)
     _route_a(monkeypatch, core.ensure_public_generation_target)
     with pytest.raises(ProjectStoreError, match='私有网络'):
-        asyncio.run(_download(route, wire, tmp_path / 'result.png', core.ensure_public_generation_target))
+        asyncio.run(_r682_download(route, wire, tmp_path / 'result.png', core.ensure_public_generation_target))
     assert not wire.origin.hits and not wire.proxy.hits
 
 
@@ -201,14 +202,14 @@ def test_682_proxy_route_rechecks_the_address_before_connecting(wire, monkeypatc
 
     _route_a(monkeypatch, resolve)
     with pytest.raises(ProjectStoreError, match='私有网络'):
-        asyncio.run(_download(route, wire, tmp_path / 'result.png', resolve))
+        asyncio.run(_r682_download(route, wire, tmp_path / 'result.png', resolve))
     assert wire.origin.hits and not wire.proxy.hits
 
 
 # ---- Soon H3 slots the provider already completed (#682) -------------------------------------------------
 
 
-def _noise_png():
+def _r682_noise_png():
     buffer = io.BytesIO()
     Image.frombytes('RGB', (96, 96), os.urandom(96 * 96 * 3)).save(buffer, 'PNG')
     return buffer.getvalue()
@@ -224,7 +225,7 @@ class _SlowAsset(httpx.AsyncByteStream):
             await asyncio.sleep(0.25)
 
 
-def _asset(h, mode):
+def _r682_asset(h, mode):
     """Swap the result CDN behaviour: 'slow' trickles, 'fast' serves the original."""
     h.asset_mode = mode
     if getattr(h, '_asset_wrapped', False):
@@ -290,16 +291,16 @@ def _die_before_result_queue(h):
 @pytest.fixture
 def h3(h3_fal_585, monkeypatch):
     h = h3_fal_585
-    h.output = _noise_png()
+    h.output = _r682_noise_png()
     monkeypatch.setattr(download_route, 'DIRECT_STALL_SECONDS', 0.5)
     monkeypatch.setattr(download_route, 'DIRECT_STALL_BYTES', 64 * 1024)
-    _asset(h, 'fast')
+    _r682_asset(h, 'fast')
     return h
 
 
 def test_682_completed_h3_download_stall_is_retrievable_not_unknown(h3):
     h = h3
-    _asset(h, 'slow')
+    _r682_asset(h, 'slow')
     assert _submit_browser(h).status_code == 202
     started = time.monotonic()
     task = _wait(h)
@@ -312,7 +313,7 @@ def test_682_completed_h3_download_stall_is_retrievable_not_unknown(h3):
     assert _pending_receipt(h)['slots']['0'].get('completed') is True
     assert len(h.posts) == 1
 
-    _asset(h, 'fast')
+    _r682_asset(h, 'fast')
     history_id = task['download']['history_id']
     response = h.client.post(f'/api/project-library/{h.pid}/image-result-downloads/{history_id}/redownload')
     assert response.status_code == 200, response.text
@@ -376,4 +377,52 @@ def test_682_restart_before_completion_keeps_the_unknown_rule(h3):
     task = _wait(h)
     assert task['status'] in {'failed', 'timeout'}, task
     assert task['submission_unknown'] is True and _UNKNOWN in task['error']
+    assert len(h.posts) == 1
+
+
+# ---- Nano Banana 3 through soon's Runware channel (#680) shares the same download route ----------------
+
+
+@pytest.fixture
+def nb3(nb3_680, monkeypatch):
+    h = nb3_680
+    h.output = _r682_noise_png()
+    monkeypatch.setattr(download_route, 'DIRECT_STALL_SECONDS', 0.5)
+    monkeypatch.setattr(download_route, 'DIRECT_STALL_BYTES', 64 * 1024)
+    h.proxy_asked = []
+    monkeypatch.setattr(download_route, 'proxy_for', lambda url: h.proxy_asked.append(url))
+    _r682_asset(h, 'slow')
+    return h
+
+
+def test_682_nb3_browser_download_stall_is_retrievable_through_the_proxy_route(nb3):
+    h = nb3
+    assert _nb3_submit(h).status_code == 202
+    started = time.monotonic()
+    task = _wait(h)
+
+    assert time.monotonic() - started < 10
+    assert h.proxy_asked and all(_ASSET_PATH in url for url in h.proxy_asked), h.proxy_asked
+    assert task['status'] == 'download_failed', task
+    assert not task.get('submission_unknown')
+    assert '可重新取回' in task['error'] and '不扣费' in task['error'] and _UNKNOWN not in task['error']
+    slot = _pending_receipt(h)['slots']['0']
+    assert slot['soon_runware'] is True and slot['completed'] is True
+
+    _r682_asset(h, 'fast')
+    response = h.client.post(
+        f"/api/project-library/{h.pid}/image-result-downloads/{task['download']['history_id']}/redownload")
+    assert response.status_code == 200, response.text
+    h.assert_archived(_wait(h))
+    assert len(h.posts) == 1 and all(method == 'GET' for method, _ in h.calls[1:])
+
+
+def test_682_nb3_agent_download_uses_the_proxy_route_and_fails_fast(nb3):
+    h = nb3
+    _set_agent_nb3(h)
+    started = time.monotonic()
+    h.run('agent')
+
+    assert time.monotonic() - started < 15
+    assert h.proxy_asked and all(_ASSET_PATH in url for url in h.proxy_asked), h.proxy_asked
     assert len(h.posts) == 1

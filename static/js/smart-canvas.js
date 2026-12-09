@@ -1909,7 +1909,11 @@ function deriveImageNodeState({node, tasks=[], latest=null, failures=[], recover
     // #597/#637: the existing badge and ring consume one state; an active generation cannot also look charged or deleted.
     // 有图但原图已删除/需要重新生成的节点，主体里没有卡片说明这件事，只能靠这个标记；真实项目里这类节点都还留着图。
     const flaggedMedia = body === 'media' && (node.resultDeleted === true || node.needsRegeneration === true);
-    const badge = fetching ? 'fetch' : active ? '' : charged ? 'charged' : body === 'regen' || flaggedMedia ? 'regen' : '';
+    // #682: the provider already delivered and only the download failed; 重新生成 would be a second paid submission,
+    // so this state hands the primary button to 取回 (smart-canvas.css data-state="retrieve").
+    const retrievable = recoveries.some(task => task.canRecover === true && !task.submissionUnknown);
+    const badge = fetching ? 'fetch' : active ? '' : charged ? 'charged' : retrievable ? 'retrieve'
+        : body === 'regen' || flaggedMedia ? 'regen' : '';
     const storedStart = generationTimeMs(node.runStartedAt);
     // #647: an external terminal failure cannot inherit this node's previous run clock.
     // 只认不早于节点当前计时起点的失败收据。更早的失败属于上一轮：之后在本页跑完的运行继续用节点自己的计时，不能被旧收据的时长顶掉。

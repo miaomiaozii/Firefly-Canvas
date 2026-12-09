@@ -1,4 +1,6 @@
 """Suite-wide pytest hooks."""
+import importlib.abc
+import importlib.machinery
 import sys
 
 import pytest
@@ -56,13 +58,45 @@ def pytest_collection_modifyitems(config, items):
 _MISSING = object()
 
 
+_DOWNLOAD_ROUTE = "app.services.download_route"
+
+
+class _PatchOnFirstImport(importlib.abc.MetaPathFinder):
+    def __init__(self, name, patch):
+        self.name, self.patch = name, patch
+
+    def find_spec(self, fullname, path, target=None):
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path) if fullname == self.name else None
+        if spec is None or spec.loader is None:
+            return spec
+        execute = spec.loader.exec_module
+
+        def execute_then_patch(module):
+            execute(module)
+            self.patch(module)
+
+        spec.loader.exec_module = execute_then_patch
+        return spec
+
+
 @pytest.fixture(autouse=True)
 def result_downloads_ignore_machine_proxy(monkeypatch):
     # #682：直连下载停滞或连不上时会改走系统代理。开发机注册表/环境里常有代理，测试多用 MockTransport
     # 打桩 httpx.AsyncClient，带 proxy= 的客户端会绕开桩、真的连到本机代理。需要代理的测试自己再打桩。
-    # 无条件导入：测试体内才 import app 的文件单跑时也要先打上这个桩。
-    from app.services import download_route
-    monkeypatch.setattr(download_route, "proxy_for", lambda url: None)
+    # 懒打桩：不为每个测试预先导入整个 app.services；测试体内才首次导入时，在模块执行完的那一刻打上。
+    def no_proxy(module):
+        monkeypatch.setattr(module, "proxy_for", lambda url: None)
+
+    if (module := sys.modules.get(_DOWNLOAD_ROUTE)) is not None:
+        no_proxy(module)
+        yield
+        return
+    finder = _PatchOnFirstImport(_DOWNLOAD_ROUTE, no_proxy)
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
 
 
 @pytest.fixture(autouse=True)

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {editor} from './smart-human-handlers-harness-392.mjs';
-import {evaluate, loadModules} from './harness.mjs';
+import {evaluate, loadModules, JS_DIR} from './harness.mjs';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
 
 const latest = {id:'cancelled', type:'online-image', result_node_id:'result', task_id:'project_img_latest', status:'cancelled', completed_at:1800000002000};
 const stale = {taskId:'project_img_previous', error:'previous failure', at:1800000001000};
@@ -214,4 +216,25 @@ test('#639 a flagged node that still shows media keeps the regen mark', () => {
     const failed = ctx.deriveImageNodeState({node:{...node(), images:[]}, failures:[{taskId:'project_img_x', error:'invalid_size', at:1800000001000}]});
     assert.equal(failed.body, 'failure');
     assert.equal(failed.badge, '');
+});
+
+test('#682 a delivered-but-not-downloaded failure leads with 取回, never with the paid 重新生成', () => {
+    const {ctx,node} = setup();
+    const at = 1800000001000;
+    const derive = task => ctx.deriveImageNodeState({node:node(), failures:[task], recoveries:[task], now:1800000005000});
+    const delivered = {taskId:'project_img_done', error:'原图已生成，取回失败，可重新取回（不会重新生成、不扣费）', at,
+        canRecover:true, submissionUnknown:false};
+    const state = derive(delivered);
+    assert.equal(state.body, 'failure');
+    assert.equal(state.badge, 'retrieve');
+    assert.equal(derive({...delivered, submissionUnknown:true}).badge, 'charged');
+    assert.equal(derive({...delivered, canRecover:false}).badge, '');
+
+    const styles = readFileSync(path.join(JS_DIR, '..', 'css', 'smart-canvas.css'), 'utf8');
+    const rule = selector => {
+        const start = styles.indexOf(selector);
+        return start < 0 ? '' : styles.slice(start, styles.indexOf('}', start));
+    };
+    assert.match(rule('.image-node[data-state="retrieve"] .generation-failed-retry'), /background: var\(--card\)/);
+    assert.match(rule('.image-node[data-state="retrieve"] .generation-failed-url[data-image-task-query]'), /background: var\(--accent\)/);
 });
