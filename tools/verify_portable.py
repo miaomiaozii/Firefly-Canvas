@@ -226,7 +226,7 @@ def main() -> None:
         for line_no, line in enumerate(txt.splitlines(), 1):
             if 'D:\\Firefly-Canvas' in line or 'D:/Firefly-Canvas' in line:
                 # 容忍已知回退：firefly_projects.py 预置项目根（便携启动器总会用 FIREFLY_PROJECTS_ROOT 覆盖）
-                if py.name == 'firefly_projects.py' and 'return _validated_projects_root' in line:
+                if py.name == 'firefly_projects.py' and line.startswith('DEFAULT_PROJECTS_ROOT = Path('):
                     continue
                 offenders.append(f'{py.relative_to(app_root)}:{line_no}')
     log('应用代码无开发机绝对路径', not offenders, f'offenders={offenders[:5]}')
