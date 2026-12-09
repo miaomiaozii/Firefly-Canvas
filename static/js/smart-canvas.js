@@ -3562,7 +3562,13 @@ function syncImageParamRows(){
     });
     const gap = parseFloat(getComputedStyle(rows).columnGap) || 0;
     const minimum = minima.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, minima.length - 1);
-    rows.classList.toggle('image-param-two-lines', minimum > rows.clientWidth);
+    const compact = minimum > rows.clientWidth;
+    rows.classList.toggle('image-param-two-lines', compact);
+    // #685: The hit-target minima can fit even when the added format pill leaves no room for labels.
+    if(!compact && rows.querySelector('.output-format-control') && controls.some(control => {
+        const label = control.querySelector('.smart-pill > span');
+        return label && label.scrollWidth > label.clientWidth;
+    })) rows.classList.add('image-param-two-lines');
     if(!imageParamResizeObserver && typeof ResizeObserver !== 'undefined'){
         imageParamResizeObserver = new ResizeObserver(() => {
             if(composer?.classList.contains('image-params-composer')) syncImageParamRows();

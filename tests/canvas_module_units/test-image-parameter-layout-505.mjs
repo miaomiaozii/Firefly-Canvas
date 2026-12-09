@@ -17,6 +17,7 @@ test('line count depends on control minima and the container, not model text wid
         clientWidth:279,
         columnGap:'6px',
         classList:{toggle(name, force){assert.equal(name, 'image-param-two-lines'); compact.push(force);}},
+        querySelector(){return null;},
         querySelectorAll(){return [model, {minWidth:'44px'}, {minWidth:'max-content', offsetWidth:52},
             {minWidth:'max-content', offsetWidth:121}];},
     };
@@ -34,6 +35,39 @@ test('line count depends on control minima and the container, not model text wid
     model.offsetWidth = 50;
     ctx.syncImageParamRows();
     assert.deepEqual(compact, [false, false, true, true]);
+});
+
+test('a format-enabled row wraps if a pill label is clipped, but otherwise keeps the usual layout', () => {
+    let hasFormat = true;
+    let oneLineAngleWidth = 0;
+    let twoLines = false;
+    const angle = {
+        minWidth:'44px',
+        querySelector:() => ({clientWidth:twoLines ? 60 : oneLineAngleWidth, scrollWidth:60}),
+    };
+    const format = {minWidth:'44px', querySelector:() => ({clientWidth:26, scrollWidth:26})};
+    const rows = {
+        clientWidth:280, columnGap:'6px',
+        classList:{
+            toggle(name, force){assert.equal(name, 'image-param-two-lines'); twoLines = force;},
+            add(name){assert.equal(name, 'image-param-two-lines'); twoLines = true;},
+        },
+        querySelector:() => hasFormat ? format : null,
+        querySelectorAll:() => hasFormat ? [angle, format] : [angle],
+    };
+    const ctx = imageLayoutContext({dynamicParams:{querySelector:() => rows}, getComputedStyle:entry => entry});
+    ctx.syncImageParamRows();
+    assert.equal(twoLines, true, 'the format-enabled bottom bar must not hide the entire angle label');
+    oneLineAngleWidth = 25;
+    ctx.syncImageParamRows();
+    assert.equal(twoLines, true, 'truncation should still wrap when the controls themselves fit');
+    oneLineAngleWidth = 60;
+    ctx.syncImageParamRows();
+    assert.equal(twoLines, false, 'a readable format-enabled row keeps a single line');
+    hasFormat = false;
+    oneLineAngleWidth = 0;
+    ctx.syncImageParamRows();
+    assert.equal(twoLines, false, 'the legacy compact rule stays unchanged when no format pill renders');
 });
 
 test('pill title and keyboard-accessible name both preserve the selected label', () => {
