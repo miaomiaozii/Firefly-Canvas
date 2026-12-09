@@ -6519,10 +6519,13 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
                     logger.warning("#353 drop_node_session failed for %s: %s", _removed, exc)
     await manager.broadcast_canvas_updated(project_id, int(result.get('updated_at') or _app_main.now_ms()), payload.client_id)
     deadline = time.monotonic() + 1.9
-    status = await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
-    while status.get('save_state') == 'saving' and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-        status = await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
+    while True:
+        status, due_at = await asyncio.to_thread(_app_main.project_store_call, '_snapshot_wait_status', project_id)
+        now = time.monotonic()
+        # An unscheduled or later snapshot cannot acknowledge this PATCH within its wait budget.
+        if status['save_state'] != 'saving' or due_at is None or max(now, due_at) >= deadline:
+            break
+        await asyncio.sleep(min(0.05, deadline - now))
     result['saved'] = bool(status.get('saved'))
     result['saved_revision'] = int(status.get('saved_revision') or 0)
     result['save_state'] = status['save_state']

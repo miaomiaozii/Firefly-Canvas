@@ -5513,6 +5513,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 "save_state": "saved" if saved else "failed" if failed_revision > saved_revision else "saving",
             }
 
+    def _snapshot_wait_status(self, project_id: str) -> tuple[Dict[str, Any], float | None]:
+        # A flush between separate reads could make a completed save look unscheduled.
+        project_id = _clean_project_id(project_id)
+        with self._lock:
+            status = self.save_status(project_id)
+            due_at = getattr(self._timers.get(project_id), "due_at", None)
+            return status, due_at
+
     def copy_library_to(self, target: Path | str) -> Dict[str, Any]:
         """Copy and fully verify this library without changing the active root.
 
@@ -5893,6 +5901,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         if delay <= 0:
             return
         timer = threading.Timer(delay, lambda: self._flush_snapshot(project_id, timer))
+        timer.due_at = time.monotonic() + delay
         timer.daemon = True
         self._timers[project_id] = timer
         self._snapshot_workers[timer] = project_id
