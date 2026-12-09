@@ -249,8 +249,8 @@ def _assert_archived_580(f, run, result):
         assert saved == body
 
 
-async def _resume_580(f, run):
-    return await asyncio.wait_for(f.queue.resume(run.project, run.history), timeout=14)
+async def _resume_580(f, run, timeout=14):
+    return await asyncio.wait_for(f.queue.resume(run.project, run.history), timeout=timeout)
 
 
 async def _wait_for_published_580(f, run, output_id):
@@ -294,18 +294,47 @@ def test_580_same_history_overlaps_four_and_publishes_out_of_order_without_losin
     asyncio.run(run_case())
 
 
-def test_580_host_connection_limit_is_shared_across_histories(retrieval_580):
+def test_580_host_connection_limit_is_shared_across_histories(retrieval_580, monkeypatch):
     f = retrieval_580
+    cap = f.rd._HOST_CONNECTIONS
+    queued = 0
+    admit = f.rd._AsyncLimit.__aenter__
+
+    async def count_host_queue(limit):
+        nonlocal queued
+        with f.rd._HOST_GUARD:
+            host = limit is f.rd._HOST_LIMITS.get('127.0.0.1')
+        if host:
+            with f.origin.changed:
+                queued += 1
+                f.origin.changed.notify_all()
+        try:
+            await admit(limit)
+        finally:
+            if host:
+                with f.origin.changed:
+                    queued -= 1
+                    f.origin.changed.notify_all()
+
+    monkeypatch.setattr(f.rd._AsyncLimit, '__aenter__', count_host_queue)
+
+    def settled(extra):
+        # Runner load only delays this state (#679); the deadline guards a hang, it does not time the downloads.
+        with f.origin.changed:
+            f.origin.changed.wait_for(lambda: f.origin.active > cap or (f.origin.active == cap and queued >= extra), 60)
+            return f.origin.active == cap and queued >= extra
 
     async def run_case():
-        cap = f.rd._HOST_CONNECTIONS
         gate = threading.Event()
         runs = [await _checkpoint_580(f, [_png_580(4 * h + i) for i in range(4)], gates=[gate] * 4)
                 for h in range(cap // 4 + 1)]
-        workers = asyncio.gather(*(_resume_580(f, run) for run in runs))
+        extra = 4 * len(runs) - cap
+        workers = asyncio.gather(*(_resume_580(f, run, timeout=120) for run in runs))
+        held = []
         try:
-            # Every history finishes real ownership checks and sidecar writes before opening connections.
-            filled = await asyncio.to_thread(f.origin.wait_for_active_580, cap, 7)
+            filled = await asyncio.to_thread(settled, extra)
+            with f.origin.changed:
+                held = [r.path for r in f.origin.requests if r.method == 'GET' and r.status is None]
             if filled:
                 assert not await asyncio.to_thread(f.origin.wait_for_active_580, cap + 1, 0.5)
         finally:
@@ -313,10 +342,36 @@ def test_580_host_connection_limit_is_shared_across_histories(retrieval_580):
             results = await workers
         for run, result in zip(runs, results, strict=True):
             _assert_archived_580(f, run, result)
-        assert filled, f'Expected the histories to fill all {cap} host slots, peak={f.origin.peak}'
+        assert filled, f'Expected {cap} held connections and {extra} queued results, peak={f.origin.peak}, queued={queued}'
+        assert len(held) == cap
+        assert len({h for h, run in enumerate(runs) if set(run.paths) & set(held)}) >= 2
         assert f.origin.peak == cap
 
     asyncio.run(run_case())
+
+
+def test_692_result_clients_never_load_ca_roots_on_the_event_loop(retrieval_580, monkeypatch):
+    # A CA parse per client cost 0.35-1.4 s on the loop and held every result's first request behind it.
+    import ssl
+    f = retrieval_580
+    loads = []
+    original = ssl.SSLContext.load_verify_locations
+
+    def record(self, *args, **kwargs):
+        loads.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLContext, 'load_verify_locations', record)
+    monkeypatch.setattr(f.rd, '_tls_context', None)
+
+    async def run_case():
+        run = await _checkpoint_580(f, [_png_580(i) for i in range(4)])
+        _assert_archived_580(f, run, await _resume_580(f, run))
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(run_case())
+    assert len(loads) == 1
+    assert loads[0] != loop_thread
 
 
 def test_580_large_result_uses_disjoint_conditional_ranges(retrieval_580):
