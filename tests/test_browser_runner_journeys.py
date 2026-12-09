@@ -19,6 +19,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests.browser_manifest_journeys import (
+    EDGE_ABSENT, MANIFEST_CASES, assigned_manifest_ports, run_manifest_journey,
+)
 from tools import quality_gate
 from tools.process_tree import ProcessJob, _process_lifetime, process_parent_map
 
@@ -271,10 +274,10 @@ def _private_child_environment(root, dead_proxy, inherited_guard):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", (*CASES, *MANIFEST_CASES))
 def test_browser_runner_journey(case, tmp_path):
     if os.name != "nt":
-        pytest.skip("the existing runner supports installed Windows Chrome only")
+        pytest.skip("the existing runners require installed Windows Chrome or Edge")
 
     inherited_guard = _gate_guard()
     assert not os.environ.get("FIREFLY_QUALITY_GATE") or inherited_guard is not None, (
@@ -290,7 +293,11 @@ def test_browser_runner_journey(case, tmp_path):
                 # Hold a non-listening socket exclusively until the runner and
                 # any native descendants have been checked and reaped.
                 dead_socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                proxy_port = _exclusive_port(dead_socket.bind, _case_ports(case))
+                if case in MANIFEST_CASES:
+                    dead_socket.bind(("127.0.0.1", 0))
+                    proxy_port = dead_socket.getsockname()[1]
+                else:
+                    proxy_port = _exclusive_port(dead_socket.bind, _case_ports(case))
                 dead_proxy = f"http://127.0.0.1:{proxy_port}"
             env = _private_child_environment(tmp_path, dead_proxy, inherited_guard)
             with ProcessJob() as job, stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
@@ -311,6 +318,10 @@ def test_browser_runner_journey(case, tmp_path):
     finally:
         port_log = tmp_path / "ports.log"
         ports = {int(port) for port in port_log.read_text().splitlines()} if port_log.exists() else set()
+        if case in MANIFEST_CASES:
+            assigned = assigned_manifest_ports(tmp_path)
+            cleanup.update(assigned_ports=assigned)
+            ports.update(port for values in assigned.values() for port in values)
         if proxy_port is not None:
             ports.add(proxy_port)
         busy = _busy_ports(ports)
@@ -318,6 +329,8 @@ def test_browser_runner_journey(case, tmp_path):
         (tmp_path / "cleanup.json").write_text(json.dumps(cleanup), encoding="utf-8")
         print(f"{case} cleanup: {json.dumps(cleanup)}", flush=True)
         assert not (cleanup.get("processes_after_reap") or busy), cleanup
+        if case in MANIFEST_CASES:
+            assert not cleanup.get("forced_processes"), cleanup
         if inherited_guard is None:
             events = quality_gate.read_guard_events(tmp_path / "guard-events.jsonl", [])
             assert not quality_gate.blocking_guard_events(events), events
@@ -325,6 +338,13 @@ def test_browser_runner_journey(case, tmp_path):
     stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
     stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
     assert process.returncode == 0, f"{stdout[-8000:]}\n{stderr[-8000:]}"
+    if case in MANIFEST_CASES:
+        receipt = json.loads((tmp_path / "manifest-receipt.json").read_text(encoding="utf-8"))
+        if case == "edge-compatibility" and receipt == {"status": "skipped", "skip_reason": EDGE_ABSENT}:
+            pytest.skip(receipt["skip_reason"])
+        assert receipt["status"] in {"validated", "passed"}, receipt
+        print(f"{case}: {json.dumps(receipt)}")
+        return
     reports = json.loads((tmp_path / "browser-assertions.json").read_text(encoding="utf-8"))
     assert len(reports) == CASES[case][1]
     assert all(report["assertions"] > 0 and report["port"] in ports for report in reports)
@@ -350,6 +370,10 @@ def _run_guarded(case, root):
             address = args[1]
             if isinstance(address, tuple) and len(address) >= 2 and address[1] == 3000:
                 raise PermissionError("browser journeys may not use port 3000")
+
+    if case in MANIFEST_CASES:
+        run_manifest_journey(case, root)
+        return
 
     sys.addaudithook(deny_user_port)
     from tests import conversation_browser as harness
