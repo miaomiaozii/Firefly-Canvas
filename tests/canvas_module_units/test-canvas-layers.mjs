@@ -50,12 +50,16 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
     Object.defineProperty(list, 'textContent', { set() { list.children = []; } });
     const createElement = ctx.document.createElement;
     let exported;
+    let previewPaints = 0;
     const mockCanvas = canvas => {
         canvas.pixels = empty.data;
         canvas.getContext = () => ({
             drawImage: source => { canvas.pixels = Uint8ClampedArray.from(source.pixels ?? empty.data); },
             getImageData: () => ({ data: canvas.pixels }),
-            putImageData: image => { canvas.pixels = Uint8ClampedArray.from(image.data); },
+            putImageData: image => {
+                if (canvas === preview) previewPaints++;
+                canvas.pixels = Uint8ClampedArray.from(image.data);
+            },
         });
         canvas.toBlob = () => { exported = canvas.pixels; };
         return canvas;
@@ -83,10 +87,13 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
     layers.importBrushLayer();
     assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-base'], '未画时不新增图层');
     assertCompositeVisible(true, '首帧完成后替换原图');
+    const firstPaint = previewPaints;
+    assert.equal(firstPaint, 1);
     layers.syncImageSource(false);
     assertCompositeVisible(false, '原图未就绪时恢复回退');
     layers.syncImageSource(true);
     assertCompositeVisible(true, '原图恢复就绪后显示缓存帧');
+    assert.equal(previewPaints, firstPaint, '缓存帧再次显示，不重绘');
 
     layers.onEditMode('brush');
     assertCompositeVisible(false, '画笔模式恢复原图');
@@ -94,9 +101,11 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
     layers.onEditMode('layers', () => currentDraft, true);
     layers.importBrushLayer();
     assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-1', 'layer-base'], '有草稿就新增顶层');
+    const beforeToggle = previewPaints;
     list.children[1].children[1].click();
-    await layers.exportCompositePng();
+    assert.equal(previewPaints, beforeToggle + 1, '切换图层后立即绘制新帧');
     assertCompositeVisible(true, '合成透明区域不应露出原图');
+    await layers.exportCompositePng();
     assert.deepEqual([...preview.pixels], [0, 0, 0, 0, 0, 0, 0, 0, 21, 79, 205, 255, 0, 0, 0, 0]);
     assert.deepEqual([...exported], [...preview.pixels], '预览和 PNG 使用同一帧');
     assert.deepEqual([...brush.data], [...exported], '导入不修改草稿');
@@ -111,6 +120,57 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
     assertCompositeVisible(true, '返回图层模式时显示缓存帧');
     layers.closePreview();
     assertCompositeVisible(false, '关闭编辑器后不保留合成状态');
+});
+
+test('异步合成未完成时保留底图，切换原图及取消后不显示过期帧 (#693)', async () => {
+    const { ctx, harness } = createCanvasContext();
+    const image = harness.element('cropImage', 'img');
+    const preview = harness.element('layerCompositeCanvas', 'canvas');
+    const stage = harness.element('cropCanvas');
+    stage.append(image, preview);
+    preview.hidden = true;
+    const width = 2001, height = 1000;
+    Object.assign(image, { src: 'base.png', currentSrc: 'base.png', naturalWidth: width, naturalHeight: height });
+    harness.element('layerList');
+    const pixels = makeLayer(width, height, [40, 40, 40, 255]).data;
+    const createElement = ctx.document.createElement;
+    ctx.document.createElement = tag => tag === 'canvas'
+        ? { getContext: () => ({ drawImage() {}, getImageData: () => ({ data: pixels }) }) }
+        : createElement(tag);
+    let paints = 0;
+    preview.getContext = () => ({ putImageData() { paints++; } });
+    ctx.ImageData = class {};
+    ctx.ico = () => '';
+
+    // 在真实的分片调度点挂起一帧，无需等待墙钟或替换合成函数。
+    let now = 0, ticks = [0, 6];
+    const yields = [];
+    ctx.performance = { now: () => (now += ticks.shift() ?? 0) };
+    ctx.scheduler = { yield: () => new Promise(resolve => yields.push(resolve)) };
+    loadModules(ctx, ['canvas-layers.js']);
+    const layers = ctx.CanvasLayers;
+    const state = () => [preview.hidden, stage.classList.contains('composite-live'), paints];
+    const release = async () => {
+        assert.equal(yields.length, 1, '合成应停在真实的异步调度点');
+        yields.shift()();
+        await new Promise(resolve => setImmediate(resolve));
+    };
+
+    layers.onEditMode('layers', null, true);
+    assert.deepEqual(state(), [true, false, 0], '等待首帧时不能遮住底图');
+    await release();
+    assert.deepEqual(state(), [false, true, 1], '绘制完成后再替换底图');
+
+    image.src = 'other.png';
+    layers.syncImageSource(false);
+    assert.deepEqual(state(), [true, false, 1], '切换原图时清除旧的合成状态');
+    image.currentSrc = image.src;
+    ticks = [0, 6];
+    layers.syncImageSource(true);
+    assert.deepEqual(state(), [true, false, 1], '等待新图的异步合成时不能显示旧帧');
+    layers.reset();
+    await release();
+    assert.deepEqual(state(), [true, false, 1], '取消后过期回调不得重绘或遮住底图');
 });
 
 test('measureLayer: cover/solid/diff 阈值与 999 哨兵', () => {
