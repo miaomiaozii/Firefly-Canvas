@@ -381,7 +381,9 @@ async def _assemble_checked(path, state, save):
 async def _read_segments(client, url, resolve, path, state, save, before_request, count):
     total, validators = state['total_bytes'], (state.get('etag', ''), state.get('last_modified', ''))
     parts = [_segment_path(path, i) for i in range(count)]
-    progress = _download_progress(state, lambda: sum(p.stat().st_size for p in parts if p.exists()), save, total)
+    on_disk = lambda: sum(p.stat().st_size for p in parts if p.exists())  # noqa: E731
+    progress = _download_progress(state, on_disk, save, total)
+    download_route.expect(total - on_disk())
 
     tasks = [asyncio.create_task(_read_segment(client, url, resolve, part, start, end, total, validators, progress,
                                                before_request))
@@ -521,6 +523,8 @@ async def _stream_result(url, path, state, save, client_factory, resolve, before
                     state.update(etag=new_etag, encoding=encoding, total_bytes=new_total, downloaded_bytes=offset)
                     save()
                     progress = _download_progress(state, lambda: path.stat().st_size, save, new_total)
+                    if new_total is not None:
+                        download_route.expect(new_total - offset)
 
                     try:
                         added = await window.consume(response, path, offset, new_total or MAX_BYTES, progress,

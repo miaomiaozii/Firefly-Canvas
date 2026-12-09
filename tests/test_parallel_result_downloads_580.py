@@ -437,6 +437,34 @@ def test_580_stalled_segment_reconnects_conditionally_from_saved_offset(retrieva
     asyncio.run(run_case())
 
 
+def test_692_too_slow_without_proxy_keeps_segments_and_retrieve_resumes_them(retrieval_580, monkeypatch):
+    f = retrieval_580
+    from app.services import download_route
+    monkeypatch.setattr(download_route, 'DIRECT_STALL_SECONDS', 1.0)
+
+    async def run_case():
+        body = _png_580(large=True)
+        run = await _checkpoint_580(f, [body], modes=['stall'])
+        failed = await _resume_580(f, run)
+        item = f.queue.load(run.history, run.project)['items'][0]
+        assert failed['status'] == 'download_failed' and item['status'] == 'failed', failed
+        assert '下载过慢' in item['error'] and '不扣费' in item['error'], item['error']
+        assert item['segments'] == 'v2' and item['segment_count'] == f.rd.SEGMENT_COUNT
+        stalled, = [r for r in f.origin.ranged_580() if r.fault]
+        assert stalled.sent == f.origin.stall_bytes
+        f.origin.release_stall.set()
+        seen = len(f.origin.requests)
+
+        result = await _resume_580(f, run)
+        _assert_archived_580(f, run, result)
+        retried = [r for r in f.origin.requests[seen:] if r.method == 'GET']
+        start, end = stalled.span
+        assert [(r.span, r.status, r.if_range) for r in retried] == [
+            ((start + f.origin.stall_bytes, end), 206, '"w580-original"')], [(r.span, r.status) for r in retried]
+
+    asyncio.run(run_case())
+
+
 @pytest.mark.parametrize('violation', ['wrong-sha256', 'over-limit'])
 def test_580_retrieval_does_not_publish_invalid_result_bytes(retrieval_580, monkeypatch, violation):
     f = retrieval_580

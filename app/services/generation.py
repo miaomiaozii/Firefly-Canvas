@@ -3425,6 +3425,8 @@ async def _download_generation_asset(value: str, temporary_path: Path, timeout: 
                     total = int(content_length) if content_length.isdigit() else 0
                     if total > _GENERATION_DOWNLOAD_MAX_BYTES:
                         raise ProjectStoreError('在线模型返回的图片超过 1GB 限制')
+                    if total:
+                        download_route.expect(total)
                     validator = response.headers.get('etag', '')
                     # Weak/date validators cannot prove independently fetched bytes are one representation (#493).
                     strong = bool(re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', validator))

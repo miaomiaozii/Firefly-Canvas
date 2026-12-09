@@ -10,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from PIL import Image
 
@@ -115,8 +116,23 @@ class _RangeHandler692(BaseHTTPRequestHandler):
             self.wfile.write(payload[half:])
             record.sent = len(payload)
             return
+        if origin.rate and not record.absolute:
+            self._pace_692(origin, record, payload)
+            return
         self.wfile.write(payload)
         record.sent = len(payload)
+
+    def _pace_692(self, origin, record, payload):
+        # One budget shared by every direct connection, like a slow line; the proxy route is not throttled.
+        for start in range(0, len(payload), 4096):
+            chunk = payload[start:start + 4096]
+            with origin.changed:
+                now = time.monotonic()
+                due = max(now, origin.paced_until)
+                origin.paced_until = due + len(chunk) / origin.rate
+            time.sleep(due - now)
+            self.wfile.write(chunk)
+            record.sent += len(chunk)
 
 
 class _Origin692(ThreadingHTTPServer):
@@ -134,6 +150,7 @@ class _Origin692(ThreadingHTTPServer):
         self.style, self.ranges, self.sloppy = 'last-modified', True, False
         self.fault, self.target, self.faulted, self.version = None, None, False, 0
         self.hold, self.barrier, self.proxy_unheld = None, 0, False
+        self.rate, self.paced_until = 0, 0.0
         self.requests, self.resolved = [], []
         self.active = self.arrived = 0
 
@@ -166,7 +183,7 @@ class _Origin692(ThreadingHTTPServer):
 
 @pytest.fixture
 def seg692(monkeypatch):
-    monkeypatch.setattr(rd, '_SEGMENT_RETRY_DELAY', 0, raising=False)
+    monkeypatch.setattr(rd, '_SEGMENT_RETRY_DELAY', 0)
     origin = _Origin692()
     thread = threading.Thread(target=origin.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
     thread.start()
@@ -368,6 +385,101 @@ def test_692_proxy_fallback_resumes_the_stalled_direct_segments(seg692, tmp_path
     assert all(r.span and r.status == 206 for r in proxied), 'the proxy route must not restart as a whole GET'
     started = {end: start for start, end in (r.span for r in direct)}
     assert len(proxied) == 8 and all(r.span[0] > started[r.span[1]] for r in proxied)
+
+
+def _direct_and_proxied_692(origin):
+    return ([r for r in origin.requests if not r.absolute], [r for r in origin.requests if r.absolute])
+
+
+def test_692_slow_direct_switches_to_the_proxy_by_eta_and_keeps_its_segments(seg692, tmp_path, monkeypatch):
+    seg692.rate = 30 * 1024
+    asked = []
+    monkeypatch.setattr(download_route, 'proxy_for', lambda url: asked.append(time.monotonic()) or seg692.proxy_url)
+    path = tmp_path / 'result.png'
+    started = time.monotonic()
+    asyncio.run(asyncio.wait_for(
+        rd.stream_result(seg692.url, path, {}, lambda: None, resolve=seg692.resolve), 30))
+    elapsed = time.monotonic() - started
+
+    assert path.read_bytes() == seg692.bodies[0]
+    assert len(asked) == 1 and 9 <= asked[0] - started <= 14, [t - started for t in asked]
+    assert elapsed < 20, elapsed
+    direct, proxied = _direct_and_proxied_692(seg692)
+    _assert_layout_692(seg692, [r for r in direct if r.span])
+    assert len(proxied) == 8 and all(r.span and r.status == 206 for r in proxied)
+    started_at = {end: start for start, end in (r.span for r in direct if r.span)}
+    resumed = [r.span[0] - started_at[r.span[1]] for r in proxied]
+    assert all(offset >= 0 for offset in resumed) and sum(resumed) >= 200 * 1024, resumed
+
+
+@pytest.mark.parametrize('case', ['no-proxy', 'eta-within-limit'])
+def test_692_slow_direct_stays_direct_without_a_proxy_or_within_the_eta_limit(seg692, tmp_path, monkeypatch, case):
+    seg692.rate = 30 * 1024
+    monkeypatch.setattr(download_route, 'DIRECT_ETA_AFTER_SECONDS', 1.0)
+    if case == 'eta-within-limit':
+        monkeypatch.setattr(download_route, 'DIRECT_ETA_LIMIT_SECONDS', 600.0)
+    asked = []
+    proxy = seg692.proxy_url if case == 'eta-within-limit' else None
+    monkeypatch.setattr(download_route, 'proxy_for', lambda url: asked.append(url) or proxy)
+
+    async def run():
+        task = asyncio.create_task(rd.stream_result(seg692.url, tmp_path / 'result.png', {}, lambda: None,
+                                                    resolve=seg692.resolve))
+        await asyncio.sleep(3.5)
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    direct, proxied = _direct_and_proxied_692(seg692)
+    assert direct and not proxied
+    if case == 'no-proxy':
+        assert len(asked) >= 2, 'the ETA check never looked for a system proxy'
+    else:
+        assert asked == []
+
+
+@pytest.mark.parametrize('route', ['result-queue', 'generation-asset'])
+def test_692_eta_switch_also_covers_a_single_stream(seg692, tmp_path, monkeypatch, route):
+    seg692.ranges, seg692.rate = False, 30 * 1024
+    monkeypatch.setattr(download_route, 'DIRECT_ETA_AFTER_SECONDS', 1.0)
+    asked = []
+    monkeypatch.setattr(download_route, 'proxy_for', lambda url: asked.append(url) or seg692.proxy_url)
+    path = tmp_path / 'result.png'
+    if route == 'result-queue':
+        download = rd.stream_result(seg692.url, path, {}, lambda: None, resolve=seg692.resolve)
+    else:
+        from app.services import generation
+        monkeypatch.setattr(generation, 'ensure_public_generation_target', seg692.resolve)
+        download = generation._download_generation_asset(
+            seg692.url, path, httpx.Timeout(connect=5, read=90, write=5, pool=5))
+    asyncio.run(asyncio.wait_for(download, 15))
+
+    assert path.read_bytes() == seg692.bodies[0]
+    assert asked == [seg692.url]
+    direct, proxied = _direct_and_proxied_692(seg692)
+    assert [r.span for r in direct] == [None] and [r.span for r in proxied] == [None]
+
+
+def test_692_whole_get_after_a_rejected_join_is_watched_again(monkeypatch):
+    monkeypatch.setattr(download_route, 'DIRECT_STALL_SECONDS', 0.3)
+    monkeypatch.setattr(download_route, 'proxy_for', lambda url: 'http://proxy.seg-692.test')
+
+    async def direct():
+        download_route.request_started()
+        download_route.transfer_finished()
+        # The joined file failed to decode; the fresh whole GET then receives nothing.
+        download_route.request_started()
+        await asyncio.sleep(5)
+        return 'direct'
+
+    async def via_proxy(proxy):
+        return proxy
+
+    routed = asyncio.run(asyncio.wait_for(
+        download_route.direct_then_proxy('https://seg-692.test/r.png', direct, via_proxy), 3))
+    assert routed == 'http://proxy.seg-692.test'
 
 
 def test_692_png_with_a_broken_chunk_checksum_is_an_invalid_image(tmp_path):
