@@ -468,10 +468,15 @@
         return { data: out, width, height };
     }
 
+    // 原图是合成帧的回退，也要保留它的布局盒（#676）。
+    function setCompositeVisible(canvas, visible) {
+        if (canvas) canvas.hidden = !visible;
+        document.getElementById('cropCanvas')?.classList.toggle('composite-live', visible);
+    }
+
     function hidePreview() {
         pendingPreview = null;
-        const canvas = document.getElementById('layerCompositeCanvas');
-        if (canvas) canvas.hidden = true;
+        setCompositeVisible(document.getElementById('layerCompositeCanvas'), false);
     }
 
     function closePreview() {
@@ -490,7 +495,7 @@
         if (!layersActive || !store || !canvas) return null;
         const snapshot = store;
         if (previewStore === snapshot) {
-            canvas.hidden = false;
+            setCompositeVisible(canvas, true);
             return canvas;
         }
         if (pendingPreview?.store === snapshot) return pendingPreview.result;
@@ -502,7 +507,7 @@
             paintComposite(canvas, frame);
             pendingPreview = null;
             previewStore = snapshot;
-            canvas.hidden = false;
+            setCompositeVisible(canvas, true);
             return canvas;
         };
         // 用户 2026-12-09 裁定：图层模式实时显示与导出相同的像素。大图让出主线程，完成后一次呈现，旧任务不能覆盖新状态。

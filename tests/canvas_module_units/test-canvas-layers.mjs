@@ -61,7 +61,13 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
         return canvas;
     };
     ctx.document.createElement = tag => tag === 'canvas' ? mockCanvas({}) : createElement(tag);
+    const stage = harness.element('cropCanvas');
     const preview = mockCanvas(harness.element('layerCompositeCanvas', 'canvas'));
+    stage.append(crop, preview);
+    const assertCompositeVisible = (visible, reason) => {
+        assert.equal(preview.hidden, !visible, reason);
+        assert.equal(stage.classList.contains('composite-live'), visible, reason);
+    };
     ctx.ImageData = class { constructor(data) { this.data = data; } };
     ctx.ico = () => '';
     loadModules(ctx, ['canvas-layers.js']);
@@ -70,21 +76,27 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
     layers.onEditMode('layers', () => brush, false);
     layers.addBlankLayer();
     layers.importBrushLayer();
-    assert.equal(preview.hidden, true, '未完成原图加载时不能合成临时缩略图');
+    assertCompositeVisible(false, '未完成原图加载时保留原图回退');
     assert.deepEqual(list.children.map(row => row.dataset.layerId), [undefined]);
 
     layers.onEditMode('layers', () => null, true);
     layers.importBrushLayer();
     assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-base'], '未画时不新增图层');
+    assertCompositeVisible(true, '首帧完成后替换原图');
+    layers.syncImageSource(false);
+    assertCompositeVisible(false, '原图未就绪时恢复回退');
+    layers.syncImageSource(true);
+    assertCompositeVisible(true, '原图恢复就绪后显示缓存帧');
 
     layers.onEditMode('brush');
+    assertCompositeVisible(false, '画笔模式恢复原图');
     let currentDraft = brush;
     layers.onEditMode('layers', () => currentDraft, true);
     layers.importBrushLayer();
     assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-1', 'layer-base'], '有草稿就新增顶层');
     list.children[1].children[1].click();
     await layers.exportCompositePng();
-    assert.equal(preview.hidden, false);
+    assertCompositeVisible(true, '合成透明区域不应露出原图');
     assert.deepEqual([...preview.pixels], [0, 0, 0, 0, 0, 0, 0, 0, 21, 79, 205, 255, 0, 0, 0, 0]);
     assert.deepEqual([...exported], [...preview.pixels], '预览和 PNG 使用同一帧');
     assert.deepEqual([...brush.data], [...exported], '导入不修改草稿');
@@ -92,6 +104,13 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
     currentDraft = null;
     layers.importBrushLayer();
     assert.equal(list.children.length, 2, '草稿已丢弃时不能误用上一次的草稿');
+
+    layers.onEditMode('crop');
+    assertCompositeVisible(false, '裁剪模式恢复原图');
+    layers.onEditMode('layers', () => currentDraft, true);
+    assertCompositeVisible(true, '返回图层模式时显示缓存帧');
+    layers.closePreview();
+    assertCompositeVisible(false, '关闭编辑器后不保留合成状态');
 });
 
 test('measureLayer: cover/solid/diff 阈值与 999 哨兵', () => {
