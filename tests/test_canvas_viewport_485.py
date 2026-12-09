@@ -967,39 +967,68 @@ def test_unready_viewport_never_repairs_or_migrates_documents(env, transport, co
 
 @pytest.mark.parametrize('contender', ['ready', 'rest', 'mcp'])
 def test_snapshot_during_migration_does_not_block_pending_timeout(env, tmp_path, contender):
+    import asyncio
     import shutil
     import threading
-    import time
+    from concurrent.futures import Future
     from app.services import canvas_viewport
+
     client, pid, store, pool = env
     entered, release = threading.Event(), threading.Event()
+    snapshot_entered = threading.Event()
+    armed = Future()
     original_copy = shutil.copytree
+    original_snapshot = store.agent_inverse_snapshot
+
+    class ViewportAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        def timeout(self, delay):
+            if armed.done():
+                return asyncio.timeout(delay)
+            # Keep the real cancellation path but hold its deadline until the interleaving is in place.
+            deadline = asyncio.timeout(None)
+            armed.set_result((asyncio.get_running_loop(), deadline))
+            return deadline
 
     def held_copy(*args, **kwargs):
         entered.set()
-        release.wait(timeout=3)
+        assert release.wait(timeout=20), 'Test did not release the migration lock'
         return original_copy(*args, **kwargs)
 
+    def observe_snapshot(project_id):
+        if entered.is_set():
+            snapshot_entered.set()
+        return original_snapshot(project_id)
+
     try:
-        with patch.object(main, 'update_env_values'), patch.object(canvas_viewport, 'TIMEOUT_MS', 300), \
+        with patch.object(main, 'update_env_values'), patch.object(canvas_viewport, 'asyncio', ViewportAsyncio()), \
+                patch.object(store, 'agent_inverse_snapshot', side_effect=observe_snapshot), \
                 patch.object(shutil, 'copytree', side_effect=held_copy):
             with open_socket(client, pid) as ws, open_socket(client, pid, 'canvas_contender') as cold:
                 ready(ws, pid)
                 pending = pool.submit(viewport_rest, client, pid, 'state')
                 sent = frame(ws)
+                assert sent['type'] == 'canvas_viewport_command' and sent['command'] == 'state'
+                loop, deadline = armed.result(timeout=5)
                 migrating = pool.submit(client.post, '/api/global-settings/project-library', json={
                     'path': str(tmp_path / 'migration-contention'), 'move_existing': True})
                 followup = None
                 try:
-                    assert entered.wait(timeout=2), 'Migration must hold the real project-store lock'
-                    assert not pending.done(), 'The pending deadline must still be active'
-                    started = time.monotonic()
+                    assert entered.wait(timeout=5), 'Migration must hold the real project-store lock'
                     if contender == 'ready':
-                        cold.send_json({'type': 'canvas_viewport_ready', 'project_id': pid})
+                        followup = pool.submit(cold.send_json, {'type': 'canvas_viewport_ready', 'project_id': pid})
                     else:
                         followup = pool.submit(viewport_rest if contender == 'rest' else viewport_mcp, client, pid, 'state')
-                    detail = error(pending.result(timeout=1), 'rest')
-                    assert time.monotonic() - started < 1, 'Snapshot I/O must not stall the event-loop deadline'
+                    assert snapshot_entered.wait(timeout=5), 'Contender must reach the real snapshot read'
+                    assert not pending.done(), 'The request must still be waiting for its ACK'
+                    # A synchronous snapshot would block this callback and the HTTP response until release.
+                    loop.call_soon_threadsafe(lambda: deadline.reschedule(loop.time()))
+                    response = pending.result(timeout=5)
+                    assert deadline.expired() and not migrating.done()
+                    assert response.status_code == 504, response.text
+                    detail = error(response, 'rest')
                     assert detail['details'] == {'outcome': 'unknown', 'command_id': sent['command_id']}
                 finally:
                     release.set()

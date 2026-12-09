@@ -476,6 +476,7 @@ def test_cancel_after_archive_keeps_output_in_history_without_partial_canvas(run
 def test_archive_finishing_at_deadline_is_recorded_before_shared_task_settles(run, monkeypatch):
     import asyncio
     from app.routers import api_project_library
+    from app.services.project_history_settlement import image_candidate_timeout
 
     client, store, pid, _, ids, _ = run
     archive_cancelled, settlement_started, allow_settlement = (threading.Event() for _ in range(3))
@@ -488,12 +489,15 @@ def test_archive_finishing_at_deadline_is_recorded_before_shared_task_settles(ru
         return {'type': 'b64', 'value': 'not-used'}, {}
 
     async def archive(*args):
+        deadline = image_candidate_timeout.get()
+        assert deadline is not None
+        # #679: wait until the shielded archive is actually running before provoking real cancellation.
+        deadline.reschedule(asyncio.get_running_loop().time())
         while not archive_cancelled.is_set():
             await asyncio.sleep(.001)
         return {'asset_id': ids[0], 'kind': 'image'}
 
     async def observe_archive(lifecycle, fn, *args):
-        # Signal the archive only after wait_for actually cancels its candidate.
         future = asyncio.create_task(original_archive(lifecycle, fn, *args))
         try:
             return await asyncio.shield(future)
@@ -513,7 +517,7 @@ def test_archive_finishing_at_deadline_is_recorded_before_shared_task_settles(ru
         return {'approved': True}
 
     approve(monkeypatch, yes)
-    monkeypatch.setattr(api_project_library, 'image_generation_task_timeout_seconds', lambda: .25)
+    monkeypatch.setattr(api_project_library, 'image_generation_task_timeout_seconds', lambda: 30)
     monkeypatch.setattr(api_project_library, 'run_routed_image_candidate', provider)
     monkeypatch.setattr(api_project_library, 'archive_project_generated_image', archive)
     monkeypatch.setattr(api_agent_tools._AgentImageLifecycle, 'archive', observe_archive)

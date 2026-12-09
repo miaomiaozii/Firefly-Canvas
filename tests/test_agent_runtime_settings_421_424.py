@@ -173,6 +173,54 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             return await original(session, command, timeout=0.025, **kwargs)
         return patch.object(self.manager, "run_command", side_effect=quick)
 
+    def expire_pi_rpc_after_response(self, process, corrupt_ack, *, occurrence=1, **target):
+        rpc = self.manager._runtime_rpc
+        send = self.manager.send_command
+        matches = 0
+
+        async def send_and_wait_for_dispatch(session, command):
+            # NativePi emits one response per write. Keep the zero-budget matcher installed until fan-out.
+            dispatched = asyncio.Event()
+
+            def observe(_, event):
+                if event["type"] == "response":
+                    dispatched.set()
+
+            self.manager.on_event(session, observe)
+            try:
+                await send(session, command)
+                await asyncio.wait_for(dispatched.wait(), timeout=10)
+            finally:
+                session.event_handlers.remove(observe)
+
+        async def scoped_rpc(session, command, **kwargs):
+            nonlocal matches
+            if not all(command.get(key) == value for key, value in target.items()):
+                return await rpc(session, command, **kwargs)
+            matches += 1
+            if matches != occurrence:
+                return await rpc(session, command, **kwargs)
+
+            kwargs["timeout"] = 0
+            with (
+                patch.object(process, "hook", lambda _, response: corrupt_ack(response)),
+                patch.object(self.manager, "send_command", new=send_and_wait_for_dispatch),
+            ):
+                return await rpc(session, command, **kwargs)
+
+        return patch.object(self.manager, "_runtime_rpc", new=scoped_rpc)
+
+    def assert_pi_settings_rolled_back(self, process):
+        self.assertEqual(
+            [{key: value for key, value in command.items() if key != "id"} for command in process.commands[-3:]],
+            [{"type": "set_model", "provider": "native", "modelId": "old"},
+             {"type": "set_thinking_level", "level": "low"}, {"type": "get_state"}],
+        )
+        self.assertEqual(self.manager._runtime_values(process.state), ("native/old", "low"))
+        self.assertEqual((self.session.model, self.session.reasoning_effort), ("native/old", "low"))
+        self.assertIs(self.session.process, process)
+        self.assertFalse(process.killed, "settings timeout must not auto-respawn during rollback")
+
     async def test_initial_effort_is_requested_only_and_projection_is_fresh(self):
         self.assertEqual(self.session.effort_state, {"requested": "low", "submitted": None,
                                                    "effective": None, "source": None})
@@ -263,19 +311,21 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrong_id_missing_id_and_wrong_command_never_ack_settings(self):
         process = await self.attach_pi()
         for fault in ("wrong", "missing", "command"):
-            def wrong(command, response):
-                if command["type"] == "set_thinking_level" and command["level"] == "high":
-                    if fault == "missing":
-                        response.pop("id")
-                    elif fault == "wrong":
-                        response["id"] = "previous-request"
-                    else:
-                        response["command"] = "get_state"
-            process.hook = wrong
-            with self.subTest(fault=fault), self.short_rpc(), self.assertRaises(TimeoutError):
-                await self.manager.apply_runtime_settings(self.session, "native/new", "high")
-            self.assertEqual(self.manager._runtime_values(process.state), ("native/old", "low"))
-            self.assertFalse(process.killed, "settings timeout must not auto-respawn during rollback")
+            def wrong(response):
+                if fault == "missing":
+                    response.pop("id")
+                elif fault == "wrong":
+                    response["id"] = "previous-request"
+                else:
+                    response["command"] = "get_state"
+
+            with self.subTest(fault=fault):
+                with (
+                    self.expire_pi_rpc_after_response(process, wrong, type="set_thinking_level", level="high"),
+                    self.assertRaisesRegex(TimeoutError, "^Pi set_thinking_level did not return an exact-ID ACK$"),
+                ):
+                    await self.manager.apply_runtime_settings(self.session, "native/new", "high")
+                self.assert_pi_settings_rolled_back(process)
 
     async def test_get_state_error_is_reported_without_mutation(self):
         process = await self.attach_pi()
@@ -305,17 +355,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrong_id_post_mutation_readback_rolls_back_instead_of_confirming(self):
         process = await self.attach_pi()
-        reads = 0
-        def stale(command, response):
-            nonlocal reads
-            if command["type"] == "get_state":
-                reads += 1
-                if reads == 3:
-                    response["id"] = "old-readback"
-        process.hook = stale
-        with self.short_rpc(), self.assertRaises(TimeoutError):
+
+        def stale(response):
+            self.assertEqual(self.manager._runtime_values(response["data"]), ("native/new", "high"))
+            response["id"] = "old-readback"
+
+        with (
+            self.expire_pi_rpc_after_response(process, stale, type="get_state", occurrence=3),
+            self.assertRaisesRegex(TimeoutError, "^Pi get_state did not return an exact-ID ACK$"),
+        ):
             await self.manager.apply_runtime_settings(self.session, "native/new", "high")
-        self.assertEqual(self.manager._runtime_values(process.state), ("native/old", "low"))
+        self.assert_pi_settings_rolled_back(process)
         self.assertEqual(self.session.effort_state["requested"], "low")
         self.assertEqual(self.session.effort_state["effective"], "low")
 

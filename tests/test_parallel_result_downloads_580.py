@@ -6,6 +6,8 @@ import re
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,7 +53,8 @@ class _OriginHandler580(BaseHTTPRequestHandler):
             inject = (segment and mode in origin.faults) or (get and pause_body)
             fault = inject and self.path not in origin.injected
             request = SimpleNamespace(method=self.command, path=self.path, range_header=range_header,
-                                      span=span, validator=self.headers.get('If-Range') or self.headers.get('If-Match'),
+                                      span=span, if_range=self.headers.get('If-Range'),
+                                      validator=self.headers.get('If-Range') or self.headers.get('If-Match'),
                                       fault=fault, status=None, sent=0)
             origin.requests.append(request)
             if get:
@@ -92,6 +95,8 @@ class _OriginHandler580(BaseHTTPRequestHandler):
                 self.send_header('Accept-Ranges', 'bytes')
             if content_range:
                 self.send_header('Content-Range', content_range)
+            if fault and mode == 'stall':
+                self.send_header('X-Fixture-Held-Body', '1')
             self.end_headers()
             if self.command == 'GET':
                 if fault and pause_body:
@@ -373,7 +378,34 @@ def test_580_invalid_segment_discards_ranges_and_falls_back_to_whole_get(retriev
 
 def test_580_stalled_segment_reconnects_conditionally_from_saved_offset(retrieval_580, monkeypatch):
     f = retrieval_580
-    monkeypatch.setattr(f.rd, 'STALL_SECONDS', 0.5, raising=False)
+    held_body = ContextVar('held_segment_body', default=None)
+    consume = f.rd._ReadWindow.consume
+
+    async def watch_body(window, response, path, offset, goal, progress, *, resumable):
+        token = held_body.set((response, path, offset) if 'X-Fixture-Held-Body' in response.headers else None)
+        try:
+            return await consume(window, response, path, offset, goal, progress, resumable=resumable)
+        finally:
+            held_body.reset(token)
+
+    class ReadClock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        @asynccontextmanager
+        async def timeout_at(self, when):
+            async with asyncio.timeout_at(when) as deadline:
+                body = held_body.get()
+                if body is not None:
+                    response, path, offset = body
+                    if response.num_bytes_downloaded == f.origin.stall_bytes:
+                        assert path.stat().st_size == offset + f.origin.stall_bytes
+                        # Expire only the held segment's next live read, after the prefix is on disk.
+                        deadline.reschedule(asyncio.get_running_loop().time())
+                yield deadline
+
+    monkeypatch.setattr(f.rd._ReadWindow, 'consume', watch_body)
+    monkeypatch.setattr(f.rd, 'asyncio', ReadClock())
 
     class NoFailedAttempt:
         def __getitem__(self, attempt):
@@ -387,13 +419,17 @@ def test_580_stalled_segment_reconnects_conditionally_from_saved_offset(retrieva
         result = await _resume_580(f, run)
         _assert_archived_580(f, run, result)
         segments = f.origin.ranged_580()
-        assert segments, 'Fixture never exercised a stalled segment'
-        stalled = next(r for r in segments if r.fault)
+        stalled, = [r for r in segments if r.fault]
         start, end = stalled.span
-        reconnects = [r for r in segments if r.span == (start + f.origin.stall_bytes, end)]
-        assert len(reconnects) == 1
-        assert reconnects[0].validator == stalled.validator == '"w580-original"'
+        reconnect, = [r for r in segments if r.span == (start + f.origin.stall_bytes, end)]
+        assert reconnect.if_range == stalled.if_range == '"w580-original"'
+        assert reconnect.status == stalled.status == 206
         assert stalled.sent == f.origin.stall_bytes
+        history, _ = _canvas_result_580(f, run)
+        metrics = history['download']['items'][0]['transport_metrics']
+        assert [(m['failure_class'], m['response_raw_entity_bytes']) for m in metrics
+                if m['event'] == 'transport' and m['failure_phase'] == 'body'] == [
+                    ('CancelledError', f.origin.stall_bytes)]
         assert not any(r.method == 'GET' and not r.range_header
                        for r in f.origin.requests[f.origin.requests.index(stalled) + 1:])
 

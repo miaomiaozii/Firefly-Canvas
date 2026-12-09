@@ -11,7 +11,8 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -21,9 +22,7 @@ from PIL import Image
 SEGMENT = 300_000
 INTERRUPTED_BYTES = 27_123
 DIMENSIONS = (800, 666)
-WATCHDOG = 0.25
-READ_TIMEOUT = 1.50
-OUTER_ONLY_TIMEOUT = 0.45
+MUTABLE_READ_TIMEOUT = 1.50
 WORKER_TIMEOUT = 40
 PRIVATE_ROOTS = (
     'HOME USERPROFILE APPDATA LOCALAPPDATA TMP TEMP TMPDIR PI_CODING_AGENT_DIR '
@@ -111,8 +110,13 @@ class _Live624Origin:
             handler.send_header('Content-Range', f'bytes {offset}-{len(data) - 1}/{len(data)}')
         if self.case == 'full-replacement':
             handler.send_header('Content-Encoding', 'identity')
-        handler.end_headers()
         body = data[offset:] if limit is None else data[offset:offset + limit]
+        held = len(body) < len(data) - offset
+        if held:
+            record['stalled_after'] = len(body)
+            if self.case not in {'mutable', 'crash'}:
+                handler.send_header('X-Fixture-Held-Body', '1')
+        handler.end_headers()
         try:
             for start in range(0, len(body), 30_000):
                 if start and self.stop.wait(0.004):
@@ -121,8 +125,7 @@ class _Live624Origin:
                 handler.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return  # The client can reject a bad 206 without consuming it.
-        if len(body) < len(data) - offset:
-            record['stalled_after'] = len(body)
+        if held:
             self.stalled.set()
             # Keep the stalled socket open; an early EOF would not exercise either read clock.
             self.stop.wait(WORKER_TIMEOUT + 5)
@@ -216,7 +219,7 @@ def _assert_live_624_saved(origin, outcome):
 @pytest.mark.allow_child('python', reason='Run the -I download worker with its own audit hook and temporary loopback origin')
 def test_immutable_resumes_at_every_real_body_stall(tmp_path, live_624_images):
     with _live_624_origin(tmp_path, 'immutable', live_624_images) as origin:
-        outcome = _run_live_624_worker(origin)
+        outcome = _run_live_624_worker(origin, 'watchdog')
         interruptions = _live_624_body_interruptions(outcome)
         assert outcome['status'] == 'succeeded', (
             outcome['status'], [r['range'] for r in origin.requests], interruptions)
@@ -233,6 +236,7 @@ def test_immutable_uses_disk_offset_after_real_httpx_body_timeout(tmp_path, live
     with _live_624_origin(tmp_path, 'outer-timeout', live_624_images) as origin:
         outcome = _run_live_624_worker(origin, 'outer-timeout')
         origin.assert_trace([None, SEGMENT], [200, 206])
+        assert [r.get('stalled_after') for r in origin.requests] == [SEGMENT, None]
         assert _live_624_body_interruptions(outcome) == [('ReadTimeout', SEGMENT)]
         assert outcome['retry_delays'] == [1]
         _assert_live_624_saved(origin, outcome)
@@ -257,8 +261,9 @@ def test_same_stalls_without_immutable_never_resume(tmp_path, live_624_images):
 @pytest.mark.allow_child('python', reason='Run the -I download worker with its own audit hook against temporary loopback range responses')
 def test_unusable_range_never_appends_another_representation(tmp_path, live_624_images, case, offsets, statuses):
     with _live_624_origin(tmp_path, case, live_624_images) as origin:
-        outcome = _run_live_624_worker(origin)
+        outcome = _run_live_624_worker(origin, 'watchdog')
         origin.assert_trace(offsets, statuses)
+        assert [r.get('stalled_after') for r in origin.requests] == [SEGMENT] + [None] * (len(offsets) - 1)
         assert _live_624_body_interruptions(outcome) == [('CancelledError', SEGMENT)]
         if case == 'changed-total':
             assert origin.requests[-1]['part_before_request'] is None
@@ -300,6 +305,55 @@ def test_force_kill_reopens_receipt_and_resumes_from_disk_size(tmp_path, live_62
         _assert_live_624_saved(origin, outcome)
 
 
+def _live_624_expire_held_reads(rd, mode):
+    held_body = ContextVar('held_immutable_body', default=None)
+    consume = rd._ReadWindow.consume
+
+    async def watch_body(window, response, path, offset, goal, progress, *, resumable):
+        token = held_body.set((response, path, offset) if 'X-Fixture-Held-Body' in response.headers else None)
+        try:
+            return await consume(window, response, path, offset, goal, progress, resumable=resumable)
+        finally:
+            held_body.reset(token)
+
+    def at_held_read():
+        body = held_body.get()
+        if body is None:
+            return False
+        response, path, offset = body
+        if response.num_bytes_downloaded != SEGMENT:
+            return False
+        assert path.stat().st_size == offset + SEGMENT
+        return True
+
+    rd._ReadWindow.consume = watch_body
+    # Healthy headers and bodies keep their real budgets. Only the next read on a marked
+    # socket can expire early, once the entire held prefix is persisted by the downloader.
+    if mode == 'outer-timeout':
+        from httpcore._backends.anyio import AnyIOStream
+
+        read = AnyIOStream.read
+
+        async def timed_read(stream, max_bytes, timeout=None):
+            # The real backend still times out the socket and HTTPX maps it to ReadTimeout.
+            return await read(stream, max_bytes, timeout=0 if at_held_read() else timeout)
+
+        AnyIOStream.read = timed_read
+    else:
+        class ReadClock:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            @asynccontextmanager
+            async def timeout_at(self, when):
+                async with asyncio.timeout_at(when) as deadline:
+                    if at_held_read():
+                        deadline.reschedule(asyncio.get_running_loop().time())
+                    yield deadline
+
+        rd.asyncio = ReadClock()
+
+
 def _live_624_worker_main(mode, root, url, digest):
     from urllib.parse import urlsplit
 
@@ -335,16 +389,16 @@ def _live_624_worker_main(mode, root, url, digest):
 
     create_client = image_transport.create_image_transport_client
     assert (rd.STALL_SECONDS, rd._READ_TIMEOUT, rd.BACKOFF) == (15.0, 90.0, (1, 3, 10))
-    # Preserve the production clock ordering and ratio in this child. The explicit
-    # outer-timeout probe instead makes raw HTTPX win; kill mode leaves room to inspect disk.
-    if mode not in {'outer-timeout', 'interrupt', 'restart'}:
-        rd.STALL_SECONDS, rd._READ_TIMEOUT = WATCHDOG, READ_TIMEOUT
+    if mode == 'fetch':
+        # The mutable origin supplies neither a validator nor an immutable receipt, so
+        # only HTTPX's per-read cap governs its whole bodies.
+        rd._READ_TIMEOUT = MUTABLE_READ_TIMEOUT
+    elif mode in {'watchdog', 'outer-timeout'}:
+        _live_624_expire_held_reads(rd, mode)
 
     def timed_client(*args, **kwargs):
         assert kwargs['phase_tag'] == 'download' and kwargs['trust_env'] is False
         assert kwargs['timeout'].read == rd._READ_TIMEOUT
-        if mode == 'outer-timeout':
-            kwargs['timeout'].read = OUTER_ONLY_TIMEOUT
         kwargs['event_hooks'] = {'request': [allow_fixture_get]}
         return create_client(*args, **kwargs)
 

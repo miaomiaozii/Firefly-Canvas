@@ -42,6 +42,7 @@ if str(ROOT) not in sys.path:
 import main  # noqa: E402
 import app.services as services  # noqa: E402
 import app.services.misc as misc  # noqa: E402
+from app.services.project_history_settlement import image_candidate_timeout  # noqa: E402
 from firefly_projects import ProjectStore  # noqa: E402
 from tests.image_test_support import fake_image_payload  # noqa: E402
 
@@ -132,9 +133,8 @@ class SlowFake:
 class MixedFake:
     """prompt 含 'fail-me' -> 503；含 'slow-me' -> 挂起；其余成功。用于 8 任务隔离性。"""
 
-    def __init__(self, hold=0.02, slow_hold=8.0):
+    def __init__(self, hold=0.02):
         self.hold = hold
-        self.slow_hold = slow_hold
         self.attempts = 0
         self.successes = 0
 
@@ -146,9 +146,19 @@ class MixedFake:
             response = httpx.Response(503, request=request, text="upstream down")
             raise httpx.HTTPStatusError("upstream down", request=request, response=response)
         if "slow-me" in prompt:
-            await asyncio.sleep(self.slow_hold)
-        else:
-            await asyncio.sleep(self.hold)
+            loop = asyncio.get_running_loop()
+            deadline = image_candidate_timeout.get()
+            if deadline is None:
+                raise AssertionError("the pending provider call needs the real candidate deadline")
+            # #679: expire only this candidate; the other tasks still have to archive and persist real results.
+            deadline.reschedule(loop.time())
+            pending = loop.create_future()
+            try:
+                await asyncio.wait((pending,), timeout=3)
+                raise AssertionError("the candidate deadline did not cancel the pending provider call")
+            finally:
+                pending.cancel()
+        await asyncio.sleep(self.hold)
         self.successes += 1
         return fake_image_payload(tiny_png_base64())
 
@@ -310,14 +320,14 @@ class V1BurstStateMachineTests(unittest.TestCase):
         self.assertEqual(statuses, sorted(["succeeded"] * 7 + ["failed"]), tasks)
 
     def test_v1_8_tasks_one_timeout_others_succeed(self):
-        """红->绿：8 任务并发，1 个挂起超时 -> timeout 终态，其余 7 个正常 succeeded。"""
+        """并发提交 8 个任务，只有挂起的任务超时。"""
         fake = MixedFake()
         prompts = [f"ok-{i}" for i in range(8)]
         prompts[5] = "slow-me"
-        with patch.dict(os.environ, {"FIREFLY_IMAGE_GENERATION_TASK_TIMEOUT_SECONDS": "0.5"}):
+        with patch.dict(os.environ, {"FIREFLY_IMAGE_GENERATION_TASK_TIMEOUT_SECONDS": "30"}):
             tasks = self._submit_n_tasks(prompts, fake)
-        statuses = sorted(t["status"] for t in tasks.values())
-        self.assertEqual(statuses, sorted(["succeeded"] * 7 + ["timeout"]), tasks)
+        expected = {prompt: "timeout" if prompt == "slow-me" else "succeeded" for prompt in prompts}
+        self.assertEqual({prompt: task["status"] for prompt, task in tasks.items()}, expected, tasks)
 
 
 class LegacyBurstStateMachineTests(unittest.IsolatedAsyncioTestCase):
