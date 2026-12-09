@@ -304,19 +304,14 @@ class AgentR3StyleSourceTests(unittest.TestCase):
         self.assertIn("user-select:text", self.rule(".agent-tui-input"))
         self.assertNotRegex(self.styles, r"\.agent-tui-header\s*\{")
 
-    def test_agent_reading_area_reserves_rail_space_and_uses_hidden_thin_scrollbars(self):
+    def test_agent_reading_area_reserves_rail_space(self):
         body = self.rule(".agent-tui-body")
         rail = self.rule(".agent-message-navigation")
         self.assertIn("user-select:text", body)
-        self.assertIn("scrollbar-color:transparent transparent".replace(" ", ""), body)
         left_padding = int(re.search(r"padding:\d+px\d+px\d+px(\d+)px", body).group(1))
         rail_width = int(re.search(r"width:(\d+)px", rail).group(1))
         self.assertEqual(rail_width, 24)
         self.assertGreaterEqual(left_padding, rail_width + 8)
-        scrollbar = self.rule(".agent-tui-body::-webkit-scrollbar")
-        self.assertLessEqual(int(re.search(r"width:(\d+)px", scrollbar).group(1)), 6)
-        self.assertIn("background:transparent", self.rule(".agent-tui-body::-webkit-scrollbar-thumb"))
-        self.assertIn(".agent-tui-body:focus-within::-webkit-scrollbar-thumb", self.styles)
 
     def test_agent_navigation_preview_is_a_noninteractive_fixed_two_line_card(self):
         preview = self.rule(".agent-message-preview")

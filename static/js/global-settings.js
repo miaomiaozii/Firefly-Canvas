@@ -5,6 +5,7 @@
   const libraryPath = document.getElementById('libraryPath');
   const moveExisting = document.getElementById('moveExisting');
   const embedded = window.self !== window.top;
+  if(embedded) document.documentElement.classList.add('settings-embedded');
   const settingsNav = document.getElementById('settingsNav');
   const navButtons = [...settingsNav.querySelectorAll('button')];
   const issueBanner = document.getElementById('settingsIssues');

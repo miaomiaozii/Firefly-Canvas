@@ -159,7 +159,6 @@ test('long failures remain escaped, wrap, and use a bounded readable notice rath
     assert.equal(notice['box-sizing'], 'border-box');
     assert.equal(notice.overflow, 'auto');
     assert.equal(notice['white-space'], 'normal');
-    assert.equal(notice['scrollbar-width'], 'thin');
     assert.equal(rule('.retrieval-summary [role="alert"]')['overflow-wrap'], 'anywhere');
     assert.ok(!notice.display && !notice['text-overflow'] && !notice['-webkit-line-clamp']);
 });

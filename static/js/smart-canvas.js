@@ -19067,8 +19067,18 @@ function canvasWheelIsReserved(target){
         '[data-thumb-scroll]'
     ].join(',')));
 }
+// #675：滚动条全部隐藏后，滚轮是看到框里剩余内容的唯一办法，指针下任一层框纵向放不下就归它。
+// 不看是否滚到头：和上面的名单一致，滚到边界后同一串滚轮不能突然变成缩放画布。
+function canvasWheelFindsScroller(target){
+    for(let element = target; element && element !== shell; element = element.parentElement){
+        if(element.scrollHeight - element.clientHeight > 1 && /auto|scroll/.test(getComputedStyle(element).overflowY)) return true;
+    }
+    return false;
+}
 shell.addEventListener('wheel', e => {
     if(canvasWheelIsReserved(e.target)) return;
+    // Ctrl+滚轮和触控板捏合是明确的缩放意图，落在框上也照常缩放画布。
+    if(!e.ctrlKey && canvasWheelFindsScroller(e.target)) return;
     e.preventDefault();
     const rect = shell.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -19081,6 +19091,19 @@ shell.addEventListener('wheel', e => {
     applyViewport();
 }, {passive:false});
 shell.ondragover = e => setSmartDropCopyEffect(e, true);
+// #675：引用条只能横向滚，而普通鼠标只有竖向滚轮；滚动条藏掉后这是够到后面引用的唯一办法。
+function promptFlowContextWheel(event){
+    if(event.ctrlKey) return;
+    const list = event.target.closest?.('.prompt-flow-context-list');
+    if(!list || list.scrollWidth <= list.clientWidth || getComputedStyle(list).overflowX === 'hidden') return;
+    const before = list.scrollLeft;
+    list.scrollLeft += Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    if(Math.abs(list.scrollLeft - before) > 0.5){
+        event.preventDefault();
+        event.stopPropagation();
+    }
+}
+promptFlowContext?.addEventListener('wheel', promptFlowContextWheel, {passive:false});
 shell.ondrop = async e => {
     e.preventDefault();
     if(e.target.closest('.history-drawer')) return;

@@ -580,7 +580,7 @@
         ]
       },
       "transparent": {
-        "count": 244,
+        "count": 184,
         "issues": [
           "#378",
           "#417"

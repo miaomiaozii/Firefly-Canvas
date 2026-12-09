@@ -1,8 +1,7 @@
 /* #493 uses the existing theme tokens and slot geometry, not a second thumbnail scale. */
 /* #597: 取回卡片只用 fetch/card/soft 一组语义色；不新增动画与 backdrop-filter，也不改槽位几何。 */
 /* #637 B: 取回中与生成中统一回品牌金色（--accent），取回卡片不再用 --fetch 青绿；槽位几何与按钮描边不变。 */
-/* #662：面板自己滚动，滚动条要在这里定色；不写就是浏览器默认的浅色轨道，深色下是一条白边。 */
-.retrieval-panel { position:fixed; top:70px; left:16px; z-index:190; width:min(420px,calc(100vw - 32px)); max-height:calc(100dvh - 100px); overflow:auto; scrollbar-width:thin; scrollbar-color:color-mix(in srgb, var(--muted) 45%, var(--transparent)) var(--transparent); padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:inherit; }
+.retrieval-panel { position:fixed; top:70px; left:16px; z-index:190; width:min(420px,calc(100vw - 32px)); max-height:calc(100dvh - 100px); overflow:auto; padding:14px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:inherit; }
 .retrieval-panel header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .retrieval-panel h3 { font:inherit; overflow-wrap:anywhere; color:var(--muted); }
 .retrieval-panel section + section { border-top:1px solid var(--line); margin-top:12px; padding-top:8px; }
@@ -46,7 +45,7 @@
 .retrieval-node > .retrieval-summary strong { flex:1 1 0; min-width:0; font:inherit; white-space:normal; overflow-wrap:anywhere; }
 .retrieval-node > .retrieval-summary small { display:none; }
 /* An unbounded failure must remain readable without taking height from the original-result grid or footer action. */
-.retrieval-node > .retrieval-summary [role="alert"] { position:absolute; bottom:48px; left:0; right:0; z-index:8; box-sizing:border-box; max-height:calc(100% - 48px); padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel); white-space:normal; overflow:auto; scrollbar-width:thin; scrollbar-color:color-mix(in srgb, var(--muted) 45%, var(--transparent)) var(--transparent); user-select:text; }
+.retrieval-node > .retrieval-summary [role="alert"] { position:absolute; bottom:48px; left:0; right:0; z-index:8; box-sizing:border-box; max-height:calc(100% - 48px); padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel); white-space:normal; overflow:auto; user-select:text; }
 .retrieval-project-slots { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:8px; }
 /* #665：长状态不能贴虚线框。面板行高随内容增长，四边都留；生成历史缩略格尺寸固定，只留左右；节点卡格子太窄，不加。
    面板格内间距 2px：8 张的记录卡要放进默认面板高度。历史格左右 6px：8px 时最长状态差 1px，会折出单字行。 */

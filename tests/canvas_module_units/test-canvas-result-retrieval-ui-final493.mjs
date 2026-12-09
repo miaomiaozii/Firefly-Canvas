@@ -200,7 +200,7 @@ function declarations(css,selector) {
 }
 test('#495 legacy smart-group CSS alone matches gap12 and symmetric20 without ordinary-grid/font/cell changes', () => {
     const css=read('static/css/smart-canvas.css'), ordinary=declarations(css,'.thumb-grid'), scoped=declarations(css,'.smart-group-card .smart-group-thumb-grid');
-    assert.equal(ordinary.gap,'8px');assert.equal(ordinary['padding-right'],'2px');assert.equal(scoped.gap,'12px');assert.equal(scoped['padding-right'],'0');
+    assert.equal(ordinary.gap,'8px');assert.equal(ordinary['padding-right'],undefined);assert.equal(scoped.gap,'12px');assert.equal(scoped['padding-right'],'0');
     assert.deepEqual(Object.keys(scoped).filter(key=>!['flex','align-self','max-width','min-height','gap','padding-right'].includes(key)),[]);
     const ctx=vm.createContext({});vm.runInContext(read('static/js/canvas-layout-utils.js'),ctx);
     for(const count of [2,4,6,8]) {

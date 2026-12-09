@@ -181,7 +181,6 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
             "border-radius:0",
             "background:transparent",
             "box-shadow:none",
-            "scrollbar-width:none",
         ):
             self.assertIn(declaration, preview_body)
         self.assertNotIn("overflow:visible", preview_body)
@@ -198,10 +197,8 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
             "border-radius:0",
             "background:transparent",
             "box-shadow:none",
-            "scrollbar-width:none",
         ):
             self.assertIn(declaration, detail_body)
-        self.assertRegex(CANVAS_CSS, r"\.smart-log-detail-output-strip::\-webkit-scrollbar\s*\{[^}]*display:none")
 
     def test_multi_output_delete_targets_only_the_selected_original_and_reconciles_ui(self):
         self.assertIn("const destructiveRecordDelete = !(log.deletedOutputTombstones || []).length || outputs.length > 0", SCRIPT)
@@ -298,7 +295,7 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         self.assertIn("function fitPromptFlowRecentImages(root)", SCRIPT)
         self.assertRegex(
             CANVAS_CSS,
-            r"\.prompt-flow-context-group\.is-recent \.prompt-flow-context-list\s*\{[^}]*overflow:hidden[^}]*scrollbar-width:none",
+            r"\.prompt-flow-context-group\.is-recent \.prompt-flow-context-list\s*\{[^}]*overflow:hidden",
         )
         context_position = CANVAS_HTML.index('id="promptFlowContext"')
         prompt_position = CANVAS_HTML.index('id="promptInput"')
