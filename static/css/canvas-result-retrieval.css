@@ -51,6 +51,15 @@
 /* #665：长状态不能贴虚线框。面板行高随内容增长，四边都留；生成历史缩略格尺寸固定，只留左右；节点卡格子太窄，不加。
    面板格内间距 2px：8 张的记录卡要放进默认面板高度。历史格左右 6px：8px 时最长状态差 1px，会折出单字行。 */
 .retrieval-project-slots > .retrieval-slot { min-height:144px; width:100%; padding:8px; gap:2px; }
+/* #665：Agent 任务卡两列时格宽只有 125–135px，「按钮 + 不扣费」比格子宽、末尾被切。
+   默认卡宽要排一行：收左右内边距和间距、窄格去下载图标；最小卡宽仍放不下，让「不扣费」换到下一行。
+   容器另起名字：smart-canvas.css 里 slot 容器的负外边距和藏按钮规则不能套到这里。 */
+.agent-task-card .retrieval-project-slots > .retrieval-slot { container:taskslot / inline-size; padding-inline:4px; }
+@container taskslot (max-width: 170px) {
+  .retrieval-slot > .retrieval-action { flex-wrap:wrap; gap:2px; }
+  .retrieval-slot > .retrieval-action button { padding-inline:4px; }
+  .retrieval-slot > .retrieval-action button .ico { display:none; }
+}
 .log-thumb-square .retrieval-history-slot { flex:0 0 100%; }
 .log-thumb-square .retrieval-slot { width:100%; height:100%; border-radius:inherit; gap:0; padding-inline:6px; }
 /* #665：行宽收窄后状态会在词中间断开、末行只剩一个字；序号单独占一行，状态整句排下。 */

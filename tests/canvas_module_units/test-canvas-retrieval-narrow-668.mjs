@@ -112,3 +112,17 @@ test('665 排版框节点的汇总条和批量节点一样只显示状态段，�
     }
     assert.doesNotMatch(card(mixed, single), /retrieval-summary-compact/);
 });
+
+test('665 Agent 任务卡两列的窄格：收内边距、去下载图标，放不下时换行，取回入口不隐藏', () => {
+    const slot = find(rules(retrievalCss), '.agent-task-card .retrieval-project-slots > .retrieval-slot');
+    assert.deepEqual([slot.container, slot['padding-inline']], ['taskslot / inline-size', '4px']);
+    const head = '@container taskslot (max-width: 170px) {';
+    const start = retrievalCss.indexOf(head);
+    assert.ok(start >= 0, head);
+    const block = retrievalCss.slice(start + head.length, retrievalCss.indexOf('\n}', start));
+    const list = rules(block);
+    assert.equal(find(list, '.retrieval-slot > .retrieval-action')['flex-wrap'], 'wrap');
+    assert.equal(find(list, '.retrieval-slot > .retrieval-action button')['padding-inline'], '4px');
+    assert.equal(find(list, '.retrieval-slot > .retrieval-action button .ico').display, 'none');
+    assert.ok(!list.some(rule => rule.body.display === 'none' && rule.selectors.some(s => s.endsWith('.retrieval-action'))), '取回入口保留');
+});
