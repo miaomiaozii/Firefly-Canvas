@@ -294,6 +294,52 @@ def test_shutdown_check_timeout_never_accepts_an_edit_or_triggers_a_late_stop(pr
     assert store.save_status(project_id)['revision'] == 1
 
 
+@pytest.mark.parametrize('phase', ['before-save', 'handoff'])
+def test_shutdown_tolerates_a_short_library_read_without_retrying_the_request(private_shutdown_650, monkeypatch, phase):
+    store, callbacks, _client = private_shutdown_650
+    underlying = Lock()
+    contended = Event()
+
+    class ObservedLibraryLock:
+        def acquire(self, *args, **kwargs):
+            accepted = underlying.acquire(*args, **kwargs)
+            if not accepted:
+                contended.set()
+            return accepted
+
+        def release(self):
+            underlying.release()
+
+    monkeypatch.setattr(core, 'PROJECT_LIBRARY_SWITCH_LOCK', ObservedLibraryLock())
+    if phase == 'before-save':
+        underlying.acquire()
+    else:
+        disk_check = store.save_before_shutdown
+
+        def save_while_read_begins(deadline):
+            result = disk_check(deadline)
+            underlying.acquire()
+            return result
+
+        monkeypatch.setattr(store, 'save_before_shutdown', save_while_read_begins)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=main.app, client=('127.0.0.1', 51111))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            request = asyncio.create_task(client.post(RESTART, headers=ORIGIN, json={'confirmed': True}))
+            try:
+                assert await asyncio.to_thread(contended.wait, 2), 'restart did not meet the active library reader'
+                callbacks['restart'].assert_not_called()
+            finally:
+                if underlying.locked():
+                    underlying.release()
+            response = await asyncio.wait_for(request, 3)
+            assert response.status_code == 202, response.text
+
+    asyncio.run(exercise())
+    callbacks['restart'].assert_called_once_with()
+
+
 def test_desktop_stop_requires_the_exact_owner(private_shutdown_650):
     _store, callbacks, client = private_shutdown_650
     for headers in (ORIGIN, {**ORIGIN, 'X-Firefly-Desktop-Control': 'not-the-owner'},
