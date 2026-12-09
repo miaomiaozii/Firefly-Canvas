@@ -682,10 +682,10 @@
                     <label class="grid-gap-control"><span data-i18n="canvas.gridGap">间隔(px)</span> <input id="gridGapSize" type="range" min="0" max="240" step="1" value="0"><span id="gridGapValue" class="grid-gap-value">0</span></label>
                     <span id="gridSplitCount" class="image-edit-sub"></span>
                 </div>
-                <div id="imageLayersTools" class="image-edit-tools image-layers-tools" style="gap:6px">
+                <div id="imageLayersTools" class="image-edit-tools image-layers-tools">
                     <button id="layerAddBlankBtn" class="image-edit-btn secondary" type="button" onclick="CanvasLayers.addBlankLayer()"><svg class="ico w-4 h-4" aria-hidden="true"><use href="#i-square"/></svg><span data-i18n="canvas.layersAddBlank">空白图层</span></button>
                     <button id="layerImportBrushBtn" class="image-edit-btn secondary" type="button" onclick="CanvasLayers.importBrushLayer()"><svg class="ico w-4 h-4" aria-hidden="true"><use href="#i-paintbrush"/></svg><span data-i18n="canvas.layersImportBrush">导入笔刷</span></button>
-                    <div id="layerList" class="layer-list" style="display:flex;flex-direction:column;gap:4px;max-height:220px;overflow:auto;min-width:220px"></div>
+                    <div id="layerList" class="layer-list"></div>
                     <button id="layerExportBtn" class="image-edit-btn primary" type="button" onclick="CanvasLayers.exportCompositePng()"><svg class="ico w-4 h-4" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="canvas.layersExport">导出合成 PNG</span></button>
                 </div>
                 <div class="image-edit-body">

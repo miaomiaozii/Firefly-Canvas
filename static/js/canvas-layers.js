@@ -348,9 +348,8 @@
             syncExportButton();
             return;
         }
-        // 显示序顶→底
         const rows = [...store.layers].reverse();
-        rows.forEach((layer, displayIndex) => {
+        rows.forEach(layer => {
             const row = document.createElement('div');
             row.className = 'layer-row' + (layer.visible === false ? ' layer-hidden' : '');
             row.draggable = true;
@@ -367,12 +366,14 @@
             vis.type = 'button';
             vis.className = 'image-edit-btn secondary layer-vis';
             vis.title = t('canvas.layersVisibility');
-            vis.innerHTML = `${ico('eye', layer.visible === false ? 'w-3.5 h-3.5 is-hidden-state' : 'w-3.5 h-3.5')}`;
+            vis.setAttribute('aria-pressed', String(layer.visible !== false));
+            vis.innerHTML = ico('eye', layer.visible === false ? 'w-3.5 h-3.5 is-hidden-state' : 'w-3.5 h-3.5');
             vis.addEventListener('click', () => toggleLayer(layer.id));
 
             const name = document.createElement('span');
             name.className = 'layer-name';
             name.textContent = layer.name;
+            name.title = layer.name;
 
             const up = document.createElement('button');
             up.type = 'button';
