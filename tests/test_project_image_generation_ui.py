@@ -406,7 +406,14 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("width:min(720px, calc(100vw - 36px));", self.styles)
         self.assertNotIn("max-width:min(980px, calc(100vw - 36px));", self.styles)
         self.assertIn(".image-param-two-lines > .image-param-group { display:flex;", self.styles)
-        self.assertIn("flex-shrink:0; min-width:max-content;", self.styles)
+        self.assertRegex(
+            self.styles,
+            r"\.composer\.image-params-composer \.image-param-group > \.smart-control\s*\{[^{}]*\bflex\s*:\s*0\s+0\s+auto\s*;",
+        )
+        self.assertRegex(
+            self.styles,
+            r"\.composer\.image-params-composer \.image-param-group > :is\(\.count-control,\s*\.size-picker-control\)\s*\{[^{}]*\bmin-width\s*:\s*max-content\s*;",
+        )
         self.assertIn("flex:0 0 208px;", self.styles)
         self.assertIn("width:208px;", self.styles)
 
