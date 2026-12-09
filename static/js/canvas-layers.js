@@ -123,23 +123,37 @@
 
     // ===== 新增：按层序合成 + 图层 store（纯） =====
 
-    // alpha-over 合成：layers 按底→顶顺序，数组末位在最上层；visible=false 跳过；尺寸不符跳过。
-    function compositeLayers(layers, w, h) {
-        const out = new Uint8ClampedArray(w * h * 4);
-        for (const layer of layers) {
-            if (!layer || layer.visible === false || !layer.data) continue;
-            const data = layer.data;
-            if (data.length !== out.length) continue;
-            for (let p = 0; p < out.length; p += 4) {
-                const a = data[p + 3] / 255;
-                if (!a) continue;
+    function compositeInputs(layers, length) {
+        return layers.filter(layer => layer && layer.visible !== false && layer.data?.length === length)
+            .map(layer => layer.data);
+    }
+
+    // 按底→顶合成，同一像素的 alpha-over 顺序不能因分段而改变。
+    function blendCompositeBand(inputs, out, start, end) {
+        for (const data of inputs) {
+            for (let p = start; p < end; p += 4) {
+                const alpha = data[p + 3];
+                if (alpha === 0) continue;
+                if (alpha === 255) {
+                    out[p] = data[p];
+                    out[p + 1] = data[p + 1];
+                    out[p + 2] = data[p + 2];
+                    out[p + 3] = 255;
+                    continue;
+                }
+                const a = alpha / 255;
                 const ia = 1 - a;
                 out[p] = data[p] * a + out[p] * ia;
                 out[p + 1] = data[p + 1] * a + out[p + 1] * ia;
                 out[p + 2] = data[p + 2] * a + out[p + 2] * ia;
-                out[p + 3] = data[p + 3] + out[p + 3] * ia;
+                out[p + 3] = alpha + out[p + 3] * ia;
             }
         }
+    }
+
+    function compositeLayers(layers, w, h) {
+        const out = new Uint8ClampedArray(w * h * 4);
+        blendCompositeBand(compositeInputs(layers, out.length), out, 0, out.length);
         return { width: w, height: h, data: out };
     }
 
@@ -172,6 +186,11 @@
     let baseKey = '';      // 当前底图标识（src + 尺寸），变化时重建 store
     let layerSeq = 0;
     let readBrushDraft = null;
+    let layersActive = false;
+    let layerSourceReady = false;
+    let previewStore = null;
+    let pendingPreview = null;
+    const MAX_SYNC_LAYER_PIXELS = 2_000_000;
 
     function t(key) {
         const i18n = typeof window !== 'undefined' ? window.StudioI18n : null;
@@ -183,16 +202,20 @@
         core?.refreshIcons?.();
     }
 
-    function onEditMode(mode, getBrushDraft) {
-        readBrushDraft = mode === 'layers' ? getBrushDraft : null;
-        if (typeof document === 'undefined' || mode !== 'layers') return;
-        ensureStore();
-        renderList();
+    function onEditMode(mode, getBrushDraft, sourceReady) {
+        layersActive = mode === 'layers';
+        readBrushDraft = layersActive ? getBrushDraft : null;
+        if (typeof document === 'undefined') return;
+        if (layersActive) syncImageSource(sourceReady);
+        else hidePreview();
     }
 
-    function baseCanvasFromCurrentImage() {
-        const img = document.getElementById('cropImage');
-        if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+    function syncImageSource(ready) {
+        layerSourceReady = ready === true;
+        if (layersActive) renderList(ensureStore());
+    }
+
+    function baseCanvasFromCurrentImage(img) {
         const canvas = document.createElement('canvas');
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
@@ -202,10 +225,12 @@
     }
 
     function ensureStore() {
-        const base = baseCanvasFromCurrentImage();
-        const key = base ? `${document.getElementById('cropImage').src}:${base.width}x${base.height}` : '';
+        const img = document.getElementById('cropImage');
+        if (!layerSourceReady || !img?.naturalWidth || !img.naturalHeight || img.currentSrc !== img.src) return false;
+        const key = `${img.currentSrc}:${img.naturalWidth}x${img.naturalHeight}`;
         if (store && baseKey === key) return true;
-        if (!base) return false;
+        const base = baseCanvasFromCurrentImage(img);
+        hidePreview();
         store = createLayerStore();
         store = storeAddLayer(store, {
             id: 'layer-base',
@@ -235,7 +260,7 @@
         store = storeAddLayer(store, {
             id: `layer-${++layerSeq}`,
             name: `${t('canvas.layersBlank')} ${n}`,
-            data: new Uint8ClampedArray(b.width * b.height * 4),
+            data: null,
             width: b.width,
             height: b.height,
             visible: true,
@@ -335,17 +360,18 @@
         dragLayerId = null;
     }
 
-    function renderList() {
+    function renderList(ready = true) {
         if (typeof document === 'undefined') return;
         const list = document.getElementById('layerList');
         if (!list) return;
         list.textContent = '';
-        if (!store || !store.layers.length) {
+        if (!ready || !store?.layers.length) {
             const empty = document.createElement('span');
             empty.className = 'layer-empty image-edit-sub';
             empty.textContent = t('canvas.layersEmpty');
             list.appendChild(empty);
-            syncExportButton();
+            syncExportButton(false);
+            hidePreview();
             return;
         }
         const rows = [...store.layers].reverse();
@@ -401,30 +427,106 @@
             list.appendChild(row);
         });
         list.addEventListener('dragover', onListDragOver);
-        syncExportButton();
+        syncExportButton(true);
         refreshIcons();
+        syncCompositePreview();
     }
 
-    function syncExportButton() {
+    function syncExportButton(ready) {
         const btn = document.getElementById('layerExportBtn');
-        if (!btn || !store) return;
-        btn.disabled = visibleLayers(store).length === 0;
+        if (btn) btn.disabled = !ready || !visibleLayers(store).length;
     }
 
-    // 离屏 canvas 按层序（底→顶）合成可见层 → 导出 PNG（浏览器下载）。
-    function exportCompositePng() {
-        if (typeof document === 'undefined' || !store) return;
-        const b = store.layers[0];
-        const comp = compositeLayers(visibleLayers(store), b.width, b.height);
-        const canvas = document.createElement('canvas');
-        canvas.width = b.width; canvas.height = b.height;
-        canvas.getContext('2d').putImageData(new ImageData(comp.data, b.width, b.height), 0, 0);
-        canvas.toBlob(async (blob) => {
+    function paintComposite(canvas, { data, width, height }) {
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        canvas.getContext('2d').putImageData(new ImageData(data, width, height), 0, 0);
+    }
+
+    function buildComposite(snapshot, isCurrent) {
+        const { width, height } = snapshot.layers[0];
+        const layers = visibleLayers(snapshot);
+        const work = layers.filter(layer => layer.data).length * width * height;
+        if (work <= MAX_SYNC_LAYER_PIXELS) return compositeLayers(layers, width, height);
+        return compositeInBands(layers, width, height, isCurrent);
+    }
+
+    async function compositeInBands(layers, width, height, isCurrent) {
+        const out = new Uint8ClampedArray(width * height * 4);
+        const inputs = compositeInputs(layers, out.length);
+        const stripe = 4 * Math.max(1, Math.floor(256_000 / inputs.length));
+        let startTime = performance.now();
+        for (let start = 0; start < out.length; start += stripe) {
+            if (performance.now() - startTime >= 6) {
+                if (globalThis.scheduler?.yield) await globalThis.scheduler.yield();
+                else await new Promise(resolve => setTimeout(resolve, 0));
+                if (!isCurrent()) return null;
+                startTime = performance.now();
+            }
+            blendCompositeBand(inputs, out, start, Math.min(start + stripe, out.length));
+        }
+        return { data: out, width, height };
+    }
+
+    function hidePreview() {
+        pendingPreview = null;
+        const canvas = document.getElementById('layerCompositeCanvas');
+        if (canvas) canvas.hidden = true;
+    }
+
+    function closePreview() {
+        layersActive = false;
+        layerSourceReady = false;
+        readBrushDraft = null;
+        if (typeof document === 'undefined') return;
+        hidePreview();
+        previewStore = null;
+        const canvas = document.getElementById('layerCompositeCanvas');
+        if (canvas) canvas.width = canvas.height = 0;
+    }
+
+    function syncCompositePreview() {
+        const canvas = document.getElementById('layerCompositeCanvas');
+        if (!layersActive || !store || !canvas) return null;
+        const snapshot = store;
+        if (previewStore === snapshot) {
+            canvas.hidden = false;
+            return canvas;
+        }
+        if (pendingPreview?.store === snapshot) return pendingPreview.result;
+        const job = { store: snapshot, result: null };
+        pendingPreview = job;
+        const isCurrent = () => pendingPreview === job;
+        const display = frame => {
+            if (!frame || !isCurrent()) return null;
+            paintComposite(canvas, frame);
+            pendingPreview = null;
+            previewStore = snapshot;
+            canvas.hidden = false;
+            return canvas;
+        };
+        // 用户 2026-12-09 裁定：图层模式实时显示与导出相同的像素。大图让出主线程，完成后一次呈现，旧任务不能覆盖新状态。
+        const frame = buildComposite(snapshot, isCurrent);
+        job.result = frame instanceof Promise ? frame.then(display) : display(frame);
+        return job.result;
+    }
+
+    async function exportCompositePng() {
+        if (typeof document === 'undefined' || !layersActive || !layerSourceReady || !store) return;
+        const snapshot = store;
+        const name = baseName();
+        let canvas = await syncCompositePreview();
+        if (!canvas || previewStore !== snapshot) {
+            const frame = await buildComposite(snapshot, () => true);
+            canvas = document.createElement('canvas');
+            paintComposite(canvas, frame);
+        }
+        canvas.toBlob(blob => {
             if (!blob) return;
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `${baseName()}_layers.png`;
+            a.download = `${name}_layers.png`;
             document.body.appendChild(a);
             a.click();
             a.remove();
@@ -432,10 +534,9 @@
         }, 'image/png');
     }
 
-    // #255：面板可见性由编辑器模式控制；重置只清图层会话数据。
     function reset() {
+        closePreview();
         store = null;
-        readBrushDraft = null;
         baseKey = '';
         layerSeq = 0;
         dragLayerId = null;
@@ -466,6 +567,6 @@
         compositeLayers,
         createLayerStore, storeAddLayer, storeRemoveLayer, storeToggleLayer, storeMoveLayer, storeReorder, visibleLayers,
         // DOM 面板
-        onEditMode, addBlankLayer, importBrushLayer, exportCompositePng, reset, renderList,
+        onEditMode, syncImageSource, closePreview, addBlankLayer, importBrushLayer, exportCompositePng, reset, renderList,
     };
 });

@@ -620,7 +620,9 @@ function setImageEditMode(mode, _userTouched=false){
     updatePreviewNavButtons();
     canvasCore.refreshIcons();
     // #255/#666：编辑器只交接模式和草稿读口。切模式会清空活动画布，图层只复制本会话的画笔草稿。
-    window.CanvasLayers?.onEditMode?.(imageEditMode, () => imageEditorSession?.drawings.brush?.snapshot.imageData);
+    window.CanvasLayers?.onEditMode?.(
+        imageEditMode, () => imageEditorSession?.drawings.brush?.snapshot.imageData, imageEditorSession?.layersSourceReady,
+    );
 }
 
 function isImageDrawingMode(mode){ return mode === 'mask' || mode === 'brush'; }
@@ -1775,6 +1777,9 @@ function openImageEditor(nodeId, imageIndex=0){
             ensureImageEditBaseSize(true);
             applyImageEditZoom();
             if(first && !cropState.w) initializeImageEditorBox();
+            // 图层坐标不能建立在随后会被原图替换的预览缩略图上。
+            session.layersSourceReady = primaryRequested;
+            if(imageEditMode === 'layers') window.CanvasLayers?.syncImageSource?.(session.layersSourceReady);
             syncImageEditApplyState();
             updatePreviewMetaHint();
         };
@@ -1846,6 +1851,7 @@ function dismissImageEditor(){
     releaseImageEditorEscape();
     releaseImageEditorEscape = () => {};
     cleanupSmartHistoryPreviewNode();
+    window.CanvasLayers?.closePreview?.();
     imageEditModal.classList.remove('open');
     document.querySelector('.image-edit-panel')?.classList.remove('video-preview-mode');
     const img = document.getElementById('cropImage');

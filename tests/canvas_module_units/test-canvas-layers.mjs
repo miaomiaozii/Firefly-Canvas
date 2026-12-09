@@ -38,21 +38,20 @@ function loadLayers() {
     return ctx.CanvasLayers;
 }
 
-test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘制画布 (#666)', () => {
+test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘制画布 (#666)', async () => {
     const { ctx, harness } = createCanvasContext();
     const empty = makeLayer(2, 2, [0, 0, 0, 0]);
     const brush = makeLayer(2, 2, i => i === 2 ? [21, 79, 205, 255] : [0, 0, 0, 0]);
     const draw = harness.element('editDrawCanvas', 'canvas');
     Object.assign(draw, { width: 2, height: 2, getContext: () => ({ getImageData: () => empty }) });
     const crop = harness.element('cropImage', 'img');
-    Object.assign(crop, { src: 'base.png', naturalWidth: 2, naturalHeight: 2, pixels: makeLayer(2, 2, [40, 40, 40, 255]).data });
+    Object.assign(crop, { src: 'base.png', currentSrc: 'base.png', naturalWidth: 2, naturalHeight: 2, pixels: makeLayer(2, 2, [40, 40, 40, 255]).data });
     const list = harness.element('layerList');
     Object.defineProperty(list, 'textContent', { set() { list.children = []; } });
     const createElement = ctx.document.createElement;
     let exported;
-    ctx.document.createElement = tag => {
-        if (tag !== 'canvas') return createElement(tag);
-        const canvas = { pixels: empty.data };
+    const mockCanvas = canvas => {
+        canvas.pixels = empty.data;
         canvas.getContext = () => ({
             drawImage: source => { canvas.pixels = Uint8ClampedArray.from(source.pixels ?? empty.data); },
             getImageData: () => ({ data: canvas.pixels }),
@@ -61,23 +60,33 @@ test('图层导入保留未应用笔刷的原坐标，不依赖已清空的绘�
         canvas.toBlob = () => { exported = canvas.pixels; };
         return canvas;
     };
+    ctx.document.createElement = tag => tag === 'canvas' ? mockCanvas({}) : createElement(tag);
+    const preview = mockCanvas(harness.element('layerCompositeCanvas', 'canvas'));
     ctx.ImageData = class { constructor(data) { this.data = data; } };
     ctx.ico = () => '';
     loadModules(ctx, ['canvas-layers.js']);
     const layers = ctx.CanvasLayers;
 
-    layers.onEditMode('layers');
+    layers.onEditMode('layers', () => brush, false);
+    layers.addBlankLayer();
+    layers.importBrushLayer();
+    assert.equal(preview.hidden, true, '未完成原图加载时不能合成临时缩略图');
+    assert.deepEqual(list.children.map(row => row.dataset.layerId), [undefined]);
+
+    layers.onEditMode('layers', () => null, true);
     layers.importBrushLayer();
     assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-base'], '未画时不新增图层');
 
     layers.onEditMode('brush');
     let currentDraft = brush;
-    layers.onEditMode('layers', () => currentDraft);
+    layers.onEditMode('layers', () => currentDraft, true);
     layers.importBrushLayer();
     assert.deepEqual(list.children.map(row => row.dataset.layerId), ['layer-1', 'layer-base'], '有草稿就新增顶层');
     list.children[1].children[1].click();
-    layers.exportCompositePng();
-    assert.deepEqual([...exported], [0, 0, 0, 0, 0, 0, 0, 0, 21, 79, 205, 255, 0, 0, 0, 0]);
+    await layers.exportCompositePng();
+    assert.equal(preview.hidden, false);
+    assert.deepEqual([...preview.pixels], [0, 0, 0, 0, 0, 0, 0, 0, 21, 79, 205, 255, 0, 0, 0, 0]);
+    assert.deepEqual([...exported], [...preview.pixels], '预览和 PNG 使用同一帧');
     assert.deepEqual([...brush.data], [...exported], '导入不修改草稿');
 
     currentDraft = null;
