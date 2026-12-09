@@ -2669,6 +2669,21 @@ body { color:var(--text); background:var(--page); }
 .project-save-state { left:auto; right:auto; top:auto; color:var(--faint); font-size:var(--font-caption); }
 .project-save-state[data-state="saved"],
 .project-save-state[data-state="error"] { color:var(--muted); }
+.project-save-state[hidden],
+.project-save-state [hidden] { display:none; }
+.project-save-state[data-state="disk-failed"] { color:var(--danger); flex-wrap:wrap; white-space:normal; }
+.project-save-retry {
+    pointer-events:auto;
+    border:1px solid var(--line);
+    border-radius:var(--radius-utility);
+    padding:2px 8px;
+    color:var(--text);
+    background:var(--surface, var(--card));
+    font:inherit;
+    cursor:pointer;
+}
+.project-save-retry:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.project-save-retry[aria-disabled="true"] { cursor:wait; opacity:.65; }
 
 /* Nodes use one quiet artboard surface and reveal controls only on intent. */
 .image-node:not(.empty-node):not(.group-node) .image-wrap > img,

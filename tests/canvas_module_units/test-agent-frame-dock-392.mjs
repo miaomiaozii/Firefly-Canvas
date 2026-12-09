@@ -295,7 +295,7 @@ test('an in-flight dock save followed by undo retains compensating dock and T th
         assert.equal(url.endsWith('/canvas'), true);
         sent.push(JSON.parse(options.body));
         if(sent.length === 1) {started(); await wait;}
-        return {ok:true, status:200, json:async()=>({saved:true, revision:4+sent.length, updated_at:400+100*sent.length})};
+        return {ok:true, status:200, json:async()=>({saved:true, revision:4+sent.length, saved_revision:4+sent.length, updated_at:400+100*sent.length})};
     };
     const saving = e.ctx.saveCanvas();
     await Promise.race([ready, saving.then(() => assert.fail('save ended before sending: '+JSON.stringify(e.harness.toasts)))]);

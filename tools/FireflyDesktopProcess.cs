@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -28,6 +29,7 @@ namespace FireflyDesktop
 
         private readonly object gate = new object();
         private readonly int id;
+        private readonly string controlToken;
         private KernelHandle job;
         private KernelHandle process;
         private FileStream input;
@@ -46,6 +48,11 @@ namespace FireflyDesktop
             if (String.IsNullOrWhiteSpace(readyPath) || readyPath.IndexOf('\0') >= 0)
                 throw new ArgumentException("Expected a ready file path.", "readyPath");
 
+            byte[] token = new byte[32];
+            using (var random = RandomNumberGenerator.Create())
+                random.GetBytes(token);
+            controlToken = BitConverter.ToString(token).Replace("-", "").ToLowerInvariant();
+
             bool assigned = false;
             try
             {
@@ -63,7 +70,7 @@ namespace FireflyDesktop
                 process = new KernelHandle();
                 using (var thread = new KernelHandle())
                 {
-                    id = StartSuspended(executable, workingDirectory, ChildEnvironment(readyPath), thread);
+                    id = StartSuspended(executable, workingDirectory, ChildEnvironment(readyPath, controlToken), thread);
                     if (!AssignProcessToJobObject(job, process))
                         throw NativeError("AssignProcessToJobObject");
                     assigned = true;
@@ -88,6 +95,7 @@ namespace FireflyDesktop
         }
 
         public int Id { get { return id; } }
+        public string ControlToken { get { return controlToken; } }
 
         public bool HasExited
         {
@@ -175,7 +183,7 @@ namespace FireflyDesktop
                 await source.CopyToAsync(destination).ConfigureAwait(false);
         }
 
-        private static byte[] ChildEnvironment(string readyPath)
+        private static byte[] ChildEnvironment(string readyPath, string controlToken)
         {
             var variables = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
@@ -184,6 +192,7 @@ namespace FireflyDesktop
             variables["PYTHONIOENCODING"] = "utf-8";
             variables["FIREFLY_BOOT_REDIRECT"] = "1";
             variables["FIREFLY_DESKTOP_READY_FILE"] = readyPath;
+            variables["FIREFLY_DESKTOP_CONTROL_TOKEN"] = controlToken;
 
             var block = new StringBuilder();
             foreach (var entry in variables)

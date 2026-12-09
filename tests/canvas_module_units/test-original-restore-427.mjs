@@ -24,7 +24,7 @@ function fixture(){
             server.nodes[0].images=structuredClone(outputs);server.revision++;
             return {ok:true,status:200,json:async()=>({canvas:structuredClone(server)})};
         }
-        return {ok:true,status:200,json:async()=>({items:[],saved:true,revision:server.revision})};
+        return {ok:true,status:200,json:async()=>({items:[],saved:true,revision:server.revision, saved_revision:server.revision})};
     };
     return {...e,puts,persisted:()=>persisted};
 }

@@ -479,7 +479,7 @@
                 if(!saved && typeof options?.confirmSaved === 'function'){
                     saved = await options.confirmSaved(response, clone(canvas)) === true;
                 }
-                return {saved, canvas, mutations, conflictRetries, response};
+                return {accepted:true, saved, canvas, mutations, conflictRetries, response};
             }
             if(status !== 409 || !response?.canvas) return {saved:false, canvas, mutations, conflictRetries, response};
             const latest = clone(response.canvas);
@@ -513,7 +513,7 @@
                         ...response, revision:latest.revision, updated_at:latest.updated_at,
                     }, clone(canvas)) === true;
                 }
-                return {saved, canvas, serverCanvas:latest, baseline, mutations, conflictRetries, response, confirmedWithoutWrite:true};
+                return {accepted:true, saved, canvas, serverCanvas:latest, baseline, mutations, conflictRetries, response, confirmedWithoutWrite:true};
             }
         }
     }

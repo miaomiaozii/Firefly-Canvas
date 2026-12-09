@@ -60,7 +60,7 @@ function fixture(){
             if(!JSON.parse(options.body).deletion_id) return response({detail:'missing deletion identity'},false);
             server=copy(before);server.revision=3;return response({canvas:server});
         }
-        return response({saved:true,items:[],revision:server.revision});
+        return response({saved:true,items:[],revision:server.revision,saved_revision:server.revision});
     };
     e.ctx.renderSmartCanvasHistory();
     const logs=()=>fromContext(evaluate(e.ctx,'canvas.history'));
@@ -100,7 +100,7 @@ test('real store responses refresh a mounted list across broadcast-before-respon
     assert.match(html(),/data-canvas-history-id="one"/);
     let stage=0;
     e.ctx.fetch=async(url)=>{
-        if(url.endsWith('/canvas')) return {ok:true,status:200,json:async()=>({saved:true,revision:data.occurrence.canvas.revision})};
+        if(url.endsWith('/canvas')) return {ok:true,status:200,json:async()=>({saved:true,revision:data.occurrence.canvas.revision, saved_revision:data.occurrence.canvas.revision})};
         const body=[data.occurrence,data.restored,data.wide,data.wide_restored,data.history_deleted][stage++];
         assert.match(url, [/original\/delete$/, /original\/restore$/, /original\/delete-project-wide$/, /original\/restore-project-wide$/, /history\/delete$/][stage-1]);
         e.ctx.applyMergedServerCanvas(body.canvas);
@@ -197,7 +197,7 @@ test('project-wide delete settles a pending copied asset before server deletion'
                 }
             }
             server.revision++;
-            return response({saved:true,revision:server.revision});
+            return response({saved:true,revision:server.revision, saved_revision:server.revision});
         }
         if(url.endsWith('/flush')){calls.push('flush');return response({saved:true,revision:server.revision});}
         assert.match(url,/original\/delete-project-wide$/);
@@ -237,7 +237,7 @@ test('pending copied asset is saved and removed using real project-store delete 
             assert.equal(body.base_revision,data.before.revision);
             const savedNode=body.mutations.find(m=>m.op==='upsert_node'&&m.node.id==='other-node').node;
             assert.deepEqual(savedNode.images.map(item=>item.asset_id),data.after_save.nodes.find(n=>n.id==='other-node').images.map(item=>item.asset_id));
-            return {ok:true,status:200,json:async()=>({saved:true,revision:data.after_save.revision})};
+            return {ok:true,status:200,json:async()=>({saved:true,revision:data.after_save.revision, saved_revision:data.after_save.revision})};
         }
         assert.match(url,/original\/delete-project-wide$/);
         calls.push('delete');

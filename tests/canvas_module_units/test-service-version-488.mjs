@@ -44,6 +44,9 @@ function setup(stored = [], denyStorage = false, realDialog = false) {
         el.remove = () => el.parentNode?.removeChild(el);
         return el;
     };
+    ctx.document.removeEventListener = (type, fn) => {
+        harness.documentListeners.set(type,(harness.documentListeners.get(type) || []).filter(listener => listener !== fn));
+    };
     const calls = [];
     const dialogs = [];
     if (!realDialog) ctx.window.ffDialog = {ask: options => new Promise(resolve => dialogs.push({options,resolve}))};
@@ -221,13 +224,13 @@ async function allowRestart(h, info=running('a')) {
     assert.doesNotMatch(h.text(),/run\.bat/,'manual fallback is reserved for unavailable in-page restart');
 }
 
-function assertPost(h, confirmed) {
+function assertPost(h, confirmed, discardToken) {
     const post = h.request(restartService);
     assert.ok(post, 'expected restart POST');
     assert.equal(post.options.method,'POST');
     assert.equal(post.options.headers['Content-Type'],'application/json');
     assert.equal(post.options.headers.Origin,undefined,'the browser supplies the same-origin POST Origin');
-    assert.deepEqual(JSON.parse(post.options.body),{confirmed});
+    assert.deepEqual(JSON.parse(post.options.body),discardToken === undefined ? {confirmed} : {confirmed,discard_token:discardToken});
 }
 
 test('#642 an idle service restarts once, and only the initiating tab reloads',async()=>{
@@ -411,4 +414,163 @@ test('#642 matching and unknown states do not preflight or show a restart action
     assert.match(h.text(),/服务版本未确认/);
     assert.equal(h.restartButton(),undefined);
     assert.ok(h.calls.every(call => call.url === appInfo));
+});
+
+const unsaved = (count,discard_token) => ({detail:{code:'UNSAVED_PROJECTS',count,discard_token}});
+const postCount = h => h.calls.filter(({url}) => url === restartService).length;
+
+async function clickRestart(h, counts=idleCounts) {
+    h.restartButton().click();
+    await h.reply(supported(counts),200,preflight);
+}
+
+function discardDialog(h) {
+    const backdrop = h.ctx.document.body.children.find(el => el.className === 'ff-dialog-backdrop');
+    assert.ok(backdrop, 'the server challenge opens a standard dialog');
+    const [card] = backdrop.children;
+    const [,message,actions] = card.children;
+    const [cancel,approve] = actions.children;
+    assert.equal(card.getAttribute('role'),'alertdialog');
+    assert.equal(h.ctx.document.activeElement,cancel);
+    assert.equal(cancel.textContent,'取消');
+    assert.match(approve.className,/ff-dialog-btn-danger/);
+    return {backdrop,message,cancel,approve};
+}
+
+test('#650 the count warning defaults to Cancel; Escape sends no discard POST',async()=>{
+    const h=setup([],false,true); await allowRestart(h);
+    await clickRestart(h);
+    assertPost(h,false);
+    await h.reply(unsaved(3,'opaque-first'),409,restartService);
+    const {backdrop,message,approve} = discardDialog(h);
+    assert.match(message.textContent,/3 个项目/);
+    assert.equal(approve.textContent,'仍然重启');
+    for (const listener of h.harness.documentListeners.get('keydown')) {
+        listener({key:'Escape',preventDefault(){},stopPropagation(){}});
+    }
+    await flush();
+    assert.ok(!h.ctx.document.body.children.includes(backdrop));
+    assert.equal(postCount(h),1);
+    assert.equal(h.reloads(),0);
+    assert.equal(h.restartButton().disabled,false);
+});
+
+test('#650 the second decision opens a fresh Cancel-focused dialog and can be canceled',async()=>{
+    const h=setup([],false,true); await allowRestart(h);
+    await clickRestart(h);
+    await h.reply(unsaved(2,'opaque-second'),409,restartService);
+    const first = discardDialog(h);
+    h.advance(400,400);
+    first.approve.click();
+    await flush();
+    const second = discardDialog(h);
+    assert.notEqual(first.backdrop,second.backdrop);
+    assert.equal(second.message.textContent,'最近修改会丢失，将使用上次已保存版本');
+    second.approve.click(); await flush();
+    assert.equal(postCount(h),1,'the first approval cannot carry over');
+    second.cancel.click(); await flush();
+    assert.equal(postCount(h),1);
+    assert.equal(h.reloads(),0);
+    assert.equal(h.restartButton().disabled,false);
+});
+
+async function approveDiscard(h, firstIndex, count, postsBefore) {
+    assert.equal(h.dialogs.length,firstIndex+1,'a fresh warning is required');
+    const first = h.dialogs[firstIndex];
+    assert.match(first.options.message,new RegExp(`${count} 个项目`));
+    assert.equal(first.options.confirmText,'仍然重启');
+    first.resolve(true); await flush();
+    assert.equal(postCount(h),postsBefore);
+    assert.equal(h.dialogs.length,firstIndex+2);
+    const second = h.dialogs[firstIndex+1];
+    assert.equal(second.options.message,'最近修改会丢失，将使用上次已保存版本');
+    second.resolve(true); await flush();
+    assert.equal(postCount(h),postsBefore+1);
+}
+
+test('#650 stale revisions require both fresh decisions and only the new token, separately from work consent',async()=>{
+    const h=setup(); await allowRestart(h);
+    await clickRestart(h,busyCounts);
+    assert.match(h.dialogs[0].options.message,/生成：2 项/);
+    h.dialogs[0].resolve(true); await flush();
+    assertPost(h,true);
+    await h.reply(unsaved(2,'opaque-old'),409,restartService);
+    await approveDiscard(h,1,2,1);
+    assertPost(h,true,'opaque-old');
+    await h.reply(unsaved(4,'opaque-new'),409,restartService);
+    await approveDiscard(h,3,4,2);
+    assertPost(h,true,'opaque-new');
+    assert.equal(h.reloads(),0);
+    assert.doesNotMatch(h.text(),/正在重启服务/);
+    await h.reply({accepted:true},202,restartService);
+    assert.match(h.text(),/正在重启服务/);
+    await h.reply({backend:{...matching.backend,instance:'b'.repeat(32)}});
+    assert.equal(h.reloads(),1);
+});
+
+test('#650 work starting during discard approval still requires work consent and does not reuse the token',async()=>{
+    const h=setup(); await allowRestart(h);
+    await clickRestart(h);
+    await h.reply(unsaved(1,'opaque-old'),409,restartService);
+    await approveDiscard(h,0,1,1);
+    assertPost(h,false,'opaque-old');
+    await h.reply({detail:{code:'RESTART_CONFIRMATION_REQUIRED',counts:busyCounts}},409,restartService);
+    assert.match(h.dialogs[2].options.message,/上传：5 项/);
+    assert.equal(postCount(h),2);
+    h.dialogs[2].resolve(true); await flush();
+    assertPost(h,true);
+});
+
+test('#650 a change of service during either discard dialog prevents the retry',async()=>{
+    for (const stage of [0,1]) {
+        const h=setup(); await allowRestart(h);
+        await clickRestart(h);
+        await h.reply(unsaved(2,'opaque-old'),409,restartService);
+        assert.equal(h.dialogs.length,1);
+        if (stage === 1) {
+            h.dialogs[0].resolve(true); await flush();
+            assert.equal(h.dialogs.length,2);
+        }
+        h.focus(); await h.reply(running('b'));
+        h.dialogs[stage].resolve(true); await flush();
+        assert.equal(h.dialogs.length,stage+1);
+        assert.equal(postCount(h),1);
+        assert.equal(h.reloads(),0);
+    }
+});
+
+test('#650 invalid challenge data never enables discard',async()=>{
+    const cases = [null,{},unsaved(undefined,'opaque'),unsaved('2','opaque'),unsaved(0,'opaque'),
+        unsaved(-1,'opaque'),unsaved(1.5,'opaque'),unsaved(Number.MAX_SAFE_INTEGER+1,'opaque'),
+        unsaved(2,undefined),unsaved(2,''),unsaved(2,'  '),unsaved(2,{token:'opaque'})];
+    for (const invalid of cases) {
+        const h=setup(); await allowRestart(h);
+        await clickRestart(h);
+        assertPost(h,false);
+        await h.reply(invalid,409,restartService);
+        assert.equal(h.dialogs.length,0);
+        assert.equal(postCount(h),1);
+        assert.match(h.text(),/未能确认重启/);
+    }
+});
+
+test('#650 a save check 503 or POST timeout is not accepted and never enables discard',async()=>{
+    for (const outcome of ['503','timeout']) {
+        const h=setup(); await allowRestart(h);
+        await clickRestart(h);
+        assertPost(h,false);
+        if (outcome === '503') {
+            await h.reply(unsaved(2,'opaque'),503,restartService);
+        } else {
+            const post = h.request(restartService);
+            post.options.signal.addEventListener('abort',()=>post.reject(new Error('controlled abort')));
+            h.advance(4000,4000); await flush();
+            assert.equal(post.options.signal.aborted,true);
+        }
+        assert.equal(h.dialogs.length,0);
+        assert.equal(postCount(h),1);
+        assert.match(h.text(),/未能确认重启/);
+        assert.doesNotMatch(h.text(),/正在重启服务|已保存/);
+        assert.equal(h.reloads(),0);
+    }
 });

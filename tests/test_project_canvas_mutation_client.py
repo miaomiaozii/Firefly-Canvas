@@ -273,7 +273,7 @@ for (const lateEdit of [false, true]) {
     const request = JSON.parse(options.body);
     sent.push(request);
     if (retry) return {ok:true, status:200,
-      json:async () => ({saved:true, revision:8, updated_at:800})};
+      json:async () => ({saved:true, revision:8, saved_revision:8, updated_at:800})};
     if (lateEdit && sent.length === 1) {
       edit({text:'late body', userTouchedAt:2345});
       clearEditTimer();

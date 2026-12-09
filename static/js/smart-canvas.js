@@ -109,8 +109,14 @@ function setupSmartTitleEdit(){
     smartTitleEdit?.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); openSmartTitleEdit(); });
     smartTitleEdit?.addEventListener('pointerdown', event => event.stopPropagation());
     smartTitleEdit?.addEventListener('mousedown', event => event.stopPropagation());
-    smartTitle?.addEventListener('click', event => { if(!event.target.closest?.('#smartTitleEdit')) openSmartTitleEdit(); });
-    smartTitle?.addEventListener('dblclick', event => { event.preventDefault(); openSmartTitleEdit(); });
+    smartTitle?.addEventListener('click', event => {
+        if(!event.target.closest?.('#smartTitleEdit, #projectSaveState')) openSmartTitleEdit();
+    });
+    smartTitle?.addEventListener('dblclick', event => {
+        if(event.target.closest?.('#projectSaveState')) return;
+        event.preventDefault();
+        openSmartTitleEdit();
+    });
 }
 let smartProjectMediaTrashRefreshVersion = 0;
 const smartShortcutModal = document.getElementById('smartShortcutModal');
@@ -7718,7 +7724,6 @@ async function loadCanvas(){
         if(canvas.format === 'firefly-canvas-v1'){
             const backLabel = document.querySelector('.smart-back span');
             if(backLabel) backLabel.textContent = tr('smart.backToProjects');
-            setProjectSaveState('saved', tr('smart.projectSaved'));
         }
         canvasUsesConnections = Object.prototype.hasOwnProperty.call(canvas || {}, 'connections');
         document.title = `${tr('common.productName')} · ${setSmartTitleText(canvas.title)}`;
@@ -7773,10 +7778,17 @@ async function loadCanvas(){
         refreshPersistedDurableSnapshot(canvasForStorage());
         // Classic canvases have no persistedCoreSnapshot. Establish their
         // untouched server anchor now, not lazily after the first local edit.
+        clearTimeout(smartCanvasPendingState.current?.disk?.timer);
         smartCanvasPendingState.current = null;
         rememberLocalEditReceipts(loadedServerCanvas);
         advanceSmartCanvasShadow(loadedServerCanvas);
         settleSmartCanvasPendingView();
+        if(canvas.format === 'firefly-canvas-v1'){
+            const state = smartCanvasPendingState();
+            requireProjectCanvasDiskRevision(state, loadedServerCanvas.revision);
+            setProjectSaveState('saving', tr('smart.projectSaving'));
+            void readProjectCanvasDiskState(state);
+        }
         applyViewport();
         render();
         frameSmartCanvasContentIfNeeded();
@@ -8171,13 +8183,42 @@ function updateProjectHistoryAvailability(serverCanvas){
 function setProjectSaveState(state, text){
     const indicator = document.getElementById('projectSaveState');
     if(!indicator) return;
+    indicator.dataset.workspaceState = state;
+    indicator.dataset.workspaceText = text;
+    renderProjectSaveState();
+}
+function renderProjectSaveState(){
+    const indicator = document.getElementById('projectSaveState');
+    if(!indicator) return;
+    const workspace = smartCanvasPendingState.current;
+    const disk = projectCanvasDiskPending(workspace) ? workspace.disk : null;
+    const failed = disk?.failed === true;
+    const state = disk ? (failed ? 'disk-failed' : 'saving') : indicator.dataset.workspaceState;
+    const text = disk ? tr(failed ? 'smart.projectNotSavedToDisk' : 'smart.projectSaving') : indicator.dataset.workspaceText || '';
     indicator.hidden = canvas?.format !== 'firefly-canvas-v1';
-    indicator.dataset.state = state;
-    indicator.textContent = text;
-    if(state !== 'partial') indicator.removeAttribute?.('title');
+    if(state) indicator.dataset.state = state;
+    const message = document.getElementById('projectSaveMessage');
+    if(message && message.textContent !== text) message.textContent = text;
+    const hint = document.getElementById('projectSaveDiskHint');
+    if(hint){
+        hint.hidden = !failed;
+        const copy = failed ? tr('smart.projectDiskSaveHint') : '';
+        if(hint.textContent !== copy) hint.textContent = copy;
+    }
+    const retry = document.getElementById('projectSaveDiskRetry');
+    if(retry){
+        retry.hidden = !failed;
+        retry.setAttribute('aria-disabled', String(Boolean(disk?.retrying)));
+        retry.setAttribute('aria-busy', String(Boolean(disk?.retrying)));
+    }
+    if(state === 'partial'){
+        const reasons = [...(workspace?.mediaFailures?.values() || [])].flat();
+        indicator.setAttribute('title', [...new Set(reasons)].join('\n'));
+    } else indicator.removeAttribute('title');
     if(smartSaveButton){
-        smartSaveButton.dataset.state = state;
-        smartSaveButton.disabled = smartSaveButton.dataset.busy === '1' || state === 'saving';
+        if(state) smartSaveButton.dataset.state = state;
+        smartSaveButton.disabled = smartSaveButton.dataset.busy === '1'
+            || (indicator.dataset.workspaceState === 'saving' && canvasSyncInFlight);
     }
 }
 function newUnsavedProjectMedia(){
@@ -8228,6 +8269,8 @@ function requestProjectMediaRetry(state){
 async function manualSaveCanvas(){
     if(!canvas || canvas.format !== 'firefly-canvas-v1' || !canvasId) return true;
     if(smartSaveButton?.dataset.busy === '1') return false;
+    const state = smartCanvasPendingState();
+    if(projectCanvasDiskPending(state) && !contentDirty && !hasDurableCanvasChanges()) return retryProjectCanvasDiskSave();
     if(smartSaveButton){
         smartSaveButton.dataset.busy = '1';
         smartSaveButton.setAttribute('aria-busy', 'true');
@@ -8235,7 +8278,8 @@ async function manualSaveCanvas(){
     }
     try {
         const saved = await saveProjectCanvasUntilSettled({retryMedia:true, allowPartial:true});
-        const failures = [...(smartCanvasPendingState().mediaFailures?.values() || [])].flat().length;
+        if(!projectCanvasSaveIsCurrent(state)) return false;
+        const failures = [...(state.mediaFailures?.values() || [])].flat().length;
         if(saved && failures) toast(tr('smart.projectPartialSaveNotice').replace('{count}', String(failures)));
         else if(saved) toast(tr('smart.projectSaved'));
         return saved === true;
@@ -8246,27 +8290,24 @@ async function manualSaveCanvas(){
         if(smartSaveButton){
             delete smartSaveButton.dataset.busy;
             smartSaveButton.removeAttribute('aria-busy');
-            smartSaveButton.disabled = document.getElementById('projectSaveState')?.dataset.state === 'saving';
+            renderProjectSaveState();
         }
     }
 }
 async function saveProjectCanvasUntilSettled({maxAttempts=4, retryMedia=false, allowPartial=false}={}){
     if(canvas?.format !== 'firefly-canvas-v1') return true;
-    const projectId = canvasId;
+    const state = smartCanvasPendingState();
     for(let attempt = 0; attempt < maxAttempts; attempt++){
         clearTimeout(debouncedSaveTimer);
         debouncedSaveTimer = null;
         while(canvasSyncInFlight) await new Promise(resolve => setTimeout(resolve, 50));
-        if(canvasId !== projectId || canvas?.versionRestoreRequiresReload) return false;
-        if(retryMedia && attempt === 0) requestProjectMediaRetry(smartCanvasPendingState());
+        if(!projectCanvasSaveIsCurrent(state)) return false;
+        if(retryMedia && attempt === 0) requestProjectMediaRetry(state);
         const saved = await saveCanvas({automatic:false, allowPartial});
-        if(canvasId !== projectId) return false;
-        if(smartCanvasPendingState().mediaFailures?.size && !contentDirty) return allowPartial && saved === true;
-        // #190：这里原先写 `if(saved !== true) return false;`，第一次失败就退出，
-        // maxAttempts 完全无效。saveCanvas 返回 false/undefined 的原因大多是可重试的
-        // （冲突、并发保存 in-flight、后台保存超时），内层 mutation 层的重试预算耗尽后
-        // 外层应该重新发一批，而不是直接告诉调用方「保存失败」。
-        // 终态（未加载 / 无 canvasId）重试几次后仍返回 false，只是慢一点，不会误报成功。
+        if(!projectCanvasSaveIsCurrent(state)) return false;
+        // The journal can be settled before the disk. Generation/undo must still wait for proof.
+        if(projectCanvasDiskPending(state)) return false;
+        if(state.mediaFailures?.size && !contentDirty) return allowPartial && saved === true;
         if(saved === true && !hasDurableCanvasChanges()) return true;
     }
     return false;
@@ -8292,10 +8333,14 @@ function smartCanvasPendingData(source){
     }
     return result;
 }
+function smartCanvasPendingKey(){
+    return `${canvasId}\n${smartProjectId()}\n${canvas?.id || ''}`;
+}
 function smartCanvasPendingState(){
-    const key = `${canvasId}\n${canvas?.project_id || canvas?.project || ''}`;
+    const key = smartCanvasPendingKey();
     let state = smartCanvasPendingState.current;
     if(!state || state.key !== key){
+        clearTimeout(state?.disk?.timer);
         const snapshot = persistedCoreSnapshot;
         const server = snapshot ? {
             ...canvas,
@@ -8303,11 +8348,89 @@ function smartCanvasPendingState(){
             connections:Object.values(snapshot.edges || {}).map(value => JSON.parse(value)),
             ...JSON.parse(snapshot.meta || '{}'),
         } : canvas;
-        state = {key, server:projectCanvasServerShadow(server), journal:createSmartCanvasPendingJournal({mergeValue:projectCanvasMutationClient().mergeCanvasValue}), observed:smartCanvasPendingData(server)};
+        state = {key, projectId:smartProjectId(), server:projectCanvasServerShadow(server), journal:createSmartCanvasPendingJournal({mergeValue:projectCanvasMutationClient().mergeCanvasValue}), observed:smartCanvasPendingData(server)};
         smartCanvasPendingState.current = state;
         smartCanvasServerShadow = state.server;
     }
     return state;
+}
+function projectCanvasSaveIsCurrent(state){
+    return Boolean(state && state === smartCanvasPendingState.current && state.key === smartCanvasPendingKey()
+        && !canvasProjectGone && !canvas?.versionRestoreRequiresReload);
+}
+function projectCanvasDiskPending(state){
+    return projectCanvasSaveIsCurrent(state) && state.disk?.savedRevision < state.disk?.requiredRevision;
+}
+function requireProjectCanvasDiskRevision(state, revision){
+    if(!Number.isSafeInteger(revision) || revision < 0) return;
+    const disk = state.disk ??= {requiredRevision:-1, savedRevision:-1, failed:false, delay:1000};
+    disk.requiredRevision = Math.max(disk.requiredRevision, revision);
+}
+function observeProjectCanvasDiskReceipt(state, receipt, {projectStatus=false, failed=false}={}){
+    if(!projectCanvasSaveIsCurrent(state) || !state.disk || !receipt) return;
+    if(receipt.project_id != null && receipt.project_id !== state.projectId) return;
+    const disk = state.disk;
+    if(projectStatus) requireProjectCanvasDiskRevision(state, receipt.revision);
+    // Only the explicit disk watermark is proof. A legacy `saved: true`, an HTTP
+    // success or an in-memory revision is not an acknowledgement of persistence.
+    if(Number.isSafeInteger(receipt.saved_revision) && receipt.saved_revision >= 0){
+        disk.savedRevision = Math.max(disk.savedRevision, receipt.saved_revision);
+    }
+    if(!projectCanvasDiskPending(state)) disk.failed = false;
+    else if((failed || receipt.save_state === 'failed') && receipt.revision >= disk.requiredRevision) disk.failed = true;
+}
+function scheduleProjectCanvasDiskPoll(state){
+    if(!projectCanvasDiskPending(state)) return;
+    const disk = state.disk;
+    if(disk.timer != null || disk.polling) return;
+    disk.timer = setTimeout(() => {
+        disk.timer = null;
+        void readProjectCanvasDiskState(state);
+    }, disk.delay);
+    disk.delay = Math.min(30000, disk.delay * 2);
+}
+function settleProjectCanvasDiskState(state, wasPending){
+    if(!projectCanvasSaveIsCurrent(state)) return false;
+    if(projectCanvasDiskPending(state)){
+        scheduleProjectCanvasDiskPoll(state);
+        renderProjectSaveState();
+        return false;
+    }
+    clearTimeout(state.disk.timer);
+    state.disk.timer = null;
+    if(wasPending && !contentDirty && !canvasSyncInFlight && !state.conflicts?.length){
+        if(state.mediaFailures?.size) showProjectMediaSaveState();
+        else if(!state.journal.hasPending()) markAutosaveSaved();
+    }
+    renderProjectSaveState();
+    return true;
+}
+async function readProjectCanvasDiskState(state, {retry=false}={}){
+    if(!projectCanvasDiskPending(state)) return false;
+    const disk = state.disk;
+    const busy = retry ? 'retrying' : 'polling';
+    if(disk[busy]) return false;
+    disk[busy] = true;
+    const requestedRevision = disk.requiredRevision;
+    renderProjectSaveState();
+    let wasPending = false;
+    try {
+        const response = await fetch(`/api/project-library/${encodeURIComponent(state.projectId)}/${retry ? 'flush' : 'save-status'}`,
+            retry ? {method:'POST'} : {method:'GET', cache:'no-store'});
+        const payload = response.ok || (retry && response.status === 503) ? await response.json() : null;
+        wasPending = projectCanvasDiskPending(state);
+        const failed = retry && response.status === 503;
+        const receipt = failed ? {revision:requestedRevision, ...payload?.detail} : payload;
+        observeProjectCanvasDiskReceipt(state, receipt, {projectStatus:true, failed});
+    } catch(_error){
+        // A transport error cannot disprove a prior watermark or clear a warning.
+    } finally {
+        disk[busy] = false;
+    }
+    return settleProjectCanvasDiskState(state, wasPending);
+}
+async function retryProjectCanvasDiskSave(){
+    return readProjectCanvasDiskState(smartCanvasPendingState(), {retry:true});
 }
 function observeSmartCanvasPending(){
     if(!canvas) return;
@@ -8390,8 +8513,7 @@ function freezeSmartCanvasSave(storageCanvas){
 function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false){
     observeSmartCanvasPending();
     const hasLateChanges = batch.state.journal.entries().some(entry => entry.seq > batch.checkpoint.seq);
-    // No acknowledgement on ambiguous media identity. The caller retries with
-    // the same intent; even a server-accepted batch must not erase live edits.
+    // Keep unsubmitted media and edits made after the frozen batch in the journal.
     batch.state.journal.acknowledge(batch.checkpoint, deferred);
     batch.state.excelMediaDeferredSeq = excelMediaOnly ? batch.checkpoint.seq : null;
     // A newer response may already have arrived while this request was in
@@ -8526,8 +8648,7 @@ function showProjectMediaSaveState(){
     const failures = [...(state.mediaFailures?.values() || [])].flat();
     if(!failures.length) return;
     setProjectSaveState('partial', tr('smart.projectPartiallySaved').replace('{count}', String(failures.length)));
-    const reasons = [...new Set(failures)];
-    document.getElementById('projectSaveState')?.setAttribute('title', reasons.join('\n'));
+
 }
 function scheduleProjectMediaRetry(state){
     clearTimeout(state.mediaRetryTimer);
@@ -8558,7 +8679,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     // Freeze intent, server shadow and journal seq before the first await: archival can overlap edits and server updates.
     const batch = freezeSmartCanvasSave(storageCanvas);
     const {safe:projectStorageCanvas, desired, deferred, excelMediaOnly} = await projectMediaSaveProjection(storageCanvas, batch.state, batch.server);
-    if(canvas?.versionRestoreRequiresReload) return {saved:false, hasLateChanges:false};
+    if(!projectCanvasSaveIsCurrent(batch.state)) return {saved:false, hasLateChanges:false};
     const partial = deferred.changes.length > 0 || batch.state.mediaFailures.size > 0;
     const changeSet = buildCoreMutations(projectStorageCanvas, batch.baseline);
     const baselineHistory = JSON.parse(batch.baseline?.meta || '{}').history || [];
@@ -8573,7 +8694,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
         // A server response during import invalidates a no-write confirmation.
         if(Number(batch.state.server?.revision || 0) !== batch.revision) return {saved:false, hasLateChanges:true};
         const hasLateChanges = acceptSmartCanvasSave(batch, batch.server, deferred, excelMediaOnly);
-        return {saved:true, partial, hasLateChanges};
+        return {accepted:true, saved:!projectCanvasDiskPending(batch.state), partial, hasLateChanges};
     }
     setProjectSaveState('saving', tr('smart.projectSaving'));
     const mutationClient = window.FireflyProjectCanvasMutations;
@@ -8583,25 +8704,17 @@ async function saveCoreCanvasIncrementally(storageCanvas){
         baseline:batch.baseline,
         mutations:changeSet.mutations,
         maxConflictRetries:2,
-        shouldRebase: latest => !canvas.versionRestoreRequiresReload
+        shouldRebase: latest => projectCanvasSaveIsCurrent(batch.state)
             && !(latest.version_restore_revision && requireCanvasVersionReload(latest.version_restore_revision)),
-        confirmSaved:async accepted => {
-            if(canvas?.versionRestoreRequiresReload) return false;
-            const projectId = canvas.project_id || canvas.project || canvasId;
-            const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/flush`, {method:'POST'});
-            if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.canvasFlushFailed')));
-            const result = await response.json();
-            return result.saved !== false && Number(result.revision || 0) >= Number(accepted.revision || 0);
-        },
         send:async (baseRevision, mutations) => {
-            if(canvas?.versionRestoreRequiresReload) return {status:409};
+            if(!projectCanvasSaveIsCurrent(batch.state)) return {status:409};
             // Empty-canvas guard (H39 incident): declare force_empty only when the
             // canvas was authoritatively loaded and the user has (deliberately)
             // emptied it. A failed load leaves canvasLoadReady=false, so a bogus
             // empty state is rejected server-side instead of wiping the canvas.
             const localEmpty = (Array.isArray(canvasState.nodes) ? canvasState.nodes : []).length === 0;
             const forceEmpty = canvasLoadReady && localEmpty;
-            const response = await fetch(`/api/project-library/${encodeURIComponent(canvas.project_id || canvas.project || canvasId)}/canvas`, {
+            const response = await fetch(`/api/project-library/${encodeURIComponent(batch.state.projectId)}/canvas`, {
                 method:'PATCH',
                 headers:{'Content-Type':'application/json'},
                 body:JSON.stringify({mutations, client_id:smartClientId, base_revision:baseRevision, force_empty:forceEmpty}),
@@ -8630,7 +8743,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
             return {status:response.status, ...(await response.json())};
         },
     });
-    if(canvas?.versionRestoreRequiresReload) return {saved:false, hasLateChanges:false};
+    if(!projectCanvasSaveIsCurrent(batch.state)) return {saved:false, hasLateChanges:false};
     if(flushResult.response?.projectGone){
         // #377：一次 404 就够。后续自动保存全部停掉，只弹一次提示。
         markCanvasProjectGone();
@@ -8639,10 +8752,9 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     // #62 C-4 / #392: recover only confirmed dangling media. A rejected
     // mutation is not an acknowledgement of unrelated body/ownership edits.
     if(flushResult.response?.invalidMutation){
-        const projectId = canvas.project_id || canvas.project || canvasId;
-        const current = () => smartCanvasPendingState() === batch.state && !canvasProjectGone && !canvas?.versionRestoreRequiresReload;
+        const projectId = batch.state.projectId;
+        const current = () => projectCanvasSaveIsCurrent(batch.state);
         try {
-            // Project open is the read route. /canvas accepts mutations only.
             const res = await fetch(`/api/project-library/${encodeURIComponent(projectId)}`);
             const serverCanvas = res.ok ? (await res.json()).canvas : null;
             if(!current()) return {saved:false, hasLateChanges:false};
@@ -8674,10 +8786,7 @@ async function saveCoreCanvasIncrementally(storageCanvas){
         toast(flushResult.response?.invalidMutationMessage || tr('smart.toastSaveFail'));
         return {saved:false, hasLateChanges:false};
     }
-    if(!flushResult.saved){
-        if(flushResult.response?.status >= 200 && flushResult.response?.status < 300){
-            throw new Error(tr('smart.backgroundSaveTimeout'));
-        }
+    if(!flushResult.accepted){
         if(flushResult.conflictLimitReached && flushResult.serverCanvas){
             // No checkpoint ack on exhausted 409: every local intent remains.
             applyMergedServerCanvas(flushResult.serverCanvas);
@@ -8692,13 +8801,17 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     observeSmartCanvasPending();
     reconcileSmartCanvasSaveMedia(batch, storageCanvas, desired);
     const hasLateChanges = acceptSmartCanvasSave(batch, flushResult.canvas, deferred, excelMediaOnly);
-    return {saved:true, partial, hasLateChanges};
+    // A matching CAS snapshot can also prove workspace acceptance, but not disk durability.
+    requireProjectCanvasDiskRevision(batch.state, flushResult.canvas.revision);
+    if(!flushResult.confirmedWithoutWrite) observeProjectCanvasDiskReceipt(batch.state, flushResult.response);
+    scheduleProjectCanvasDiskPoll(batch.state);
+    return {accepted:true, saved:!projectCanvasDiskPending(batch.state), partial, hasLateChanges};
 }
 async function saveCanvas({automatic=false, allowPartial=false}={}){
     if(!canvasId || !canvas) return;
     if(canvas?.versionRestoreRequiresReload) return false;
     if(canvasProjectGone) return false;  // #377：已经知道项目没了，一次 PATCH 都不再发
-    if(automatic && !contentDirty) return true;
+    if(automatic && !contentDirty) return !projectCanvasDiskPending(smartCanvasPendingState.current);
     if(canvasSyncInFlight){
         markContentDirty();
         return;
@@ -8723,37 +8836,40 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
     }
     const storageCanvas = canvasForStorage();
     if(canvas.format === 'firefly-canvas-v1'){
+        const state = smartCanvasPendingState();
         canvasSyncInFlight = true;
         let result = {saved:false, hasLateChanges:false};
         try {
             result = await saveCoreCanvasIncrementally(storageCanvas);
-            if(result?.saved && result.partial){
+            if(!projectCanvasSaveIsCurrent(state)) return false;
+            if(result.accepted){
+                result.saved = !projectCanvasDiskPending(state);
                 contentDirty = false;
                 clearTimeout(debouncedSaveTimer);
                 debouncedSaveTimer = null;
-                if(result.hasLateChanges) markContentDirty();
-                showProjectMediaSaveState();
-            } else {
-                const hasLateDurableChanges = result?.saved && hasDurableCanvasChanges();
-                if(result?.saved && !result.hasLateChanges && !hasLateDurableChanges) markAutosaveSaved();
-                else if(!result?.saved || hasLateDurableChanges) markContentDirty();
-            }
+                if(result.hasLateChanges || (!result.partial && hasDurableCanvasChanges())) markContentDirty();
+                else if(result.partial) showProjectMediaSaveState();
+                else if(result.saved) markAutosaveSaved();
+                else setProjectSaveState('saving', tr('smart.projectSaving'));
+            } else markContentDirty();
         } catch(e) {
-            if(canvas?.versionRestoreRequiresReload) return false;
+            if(!projectCanvasSaveIsCurrent(state)) return false;
+            markContentDirty();
             setProjectSaveState('error', tr('smart.projectSaveFailed'));
             toast(smartCanvasSaveConflictMessage(e) || tr('smart.toastSaveFail'));
-            markContentDirty();
         } finally {
             canvasSyncInFlight = false;
-            scheduleProjectMediaRetry(smartCanvasPendingState());
-            // 保存期间到达的 canvas_updated 广播被 in-flight 跳过且确实比本地新时，
-            // 补偿一次远程合并，避免对方在保存窗口内的更新丢失（配合 meta poll 兜底）。
-            if(!canvas?.versionRestoreRequiresReload && pendingRemoteUpdatedAt && pendingRemoteUpdatedAt > Number(canvas?.updated_at || 0)){
-                pendingRemoteUpdatedAt = 0;
-                mergeReloadCanvasNow();
+            if(projectCanvasSaveIsCurrent(state)){
+                renderProjectSaveState();
+                scheduleProjectMediaRetry(state);
+                // Recover broadcasts skipped in flight without touching another project's view.
+                if(pendingRemoteUpdatedAt && pendingRemoteUpdatedAt > Number(canvas?.updated_at || 0)){
+                    pendingRemoteUpdatedAt = 0;
+                    mergeReloadCanvasNow();
+                }
             }
         }
-        return result?.saved === true && (allowPartial || !result.partial);
+        return result.saved === true && (allowPartial || !result.partial);
     }
     const batch = freezeSmartCanvasSave(storageCanvas);
     canvasSyncInFlight = true;
@@ -15851,16 +15967,17 @@ async function flushProjectCanvasBeforeGeneration(){
     if(canvas?.format !== 'firefly-canvas-v1') return true;
     // A user action can arrive while the request is in flight. Retry a small
     // number of times so those late durable mutations are not left behind.
+    const state = smartCanvasPendingState();
     const saved = await saveProjectCanvasUntilSettled();
-    if(saved !== true && !smartCanvasPendingState().mediaFailures?.size) setProjectSaveState('error', tr('smart.projectSaveFailed'));
+    if(!projectCanvasSaveIsCurrent(state)) return false;
+    if(saved !== true && !state.mediaFailures?.size && !projectCanvasDiskPending(state)) setProjectSaveState('error', tr('smart.projectSaveFailed'));
     return saved;
 }
 function flushImportantProjectMutation(){
     if(canvas?.format !== 'firefly-canvas-v1') return;
-    void flushProjectCanvasBeforeGeneration().then(saved => {
-        if(saved !== true && !smartCanvasPendingState().mediaFailures?.size) setProjectSaveState('error', tr('smart.projectSaveFailed'));
-    }).catch(() => {
-        setProjectSaveState('error', tr('smart.projectSaveFailed'));
+    const state = smartCanvasPendingState();
+    void flushProjectCanvasBeforeGeneration().catch(() => {
+        if(projectCanvasSaveIsCurrent(state) && !projectCanvasDiskPending(state)) setProjectSaveState('error', tr('smart.projectSaveFailed'));
     });
 }
 async function acceptProjectGenerationRegistration(taskResult){
@@ -20133,8 +20250,10 @@ window.addEventListener('studio-lang-change', () => {
     const saveStateEl = document.getElementById('projectSaveState');
     if(saveStateEl && saveStateEl.dataset.state){
         const saveText = {importing: tr('smart.projectImporting'), saving: tr('smart.projectSaving'), saved: tr('smart.projectSaved'), dirty: tr('smart.projectDirty'), error: tr('smart.projectConflict')};
-        if(saveStateEl.dataset.state === 'partial') showProjectMediaSaveState();
-        else if(saveText[saveStateEl.dataset.state]) setProjectSaveState(saveStateEl.dataset.state, saveText[saveStateEl.dataset.state]);
+        const workspace = saveStateEl.dataset.workspaceState;
+        if(workspace === 'partial') showProjectMediaSaveState();
+        else if(saveText[workspace]) setProjectSaveState(workspace, saveText[workspace]);
+        else renderProjectSaveState();
     }
     renderDynamicParams();
     renderInputThumbsRow(selectedNode());
@@ -20182,6 +20301,9 @@ smartRedoButton?.addEventListener('click', () => { void performRedo(); });
 smartSaveButton?.addEventListener('click', event => {
     event.preventDefault();
     void manualSaveCanvas();
+});
+document.getElementById('projectSaveDiskRetry')?.addEventListener('click', () => {
+    void retryProjectCanvasDiskSave();
 });
 setupSmartHistoryDrawer();
 window.FireflyChatCapture?.connect({

@@ -1,4 +1,5 @@
 import copy
+import errno
 import json
 import io
 import hashlib
@@ -2877,6 +2878,66 @@ class BackgroundSnapshotLifecycleTests(unittest.TestCase):
             {"op": "upsert_node", "node": {"id": node_id, "x": x, "y": 10}},
         ], base_revision=revision)
 
+    def test_enospc_retains_the_latest_edit_and_only_confirms_a_durable_revision(self):
+        self.store.snapshot_delay = 0
+        primary = (self.root / self.project_id / "canvas.json").resolve()
+        before = primary.read_bytes()
+        replace = os.replace
+
+        def full_disk(source, target):
+            if Path(target).resolve() == primary:
+                raise OSError(errno.ENOSPC, "private synthetic disk full")
+            return replace(source, target)
+
+        first = self.mutate("kept", 1)["revision"]
+        pending = self.store.save_status(self.project_id)
+        self.assertEqual((pending.get("save_state"), pending["revision"], pending["saved"]), ("saving", first, False))
+        with patch("firefly_projects.os.replace", side_effect=full_disk):
+            with self.assertRaisesRegex(OSError, "private synthetic disk full"):
+                self.store.flush(self.project_id)
+            failed = self.store.save_status(self.project_id)
+            self.assertEqual((failed.get("save_state"), failed["saved_revision"], failed["saved"]), ("failed", 0, False))
+            self.assertEqual(primary.read_bytes(), before)
+            second = self.mutate("kept", 9)["revision"]
+            current = self.store.save_status(self.project_id)
+            self.assertEqual((current.get("save_state"), current["revision"], current["saved"]), ("failed", second, False))
+        self.assertEqual(self.store.flush(self.project_id)["revision"], second)
+        saved = self.store.save_status(self.project_id)
+        self.assertEqual((saved.get("save_state"), saved["saved_revision"], saved["saved"]), ("saved", second, True))
+        cold = json.loads(primary.read_text(encoding="utf-8"))
+        self.assertEqual(cold["nodes"], [{"id": "kept", "x": 9, "y": 10}])
+        self.assertEqual(cold["revision"], first + 1)
+
+    def test_snapshot_recovers_from_locked_backup_without_another_edit(self):
+        primary = (self.root / self.project_id / "canvas.json").resolve()
+        for revision in range(3):
+            self.mutate("starter", revision)
+            self.store.flush(self.project_id)
+        oldest_backup = primary.with_name("canvas.json.bak-3")
+        self.assertTrue(oldest_backup.is_file())
+        before = primary.read_bytes()
+        ready, restored = threading.Event(), threading.Event()
+        replace = os.replace
+
+        def deny_backup(source, target):
+            if Path(target).resolve() == oldest_backup and not restored.is_set():
+                ready.set()
+                raise PermissionError(errno.EACCES, "private backup unavailable")
+            return replace(source, target)
+
+        self.store.snapshot_delay = 0.02
+        # The red path used to terminate a Timer with an uncaught exception.
+        with patch("firefly_projects.os.replace", side_effect=deny_backup), patch.object(threading, "excepthook"):
+            accepted = self.mutate("kept", 9)["revision"]
+            self.assertTrue(ready.wait(2.0), "no attempt to rotate the locked backup")
+            self.assertFalse(self.store.save_status(self.project_id)["saved"])
+            self.assertEqual(primary.read_bytes(), before)
+            restored.set()
+            self.assertTrue(self.store.wait_for_snapshot(self.project_id, timeout=3.0))
+            self.assertEqual(self.store.save_status(self.project_id)["saved_revision"], accepted)
+            cold = json.loads(primary.read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in cold["nodes"]], ["starter", "kept"])
+
     def test_retired_callback_cannot_persist_or_cancel_its_successor(self):
         persisted = []
         self.store.add_persisted_canvas_listener(lambda project_id, canvas: persisted.append(canvas))
@@ -2973,7 +3034,7 @@ class BackgroundSnapshotLifecycleTests(unittest.TestCase):
         self.assertEqual(receipt_counts, [0], "编程错误必须在 flush 或 join 之前拒绝")
         self.assertEqual(len(persisted), 1)
 
-    def test_close_preserves_the_original_error_and_stops_at_the_first_failed_project(self):
+    def test_close_preserves_the_original_error_but_saves_the_other_project(self):
         other_id = self.store.create_project("后续项目")["id"]
         original = OSError("同步保存的原异常")
         real_replace = os.replace
@@ -3017,12 +3078,22 @@ class BackgroundSnapshotLifecycleTests(unittest.TestCase):
                 self.assertIs(failures[0], original)
                 self.assertTrue(all(not timer.is_alive() for timer in self.timers))
             later = json.loads((self.root / other_id / "canvas.json").read_text(encoding="utf-8"))
-            self.assertEqual(later["nodes"], [], "main 的 close 在首个同步保存异常处停止，不继续 flush 后续项目")
-            self.assertFalse(self.store.wait_for_snapshot(other_id, timeout=0.0))
+            self.assertEqual(later["nodes"], [{"id": "later", "x": 7, "y": 10}])
+            self.assertFalse(self.store.save_status(self.project_id)["saved"])
+            self.assertTrue(self.store.wait_for_snapshot(other_id, timeout=0.0))
             self.store.close()
             later = json.loads((self.root / other_id / "canvas.json").read_text(encoding="utf-8"))
             self.assertEqual(later["nodes"], [{"id": "later", "x": 7, "y": 10}])
             self.store.flush(self.project_id)
+
+    def test_close_retries_dirty_revisions_without_a_pending_timer(self):
+        self.store.snapshot_delay = 0
+        accepted = self.mutate("kept-at-close", 9)["revision"]
+        primary = self.root / self.project_id / "canvas.json"
+        self.assertFalse(self.store.save_status(self.project_id)["saved"])
+        self.store.close()
+        cold = json.loads(primary.read_text(encoding="utf-8"))
+        self.assertEqual((cold["revision"], cold["nodes"][0]["id"]), (accepted, "kept-at-close"))
 
     def test_wait_for_snapshot_shares_one_deadline_across_retired_and_current_workers(self):
         timeouts = []

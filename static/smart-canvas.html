@@ -252,8 +252,11 @@
             <span class="smart-brand" data-i18n="common.productName">萤火画布</span>
             <span id="smartTitleText" class="smart-title-text">核心画布</span>
             <button id="smartTitleEdit" class="smart-title-edit" type="button" title="重命名画布项目" aria-label="重命名画布项目"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>
-            <!-- #89 返工：保存状态收进标题 flex 行（此前绝对定位到屏幕最右，宽屏时看不见） -->
-            <div id="projectSaveState" class="project-save-state" hidden aria-live="polite"></div>
+            <div id="projectSaveState" class="project-save-state" hidden>
+                <span id="projectSaveMessage" role="status"></span>
+                <span id="projectSaveDiskHint" hidden></span>
+                <button id="projectSaveDiskRetry" class="project-save-retry" type="button" aria-describedby="projectSaveDiskHint" data-i18n="smart.projectDiskSaveRetry" hidden>重试保存</button>
+            </div>
         </div>
         <section id="canvasEmptyState" class="canvas-empty-state" aria-labelledby="canvasEmptyTitle" hidden>
             <div class="canvas-empty-card">

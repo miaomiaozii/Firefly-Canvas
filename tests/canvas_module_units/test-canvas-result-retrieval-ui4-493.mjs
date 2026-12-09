@@ -16,7 +16,13 @@ async function classic(groupChange={}){
     ctx.ResizeObserver=class{observe(){} disconnect(){}};ctx.MutationObserver=class{observe(){} disconnect(){}};
     ctx.Image=class{};ctx.CSS={escape:x=>x,supports:()=>false};ctx.BroadcastChannel=class{};
     const calls=[],canvas=structuredClone(fixture),state={group:{...structuredClone(fixture.history[0].download),...groupChange}};
-    ctx.fetch=async(url,options={})=>{calls.push({url,options});assert.ok(!options.method,'read-only lifecycle');return {ok:true,json:async()=>url===`/api/canvases/${fixture.id}`?{canvas}:url.includes('image-result-downloads')?{groups:state.group?[state.group]:[]}:{groups:[],snapshots:[],annotations:[]}};};
+    ctx.fetch=async(url,options={})=>{
+        calls.push({url,options});
+        assert.equal(options.method || 'GET', 'GET', 'read-only lifecycle');
+        if(url.endsWith('/save-status')) return {ok:true,json:async()=>({project_id:canvas.project_id,
+            revision:canvas.revision,saved_revision:canvas.revision,saved:true,save_state:'saved'})};
+        return {ok:true,json:async()=>url===`/api/canvases/${fixture.id}`?{canvas}:url.includes('image-result-downloads')?{groups:state.group?[state.group]:[]}:{groups:[],snapshots:[],annotations:[]}};
+    };
     loadModules(ctx,HTML_SCRIPT_ORDER);
     // Use production durable projection, then the actual classic loadCanvas hydration pipeline.
     const durable=ctx.FireflyProjectCanvasMutations.durableSnapshotFromCanvas(canvas);
@@ -37,7 +43,7 @@ test('real classic load and canonical media hydration retain two durable outputs
     for(const image of node.images){assert.equal(body.split(`data-output-id="${image.output_id}"`).length-1,1);assert.ok(image.url.includes(image.asset_id));}
     assert.equal((body.match(/width:192px;height:144px/g)||[]).length,4);
     assert.equal(api.slots(api.nodeGroup(node),node.images).length,4);
-    assert.equal(JSON.stringify(node),before);assert.ok(calls.every(x=>!x.options.method));
+    assert.equal(JSON.stringify(node),before);assert.ok(calls.every(x=>(x.options.method || 'GET') === 'GET'));
 });
 test('canonical ownership rejects missing or foreign history/task/node/project without ephemeral tasks',async()=>{
     const {ctx,node,api,state}=await classic();assert.ok(api.nodeGroup(node));

@@ -133,9 +133,8 @@ def test_tray_only_replaces_owned_child_after_actual_clean_exit(tmp_path):
         $tokens = $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TEST_SCRIPT, [ref]$tokens, [ref]$errors)
         if ($errors) { throw ($errors | Out-String) }
-        $include = @('Clear-FireflyReadyFile', 'Stop-FireflyDesktopTree', 'Request-FireflyTransition', 'Update-FireflyDesktop')
         foreach ($fn in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-            if ($fn.Name -in $include) { . ([scriptblock]::Create($fn.Extent.Text)) }
+            . ([scriptblock]::Create($fn.Extent.Text))
         }
         function Start-FireflyDesktopService {
             $script:launches++
@@ -145,24 +144,37 @@ def test_tray_only_replaces_owned_child_after_actual_clean_exit(tmp_path):
         $activation = [pscustomobject]@{}
         $activation | Add-Member ScriptMethod WaitOne { return $false }
         $script:wantBrowser = $false
+        $script:timer = [pscustomobject]@{}
+        $script:timer | Add-Member ScriptMethod Stop {}
+        $script:context = [pscustomobject]@{Exits = 0}
+        $script:context | Add-Member ScriptMethod ExitThread { $this.Exits++ }
         $other = Join-Path $env:TEST_ROOT 'other.ready.restart'
+        $otherExit = Join-Path $env:TEST_ROOT 'other.ready.exit'
         [IO.File]::WriteAllText($other, 'leave alone')
-        foreach ($contents in @('', 'clean', 'already-exited', 'manual')) {
+        [IO.File]::WriteAllText($otherExit, 'leave alone')
+        foreach ($contents in @('', 'clean', 'already-exited', 'exit')) {
             $script:launches = 0
             $script:transition = ''
             $script:deadline = [DateTime]::UtcNow.AddSeconds(60)
             $script:readyPath = Join-Path $env:TEST_ROOT 'owned.ready'
             $script:restartPath = $script:readyPath + '.restart'
+            $script:exitPath = $script:readyPath + '.exit'
             $old = [pscustomobject]@{HasExited = $false; Stops = 0; Disposed = $false}
             $old | Add-Member ScriptMethod RequestStop { $this.Stops++ }
             $old | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
             $script:server = $old
-            if ($contents -eq 'manual') {
-                Request-FireflyTransition 'restart'
-                if ($null -eq $script:deadline) { throw 'manual restart lost its deadline' }
-                $script:deadline = [DateTime]::UtcNow.AddSeconds(-1)
+            if ($contents -eq 'exit') {
+                [IO.File]::WriteAllText($script:exitPath, '')
                 Update-FireflyDesktop
-                if (-not $old.Disposed -or $script:launches -ne 1) { throw 'manual restart did not replace after deadline' }
+                Update-FireflyDesktop
+                if ($old.Stops -ne 1 -or $old.Disposed -or $script:transition -ne 'exit' -or
+                        $null -ne $script:deadline -or $script:context.Exits) {
+                    throw 'Exit marker must signal exactly one graceful stop with no force deadline'
+                }
+                $old.HasExited = $true
+                Update-FireflyDesktop
+                if (-not $old.Disposed -or $script:launches -or $script:context.Exits -ne 1 -or
+                        (Test-Path $script:exitPath)) { throw 'Expected to exit only after owned child exits' }
                 continue
             }
             if ($contents -eq 'already-exited') {
@@ -194,7 +206,9 @@ def test_tray_only_replaces_owned_child_after_actual_clean_exit(tmp_path):
                 Stop-FireflyDesktopTree
             }
         }
-        if ([IO.File]::ReadAllText($other) -cne 'leave alone') { throw 'touched an unrelated marker' }
+        if ([IO.File]::ReadAllText($other) -cne 'leave alone' -or [IO.File]::ReadAllText($otherExit) -cne 'leave alone') {
+            throw 'touched an unrelated marker'
+        }
     """), encoding="utf-8-sig")
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     result = subprocess.run(

@@ -57,6 +57,9 @@ function fixture(initial = seed()) {
         if(url === '/api/canvases/unit-469' && method === 'GET') {
             return {ok:true, status:200, json:async () => ({canvas:copy(server)})};
         }
+        if(url === '/api/project-library/unit-469/save-status' && method === 'GET') {
+            return {ok:true, status:200, json:async () => ({project_id:'unit-469', revision:server.revision, saved_revision:server.revision, saved:true, save_state:'saved'})};
+        }
         if(url === '/api/project-library/unit-469/canvas' && method === 'PATCH') {
             assert.equal(body.base_revision, server.revision);
             for(const mutation of body.mutations) {
@@ -66,7 +69,7 @@ function fixture(initial = seed()) {
                 server.nodes[index] = copy(mutation.node);
             }
             server.revision++;
-            return {ok:true, status:200, json:async () => ({saved:true, canvas:copy(server), revision:server.revision})};
+            return {ok:true, status:200, json:async () => ({saved:true, canvas:copy(server), revision:server.revision, saved_revision:server.revision})};
         }
         assert.fail(`unexpected unit I/O: ${method} ${url}`);
     };
@@ -114,7 +117,9 @@ test('real loadCanvas preserves completed independent cards and prompt edges aft
     const reloaded = fixture(before);
     await reloaded.load();
     assertIndependent(reloaded.snapshot(), before);
-    assert.deepEqual(reloaded.requests.map(({method, url}) => [method, url]), [['GET', '/api/canvases/unit-469']]);
+    assert.deepEqual(reloaded.requests.map(({method, url}) => [method, url]), [
+        ['GET', '/api/canvases/unit-469'], ['GET', '/api/project-library/unit-469/save-status'],
+    ]);
 });
 
 test('incremental save and fresh reopen preserve layout cards, images, geometry and prompt edges', async () => {
@@ -154,7 +159,7 @@ test('opening and unrelated save preserve chat, reference and ordinary legacy fr
         }
         const e = fixture(original);
         await e.load();
-        assert.deepEqual(e.requests.map(({method}) => method), ['GET']);
+        assert.deepEqual(e.requests.map(({method}) => method), ['GET', 'GET']);
         assert.equal(e.server().revision, original.revision);
         const before = e.snapshot();
         e.node('details-prompt-0').text += ' edited';

@@ -1,16 +1,22 @@
 """Local restart handshake. Launcher capabilities exist only on owned server processes."""
+import asyncio
 import ipaddress
 import logging
 import os
 import re
+import secrets
+import time
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from starlette.responses import JSONResponse
 
 from app import core
 
 router = APIRouter(prefix='/api/service/restart')
 logger = logging.getLogger(__name__)
+_SAVE_CHECK_TIMEOUT = 2.5
 _LOOPBACK_HOST = re.compile(r'(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?')
 _JSON_UPLOAD_PATHS = frozenset({
     '/api/ai/upload-base64', '/api/ai/import-local-image', '/api/cloud-video/upload',
@@ -18,9 +24,17 @@ _JSON_UPLOAD_PATHS = frozenset({
 })
 
 
-class RestartRequest(BaseModel):
+class LossConsent(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    discard_token: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class RestartRequest(LossConsent):
     confirmed: StrictBool = False
+
+
+class DesktopTransitionRequest(LossConsent):
+    action: Literal['exit', 'restart']
 
 
 def require_local(request: Request, *, write: bool = False):
@@ -75,6 +89,26 @@ class ServiceUploadActivity:
             active.remove(token)
 
 
+class ServiceStopAdmission:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope['type'] != 'http' or scope['method'] in {'GET', 'HEAD', 'OPTIONS'}
+                or scope['path'].rstrip('/') in {'/api/service/restart', '/api/service/restart/desktop'}):
+            await self.app(scope, receive, send)
+            return
+        state = scope['app'].state
+        if state.service_save_check_active or state.service_restart_pending:
+            await JSONResponse({'detail': {'code': 'SHUTDOWN_WRITE_NOT_ACCEPTED'}}, status_code=503)(scope, receive, send)
+            return
+        state.service_writes += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            state.service_writes -= 1
+
+
 async def active_counts(request: Request):
     from app.services.agent_host import agent_host_manager
     from app.services.result_downloads import active_retrieval_count
@@ -100,25 +134,116 @@ async def restart_preflight(request: Request, response: Response):
     return {'supported': _restart_launcher(request) is not None, 'counts': await active_counts(request)}
 
 
+def _require_loss_consent(state, store, action, dirty, consent):
+    if not dirty or consent == (store, action, dirty):
+        return
+    challenges = state.service_save_challenges
+    for token, (expiry, *_scope) in tuple(challenges.items()):
+        if expiry <= time.monotonic():
+            del challenges[token]
+    if len(challenges) >= 16:
+        del challenges[next(iter(challenges))]
+    token = secrets.token_urlsafe(24)
+    challenges[token] = (time.monotonic() + 600, store, action, dirty)
+    raise HTTPException(409, {'code': 'UNSAVED_PROJECTS', 'count': len(dirty), 'discard_token': token})
+
+
+async def _request_service_stop(request, *, action, launch, discard_token, check_work):
+    state = request.app.state
+    if state.service_restart_pending:
+        raise HTTPException(409, {'code': 'RESTART_IN_PROGRESS'})
+    if state.service_save_check_active:
+        raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+    state.service_save_check_active = True
+    try:
+        # 用户 2026-12-09 裁定：默认不离开；放弃只授权当前动作和这一批未落盘修订。
+        deadline = time.monotonic() + _SAVE_CHECK_TIMEOUT
+        while state.service_writes:
+            if time.monotonic() >= deadline:
+                raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+            await asyncio.sleep(0.02)
+        if check_work:
+            try:
+                counts = await asyncio.wait_for(check_work(), timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'}) from None
+            if counts:
+                raise HTTPException(409, {'code': 'RESTART_CONFIRMATION_REQUIRED', 'counts': counts})
+        challenge = state.service_save_challenges.pop(discard_token, None) if discard_token else None
+        consent = challenge[1:] if challenge and challenge[0] > time.monotonic() else None
+        lock = core.PROJECT_LIBRARY_SWITCH_LOCK
+        if not lock.acquire(blocking=False):
+            raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+        try:
+            store = state.restart_project_store()
+        finally:
+            lock.release()
+        if store is None:
+            raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+        try:
+            # A blocked native write may outlive the deadline; this worker cannot signal the launcher.
+            dirty = await asyncio.wait_for(asyncio.to_thread(store.save_before_shutdown, deadline),
+                                           timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'}) from None
+        _require_loss_consent(state, store, action, dirty, consent)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+        try:
+            if store is not state.restart_project_store():
+                raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+            reservation = store.reserve_shutdown(dirty)
+            if reservation is None:
+                raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+            reserved, current = reservation
+            if not reserved:
+                _require_loss_consent(state, store, action, current, None)
+                # A concurrent flush may have made the decision lossless; never reuse stale consent.
+                reservation = store.reserve_shutdown({})
+                if reservation is None or not reservation[0]:
+                    raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+                dirty = {}
+            state.service_restart_pending = True
+            try:
+                launch()
+            except (OSError, RuntimeError):
+                state.service_restart_pending = False
+                store.release_shutdown()
+                logger.exception('Could not request service %s', action)
+                raise HTTPException(503, {'code': 'RESTART_UNAVAILABLE'}) from None
+        finally:
+            lock.release()
+    finally:
+        state.service_save_check_active = False
+    logger.info('Local service %s requested; acknowledged unsaved projects=%d', action, len(dirty))
+    return {'accepted': True}
+
+
 @router.post('', status_code=202)
 async def restart_service(payload: RestartRequest, request: Request):
     require_local(request, write=True)
     restart = _restart_launcher(request)
     if restart is None:
         raise HTTPException(409, {'code': 'RESTART_UNSUPPORTED'})
-    counts = await active_counts(request)
+
+    async def unconfirmed_work():
+        counts = await active_counts(request)
+        return counts if any(counts.values()) and not payload.confirmed else None
+
+    return await _request_service_stop(request, action='restart', launch=restart,
+                                       discard_token=payload.discard_token, check_work=unconfirmed_work)
+
+
+@router.post('/desktop', status_code=202)
+async def desktop_transition(payload: DesktopTransitionRequest, request: Request):
+    require_local(request, write=True)
     state = request.app.state
-    # No await between checking and claiming: only one request can signal this process.
-    if state.service_restart_pending:
-        raise HTTPException(409, {'code': 'RESTART_IN_PROGRESS'})
-    if any(counts.values()) and not payload.confirmed:
-        raise HTTPException(409, {'code': 'RESTART_CONFIRMATION_REQUIRED', 'counts': counts})
-    state.service_restart_pending = True
-    try:
-        restart()
-    except (OSError, RuntimeError):
-        state.service_restart_pending = False
-        logger.exception('Could not request service restart')
-        raise HTTPException(503, {'code': 'RESTART_UNAVAILABLE'}) from None
-    logger.info('Local service restart requested by %s; active work=%s', request.client.host, counts)
-    return {'accepted': True}
+    owner = getattr(state, 'desktop_control_token', None)
+    offered = request.headers.getlist('x-firefly-desktop-control')
+    if not owner or len(offered) != 1 or not secrets.compare_digest(owner.encode(), offered[0].encode()):
+        raise HTTPException(403, core.SAME_ORIGIN_DETAIL)
+    launch = _restart_launcher(request) if payload.action == 'restart' else getattr(state, 'exit_service', None)
+    if launch is None or os.environ.get('FIREFLY_TEST_MODE'):
+        raise HTTPException(409, {'code': 'RESTART_UNSUPPORTED'})
+    return await _request_service_stop(request, action=payload.action, launch=launch,
+                                       discard_token=payload.discard_token, check_work=None)

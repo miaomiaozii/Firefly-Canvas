@@ -6392,11 +6392,12 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
     await manager.broadcast_canvas_updated(project_id, int(result.get('updated_at') or _app_main.now_ms()), payload.client_id)
     deadline = time.monotonic() + 1.9
     status = await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
-    while not status.get('saved') and time.monotonic() < deadline:
+    while status.get('save_state') == 'saving' and time.monotonic() < deadline:
         await asyncio.sleep(0.05)
         status = await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
     result['saved'] = bool(status.get('saved'))
     result['saved_revision'] = int(status.get('saved_revision') or 0)
+    result['save_state'] = status['save_state']
     _project_agent_video_canvas(result)
     return result
 
@@ -6749,16 +6750,25 @@ async def create_project_local_edit(project_id: str, payload: ProjectLocalEditRe
 @router.post('/api/project-library/{project_id}/flush')
 async def flush_firefly_project(project_id: str):
     try:
-        return await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
+        result = await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ProjectStoreError):
+        try:
+            status = await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
+        except (OSError, ProjectStoreError):
+            status = {'project_id': project_id}
+        raise HTTPException(503, {**status, 'saved': False, 'save_state': 'failed'}) from None
+    return {**result, 'saved': True, 'saved_revision': result['revision'], 'save_state': 'saved'}
 
 @router.get('/api/project-library/{project_id}/save-status')
-async def firefly_project_save_status(project_id: str):
+async def firefly_project_save_status(project_id: str, response: Response):
     try:
-        return await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
+        status = await asyncio.to_thread(_app_main.project_store_call, 'save_status', project_id)
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    response.headers['Cache-Control'] = 'no-store'
+    return status
 
 @router.post('/api/project-library/{project_id}/history/delete')
 async def delete_project_history(project_id: str, payload: ProjectHistoryDeleteRequest):

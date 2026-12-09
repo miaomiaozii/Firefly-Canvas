@@ -17,13 +17,20 @@ class DesktopServer(uvicorn.Server):
         self._stop = threading.Event()
         self._ready = Path(os.environ["FIREFLY_DESKTOP_READY_FILE"])
         self._restart = self._ready.with_name(self._ready.name + ".restart")
+        self._exit = self._ready.with_name(self._ready.name + ".exit")
         self._restart_requested = False
 
-    def request_restart(self):
+    def _request_stop_marker(self, path):
         if not self.started or self.should_exit or self._stop.is_set():
-            raise RuntimeError("The desktop service is not ready for restart.")
+            raise RuntimeError("The desktop service is not ready to stop.")
         # Only the tray owns the stop pipe and may decide when to replace this child.
-        self._restart.touch(exist_ok=False)
+        path.touch(exist_ok=False)
+
+    def request_exit(self):
+        self._request_stop_marker(self._exit)
+
+    def request_restart(self):
+        self._request_stop_marker(self._restart)
         self._restart_requested = True
 
     def run(self, sockets=None):

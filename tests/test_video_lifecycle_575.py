@@ -399,10 +399,10 @@ def test_shutdown_pauses_accepted_video_and_drains_before_close_575(project_env,
             real_close = store.close
             at_close = []
 
-            def close():
+            def close(*, timeout):
                 assert executor_future is None or executor_future.done()
                 at_close.append((worker.done(), _durable(store, project_id, task_id)))
-                return real_close()
+                return real_close(timeout=timeout)
 
             try:
                 with monkeypatch.context() as patch:
@@ -466,9 +466,9 @@ def test_shutdown_tracks_manual_video_settlement_past_poll_phase_575(project_env
                     finally:
                         write_finished.set()
 
-                def close():
+                def close(*, timeout):
                     at_close.append((worker.done(), write_finished.is_set(), copy.deepcopy(_durable(store, project_id, task_id))))
-                    return original_close()
+                    return original_close(timeout=timeout)
 
                 with monkeypatch.context() as patch:
                     patch.setattr(store, 'close', close)

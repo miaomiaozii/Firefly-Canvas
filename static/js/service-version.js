@@ -110,7 +110,8 @@
         return counts;
     }
 
-    async function restartRequest(/** @type {boolean | undefined} */ confirmed = undefined) {
+    async function restartRequest(/** @type {boolean | undefined} */ confirmed = undefined,
+        /** @type {string | undefined} */ discardToken = undefined) {
         const controller = new AbortController();
         const timeout = window.setTimeout(() => controller.abort(), 4000);
         try {
@@ -118,7 +119,8 @@
             const response = confirmed === undefined
                 ? await fetch('/api/service/restart/preflight', options)
                 : await fetch('/api/service/restart', {...options, method: 'POST',
-                    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({confirmed})});
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({confirmed, discard_token: discardToken})});
             const {status} = response;
             const data = status === 200 || status === 202 || status === 409 ? await response.json() : null;
             return {status, data};
@@ -158,10 +160,25 @@
             confirmText: tr('serviceVersion.restartAction'), cancelText: tr('common.cancel'), danger: true});
     }
 
+    async function askToDiscard(/** @type {number} */ count, /** @type {() => boolean} */ sameService) {
+        // #650 用户 2026-12-09 裁定：每次未保存项目挑战都须独立于工作中断提示，明确同意两次。
+        const cancelText = tr('common.cancel');
+        const proceed = await page.ffDialog?.ask({
+            title: tr('serviceVersion.unsavedTitle'),
+            message: tr('serviceVersion.unsavedWarning').replace('{count}', String(count)),
+            confirmText: tr('serviceVersion.restartAnyway'), cancelText, danger: true
+        });
+        if (proceed !== true || !sameService()) return false;
+        return (await page.ffDialog?.ask({
+            title: tr('serviceVersion.discardTitle'), message: tr('serviceVersion.discardWarning'),
+            confirmText: tr('serviceVersion.discardAndRestart'), cancelText, danger: true
+        })) === true;
+    }
+
     async function requestRestart() {
         if (!canRestart()) return;
         const baseline = backendIdentity;
-        const sameService = () => available && restart && baseline === backendIdentity;
+        const sameService = () => available && restart !== null && baseline === backendIdentity;
         requestingRestart = true;
         render();
         try {
@@ -171,14 +188,29 @@
                 restartSupported = false;
                 return;
             }
-            const confirmed = workTypes.some(type => counts[type] > 0);
+            let confirmed = workTypes.some(type => counts[type] > 0);
             if (confirmed && !await askToRestart(counts)) return;
             if (!sameService()) return;
             let {status, data} = await restartRequest(confirmed);
-            if (status === 409 && data?.detail?.code === 'RESTART_CONFIRMATION_REQUIRED' && !confirmed && sameService()) {
-                // Work can start after preflight. Only a new decision based on the server's counts can authorize the retry.
-                if (!await askToRestart(readCounts(data.detail.counts)) || !sameService()) return;
-                ({status, data} = await restartRequest(true));
+            while (status === 409 && sameService()) {
+                const detail = data?.detail;
+                let discardToken;
+                if (detail?.code === 'RESTART_CONFIRMATION_REQUIRED' && !confirmed) {
+                    // Late work needs its own consent. Without a fresh discard challenge, retry the default save path.
+                    if (!await askToRestart(readCounts(detail.counts))) return;
+                    confirmed = true;
+                } else if (detail?.code === 'UNSAVED_PROJECTS') {
+                    const {count, discard_token: token} = detail;
+                    if (!Number.isSafeInteger(count) || count <= 0 || typeof token !== 'string' || !token.trim()) {
+                        throw new Error('restart_invalid_discard_challenge');
+                    }
+                    if (!await askToDiscard(count, sameService)) return;
+                    discardToken = token;
+                } else {
+                    break;
+                }
+                if (!sameService()) return;
+                ({status, data} = await restartRequest(confirmed, discardToken));
             }
             if (status === 409 && data?.detail?.code === 'RESTART_UNSUPPORTED') {
                 if (baseline === backendIdentity) restartSupported = false;

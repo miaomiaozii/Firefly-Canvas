@@ -93,7 +93,7 @@ function editor(initial=seed()){
                 if(index<0) server.nodes.push(copy(mutation.node));else server.nodes[index]=copy(mutation.node);
             }
             server.revision++;server.updated_at++;
-            return response({saved:true,canvas:server,revision:server.revision,updated_at:server.updated_at});
+            return response({saved:true,canvas:server,revision:server.revision, saved_revision:server.revision,updated_at:server.updated_at});
         }
         throw new Error(`Unexpected ${method} ${url}`);
     };

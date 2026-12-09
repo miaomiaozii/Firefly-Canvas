@@ -845,9 +845,9 @@ test('original media undo rejects a resurrected conversation intent before POST 
         if(url.endsWith('/original/restore')){posts++;return {ok:true,status:200,json:async()=>({canvas:server})};}
         if(options.method==='PATCH'){
             for(const mutation of JSON.parse(options.body).mutations)if(mutation.op==='upsert_node')server.nodes[server.nodes.findIndex(n=>n.id===mutation.node.id)]=mutation.node;
-            server.revision++;return {ok:true,status:200,json:async()=>({saved:true,canvas:server,revision:server.revision})};
+            server.revision++;return {ok:true,status:200,json:async()=>({saved:true,canvas:server,revision:server.revision, saved_revision:server.revision})};
         }
-        return {ok:true,status:200,json:async()=>({saved:true,revision:server.revision})};
+        return {ok:true,status:200,json:async()=>({saved:true,revision:server.revision, saved_revision:server.revision})};
     };
     const before={...e.node('chat'),messages:[{id:'old-server',role:'user',status:'pending',request_id:'old-request',text:'old input'}]};
     const delta=e.ctx.canvasCore.smartCanvasActionDelta({nodes:[before]},{nodes:[e.node('chat')]});
@@ -892,9 +892,9 @@ test('original restore uses the unified receiver and preserves post-request loca
                 if(mutation.op==='upsert_node')server.nodes[server.nodes.findIndex(n=>n.id===mutation.node.id)]=mutation.node;
             }
             server.revision++;
-            return {ok:true,status:200,json:async()=>({saved:true,canvas:server,revision:server.revision})};
+            return {ok:true,status:200,json:async()=>({saved:true,canvas:server,revision:server.revision, saved_revision:server.revision})};
         }
-        return {ok:true,status:200,json:async()=>({saved:true,revision:server.revision})};
+        return {ok:true,status:200,json:async()=>({saved:true,revision:server.revision, saved_revision:server.revision})};
     };
     const restoring=e.ctx.restoreSmartProjectOriginalUndo({projectOriginalDelete:{assetId:'a',deletionId:'d',projectId:'unit-392'}});
     for(let i=0;i<20&&!resolveRestore;i++)await new Promise(resolve=>setImmediate(resolve));
@@ -929,9 +929,9 @@ test('delete original scopes T to the exact output owner and restores its previo
         }
         if(options.method==='PATCH'){
             for(const mutation of JSON.parse(options.body).mutations)if(mutation.op==='upsert_node')server.nodes[server.nodes.findIndex(n=>n.id===mutation.node.id)]=mutation.node;
-            server.revision++;return response({canvas:server,saved:true,revision:server.revision});
+            server.revision++;return response({canvas:server,saved:true,revision:server.revision, saved_revision:server.revision});
         }
-        return response({saved:true,revision:server.revision});
+        return response({saved:true,revision:server.revision, saved_revision:server.revision});
     };
     await e.ctx.deleteSmartProjectOriginal('history',0);
     assert.equal(e.node('photo').userTouchedAt,1234);
@@ -1021,9 +1021,9 @@ test('canvas plus original deletion is one undo step restoring both its image an
         if(url.endsWith('/original/restore')){server.nodes[0].images=[image];server.history[0].outputs=[image];server.revision++;return response({canvas:server});}
         if(options.method==='PATCH'){
             for(const mutation of JSON.parse(options.body).mutations)if(mutation.op==='upsert_node')server.nodes[0]=mutation.node;
-            server.revision++;return response({canvas:server,saved:true,revision:server.revision});
+            server.revision++;return response({canvas:server,saved:true,revision:server.revision, saved_revision:server.revision});
         }
-        return response({saved:true,revision:server.revision});
+        return response({saved:true,revision:server.revision, saved_revision:server.revision});
     };
     const deleting=e.ctx.deleteImage('photo',0);
     e.ctx.document.body.children.find(el=>el.id==='smartImageDeleteScopeBackdrop').dispatchEvent(event({closest:()=>({dataset:{scope:'both'}})},{type:'click'}));
@@ -1118,7 +1118,7 @@ test('original deletion touches an owner whose exact output changes only through
             for(const mutation of JSON.parse(options.body).mutations)if(mutation.op==='upsert_node')server.nodes[0]=mutation.node;
             server.revision++;
         }
-        return {ok:true,status:200,json:async()=>({canvas:structuredClone(server),saved:true,revision:server.revision})};
+        return {ok:true,status:200,json:async()=>({canvas:structuredClone(server),saved:true,revision:server.revision, saved_revision:server.revision})};
     };
     await e.ctx.deleteSmartProjectOriginal('history',0);
     assert.equal(e.node().userTouchedAt,1234,JSON.stringify(e.harness.toasts));

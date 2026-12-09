@@ -5,6 +5,7 @@ from app.backend_version import PROCESS_BACKEND_ID
 import logging
 import os as _os_boot
 import sys
+from threading import Thread
 
 if _os_boot.environ.get("FIREFLY_TEST_MODE") and not _os_boot.environ.get("FIREFLY_RUNTIME_ROOT", "").strip():
     raise RuntimeError("FIREFLY_TEST_MODE 下必须设置隔离的 FIREFLY_RUNTIME_ROOT（#539）")
@@ -453,6 +454,31 @@ async def startup_event():
         logger.warning(f"Startup warning (agent idle watchdog): {e}")
 
 
+_PROJECT_CLOSE_TIMEOUT = 5.0
+
+
+async def _close_project_store_for_shutdown():
+    completion = Future()
+    timeout = _PROJECT_CLOSE_TIMEOUT
+
+    def drain():
+        if not completion.set_running_or_notify_cancel():
+            return
+        try:
+            project_store_call('close', timeout=timeout)
+        except BaseException as error:
+            completion.set_exception(error)
+        else:
+            completion.set_result(None)
+
+    # A kernel write cannot be interrupted; do not let the event loop's executor join hide a failed shutdown.
+    Thread(target=drain, daemon=True, name='project-snapshot-shutdown').start()
+    try:
+        await asyncio.wait_for(asyncio.wrap_future(completion), timeout=timeout)
+    except TimeoutError:
+        raise TimeoutError('Project snapshot close deadline elapsed; not a clean shutdown') from None
+
+
 async def shutdown_event():
     global GLOBAL_LOOP, PROJECT_MEDIA_IMPORT_EXECUTOR, PROJECT_MEDIA_IMPORT_ACCEPTING, PROJECT_MEDIA_IMPORT_SHUTTING_DOWN, PROJECT_CONVERSATION_RUNNER
     _r_api_project_library._begin_video_generation_shutdown()
@@ -517,7 +543,7 @@ async def shutdown_event():
         raise RuntimeError("Project generation workers did not drain; ProjectStore left open")
     if not local_edits_drained:
         raise RuntimeError("Local-edit workers did not drain; ProjectStore left open")
-    await asyncio.to_thread(project_store_call, "close")
+    await _close_project_store_for_shutdown()
     _r_api_project_library._end_video_generation_shutdown()
     _r_api_project_library.enable_project_local_edits()
 
@@ -1507,10 +1533,16 @@ from app.routers import api_runninghub as _r_api_runninghub
 app.include_router(_r_api_runninghub.router)
 from app.routers import api_service_restart as _r_api_service_restart
 app.state.restart_service = None
+app.state.exit_service = None
+app.state.desktop_control_token = None
 app.state.service_restart_pending = False
+app.state.service_save_check_active = False
+app.state.service_save_challenges = {}
+app.state.service_writes = 0
 app.state.service_uploads = set()
 app.state.restart_project_store = lambda: FIREFLY_PROJECT_STORE
 app.add_middleware(_r_api_service_restart.ServiceUploadActivity)
+app.add_middleware(_r_api_service_restart.ServiceStopAdmission)
 app.include_router(_r_api_service_restart.router)
 from app.routers import api_shared_folders as _r_api_shared_folders
 # A cached router can serve another composed app; resolve this application's current file at request time.
@@ -1599,6 +1631,8 @@ if __name__ == "__main__":
         desktop = runpy.run_path("tools/desktop-server.py")
         server = desktop["DesktopServer"](uvicorn.Config(app, **server_options))
         app.state.restart_service = server.request_restart
+        app.state.exit_service = server.request_exit
+        app.state.desktop_control_token = _os_boot.environ.pop("FIREFLY_DESKTOP_CONTROL_TOKEN", None)
         server.run()
     elif sys.argv[1:] == ["--restartable"] and sys.platform == "win32":
         request_restart = runpy.run_path("tools/restart-service.py")["request_detached_restart"]

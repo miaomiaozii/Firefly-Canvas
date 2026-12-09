@@ -63,6 +63,178 @@ function editor(initial=seed()){
     };
 }
 
+function diskSaveEditor(){
+    const e = editor();
+    const indicator = e.harness.element('projectSaveState');
+    const message = e.harness.element('projectSaveMessage');
+    const hint = e.harness.element('projectSaveDiskHint');
+    const button = e.harness.element('projectSaveDiskRetry', 'button');
+    return {...e, indicator, message, hint, button};
+}
+function diskReceipt(revision, savedRevision, saveState, projectId=seed().project_id){
+    return {project_id:projectId, revision, updated_at:revision*100, saved_revision:savedRevision,
+        saved:savedRevision >= revision, save_state:saveState};
+}
+function diskReply(payload, status=200){
+    return {ok:status === 200, status, json:async () => status === 503 ? {detail:payload} : payload};
+}
+function nextDiskPoll(e){
+    const timer = e.timers.find(t => !t.cancelled && !t.fired && t.id !== e.ctx.debouncedSaveTimer);
+    assert.ok(timer, 'unconfirmed writes are polled');
+    timer.fired = true;
+    timer.fn();
+    return new Promise(resolve => setImmediate(resolve));
+}
+
+test('#650: accepted failure leaves no local replay; retry flushes only and waits for an explicit disk watermark', async () => {
+    const e = diskSaveEditor();
+    const requests = [];
+    let resumes = 0;
+    e.ctx.resumeSmartPersistencePendingTasks = () => { resumes += 1; };
+    let retry = 0;
+    e.ctx.fetch = async (url, init) => {
+        requests.push([url.split('/').at(-1), init?.method]);
+        if(init?.method === 'PATCH') return diskReply(diskReceipt(5, 4, 'failed'));
+        if(init?.method === 'POST'){
+            retry += 1;
+            if(retry === 1) return diskReply(diskReceipt(5, 4, 'failed'), 503);
+            if(retry === 2) return diskReply({revision:5, saved:true});
+            return diskReply(diskReceipt(5, 5, 'saved'));
+        }
+        throw new Error(`Unexpected request: ${url}`);
+    };
+    e.edit('accepted, not on disk');
+    assert.equal(await e.call('saveCanvas'), false);
+    assert.deepEqual(requests, [['canvas', 'PATCH']]);
+    assert.equal(e.call('smartCanvasPendingState').journal.hasPending(), false);
+    assert.equal(e.ctx.contentDirty, false);
+    assert.equal(e.state().revision, 5);
+    assert.equal(e.node().text, 'accepted, not on disk');
+    assert.equal(e.message.textContent, '未保存到磁盘');
+    assert.match(e.hint.textContent, /空间.*占用.*权限/);
+    assert.equal(e.button.hidden, false);
+    assert.equal(await e.call('retryProjectCanvasDiskSave'), false);
+    assert.equal(await e.call('retryProjectCanvasDiskSave'), false);
+    assert.equal(e.message.textContent, '未保存到磁盘');
+    assert.equal(resumes, 0);
+    assert.equal(await e.call('retryProjectCanvasDiskSave'), true);
+    assert.equal(e.indicator.dataset.state, 'saved');
+    assert.equal(e.button.hidden, true);
+    assert.equal(resumes, 1);
+    assert.deepEqual(requests, [['canvas', 'PATCH'], ['flush', 'POST'], ['flush', 'POST'], ['flush', 'POST']]);
+});
+
+test('#650: saving, failed and saved use GET polling; an old reply cannot cover a newer accepted edit', async () => {
+    const e = diskSaveEditor();
+    const requests = [];
+    let get = 0;
+    let patch = 0;
+    let oldStatus;
+    let releaseFirstPatch;
+    e.ctx.fetch = async (url, init) => {
+        requests.push([url.split('/').at(-1), init?.method]);
+        if(init?.method === 'PATCH'){
+            patch += 1;
+            if(patch === 1) return new Promise(resolve => { releaseFirstPatch = () => resolve(diskReply(diskReceipt(5, 4, 'saving'))); });
+            assert.deepEqual(JSON.parse(init.body).mutations.filter(m => m.node).map(m => m.node.text), ['newer edit']);
+            assert.equal(JSON.parse(init.body).base_revision, 5);
+            return diskReply(diskReceipt(6, 4, 'failed'));
+        }
+        assert.equal(url.split('/').at(-1), 'save-status');
+        assert.equal(init?.method, 'GET');
+        get += 1;
+        if(get === 1) return new Promise(resolve => { oldStatus = resolve; });
+        if(get === 2) return diskReply(diskReceipt(6, 5, 'saving'));
+        if(get === 3) return diskReply(diskReceipt(9, 9, 'saved', 'wrong-project'));
+        return diskReply(diskReceipt(6, 6, 'saved'));
+    };
+    e.edit('first edit');
+    const first = e.call('saveCanvas');
+    await new Promise(resolve => setImmediate(resolve));
+    e.edit('newer edit');
+    releaseFirstPatch();
+    assert.equal(await first, false);
+    assert.equal(e.indicator.dataset.state, 'saving');
+    assert.equal(e.node().text, 'newer edit');
+    const pending = e.call('smartCanvasPendingState').journal.entries();
+    assert.equal(pending.length, 1);
+    await nextDiskPoll(e);
+    assert.equal(await e.call('saveCanvas'), false);
+    assert.equal(e.message.textContent, '未保存到磁盘');
+    oldStatus(diskReply(diskReceipt(5, 5, 'saved')));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(e.message.textContent, '未保存到磁盘');
+    assert.equal(e.call('smartCanvasPendingState').journal.hasPending(), false);
+    await nextDiskPoll(e);
+    assert.equal(e.message.textContent, '未保存到磁盘');
+    await nextDiskPoll(e);
+    assert.equal(e.message.textContent, '未保存到磁盘');
+    await nextDiskPoll(e);
+    assert.equal(e.indicator.dataset.state, 'saved');
+    assert.deepEqual(e.timers.filter(timer => timer.fired).map(timer => timer.ms), [1000, 2000, 4000, 8000]);
+    assert.deepEqual(requests.map(([route]) => route), ['canvas', 'save-status', 'canvas', 'save-status', 'save-status', 'save-status']);
+});
+
+test('#650: a retry reply from the previous project does not clear this project’s warning', async () => {
+    const e = diskSaveEditor();
+    let oldRetry;
+    let retryStarted = false;
+    e.ctx.fetch = async (url, init) => {
+        const id = url.split('/').at(-2);
+        if(init?.method === 'PATCH') return diskReply(diskReceipt(5, 4, 'failed', id));
+        assert.equal(init?.method, 'POST');
+        assert.equal(retryStarted, true, 'PATCH must not implicitly flush');
+        return new Promise(resolve => { oldRetry = resolve; });
+    };
+    e.edit('old project edit');
+    assert.equal(await e.call('saveCanvas'), false);
+    retryStarted = true;
+    const retry = e.call('retryProjectCanvasDiskSave');
+    const next = {...seed(), id:'next', project_id:'next'};
+    e.ctx.canvasId = 'next';
+    evaluate(e.ctx, `canvas=${JSON.stringify(next)}; canvasState.nodes=canvas.nodes;`);
+    e.ctx.persistedCoreSnapshot=e.ctx.FireflyProjectCanvasMutations.snapshotFromCanvas(next);
+    e.ctx.persistedDurableSnapshot=e.ctx.FireflyProjectCanvasMutations.durableSnapshotFromCanvas(next);
+    e.edit('new project edit');
+    assert.equal(await e.call('saveCanvas'), false);
+    oldRetry(diskReply(diskReceipt(5, 5, 'saved')));
+    assert.equal(await retry, false);
+    assert.equal(e.message.textContent, '未保存到磁盘');
+    assert.equal(e.node().text, 'new project edit');
+});
+
+test('#650: a disk retry does not submit newer local intent or release generation early', async () => {
+    const e = diskSaveEditor();
+    const methods = [];
+    const resumed = [];
+    e.ctx.resumeSmartPersistencePendingTasks = () => resumed.push('generation');
+    e.ctx.fetch = async (_url, init) => {
+        methods.push(init.method);
+        if(init.method === 'POST') return diskReply(diskReceipt(5, 5, 'saved'));
+        return methods.length === 1 ? diskReply(diskReceipt(5, 4, 'failed')) : diskReply(diskReceipt(6, 6, 'saved'));
+    };
+    e.edit('first edit');
+    assert.equal(await e.call('flushProjectCanvasBeforeGeneration'), false);
+    assert.equal(await e.call('flushProjectCanvasBeforeGeneration'), false);
+    assert.deepEqual(methods, ['PATCH'], 'the generation gate must not implicitly replay or retry a disk write');
+    assert.deepEqual(resumed, []);
+    e.edit('still local');
+    assert.equal(await e.call('retryProjectCanvasDiskSave'), true);
+    assert.deepEqual(methods, ['PATCH', 'POST']);
+    assert.equal(e.indicator.dataset.state, 'dirty');
+    assert.equal(e.call('smartCanvasPendingState').journal.hasPending(), true);
+    assert.deepEqual(resumed, []);
+    assert.equal(await e.call('flushProjectCanvasBeforeGeneration'), true);
+    assert.deepEqual(methods, ['PATCH', 'POST', 'PATCH']);
+    assert.deepEqual(resumed, ['generation']);
+});
+
+test('#650: retry is a native button and warning copy is announced', () => {
+    const html = readFileSync(path.join(JS_DIR, '..', 'smart-canvas.html'), 'utf8');
+    assert.match(html, /<button\b[^>]*\bid="projectSaveDiskRetry"[^>]*\btype="button"[^>]*>重试保存<\/button>/);
+    assert.match(html, /<[^>]*\bid="projectSaveMessage"[^>]*\brole="status"/);
+});
+
 test('#561: a restore boundary blocks stale edit replay after CAS without losing the local journal', async () => {
     const e = editor();
     e.ctx.smartSettingsForNode = () => ({});
@@ -156,7 +328,7 @@ test('#576: a peer save cannot restore an acknowledged removal of a submission m
     const writes = [];
     e.ctx.fetch = async (_url, options) => {
         writes.push(JSON.parse(options.body));
-        return {ok:true, status:200, json:async()=>({saved:true, revision:6, updated_at:600})};
+        return {ok:true, status:200, json:async()=>({saved:true, revision:6, saved_revision:6, updated_at:600})};
     };
     assert.equal(await e.call('saveCanvas'), true);
     const saved = writes.flatMap(batch => batch.mutations).find(op => op.node?.id === 'image');
@@ -302,7 +474,7 @@ test('#413 UNDO_CONFLICT leaves same-target human edits, pending save and compos
     assert.equal(e.node().text,'human 中文 edit');
     assert.equal(e.node().userTouchedAt,2345);assert.equal(e.node().promptEditedByUser,true);
     const saved=[];
-    e.ctx.fetch=async(url,options)=>{saved.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})};};
+    e.ctx.fetch=async(url,options)=>{saved.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})};};
     assert.equal(await e.call('saveCanvas'),true);
     const update=saved.flatMap(batch=>batch.mutations||[]).find(item=>item.node?.id==='prompt');
     assert.equal(update?.node.text,'human 中文 edit','conflict cannot acknowledge or discard the pending human body');
@@ -320,7 +492,7 @@ test('R1: repeated old broadcasts keep unsaved body and metadata, and body is st
     const sent=[];
     e.ctx.fetch=async (url,options)=>{
         sent.push(JSON.parse(options.body));
-        return {ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})};
+        return {ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})};
     };
     assert.equal(e.ctx.canvasId,'e2e-tabbit-a2');
     assert.equal(e.live().format,'firefly-canvas-v1');
@@ -338,7 +510,7 @@ test('R2: Agent merge advances only server shadow, never swallows local body fro
     e.ctx.pendingAgentMergeFingerprint=JSON.stringify({nodes:e.live().nodes,connections:e.live().connections});
     e.call('applyMergedServerCanvas',remote,{agentUndo:true});
     const sent=[];
-    e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:6,updated_at:600})};};
+    e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:6, saved_revision:6,updated_at:600})};};
     assert.equal(await e.call('saveCanvas'),true,JSON.stringify(e.harness.toasts));
     const update=sent.flatMap(batch=>batch.mutations||[]).find(item=>item.node?.id==='prompt');
     assert.equal(update?.node.text,'not yet saved');
@@ -523,7 +695,7 @@ test('human Agent settings adopt authority through the real receiver without swa
         sent.push({url,body:JSON.parse(options.body)});
         return {ok:true,status:200,json:async()=>url.endsWith('/model')
             ? {success:true,persisted:true,model:'new-model',canvas:remote}
-            : {saved:true,revision:6,updated_at:600}};
+            : {saved:true,revision:6, saved_revision:6,updated_at:600}};
     };
     await e.call('setAgentModel','agent-settings',initial.project_id,'new-model');
     assert.equal(e.live().nodes.find(n=>n.id==='agent-settings').model,'new-model');
@@ -549,7 +721,7 @@ test('R4: old ack keeps compensating undo, later ack clears only accepted intent
     e.ctx.fetch=async(url,options)=>{
         sent.push(JSON.parse(options.body));
         if(sent.length===1) await new Promise(resolve=>{release=resolve;});
-        return {ok:true,status:200,json:async()=>({saved:true,revision:4+sent.length,updated_at:400+100*sent.length})};
+        return {ok:true,status:200,json:async()=>({saved:true,revision:4+sent.length, saved_revision:4+sent.length,updated_at:400+100*sent.length})};
     };
     const saving=e.call('saveCanvas');
     await new Promise(resolve=>setImmediate(resolve));
@@ -576,7 +748,7 @@ test('R4: old ack keeps compensating undo, later ack clears only accepted intent
 test('R4b: stale ack clears accepted intent against the newest shadow, not the stale live overlay',async()=>{
     const e=editor();e.edit('accepted A',{userTouchedAt:4567,promptEditedByUser:true});
     let release;const sent=[];
-    e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));await new Promise(resolve=>{release=resolve;});return {ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})};};
+    e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));await new Promise(resolve=>{release=resolve;});return {ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})};};
     const saving=e.call('saveCanvas');await new Promise(resolve=>setImmediate(resolve));
     const newer=seed();newer.revision=6;newer.updated_at=600;newer.nodes[0].text='new authority B';
     e.call('applyMergedServerCanvas',newer);assert.equal(e.node().text,'accepted A');
@@ -603,16 +775,25 @@ test('R5: ambiguous duplicate assets keep pending and cannot be acknowledged by 
 test('R1b: local title replays after server metadata and remains a real save mutation',async()=>{
     const e=editor();e.live().title='local title';e.call('scheduleSave');
     e.call('applyMergedServerCanvas',seed());assert.equal(e.live().title,'local title');
-    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})};};
+    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})};};
     assert.equal(await e.call('saveCanvas'),true);
     assert.equal(sent.flatMap(batch=>batch.mutations).find(item=>item.op==='set_canvas_meta')?.title,'local title');
 });
 
-test('R4c: explicit flush saved:false retains pending and reports failure',async()=>{
-    const e=editor();e.edit('not durable');let requests=0;
-    e.ctx.fetch=async()=>{requests++;return {ok:true,status:200,json:async()=>({saved:false,revision:5,updated_at:500})};};
-    assert.equal(await e.call('saveCanvas'),false);
-    assert.equal(requests,2);assert.equal(e.call('smartCanvasPendingState').journal.hasPending(),true);
+test('R4c: a rejected PATCH is not an accepted disk failure and retains its pending intent', async () => {
+    const e = diskSaveEditor();
+    const requests = [];
+    e.edit('rejected edit');
+    e.ctx.fetch = async (url, init) => {
+        requests.push([url.split('/').at(-1), init?.method]);
+        return diskReply(diskReceipt(5, 4, 'failed'), 503);
+    };
+    assert.equal(await e.call('saveCanvas'), false);
+    assert.deepEqual(requests, [['canvas', 'PATCH']]);
+    assert.equal(e.call('smartCanvasPendingState').journal.hasPending(), true);
+    assert.equal(e.ctx.contentDirty, true);
+    assert.equal(e.state().revision, 4);
+    assert.equal(e.button.hidden, true);
 });
 
 test('R4d: media import changes reference identity without losing a later rename',async()=>{
@@ -621,7 +802,7 @@ test('R4d: media import changes reference identity without losing a later rename
     let release;const sent=[];
     e.ctx.fetch=async(url,options)=>{
         if(url.endsWith('/media/import')){await new Promise(resolve=>{release=resolve;});return {ok:true,status:200,json:async()=>({media:{asset_id:'imported',kind:'image',name:'before import'}})};}
-        sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:4+sent.length,updated_at:400+100*sent.length})};
+        sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:4+sent.length, saved_revision:4+sent.length,updated_at:400+100*sent.length})};
     };
     const saving=e.call('saveCanvas');await new Promise(resolve=>setImmediate(resolve));assert.equal(typeof release,'function');
     e.node().images[0].name='late rename';e.call('scheduleSave');
@@ -653,7 +834,7 @@ test('#550: a partial acknowledgement preserves the failed image and later edits
             await new Promise(resolve => {release = resolve;});
             return {ok:false, status:409, json:async()=>({detail:{canvas:remote}})};
         }
-        return {ok:true, status:200, json:async()=>({saved:true, revision:6, updated_at:600})};
+        return {ok:true, status:200, json:async()=>({saved:true, revision:6, saved_revision:6, updated_at:600})};
     };
     const saving = e.call('saveCanvas');
     await new Promise(resolve => setImmediate(resolve));
@@ -695,7 +876,7 @@ test('#550: Excel preflight permits only rows held by the confirmed save project
             assert.equal(options.method, 'PATCH');
             writes.push(JSON.parse(options.body).mutations);
             if(failSafeEdit) return {ok:false, status:500, json:async()=>({detail:'Unrelated PATCH failed'})};
-            return {ok:true, status:200, json:async()=>({saved:true, revision:5, updated_at:500})};
+            return {ok:true, status:200, json:async()=>({saved:true, revision:5, saved_revision:5, updated_at:500})};
         };
         const allowed = await e.call('prepareExcelImport', initial.id);
         assert.equal(writes[0].find(change => change.node?.id === 'prompt')?.node.text, 'safe prompt');
@@ -799,6 +980,7 @@ for(const statusPolling of [false,true]) test(`#550: ${statusPolling ? 'unchange
     let finish, complete = false, clock = 1000, imports = 0, reads = 0, renders = 0, saves = 0;
     const sent = [];
     const indicator = e.harness.element('projectSaveState');
+    const message = e.harness.element('projectSaveMessage');
     e.ctx.Date = class extends Date { static now(){ return clock; } };
     const nativeTimer = e.ctx.setTimeout;
     e.ctx.setTimeout = (fn, ms, ...args) => {
@@ -834,7 +1016,7 @@ for(const statusPolling of [false,true]) test(`#550: ${statusPolling ? 'unchange
             return {ok:true, status:200, json:async()=>({task:complete
                 ? {status:'completed', media:{asset_id:'imported', kind:'image'}} : {status:'running'}})};
         }
-        const receipt = () => ({saved:true, revision:initial.revision + sent.length, updated_at:400 + sent.length * 100});
+        const receipt = () => ({saved:true, revision:initial.revision + sent.length, saved_revision:initial.revision + sent.length, updated_at:400 + sent.length * 100});
         if(url.endsWith('/flush')) return {ok:true, status:200, json:async()=>receipt()};
         assert.equal(options.method, 'PATCH');
         sent.push(JSON.parse(options.body).mutations);
@@ -845,13 +1027,13 @@ for(const statusPolling of [false,true]) test(`#550: ${statusPolling ? 'unchange
     await advance(1500);
     assert.equal(await first, false);
     const idleAt = {saves,renders};
-    const warning = indicator.textContent;
+    const warning = message.textContent;
     assert.equal(indicator.dataset.state, 'partial');
     assert.match(warning, /1/);
     await advance(30000);
     assert.deepEqual({saves,renders}, idleAt, 'unchanged in-flight work cannot cause another save or render');
     assert.equal(indicator.dataset.state, 'partial');
-    assert.equal(indicator.textContent, warning);
+    assert.equal(message.textContent, warning);
     if(statusPolling) assert.ok(reads > 5, 'the original task still gets polled');
     assert.equal(imports, 1);
     assert.equal(sent.length, 0);
@@ -967,7 +1149,7 @@ test('#550: a legacy bad URL is neither erased nor rewritten while an unrelated 
             return {ok:false, status:400, json:async()=>({detail:'Unusable source'})};
         }
         sent.push(JSON.parse(options.body));
-        return {ok:true, status:200, json:async()=>({saved:true, revision:5, updated_at:500})};
+        return {ok:true, status:200, json:async()=>({saved:true, revision:5, saved_revision:5, updated_at:500})};
     };
     assert.equal(await e.call('saveCanvas'), false);
     assert.equal(await e.call('saveCanvas'), false);
@@ -990,7 +1172,7 @@ test('#375: redo of an Agent addition retains terminal result received while its
     await e.call('performRedo');
     assert.equal(e.live().nodes.find(node=>node.id==='task')?.status,'succeeded');
     assert.equal(e.live().nodes.find(node=>node.id==='task')?.result?.text,'completed output');
-    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:7,updated_at:700})};};
+    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:7, saved_revision:7,updated_at:700})};};
     assert.equal(await e.call('saveCanvas'),true);
     for(const item of sent.flatMap(batch=>batch.mutations||[]).filter(item=>item.node?.id==='task')) assert.equal(item.node.result.text,'completed output');
 });
@@ -1000,7 +1182,7 @@ test('R5b: receive preserves two existing media IDs even when they share an asse
     const e=editor(base);const remote=copy(base);remote.revision=5;remote.updated_at=500;
     e.call('applyMergedServerCanvas',remote);
     assert.deepEqual(Array.from(e.node().images,item=>item.id),['A','B']);
-    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:6,updated_at:600})};};
+    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:6, saved_revision:6,updated_at:600})};};
     assert.equal(await e.call('saveCanvas'),true,JSON.stringify(e.harness.toasts));
     for(const item of sent.flatMap(batch=>batch.mutations||[]).filter(item=>item.node?.id==='prompt')) assert.deepEqual(item.node.images.map(image=>image.id),['A','B']);
     assert.deepEqual(Array.from(e.node().images,item=>item.id),['A','B']);
@@ -1023,7 +1205,7 @@ test('history stays newest-first through receive, adopt, PATCH success/conflict/
                 requests++;
                 if(boundary==='PUT') return {ok:true,status:200,json:async()=>({canvas:remote})};
                 if(boundary==='PATCH-exhaustion'||(boundary==='PATCH-conflict'&&requests===1)) return {ok:false,status:409,json:async()=>({detail:{canvas:remote}})};
-                return {ok:true,status:200,json:async()=>({saved:true,revision:6,updated_at:600})};
+                return {ok:true,status:200,json:async()=>({saved:true,revision:6, saved_revision:6,updated_at:600})};
             };
             assert.equal(await e.call('saveCanvas'),boundary!=='PATCH-exhaustion',boundary+': '+JSON.stringify(e.harness.toasts));
         }
@@ -1061,7 +1243,7 @@ test('R3b: invalid-media recovery drops only confirmed dangling references, neve
     assert.equal(await e.call('saveCanvas'),false);
     assert.equal(e.node().text,'B');assert.equal(e.node().userTouchedAt,2345);assert.equal(e.node().promptEditedByUser,true);
     assert.deepEqual(Array.from(e.node().images,item=>item.asset_id),['live']);
-    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:6,updated_at:600})};};
+    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:6, saved_revision:6,updated_at:600})};};
     assert.equal(await e.call('saveCanvas'),true);
     const node=sent[0].mutations.find(item=>item.node?.id==='prompt').node;
     assert.equal(node.text,'B');assert.equal(node.userTouchedAt,2345);assert.deepEqual(node.images.map(item=>item.asset_id),['live']);
@@ -1071,7 +1253,7 @@ test('R1c: acknowledged in-flight media content cannot mask a newer authoritativ
     const initial=seed();Object.assign(initial.nodes[0],{type:'smart-image',images:[],generationSubmissions:[{idempotencyKey:'queued'}]});
     const e=editor(initial);e.edit('A',{userTouchedAt:1234,promptEditedByUser:true});
     let release,started;const ready=new Promise(resolve=>started=resolve),wait=new Promise(resolve=>release=resolve);
-    e.ctx.fetch=async()=>{started();await wait;return {ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})};};
+    e.ctx.fetch=async()=>{started();await wait;return {ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})};};
     const saving=e.call('saveCanvas');await ready;
     const remote=copy(initial);remote.revision=6;remote.updated_at=600;Object.assign(remote.nodes[0],{text:'B',userTouchedAt:2345,title:'remote title'});
     e.call('applyMergedServerCanvas',remote);release();assert.equal(await saving,true);
@@ -1083,7 +1265,7 @@ test('R5c: ack retires local media rename so a newer remote rename or deletion r
         const initial=seed();Object.assign(initial.nodes[0],{type:'smart-image',images:[{output_id:'out',asset_id:'asset',name:'before'}]});
         const e=editor(initial);e.node().images[0].name='A';e.edit('A');
         let release,started;const ready=new Promise(resolve=>started=resolve),wait=new Promise(resolve=>release=resolve);
-        e.ctx.fetch=async()=>{started();await wait;return {ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})};};
+        e.ctx.fetch=async()=>{started();await wait;return {ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})};};
         const saving=e.call('saveCanvas');await ready;
         const remote=copy(initial);remote.revision=6;remote.updated_at=600;remote.nodes[0].images=copy(remoteImages);
         e.call('applyMergedServerCanvas',remote);release();assert.equal(await saving,true);
@@ -1101,7 +1283,7 @@ test('R3c: confirmed empty media library removes the last dangling reference wit
         return {ok:true,status:200,json:async()=>({canvas:remote})};
     };
     assert.equal(await e.call('saveCanvas'),false);assert.equal(e.node().text,'keep body');assert.equal(e.node().images.length,0);
-    e.ctx.fetch=async()=>({ok:true,status:200,json:async()=>({saved:true,revision:5,updated_at:500})});
+    e.ctx.fetch=async()=>({ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})});
     assert.equal(await e.call('saveCanvas'),true);
 });
 
@@ -1149,7 +1331,7 @@ test('R1e: pending media creation is hydrated after receive while storage and se
     assert.equal(added.images[0].url,'/api/project-library/e2e-tabbit-a2/media/asset-copy');
     assert.equal(added.images[0].preview_url,'/api/project-library/e2e-tabbit-a2/media/asset-copy/preview');
     assert.equal(e.ctx.persistedCoreSnapshot.nodes.copied,undefined);
-    let sent;e.ctx.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,status:200,json:async()=>({saved:true,revision:6,updated_at:600})};};
+    let sent;e.ctx.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,status:200,json:async()=>({saved:true,revision:6, saved_revision:6,updated_at:600})};};
     assert.equal(await e.call('saveCanvas'),true);
     const stored=sent.mutations.find(change=>change.node?.id==='copied').node.images[0];
     assert.equal(stored.asset_id,'asset-copy');assert.equal(stored.url,undefined);assert.equal(stored.preview_url,undefined);

@@ -134,11 +134,9 @@ def test_shutdown_drains_retrieval_store_write_before_close(fixture, threaded):
             finally:
                 finished.set()
         return original_call(method, *args, **kwargs)
-    def close():
+    def close(*, timeout):
         assert finished.is_set(), 'Store.close raced a cancelled retrieval write'
-        return original_close()
-    f.monkeypatch.setattr(main, 'project_store_call', call)
-    f.monkeypatch.setattr(f.store, 'close', close)
+        return original_close(timeout=timeout)
     async def run():
         await checkpoint(f)
         async def retrieve():
@@ -160,7 +158,10 @@ def test_shutdown_drains_retrieval_store_write_before_close(fixture, threaded):
                 assert await worker == 'paused'
         assert finished.is_set() and not f.queue.active
         assert f.store.canvas(f.project)['history'][0]['id'] == f.history['id']
-    try:
-        asyncio.run(run())
-    finally:
-        release.set()
+    with f.monkeypatch.context() as patch:
+        patch.setattr(main, 'project_store_call', call)
+        patch.setattr(f.store, 'close', close)
+        try:
+            asyncio.run(run())
+        finally:
+            release.set()

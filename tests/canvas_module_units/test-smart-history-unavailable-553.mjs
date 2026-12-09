@@ -40,6 +40,9 @@ test('#553: a locked history is visible but does not become a node save payload'
         if(!options.method && url === '/api/canvases/p553'){
             return json({canvas:locked ? {...server, history_unavailable:true} : server});
         }
+        if(options.method === 'GET' && url === '/api/project-library/p553/save-status'){
+            return json({project_id:'p553', revision:server.revision, saved_revision:server.revision, saved:true, save_state:'saved'});
+        }
         if(options.method === 'PATCH' && url === '/api/project-library/p553/canvas'){
             patches++;
             const {base_revision, mutations} = JSON.parse(options.body);
@@ -50,7 +53,8 @@ test('#553: a locked history is visible but does not become a node save payload'
             assert.equal(upsert?.node?.id, 'prompt');
             assert.equal(upsert.node.text, 'after');
             server.nodes = [upsert.node];
-            return json({saved:true, revision:++server.revision});
+            server.revision++;
+            return json({saved:true, revision:server.revision, saved_revision:server.revision});
         }
         return json({groups:[], snapshots:[], annotations:[]});
     };
@@ -67,7 +71,7 @@ test('#553: a locked history is visible but does not become a node save payload'
     assert.equal(patches, 1);
     assert.deepEqual(openedWith, ['历史暂不可用'], 'notice is already present before the first edit');
     assert.deepEqual(notices().map(el => el.textContent), openedWith, 'PATCH acknowledgement is not a healthy history read');
-    assert.equal(harness.element('projectSaveState').textContent, '已保存');
+    assert.equal(harness.element('projectSaveMessage').textContent, '已保存');
 
     locked = false;
     server.history = [{id:'retained'}];

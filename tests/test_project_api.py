@@ -2,6 +2,7 @@ import ast
 import asyncio
 import base64
 import copy
+import errno
 import os
 import shutil
 import struct
@@ -112,6 +113,38 @@ class ProjectApiContractTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/projects").json(), {"projects": []})
         self.assertEqual(self.client.post("/api/projects", json={"name": "legacy"}).status_code, 410)
         self.assertEqual(self.client.post("/api/canvases", json={"title": "legacy"}).status_code, 410)
+
+    def test_save_retry_uses_the_accepted_revision_when_disk_is_full(self):
+        project_id = self.store.create_project("磁盘满")['id']
+        url = f"/api/project-library/{project_id}"
+        primary = (self.store.root / project_id / "canvas.json").resolve()
+        before = primary.read_bytes()
+        replace = os.replace
+
+        def full_disk(source, target):
+            if Path(target).resolve() == primary:
+                raise OSError(errno.ENOSPC, "private disk full")
+            return replace(source, target)
+
+        with patch("firefly_projects.os.replace", side_effect=full_disk):
+            accepted = self.client.patch(url + "/canvas", json={"base_revision": 0, "mutations": [
+                {"op": "upsert_node", "node": {"id": "kept", "x": 20, "y": 30}},
+            ]})
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            self.assertEqual((accepted.json().get("save_state"), accepted.json()["saved"]), ("failed", False))
+            retry = self.client.post(url + "/flush")
+            self.assertEqual(retry.status_code, 503, retry.text)
+            self.assertEqual(retry.json()["detail"], {
+                "project_id": project_id, "save_state": "failed", "saved": False, "revision": 1, "saved_revision": 0,
+            })
+            self.assertEqual(primary.read_bytes(), before)
+            self.assertEqual(self.client.get(url + "/save-status").json(), retry.json()["detail"])
+            self.assertEqual(self.client.get(url).json()["canvas"]["nodes"][0]["id"], "kept")
+        retry = self.client.post(url + "/flush")
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual((retry.json()["save_state"], retry.json()["saved_revision"]), ("saved", 1))
+        cold = json.loads(primary.read_text(encoding="utf-8"))
+        self.assertEqual((cold["revision"], [node["id"] for node in cold["nodes"]]), (1, ["kept"]))
 
     def test_create_open_and_incrementally_save_unique_core_canvas(self):
         created = self.client.post("/api/project-library", json={"name": "光影实验"})

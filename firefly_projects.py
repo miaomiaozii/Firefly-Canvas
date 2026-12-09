@@ -60,6 +60,10 @@ class ProjectNotFound(ProjectStoreError):
     pass
 
 
+class ProjectShutdownPending(ProjectStoreError):
+    """This process has already committed to a controlled stop."""
+
+
 class ProjectImageReferenceError(ProjectStoreError):
     """The requested media exists but is not a project image."""
 
@@ -332,6 +336,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._timers: Dict[str, threading.Timer] = {}
         self._snapshot_workers: Dict[threading.Timer, str] = {}
         self._saved_revisions: Dict[str, int] = {}
+        self._snapshot_failures: Dict[str, tuple[int, int]] = {}
+        self._closing_snapshots = False
+        self._shutdown_revisions: dict[str, int] | None = None
         self._project_operations: Dict[str, threading.RLock] = {}
         self._generation_written_assets: Dict[str, set] = {}
         self._detached_browser_image_tasks: dict[tuple[str, str, str], str] = {}
@@ -4954,6 +4961,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         if not items and not withdrawals:
             return {"project_id": project_id, "applied": 0, "revision": self.canvas(project_id)["revision"]}
         with self._lock:
+            if self._shutdown_revisions is not None:
+                raise ProjectShutdownPending("Service is stopping; edits were not accepted")
             canvas = self.open_project(project_id)["canvas"]
             current_revision = int(canvas.get("revision") or 0)
             if int(base_revision) != current_revision:
@@ -5126,7 +5135,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         cleanup and history/metadata writes. Any subsequent failure still propagates.
         """
         project_id = _clean_project_id(project_id)
-        with self._lock:
+        with self._lock, self._track_snapshot_save(project_id):
             self._ensure_original_media_transaction_recovered(project_id)
             timer = self._timers.pop(project_id, None)
             if timer is not None and timer is not threading.current_thread():
@@ -5338,11 +5347,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             canvas = self.open_project(project_id)["canvas"]
             revision = int(canvas.get("revision") or 0)
             saved_revision = int(self._saved_revisions.get(project_id, revision))
+            failed_revision, _ = self._snapshot_failures.get(project_id, (0, 0))
+            saved = saved_revision >= revision
             return {
                 "project_id": project_id,
                 "revision": revision,
                 "saved_revision": saved_revision,
-                "saved": saved_revision >= revision,
+                "saved": saved,
+                "save_state": "saved" if saved else "failed" if failed_revision > saved_revision else "saving",
             }
 
     def copy_library_to(self, target: Path | str) -> Dict[str, Any]:
@@ -5405,31 +5417,88 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             "verified": True,
         }
 
-    def close(self) -> None:
-        """调用方须先停止写入；在锁外回收全部工作者后才允许清理项目目录。
+    def _unsaved_revisions(self) -> dict[str, int]:
+        return {
+            project_id: revision for project_id, canvas in self._canvases.items()
+            if (revision := int(canvas.get("revision") or 0)) > self._saved_revisions.get(project_id, revision)
+        }
 
-        不永久关闭 store；同步保存仍在首个异常处停止，但异常路径也必须 drain。
-        """
+    def save_before_shutdown(self, deadline: float) -> dict[str, int]:
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError("Project snapshot lock did not become available")
+        try:
+            for project_id in self._unsaved_revisions():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Project save check deadline elapsed")
+                try:
+                    self.flush(project_id)
+                except (OSError, ProjectStoreError):
+                    continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Project save check deadline elapsed")
+            return self._unsaved_revisions()
+        finally:
+            self._lock.release()
+
+    def reserve_shutdown(self, expected: dict[str, int]) -> tuple[bool, dict[str, int]] | None:
+        # Recheck and close mutation admission together, after the asynchronous disk pass.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._shutdown_revisions is not None:
+                return None
+            current = self._unsaved_revisions()
+            if current != expected:
+                return False, current
+            self._shutdown_revisions = dict(expected)
+            return True, current
+        finally:
+            self._lock.release()
+
+    def release_shutdown(self) -> None:
+        with self._lock:
+            self._shutdown_revisions = None
+
+    def close(self, *, timeout: float = 5.0) -> None:
+        """调用方须先停止写入；磁盘错误不能跳过其他项目，仍须在锁外回收快照线程（#474）。"""
         if self._lock._is_owned():
             raise RuntimeError("ProjectStore.close() cannot run while the caller owns the store lock")
-        with self._lock:
+        deadline = time.monotonic() + max(0.0, timeout)
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError("ProjectStore.close() could not obtain the snapshot lock")
+        first_error = None
+        workers = []
+        try:
             if threading.current_thread() in self._snapshot_workers:
                 raise RuntimeError("ProjectStore.close() cannot run from its own snapshot Timer")
-        try:
-            with self._lock:
-                pending = list(self._timers)
-            for project_id in pending:
-                self.flush(project_id)
-        finally:
-            with self._lock:
-                # 保留未 flush 的项目登记，失败后再次 close 仍可重试（#474）。
+            self._closing_snapshots = True
+            try:
+                # An earlier failed flush removed its timer but not its unsaved revision.
+                for project_id in dict.fromkeys((*self._timers, *self._unsaved_revisions())):
+                    if time.monotonic() >= deadline:
+                        first_error = first_error or TimeoutError("ProjectStore.close() save deadline elapsed")
+                        break
+                    try:
+                        self.flush(project_id)
+                    except (OSError, ProjectStoreError) as exc:
+                        current = self._unsaved_revisions().get(project_id)
+                        approved = (self._shutdown_revisions or {}).get(project_id)
+                        if approved is None or current != approved:
+                            first_error = first_error or exc
+            finally:
                 for timer in self._timers.values():
                     timer.cancel()
+                self._timers.clear()
                 workers = self._live_snapshot_workers()
+                self._closing_snapshots = False
+        finally:
+            self._lock.release()
             for timer in workers:
-                timer.join()
-            with self._lock:
-                self._live_snapshot_workers()
+                timer.join(max(0.0, deadline - time.monotonic()))
+        if first_error is not None:
+            raise first_error
+        if any(timer.is_alive() for timer in workers) or time.monotonic() > deadline:
+            raise TimeoutError("ProjectStore.close() save deadline elapsed")
 
     def _project_record(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -5612,12 +5681,38 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if time.monotonic() >= deadline:
                 return False
 
+    @contextmanager
+    def _track_snapshot_save(self, project_id: str):
+        try:
+            yield
+        except (OSError, ProjectStoreError) as error:
+            canvas = self._canvases.get(project_id)
+            if canvas is not None and not isinstance(error, ProjectNotFound):
+                revision = int(canvas.get("revision") or 0)
+                saved_revision = self._saved_revisions.get(project_id, revision)
+                if saved_revision < revision:
+                    failed_revision, attempts = self._snapshot_failures.get(project_id, (0, 0))
+                    failures = attempts if failed_revision > saved_revision else 0
+                    if not failures:
+                        logger.warning("Project %s snapshot not saved; pending revision %d", project_id, revision)
+                    self._snapshot_failures[project_id] = (revision, min(failures + 1, 8))
+                    # 用户 2026-12-09 裁定：重试当前内存修订，不重放编辑，也不等下一次编辑。
+                    if self.snapshot_delay > 0 and not self._closing_snapshots:
+                        self._schedule_snapshot(project_id, delay=min(15.0, max(0.15, self.snapshot_delay) * 2**failures))
+            raise
+        else:
+            self._snapshot_failures.pop(project_id, None)
+
     def _flush_snapshot(self, project_id: str, timer: threading.Timer) -> None:
         # 身份检查与写盘共用锁；finished 仅作取消令牌，线程退出另由 is_alive 证明（#474）。
         with self._lock:
             if self._timers.get(project_id) is not timer or timer.finished.is_set():
                 return
-            self.flush(project_id)
+            try:
+                self.flush(project_id)
+            except (OSError, ProjectStoreError):
+                if project_id not in self._snapshot_failures:
+                    logger.exception("Background snapshot failed for project %s", project_id)
 
     def _live_snapshot_workers(self, project_id: str | None = None) -> List[threading.Timer]:
         # cancel 只设标志；未进入回调的 Timer 也必须等线程退出后才回收（#474）。
@@ -5626,14 +5721,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         }
         return [timer for timer, owner in self._snapshot_workers.items() if project_id is None or owner == project_id]
 
-    def _schedule_snapshot(self, project_id: str) -> None:
+    def _schedule_snapshot(self, project_id: str, *, delay: float | None = None) -> None:
         self._live_snapshot_workers()
         previous = self._timers.pop(project_id, None)
         if previous is not None:
             previous.cancel()
-        if self.snapshot_delay <= 0:
+        delay = self.snapshot_delay if delay is None else delay
+        if delay <= 0:
             return
-        timer = threading.Timer(self.snapshot_delay, lambda: self._flush_snapshot(project_id, timer))
+        timer = threading.Timer(delay, lambda: self._flush_snapshot(project_id, timer))
         timer.daemon = True
         self._timers[project_id] = timer
         self._snapshot_workers[timer] = project_id
