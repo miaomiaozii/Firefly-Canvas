@@ -2702,11 +2702,15 @@ const agentImageSpecLabels = {
     resolution: 'smart.resolution', quality: 'smart.quality', output_format: 'smart.outputFormat', count: 'smart.count',
 };
 const agentImageSpecFields = Object.keys(agentImageSpecLabels);
-const agentImageSpecEdits = [
-    ['resolution', 'resolution', ['auto', '1k', '2k', '4k']],
-    ['quality', 'quality', ['auto', 'low', 'medium', 'high']],
-    ['outputFormat', 'output_format', ['png', 'jpeg', 'webp']],
-];
+function agentImageSpecEdits(row) {
+    const resolutions = ['auto', '1k', '2k', '4k'];
+    if (row.supports_8k === true) resolutions.push('8k');
+    return [
+        ['resolution', 'resolution', resolutions],
+        ['quality', 'quality', ['auto', 'low', 'medium', 'high']],
+        ['outputFormat', 'output_format', ['png', 'jpeg', 'webp']],
+    ];
+}
 
 function agentImageSpecValue(row, field) {
     const value = row[field];
@@ -2867,8 +2871,8 @@ function openAgentBatchEditor(nodeId, projectId, state, confirmation, batch) {
     };
     const select = ([name, field, options]) => `<label>${escapeHtml(tr(agentImageSpecLabels[field]))}<select name="${name}">
         <option value="">${escapeHtml(tr('smart.agentApprovalImageSpecKeep'))}</option>
-        ${options.map(value => `<option value="${value}">${value}</option>`).join('')}</select></label>`;
-    const specOptions = agentImageSpecEdits.map(select).join('');
+        ${options.map(value => `<option value="${value}">${value === '8k' ? '8K' : value}</option>`).join('')}</select>
+        ${options.includes('8k') ? `<small class="agent-batch-resolution-estimate">${escapeHtml(tr('smart.agentApprovalImageSpec8kEstimate'))}</small>` : ''}</label>`;
     dialog.innerHTML = `<header><h3>批量生成预检</h3><button type="button" class="agent-tui-confirm-btn" data-agent-batch-editor-close>关闭</button></header>
         <p>修改只更新此批次，不改画布。保存后须重新确认。</p><p role="alert" data-agent-batch-editor-error></p>
         ${batch.preview.items.map(row => `<details><summary>${escapeHtml(agentBatchRowLabel(row))}</summary><form data-agent-batch-edit-row="${escapeAttr(row.item_id)}">
@@ -2879,7 +2883,7 @@ function openAgentBatchEditor(nodeId, projectId, state, confirmation, batch) {
                 ${input(row, '张数', 'count', 'type="number" min="1" max="8"', true)}
                 ${input(row, '模型', 'model', 'maxlength="200"', true)}
                 ${input(row, '服务商', 'provider_id', 'maxlength="200"', true)}
-                ${specOptions}</div>
+                ${agentImageSpecEdits(row).map(select).join('')}</div>
             <button class="agent-tui-confirm-btn" type="submit">保存并重新预检</button></form></details>`).join('')}`;
     state.batchEditor = { dialog, confirmation };
     dialog.addEventListener('close', () => {
@@ -2901,7 +2905,7 @@ function openAgentBatchEditor(nodeId, projectId, state, confirmation, batch) {
             if (value !== (field === 'count' ? current : current?.trim() ?? '')) runSettings[field] = value;
         }
         // Empty selects leave the batch override untouched; a displayed provider default is not an edit.
-        for (const [name, field, options] of agentImageSpecEdits) {
+        for (const [name, field, options] of agentImageSpecEdits(row)) {
             const value = values.get(name);
             if (options.includes(value) && value !== agentImageSpecValue(row, field)?.toLowerCase()) runSettings[name] = value;
         }

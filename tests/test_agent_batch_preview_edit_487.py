@@ -93,6 +93,40 @@ def test_parameter_edit_revalidates_route_ratio_count_and_cost(fx):
     assert all(call[5]['image_parameters']['aspect_ratio'] == '1:1' for call in calls)
 
 
+@pytest.mark.parametrize("model,eligible", [
+    ("gemini-nano-banana-3", True),
+    ("runware/google-gemini-nano-banana-3", False),
+])
+def test_agent_8k_preview_edit_revises_only_the_native_gate(fx, model, eligible):
+    fx.providers.append({
+        "id": "soon-stub", "enabled": True, "protocol": "openai",
+        "base_url": "https://api.soonstudio.ai/v1", "api_key": "stub", "image_models": [model],
+    })
+    patch_node(fx, "b", runSettings={"provider_id": "soon-stub", "model": model,
+                                    "routingMode": "manual", "ratio": "square", "resolution": "4k"})
+    before = fx.store.canvas(fx.pid)
+    preview, receipt, event = _transports_start_batch_487(fx, ["b"])
+    [row] = preview["items"]
+    assert row["resolution"] == ("4K" if eligible else "4k")
+    assert (row.get("supports_8k") is True) is eligible
+    old = read_gate(fx, receipt)
+    response = _preview_edit_mutate_487(fx, receipt, old, patch={"runSettings": {"resolution": "8k"}})
+    if eligible:
+        assert response.status_code == 200, response.text
+        current = response.json()
+        [updated] = current["preflight"]["items"]
+        assert (updated["model"], updated["resolution"], updated["aspect_ratio"]) == (model, "8K", "1:1")
+        assert current["confirm_id"] != event["confirm_id"]
+        assert current["preflight"]["snapshot_sha256"] != old["preflight"]["snapshot_sha256"]
+        assert next_gate(fx)["confirm_id"] == current["confirm_id"]
+        code, _ = dispatch(fx, "http", {"confirm_id": event["confirm_id"], "approved": True})
+        assert code == 409
+    else:
+        assert response.status_code == 400, response.text
+        assert read_gate(fx, receipt)["confirm_id"] == event["confirm_id"]
+    assert fx.calls.empty() and fx.store.canvas(fx.pid) == before
+
+
 def test_remove_one_item_revises_snapshot_not_canvas(fx):
     preview, receipt, event = _transports_start_batch_487(fx)
     old = read_gate(fx, receipt)

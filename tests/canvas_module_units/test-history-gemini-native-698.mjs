@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {evaluate} from './harness.mjs';
+import {evaluate, loadModules} from './harness.mjs';
 import {editor, event} from './smart-human-handlers-harness-392.mjs';
 import {Element} from './history-dom-493.mjs';
 
 function detailHarness(history, locale='zh'){
-    const {ctx} = editor([]);
+    const {ctx, harness} = editor([]);
     const catalog = {};
     ctx.StudioI18n = {register: entries => Object.assign(catalog, entries), t: key => catalog[key]?.[locale] ?? key, lang: () => locale};
     evaluate(ctx, readFileSync(new URL('../../static/js/i18n/smart-canvas.js', import.meta.url), 'utf8'));
@@ -32,7 +32,7 @@ function detailHarness(history, locale='zh'){
         ctx.openSmartHistoryDetail({historyId:log.id, url:log.outputs[index].url, outputIndex:index});
         return ctx.document.getElementById('smartHistoryLightbox');
     };
-    return {ctx, open};
+    return {ctx, harness, open};
 }
 
 const output = (id, natural_w, natural_h, extra={}) => ({
@@ -122,4 +122,129 @@ test('#698: recovered panoramic output stays in its requested tier despite its l
     higher.onclick(event(higher));
     assert.equal(sizeMeta(box).warning.hidden, false);
     assert.match(sizeMeta(box).warning.textContent, /resolution tier/);
+});
+
+const original = '/api/project-library/unit-392/media/b4-jpeg';
+const b4 = {
+    ...nativeRecord('nb3-b4', [output('b4', 8192, 8192, {url:original, asset_id:'b4-jpeg', mime_type:'image/jpeg'})], '1:1', '8K'),
+    request:{provider_id:'soon', model:'gemini-nano-banana-3', aspect_ratio:'1:1', resolution:'8k', size:'8192x8192'},
+};
+
+test('#701: B4 history chip and thumbnail title show 8K and actual pixels', () => {
+    const {ctx} = detailHarness([b4]);
+    const card = new Element();
+    card.innerHTML = ctx.smartHistoryLogCardHtml(evaluate(ctx, 'canvas.history[0]'), 0);
+    assert.ok(card.querySelector('.resolution-chip'), 'history card shows the tier');
+    assert.equal(card.querySelector('.resolution-chip').textContent, '8K');
+    assert.equal(card.querySelector('.log-history-image').getAttribute('title'), '8192 x 8192');
+    assert.equal(ctx.smartHistoryResolutionTier({request:{size:'8192x8192'}}), '8K');
+    assert.equal(ctx.smartHistoryResolutionTier({}, b4.outputs), '8K');
+    assert.equal(ctx.smartHistoryResolutionTier({gemini_image_config:{imageSize:'2K'}}, b4.outputs), '2K');
+});
+
+test('#701: B4 #698 details show requested 1:1 · 8K and actual 8192 × 8192 without drift', () => {
+    const {open} = detailHarness([b4]);
+    const info = sizeMeta(open(b4));
+    assert.equal(info.hidden, false);
+    assert.equal(info.request, '请求：1:1 · 8K');
+    assert.equal(info.actual, '实际：8192 × 8192 像素');
+    assert.equal(info.warning.hidden, true);
+});
+
+function watchMedia(el, requests){
+    const listeners = new Map();
+    Object.defineProperties(el, {
+        dataset:{value:el.dataset}, isConnected:{value:true},
+        src:{get:() => el.getAttribute('src'), set(value){
+            el.setAttribute('src', value);
+            if(value) requests.push(value);
+        }},
+    });
+    el.classList.contains = name => el.matches(`.${name}`);
+    el.addEventListener = (type, fn) => listeners.set(type, [...(listeners.get(type) || []), fn]);
+    el.fire = (type, extra) => (listeners.get(type) || []).forEach(fn => fn(event(el, extra)));
+    return el;
+}
+
+function useMediaSelectors(root, image){
+    const select = root.querySelectorAll.bind(root);
+    root.querySelectorAll = selector => {
+        if(selector === 'img[data-preview-src][data-original-src]:not([data-preview-fallback-bound])'){
+            return image.dataset.previewFallbackBound ? [] : [image];
+        }
+        if(selector === '.image-node img,.image-node video') return [image];
+        return select(selector);
+    };
+}
+
+function b4Canvas(item=b4.outputs[0]){
+    const {ctx, harness} = detailHarness([b4]);
+    loadModules(ctx, ['canvas-agent-tui.js']);
+    const source = readFileSync(new URL('../../static/js/smart-canvas.js', import.meta.url), 'utf8');
+    const requests = [];
+    const view = new Element();
+    view.innerHTML = `<article class="image-node" data-id="nb3"><div class="image-wrap" data-image-index="0">${ctx.singleMediaHtml(item, 400, 400)}</div></article>`;
+    const node = watchMedia(view.querySelector('.image-node'), requests);
+    const wrap = watchMedia(node.querySelector('.image-wrap'), requests);
+    const image = watchMedia(wrap.querySelector('img'), requests);
+    useMediaSelectors(view, image);
+    Object.assign(ctx, {
+        world:view, promptNodeFlowView:{mode:'manual'},
+        Image:class {set src(url){ requests.push(url); this.onload?.(); }},
+    });
+    evaluate(ctx, `${source.slice(source.indexOf('const SMART_SELECTED_HIGH_RES_DELAY'), source.indexOf('function preloadSmartSelectedHighRes'))}
+        let imageClickTimer = null, suppressImageClickUntil = 0;
+        canvasState.nodes = [{id:'nb3', type:'image', images:[${JSON.stringify(item)}]}];
+        canvasState.selectedId = 'nb3';
+    `);
+    return {ctx, harness, image, wrap, requests};
+}
+
+test('#701: an ordinary 4K node retains the existing selected-original upgrade', async () => {
+    const {ctx, harness, image, requests} = b4Canvas({...b4.outputs[0], natural_w:4096, natural_h:4096});
+    ctx.syncSmartSelectedImageResolution();
+    for(const timer of harness.timers.filter(timer => !timer.cancelled)) await timer.fn();
+    assert.ok(requests.includes(original));
+    assert.equal(image.src, original);
+});
+
+test('#701: selecting the B4 node stays on its bounded preview; double-click uses existing original detail', async () => {
+    const {ctx, harness, image, wrap, requests} = b4Canvas();
+    assert.match(image.src, /\/preview\?w=(?:256|512|1024)$/);
+    ctx.syncSmartSelectedImageResolution();
+    for(const timer of harness.timers.filter(timer => !timer.cancelled)) await timer.fn();
+    assert.deepEqual(requests, [], 'node selection must not preload the original');
+    assert.match(image.src, /\/preview\?/);
+    ctx.bindNodeEvents();
+    wrap.fire('dblclick', {target:image, stopImmediatePropagation(){}});
+    const box = ctx.document.getElementById('smartHistoryLightbox');
+    assert.equal(box.querySelector('.smart-log-detail-image').src, original);
+    assert.match(image.src, /\/preview\?/);
+});
+
+test('#701: neither failed B4 preview nor dimension probe fall back to the full original', () => {
+    const {ctx, image, requests} = b4Canvas();
+    ctx.bindSmartPreviewImageFallbacks(ctx.world);
+    ctx.measureSmartNodeImages();
+    image.fire('error');
+    assert.deepEqual(requests, [], 'broken preview must not fetch or measure the 8K original');
+});
+
+test('#701: history thumbnail stays on the preview; double tap opens the existing original', () => {
+    const {ctx} = detailHarness([b4]);
+    const card = new Element();
+    card.innerHTML = ctx.smartHistoryLogCardHtml(evaluate(ctx, 'canvas.history[0]'), 0);
+    const requests = [];
+    const thumb = watchMedia(card.querySelector('.log-history-image'), requests);
+    useMediaSelectors(card, thumb);
+    assert.equal(thumb.src, `${original}/preview?w=512`);
+    ctx.bindSmartPreviewImageFallbacks(card);
+    thumb.fire('error');
+    assert.deepEqual(requests, [], 'broken history thumb must not fetch the original');
+    ctx.handleSmartHistoryTap(thumb, b4.id, 0, 20, 20);
+    assert.equal(ctx.document.getElementById('smartHistoryLightbox'), null);
+    ctx.handleSmartHistoryTap(thumb, b4.id, 0, 20, 20);
+    const box = ctx.document.getElementById('smartHistoryLightbox');
+    assert.equal(box.querySelector('.smart-log-detail-image').src, original);
+    assert.equal(thumb.src, `${original}/preview?w=512`);
 });

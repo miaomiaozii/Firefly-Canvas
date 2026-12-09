@@ -25,6 +25,7 @@ from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.agent_ops_context import agent_ops_scope, current_agent_ops_context
 from app.services.agent_confirmation import Origin, _api, image_primary_routes_line
 from app.services.canvas_image_refs import ReferenceGraph
+from firefly_generation import is_gemini_nb3_8k_route
 from firefly_projects import ProjectNotFound, ProjectStoreError
 from firefly_withdrawn_refs import withdrawn_assets
 
@@ -468,8 +469,14 @@ def _read_preview(caller, args, loop, *, original=None, overrides=None, survivor
         refs = [{'n': n, 'role': role or 'general', 'thumb': legacy_thumbs.get(asset, _thumb(project, asset))}
                 for n, (asset, role) in enumerate(
                      zip(plan.payload.reference_asset_ids, plan.reference_roles), 1)]
-        output.append({'item_id': item.id, 'node_id': node, 'final_prompt': plan.final_prompt, 'user_prompt': plan.user_prompt,
-                       'refs': refs, **agent_image_preflight_spec(plan)})
+        row = {'item_id': item.id, 'node_id': node, 'final_prompt': plan.final_prompt, 'user_prompt': plan.user_prompt,
+               'refs': refs, **agent_image_preflight_spec(plan)}
+        # Prove the editor choice with the same manual/auto route and references as an actual edit.
+        if is_gemini_nb3_8k_route(plan.provider, plan.route.model) and '8k' in validate_spec_patch(
+                source, canvas, providers, {}, options_for='resolution',
+                reference_asset_ids=[asset for _, asset, _ in graph.image_positions(selection)]):
+            row['supports_8k'] = True
+        output.append(row)
         if plan.route.model not in used:
             used.append(plan.route.model)
         if missing:

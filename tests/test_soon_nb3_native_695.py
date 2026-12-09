@@ -4,23 +4,30 @@
 1K/2K/4K 与最多 14 张参考图来自 https://soonstudio.ai/model/google/gemini-nano-banana-3 。
 """
 import asyncio
+import threading
+from io import BytesIO
 
 import pytest
+from PIL import Image
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from unittest.mock import patch
 
 import main as APP
+from app.services import generation
 from app.services.model_specs import get_model_spec
 from firefly_generation import (
     GEMINI_ASPECT_RATIOS,
     GEMINI_FLASH_IMAGE_ASPECT_RATIOS,
     COMMON_IMAGE_SIZES,
     ImageGenerationRequest,
+    ModelRoutingError,
     _banana_aspect_ratios,
     normalize_image_model_capabilities,
     route_image_generation,
 )
-from tests.provider_contract import ProviderContractCapture
+from firefly_projects import ProjectStore
+from tests.provider_contract import ProviderContractCapture, gemini_image_response
 from tests.test_agent_model_catalog_567 import model_catalog_567_config  # noqa: F401
 
 NB3 = "gemini-nano-banana-3"
@@ -81,8 +88,10 @@ def test_soon_nb3_capabilities_heal_stale_unknown_snapshot():
     caps = normalize_image_model_capabilities(provider["image_model_capabilities"], provider["image_models"], provider)
     nb3 = caps[NB3]
     assert nb3["aspect_ratios"] == GEMINI_FLASH_IMAGE_ASPECT_RATIOS
-    assert nb3["resolutions"] == ["1k", "2k", "4k"]
-    assert nb3["sizes"] == ALL_SIZES
+    assert nb3["resolutions"] == ["1k", "2k", "4k", "8k"]
+    assert nb3["sizes"][:len(ALL_SIZES)] == ALL_SIZES
+    assert "8192x8192" in nb3["sizes"]
+    assert "8192x8192" not in caps[NB21]["sizes"]
     assert nb3["max_reference_images"] == 14
     assert not any(nb3.get(flag) for flag in ("arbitrary_size", "arbitrary_aspect_ratio", "arbitrary_resolution"))
     # 2.1 / pro 维持原样。
@@ -102,7 +111,7 @@ def test_nb3_model_spec_entry():
     spec = get_model_spec(NB3)
     assert spec and spec["display_name"] == "Nano Banana 3"
     assert spec["parameters"]["aspect_ratio"]["options"] == GEMINI_FLASH_IMAGE_ASPECT_RATIOS
-    assert spec["parameters"]["image_size"]["options"] == ["1K", "2K", "4K"]
+    assert spec["parameters"]["image_size"]["options"] == ["1K", "2K", "4K", "8K"]
     assert spec["limits"]["max_reference_images"] == 14
     assert get_model_spec("runware/google-gemini-nano-banana-3")["api_type"] == "soon_runware"
 
@@ -112,10 +121,35 @@ def test_nb3_model_spec_entry():
     ("1:4", "2k", (512, 2048)),
     ("9:21", "1k", (544, 1280)),
     ("3:2", "4k", (3520, 2352)),
+    ("1:1", "8k", (8192, 8192)),
+    ("3:2", "8k", (7040, 4704)),
 ])
 def test_nb3_canvas_preflight_accepts_flash_ratios_and_tiers(ratio, tier, dimensions):
     route = _nb3_preflight(soon_nb3_provider(), ratio=ratio, tier=tier, dimensions=dimensions)
     assert route.model == NB3
+
+
+def test_nb3_701_parameter_endpoint_only_advertises_8k_on_native_route():
+    provider = soon_nb3_provider(image_models=[NB3, NB21, 'runware/google-gemini-nano-banana-3'])
+    proxy = soon_nb3_provider(base_url='https://contract.invalid/v1', id='openai-701')
+    client = TestClient(APP.app, base_url='http://127.0.0.1', client=('127.0.0.1', 9481))
+    with patch.object(APP, 'load_api_providers', return_value=[provider, proxy]):
+        for configured, model, has_8k in [(provider, NB3, True), (proxy, NB3, False), (provider, NB21, False),
+                                           (provider, 'runware/google-gemini-nano-banana-3', False)]:
+            response = client.get('/api/image-params', params={'provider_id': configured['id'], 'model': model})
+            assert response.status_code == 200
+            size = next(field for field in response.json()['fields'] if field['key'] == 'size')
+            assert ('8k' in [option['value'] for option in size['resolutions']]) is has_8k
+
+
+@pytest.mark.parametrize('model', [NB21, 'runware/google-gemini-nano-banana-3', 'custom-701'])
+def test_nb3_701_unsupported_route_rejects_8k_even_with_arbitrary_saved_capabilities(model):
+    provider = soon_nb3_provider(image_models=[model], image_model_capabilities={model: dict(STALE_UNKNOWN)})
+    request = ImageGenerationRequest(prompt='offline contract', size='8192x8192', width=8192, height=8192,
+                                     aspect_ratio='1:1', resolution='8k')
+    with pytest.raises(ModelRoutingError) as caught:
+        route_image_generation(request, [provider], provider_id=provider['id'], model=model)
+    assert 'resolution' in caught.value.incompatible_parameters
 
 
 def test_nb3_canvas_preflight_caps_references_at_14():
@@ -128,6 +162,7 @@ def test_nb3_canvas_preflight_caps_references_at_14():
 @pytest.mark.parametrize("parameters,expected", [
     ({"aspect_ratio": "8:1", "resolution": "4k"}, {"aspectRatio": "8:1", "imageSize": "4K"}),
     ({"aspect_ratio": "1:1", "resolution": "1k"}, {"aspectRatio": "1:1", "imageSize": "1K"}),
+    ({"aspect_ratio": "1:1", "resolution": "8k"}, {"aspectRatio": "1:1", "imageSize": "8K"}),
 ])
 def test_nb3_posts_native_generate_content_with_image_config(parameters, expected):
     provider = soon_nb3_provider()
@@ -147,6 +182,41 @@ def test_nb3_posts_native_generate_content_with_image_config(parameters, expecte
     assert body["generationConfig"]["imageConfig"] == expected
     assert body["generationConfig"]["responseModalities"] == ["TEXT", "IMAGE"]
     assert "model" not in body and "aspect_ratio" not in body and "image_size" not in body
+
+
+def test_nb3_701_reference_request_keeps_8k_on_native_wire_and_read_budget():
+    provider = soon_nb3_provider()
+    capture = ProviderContractCapture(NATIVE_RESPONSE)
+    reference = {'url': 'https://refs.invalid/nb3-701.png', 'role': 'image'}
+    with (patch.object(APP, 'get_api_provider_exact', return_value=provider),
+          patch.object(APP, 'provider_env_key_value', return_value='sk-test-701'),
+          patch.object(APP.httpx, 'AsyncClient', side_effect=capture.async_client) as transport):
+        asyncio.run(APP.generate_ai_image('red apple', '8192x8192', 'auto', NB3, [reference], provider['id'],
+            preserve_model=True, image_parameters={'aspect_ratio': '1:1', 'resolution': '8k'}))
+    request = capture.only_request()
+    assert request['url'].endswith('/v1beta/models/gemini-nano-banana-3:generateContent')
+    assert request['json']['generationConfig']['imageConfig'] == {'aspectRatio': '1:1', 'imageSize': '8K'}
+    assert request['json']['contents'][0]['parts'][1] == {'fileData': {'fileUri': reference['url']}}
+    assert transport.call_args.kwargs['timeout'].read >= 300
+
+
+@pytest.mark.parametrize('provider,model,size,parameters', [
+    (soon_nb3_provider(), NB21, '8192x8192', {'resolution': '8k'}),
+    (soon_nb3_provider(model_protocols={NB3: 'openai'}), NB3, '8192x8192', {'resolution': '8k'}),
+    (soon_nb3_provider(), 'runware/google-gemini-nano-banana-3', '8K', None),
+])
+def test_nb3_701_unsupported_direct_8k_does_not_contact_upstream(provider, model, size, parameters):
+    capture = ProviderContractCapture(NATIVE_RESPONSE)
+    with (patch.object(APP, 'get_api_provider_exact', return_value=provider),
+          patch.object(APP, 'provider_env_key_value', return_value='sk-test-701'),
+          patch.object(APP.httpx, 'AsyncClient', side_effect=capture.async_client) as transport):
+        with pytest.raises(HTTPException) as caught:
+            asyncio.run(APP.generate_ai_image('red apple', size, 'auto', model, [], provider['id'],
+                preserve_model=True, image_parameters=parameters))
+    assert caught.value.status_code == 400
+    assert '8K' in str(caught.value.detail)
+    assert capture.requests == []
+    transport.assert_not_called()
 
 
 @pytest.mark.parametrize("extra", [{}, {"model_protocols": {NB3: "gemini"}}], ids=["soon-edits", "native"])
@@ -169,6 +239,44 @@ def test_nb3_generation_rejects_more_than_14_references_before_any_request(extra
     assert capture.requests == []
 
 
+@pytest.mark.parametrize('entry', ['project', 'direct'])
+def test_nb3_701_inline_validation_leaves_the_event_loop_available(tmp_path, monkeypatch, entry):
+    with BytesIO() as source, Image.new('RGB', (8, 8), 'navy') as image:
+        image.save(source, 'JPEG')
+        content = source.getvalue()
+    raw = gemini_image_response(content)
+    image_data = {'type': 'b64', 'mime_type': 'image/jpeg',
+                  'value': raw['candidates'][0]['content']['parts'][0]['inlineData']['data']}
+    store = ProjectStore(tmp_path / 'nb3-projects', snapshot_delay=0)
+    project = store.create_project('Offline inline validation')
+    monkeypatch.setattr(APP, 'FIREFLY_PROJECT_STORE', store)
+    monkeypatch.setattr(generation._svc, 'output_path_for', lambda filename, _category: str(tmp_path / filename))
+    validate = generation.validate_generated_image
+
+    async def archive_while_loop_runs():
+        loop = asyncio.get_running_loop()
+        ran = threading.Event()
+
+        def verify(source):
+            loop.call_soon_threadsafe(ran.set)
+            assert ran.wait(1.0), 'the event loop could not advance while verifying the original'
+            return validate(source)
+
+        monkeypatch.setattr(generation, 'validate_generated_image', verify)
+        if entry == 'direct':
+            url = await generation.save_ai_image_to_output(image_data)
+            assert url.endswith('.jpg') and list(tmp_path.glob('*.jpg'))[0].read_bytes() == content
+        else:
+            result = await generation.archive_project_generated_image(project['id'], image_data, 0)
+            assert (result['natural_w'], result['natural_h']) == (8, 8)
+            assert result['name'] == 'generated-1.jpg'
+
+    try:
+        asyncio.run(archive_while_loop_runs())
+    finally:
+        store.close()
+
+
 def test_agent_catalog_lists_nb3_with_flash_ratios(model_catalog_567_config):
     from app.services.agent_model_catalog import list_agent_image_models
 
@@ -177,5 +285,5 @@ def test_agent_catalog_lists_nb3_with_flash_ratios(model_catalog_567_config):
     rows = {row["model"]: row for row in list_agent_image_models() if row["provider_id"] == "soon"}
     assert NB3 in rows
     assert rows[NB3]["aspect_ratios"] == GEMINI_FLASH_IMAGE_ASPECT_RATIOS
-    assert rows[NB3]["resolutions"] == ["1k", "2k", "4k"]
+    assert rows[NB3]["resolutions"] == ["1k", "2k", "4k", "8k"]
     assert rows[NB21]["aspect_ratios"] == GEMINI_FLASH_IMAGE_ASPECT_RATIOS

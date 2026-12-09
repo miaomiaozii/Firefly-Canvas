@@ -779,7 +779,8 @@
           "options": [
             "1K",
             "2K",
-            "4K"
+            "4K",
+            "8K"
           ],
           "default": "1K",
           "note": "soon 原生 generateContent 的 imageConfig.imageSize"

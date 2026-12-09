@@ -33,7 +33,7 @@ def agent_image_wire_fields(provider, model, size, quality, image_parameters, *,
             or generation.is_comfyui_provider(provider) or is_runninghub_provider(provider)):
         return None
     if effective_protocol(provider, model) == 'gemini':
-        image_config = gemini_image_config(size, image_parameters)
+        image_config = gemini_image_config(size, image_parameters, model=model)
         return {'aspect_ratio': image_config['aspectRatio'], 'resolution': image_config['imageSize']}
     if is_volcengine_provider(provider):
         return {'size': normalize_volcengine_size(size, model, preserve_size=True, image_parameters=image_parameters)}

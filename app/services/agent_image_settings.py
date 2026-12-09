@@ -7,11 +7,11 @@ from PIL import Image
 from app.core import checked_effective_image_model, effective_image_provider
 from app.services.agent_errors import agent_error
 from app.services.agent_node_state import _RATIO_PRESETS, _saved_ratio
-from firefly_generation import COMMON_IMAGE_SIZES, GEMINI_FLASH_IMAGE_ASPECT_RATIOS
+from firefly_generation import COMMON_IMAGE_SIZES, GEMINI_FLASH_IMAGE_ASPECT_RATIOS, GEMINI_NATIVE_NB3_8K_SIZES
 from firefly_projects import ProjectStoreError
 
 SPEC_UI_VALUES = {
-    "resolution": ("auto", "1k", "2k", "4k"),
+    "resolution": ("auto", "1k", "2k", "4k", "8k"),
     "quality": ("auto", "low", "medium", "high"),
     "outputFormat": ("png", "jpeg", "webp"),
 }
@@ -168,6 +168,9 @@ def model_size_for_ratio(capabilities, ratio, key, resolution, settings):
     table = (capabilities or {}).get("size_table")
     if table:
         return table.get(resolution, {}).get(ratio, "")
+    if resolution == "8k":
+        # Only model routing admits this explicit tier; these pixels are nominal geometry, not a wire size.
+        return GEMINI_NATIVE_NB3_8K_SIZES[_SIZE_RATIOS.index(ratio)] if ratio in _SIZE_RATIOS else ""
     return size_for_ratio(ratio, key, resolution, settings)
 
 

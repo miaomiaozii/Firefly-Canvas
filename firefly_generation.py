@@ -43,6 +43,7 @@ GEMINI_ASPECT_RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16",
 # #695：gemini-nano-banana-3 按用户裁定与 3.1-flash 用同一组；soon 文档只列 14 种（无 9:21）。
 GEMINI_FLASH_IMAGE_ASPECT_RATIOS = [*GEMINI_ASPECT_RATIOS, "1:4", "4:1", "8:1", "1:8"]
 # soon 原生 Nano Banana 3（#695）。参考图上限来自 https://soonstudio.ai/model/google/gemini-nano-banana-3 。
+GEMINI_NATIVE_NB3_MODEL = "gemini-nano-banana-3"
 NANO_BANANA_3_MODEL = re.compile(r"gemini-nano-banana-3(?:-(?:1k|2k|4k))?")
 NANO_BANANA_3_MAX_REFERENCE_IMAGES = 14
 # gpt-image 家族（gpt-image-2 / -all / 2.5-flare / 2.5-sunburst / gpt-image-1.5 /
@@ -66,6 +67,10 @@ COMMON_IMAGE_SIZES = {
         "3072x3840", "3840x3072", "960x3840", "3840x960", "480x3840", "3840x480",
     ],
 }
+# Nominal canvas geometry only; the native wire sends a ratio and tier (ADR 0006).
+GEMINI_NATIVE_NB3_8K_SIZES = tuple(
+    "x".join(str(2 * int(axis)) for axis in size.split("x")) for size in COMMON_IMAGE_SIZES["4k"]
+)
 ROUTED_PARAMETER_NAMES = (
     "media_type",
     "size",
@@ -287,6 +292,18 @@ def is_soon_gemini_native_image_model(provider: Mapping[str, Any] | None, model:
         return False
     value = str(soon_gemini_native_model(provider, model) or "").strip().lower()
     return value.startswith("gemini-") and ("image" in value or "nano-banana" in value)
+
+
+def is_gemini_nb3_8k_route(provider: Mapping[str, Any] | None, model: str) -> bool:
+    if str(model or "").strip().casefold() != GEMINI_NATIVE_NB3_MODEL or not provider:
+        return False
+    protocol = _effective_protocol(provider, model)
+    if protocol == "gemini":
+        return True
+    overrides = provider.get("model_protocols")
+    explicit = overrides.get(model) if isinstance(overrides, Mapping) else None
+    return (protocol == "openai" and str(explicit or "").strip().lower() != "openai"
+            and is_soon_gemini_native_image_model(provider, model))
 
 
 # #680：soon 上架自有 Nano Banana 3 前的过渡通道，只服务这一个模型，届时整块删除。
@@ -531,6 +548,13 @@ def normalize_image_model_capabilities(
         if (runware := specs.get(SOON_RUNWARE_NB3_MODEL)) and is_soon_runware_nb3_route(provider, model):
             normalized.pop("sizes", None)
             normalized.update(_soon_runware_nb3_capability(runware, raw))
+        if is_gemini_nb3_8k_route(provider, model):
+            # The canonical native capability supersedes a saved pre-8K catalog, including on explicit Gemini providers.
+            normalized.update(_soon_gemini_native_capabilities(model))
+            normalized["resolutions"].append("8k")
+            normalized["sizes"].extend(GEMINI_NATIVE_NB3_8K_SIZES)
+        elif "resolutions" in normalized:
+            normalized["resolutions"] = [tier for tier in normalized["resolutions"] if tier.strip().casefold() != "8k"]
         normalized.setdefault("media_types", ["image"])
         result[model] = normalized
     return result
@@ -779,6 +803,8 @@ def route_image_generation(
             candidates_to_check.extend(models)
         for current_model in candidates_to_check:
             mismatches = _incompatible_parameters(request_snapshot, capabilities[current_model])
+            if resolution_tag == "8k" and not is_gemini_nb3_8k_route(provider, current_model) and "resolution" not in mismatches:
+                mismatches.append("resolution")
             candidates.append((provider, current_model, capabilities[current_model], mismatches))
             if not mismatches:
                 protocol = str(provider.get("protocol") or "openai").strip().lower()

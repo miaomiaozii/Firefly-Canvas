@@ -69,7 +69,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
-from firefly_generation import ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_soon_gemini_native_image_model, normalize_video_model_capabilities
+from firefly_generation import GEMINI_NATIVE_NB3_MODEL, ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_gemini_nb3_8k_route, is_soon_gemini_native_image_model, normalize_video_model_capabilities
 from firefly_generation import checked_image_model, checked_image_models, match_seedream_image_spec
 from firefly_generation import normalize_image_model_capabilities as _normalize_image_model_capabilities
 from firefly_generation import route_image_generation as _route_image_generation, route_video_generation
@@ -4781,10 +4781,19 @@ def route_openai_image_request(provider, model, size, *, lock_model=False):
             routed_model = target_model
     return {'requested_model': requested_model, 'model': routed_model, 'params': params, 'family': family or ('gemini-image' if params else '')}
 
-def gemini_image_config(size, image_parameters=None):
+def image_requests_8k(size, image_parameters=None) -> bool:
+    resolution = image_parameters.get('resolution') if isinstance(image_parameters, dict) else None
+    return str(resolution or size or '').strip().casefold() == '8k'
+
+
+def gemini_image_config(size, image_parameters=None, *, model=''):
     explicit = image_parameters if isinstance(image_parameters, dict) else {}
     explicit_aspect = str(explicit.get('aspect_ratio') or '').strip()
     explicit_resolution = str(explicit.get('resolution') or '').strip()
+    if image_requests_8k(size, explicit):
+        if str(model or '').strip().casefold() != GEMINI_NATIVE_NB3_MODEL:
+            raise HTTPException(status_code=400, detail='只有原生 Nano Banana 3 支持 8K。')
+        return {'aspectRatio': explicit_aspect or gemini_supported_aspect_ratio(size, strict=True), 'imageSize': '8K'}
     if explicit_aspect or explicit_resolution:
         return {'aspectRatio': explicit_aspect or gemini_supported_aspect_ratio(size, strict=True), 'imageSize': (explicit_resolution or apimart_size_resolution(size)[1]).upper()}
     width, height = parse_size_pair(size)
@@ -6122,6 +6131,8 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
     字段 key 直接对应 OnlineImageRequest 的字段名（size/quality/n/reference_images）。"""
     gpt_auto_size = engine == 'api' and is_gpt_image_2_model(model)
     image_resolutions = [{'value': 'auto', 'label': '自动'}] + IMAGE_PARAM_RESOLUTIONS if gpt_auto_size else IMAGE_PARAM_RESOLUTIONS
+    if engine == 'api' and is_gemini_nb3_8k_route(provider, model):
+        image_resolutions = [*image_resolutions, {'value': '8k', 'label': '8K'}]
     size_field = {'key': 'size', 'type': 'size', 'label': '尺寸', 'ratios': IMAGE_PARAM_RATIOS, 'resolutions': image_resolutions, 'default': {'ratio': '1:1', 'resolution': 'auto' if gpt_auto_size else '1k'}}
     count_field = {'key': 'n', 'type': 'int', 'label': '数量', 'control': 'chips', 'options': [1, 2, 3, 4], 'default': 1}
     refs_field = {'key': 'reference_images', 'type': 'refs', 'label': '参考图', 'max': ONLINE_IMAGE_REFERENCE_MAX}

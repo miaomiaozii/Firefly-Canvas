@@ -13,7 +13,7 @@ from app.core import _local_upload_kind_ext, banana_model_family, bounded_seedre
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
 from app.media_types import MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_BYTES as _MEDIA_PROBE_BYTES, sniff_media_type as _sniff_media_type
 from firefly_diagnostics import emit as _diag_emit
-from firefly_generation import (SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_soon_openrouter_video_model, is_soon_provider,
+from firefly_generation import (SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_gemini_nb3_8k_route, is_soon_openrouter_video_model, is_soon_provider,
                                 match_bounded_image_model_spec, match_seedream_image_spec,
                                 soon_gemini_native_model, soon_image_size_alignment)
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, GeminiImageMissing, UpstreamImageFailure, classify_generation_failure,
@@ -1807,7 +1807,7 @@ async def save_ai_image_to_output(image_data, prefix='online_', category='output
         content = base64.b64decode(image_data['value'])
         _record_current_image_decode('base64', (time.perf_counter() - started) * 1000, len(content))
         started = time.perf_counter()
-        validate_generated_image(BytesIO(content))
+        await asyncio.to_thread(validate_generated_image, BytesIO(content))
         _record_current_image_decode('image', (time.perf_counter() - started) * 1000, len(content))
         with open(path, 'wb') as f:
             f.write(content)
@@ -1900,7 +1900,7 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     if (spec_limit := _spec_reference_limit(model)) is not None:
         _require_image_reference_limit(reference_images or [], spec_limit)
     prepared_refs = _budgeted_prepared_references((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX])
-    image_config = gemini_image_config(size, image_parameters)
+    image_config = gemini_image_config(size, image_parameters, model=model_name)
     generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
 
     def build_gemini_request(refs_list):
@@ -3042,6 +3042,11 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     # #381: An unavailable selected provider must not silently route to another account.
     provider = approved_provider if approved_provider is not None else (
         _svc._main('get_api_provider_exact')(provider_id) if preserve_model else _svc._main('get_api_provider_required')(provider_id))
+    if image_requests_8k(size, image_parameters):
+        if not is_gemini_nb3_8k_route(provider, model):
+            raise HTTPException(status_code=400, detail='只有原生 Nano Banana 3 支持 8K。')
+        # The legacy Soon multipart edit endpoint only sends 1K/2K/4K. Keep 8K on generateContent even with references.
+        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
     from app.services import soon_h3_fal as h3
     if channel := h3.model_channel(model):
         if h3.matches(provider, model):
@@ -3601,7 +3606,8 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
         except (ValueError, TypeError) as exc:
             raise ProjectStoreError('在线模型返回了无效的图片数据') from exc
         started = time.perf_counter()
-        width, height, mime_type = validate_generated_image(BytesIO(content))
+        # Full decoding validates the original before import; a single 8K JPEG can block the loop for >200 ms.
+        width, height, mime_type = await asyncio.to_thread(validate_generated_image, BytesIO(content))
         _record_current_image_decode('image', (time.perf_counter() - started) * 1000, len(content))
         filename = generated_image_filename(index, mime_type)
         record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media', project_id, content, filename, mime_type, source_info)

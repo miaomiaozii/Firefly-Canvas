@@ -11,7 +11,7 @@ from app.services.agent_model_catalog import image_spec_candidate_options
 from app.services.agent_refs import IMAGE_TYPES
 from app.services.canvas_image_refs import ReferenceGraph
 from app.services.canvas_image_selection import route_canvas_image, select_canvas_image_model
-from firefly_generation import ModelRoutingError, checked_image_models
+from firefly_generation import ModelRoutingError, checked_image_models, is_gemini_nb3_8k_route
 
 _WIRE_FIELDS = {"quality": "quality", "outputFormat": "output_format"}
 
@@ -86,6 +86,9 @@ def validate_spec_patch(node, canvas, providers, patch, *, reference_asset_ids=N
         return payloads[key]
 
     def wire_for(model, field, value):
+        # An unavailable 8K tier must not count as an alias for an existing raster tier.
+        if field == "resolution" and value == "8k" and not is_gemini_nb3_8k_route(provider, model):
+            return None
         key = model, field, value
         if key not in wire_fields:
             pair = request_for(field, value)

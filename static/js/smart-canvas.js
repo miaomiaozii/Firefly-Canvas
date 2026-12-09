@@ -342,21 +342,21 @@ const MS_GEN_MODELS = {
     custom: { label:tr('smart.custom'), modelId:'', acceptsImage:true }
 };
 const SIZE_MAP = {
-    square: {'1k':'1024x1024','2k':'2048x2048','4k':'4096x4096'},
-    portrait: {'1k':'1024x1536','2k':'1360x2048','4k':'2352x3520'},
-    portrait43: {'1k':'1008x1344','2k':'1536x2048','4k':'2448x3264'},
-    landscape43: {'1k':'1344x1008','2k':'2048x1536','4k':'3264x2448'},
-    landscape: {'1k':'1536x1024','2k':'2048x1360','4k':'3520x2352'},
-    story: {'1k':'720x1280','2k':'1152x2048','4k':'2160x3840'},
-    wide: {'1k':'1280x720','2k':'2048x1152','4k':'3840x2160'},
-    ultrawide: {'1k':'1280x544','2k':'2048x880','4k':'3840x1648'},
-    ultratall: {'1k':'544x1280','2k':'880x2048','4k':'1648x3840'},
-    portrait45: {'1k':'1152x1440','2k':'1600x2000','4k':'3072x3840'},
-    landscape45: {'1k':'1440x1152','2k':'2000x1600','4k':'3840x3072'},
-    portrait14: {'1k':'384x1536','2k':'512x2048','4k':'960x3840'},
-    landscape14: {'1k':'1536x384','2k':'2048x512','4k':'3840x960'},
-    landscape18: {'1k':'1536x192','2k':'2048x256','4k':'3840x480'},
-    portrait18: {'1k':'192x1536','2k':'256x2048','4k':'480x3840'}
+    square: {'1k':'1024x1024','2k':'2048x2048','4k':'4096x4096','8k':'8192x8192'},
+    portrait: {'1k':'1024x1536','2k':'1360x2048','4k':'2352x3520','8k':'4704x7040'},
+    portrait43: {'1k':'1008x1344','2k':'1536x2048','4k':'2448x3264','8k':'4896x6528'},
+    landscape43: {'1k':'1344x1008','2k':'2048x1536','4k':'3264x2448','8k':'6528x4896'},
+    landscape: {'1k':'1536x1024','2k':'2048x1360','4k':'3520x2352','8k':'7040x4704'},
+    story: {'1k':'720x1280','2k':'1152x2048','4k':'2160x3840','8k':'4320x7680'},
+    wide: {'1k':'1280x720','2k':'2048x1152','4k':'3840x2160','8k':'7680x4320'},
+    ultrawide: {'1k':'1280x544','2k':'2048x880','4k':'3840x1648','8k':'7680x3296'},
+    ultratall: {'1k':'544x1280','2k':'880x2048','4k':'1648x3840','8k':'3296x7680'},
+    portrait45: {'1k':'1152x1440','2k':'1600x2000','4k':'3072x3840','8k':'6144x7680'},
+    landscape45: {'1k':'1440x1152','2k':'2000x1600','4k':'3840x3072','8k':'7680x6144'},
+    portrait14: {'1k':'384x1536','2k':'512x2048','4k':'960x3840','8k':'1920x7680'},
+    landscape14: {'1k':'1536x384','2k':'2048x512','4k':'3840x960','8k':'7680x1920'},
+    landscape18: {'1k':'1536x192','2k':'2048x256','4k':'3840x480','8k':'7680x960'},
+    portrait18: {'1k':'192x1536','2k':'256x2048','4k':'480x3840','8k':'960x7680'}
 };
 // 图片比例预设：[settings 键, 比例, i18n 标签键]。SIZE_MAP 必须覆盖每个键；
 // 可用比例由服务商能力表 / model_specs.json 过滤（见 apiImageAllowedAspectRatios）。
@@ -453,13 +453,13 @@ function refreshIcons(root=document){
     syncIconButtonAccessibility(root);
 }
 
-// Lightweight XSS-safe markdown renderer for agent TUI messages
-// Escapes HTML first, then renders markdown syntax.
-// Supports: code blocks, inline code, bold, italic, links, unordered lists.
 function smartPreviewImgHtml(itemOrUrl, size=512, attrs=''){
     const original = smartOriginalMediaUrl(itemOrUrl);
     const preview = smartMediaPreviewUrl(itemOrUrl, size);
-    return `<img src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${attrs ? ` ${attrs}` : ''}>`;
+    // #701: An 8K-scale original is too heavy for selection upgrades or automatic preview fallback.
+    const longEdge = Math.max(Number(itemOrUrl?.natural_w || itemOrUrl?.width || 0), Number(itemOrUrl?.natural_h || itemOrUrl?.height || 0));
+    const previewOnly = preview !== original && longEdge >= 6144;
+    return `<img src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${previewOnly ? ' data-preview-only="1"' : ''}${attrs ? ` ${attrs}` : ''}>`;
 }
 function loadSmartOriginalImageDimensions(url){
     const src = displayMediaUrl({url:smartOriginalMediaUrl(url)});
@@ -528,7 +528,7 @@ function bindSmartPreviewImageFallbacks(root=document){
                 img.replaceWith(tpl.content.firstElementChild);
                 return;
             }
-            if(original && img.getAttribute('src') !== original) img.src = original;
+            if(img.dataset.previewOnly !== '1' && original && img.getAttribute('src') !== original) img.src = original;
         });
     });
 }
@@ -580,7 +580,7 @@ function syncSmartSelectedImageResolution(root=null){
             if(img.dataset.previewKind === 'video') return;
             const preview = img.dataset.previewSrc || '';
             const original = img.dataset.originalSrc || '';
-            if(!selectedNode){
+            if(!selectedNode || img.dataset.previewOnly === '1'){
                 delete img.dataset.selectedHighResTarget;
                 if(preview && img.getAttribute('src') !== preview) img.src = preview;
                 return;
@@ -1104,7 +1104,7 @@ function beginSmartSettingsHumanEdit(keys, node=activeComposerNode(), nodeFields
 }
 function smartHumanSettingKeys(key){
     const related = {
-        provider_id:['model'], videoProvider:['videoModel'], model:['provider_id','routingMode','ratio'], videoModel:['videoRoutingMode'],
+        provider_id:['model','resolution'], videoProvider:['videoModel'], model:['provider_id','routingMode','ratio','resolution'], videoModel:['videoRoutingMode'],
         videoMultimodal:['_videoMultimodalUserSet','videoUseFrameRoles'], videoUseFrameRoles:['videoMultimodal'],
         resolution:['ratio'], ratio:['customRatio','customRatioWidth','customRatioHeight'], msResolution:['msRatio'], msRatio:['msCustomRatio','msCustomRatioWidth','msCustomRatioHeight'],
         customRatioWidth:['customRatio','ratio'], customRatioHeight:['customRatio','ratio'], msCustomRatioWidth:['msCustomRatio','msRatio'], msCustomRatioHeight:['msCustomRatio','msRatio'],
@@ -3270,6 +3270,11 @@ function apiImageSize(ratioValue, resolutionValue, customRatioValue='', customSi
     const resolutionKey = resolutionValue || '1k';
     if(ratioValue === 'custom' || ratioValue === 'source'){
         const parsed = parseRatioValue(customRatioValue);
+        if(resolutionKey === '8k'){
+            // #701: Native 8K accepts the nominal preset pixels, not independently calculated dimensions.
+            const preset = IMAGE_RATIO_PRESETS.find(([, ratio]) => parseRatioValue(ratio) === parsed);
+            return SIZE_MAP[preset?.[0] || 'square']['8k'];
+        }
         const longSide = RES_LONG_SIDE[resolutionKey] || 1024;
         if(parsed){
             const pixelLimit = RES_PIXEL_LIMIT[resolutionKey] || (longSide * longSide);
@@ -3353,6 +3358,13 @@ function apiImageUsesExplicitResolution(sourceSettings=settings){
     const capabilities = provider?.image_model_capabilities?.[String(sourceSettings?.model || '').trim()];
     if(capabilities) return capabilities.arbitrary_resolution === true || (Array.isArray(capabilities.resolutions) && capabilities.resolutions.length > 0);
     return true;
+}
+function apiImageSupportsNativeNb3EightK(sourceSettings=settings){
+    const model = String(sourceSettings?.model || '').trim();
+    if(sourceSettings?.engine !== 'api' || sourceSettings.apiKind === 'video' || model !== 'gemini-nano-banana-3') return false;
+    const provider = apiProviderById(String(sourceSettings.provider_id || '').trim());
+    const resolutions = provider?.image_model_capabilities?.[model]?.resolutions;
+    return Array.isArray(resolutions) && resolutions.includes('8k');
 }
 function apiImageBoundedCapability(sourceSettings=settings){
     if(!isApiLikeEngine(sourceSettings?.engine) || sourceSettings.apiKind === 'video') return null;
@@ -3474,6 +3486,7 @@ function normalizeApiSizeSettings(prefix=''){
     const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
     if(!settings[resKey]) settings[resKey] = allowAuto ? defaultSmartApiResolution(settings.model) : '1k';
     if(!allowAuto && settings[resKey] === 'auto') settings[resKey] = '1k';
+    if(!prefix && settings[resKey] === '8k' && !apiImageSupportsNativeNb3EightK(settings)) settings[resKey] = '1k';
     if(settings[resKey] === 'auto' && !settings[ratioKey]) settings[ratioKey] = 'square';
 }
 function updateProviderModels(){ renderDynamicParams(); }
@@ -3990,6 +4003,12 @@ function sourceSizePickerOption(prefix, capability){
     }
     return ['source', source || tr('smart.sizeRatioSource'), adaptive];
 }
+function sizePickerPresetResolutions(prefix, capability){
+    if(capability) return capability.resolutions || [];
+    const tiers = ['1k','2k','4k'];
+    if(!prefix && apiImageSupportsNativeNb3EightK(settings)) tiers.push('8k');
+    return tiers;
+}
 function renderSizePickerControl(prefix='', includeSource=false){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
@@ -4001,7 +4020,8 @@ function renderSizePickerControl(prefix='', includeSource=false){
         normalizeBoundedImageSize(settings, capability);
     } else if(!prefix) alignRatioToModel(settings);
     const scope = sizePickerScope(prefix);
-    const options = capability ? capability.resolutions || [] : ['1k','2k','4k'];
+    const options = sizePickerPresetResolutions(prefix, capability);
+    const native8kNote = options.includes('8k') && apiImageSupportsNativeNb3EightK(settings) ? escapeHtml(tr('smart.sizeNativeNb3EightKNote')) : '';
     const currentRes = settings[resKey] || ((!prefix && settings.engine === 'api') ? defaultSmartApiResolution(settings.model) : '1k');
     const currentRatio = settings[ratioKey] || 'square';
     const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
@@ -4043,7 +4063,7 @@ function renderSizePickerControl(prefix='', includeSource=false){
                     ${ratios.map(([value, label, sub]) => `<button type="button" class="size-picker-option ${value === currentRatio ? 'active' : ''}" data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><small>${escapeHtml(sub)}</small></button>`).join('')}
                 </div>
                 <div class="size-picker-list">
-                    ${options.map(value => `<button type="button" class="size-picker-option ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}"><span>${value.toUpperCase()}</span></button>`).join('')}
+                    ${options.map(value => `<button type="button" class="size-picker-option ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}"><span>${value.toUpperCase()}</span>${value === '8k' && native8kNote ? `<small class="size-picker-8k-note">${native8kNote}</small>` : ''}</button>`).join('')}
                 </div>
             </div>` : ''}
             ${scope === 'custom' ? `<div class="size-picker-pane size-picker-custom">
@@ -4052,6 +4072,7 @@ function renderSizePickerControl(prefix='', includeSource=false){
                     <div class="size-custom-presets">
                         ${options.map(value => `<button type="button" class="size-custom-preset-btn ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}">${value.toUpperCase()}</button>`).join('')}
                     </div>
+                    ${native8kNote ? `<small class="size-picker-8k-note">8K · ${native8kNote}</small>` : ''}
                     <div class="size-custom-row"><input type="number" data-param="${wKey}" value="${escapeHtml(settings[wKey] || '')}" placeholder="${escapeHtml(tr('canvas.width'))}"><span>×</span><input type="number" data-param="${hKey}" value="${escapeHtml(settings[hKey] || '')}" placeholder="${escapeHtml(tr('canvas.height'))}"></div>
                 </div>
             </div>` : ''}
@@ -4497,6 +4518,7 @@ function setDynamicSetting(key, value, {human=false}={}){
         // Keep the saved model when switching to a provider that offers it (#465).
         settings.model = (previousProvider !== settings.provider_id && selection.selectedModel) || selection.models[0] || '';
     }
+    if((key === 'provider_id' || key === 'model') && settings.resolution === '8k' && !apiImageSupportsNativeNb3EightK(settings)) settings.resolution = '1k';
     if(key === 'videoProvider') settings.videoModel = '';
     if(key === 'model') alignRatioToModel(settings);
     if(key === 'model' && settings.routingMode !== 'manual') settings.routingMode = 'manual';
@@ -4650,7 +4672,7 @@ function bindDynamicParams(){
                 if(capability){
                     if(settings[resKey] === 'custom') settings[resKey] = '';
                     normalizeBoundedImageSize(settings, capability);
-                } else if(!['1k','2k','4k'].includes(settings[resKey])){
+                } else if(!sizePickerPresetResolutions(prefix, capability).includes(settings[resKey])){
                     settings[resKey] = sizePickerDefaultResolution(prefix);
                 }
             }
@@ -9422,6 +9444,11 @@ function transplantSmartMediaElements(oldNodeEl, newNodeEl){
             oldMedia.alt = newMedia.getAttribute('alt') || oldMedia.getAttribute('alt') || '';
             oldMedia.style.cssText = newMedia.style.cssText;
             oldMedia.dataset.originalSrc = newMedia.dataset?.originalSrc || oldMedia.dataset?.originalSrc || '';
+            if(newMedia.dataset.previewOnly === '1'){
+                oldMedia.dataset.previewOnly = '1';
+                oldMedia.dataset.previewSrc = newMedia.dataset.previewSrc;
+                if(oldMedia.getAttribute('src') !== oldMedia.dataset.previewSrc) oldMedia.src = oldMedia.dataset.previewSrc;
+            } else delete oldMedia.dataset.previewOnly;
             newMedia.replaceWith(oldMedia);
             return;
         }
@@ -9463,7 +9490,7 @@ function bindImageProxyFallback(imgEl, itemOrUrl){
     if(!imgEl || imgEl.dataset.proxyFallbackBound === '1') return;
     imgEl.dataset.proxyFallbackBound = '1';
     imgEl.addEventListener('error', () => {
-        if(imgEl.dataset.proxyFallbackTried === '1') return;
+        if(imgEl.dataset.previewOnly === '1' || imgEl.dataset.proxyFallbackTried === '1') return;
         const fallback = proxiedMediaUrl(itemOrUrl);
         if(!fallback || fallback === imgEl.getAttribute('src')) return;
         imgEl.dataset.proxyFallbackTried = '1';
@@ -11888,7 +11915,7 @@ function measureSmartNodeImages(){
         if(!node || !image || image.natural_w || image.natural_h) return;
         const isPreview = isSmartPreviewImage(imgEl);
         const originalSrc = imgEl.dataset?.originalSrc || image.url || '';
-        if(isPreview && imgEl.dataset?.previewKind !== 'video' && originalSrc && !image._naturalSizeLoading){
+        if(isPreview && imgEl.dataset.previewOnly !== '1' && imgEl.dataset.previewKind !== 'video' && originalSrc && !image._naturalSizeLoading){
             image._naturalSizeLoading = true;
             loadSmartOriginalImageDimensions(originalSrc).then(size => {
                 image._naturalSizeLoading = false;

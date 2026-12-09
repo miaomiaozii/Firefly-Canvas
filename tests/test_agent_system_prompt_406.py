@@ -265,6 +265,11 @@ def test_reference_numbers_come_from_attached_enabled_role_order_not_guesses(sub
         assert "replace 只替换 Agent 参考图，不替换用户连线" in prompt
 
 
+def test_only_selects_8k_under_the_existing_explicit_resolution_rule(submissions):
+    for submitted in submissions:
+        assert "提高分辨率或质量可能增加费用，只有用户明确要求才改。不要自行选择 8K。" in submitted["prompt"]
+
+
 def test_recovers_by_real_failure_code_with_one_shared_approved_retry_budget(submissions):
     for submitted in submissions:
         prompt = submitted["prompt"]

@@ -1141,6 +1141,9 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .size-picker-option.active { background:var(--card); border-color:var(--line); color:var(--text); }
 .size-picker-option span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--font-caption); font-weight:800; }
 .size-picker-option small { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--faint); font-size:var(--font-caption, 11px); font-weight:650; }
+.size-picker-option[data-smart-value="8k"] { grid-template-columns:auto minmax(0,1fr); }
+.size-picker-option .size-picker-8k-note, .size-custom-box .size-picker-8k-note { color:var(--muted); white-space:normal; font-size:var(--font-caption); line-height:1.35; }
+.size-custom-box .size-picker-8k-note { display:block; margin-bottom:8px; }
 .size-picker-custom { padding:8px; display:flex; flex-direction:column; gap:7px; }
 .size-custom-box { padding:8px; border-radius:10px; border:1px solid var(--line); background:var(--soft); }
 .size-custom-title { margin-bottom:6px; color:var(--text); font-size:var(--font-caption); font-weight:800; }
@@ -4296,12 +4299,14 @@ button.prompt-flow-context-image { cursor:pointer; }
 .agent-batch-notice { margin:6px 0; color:var(--danger); }
 .agent-batch-card button:disabled { opacity:.55; cursor:default; }
 .agent-batch-editor { width:min(640px, calc(100vw - 32px)); max-height:85vh; box-sizing:border-box; padding:16px; overflow:auto; border:1px solid var(--line); border-radius:10px; color:var(--ink, var(--text)); background:var(--surface, var(--card)); }
+.theme-dark .agent-batch-editor { color-scheme:dark; }
 .agent-batch-editor::backdrop { background:color-mix(in srgb, var(--shadow-color) 42%, var(--transparent)); }
 .agent-batch-editor p { margin:8px 0; }
 .agent-batch-editor details { border-top:1px solid var(--line); padding:8px 0; }
 .agent-batch-editor form, .agent-batch-editor form label { display:grid; gap:4px; }
 .agent-batch-editor form { gap:8px; margin:8px 0 0; }
-.agent-batch-editor-fields { display:grid; gap:8px; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); }
+.agent-batch-editor-fields { display:grid; gap:8px; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); align-items:start; }
+.agent-batch-resolution-estimate { color:var(--muted); line-height:1.35; }
 .agent-batch-editor input, .agent-batch-editor textarea { min-width:0; padding:6px; border:1px solid var(--line); border-radius:4px; color:inherit; font:inherit; background:var(--surface-sunken, var(--soft)); }
 .agent-batch-editor button[type="submit"] { justify-self:start; }
 .agent-batch-editor [role="alert"], .agent-batch-diagnosis-warning { color:var(--danger); }

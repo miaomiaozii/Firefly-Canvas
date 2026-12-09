@@ -58,6 +58,38 @@ def test_image_spec_write_uses_exact_ui_values(field, value):
     assert caught.value.detail["code"] == "INVALID_ARGUMENT"
 
 
+@pytest.mark.parametrize("model,base_url,protocols,available", [
+    ("gemini-nano-banana-3", "https://api.soonstudio.ai/v1", {}, True),
+    ("gemini-nano-banana-3", "https://api.soonstudio.ai/v1", {"gemini-nano-banana-3": "openai"}, False),
+    ("runware/google-gemini-nano-banana-3", "https://api.soonstudio.ai/v1", {}, False),
+    ("gemini-nano-banana-2.1", "https://api.soonstudio.ai/v1", {}, False),
+    (_GPT, "https://test.invalid/v1", {}, False),
+])
+def test_8k_is_a_proven_agent_tool_setting_only_on_the_native_route(model, base_url, protocols, available):
+    providers = [_image_spec_provider(model, base_url=base_url, model_protocols=protocols)]
+    patch = {"resolution": "8k"}
+    assert validate_patch(patch) == patch
+    node = _image_node(model)
+    options = agent_image_spec_validation.validate_spec_patch(node, {}, providers, {}, options_for="resolution")
+    assert "4k" in options
+    assert ("8k" in options) is available
+    if available:
+        agent_image_spec_validation.validate_spec_patch(node, {}, providers, patch)
+    else:
+        with pytest.raises(HTTPException) as caught:
+            agent_image_spec_validation.validate_spec_patch(node, {}, providers, patch)
+        _invalid_details(caught, "resolution", options)
+
+
+def test_auto_cannot_use_8k_to_narrow_the_agent_model_candidates():
+    native, other = "gemini-nano-banana-3", "gemini-nano-banana-2.1"
+    providers = [_image_spec_provider(native, other, base_url="https://api.soonstudio.ai/v1")]
+    node = _image_node(native, routingMode="auto")
+    with pytest.raises(HTTPException) as caught:
+        agent_image_spec_validation.validate_spec_patch(node, {}, providers, {"resolution": "8k"})
+    _invalid_details(caught, "resolution", ["1k", "2k", "4k"])
+
+
 def test_wire_filter_rejects_soon_quality_and_response_format(monkeypatch):
     soon = _image_spec_provider(_GPT, provider_id="soon", base_url="https://api.soonstudio.ai/v1",
                      model_request_modes={_GPT: "openai-json"})

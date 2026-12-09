@@ -1447,8 +1447,18 @@ function bindSmartHistoryImage(image, historyId, outputIndex){
     };
 }
 
+function smartHistoryEstimatedResolutionTier(longest){
+    if(longest >= 6144) return '8K';
+    if(longest >= 3072) return '4K';
+    if(longest >= 1536) return '2K';
+    if(longest >= 768) return '1K';
+    return '';
+}
+
 function smartHistoryResolutionTier(log, outputs=[]){
     if(log?.kind === 'video' || log?.outputKind === 'video' || outputs.some(item => item?.kind === 'video' || outputUrlLooksVideo(item?.url || ''))) return '';
+    const sentTier = normalizedResolutionTier(log?.gemini_image_config?.imageSize);
+    if(sentTier) return sentTier;
     const sources = [log?.params, log?.request, log?.runSettings].filter(Boolean);
     for(const source of sources){
         const tier = normalizedResolutionTier(source.resolution || source.image_size || source.imageSize || '');
@@ -1456,16 +1466,11 @@ function smartHistoryResolutionTier(log, outputs=[]){
     }
     for(const source of sources){
         const parsed = canvasCore.parseSizeValue(source.size || '');
-        const longest = Math.max(Number(parsed?.width || 0), Number(parsed?.height || 0));
-        if(longest >= 3072) return '4K';
-        if(longest >= 1536) return '2K';
-        if(longest >= 768) return '1K';
+        const tier = smartHistoryEstimatedResolutionTier(Math.max(Number(parsed?.width || 0), Number(parsed?.height || 0)));
+        if(tier) return tier;
     }
     const longest = outputs.reduce((maxValue, item) => Math.max(maxValue, Number(item?.natural_w || item?.width || 0), Number(item?.natural_h || item?.height || 0)), 0);
-    if(longest >= 3072) return '4K';
-    if(longest >= 1536) return '2K';
-    if(longest >= 768) return '1K';
-    return '';
+    return smartHistoryEstimatedResolutionTier(longest);
 }
 
 function smartHistorySizeSummary(log, outputs=[]){
@@ -1704,7 +1709,7 @@ function syncSmartHistoryDetailGeometry(box, config, item){
     const warning = row.querySelector('.smart-log-detail-size-warning');
     // #698: The saved native wire config and measured original pixels are authoritative, not the layout or preview.
     const ratio = /^(\d{1,6}):(\d{1,6})$/.exec(config?.aspectRatio);
-    const tier = /^([124])K$/.exec(config?.imageSize);
+    const tier = /^([1248])K$/.exec(config?.imageSize);
     const {natural_w:width, natural_h:height} = item;
     row.hidden = !ratio || !tier || !(Number(ratio[1]) > 0 && Number(ratio[2]) > 0)
         || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0;
@@ -3194,7 +3199,7 @@ function normalizedSizeLabel(value){
     return w > 0 && h > 0 ? `${Math.round(w)} x ${Math.round(h)}` : '';
 }
 function normalizedResolutionTier(value){
-    const match = String(value || '').trim().toLowerCase().match(/^([124])\s*k$/);
+    const match = String(value || '').trim().toLowerCase().match(/^([1248])\s*k$/);
     return match ? `${match[1]}K` : '';
 }
 function smartOutputAtPreservedPosition(outputs, preservedOutputId, fallbackPosition){

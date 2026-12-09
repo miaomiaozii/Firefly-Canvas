@@ -71,7 +71,7 @@ def ns():
                  mark_accepted=lambda: None, logger=__import__('logging').getLogger('t493'),
                  _GENERATION_DOWNLOAD_MAX_BYTES=1024**3, _GENERATION_DOWNLOAD_MIN_PARALLEL=2*1024**2,
                  _GENERATION_DOWNLOAD_CHUNK_BYTES=1024**2, _GENERATION_DOWNLOAD_MAX_WORKERS=6)
-    bind_poll_download_ast('app/core.py', {'ensure_public_generation_target', 'effective_protocol', 'effective_image_request_mode',
+    bind_poll_download_ast('app/core.py', {'image_requests_8k', 'ensure_public_generation_target', 'effective_protocol', 'effective_image_request_mode',
                         'normalize_image_request_mode', 'httpx_request_with_transient_retries', 'image_task_data', 'image_task_status',
                         'bounded_seedream_size', 'image_task_fail_reason', 'IMAGE_TASK_SUCCESS_STATUSES',
                         'IMAGE_TASK_FAILED_STATUSES'}, scope)

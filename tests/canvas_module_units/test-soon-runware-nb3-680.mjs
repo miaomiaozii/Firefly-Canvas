@@ -19,7 +19,7 @@ const capability = {
 };
 const source = readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8');
 
-function fixture(extra={}){
+function fixture(extra={}, modelCapability=capability){
     const settings = {engine:'api', apiKind:'image', provider_id:'soon', routingMode:'manual',
         model, ratio:'square', resolution:'1k', ...extra};
     const {ctx} = createCanvasContext();
@@ -36,7 +36,7 @@ function fixture(extra={}){
         savedSettings:settings, modelSpecs:specs,
         canvasState:{nodes:[resultNode], selectedImage:{nodeId:'',index:-1}},
         canvasDefaultSmartSettings:{}, SMART_ONLINE_ENGINES:new Set(['api','volcengine']),
-        providers:[{id:'soon', image_models:[model], image_model_capabilities:{[model]:capability}}],
+        providers:[{id:'soon', image_models:[...new Set([model, settings.model])], image_model_capabilities:{[model]:capability, [settings.model]:modelCapability}}],
         activeComposerNode:() => resultNode,
         canvasProjectDeleted:() => false,
         beginSmartPendingHistoryLog:() => `pending-${submissionSeq}`,
@@ -74,8 +74,51 @@ test('picker offers the 14 schema ratios and 1K/2K/4K, without custom pixels or 
     assert.equal(ctx.apiImageOutputFormat(settings), 'webp');
     const picker = ctx.renderSizePickerControl();
     for(const tier of capability.resolutions) assert.match(picker, new RegExp(`data-smart-value="${tier}"`));
-    assert.doesNotMatch(picker, /data-smart-value="8k"/);
+    assert.doesNotMatch(picker, /data-smart-value="8k"|20–40 MB/);
     assert.match(picker, /data-size-scope="custom"[^>]*disabled/);
+});
+
+const nativeModel = 'gemini-nano-banana-3';
+const nativeRatios = specs.image_models[nativeModel].parameters.aspect_ratio.options;
+const nativeCapability = {aspect_ratios:nativeRatios, resolutions:['1k','2k','4k','8k']};
+
+test('#701: only the advertised native NB3 picker offers 8K with a nearby non-modal hint', () => {
+    const {ctx, settings} = fixture({model:nativeModel, resolution:'8k'}, nativeCapability);
+    const picker = ctx.renderSizePickerControl();
+    for(const tier of nativeCapability.resolutions) assert.match(picker, new RegExp(`data-smart-value="${tier}"`));
+    assert.match(picker, /class="size-picker-option active"[^>]*data-smart-value="8k"><span>8K<\/span><small[^>]*>约 2–3 分钟，单张约 20–40 MB<\/small>/);
+    assert.doesNotMatch(picker, /<dialog|role="(?:alertdialog|dialog)"/);
+    assert.match(ctx.sizePickerLabel(), /1:1 · 8K/);
+
+    const without8k = fixture({model:nativeModel}, {...nativeCapability, resolutions:['1k','2k','4k']});
+    assert.doesNotMatch(without8k.ctx.renderSizePickerControl(), /data-smart-value="8k"|20–40 MB/);
+    const alias = fixture({model:'gemini-nano-banana-3-4k', resolution:'8k'}, nativeCapability);
+    alias.ctx.normalizeApiSizeSettings();
+    assert.equal(alias.settings.resolution, '1k');
+    assert.doesNotMatch(alias.ctx.renderSizePickerControl(), /data-smart-value="8k"|20–40 MB/);
+
+    Object.assign(ctx, {
+        persistActiveSmartSettings:() => {}, rememberRecentSmartSettings:() => {},
+        renderDynamicParams:() => {}, syncRunButtonState:() => {}, normalizeSmartVideoModeSettings:() => {},
+    });
+    ctx.setDynamicSetting('model', model);
+    assert.equal(settings.resolution, '1k', 'switching to Runware must not retain a hidden 8K selection');
+    assert.doesNotMatch(ctx.renderSizePickerControl(), /data-smart-value="8k"|20–40 MB/);
+});
+
+test('#701: native NB3 8K submits the selected ratio, lowercase tier and doubled nominal 4K dimensions', async () => {
+    const {ctx, calls, run} = fixture({model:nativeModel, resolution:'8k'}, nativeCapability);
+    const presets = ctx.apiImageRatioPresets();
+    assert.deepEqual(Array.from(presets, ([, ratio]) => ratio).sort(), [...nativeRatios].sort());
+    for(const [key, ratio] of presets){
+        await run(0, {ratio:key});
+        const [payload] = calls.splice(0);
+        const expected = ctx.apiImageSize(key, '4k').split('x').map(side => Number(side) * 2).join('x');
+        assert.deepEqual([payload.model,payload.aspect_ratio,payload.resolution,payload.size], [nativeModel,ratio,'8k',expected]);
+        if(ratio === '1:1') assert.deepEqual([payload.width,payload.height], ['8192','8192']);
+    }
+    await run(0, {ratio:'source', customRatio:'16:9'});
+    assert.deepEqual([calls[0].size, calls[0].aspect_ratio, calls[0].resolution], ['7680x4320','16:9','8k']);
 });
 
 test('every ratio and tier submits the exact table size', async () => {

@@ -182,6 +182,31 @@ test('editor starts with keep-current choices and saves only changes using the c
     assert.doesNotMatch(h.html(), /data-agent-approval-id="batch-confirm-1"/);
 });
 
+test('only eligible native Agent rows offer 8K, and explicit selection only requests re-preflight', () => {
+    for (const [model, supported] of [['gemini-nano-banana-3', true], ['gemini-nano-banana-3', false],
+        ['runware/google-gemini-nano-banana-3', false]]) {
+        const h = setup();
+        const g = gate([row({ model, ...(supported && { supports_8k: true }) })]);
+        h.event(g);
+        const confirmation = h.state.pendingConfirms.get(g.confirm_id);
+        let editor = openEditor(h, confirmation);
+        if (supported) {
+            assert.match(editor.dialog.innerHTML, /<option value="8k">8K<\/option>/);
+            assert.match(editor.dialog.innerHTML, /约 2–3 分钟，单张约 20–40 MB/);
+        } else assert.doesNotMatch(editor.dialog.innerHTML, /value="8k"|20–40 MB/);
+        editor.submit({ model });
+        assert.equal(h.calls.length, 0, '8K must not be selected based on capability alone');
+        editor = openEditor(h, confirmation);
+        editor.submit({ model, resolution: '8k' });
+        assert.equal(h.calls.length, supported ? 1 : 0);
+        if (supported) {
+            assert.match(h.calls[0].url, /\/preview\/edit$/);
+            assert.deepEqual(JSON.parse(h.calls[0].options.body).patch, { runSettings: { resolution: '8k' } });
+            assert.equal(h.state.pendingConfirms.get(g.confirm_id), confirmation);
+        }
+    }
+});
+
 test('editing only the prompt leaves null and legacy missing settings out of the patch', () => {
     for (const item of [{ item_id: 'item-a', user_prompt: 'user text', count: 1 }, row({ ...soon, model: null, provider: null })]) {
         const h = setup();

@@ -133,7 +133,7 @@ def pipeline(monkeypatch, tmp_path):
            'open_reference_preparation', 'record_reference_preparation',
            '_seedream_reference_pixel_limit', '_budgeted_prepared_references', '_prepare_json_image_references',
            '_reference_report', '_budgeted_json_send'}, ns)
-    bodies('app/core.py', {'gemini_image_config', 'validate_generated_image', 'bounded_seedream_size',
+    bodies('app/core.py', {'gemini_image_config', 'image_requests_8k', 'validate_generated_image', 'bounded_seedream_size',
            'normalize_volcengine_size', '_configured_bounded_image_specs'}, ns)
     bodies('app/services/providers.py', {'_soon_url_verified_target', '_soon_url_auto_provider',
            '_soon_reference_edit_provider'}, ns)
