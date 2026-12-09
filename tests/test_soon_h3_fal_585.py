@@ -3,6 +3,8 @@ import asyncio
 import base64
 import io
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
@@ -58,6 +60,10 @@ def h3_fal_585(soon_edits_590):
     h.first_status_seen = Event()
     h.release_first_status = Event()
     h.cancel_terminal_history = None
+    h.cancel_put_seen = Event()
+    h.hold_cancel_put = False
+    h.release_cancel_put = Event()
+    h.cancel_status = 307
     asset_receive = h.receive
 
     async def receive(request):
@@ -104,15 +110,22 @@ def h3_fal_585(soon_edits_590):
             assert request.headers['authorization'] == f'Bearer {_KEY}'
             with h.reopen() as reader:
                 h.cancel_terminal_history = h.history_entry(reader)
+            h.cancel_put_seen.set()
+            if h.hold_cancel_put:
+                async with asyncio.timeout(4):
+                    while not h.release_cancel_put.is_set():
+                        await asyncio.sleep(0.01)
+            if h.cancel_status == 'transport-error':
+                raise httpx.ReadTimeout('cancel ACK unavailable', request=request)
             # A cancellation redirect must not move paid credentials to a different origin.
-            return httpx.Response(307, headers={'Location': 'https://receipt-585.invalid/cancel'})
+            return httpx.Response(h.cancel_status, headers={'Location': 'https://receipt-585.invalid/cancel'})
         raise AssertionError(f'unexpected outbound call: {request.method} {url}')
 
     h.receive = receive
 
     def native_transport(_target, *, direct, **options):
         assert direct is False
-        return httpx.AsyncClient(transport=httpx.MockTransport(receive), trust_env=False, **options)
+        return httpx.AsyncClient(transport=httpx.MockTransport(h.receive), trust_env=False, **options)
 
     h.monkeypatch.setattr(generation, '_create_upstream_async_client', native_transport)
     h.monkeypatch.setattr(generation, 'RESPONSES_POLL_INTERVAL', 0.01)
@@ -370,6 +383,144 @@ def test_585_soon_h3_explicit_cancel_puts_only_a_bound_receipt_once(h3_fal_585, 
     if bound:
         assert h.cancel_terminal_history['status'] == 'cancelled'
     assert _KEY not in json.dumps(history)
+
+
+@pytest.mark.parametrize('cancel_status', [204, 307, 503, 'transport-error', 'unbound'])
+def test_684_agent_h3_cancel_copy_depends_on_bound_put_outcome(h3_fal_585, cancel_status):
+    h = h3_fal_585
+    _set_agent_h3(h)
+    h.hold_first_status = True
+    h.cancel_status = cancel_status
+    if cancel_status == 'unbound':
+        h.fal_reply['cancel_url'] = str(_CANCEL.copy_with(host='receipt-585.invalid'))
+    batch = start_batch(h, ('result',), max_retries=3)
+    try:
+        assert h.first_status_seen.wait(4), h.calls
+        (_, pending), = h.first_poll_pending
+        h.task_id = pending['taskId']
+        url = f'/api/project-library/{h.pid}/image-generation-tasks/{h.task_id}/cancel'
+        response = h.client.post(url)
+        assert response.status_code == 200, response.text
+        assert h.client.post(url).json()['result'] == response.json()['result']
+    finally:
+        h.release_first_status.set()
+
+    final = status_until(h, batch, lambda data: data['status'] in {'done', 'paused', 'stopped'})
+    row, = final['items']
+    assert row['attempts'] == final['spent'] == 1
+    bound = cancel_status != 'unbound'
+    assert h.calls == [('POST', h.posts[0].url), ('GET', _STATUS), *([('PUT', _CANCEL)] if bound else [])]
+    if bound:
+        assert h.cancel_terminal_history['status'] == 'cancelled'
+    expected = '任务已取消' if cancel_status == 204 else '任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。'
+    assert response.json()['result']['history_record']['error'] == expected
+    status = h.client.get(f'/api/projects/{h.pid}/generate/tasks/{h.task_id}', headers={'X-Agent-Project': h.pid}).json()
+    assert (status['status'], status['error'], status['result']['history_record']['error']) == ('cancelled', expected, expected)
+    assert h.read_browser_task()['error'] == expected
+    with h.reopen() as reader:
+        history = h.history_entry(reader)
+    assert (history['status'], history['error'], history['outputs']) == ('cancelled', expected, [])
+    assert _KEY not in json.dumps(history)
+
+
+def test_684_agent_h3_parallel_cancel_does_not_repeat_bound_put(h3_fal_585):
+    h = h3_fal_585
+    _set_agent_h3(h)
+    h.hold_first_status = h.hold_cancel_put = True
+    h.cancel_status = 204
+    batch = start_batch(h, ('result',), max_retries=3)
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        try:
+            assert h.first_status_seen.wait(4), h.calls
+            (_, pending), = h.first_poll_pending
+            h.task_id = pending['taskId']
+            url = f'/api/project-library/{h.pid}/image-generation-tasks/{h.task_id}/cancel'
+            first = requests.submit(h.client.post, url)
+            assert h.cancel_put_seen.wait(4), h.calls
+            assert h.cancel_terminal_history['status'] == 'cancelled'
+            assert h.client.post(url).status_code == 409
+        finally:
+            h.release_cancel_put.set()
+            h.release_first_status.set()
+        response = first.result(timeout=4)
+    assert response.status_code == 200, response.text
+    assert response.json()['result']['history_record']['error'] == '任务已取消'
+    final = status_until(h, batch, lambda data: data['status'] in {'done', 'paused', 'stopped'})
+    assert final['spent'] == 1
+    assert h.calls == [('POST', h.posts[0].url), ('GET', _STATUS), ('PUT', _CANCEL)]
+
+
+@pytest.mark.parametrize('one_cancel_status', [204, 503, 'unbound', 'already-settled'])
+def test_684_agent_h3_all_unresolved_slots_must_confirm_cancel(h3_fal_585, one_cancel_status):
+    h = h3_fal_585
+    _set_agent_h3(h)
+    node = h.store.find_canvas_node(h.pid, 'result')
+    patch_node(h, 'result', runSettings={**node['runSettings'], 'count': 2})
+    ids = (_REQUEST_ID, f'{_REQUEST_ID}-sibling')
+    submits, polls, cancels = [], [], []
+    ready, release = Event(), Event()
+    settled = one_cancel_status == 'already-settled'
+
+    async def receive(request):
+        if request.method == 'POST':
+            assert request.url == httpx.URL(f'{_QUEUE}/edit')
+            upstream = ids[len(submits)]
+            submits.append(upstream)
+            reply = {k: str(v).replace(_REQUEST_ID, upstream) if isinstance(v, str) else v
+                     for k, v in h.fal_reply.items()}
+            if upstream == ids[0] and one_cancel_status == 'unbound':
+                reply['cancel_url'] = str(_CANCEL.copy_with(host='receipt-585.invalid'))
+            return httpx.Response(200, json=reply)
+        if request.method == 'GET':
+            if settled and request.url == _RESULT:
+                return httpx.Response(200, json={'images': [{'b64_json': base64.b64encode(h.output).decode()}]})
+            polls.append(request.url)
+            if len(polls) == 2:
+                ready.set()
+            if settled and request.url == _STATUS:
+                return httpx.Response(200, json={'status': 'COMPLETED', 'request_id': ids[0]})
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            raise AssertionError('hold the unresolved polls until cancelled')
+        assert request.method == 'PUT'
+        index = [str(_CANCEL).replace(_REQUEST_ID, upstream) for upstream in ids].index(str(request.url))
+        cancels.append(index)
+        with h.reopen() as reader:
+            assert h.history_entry(reader)['status'] == 'cancelled'
+        return httpx.Response(503 if index == 0 and one_cancel_status != 204 else 204)
+
+    h.receive = receive
+    batch = start_batch(h, ('result',), max_retries=3)
+    try:
+        assert ready.wait(4), (submits, polls)
+        deadline = time.monotonic() + 4
+        while True:
+            with h.reopen() as reader:
+                pending, = [item for node in reader.canvas(h.pid)['nodes'] for item in node.get('pendingTasks', [])]
+            slots = pending['provider_task']['slots']
+            assert len(slots) == 2
+            if not settled or any(slot.get('settled') for slot in slots.values()):
+                break
+            assert time.monotonic() < deadline, slots
+            time.sleep(0.02)
+        h.task_id = pending['taskId']
+        response = h.client.post(f'/api/project-library/{h.pid}/image-generation-tasks/{h.task_id}/cancel')
+        assert response.status_code == 200, response.text
+    finally:
+        release.set()
+    final = status_until(h, batch, lambda data: data['status'] in {'done', 'paused', 'stopped'})
+    row, = final['items']
+    assert (row['attempts'], final['spent']) == (1, 2)
+    assert submits == list(ids)
+    assert {str(url) for url in polls} == {str(_STATUS).replace(_REQUEST_ID, upstream) for upstream in ids}
+    assert sorted(cancels) == ([1] if settled or one_cancel_status == 'unbound' else [0, 1])
+    expected = ('任务已取消' if settled or one_cancel_status == 204
+                else '任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。')
+    assert response.json()['result']['history_record']['error'] == expected
+    with h.reopen() as reader:
+        history = h.history_entry(reader)
+        assert history['error'] == expected
+        assert len(history['outputs']) == int(settled)
 
 
 def test_585_soon_h3_agent_approval_persists_owner_before_poll(h3_fal_585):

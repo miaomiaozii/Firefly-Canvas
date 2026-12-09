@@ -2189,6 +2189,10 @@ async def wait_for_task_core(project_id: str, task_id: str, timeout: int = 120) 
     }
 
 
+_IMAGE_CANCELLED = '任务已取消'
+_IMAGE_CANCELLED_POSSIBLE_CHARGE = '任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。'
+
+
 class _AgentImageLifecycle:
     """A3 adapter for the project image task; owns attribution, not generation."""
 
@@ -2213,6 +2217,10 @@ class _AgentImageLifecycle:
         self.dispatch_inputs = None
         self.registration_started = False
         self.archived = []
+        self.runware_maybe_submitted = set()
+        self.h3_cancel_receipt = None
+        self.h3_cancel_attempted = False
+        self.h3_cancel_confirmed_history = None
 
     def persisted(self, pid, canvas):
         if pid == self.project_id and (self.event['persisted'] or any(n.get('id') == self.result_id for n in canvas.get('nodes', []))):
@@ -2452,14 +2460,53 @@ class _AgentImageLifecycle:
             if task is not None:
                 task.update(fields, updated_at=time.time())
 
+    def _runware_submit_evidence(self, task_uuid, may_have_submitted):
+        # A pre-send UUID checkpoint is not evidence that the provider may charge.
+        if may_have_submitted:
+            self.runware_maybe_submitted.add(task_uuid)
+        else:
+            self.runware_maybe_submitted.discard(task_uuid)
+
+    def _confirm_upstream_cancel_copy(self):
+        from app.project_activity import project_lifecycle_lock
+        from app.routers.api_project_library import durable_project_image_task
+
+        project, store = self.project_id, self.store
+        with project_lifecycle_lock(project), store._lock:
+            opened = store.open_project(project)
+            durable = durable_project_image_task(opened['canvas'], self.task_id)
+            if (durable and durable['status'] == 'cancelled' and durable['error'] == _IMAGE_CANCELLED_POSSIBLE_CHARGE
+                    and durable['history_record']['id'] == self.h3_cancel_confirmed_history):
+                # Only change the committed cancellation's copy; never recreate a deleted record or mutate its node.
+                rows = store._history_for_update(project)
+                store._persist_settlement_history(project, [
+                    {**row, 'error': _IMAGE_CANCELLED} if row.get('id') == self.h3_cancel_confirmed_history else row
+                    for row in rows
+                ])
+                opened['canvas'] = store._commit_generation_canvas(project, deepcopy(store._canvases[project]))
+                store.flush(project)
+                durable = durable_project_image_task(opened['canvas'], self.task_id)
+            return opened, durable
+
     async def settle(self, error, *, registration=False):
-        from app.routers.api_project_library import recover_project_image_task, durable_project_image_result
+        from app.project_activity import project_lifecycle_lock
+        from app.routers.api_project_library import (
+            _image_poll_receipt, _image_slot_unresolved, cancel_bound_h3_image_requests,
+            durable_project_image_result, recover_project_image_task,
+        )
         from app.services.agent_ops_async import run_blocking_to_completion
         cancelled = isinstance(error, asyncio.CancelledError)
+        has_h3_receipt = False
+        receipt = {}
         if registration:
             reason, detail = 'registration_failed', f'任务注册未完成，未调用在线模型：{error}'
         elif cancelled:
-            reason, detail = 'cancelled', '任务已取消'
+            with CANVAS_TASK_LOCK:
+                live = CANVAS_TASKS.get(self.task_id) or {}
+                receipt = live.get('image_poll') or {}
+            has_h3_receipt = any(slot.get('soon_h3') and slot.get('task_id') for slot in receipt.get('slots', {}).values())
+            reason = 'cancelled'
+            detail = _IMAGE_CANCELLED_POSSIBLE_CHARGE if self.runware_maybe_submitted else _IMAGE_CANCELLED
         else:
             reason = 'failure_commit_unknown'
             detail = '生成结果未能确认。' if self.failure_policy else str(error or 'Generation terminal not persisted')
@@ -2467,22 +2514,46 @@ class _AgentImageLifecycle:
             detail = '任务注册未完成，未调用在线模型。'
 
         def reconcile():
-            self.store.flush(self.project_id)
-            opened, durable = recover_project_image_task(self.project_id, self.task_id, write=self.write,
-                                                         terminal_status='cancelled' if cancelled else 'failed',
-                                                         terminal_record=self.failure_record if not cancelled else None,
-                                                         outputs=self.archived, termination_reason=reason, termination_error=detail)
-            return self.reconcile_projection(opened, durable), durable
+            project = self.project_id
+            self.store.flush(project)
+            h3_pending = False
+            with project_lifecycle_lock(project):
+                if has_h3_receipt and self.h3_cancel_receipt is None:
+                    # Live receipts retain accepted requests even if checkpointing failed. A matching
+                    # durable settlement is newer than the live acceptance and must not receive a PUT.
+                    canvas = self.store.open_project(project)['canvas']
+                    saved = _image_poll_receipt(canvas, self.task_id) or {}
+                    slots = dict(receipt['slots'])
+                    if saved.get('history_id') == receipt['history_id']:
+                        for index, slot in (saved.get('slots') or {}).items():
+                            live_slot = slots.get(index, {})
+                            if live_slot.get('task_id') == slot.get('task_id') and not _image_slot_unresolved(slot):
+                                slots[index] = slot
+                    self.h3_cancel_receipt = {**receipt, 'slots': slots}
+                if self.h3_cancel_receipt:
+                    h3_pending = any(slot.get('soon_h3') and slot.get('task_id') and _image_slot_unresolved(slot)
+                                     for slot in self.h3_cancel_receipt['slots'].values())
+                opened, durable = recover_project_image_task(
+                    project, self.task_id, write=self.write, terminal_status='cancelled' if cancelled else 'failed',
+                    terminal_record=self.failure_record if not cancelled else None, outputs=self.archived,
+                    termination_reason=reason, termination_error=_IMAGE_CANCELLED_POSSIBLE_CHARGE if h3_pending else detail,
+                    lock_held=True,
+                )
+            return self.reconcile_projection(opened, durable), durable, h3_pending
 
-        opened, durable = await run_blocking_to_completion(reconcile)
+        opened, durable, h3_pending = await run_blocking_to_completion(reconcile)
         if cancelled and durable and durable['status'] == 'cancelled':
             with CANVAS_TASK_LOCK:
-                live = CANVAS_TASKS.get(self.task_id) or {}
-                receipt = live.get('image_poll') if live.pop('explicit_h3_cancel', False) else None
-            if receipt:
-                from app.routers.api_project_library import cancel_bound_h3_image_requests
+                explicit_h3_cancel = (CANVAS_TASKS.get(self.task_id) or {}).get('explicit_h3_cancel')
+            if explicit_h3_cancel and self.h3_cancel_receipt and not self.h3_cancel_attempted:
+                # The local CAS must win first. Retrying history cleanup must never repeat the upstream PUT.
+                self.h3_cancel_attempted = True
                 provider_id = durable['provider_id'] or (durable.get('route') or {}).get('provider_id')
-                await cancel_bound_h3_image_requests(self.project_id, provider_id, receipt)
+                confirmed = await cancel_bound_h3_image_requests(self.project_id, provider_id, self.h3_cancel_receipt)
+                if confirmed and h3_pending and not self.runware_maybe_submitted:
+                    self.h3_cancel_confirmed_history = durable['history_record']['id']
+            if self.h3_cancel_confirmed_history is not None:
+                opened, durable = await run_blocking_to_completion(self._confirm_upstream_cancel_copy)
         if self.context:
             if not await _generation_finish(self.store, self.project_id, self.task_id, self.guarded, self.event):
                 raise _JournalUnsettled('Generation journal not settled')
@@ -2494,7 +2565,7 @@ class _AgentImageLifecycle:
                 current = (CANVAS_TASKS.get(self.task_id) or {}).get('result')
                 if current and current.get('history_record', {}).get('status') == durable['status']:
                     result = {**current, 'final_node': result['final_node'], 'project_revision': result['project_revision'],
-                              **({'history_record': result['history_record']} if self.failure_policy else {})}
+                              **({'history_record': result['history_record']} if self.failure_policy or cancelled else {})}
             self.update(status=durable['status'], error=durable['error'], result=result, agent_settled=True)
         elif registration:
             with CANVAS_TASK_LOCK:
@@ -2535,12 +2606,14 @@ class _AgentImageLifecycle:
 
     def schedule(self, run, *, pre_cancel=False):
         from app.services.agent_ops_context import create_agent_ops_task
+        from app.services.soon_runware import RUNWARE_SUBMIT_OBSERVER
         entered = False
 
         async def supervise():
             nonlocal entered
             entered = True
             error = None
+            submit_observer = RUNWARE_SUBMIT_OBSERVER.set(self._runware_submit_evidence)
             try:
                 if pre_cancel:
                     raise asyncio.CancelledError()
@@ -2552,6 +2625,7 @@ class _AgentImageLifecycle:
             except Exception as exc:
                 error = exc
             finally:
+                RUNWARE_SUBMIT_OBSERVER.reset(submit_observer)
                 await _generation_archive_to_completion(self.finalize(error))
 
         coro = supervise()
@@ -2644,11 +2718,13 @@ async def cancel_shared_agent_image_task(project_id, task_id):
             return {'task_id': task_id, 'status': 'cancelled', 'result': task.get('result')}
         if task['status'] not in {'queued', 'running'} or future is None:
             raise HTTPException(status_code=409, detail='任务已结束，无法取消')
-        if any(slot.get('soon_h3') for slot in (task.get('image_poll') or {}).get('slots', {}).values()):
-            if task.get('explicit_h3_cancel'):
-                raise HTTPException(status_code=409, detail='任务已在取消中')
-            task['explicit_h3_cancel'] = True
-        future.cancel()
+        if task.get('explicit_h3_cancel'):
+            raise HTTPException(status_code=409, detail='任务已在取消中')
+        if not task.get('agent_cancel_requested'):
+            if any(slot.get('soon_h3') for slot in (task.get('image_poll') or {}).get('slots', {}).values()):
+                task['explicit_h3_cancel'] = True
+            task['agent_cancel_requested'] = True
+            future.cancel()
     # The supervisor owns the terminal CAS; a cancelled HTTP waiter must not interrupt it.
     while future is not None:
         await asyncio.shield(asyncio.gather(future, return_exceptions=True))

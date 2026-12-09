@@ -102,6 +102,13 @@ class SoonH3SubmitRejected(UpstreamImageFailure):
         self.balance_rejection = balance_rejection
         self.submission_unknown = False
 
+    def failure_policy(self, detail):
+        if self.balance_rejection or self.upstream_status == 402:
+            return Failure('QUOTA_EXHAUSTED', '服务商额度用尽', '已暂停剩余生成；请充值或更换服务商。')
+        if self.upstream_status in (401, 403):
+            return Failure('INVALID_API_KEY', '服务商密钥无效', '已暂停剩余生成；请检查服务商密钥。')
+        return Failure('INVALID_PARAMS', '服务商不支持生成参数', '请检查模型支持的比例或尺寸。')
+
 
 class MultipartSizeFailure(HTTPException):
     def __init__(self, message):
@@ -110,8 +117,8 @@ class MultipartSizeFailure(HTTPException):
 
 
 class ImageSubmitNotSent(HTTPException):
-    def __init__(self, raw, *, agent_replay_safe):
-        super().__init__(status_code=503, detail='无法连接服务商（网络或 DNS 问题），请求没有发出，未扣费，可以直接重新生成。')
+    def __init__(self, raw, *, agent_replay_safe, message=None):
+        super().__init__(status_code=503, detail=message or '无法连接服务商（网络或 DNS 问题），请求没有发出，未扣费，可以直接重新生成。')
         self.raw = raw
         self.submission_unknown = False
         self.agent_replay_safe = agent_replay_safe
@@ -261,13 +268,8 @@ def describe_failure(exc, provider, *, no_replay=False, sensitive=(), agent_batc
         return {'failure': Failure('REFERENCE_TOO_LARGE', exc.detail, '请换小一点的参考图。').public(),
                 'replay_safe': False, 'automatic_retry': False}
     if isinstance(exc, SoonH3SubmitRejected):
-        if exc.balance_rejection or exc.upstream_status == 402:
-            result = Failure('QUOTA_EXHAUSTED', '服务商额度用尽', '已暂停剩余生成；请充值或更换服务商。')
-        elif exc.upstream_status in (401, 403):
-            result = Failure('INVALID_API_KEY', '服务商密钥无效', '已暂停剩余生成；请检查服务商密钥。')
-        else:
-            result = Failure('INVALID_PARAMS', '服务商不支持生成参数', '请检查模型支持的比例或尺寸。')
         raw = redact_failure_detail(exc.detail, sensitive=(*sensitive, *exc.sensitive))
+        result = exc.failure_policy(raw)
         return {'failure': result.public(), 'details': {'raw': raw}, 'replay_safe': False,
                 'automatic_retry': False, 'pause_batch': result.code in {'INVALID_API_KEY', 'QUOTA_EXHAUSTED'}}
     upstream = provider_failure(exc)

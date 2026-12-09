@@ -5,10 +5,12 @@ import copy
 import io
 import json
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
-from PIL import Image
+from fastapi import HTTPException
+from PIL import Image, PngImagePlugin
 
 import main
 from app.core import (
@@ -18,6 +20,7 @@ from app.routers import api_project_library
 from app.services import agent_image_settings, generation, soon_runware
 from app.services.agent_image_specs import agent_image_wire_fields
 from app.services.agent_model_catalog import list_agent_image_models
+from app.services.generation_failures import describe_failure
 from app.services.model_specs import load_specs
 from firefly_generation import ImageGenerationRequest, ModelRoutingError
 from firefly_projects import ProjectStore
@@ -59,6 +62,8 @@ _ACK = _http(200, lambda task: {'data': [_item(task)]})
 _PROCESSING = _http(200, lambda task: {'status': 'processing', 'data': [_item(task)]})
 _SUCCESS = _http(200, lambda task: {'status': 'success', 'data': [_item(task, imageURL=_RESULT_URL, cost=0.0336)]})
 _MISSING = _http(404, _NOT_FOUND)
+_SIZE_REJECTION = _http(413, {'error': {'message': f'gateway body too large; Bearer {_KEY}'}})
+_ROUTE_REJECTION = _http(404, {'error': {'message': f'route not found; Bearer {_KEY}'}})
 
 
 def _errors(task, message='Content was blocked'):
@@ -116,9 +121,9 @@ def nb3_680(soon_edits_590):
                 main.CANVAS_TASKS.pop(task_id)
 
 
-def _nb3_submit(h, *, refs=(), size='1024x1024', ratio='1:1', resolution='1k', output_format=''):
+def _nb3_submit(h, *, refs=(), size='1024x1024', ratio='1:1', resolution='1k', output_format='', prompt=_PROMPT):
     response = h.client.post(f'/api/project-library/{h.pid}/image-generation-tasks', json={
-        'prompt': _PROMPT, 'routing_mode': 'manual', 'provider_id': _PROVIDER,
+        'prompt': prompt, 'routing_mode': 'manual', 'provider_id': _PROVIDER,
         'model': h.provider['image_models'][0], 'size': size, 'aspect_ratio': ratio, 'resolution': resolution,
         'output_format': output_format, 'reference_asset_ids': list(refs), 'result_node_id': 'result',
         'base_revision': h.revision, 'n': 1,
@@ -184,11 +189,7 @@ def test_680_text_to_image_wire_and_task_uuid_is_durable_before_post(nb3_680):
 
 @pytest.mark.parametrize('post_reply', [
     pytest.param(_raise(httpx.ReadTimeout), id='read-timeout'),
-    pytest.param(_raise(httpx.WriteError), id='connection-reset'),
-    pytest.param(_raise(httpx.RemoteProtocolError), id='disconnected'),
-    pytest.param(_http(408, {'error': 'timeout'}), id='http-408'),
     pytest.param(_http(429, {'error': {'message': 'slow down'}}), id='http-429'),
-    pytest.param(_http(500, {'error': 'boom'}), id='http-500'),
     pytest.param(lambda _task: httpx.Response(200, text='<html>proxy</html>'), id='unreadable-ack'),
     pytest.param(_http(400, lambda task: {'data': [_item(task)]}), id='rejection-with-acceptance-data'),
 ])
@@ -199,6 +200,55 @@ def test_680_ambiguous_submit_never_reposts_and_queries_the_same_task(nb3_680, p
 
     assert h.calls == _wire(h, gets=2, archived=True)
     h.assert_archived(task)
+
+
+@pytest.mark.parametrize('responses', [
+    pytest.param([_http(status, {'error': 'maybe accepted'}) for status in (408, 409, 425, 429, 500, 503)],
+                 id='ambiguous-status'),
+    pytest.param([_http(400, {'data': [_item('task')]}), _http(404, {'accepted': True}),
+                  _http(413, {'error': {'requestId': 'task'}})], id='acceptance-evidence'),
+])
+def test_684_ambiguous_http_submit_is_not_rejection(responses):
+    for reply in responses:
+        response = reply('task')
+        assert soon_runware._nb3_submit_rejection(response, ()) is None, response.status_code
+
+
+@pytest.mark.parametrize('error', [httpx.WriteError, httpx.RemoteProtocolError],
+                         ids=['connection-reset', 'disconnected'])
+def test_684_submit_transport_failure_polls_without_replay(monkeypatch, error):
+    attempts = []
+    journal = []
+    queries = []
+
+    def fail_after_send(request):
+        attempts.append(json.loads(request.content)[0]['taskUUID'])
+        raise error('synthetic transport failure')
+
+    async def checkpoint(task_uuid, *_args, **_kwargs):
+        journal.append(task_uuid)
+
+        async def retract():
+            pytest.fail('a possibly accepted receipt must not be withdrawn')
+
+        return retract
+
+    async def poll(_client, task_uuid, _headers, **_kwargs):
+        queries.append(task_uuid)
+        return {'images': [{'url': _RESULT_URL}], 'request_id': task_uuid}
+
+    monkeypatch.setattr(main, 'provider_env_key_value', lambda _: _KEY)
+    monkeypatch.setattr(soon_runware, '_nb3_client', lambda *_: httpx.AsyncClient(
+        transport=httpx.MockTransport(fail_after_send), trust_env=False))
+    monkeypatch.setattr(soon_runware, 'runware_nb3_poll', poll)
+    token = generation.IMAGE_POLL_RECEIPT.set(checkpoint)
+    try:
+        _, result = asyncio.run(soon_runware.runware_nb3_generate(
+            _PROMPT, '1024x1024', _NB3, [], _official(), {}, None))
+    finally:
+        generation.IMAGE_POLL_RECEIPT.reset(token)
+
+    assert attempts == queries == journal == [result['request_id']]
 
 
 def test_680_unresolved_submit_stays_recoverable_and_manual_recovery_never_reposts(nb3_680):
@@ -221,11 +271,7 @@ def test_680_unresolved_submit_stays_recoverable_and_manual_recovery_never_repos
     pytest.param(_http(400, lambda task: {'errors': [{'code': 'invalidParameter', 'parameter': 'width',
                                                       'message': f'bad width Bearer {_KEY}', 'taskUUID': task}]}),
                  'width: bad width', id='runware-errors-400'),
-    pytest.param(_http(401, {'error': {'code': 'invalid_api_key', 'message': f'bad key {_KEY}'}}),
-                 'bad key', id='gateway-error-401'),
-    pytest.param(_http(402, {'error': {'code': 'insufficient_balance', 'message': 'top up'}}),
-                 'top up', id='gateway-balance-402'),
-    pytest.param(_http(403, {'error': 'channel disabled'}), 'channel disabled', id='gateway-string-403'),
+    pytest.param(_SIZE_REJECTION, '参考图总量过大（HTTP 413）：gateway body too large', id='gateway-size-413'),
     pytest.param(_raise(httpx.ConnectError), '请求没有发出，未扣费', id='never-sent'),
 ])
 def test_680_explicit_rejection_retracts_the_task_uuid_as_unsent_and_unbilled(nb3_680, post_reply, expected):
@@ -242,8 +288,47 @@ def test_680_explicit_rejection_retracts_the_task_uuid_as_unsent_and_unbilled(nb
     assert history['status'] == 'failed' and history['outputs'] == []
     assert not history.get('submission_unknown') and not history.get('upstream_task_id')
     assert not history.get('bound_image_poll')
-    assert expected in history['error'], history['error']
+    for row in (task, history):
+        assert expected in row['error'], row
+        assert '可能已扣费' not in row['error'], row
+    if post_reply is _SIZE_REJECTION:
+        assert history['failure']['code'] == 'UPSTREAM_REJECTED'
+        assert '比例' not in history['failure']['hint'] and '尺寸' not in history['failure']['hint']
     assert _KEY not in json.dumps([task, history])
+
+
+@pytest.mark.parametrize(('code', 'responses'), [
+    pytest.param('INVALID_API_KEY', [
+        (_http(401, {'error': {'code': 'invalid_api_key', 'message': f'bad key {_KEY}'}}), 'bad key'),
+        (_http(403, {'error': 'channel disabled'}), 'channel disabled'),
+    ], id='authentication'),
+    pytest.param('QUOTA_EXHAUSTED', [
+        (_http(402, {'error': {'code': 'insufficient_balance', 'message': 'top up'}}), 'top up'),
+        (_http(403, {'errors': [{'code': 'insufficientBalance', 'message': 'top up'}]}), 'top up'),
+    ], id='balance'),
+    pytest.param('UPSTREAM_REJECTED', [
+        (lambda _: httpx.Response(404, text='<html>404</html>'), '服务商拒绝了提交。'),
+        (_SIZE_REJECTION, 'gateway body too large'),
+    ], id='non-parameter'),
+    pytest.param('INVALID_PARAMS', [(_http(422, {'error': 'bad input'}), 'bad input')], id='validation'),
+])
+def test_684_gateway_rejection_classifies_by_status(code, responses):
+    for reply, reason in responses:
+        response = reply('task')
+        status = response.status_code
+        rejected = soon_runware._nb3_submit_rejection(response, (_KEY,))
+
+        assert rejected.upstream_status == status and rejected.submission_unknown is False
+        failure = describe_failure(rejected, _PROVIDER, agent_batch=True)
+        public = failure['failure']
+        assert public['code'] == code
+        title = '参考图总量过大' if status == 413 else '服务商拒绝了请求'
+        assert f'{title}（HTTP {status}）：{reason}' in public['message']
+        if status in (404, 413):
+            assert '比例' not in public['hint'] and '尺寸' not in public['hint']
+        assert failure['pause_batch'] is (code in ('INVALID_API_KEY', 'QUOTA_EXHAUSTED'))
+        assert failure['replay_safe'] is failure['automatic_retry'] is False
+        assert _KEY not in json.dumps(failure)
 
 
 def test_680_receipt_that_cannot_be_persisted_blocks_the_paid_post(nb3_680):
@@ -260,11 +345,10 @@ def test_680_receipt_that_cannot_be_persisted_blocks_the_paid_post(nb3_680):
 
     assert h.calls == []
     assert task['status'] == 'failed' and not task.get('submission_unknown') and not task.get('can_recover'), task
+    assert '未发出' in task['error'] and '不会扣费' in task['error'], task['error']
 
 
 @pytest.mark.parametrize(('post_reply', 'reply', 'gets'), [
-    pytest.param(_ACK, _http(200, lambda t: {'status': 'error', 'data': [], 'errors': _errors(t)}), 1, id='error'),
-    pytest.param(_ACK, _http(200, lambda t: {'status': 'partial', 'errors': _errors(t)}), 1, id='partial-no-image'),
     pytest.param(_ACK, _http(400, lambda t: {'errors': _errors(t)}), 1, id='query-names-this-task'),
     pytest.param(_http(200, lambda t: {'errors': _errors(t)}), _SUCCESS, 0, id='error-in-ack'),
 ])
@@ -281,20 +365,34 @@ def test_680_provider_confirmed_failure_is_terminal_and_safe(nb3_680, post_reply
     assert _KEY not in json.dumps([task, history])
 
 
-@pytest.mark.parametrize('reply', [
-    pytest.param(_http(200, lambda t: {'status': 'partial', 'data': [_item(t, imageURL=_RESULT_URL)],
-                                       'errors': _errors(t)}), id='partial-with-image'),
-    pytest.param(_http(200, lambda t: {'data': {'status': 'success', 'data': [_item(t, imageURL=_RESULT_URL)]}}),
-                 id='extra-envelope'),
-    pytest.param(_http(200, lambda t: {'data': [_item(t, imageURL=_RESULT_URL)]}), id='runware-native'),
-])
-def test_680_delivered_image_is_collected_across_result_shapes(nb3_680, reply):
+def test_680_runware_native_result_is_archived(nb3_680):
     h = nb3_680
-    h.replies = [_http(200, {'status': 'unknown'}), reply]
+    h.replies = [_http(200, {'status': 'unknown'}), _http(200, lambda t: {'data': [_item(t, imageURL=_RESULT_URL)]})]
     task = _nb3_run(h)
 
     assert h.calls == _wire(h, gets=2, archived=True)
     h.assert_archived(task)
+
+
+@pytest.mark.parametrize(('expected', 'bodies'), [
+    pytest.param('failed', [
+        {'status': 'error', 'data': [], 'errors': _errors('t')},
+        {'status': 'partial', 'errors': _errors('t')},
+    ], id='without-image'),
+    pytest.param('completed', [
+        {'status': 'partial', 'data': [_item('t', imageURL=_RESULT_URL)], 'errors': _errors('t')},
+        {'data': {'status': 'success', 'data': [_item('t', imageURL=_RESULT_URL)]}},
+    ], id='with-image'),
+])
+def test_684_classify_result_envelopes(expected, bodies):
+    for body in bodies:
+        outcome, result = soon_runware._nb3_classify(body, 't', sensitive=(_KEY,))
+
+        assert outcome == expected, body
+        if expected == 'failed':
+            assert 'Content was blocked' in result and _KEY not in result
+        else:
+            assert result['request_id'] == 't' and extract_images(result) == [{'type': 'url', 'value': _RESULT_URL}]
 
 
 @pytest.mark.parametrize('field', ['imageDataURI', 'imageBase64Data'])
@@ -351,19 +449,70 @@ def _nb3_references(h, count):
 
 def test_680_reference_images_travel_as_ordered_data_uris(nb3_680):
     h = nb3_680
-    refs = _nb3_references(h, 14)
+    refs = _nb3_references(h, 13)
+    alpha_ref = io.BytesIO()
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_text('synthetic-padding', 'offline' * 8000)
+    with Image.new('RGBA', (895, 1120), (120, 130, 140, 137)) as original:
+        original.save(alpha_ref, 'PNG', pnginfo=pnginfo)
+    alpha_bytes = alpha_ref.getvalue()
+    asset = h.store.import_media(h.pid, alpha_bytes, 'alpha-684.png', 'image/png')['asset_id']
+    refs.insert(1, (asset, (120, 130, 140)))
     task = _nb3_run(h, refs=[asset for asset, _ in refs], size='', ratio='3:2', resolution='2k', output_format='jpeg')
 
     body = _body(h)
     assert (body['width'], body['height'], body['outputFormat']) == (2496, 1664, 'JPG')
     assert set(body['inputs']) == {'referenceImages'}
-    for value, (_, color) in zip(body['inputs']['referenceImages'], refs, strict=True):
+    for value, (asset_id, color) in zip(body['inputs']['referenceImages'], refs, strict=True):
         header, encoded = value.split(';base64,', 1)
-        assert header == 'data:image/png'
-        with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as decoded:
-            assert decoded.convert('RGB').getpixel((0, 0)) == color
+        assert header == 'data:image/webp'
+        payload = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(payload)) as decoded:
+            assert decoded.format == 'WEBP'
+            with decoded.convert('RGBA') as rgba:
+                r, g, b, alpha = rgba.getpixel((0, 0))
+            assert max(abs(a - b) for a, b in zip((r, g, b), color, strict=True)) <= 4
+            if asset_id == asset:
+                assert decoded.size == (895, 1120) and alpha == 137
+                assert len(payload) < len(alpha_bytes)
+    with h.reopen() as reader:
+        path = reader.media_record(h.pid, asset)['path']
+        assert Path(path).read_bytes() == alpha_bytes
     assert 'settings' not in body
     h.assert_archived(task)
+
+
+@pytest.mark.parametrize('over_budget', [False, True], ids=['exact', 'one-byte-over'])
+def test_684_reference_json_budget_is_measured_before_the_paid_post(nb3_680, over_budget):
+    h = nb3_680
+    prompt = '画出「火花」和一个 "引用"\n换行'
+    second = _png_590('red')
+    refs = [h.reference['asset_id'], h.store.import_media(h.pid, second, 'second-684.png', 'image/png')['asset_id']]
+    reference_urls = [soon_runware._nb3_reference_data_url(f'data:image/png;base64,{base64.b64encode(raw).decode("ascii")}')
+                      for raw in (h.reference_bytes, second)]
+    body = [{
+        'taskType': 'imageInference', 'taskUUID': str(uuid.UUID(int=0)), 'model': 'google:gemini-nano-banana@3',
+        'positivePrompt': prompt, 'width': 1024, 'height': 1024, 'outputFormat': 'PNG',
+        'includeCost': True, 'deliveryMethod': 'async', 'inputs': {'referenceImages': reference_urls},
+    }]
+    encoded = httpx.Request('POST', _SUBMIT, json=body).content
+    assert len(encoded) > len(encoded.decode('utf-8'))
+    h.monkeypatch.setattr(soon_runware, 'SOON_BODY_LOCAL_BYTES', len(encoded) - over_budget)
+
+    task = _nb3_run(h, refs=refs, prompt=prompt)
+
+    if not over_budget:
+        post, = h.posts
+        assert post.content == encoded.replace(str(uuid.UUID(int=0)).encode(), h.task_uuid.encode(), 1)
+        h.assert_archived(task)
+        return
+    assert not h.calls and not h.posts, 'local refusal must precede all provider traffic'
+    assert not any(slot.get('task_id') for receipt in h.receipts for slot in receipt['slots'].values())
+    for row in (task, _history(h)):
+        assert row['status'] == 'failed' and not row.get('submission_unknown'), row
+        assert not row.get('upstream_task_id') and not row.get('can_recover') and not row.get('bound_image_poll'), row
+        assert '未发出' in row['error'] and '不会扣费' in row['error'] and '可能已扣费' not in row['error']
+        assert '减少参考图' in row['error'] and '更小' in row['error']
 
 
 def test_680_fifteenth_reference_is_refused_before_the_wire(nb3_680):
@@ -375,32 +524,33 @@ def test_680_fifteenth_reference_is_refused_before_the_wire(nb3_680):
     assert h.calls == []
 
 
-@pytest.mark.parametrize(('ratio', 'resolution', 'width', 'height'), [
-    ('4:5', '1k', 895, 1120), ('21:9', '2k', 3061, 1312), ('8:1', '4k', 11264, 1408),
-])
-def test_680_table_sizes_survive_the_project_route_unchanged(nb3_680, ratio, resolution, width, height):
+def test_680_table_sizes_survive_the_project_route_unchanged(nb3_680):
     h = nb3_680
-    task = _nb3_run(h, size=f'{width}x{height}', ratio=ratio, resolution=resolution)
+    task = _nb3_run(h, size='11264x1408', ratio='8:1', resolution='4k')
 
-    assert (_body(h)['width'], _body(h)['height']) == (width, height)
+    assert (_body(h)['width'], _body(h)['height']) == (11264, 1408)
     h.assert_archived(task)
 
 
-@pytest.mark.parametrize(('size', 'ratio', 'resolution'), [
-    pytest.param('1536x1024', '3:2', '1k', id='not-in-schema'),
-    pytest.param('4096x4096', '1:1', '1k', id='size-costs-more-than-tier'),
-    pytest.param('1344x756', '1:1', '1k', id='size-contradicts-ratio'),
-    pytest.param('', '9:21', '1k', id='ratio-not-offered'),
-    pytest.param('', '1:1', '8k', id='tier-not-offered'),
-])
-def test_680_invalid_geometry_never_reaches_the_wire(nb3_680, size, ratio, resolution):
+def test_680_invalid_geometry_never_reaches_the_wire(nb3_680):
     h = nb3_680
-    response = _nb3_submit(h, size=size, ratio=ratio, resolution=resolution)
+    response = _nb3_submit(h, size='4096x4096', ratio='1:1', resolution='1k')
     if response.status_code == 202:
         assert h.wait_browser()['status'] == 'failed'
     else:
         assert response.status_code == 400, response.text
     assert h.calls == []
+
+
+@pytest.mark.parametrize('cases', [
+    pytest.param([('1536x1024', '3:2', '1k'), ('1344x756', '1:1', '1k')], id='explicit-size'),
+    pytest.param([('', '9:21', '1k'), ('', '1:1', '8k')], id='unsupported-selection'),
+])
+def test_684_wire_fields_reject_invalid_geometry(cases):
+    for size, ratio, resolution in cases:
+        with pytest.raises(HTTPException) as refused:
+            soon_runware.runware_nb3_wire_fields(size, {'aspect_ratio': ratio, 'resolution': resolution})
+        assert refused.value.status_code == 400
 
 
 def test_680_builtin_size_table_covers_every_offered_combination():
@@ -418,6 +568,8 @@ def test_680_builtin_size_table_covers_every_offered_combination():
             assert max(width, height) <= limits['max_ratio'] * min(width, height)
             assert soon_runware.runware_nb3_wire_fields('', {'aspect_ratio': ratio, 'resolution': tier}) == {
                 'size': size, 'aspect_ratio': ratio, 'resolution': tier, 'output_format': 'png'}
+    assert table['1k']['4:5'] == '895x1120'
+    assert table['2k']['21:9'] == '3061x1312'
     for ratio in _RATIOS:
         assert [int(v) for v in table['4k'][ratio].split('x')] == [2 * int(v) for v in table['2k'][ratio].split('x')]
 
@@ -474,15 +626,10 @@ def test_680_only_the_exact_official_route_matches(changes, model):
     assert capability.get('spec_model') != _NB3 and 'size_table' not in capability
 
 
-@pytest.mark.parametrize(('origin', 'model'), [
-    pytest.param(f'{_ORIGIN}/v1', _MODEL, id='soon-other-model'),
-    pytest.param(f'{_ORIGIN}/v1', 'runware/google-gemini-nano-banana-2', id='soon-other-runware-model'),
-    pytest.param('https://api.soonstudio.ai.lookalike.invalid/v1', _NB3, id='lookalike-host'),
-])
-def test_680_other_routes_keep_openai_multipart(nb3_680, origin, model):
+def test_680_other_routes_keep_openai_multipart(nb3_680):
     h = nb3_680
-    h.provider.update(base_url=origin, image_models=[model])
-    h.provider['image_model_capabilities'] = normalize_image_model_capabilities({}, [model], h.provider)
+    h.provider.update(base_url=f'{_ORIGIN}/v1', image_models=[_MODEL])
+    h.provider['image_model_capabilities'] = normalize_image_model_capabilities({}, [_MODEL], h.provider)
     response = _nb3_submit(h, refs=[h.reference['asset_id']])
     assert response.status_code == 202, response.text
     h.wait_browser()
@@ -521,7 +668,7 @@ def test_680_agent_generation_persists_owner_before_post(nb3_680):
     assert _PROMPT in body['positivePrompt']
     assert (body['width'], body['height']) == (1817, 2272)
     reference, = body['inputs']['referenceImages']
-    assert reference.startswith('data:image/png;base64,')
+    assert reference.startswith('data:image/webp;base64,')
     (_, pending), = h.pending_at_post
     receipt = pending['provider_task']
     assert receipt['slots']['0']['task_id'] == h.task_uuid and receipt['slots']['0']['soon_runware']
@@ -534,7 +681,7 @@ def test_680_agent_generation_persists_owner_before_post(nb3_680):
 
 @pytest.mark.parametrize(('post_reply', 'reply', 'gets'), [
     pytest.param(_raise(httpx.ReadTimeout), _MISSING, 6, id='unknown'),
-    pytest.param(_http(403, {'error': 'channel disabled'}), _SUCCESS, 0, id='rejected'),
+    pytest.param(_ROUTE_REJECTION, _SUCCESS, 0, id='gateway-route-404'),
     pytest.param(_ACK, _http(200, {'status': 'error'}), 1, id='failed'),
 ])
 def test_680_agent_failures_are_never_replayed_despite_retry_budget(nb3_680, post_reply, reply, gets):
@@ -547,7 +694,14 @@ def test_680_agent_failures_are_never_replayed_despite_retry_budget(nb3_680, pos
     assert task['status'] == 'failed', task
     row, = h.batch['items']
     assert row['attempts'] == 1
-    assert _history(h)['replay_safe'] is False
+    history = _history(h)
+    assert history['replay_safe'] is False
+    if post_reply is _ROUTE_REJECTION:
+        for failure in (row['failure'], task['failure'], history['failure']):
+            assert failure['code'] == 'UPSTREAM_REJECTED'
+            assert '服务商拒绝了请求（HTTP 404）：route not found' in failure['message']
+        assert not task.get('submission_unknown') and not task.get('can_recover')
+        assert _KEY not in json.dumps([row, task, history])
 
 
 def test_680_expired_result_link_does_not_query_the_generic_task_endpoint(nb3_680):

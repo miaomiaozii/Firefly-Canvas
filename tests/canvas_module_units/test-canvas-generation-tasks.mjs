@@ -430,6 +430,24 @@ for(const [name, taskId, status, result] of [
     assert.equal(toastEl.classList.contains('show'), false);
 });
 
+test('#684 local receipt failure from an active poll is terminal without provider confirmation', async () => {
+    const taskId = 'project_img_unsent';
+    const message = '本地任务回执保存失败，请求未发出，不会扣费。';
+    const {ctx, harness} = loadGenerationTasksModule();
+    harness.fetchResponder = () => fakeResponse({data:{status:'failed', error:message,
+        can_recover:false, submission_unknown:false, bound_image_poll:false,
+        result:{history_recorded:true, history_record:{id:'local-failure', task_id:taskId, type:'online-image',
+            status:'failed', error:message, failure:{code:'IMAGE_SUBMIT_NOT_SENT', message}, outputs:[]}}}});
+    const settled = globalFunction(ctx, 'pollSmartCanvasTask')(taskId);
+    harness.advanceTimers();
+    await assert.rejects(settled, error => {
+        assert.equal(error.message, message);
+        assert.equal(error.providerFailure, true, 'a local failure is still terminal, not a poll transport failure');
+        assert.equal(error.confirmedImageFailure, undefined);
+        return true;
+    });
+});
+
 test('#614 RunningHub App completion counts returned images but not generic video or opaque outputs', async () => {
     const {ctx, harness} = loadGenerationTasksModule();
     const {messages, toastEl} = observeImageCompletion(ctx, harness);

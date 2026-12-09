@@ -5837,4 +5837,9 @@ button.log-prompt-preview svg { align-self: flex-start; margin-top: 1px; }
 .log-error.long-content-trigger svg { align-self: flex-start; margin-top: 1px; }
 .log-item.failed .log-error.long-content-trigger,
 .log-item.failed:hover .log-error.long-content-trigger,
-.log-item.failed:focus-within .log-error.long-content-trigger { display: flex; -webkit-line-clamp: none; }
+.log-item.failed:focus-within .log-error.long-content-trigger,
+.log-item.cancelled .log-error.cancellation-charge-warning { display: flex; -webkit-line-clamp: none; }
+.log-item.cancelled .log-error.cancellation-charge-warning {
+    color: var(--charged); border-color: var(--charged); background: var(--card);
+}
+.log-error.cancellation-charge-warning span::after { content: none; }

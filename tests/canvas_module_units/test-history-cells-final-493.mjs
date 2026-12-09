@@ -6,6 +6,34 @@ import {editor} from './smart-human-handlers-harness-392.mjs';
 import {Element} from './history-dom-493.mjs';
 
 const savedFixture=JSON.parse(readFileSync(new URL('./fixtures/retrieval-canonical-case10-493.json',import.meta.url),'utf8'));
+
+test('#684: only cancelled online images with possible provider charges expose a charge detail control',()=>{
+    const {ctx}=editor([]);
+    const catalog={};
+    let locale='zh';
+    ctx.window.StudioI18n={register:entries=>Object.assign(catalog,entries),t:key=>catalog[key]?.[locale]??key,lang:()=>locale};
+    evaluate(ctx,readFileSync(new URL('../../static/js/i18n/smart-canvas.js',import.meta.url),'utf8'));
+    Object.assign(ctx,{smartHistorySizeSummary:()=>'',smartHistoryResolutionTier:()=>'',historyLogModelMeta:()=>({}),formatRunDuration:()=>'',ico:()=>''});
+    const record={id:'cancelled',type:'online-image',status:'cancelled',outputs:[]};
+    const render=changes=>{
+        const root=new Element();
+        root.innerHTML=ctx.smartHistoryLogCardHtml({...record,...changes},0);
+        return root;
+    };
+    for(const error of ['任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。','任务已取消；仅停止本地取回，服务商可能已扣费。']){
+        const root=render({error});
+        const warning=root.querySelector('.cancellation-charge-warning');
+        assert.ok(warning,'possible charges must be readable from the cancelled card');
+        assert.ok(root.querySelector('.log-item.cancelled'));
+        assert.equal(warning.dataset.longContentOpen,'history-error');
+        assert.match(warning.querySelector('span').textContent,/服务商可能/u);
+    }
+    assert.equal(render({error:'任务已取消'}).querySelector('.cancellation-charge-warning'),null);
+    assert.equal(render({type:'online-video',error:'任务已取消；仅停止本地取回，服务商可能已扣费。'}).querySelector('.cancellation-charge-warning'),null);
+    locale='en';
+    const warning=render({error:'任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。'}).querySelector('.cancellation-charge-warning');
+    assert.match(warning.querySelector('span').textContent,/may still finish and charge/u);
+});
 const cases=process.env.FIREFLY_HISTORY_CANONICAL
     ? JSON.parse(readFileSync(process.env.FIREFLY_HISTORY_CANONICAL,'utf8'))
     : [{canvas:savedFixture,listing:{groups:[savedFixture.history[0].download]},saved:2}];

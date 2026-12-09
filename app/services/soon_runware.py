@@ -6,21 +6,29 @@ soon 上架自有 Nano Banana 3 之前的过渡方案，届时整块删除；不
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import re
 import uuid
+from contextvars import ContextVar
 
 import httpx
 from fastapi import HTTPException
+from PIL import Image
 
 from app.core import effective_image_request_mode, extract_image, extract_images, parse_size_pair, strip_auth_scheme
 from app.services import generation
 from firefly_generation import SOON_RUNWARE_NB3_MODEL, is_soon_runware_nb3_route
 
 from .generation_failures import (
-    ImageSubmitNotSent, SoonH3SubmitRejected, has_image_acceptance_evidence, mark_accepted,
-    openai_image_submit_boundary, redact_failure_detail,
+    Failure, ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, has_image_acceptance_evidence,
+    mark_accepted, openai_image_submit_boundary, redact_failure_detail,
 )
+from .image_request_budget import SOON_BODY_LOCAL_BYTES
+from .media import _generation_reference_value, generation_reference_bytes
 from .model_specs import load_specs
+
+RUNWARE_SUBMIT_OBSERVER = ContextVar('runware_submit_observer', default=None)
 
 ORIGIN = 'https://api.soonstudio.ai'
 AIR = 'google:gemini-nano-banana@3'
@@ -33,8 +41,20 @@ _MISSING_LIMIT = 6
 class SoonRunwareSubmitRejected(SoonH3SubmitRejected):
     """网关在受理前明确拒绝。
 
-    继承 H3 的拒绝类型，是为了让失败分类、记账和重试策略沿用同一套「未提交、未扣费」处理。
+    继承 H3 的拒绝类型，让记账和重试策略沿用同一套「未提交、未扣费」处理。
     """
+
+    def failure_policy(self, detail):
+        standard = super().failure_policy(detail)
+        if standard.code == 'QUOTA_EXHAUSTED' or self.upstream_status == 401:
+            return Failure(standard.code, detail, standard.hint)
+        if self.upstream_status == 403:
+            return Failure(standard.code, detail, '已暂停剩余生成；请检查服务商权限或渠道。')
+        if self.upstream_status in (400, 422):
+            return Failure(standard.code, detail, '请按服务商返回的原因检查请求参数。')
+        if self.upstream_status == 413:
+            return Failure('UPSTREAM_REJECTED', detail, '请减少参考图数量，或换用更小的参考图。')
+        return Failure('UPSTREAM_REJECTED', detail, '请按服务商返回的原因处理，或联系服务商。')
 
 
 def runware_nb3_matches(provider, model):
@@ -143,9 +163,10 @@ def _nb3_submit_rejection(response, sensitive):
             r'balance[ _-]?(?:insufficient|exhausted)|payment[ _-]?required|no[ _-]funds|余额不足|额度用尽|配额不足',
             value, re.I)
         for item in items for value in (item.get('code'), item.get('type'), item.get('message')))
-    return SoonRunwareSubmitRejected(
-        f"Nano Banana 3 提交失败（HTTP {status}）：{_nb3_reason(items, sensitive) or '服务商拒绝了提交。'}",
-        status=status, balance_rejection=balance, sensitive=sensitive)
+    title = '参考图总量过大' if status == 413 else '服务商拒绝了请求'
+    reason = _nb3_reason(items, sensitive) or '服务商拒绝了提交。'
+    return SoonRunwareSubmitRejected(f'{title}（HTTP {status}）：{reason}', status=status,
+                                     balance_rejection=balance, sensitive=sensitive)
 
 
 def _nb3_classify(body, task_uuid, *, sensitive=(), submitted=False):
@@ -281,6 +302,26 @@ async def runware_nb3_reopen(provider, task_uuid, headers, *, manual=False):
     return extract_image(raw), raw
 
 
+def _nb3_reference_data_url(ref):
+    value = _generation_reference_value(ref)
+    if value.startswith(('https://', 'http://')):
+        # URL 引用仍由上游读取，不在本地抓取。
+        return value
+    raw, _, _ = generation_reference_bytes(ref, max_edge=2048)
+    encoded = io.BytesIO()
+    with Image.open(io.BytesIO(raw)) as image:
+        if getattr(image, 'n_frames', 1) > 1:
+            raise HTTPException(status_code=400, detail='Nano Banana 3 参考图请使用静态图片。')
+        # #684：所有静态内联参考图都重编码发送副本，保留透明度和 EXIF 方向。
+        alpha = 'A' in image.getbands() or 'transparency' in image.info
+        metadata = {key: image.info[key] for key in ('icc_profile', 'exif') if image.info.get(key)}
+        if image.mode == 'CMYK':
+            metadata.pop('icc_profile', None)
+        with image.convert('RGBA' if alpha else 'RGB') as work:
+            work.save(encoded, 'WEBP', quality=90, **metadata)
+    return f'data:image/webp;base64,{base64.b64encode(encoded.getvalue()).decode("ascii")}'
+
+
 async def runware_nb3_generate(prompt, size, model, references, provider, parameters, progress):
     checkpoint = generation.IMAGE_POLL_RECEIPT.get()
     if checkpoint is None:
@@ -301,7 +342,7 @@ async def runware_nb3_generate(prompt, size, model, references, provider, parame
             'includeCost': True, 'deliveryMethod': 'async'}
     values = []
     for index, ref in enumerate(images):
-        value = await asyncio.to_thread(generation._generation_reference_to_data_url, ref, max_edge=2048)
+        value = await asyncio.to_thread(_nb3_reference_data_url, ref)
         if not value.startswith(('https://', 'data:image/')):
             generation._raise_unavailable_image_reference(index + 1)
         values.append(value)
@@ -310,12 +351,23 @@ async def runware_nb3_generate(prompt, size, model, references, provider, parame
     headers = generation._svc._main('api_headers')(provider=provider, model=model)
     sensitive = (prompt, *headers.values(), strip_auth_scheme(headers.get('Authorization')), *values)
     async with _nb3_client(provider, 'generate') as client:
+        # #493：复用 Soon 的保守本地预算，按实际发送的 JSON 字节数计量；Runware 不重提。
+        request = client.build_request('POST', f'{ORIGIN}/runware/v1', json=[task],
+                                       headers={**headers, **_CHANNEL, 'x-studio-request-model': 'runware/*'})
+        if len(request.content) > SOON_BODY_LOCAL_BYTES:
+            raise MultipartSizeFailure('参考图使请求体超过本地大小上限。请求未发出，不会扣费；'
+                                       '请减少参考图数量，或换用更小的参考图。')
         # 落盘失败时直接抛出，不发 POST。
         retract = await checkpoint(task_uuid, provider, model, headers=headers, soon_runware=True)
+        submit_observer = RUNWARE_SUBMIT_OBSERVER.get()
         try:
             with openai_image_submit_boundary(prompt, provider):
-                response = await client.post(f'{ORIGIN}/runware/v1', json=[task], follow_redirects=False,
-                    headers={**headers, **_CHANNEL, 'x-studio-request-model': 'runware/*'})
+                response = await client.send(request, follow_redirects=False)
+        except asyncio.CancelledError:
+            # 回执不等于提交，但取消正在发送的请求无法证明未扣费。
+            if submit_observer is not None:
+                submit_observer(task_uuid, True)
+            raise
         except ImageSubmitNotSent:
             await retract()
             raise
@@ -326,6 +378,8 @@ async def runware_nb3_generate(prompt, size, model, references, provider, parame
         if rejection:
             await retract()
             raise rejection
+        if submit_observer is not None:
+            submit_observer(task_uuid, True)
         mark_accepted()
         try:
             outcome, value = 'running', None

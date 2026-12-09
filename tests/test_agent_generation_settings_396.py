@@ -18,6 +18,7 @@ from app.project_sessions import register_project_session, unregister_project_se
 from app.routers import api_agent_tools, api_mcp
 from app.services.agent_ops_undo import undo_ops
 from firefly_projects import ProjectStore
+from tests.test_soon_async_edits_590 import soon_edits_590  # noqa: F401
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -374,6 +375,103 @@ def test_shared_agent_terminal_retains_history_and_guards(run, monkeypatch, canc
         assert len(calls) <= 2
     finally:
         release.set()
+
+
+@pytest.mark.parametrize('boundary', ['checkpoint-only', 'post-pending', 'query-pending', 'rejected-before-retract'])
+def test_684_agent_runware_cancel_copy_tracks_actual_submit_boundary(soon_edits_590, boundary):
+    import asyncio
+    import httpx
+    from app.core import normalize_image_model_capabilities
+    from app.services import generation, soon_runware
+    from firefly_generation import SOON_RUNWARE_NB3_MODEL
+    from tests.test_agent_batch_400 import patch_node
+    from tests.test_agent_generation_failures_401 import start_batch, status_until
+
+    h = soon_edits_590
+    model = SOON_RUNWARE_NB3_MODEL
+    h.provider.update(base_url=soon_runware.ORIGIN, image_models=[model])
+    h.provider['image_model_capabilities'] = normalize_image_model_capabilities({}, [model], h.provider)
+    node = h.store.find_canvas_node(h.pid, 'result')
+    patch_node(h, 'result', runSettings={**node['runSettings'], 'model': model})
+    entered, release = threading.Event(), threading.Event()
+    paid_url = f'{soon_runware.ORIGIN}/runware/v1'
+    upstream_id = None
+
+    async def pause():
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    async def receive(request):
+        nonlocal upstream_id
+        h.calls.append((request.method, str(request.url)))
+        if request.method == 'POST' and str(request.url) == paid_url:
+            body, = json.loads(request.content)
+            upstream_id = body['taskUUID']
+            if boundary == 'post-pending':
+                await pause()
+            if boundary == 'rejected-before-retract':
+                return httpx.Response(413, json={'error': {'message': 'offline oversized body'}})
+            return httpx.Response(200, json={'data': [{'taskType': 'imageInference', 'taskUUID': upstream_id}]})
+        assert request.method == 'GET' and str(request.url) == f'{soon_runware.ORIGIN}/runware/requests/{upstream_id}'
+        await pause()
+        raise AssertionError('hold the query until cancelled')
+
+    h.receive = receive
+    h.monkeypatch.setattr(generation, 'RESPONSES_POLL_INTERVAL', 0.01)
+    if boundary in {'checkpoint-only', 'rejected-before-retract'}:
+        generate = soon_runware.runware_nb3_generate
+
+        async def generate_with_paused_receipt(*args):
+            checkpoint = generation.IMAGE_POLL_RECEIPT.get()
+
+            async def pause_receipt_boundary(*args, **kwargs):
+                retract = await checkpoint(*args, **kwargs)
+                if boundary == 'checkpoint-only':
+                    await pause()
+
+                async def retract_after_pause():
+                    await pause()
+                    await retract()
+
+                return retract_after_pause
+
+            token = generation.IMAGE_POLL_RECEIPT.set(pause_receipt_boundary)
+            try:
+                return await generate(*args)
+            finally:
+                generation.IMAGE_POLL_RECEIPT.reset(token)
+
+        h.monkeypatch.setattr(soon_runware, 'runware_nb3_generate', generate_with_paused_receipt)
+
+    batch = start_batch(h, ('result',), max_retries=3)
+    try:
+        assert entered.wait(4), h.calls
+        with h.reopen() as reader:
+            pending, = [item for node in reader.canvas(h.pid)['nodes'] for item in node.get('pendingTasks', [])]
+        h.task_id = pending['taskId']
+        slot = pending['provider_task']['slots']['0']
+        assert slot['soon_runware'] and slot['task_id']
+        url = f'/api/project-library/{h.pid}/image-generation-tasks/{h.task_id}/cancel'
+        response = h.client.post(url)
+        assert response.status_code == 200, response.text
+    finally:
+        release.set()
+
+    final = status_until(h, batch, lambda data: data['status'] in {'done', 'paused', 'stopped'})
+    row, = final['items']
+    assert row['attempts'] == final['spent'] == 1
+    expected = ('任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。'
+                if boundary in {'post-pending', 'query-pending'} else '任务已取消')
+    assert response.json()['result']['history_record']['error'] == expected
+    status = rest(h.client, h.pid, f'generate/tasks/{h.task_id}', None, method='GET').json()
+    assert (status['status'], status['error'], status['result']['history_record']['error']) == ('cancelled', expected, expected)
+    assert h.read_browser_task()['error'] == expected
+    with h.reopen() as reader:
+        history = h.history_entry(reader)
+    assert (history['status'], history['error'], history['outputs']) == ('cancelled', expected, [])
+    assert h.calls == ([] if boundary == 'checkpoint-only' else [('POST', paid_url)] + (
+        [('GET', f'{soon_runware.ORIGIN}/runware/requests/{upstream_id}')] if boundary == 'query-pending' else []))
 
 
 def test_restart_reconciles_shared_pending_without_dispatch(run, monkeypatch):

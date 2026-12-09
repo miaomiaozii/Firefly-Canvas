@@ -13,7 +13,7 @@ from app.core import _local_upload_kind_ext, banana_model_family, bounded_seedre
 from .comfyui_workflows import COMFYUI_MAX_REFERENCES, COMFYUI_REFERENCE_JPEG_QUALITY, comfyui_edit_target_size, comfyui_h3_resolution, comfyui_h3_workflow, comfyui_pe_enabled, comfyui_ratio_is_auto, comfyui_resolution_tier  # noqa: E402
 from app.media_types import MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_BYTES as _MEDIA_PROBE_BYTES, sniff_media_type as _sniff_media_type
 from firefly_diagnostics import emit as _diag_emit
-from firefly_generation import (is_comfly_image_provider, is_soon_openrouter_video_model, is_soon_provider,
+from firefly_generation import (SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_soon_openrouter_video_model, is_soon_provider,
                                 match_bounded_image_model_spec, match_seedream_image_spec,
                                 soon_gemini_native_model, soon_image_size_alignment)
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
@@ -3009,7 +3009,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         if h3.matches(provider, model):
             return await _generate_soon_h3_fal(prompt, size, model, reference_images, provider,
                                                image_parameters, progress_callback)
-    if str(model or '').strip().casefold() == 'runware/google-gemini-nano-banana-3':
+    if str(model or '').strip().casefold() == SOON_RUNWARE_NB3_MODEL:
         from app.services import soon_runware
         if soon_runware.runware_nb3_matches(provider, model):
             return await soon_runware.runware_nb3_generate(prompt, size, model, reference_images, provider,

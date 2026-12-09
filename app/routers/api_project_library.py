@@ -64,6 +64,7 @@ from app.project_activity import (
 from app.project_downloads import ProjectMediaFileResponse
 from app.services.result_downloads import downloads, provider_identity, result_metadata, ResultLinkExpired, ResultRecoveryPending, EXPIRED
 from app.project_sessions import project_has_open_session
+from firefly_generation import SOON_RUNWARE_NB3_MODEL
 from firefly_projects import CleanupDrift, ProjectDocumentUnavailable, ProjectImageReferenceError, _read_json, image_result_detachment_reason
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
@@ -893,30 +894,32 @@ async def _bound_image_poll_profile(project_id, provider_id, history_id, index, 
     return provider, headers, fal
 
 
-async def cancel_bound_h3_image_requests(project_id, provider_id, receipt):
-    """Use only the already committed local cancel's bound receipt; never retry or promise a refund."""
+async def cancel_bound_h3_image_requests(project_id, provider_id, receipt) -> bool:
+    """Confirm all unresolved bound cancellations, without retrying or inferring a refund."""
     indexes = [index for index, slot in (receipt.get('slots') or {}).items()
                if slot.get('soon_h3') and slot.get('task_id')]
-    if not indexes:
-        return
-    for index in indexes:
-        slot = receipt['slots'][index]
-        if not _image_slot_unresolved(slot):
-            continue
+    unresolved = [index for index in indexes if _image_slot_unresolved(receipt['slots'][index])]
+    confirmed = 0
+    for index in unresolved:
         try:
             async with asyncio.timeout(5):
                 provider, headers, fal = await _bound_image_poll_profile(
-                    project_id, provider_id, receipt['history_id'], index, slot)
-                if not fal or not fal.get('cancel'):
-                    continue
-                async with _image_generation._create_image_transport_client(
-                    provider, client_factory=httpx.AsyncClient, target_url=fal['cancel'], direct=load_upstream_direct(),
-                    phase_tag='poll', max_upload_retries=0, timeout=5,
-                ) as client:
-                    await client.put(fal['cancel'], headers=headers, follow_redirects=False)
+                    project_id, provider_id, receipt['history_id'], index, receipt['slots'][index])
+                if fal and fal.get('cancel'):
+                    async with _image_generation._create_image_transport_client(
+                        provider, client_factory=httpx.AsyncClient, target_url=fal['cancel'], direct=load_upstream_direct(),
+                        phase_tag='poll', max_upload_retries=0, timeout=5,
+                    ) as client:
+                        response = await client.put(fal['cancel'], headers=headers, follow_redirects=False)
+                    if response.is_success:
+                        confirmed += 1
+                        continue
         except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, TimeoutError):
-            logger.warning('Soon H3 原任务取消未能确认；本地取消不代表退款')
-    await _retire_private_image_polls(project_id, receipt, indexes)
+            pass
+        logger.warning('Soon H3 原任务取消未能确认；本地取消不代表退款')
+    if indexes:
+        await _retire_private_image_polls(project_id, receipt, indexes)
+    return bool(unresolved) and confirmed == len(unresolved)
 
 
 async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt, *, manual=False, before_poll=None):
@@ -997,7 +1000,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     batch_item = bool(classify and metadata.get('retry_batch_id'))
     # #585/#680：这两条队列路由在 Agent 路径上也要有回执，且服务商确认失败后不得自动重发。
     queued_route = False
-    if str(route.model or '').strip().casefold() in ('minimax-h3-image', 'runware/google-gemini-nano-banana-3'):
+    if str(route.model or '').strip().casefold() in ('minimax-h3-image', SOON_RUNWARE_NB3_MODEL):
         from app.services import soon_h3_fal as h3, soon_runware
         selected = (getattr(hooks, 'approved_provider', None) if hooks else None) or get_api_provider(route.provider_id)
         queued_route = bool(selected and (h3.matches(selected, route.model)
@@ -1199,8 +1202,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         poll_timeout = (_image_generation.APIMART_IMAGE_TASK_TIMEOUT if is_apimart_provider(provider)
                                         else _image_generation.IMAGE_TASK_TIMEOUT)
                     previous = receipt['slots'].get(str(candidate_index))
-                    # #680：Runware 的任务号在 POST 之前登记，写不进盘就抛出、不发请求。
-                    await record_slot(candidate_index, {
+                    checkpoint_slot = {
                         'task_id': upstream_id, 'model': model,
                         'identity': provider_identity(
                             provider, headers if headers is not None else _app_main.api_headers(provider=provider, model=model),
@@ -1214,7 +1216,17 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         **({'fal': True} if fal is not None else
                            {'route_digest': _image_poll_route_digest(provider, upstream_id, model)}
                            if agent_poll or soon_reference_edit else {}),
-                    }, fal=fal, observed=not soon_runware)
+                    }
+                    try:
+                        await record_slot(candidate_index, checkpoint_slot, fal=fal, observed=not soon_runware)
+                    except (OSError, ProjectStoreError):
+                        if not soon_runware:
+                            raise
+                        # #680: This checkpoint precedes the POST; later write failures cannot prove it was unsent.
+                        raise ImageSubmitNotSent(
+                            '本地任务回执保存失败', agent_replay_safe=False,
+                            message='本地任务回执保存失败，请求未发出，不会扣费。请检查磁盘空间和写入权限后重试。',
+                        ) from None
                     if soon_h3:
                         return lambda: raise_if_project_image_task_cancelled(task_id)
                     if soon_runware:
@@ -2785,7 +2797,7 @@ async def _recover_project_image_result_link(queue, item):
         from app.services import soon_h3_fal as h3
         if h3.matches(provider, model):
             raise ResultLinkExpired(EXPIRED)  # The generic endpoint is not this Fal task's result address.
-    if model.strip().casefold() == 'runware/google-gemini-nano-banana-3':
+    if model.strip().casefold() == SOON_RUNWARE_NB3_MODEL:
         from app.services import soon_runware
         if soon_runware.runware_nb3_matches(provider, model):
             raise ResultLinkExpired(EXPIRED)  # 通用任务端点不是 Runware 任务的结果地址。

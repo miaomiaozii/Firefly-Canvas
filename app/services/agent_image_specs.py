@@ -8,6 +8,7 @@ from app.core import (
 )
 from app.services import generation
 from app.services.providers import _soon_url_auto_provider
+from firefly_generation import SOON_RUNWARE_NB3_MODEL
 
 
 def agent_image_wire_fields(provider, model, size, quality, image_parameters, *, has_images=False, has_masks=False) -> dict | None:
@@ -19,7 +20,7 @@ def agent_image_wire_fields(provider, model, size, quality, image_parameters, *,
             fields = h3.wire_fields(size, image_parameters or {})
             dimensions = fields['image_size']
             return {'size': f"{dimensions['width']}x{dimensions['height']}", 'output_format': fields['output_format']}
-    if str(model or '').strip().casefold() == 'runware/google-gemini-nano-banana-3':
+    if str(model or '').strip().casefold() == SOON_RUNWARE_NB3_MODEL:
         from app.services import soon_runware
         if soon_runware.runware_nb3_matches(provider, model):
             return soon_runware.runware_nb3_wire_fields(size, image_parameters or {})

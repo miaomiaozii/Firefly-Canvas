@@ -2037,6 +2037,14 @@ function smartHistoryDisplayLogs(logs){
     });
 }
 
+function smartHistoryImageCancelWarning(log){
+    if(log?.type !== 'online-image' || log.status !== 'cancelled') return '';
+    // Existing receipts store the outcome as copy rather than a separate charge flag (#684).
+    if(log.error === '任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。') return tr('smart.imageCancelProviderMayComplete');
+    if(log.error === '任务已取消；仅停止本地取回，服务商可能已扣费。') return tr('smart.imageCancelProviderMayHaveCharged');
+    return '';
+}
+
 function smartHistoryFailureText(log){
     if(log?.type === 'online-image' && log.status === 'failed' && !log.termination_reason){
         if(log.submission_unknown === true) return tr('smart.submissionUnconfirmed');
@@ -2118,8 +2126,10 @@ function smartHistoryLogCardHtml(log, historyIndex){
             || '';
         const upstreamDeleted = Array.isArray(log.deletedReferenceTombstones) && log.deletedReferenceTombstones.length > 0;
         const failed = log.status === 'failed';
-        const errorMessage = log.status === 'partial_failed' ? '' : smartHistoryFailureText(log);
         const cancelled = log.status === 'cancelled';
+        const cancelWarning = smartHistoryImageCancelWarning(log);
+        const errorMessage = log.status === 'partial_failed' ? '' : (cancelWarning || smartHistoryFailureText(log));
+        const errorLabel = tr(cancelWarning ? 'smart.imageCancelChargeDetails' : 'smart.generationErrorFull');
         const pending = log.status === 'pending';
         const partial = log.status === 'partial_failed' && !originalDeleted;
         const repaired = partial && smartHistoryHasCompletedRetry(log);
@@ -2219,7 +2229,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                  ${promptPreview}
                  ${upstreamDeleted ? `<div class="log-reference-deleted" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>` : ''}
                  ${log.reference_note ? `<div class="log-reference-prepared" role="status"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(String(log.reference_note))}</span></div>` : ''}
-                 ${errorMessage ? `<button class="log-error long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(tr('smart.generationErrorFull'))}" aria-label="${escapeAttr(tr('smart.generationErrorFull'))}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
+                 ${errorMessage ? `<button class="log-error long-content-trigger${cancelWarning ? ' cancellation-charge-warning' : ''}" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(errorLabel)}" aria-label="${escapeAttr(errorLabel)}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              </div>
              ${partialReasons.length ? `<button class="log-partial-reason long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(partialReasonTitle)}" aria-label="${escapeAttr(partialReasonTitle)}"><span class="log-partial-reason-lines">${partialReasons.slice(0, 2).map(row => `<span>${escapeHtml(row.label)}</span>`).join('')}${partialReasons.length > 2 ? `<span class="log-partial-reason-more">${escapeHtml(canvasCore.trf('smart.historyPartialReasonMore', {count:partialReasons.length - 2}))}</span>` : ''}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              <div class="log-buttons">
@@ -2397,8 +2407,10 @@ function bindLongContentHistoryTriggers(){
                 title = 'smart.historyPartialReasonFull';
                 text = smartHistoryPartialReasons(log).map(({label, reason}) => reason ? `${label}\n${reason}` : label).join('\n\n');
             } else {
-                const value = isError ? (log?.type === 'online-image' && log.submission_unknown === true
-                    ? smartHistoryFailureText(log) : log?.error) : log?.prompt;
+                const cancelWarning = isError ? smartHistoryImageCancelWarning(log) : '';
+                if(cancelWarning) title = 'smart.imageCancelChargeDetails';
+                const value = isError ? (cancelWarning || (log?.type === 'online-image' && log.submission_unknown === true
+                    ? smartHistoryFailureText(log) : log?.error)) : log?.prompt;
                 const message = String(value || '');
                 const raw = isError && log?.failure?.code === 'IMAGE_SUBMIT_NOT_SENT' ? log.details?.raw : null;
                 text = message && typeof raw === 'string' && raw ? `${message}\n\n${raw}` : message;

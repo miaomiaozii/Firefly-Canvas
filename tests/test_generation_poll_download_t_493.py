@@ -24,7 +24,7 @@ from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.generation_failures import has_image_acceptance_evidence, openai_image_submit_boundary
 from app.services.model_specs import load_specs
 from firefly_generation import (
-    is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
+    SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_soon_provider, match_bounded_image_model_spec,
     match_seedream_image_spec, soon_image_size_alignment,
 )
 
@@ -57,7 +57,7 @@ def ns():
                  load_specs=load_specs, run_blocking_to_completion=run_blocking_to_completion,
                  has_image_acceptance_evidence=has_image_acceptance_evidence,
                  openai_image_submit_boundary=openai_image_submit_boundary,
-                 is_soon_provider=is_soon_provider,
+                 is_soon_provider=is_soon_provider, SOON_RUNWARE_NB3_MODEL=SOON_RUNWARE_NB3_MODEL,
                  is_comfly_image_provider=is_comfly_image_provider, match_seedream_image_spec=match_seedream_image_spec,
                  match_bounded_image_model_spec=match_bounded_image_model_spec, soon_image_size_alignment=soon_image_size_alignment,
                  load_upstream_direct=lambda: True,

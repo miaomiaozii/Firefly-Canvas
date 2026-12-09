@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 import main
+from app.routers import api_project_library
 from app.services import generation, image_transport
 from tests.test_soon_async_edits_590 import soon_edits_590  # noqa: F401
 from tests.test_soon_h3_fal_585 import (  # noqa: F401
@@ -240,3 +241,42 @@ def test_585_return_agent_h3_unsent_respects_retry_owner(h3_submit_boundary_585,
         assert failure['code'] == 'TRANSIENT' and failure['message'] == _UNSENT_585_BOUNDARY
     assert history['submission_unknown'] is False and history['image_submit_not_sent'] is True
     assert history['automatic_retry'] is legacy and history['replay_safe'] is legacy
+
+
+@pytest.mark.parametrize(('statuses', 'confirmed'), [
+    ((200, 204), True), ((200, 503), False), ((302, 204), False), ((None, 204), False), ((), False),
+], ids=['all-confirmed', 'one-refused', 'redirect', 'unbound', 'no-unresolved'])
+def test_684_h3_cancel_requires_every_unresolved_bound_slot(monkeypatch, statuses, confirmed):
+    settled_index = str(len(statuses))
+    slots = {str(i): {'soon_h3': True, 'task_id': f'upstream-{i}'} for i in range(len(statuses))}
+    slots[settled_index] = {'soon_h3': True, 'task_id': 'already-settled', 'settled': True}
+    receipt = {'history_id': 'history', 'slots': slots}
+    attempts, retired = [], []
+
+    async def bound_profile(project_id, provider_id, history_id, index, slot):
+        assert (project_id, provider_id, history_id) == ('project', 'h3', 'history')
+        assert slot is slots[index]
+        status = statuses[int(index)]
+        return {}, {}, {'cancel': f'http://127.0.0.1/{index}'} if status is not None else None
+
+    def offline_transport(*_args, **_kwargs):
+        def handle(request):
+            index = int(request.url.path[1:])
+            assert request.method == 'PUT'
+            attempts.append(index)
+            return httpx.Response(statuses[index], headers={'Location': '/unexpected'} if statuses[index] == 302 else {})
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+    async def retire(project_id, owned_receipt, indexes):
+        assert project_id == 'project' and owned_receipt is receipt
+        retired.extend(indexes)
+
+    monkeypatch.setattr(api_project_library, '_bound_image_poll_profile', bound_profile)
+    monkeypatch.setattr(generation, '_create_image_transport_client', offline_transport)
+    monkeypatch.setattr(api_project_library, '_retire_private_image_polls', retire)
+
+    result = asyncio.run(api_project_library.cancel_bound_h3_image_requests('project', 'h3', receipt))
+
+    assert attempts == [i for i, status in enumerate(statuses) if status is not None]
+    assert retired == list(slots)
+    assert result is confirmed

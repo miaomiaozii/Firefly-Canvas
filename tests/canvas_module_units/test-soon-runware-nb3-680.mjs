@@ -25,6 +25,7 @@ function fixture(extra={}){
     const {ctx} = createCanvasContext();
     const calls = [];
     const resultNode = {id:'result', runSettings:settings, images:[]};
+    let submissionSeq = 0;
     loadModules(ctx, ['i18n-core.js','canvas-core.js','canvas-media-history.js','canvas-image-editor.js','canvas-generation-tasks.js']);
     evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n/smart-canvas.js'), 'utf8'));
     evaluate(ctx, `${declarations('smart-canvas.js')}
@@ -38,7 +39,7 @@ function fixture(extra={}){
         providers:[{id:'soon', image_models:[model], image_model_capabilities:{[model]:capability}}],
         activeComposerNode:() => resultNode,
         canvasProjectDeleted:() => false,
-        beginSmartPendingHistoryLog:() => 'pending',
+        beginSmartPendingHistoryLog:() => `pending-${submissionSeq}`,
         scheduleSave:() => {},
         flushProjectCanvasBeforeGeneration:async () => true,
         acceptProjectGenerationRegistration:async () => {},
@@ -50,8 +51,18 @@ function fixture(extra={}){
         },
     });
     evaluate(ctx, `settings = savedSettings; apiProviders = providers; canvas = {format:'firefly-canvas-v1', project_id:'proj', revision:4};`);
-    const run = (count=0, snapshot=settings) => ctx.runApiGeneration('prompt',
-        Array.from({length:count}, (_,i) => ({url:`https://example.invalid/${i}.png`, kind:'image'})), snapshot, resultNode);
+    const run = async (count=0, overrides={}) => {
+        // A shared VM must still give each submission its own mutable result and receipt.
+        const submission = {...resultNode, id:`result-${++submissionSeq}`};
+        ctx.canvasState.nodes = [resultNode, submission];
+        try {
+            return await ctx.runApiGeneration('prompt',
+                Array.from({length:count}, (_,i) => ({url:`https://example.invalid/${i}.png`, kind:'image'})),
+                {...settings, ...overrides}, submission);
+        } finally {
+            ctx.canvasState.nodes = [resultNode];
+        }
+    };
     const setSource = (width, height) => { resultNode.images = [{url:'/fixture.png', width, height}]; };
     return {ctx, settings, calls, run, resultNode, setSource};
 }
@@ -68,16 +79,17 @@ test('picker offers the 14 schema ratios and 1K/2K/4K, without custom pixels or 
 });
 
 test('every ratio and tier submits the exact table size', async () => {
+    const {ctx, calls, run} = fixture();
+    const presetKeys = new Map(ctx.boundedImagePresetOptions(capability).map(([key, ratio]) => [ratio, key]));
     for(const resolution of capability.resolutions){
         for(const ratio of ratios){
-            const {ctx, calls, run} = fixture();
-            const key = ctx.boundedImagePresetOptions(capability).find(([, value]) => value === ratio)[0];
-            ctx.savedSettings.ratio = key;
-            ctx.savedSettings.resolution = resolution;
-            await run();
-            const payload = calls.at(-1);
+            const label = `${resolution} ${ratio}`;
+            assert.ok(presetKeys.has(ratio), `Missing preset for ${label}`);
+            await run(0, {ratio:presetKeys.get(ratio), resolution});
+            assert.equal(calls.length, 1, `Expected one submission for ${label}`);
+            const [payload] = calls.splice(0);
             assert.deepEqual([payload.size, payload.aspect_ratio, payload.resolution],
-                [spec.size_table[resolution][ratio], ratio, resolution]);
+                [spec.size_table[resolution][ratio], ratio, resolution], label);
         }
     }
 });

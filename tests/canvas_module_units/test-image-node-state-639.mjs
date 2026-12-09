@@ -202,6 +202,23 @@ test('#639 a refreshed page keeps the confirmed-failure note on the projected fa
     assert.doesNotMatch(unknown.ctx.nodeBodyHtml(unknown.node(),layout), note);
 });
 
+test('#684 a refreshed failure card preserves local no-send advice without claiming provider confirmation', () => {
+    for(const [code, message] of [
+        ['IMAGE_SUBMIT_NOT_SENT','本地任务回执保存失败，请求未发出，不会扣费。'],
+        ['REFERENCE_TOO_LARGE','参考图使请求体超过本地大小上限。请求未发出，不会扣费。'],
+    ]){
+        const record = {id:'generation-unsent', type:'online-image', status:'failed', result_node_id:'result',
+            task_id:'project_img_unsent', error:message, failure:{code, message},
+            completed_at:1800000002000, submission_unknown:false, bound_image_poll:false, outputs:[]};
+        const {ctx,node} = setup({}, [record]);
+        ctx.resumeSmartProjectImageFailures();
+        const body = ctx.nodeBodyHtml(node(),layout);
+        assert.ok(body.includes(message), 'cold history must keep the actionable local failure');
+        assert.match(body, /data-image-task-retry="result"/);
+        assert.doesNotMatch(body, /confirmedImageNoResult|无需取回|no result to retrieve/i);
+    }
+});
+
 test('#639 a flagged node that still shows media keeps the regen mark', () => {
     const {ctx,node} = setup({resultDeleted:true, needsRegeneration:true, images:[{url:'/kept.png', output_id:'kept'}]});
     const derive = fields => ctx.deriveImageNodeState({node:{...node(), ...fields}});
