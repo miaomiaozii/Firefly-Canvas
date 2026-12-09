@@ -19,6 +19,10 @@ def agent_image_wire_fields(provider, model, size, quality, image_parameters, *,
             fields = h3.wire_fields(size, image_parameters or {})
             dimensions = fields['image_size']
             return {'size': f"{dimensions['width']}x{dimensions['height']}", 'output_format': fields['output_format']}
+    if str(model or '').strip().casefold() == 'runware/google-gemini-nano-banana-3':
+        from app.services import soon_runware
+        if soon_runware.runware_nb3_matches(provider, model):
+            return soon_runware.runware_nb3_wire_fields(size, image_parameters or {})
     provider = _soon_url_auto_provider(provider, model)
     if provider.get('id') == 'modelscope':
         width, height = parse_size_pair(size)

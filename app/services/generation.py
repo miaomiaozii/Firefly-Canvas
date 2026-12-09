@@ -3001,6 +3001,11 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         if h3.matches(provider, model):
             return await _generate_soon_h3_fal(prompt, size, model, reference_images, provider,
                                                image_parameters, progress_callback)
+    if str(model or '').strip().casefold() == 'runware/google-gemini-nano-banana-3':
+        from app.services import soon_runware
+        if soon_runware.runware_nb3_matches(provider, model):
+            return await soon_runware.runware_nb3_generate(prompt, size, model, reference_images, provider,
+                                                           image_parameters, progress_callback)
     edit_provider = provider
     if any(not is_explicit_image_mask(ref) for ref in reference_images or []):
         edit_provider = _soon_reference_edit_provider(provider, model)
@@ -3059,7 +3064,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider['id']} 未配置 Base URL")
     gen_url = _svc.provider_endpoint_url(provider, 'image_generation_endpoint', '/v1/images/generations')
     edit_url = _svc.provider_endpoint_url(provider, 'image_edit_endpoint', '/v1/images/edits')
-    # #493：预算判定移入分支内用 client.build_request 实测实际序列化；不再预扫参考图求和（旧 8M 求和策略已被用户裁定替换）。
+    # #493：体积预算在各分支内按 client.build_request 的实际序列化结果判定，这里只限张数；按参考图字节求和会误拒。
     reference_limit = 6 if image_request_mode == 'openai-video-proxy' else wire.get('reference_limit', ONLINE_IMAGE_REFERENCE_MAX)
     _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, reference_limit))
     # #249: Long-running image modes share the configured read timeout; other phases are engineering limits.

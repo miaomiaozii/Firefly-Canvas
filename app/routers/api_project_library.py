@@ -845,6 +845,10 @@ async def _bound_image_poll_profile(project_id, provider_id, history_id, index, 
         provider = invocation
     else:
         provider = _soon_url_auto_provider(provider, model)
+    if receipt.get('soon_runware'):
+        from app.services import soon_runware
+        if not soon_runware.runware_nb3_matches(provider, model):
+            raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
     fal = None
     if receipt.get('fal'):
         try:
@@ -915,6 +919,9 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
     if not manual and receipt['deadline'] <= time.time():
         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
     provider, headers, fal = await _bound_image_poll_profile(project_id, provider_id, history_id, index, receipt)
+    if receipt.get('soon_runware'):
+        from app.services import soon_runware
+        return await soon_runware.runware_nb3_reopen(provider, task_id, headers, manual=manual)
     soon_h3 = bool(receipt.get('soon_h3'))
     if soon_h3:
         from app.services import soon_h3_fal as h3
@@ -982,14 +989,17 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     metadata = hooks.metadata if hooks else {}
     classify = hooks and hooks.failure_policy
     batch_item = bool(classify and metadata.get('retry_batch_id'))
-    h3_route = False
-    if str(route.model or '').strip().casefold() == 'minimax-h3-image':
-        from app.services import soon_h3_fal as h3
+    # #585/#680：这两条队列路由在 Agent 路径上也要有回执，且服务商确认失败后不得自动重发。
+    queued_route = False
+    if str(route.model or '').strip().casefold() in ('minimax-h3-image', 'runware/google-gemini-nano-banana-3'):
+        from app.services import soon_h3_fal as h3, soon_runware
         selected = (getattr(hooks, 'approved_provider', None) if hooks else None) or get_api_provider(route.provider_id)
-        h3_route = bool(selected and h3.matches(selected, route.model))
+        queued_route = bool(selected and (h3.matches(selected, route.model)
+                                          or soon_runware.runware_nb3_matches(selected, route.model)))
         if restart:
-            h3_route = h3_route or any(slot.get('soon_h3') for slot in restart['receipt']['slots'].values())
-    agent_poll = (batch_item or h3_route) and bool(metadata.get('op_id') and metadata.get('source_node_id'))
+            queued_route = queued_route or any(slot.get('soon_h3') or slot.get('soon_runware')
+                                               for slot in restart['receipt']['slots'].values())
+    agent_poll = (batch_item or queued_route) and bool(metadata.get('op_id') and metadata.get('source_node_id'))
     provider_errors = {}
     received_output = False
     retry_missing_count = 0
@@ -1069,13 +1079,21 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     async def record_slot(index, slot, *, fal=None, observed=False):
         async with receipt_lock:
             raise_if_project_image_task_cancelled(task_id)
-            updated = {**receipt, 'slots': {**receipt['slots'], str(index): slot}}
-            if observed:
-                # Keep an accepted POST or confirmed failure even if the checkpoint write fails.
-                receipt.update(updated)
+            slots = {**receipt['slots'], str(index): slot}
+            if slot is None:
+                del slots[str(index)]
+            updated = {**receipt, 'slots': slots}
+            flags = slot or {}
+
+            def publish_memory():
                 with CANVAS_TASK_LOCK:
                     if current := CANVAS_TASKS.get(task_id):
                         current['image_poll'] = copy.deepcopy(receipt)
+
+            if observed:
+                # Keep an accepted POST or confirmed failure even if the checkpoint write fails.
+                receipt.update(updated)
+                publish_memory()
             for attempt in range(2 if observed else 1):
                 try:
                     if fal is not None:
@@ -1086,13 +1104,15 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise ProjectStoreError('生成任务已不存在')
                     await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
                     receipt.update(updated)
+                    if not observed and flags.get('soon_runware'):
+                        publish_memory()
                     break
                 except (OSError, ProjectStoreError):
                     if not observed:
                         raise
                     if attempt:
                         logger.warning('[gen-task %s] provider receipt persistence unavailable', task_id[:8])
-                        if agent_poll or slot.get('soon_reference_edit') or slot.get('soon_h3'):
+                        if agent_poll or flags.get('soon_reference_edit') or flags.get('soon_h3'):
                             raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
             raise_if_project_image_task_cancelled(task_id)
     with CANVAS_TASK_LOCK:
@@ -1164,13 +1184,15 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 slot = receipt['slots'].get(str(candidate_index), {})
 
                 async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None,
-                                     soon_reference_edit=False, soon_h3=False):
+                                     soon_reference_edit=False, soon_h3=False, soon_runware=False):
                     # Persist before the first GET, including when it never returns.
-                    if fal is not None:
+                    if fal is not None or soon_runware:
                         poll_timeout = _image_generation.RESPONSES_POLL_MAX_SECONDS
                     else:
                         poll_timeout = (_image_generation.APIMART_IMAGE_TASK_TIMEOUT if is_apimart_provider(provider)
                                         else _image_generation.IMAGE_TASK_TIMEOUT)
+                    previous = receipt['slots'].get(str(candidate_index))
+                    # #680：Runware 的任务号在 POST 之前登记，写不进盘就抛出、不发请求。
                     await record_slot(candidate_index, {
                         'task_id': upstream_id, 'model': model,
                         'identity': provider_identity(
@@ -1181,12 +1203,21 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         # A no-reference or legacy job can share this model but use a different auth profile.
                         **({'soon_reference_edit': True} if soon_reference_edit else {}),
                         **({'soon_h3': True, 'fal_digest': h3.receipt_digest(fal)} if soon_h3 else {}),
+                        **({'soon_runware': True} if soon_runware else {}),
                         **({'fal': True} if fal is not None else
                            {'route_digest': _image_poll_route_digest(provider, upstream_id, model)}
                            if agent_poll or soon_reference_edit else {}),
-                    }, fal=fal, observed=True)
+                    }, fal=fal, observed=not soon_runware)
                     if soon_h3:
                         return lambda: raise_if_project_image_task_cancelled(task_id)
+                    if soon_runware:
+                        async def retract():
+                            # 明确未受理时撤回任务号，否则会被当成可取回的已受理任务。
+                            try:
+                                await record_slot(candidate_index, previous, observed=True)
+                            except _ImageOutcomeUnknown:
+                                pass  # 内存已撤回；盘上残留的任务号重启后也只会被查询。
+                        return retract
 
                 receipt_token = IMAGE_POLL_RECEIPT.set(checkpoint if not restart and (not hooks or agent_poll) else None)
                 try:
@@ -1252,7 +1283,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         no_replay=AGENT_IMAGE_ACCEPTED.get() or bool(getattr(exc, 'upstream_task_id', '')),
                         sensitive=hooks.failure_secrets(executed_prompt) if classify else (executed_prompt, payload.prompt),
                         agent_batch=bool(classify))
-                    if h3_route and getattr(exc, 'provider_confirmed_failure', False):
+                    if queued_route and getattr(exc, 'provider_confirmed_failure', False):
                         policy = provider_errors[exc]
                         policy.update(replay_safe=False, automatic_retry=False)
                         policy['failure'] = {**policy['failure'], 'message': browser_failure_description(exc)[1]}
@@ -1680,7 +1711,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if isinstance(cause, ImageSubmitNotSent) and not unknown:
             public_failure = describe_failure(cause, route.provider_id)
             failure_record.update(failure=public_failure['failure'], details=public_failure['details'])
-        if h3_route and not unknown and getattr(cause, 'provider_confirmed_failure', False):
+        if queued_route and not unknown and getattr(cause, 'provider_confirmed_failure', False):
             failure_record['provider_confirmed_failure'] = True
         store_reference_reports(failure_record)
         if unresolved:
@@ -2441,9 +2472,10 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                         outcome, raw = await _reopen_image_poll(
                             project_id, task['provider_id'], history_id, index, slot, manual=True)
                         if outcome == 'failed':
-                            slots[index] = {'failure': ((raw or {}).get('error') if slot.get('soon_h3') else '')
+                            queued = slot.get('soon_h3') or slot.get('soon_runware')
+                            slots[index] = {'failure': ((raw or {}).get('error') if queued else '')
                                                         or '服务商明确返回任务失败。'}
-                            if slot.get('soon_h3'):
+                            if queued:
                                 slots[index]['provider_confirmed_failure'] = True
                         elif outcome == 'completed':
                             for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
@@ -2605,7 +2637,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 if outcome not in {'completed', 'failed'}:
                     diagnostics.setdefault(outcome, '服务商仍在生成。' if outcome == 'running' else _IMAGE_UNKNOWN)
                     continue
-                if slot.get('soon_h3') and outcome == 'failed':
+                queued = slot.get('soon_h3') or slot.get('soon_runware')
+                if queued and outcome == 'failed':
                     confirmed_error = (raw or {}).get('error') or confirmed_error
                 recovered = []
                 if outcome == 'completed':
@@ -2640,7 +2673,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
                           'submission_unknown': bool(outstanding),
                           'bound_image_poll': not succeeded,
                           **({'provider_confirmed_failure': True}
-                             if slot.get('soon_h3') and outcome == 'failed' and not outstanding else {}),
+                             if queued and outcome == 'failed' and not outstanding else {}),
                           'recovered': bool(recovered) or prior.get('recovered', False),
                           'error': error,
                           'image_poll': {**receipt, 'slots': {**updated_outcomes, **outstanding}} if outstanding else None,
@@ -2722,6 +2755,10 @@ async def _recover_project_image_result_link(queue, item):
         from app.services import soon_h3_fal as h3
         if h3.matches(provider, model):
             raise ResultLinkExpired(EXPIRED)  # The generic endpoint is not this Fal task's result address.
+    if model.strip().casefold() == 'runware/google-gemini-nano-banana-3':
+        from app.services import soon_runware
+        if soon_runware.runware_nb3_matches(provider, model):
+            raise ResultLinkExpired(EXPIRED)  # 通用任务端点不是 Runware 任务的结果地址。
     headers = _app_main.api_headers(provider=provider, model=model)
     if queue.get('model_identity') and provider_identity(provider, headers, model=model) != queue['model_identity']:
         raise ResultLinkExpired(EXPIRED)

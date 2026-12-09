@@ -1,0 +1,342 @@
+"""#680：soon 的 Runware 通道，只服务 Nano Banana 3。
+
+soon 上架自有 Nano Banana 3 之前的过渡方案，届时整块删除；不扩成通用 Runware 框架。
+重复 POST 会新建一次计费生成，所以 taskUUID 必须先落盘，之后只允许查询。
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import uuid
+
+import httpx
+from fastapi import HTTPException
+
+from app.core import effective_image_request_mode, extract_image, extract_images, parse_size_pair, strip_auth_scheme
+from app.services import generation
+from firefly_generation import SOON_RUNWARE_NB3_MODEL, is_soon_runware_nb3_route
+
+from .generation_failures import (
+    ImageSubmitNotSent, SoonH3SubmitRejected, has_image_acceptance_evidence, mark_accepted,
+    openai_image_submit_boundary, redact_failure_detail,
+)
+from .model_specs import load_specs
+
+ORIGIN = 'https://api.soonstudio.ai'
+AIR = 'google:gemini-nano-banana@3'
+_CHANNEL = {'x-studio-channel-group': 'runware'}
+_OUTPUT_FORMATS = {'png': 'PNG', 'jpeg': 'JPG', 'webp': 'WEBP'}
+# 提交结果不确定时上游可能晚几拍才建好任务；连续查不到这么多次才停，停了仍可手动取回。
+_MISSING_LIMIT = 6
+
+
+class SoonRunwareSubmitRejected(SoonH3SubmitRejected):
+    """网关在受理前明确拒绝。
+
+    继承 H3 的拒绝类型，是为了让失败分类、记账和重试策略沿用同一套「未提交、未扣费」处理。
+    """
+
+
+def runware_nb3_matches(provider, model):
+    return (is_soon_runware_nb3_route(provider, model)
+            and effective_image_request_mode(provider, str(model or '').strip()) == 'openai')
+
+
+def _nb3_spec():
+    return load_specs()['image_models'][SOON_RUNWARE_NB3_MODEL]
+
+
+def _nb3_geometry(size, parameters):
+    """返回 (尺寸, 比例, 档位)。
+
+    宽高只能取 schema 的固定枚举；显式尺寸与所选档位或比例矛盾时拒绝，避免按另一档计费。
+    """
+    table = _nb3_spec()['size_table']
+
+    def invalid():
+        return HTTPException(status_code=400, detail=(
+            f"Nano Banana 3 只支持固定尺寸：比例 {'、'.join(table['1k'])}，分辨率 1K/2K/4K，"
+            '且像素尺寸须与所选比例、分辨率一致。'))
+
+    ratio, tier, size = (str(value or '').strip().lower() for value in (
+        parameters.get('aspect_ratio'), parameters.get('resolution'), size))
+    ratio, tier, size = ('' if value == 'auto' else value for value in (ratio, tier, size))
+    width, height = parameters.get('width'), parameters.get('height')
+    if size:
+        pair = parse_size_pair(size)
+        if not all(pair) or any(value is not None and value != parsed for value, parsed in zip((width, height), pair)):
+            raise invalid()
+        width, height = pair
+    if width is None and height is None:
+        tier, ratio = tier or '1k', ratio or '1:1'
+        value = table.get(tier, {}).get(ratio)
+        if not value:
+            raise invalid()
+        return value, ratio, tier
+    wanted = f'{width}x{height}'
+    for row_tier, row in table.items():
+        for row_ratio, value in row.items():
+            if value == wanted and tier in ('', row_tier) and ratio in ('', row_ratio):
+                return value, row_ratio, row_tier
+    raise invalid()
+
+
+def runware_nb3_wire_fields(size, parameters):
+    output_format = str(parameters.get('output_format') or 'png').strip().lower()
+    output_format = 'jpeg' if output_format == 'jpg' else output_format
+    if output_format not in _OUTPUT_FORMATS:
+        raise HTTPException(status_code=400, detail='Nano Banana 3 仅支持 PNG、JPEG、WebP 输出。')
+    size, ratio, tier = _nb3_geometry(size, parameters)
+    return {'size': size, 'aspect_ratio': ratio, 'resolution': tier, 'output_format': output_format}
+
+
+def _nb3_json(response):
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _nb3_error_items(body):
+    """兼容 Runware 原生的 {errors:[...]} 与 soon 网关的 {error:{...}}。"""
+    if not isinstance(body, dict):
+        return []
+    errors = body.get('errors')
+    items = [item for item in errors if isinstance(item, dict)] if isinstance(errors, list) else []
+    error = body.get('error')
+    if isinstance(error, dict):
+        items.append(error)
+    elif isinstance(error, str):
+        items.append({'message': error})
+    elif not items and body.get('message'):
+        items.append(body)
+    return items
+
+
+def _nb3_reason(items, sensitive):
+    # 只取已知的说明字段；整段回包可能回显提示词、参考图或签名地址。
+    reasons = []
+    for item in items[:4]:
+        message = next((item[key].strip() for key in ('message', 'code', 'type')
+                        if isinstance(item.get(key), str) and item[key].strip()), '')
+        if not message:
+            continue
+        parameter = item.get('parameter')
+        prefix = f'{parameter}: ' if isinstance(parameter, str) and parameter else ''
+        reasons.append(redact_failure_detail(prefix + message, sensitive=sensitive))
+    return '；'.join(reasons)
+
+
+def _nb3_submit_rejection(response, sensitive):
+    status = response.status_code
+    # 408/409/425/429 与 5xx 证明不了没有受理：按不确定处理，只查原 taskUUID。
+    if not 400 <= status < 500 or status in (408, 409, 425, 429):
+        return None
+    body = _nb3_json(response)
+    if has_image_acceptance_evidence(body) or (isinstance(body, dict) and body.get('data')):
+        return None
+    items = _nb3_error_items(body)
+    # 在脱敏前判断余额：长错误码会被脱敏规则抹掉。
+    balance = status == 402 or any(
+        isinstance(value, str) and re.search(
+            r'insufficient[ _-]?(?:balance|funds|credits?|quota)|quota[ _-]?(?:exceeded|exhausted)|'
+            r'balance[ _-]?(?:insufficient|exhausted)|payment[ _-]?required|no[ _-]funds|余额不足|额度用尽|配额不足',
+            value, re.I)
+        for item in items for value in (item.get('code'), item.get('type'), item.get('message')))
+    return SoonRunwareSubmitRejected(
+        f"Nano Banana 3 提交失败（HTTP {status}）：{_nb3_reason(items, sensitive) or '服务商拒绝了提交。'}",
+        status=status, balance_rejection=balance, sensitive=sensitive)
+
+
+def _nb3_classify(body, task_uuid, *, sensitive=(), submitted=False):
+    """返回 (completed|failed|running|unrecognized, 结果或失败原因)。"""
+    if not isinstance(body, dict):
+        return 'unrecognized', None
+    status = str(body.get('status') or '').strip().lower()
+    # soon 前端按顶层 status 轮询；网关若再包一层 data 对象也要能读。
+    if isinstance(body.get('data'), dict):
+        body = body['data']
+        status = str(body.get('status') or status).strip().lower()
+
+    def owned(key):
+        values = body.get(key)
+        return [item for item in values if isinstance(item, dict) and item.get('taskUUID') in (None, task_uuid)
+                ] if isinstance(values, list) else []
+
+    items, errors = owned('data'), owned('errors')
+    status = status or next((str(item['status']).strip().lower() for item in items if item.get('status')), '')
+    if status in ('processing', 'unknown'):
+        return 'running', None
+    images = []
+    for item in items:
+        if url := item.get('imageURL') or item.get('imageDataURI'):
+            images.append({'url': url})
+        elif data := item.get('imageBase64Data'):
+            images.append({'b64_json': data})
+    result = {'images': images, 'request_id': task_uuid,
+              'cost': next((item['cost'] for item in items if item.get('cost') is not None), None)}
+    # partial/error 带图时图已生成且可能已计费，照收。
+    if images and extract_images({'images': images}):
+        return 'completed', result
+    failed = status == 'error' or (status == 'partial' and errors) or (
+        not status and any(submitted or item.get('taskUUID') == task_uuid for item in errors))
+    if failed:
+        return 'failed', _nb3_reason(errors or _nb3_error_items(body), sensitive) or '服务商明确返回任务失败。'
+    # 异步受理回执只有 taskType/taskUUID，没有状态。
+    return ('running', None) if not status and items else ('unrecognized', None)
+
+
+def _nb3_failed(reason, task_uuid):
+    error = HTTPException(status_code=502, detail=f'Nano Banana 3 生成失败：{reason}')
+    error.provider_confirmed_failure = True
+    error.upstream_task_id = task_uuid
+    return error
+
+
+def _nb3_unknown(task_uuid):
+    error = HTTPException(status_code=504, detail='无法确认 Nano Banana 3 任务是否完成，可能已扣费；系统不会自动重发。')
+    error.submission_unknown = True
+    error.upstream_task_id = task_uuid
+    return error
+
+
+async def runware_nb3_query(client, task_uuid, headers, *, sensitive=()):
+    """对原任务做一次只读查询；返回 (结论, 结果或失败原因, Retry-After 秒数)。"""
+    try:
+        response = await client.get(f'{ORIGIN}/runware/requests/{task_uuid}', follow_redirects=False,
+                                    headers={'Authorization': headers['Authorization'], **_CHANNEL})
+    except httpx.HTTPError:
+        return 'retry', None, None
+    status = response.status_code
+    if status >= 500 or status in (408, 425, 429):
+        try:
+            return 'retry', None, generation._retry_after_seconds(response)
+        except OSError:
+            return 'retry', None, None
+    if status == 404:
+        return 'missing', None, None
+    body = _nb3_json(response)
+    if status >= 300:
+        # 鉴权、权限类错误证明不了任务失败；只有指名本任务的参数错误才算终态。
+        items = [item for item in _nb3_error_items(body) if item.get('taskUUID') == task_uuid]
+        if status in (400, 422) and items:
+            return 'failed', _nb3_reason(items, sensitive), None
+        return 'denied', None, None
+    if body is None:
+        return 'retry', None, None
+    return (*_nb3_classify(body, task_uuid, sensitive=sensitive), None)
+
+
+async def runware_nb3_poll(client, task_uuid, headers, *, sensitive=(), progress_callback=None):
+    budget = asyncio.timeout(generation.RESPONSES_POLL_MAX_SECONDS)
+    missing = unrecognized = 0
+    delay = generation.RESPONSES_POLL_INTERVAL
+    try:
+        async with budget:
+            while True:
+                await asyncio.sleep(delay)
+                outcome, value, retry_after = await runware_nb3_query(client, task_uuid, headers, sensitive=sensitive)
+                if outcome == 'completed':
+                    return value
+                if outcome == 'failed':
+                    raise _nb3_failed(value, task_uuid)
+                if outcome == 'missing':
+                    missing += 1
+                elif outcome != 'retry':
+                    missing = 0
+                unrecognized = unrecognized + 1 if outcome == 'unrecognized' else 0
+                if (outcome == 'denied' or missing >= _MISSING_LIMIT
+                        or unrecognized >= generation.IMAGE_TASK_UNKNOWN_TERMINAL_AFTER):
+                    break
+                delay = generation.RESPONSES_POLL_INTERVAL
+                if retry_after is not None:
+                    delay = max(delay, min(30.0, retry_after))
+                if callable(progress_callback):
+                    try:
+                        progress_callback('provider_generating')
+                    except Exception:
+                        pass
+    except TimeoutError:
+        if not budget.expired():
+            raise
+    raise _nb3_unknown(task_uuid)
+
+
+def _nb3_client(provider, phase):
+    return generation._create_image_transport_client(
+        provider, client_factory=httpx.AsyncClient, phase_tag=phase, max_upload_retries=0,
+        timeout=generation.AI_REQUEST_TIMEOUT, target_url=ORIGIN, direct=generation.load_upstream_direct())
+
+
+async def runware_nb3_reopen(provider, task_uuid, headers, *, manual=False):
+    """重启续查与手动取回：只按原 taskUUID 查询。返回形状与项目生图的取回入口一致。"""
+    sensitive = (*headers.values(), strip_auth_scheme(headers.get('Authorization')))
+    async with _nb3_client(provider, 'poll') as client:
+        if manual:
+            outcome, value, _ = await runware_nb3_query(client, task_uuid, headers, sensitive=sensitive)
+            if outcome == 'failed':
+                return outcome, {'error': _nb3_failed(value, task_uuid).detail, 'provider_confirmed_failure': True}
+            return outcome, value if outcome == 'completed' else None
+        raw = await runware_nb3_poll(client, task_uuid, headers, sensitive=sensitive)
+    return extract_image(raw), raw
+
+
+async def runware_nb3_generate(prompt, size, model, references, provider, parameters, progress):
+    checkpoint = generation.IMAGE_POLL_RECEIPT.get()
+    if checkpoint is None:
+        # 无法按原 taskUUID 取回的入口，不允许发计费请求。
+        raise HTTPException(status_code=400, detail='Nano Banana 3 生图需要使用支持回执恢复的项目生图入口。')
+    if not 3 <= len(str(prompt or '')) <= 45000:
+        raise HTTPException(status_code=400, detail='Nano Banana 3 的提示词长度须为 3–45000 个字符。')
+    images, masks = generation._split_image_reference_roles(references)
+    if masks:
+        raise HTTPException(status_code=400, detail='Nano Banana 3 暂不支持蒙版参考图。')
+    generation._require_image_reference_limit(images, _nb3_spec()['limits']['max_reference_images'])
+    wire = runware_nb3_wire_fields(size, parameters or {})
+    width, height = parse_size_pair(wire['size'])
+    task_uuid = str(uuid.uuid4())
+    # 其余能力（settings、联网搜索等）一律不发，保持模型默认值。
+    task = {'taskType': 'imageInference', 'taskUUID': task_uuid, 'model': AIR, 'positivePrompt': prompt,
+            'width': width, 'height': height, 'outputFormat': _OUTPUT_FORMATS[wire['output_format']],
+            'includeCost': True, 'deliveryMethod': 'async'}
+    values = []
+    for index, ref in enumerate(images):
+        value = await asyncio.to_thread(generation._generation_reference_to_data_url, ref, max_edge=2048)
+        if not value.startswith(('https://', 'data:image/')):
+            generation._raise_unavailable_image_reference(index + 1)
+        values.append(value)
+    if values:
+        task['inputs'] = {'referenceImages': values}
+    headers = generation._svc._main('api_headers')(provider=provider, model=model)
+    sensitive = (prompt, *headers.values(), strip_auth_scheme(headers.get('Authorization')), *values)
+    async with _nb3_client(provider, 'generate') as client:
+        # 落盘失败时直接抛出，不发 POST。
+        retract = await checkpoint(task_uuid, provider, model, headers=headers, soon_runware=True)
+        try:
+            with openai_image_submit_boundary(prompt, provider):
+                response = await client.post(f'{ORIGIN}/runware/v1', json=[task], follow_redirects=False,
+                    headers={**headers, **_CHANNEL, 'x-studio-request-model': 'runware/*'})
+        except ImageSubmitNotSent:
+            await retract()
+            raise
+        except httpx.HTTPError:
+            # 超时或断连：上游可能已经受理。
+            response = None
+        rejection = _nb3_submit_rejection(response, sensitive) if response is not None else None
+        if rejection:
+            await retract()
+            raise rejection
+        mark_accepted()
+        try:
+            outcome, value = 'running', None
+            if response is not None and response.status_code < 300:
+                outcome, value = _nb3_classify(_nb3_json(response), task_uuid, sensitive=sensitive, submitted=True)
+            if outcome == 'failed':
+                raise _nb3_failed(value, task_uuid)
+            if outcome != 'completed':
+                value = await runware_nb3_poll(client, task_uuid, headers, sensitive=sensitive,
+                                               progress_callback=progress)
+            return extract_image(value), value
+        except Exception as exc:
+            exc.upstream_task_id = task_uuid
+            raise
