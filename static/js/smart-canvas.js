@@ -15760,6 +15760,8 @@ function boundedImageSizeForRun(sourceSettings, capability, aspectRatio){
         return capability.custom_size && boundedImageDimensionsAllowed(width, height, capability) ? `${width}x${height}` : '';
     }
     if(!capability.resolutions?.includes(sourceSettings.resolution) || !boundedImageAllowsRatio(aspectRatio, capability)) return '';
+    // #680：固定尺寸表的模型只能取表内值，按长边缩放出来的尺寸会被服务商拒绝。
+    if(capability.size_table) return capability.size_table[sourceSettings.resolution]?.[aspectRatio] || '';
     const alignment = capability.size_alignment || 1;
     const nominal = alignment === 1 ? parseSizeValue(SIZE_MAP[sourceSettings.ratio || 'square']?.[sourceSettings.resolution]) : null;
     const ratio = parseRatioValue(aspectRatio);

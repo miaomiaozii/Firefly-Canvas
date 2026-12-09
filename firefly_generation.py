@@ -285,6 +285,31 @@ def is_soon_gemini_native_image_model(provider: Mapping[str, Any] | None, model:
     return value.startswith("gemini-") and ("image" in value or "nano-banana" in value)
 
 
+# #680：soon 上架自有 Nano Banana 3 前的过渡通道，只服务这一个模型，届时整块删除。
+SOON_RUNWARE_NB3_MODEL = "runware/google-gemini-nano-banana-3"
+
+
+def is_soon_runware_nb3_route(provider: Mapping[str, Any] | None, model: str) -> bool:
+    """只认 soon 官方域名上的这一个模型；自定义端点或协议覆盖保持原路由 (#680)。"""
+    provider = provider or {}
+    model = str(model or "").strip()
+    if model.casefold() != SOON_RUNWARE_NB3_MODEL:
+        return False
+    if provider.get("image_generation_endpoint") or provider.get("image_edit_endpoint"):
+        return False
+    try:
+        url = urllib.parse.urlsplit(str(provider.get("base_url") or "").strip().rstrip("/"))
+        port = url.port
+    except ValueError:
+        return False
+    modes = provider.get("model_request_modes")
+    mode = modes.get(model) if isinstance(modes, Mapping) else None
+    return (url.scheme == "https" and url.hostname == "api.soonstudio.ai" and port in (None, 443)
+            and url.path in ("", "/v1") and "@" not in url.netloc and not url.query and not url.fragment
+            and _effective_protocol(provider, model) == "openai"
+            and str(mode or provider.get("image_request_mode") or "openai").strip().lower() == "openai")
+
+
 def is_soon_openrouter_video_model(provider: Mapping[str, Any] | None, model: str) -> bool:
     # soon 的 openrouter/* 视频模型只在 openrouter 渠道分组可用（默认分组回 model_group_unavailable），
     # 走 /openrouter/v1/videos，格式同 OpenRouter 视频 API。
@@ -358,6 +383,16 @@ def _bounded_image_capability(canonical: str, spec: Mapping[str, Any], raw: Mapp
     if "sizes" in raw and "*" not in sizes and not raw.get("arbitrary_size"):
         bounds["sizes"] = sizes
     return bounds
+
+
+def _soon_runware_nb3_capability(spec: Mapping[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
+    # 宽高是 schema 的固定枚举：只给有表项的比例和档位，服务商记录只能收窄 (#680)。
+    capability = _bounded_image_capability(SOON_RUNWARE_NB3_MODEL, spec, raw, legacy_minimax=False)
+    capability["aspect_ratio_mode"] = "enumerated"
+    capability["aspect_ratios"] = _bounded_image_options(
+        spec["parameters"]["aspect_ratio"]["options"], raw, "aspect_ratios", "arbitrary_aspect_ratio")
+    capability["size_table"] = {tier: dict(spec["size_table"][tier]) for tier in capability["resolutions"]}
+    return capability
 
 
 def _image_ratio_within_bound(value: str, max_ratio: float) -> bool:
@@ -479,6 +514,9 @@ def normalize_image_model_capabilities(
             normalized.update(_bounded_image_capability(*bounded, raw, legacy_minimax=provider.get("id") == "minimax"))
             if alignment:
                 normalized["size_alignment"] = alignment
+        if (runware := specs.get(SOON_RUNWARE_NB3_MODEL)) and is_soon_runware_nb3_route(provider, model):
+            normalized.pop("sizes", None)
+            normalized.update(_soon_runware_nb3_capability(runware, raw))
         normalized.setdefault("media_types", ["image"])
         result[model] = normalized
     return result
@@ -938,6 +976,10 @@ def _bounded_image_geometry_errors(request: Mapping[str, Any], capability: Mappi
     if width is None and height is None:
         return []
     if width is None or height is None or width <= 0 or height <= 0:
+        return ["size"]
+    # 固定尺寸表之外的像素发不出去，自动路由不能把它分给这类模型 (#680)。
+    if (table := capability.get("size_table")) and f"{width}x{height}" not in {
+            value for row in table.values() for value in row.values()}:
         return ["size"]
     pixels = width * height
     if (not capability["min_pixels"] <= pixels <= capability["max_pixels"]

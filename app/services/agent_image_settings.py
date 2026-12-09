@@ -118,6 +118,14 @@ def size_for_ratio(ratio, key, resolution, settings):
     return COMMON_IMAGE_SIZES.get(resolution, COMMON_IMAGE_SIZES["1k"])[_SIZE_RATIOS.index(ratio) if ratio in _SIZE_RATIOS else 0]
 
 
+def model_size_for_ratio(capabilities, ratio, key, resolution, settings):
+    # #680：带固定尺寸表的模型只能查表，查不到返回空串，不退回通用换算。
+    table = (capabilities or {}).get("size_table")
+    if table:
+        return table.get(resolution, {}).get(ratio, "")
+    return size_for_ratio(ratio, key, resolution, settings)
+
+
 def node_image_provider_id(node):
     # Canvas defaults can supply parameters, but cannot bind a node to a provider.
     settings = node.get('runSettings')
@@ -161,7 +169,8 @@ def image_settings(node, canvas, providers, model_spec_for):
     compact_model = re.sub(r"[^a-z0-9]", "", parameter_model.lower())
     default_resolution = "4k" if compact_model.startswith("gptimage2") or compact_model.endswith("gptimage2") else "1k"
     resolution = str(settings.get("resolution") or "")
-    size = size_for_ratio(ratio, key, resolution or default_resolution, settings) if explicit and not outpaint else ""
+    size = (model_size_for_ratio(capabilities, ratio, key, resolution or default_resolution, settings)
+            if explicit and not outpaint else "")
     if explicit and not outpaint and (resolution == "auto" or not re.fullmatch(r"\d+\s*[xX*]\s*\d+", size)):
         raise invalid("Saved image size cannot be submitted as a project image task")
     if not ratio and key in ("custom", "source") and size:

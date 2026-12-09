@@ -101,15 +101,17 @@ def aligned_plan(plan, providers):
     if ratio == current:
         return None
     change = {'aspect_ratio': ratio}
+    capabilities = (provider.get('image_model_capabilities') or {}).get(plan.route.model)
     if plan.request.width or plan.request.height or plan.payload.size:
         tier = plan.request.resolution
         if tier is None:
             tiers = [t for t in ('1k', '2k', '4k') if current in agent_image_settings._RATIOS
-                     and plan.request.size == agent_image_settings.size_for_ratio(current, '', t, {})]
+                     and plan.request.size == agent_image_settings.model_size_for_ratio(capabilities, current, '', t, {})]
             tier = tiers[0] if len(tiers) == 1 else None
         if tier not in ('1k', '2k', '4k'):
             return None  # Don't invent a pixel tier for explicit/custom dimensions.
-        change.update(size=agent_image_settings.size_for_ratio(ratio, '', tier, {}), width=None, height=None)
+        change.update(size=agent_image_settings.model_size_for_ratio(capabilities, ratio, '', tier, {}),
+                      width=None, height=None)
     return model_plan(plan, providers, plan.route.model, provider_id=plan.route.provider_id, change=change)
 
 
