@@ -150,6 +150,16 @@ def proxy_for(url):
     return proxy if urllib.parse.urlsplit(proxy).scheme.lower() in _PROXY_SCHEMES else None
 
 
+def https_only(resolve):
+    async def resolve_https(url):
+        # A validated HTTPS link does not authorize an HTTP redirect (#698).
+        if not url.lower().startswith('https://'):
+            raise ProjectStoreError('在线模型返回的图片地址必须使用 HTTPS')
+        return await resolve(url)
+
+    return resolve_https
+
+
 def proxied(resolve):
     """Resolve hook for the proxy route.
 

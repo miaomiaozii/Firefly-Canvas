@@ -1,0 +1,27 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "\nA vibrant flat-color travel poster: a red fox sitting in a snowy pine forest at dusk, saturated orange, teal and magenta color blocks with crisp edges, small colorful headline text \"FIREFLY CANVAS\" at the top.  \n ![image1](https://result.invalid/a1.png) [下载1](https://result.invalid/a1.png)  \n"
+          }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0,
+      "safetyRatings": []
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 46,
+    "toolUsePromptTokenCount": 0,
+    "candidatesTokenCount": 2979,
+    "totalTokenCount": 3025,
+    "thoughtsTokenCount": 0,
+    "cachedContentTokenCount": 0,
+    "promptTokensDetails": null,
+    "toolUsePromptTokensDetails": null
+  }
+}

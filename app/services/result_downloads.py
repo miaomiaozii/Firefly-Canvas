@@ -108,6 +108,7 @@ def result_metadata(candidate, raw, received_at):
     expected = metadata.get('expected_bytes', metadata.get('content_length', metadata.get('size_bytes')))
     expected = int(expected) if str(expected or '').isdigit() else None
     return {'url': value, 'received_at': received_at, 'expires_at': expiry if expiry is not None else received_at + 86400,
+            **({'https_only': True} if candidate.get('https_only') is True else {}),
             'expiry_estimated': expiry is None,
             'expected_bytes': expected, 'etag': '', 'sha256': str(metadata.get('sha256') or '').lower()}
 
@@ -435,6 +436,8 @@ async def stream_result(url, path, state, save, *, client_factory=None, resolve=
     if resolve is None:
         from app.core import ensure_public_generation_target
         resolve = ensure_public_generation_target
+    if state.get('https_only') is True:
+        resolve = download_route.https_only(resolve)
     # The proxy route resumes the direct route's validated partial file or segments.
     return await download_route.direct_then_proxy(
         url, lambda: _stream_result(url, path, state, save, client_factory, resolve, before_request),

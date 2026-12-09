@@ -2164,6 +2164,38 @@ def extract_image_flexible(value, depth=0):
             return found
     return None
 
+def gemini_image_candidate_parts(candidate):
+    content = candidate.get('content') if isinstance(candidate, dict) else None
+    parts = content.get('parts') if isinstance(content, dict) else None
+    return (part for part in parts if isinstance(part, dict)) if isinstance(parts, list) else ()
+
+
+_GEMINI_MARKDOWN_IMAGE = re.compile(
+    r'''(?<!\\)!\[(?:\\.|[^\]\\\r\n])*\]\([ \t]*(?:<(?P<angle>[^<>\s]+)>|(?P<bare>(?:[^<>\s()]|\([^<>\s()]*\))+))'''
+    r'''(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)'''
+)
+
+
+def _gemini_markdown_images(candidates):
+    for candidate in candidates:
+        for part in gemini_image_candidate_parts(candidate):
+            text = part.get('text')
+            if not isinstance(text, str) or part.get('thought') is True:
+                continue
+            for match in _GEMINI_MARKDOWN_IMAGE.finditer(text):
+                value = match['angle'] or match['bare']
+                if any(ord(char) < 32 or char in '\\<>' for char in value):
+                    continue
+                try:
+                    parsed = urllib.parse.urlsplit(value)
+                    valid = (parsed.scheme == 'https' and parsed.hostname and parsed.port != 0
+                             and parsed.username is None and parsed.password is None)
+                except ValueError:
+                    continue
+                if valid:
+                    yield {'type': 'url', 'value': 'https' + value[value.index(':'):], 'https_only': True}
+
+
 def extract_images(data):
     found = []
     seen = set()
@@ -2218,15 +2250,7 @@ def extract_images(data):
     candidates = data.get('candidates') if isinstance(data, dict) else None
     if isinstance(candidates, list):
         for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            content = candidate.get('content') or {}
-            parts = content.get('parts') if isinstance(content, dict) else None
-            if not isinstance(parts, list):
-                continue
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
+            for part in gemini_image_candidate_parts(candidate):
                 inline = part.get('inlineData') or part.get('inline_data') or {}
                 if not isinstance(inline, dict):
                     continue
@@ -2251,6 +2275,10 @@ def extract_images(data):
     collect(data)
     if isinstance(data, dict) and isinstance(data.get('data'), dict) and isinstance(data['data'].get('data'), dict):
         collect(data['data']['data'])
+    if not found and isinstance(candidates, list):
+        # #698: a Markdown image is a fallback for native text parts, not an extra output alongside inlineData.
+        for image in _gemini_markdown_images(candidates):
+            add_image(image)
     if found:
         return found
     raise HTTPException(status_code=502, detail='无法识别生图接口返回格式')

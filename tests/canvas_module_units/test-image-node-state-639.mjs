@@ -202,10 +202,11 @@ test('#639 a refreshed page keeps the confirmed-failure note on the projected fa
     assert.doesNotMatch(unknown.ctx.nodeBodyHtml(unknown.node(),layout), note);
 });
 
-test('#684 a refreshed failure card preserves local no-send advice without claiming provider confirmation', () => {
+test('#684/#698 a refreshed failure card does not claim an upstream rejection for local failures or empty replies', () => {
     for(const [code, message] of [
         ['IMAGE_SUBMIT_NOT_SENT','本地任务回执保存失败，请求未发出，不会扣费。'],
         ['REFERENCE_TOO_LARGE','参考图使请求体超过本地大小上限。请求未发出，不会扣费。'],
+        ['IMAGE_EMPTY_RESPONSE','生图接口没有返回图片数据（finishReason: STOP）；响应文本：说明文字'],
     ]){
         const record = {id:'generation-unsent', type:'online-image', status:'failed', result_node_id:'result',
             task_id:'project_img_unsent', error:message, failure:{code, message},
@@ -213,7 +214,7 @@ test('#684 a refreshed failure card preserves local no-send advice without claim
         const {ctx,node} = setup({}, [record]);
         ctx.resumeSmartProjectImageFailures();
         const body = ctx.nodeBodyHtml(node(),layout);
-        assert.ok(body.includes(message), 'cold history must keep the actionable local failure');
+        assert.ok(body.includes(message), 'cold history must keep the actionable failure');
         assert.match(body, /data-image-task-retry="result"/);
         assert.doesNotMatch(body, /confirmedImageNoResult|无需取回|no result to retrieve/i);
     }

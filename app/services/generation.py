@@ -16,7 +16,7 @@ from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import (SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_soon_openrouter_video_model, is_soon_provider,
                                 match_bounded_image_model_spec, match_seedream_image_spec,
                                 soon_gemini_native_model, soon_image_size_alignment)
-from .generation_failures import (AGENT_IMAGE_ATTEMPT, UpstreamImageFailure, classify_generation_failure,
+from .generation_failures import (AGENT_IMAGE_ATTEMPT, GeminiImageMissing, UpstreamImageFailure, classify_generation_failure,
                                   has_image_acceptance_evidence, mark_accepted, openai_image_submit_boundary,
                                   provider_failure, redact_failure_detail, response_failure,
                                   retry_after_seconds, sensitive_provider_values, video_submit_failure)
@@ -1822,7 +1822,8 @@ async def save_ai_image_to_output(image_data, prefix='online_', category='output
     temporary_path = Path(temporary_name)
     try:
         # Reuse public-DNS/IP pinning at every redirect; a URL is not an archived result.
-        await _download_generation_asset(value, temporary_path, timeout)
+        await _download_generation_asset(value, temporary_path, timeout,
+                                         **({'https_only': True} if image_data.get('https_only') else {}))
         started = time.perf_counter()
         _width, _height, mime_type = validate_generated_image(temporary_path)
         _record_current_image_decode('image', (time.perf_counter() - started) * 1000, temporary_path.stat().st_size)
@@ -1899,7 +1900,8 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     if (spec_limit := _spec_reference_limit(model)) is not None:
         _require_image_reference_limit(reference_images or [], spec_limit)
     prepared_refs = _budgeted_prepared_references((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX])
-    generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': gemini_image_config(size, image_parameters)}
+    image_config = gemini_image_config(size, image_parameters)
+    generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
 
     def build_gemini_request(refs_list):
         parts = [{'text': prompt.strip()}]
@@ -1921,7 +1923,34 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
                 raise UpstreamImageFailure('图片提交结果无法确认，请先核对服务商任务与用量', uncertain=True) from exc
             raise
         raw = _image_response_json(response)
-        return (_extract_generation_image(raw, response), raw)
+        try:
+            image = _extract_generation_image(raw, response)
+        except HTTPException as exc:
+            raise GeminiImageMissing(_gemini_no_image_detail(raw, prompt, provider, _sent_request.headers)) from exc
+        # Keep wire parameters separate from provider-controlled response data (ADR 0006).
+        return ({**image, 'gemini_image_config': image_config}, raw)
+
+
+def _gemini_no_image_detail(raw, prompt, provider, headers):
+    candidates = raw.get('candidates') if isinstance(raw, dict) else None
+    reasons, excerpts = [], []
+    remaining = 500
+    for candidate in candidates if isinstance(candidates, list) else ():
+        reason = candidate.get('finishReason') if isinstance(candidate, dict) else None
+        if isinstance(reason, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', reason) and reason not in reasons and len(reasons) < 3:
+            reasons.append(reason)
+        for part in gemini_image_candidate_parts(candidate):
+            text = part.get('text')
+            if remaining and isinstance(text, str) and part.get('thought') is not True:
+                piece = text.lstrip()[:remaining].strip()
+                if piece:
+                    excerpts.append(piece)
+                    remaining = max(0, remaining - len(piece) - 1)
+    secret_headers = [value for key, value in headers.items()
+                      if re.search(r'authorization|secret|key|token|cookie|signature', key, re.I)]
+    excerpt = redact_failure_detail(' '.join(excerpts), sensitive=(prompt, *sensitive_provider_values(provider),
+        *secret_headers, *(value.split(' ', 1)[-1] for value in secret_headers)))[:200]
+    return f"生图接口没有返回图片数据（finishReason: {', '.join(reasons) or 'unknown'}）{f'；响应文本：{excerpt}' if excerpt else ''}"
 
 
 def _extract_generation_image(raw, response):
@@ -3412,9 +3441,10 @@ _GENERATION_DOWNLOAD_MIN_PARALLEL = 2 * 1024 * 1024
 _GENERATION_DOWNLOAD_MAX_WORKERS = 6
 
 
-async def _download_generation_asset(value: str, temporary_path: Path, timeout: httpx.Timeout) -> None:
+async def _download_generation_asset(value: str, temporary_path: Path, timeout: httpx.Timeout, *, https_only=False) -> None:
     """Keep the first full response unless safe, representation-bound ranges are proven."""
     from app.services import download_route
+    resolve_target = download_route.https_only(ensure_public_generation_target) if https_only else ensure_public_generation_target
 
     async def fetch(resolve, **route):
         async with _create_image_transport_client(client_factory=httpx.AsyncClient, phase_tag='download', max_upload_retries=0, timeout=timeout, follow_redirects=False, trust_env=False, **route) as client:
@@ -3463,8 +3493,8 @@ async def _download_generation_asset(value: str, temporary_path: Path, timeout: 
 
     try:
         await download_route.direct_then_proxy(
-            value, lambda: fetch(ensure_public_generation_target),
-            lambda proxy: fetch(download_route.proxied(ensure_public_generation_target), proxy=proxy))
+            value, lambda: fetch(resolve_target),
+            lambda proxy: fetch(download_route.proxied(resolve_target), proxy=proxy))
     except BaseException:
         try:
             temporary_path.unlink(missing_ok=True)
@@ -3592,7 +3622,8 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
                 download_attempts = max(1, int(os.environ.get('FIREFLY_GENERATION_DOWNLOAD_RETRY_ATTEMPTS', '3') or '3'))
                 for attempt in range(download_attempts):
                     try:
-                        await _download_generation_asset(value, temporary_path, timeout)
+                        await _download_generation_asset(value, temporary_path, timeout,
+                                                         **({'https_only': True} if image_data.get('https_only') else {}))
                         break
                     except ProjectStoreError as exc:
                         from app.services.download_route import DownloadTooSlow

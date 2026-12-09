@@ -110,6 +110,14 @@ class SoonH3SubmitRejected(UpstreamImageFailure):
         return Failure('INVALID_PARAMS', '服务商不支持生成参数', '请检查模型支持的比例或尺寸。')
 
 
+class GeminiImageMissing(HTTPException):
+    # The diagnostic includes model prose, not a provider task receipt or permission to replay.
+    skip_text_task_id = True
+
+    def __init__(self, message):
+        super().__init__(status_code=502, detail=message)
+
+
 class MultipartSizeFailure(HTTPException):
     def __init__(self, message):
         super().__init__(status_code=413, detail=message)
@@ -264,6 +272,9 @@ def describe_failure(exc, provider, *, no_replay=False, sensitive=(), agent_batc
                     'image_submit_not_sent': True}
         return {'failure': Failure('IMAGE_SUBMIT_NOT_SENT', exc.detail, '可由用户重新发起生成。').public(),
                 'details': {'raw': exc.raw}, 'replay_safe': False, 'automatic_retry': False}
+    if isinstance(exc, GeminiImageMissing):
+        return {'failure': Failure('IMAGE_EMPTY_RESPONSE', exc.detail, '').public(),
+                'replay_safe': False, 'automatic_retry': False}
     if isinstance(exc, MultipartSizeFailure):
         return {'failure': Failure('REFERENCE_TOO_LARGE', exc.detail, '请换小一点的参考图。').public(),
                 'replay_safe': False, 'automatic_retry': False}

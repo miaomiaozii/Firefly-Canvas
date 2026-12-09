@@ -553,6 +553,10 @@ def _history_output_entries(generated_items: Any, kind: str = '') -> List[Dict[s
         for key in ('output_order', 'candidate_index'):
             if item.get(key) is not None:
                 entry[key] = item[key]
+        if entry['kind'] == 'image':
+            for key in ('natural_w', 'natural_h'):
+                if type(item.get(key)) is int and item[key] > 0:
+                    entry[key] = item[key]
         entries.append(entry)
     return entries
 
@@ -1096,6 +1100,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         return '服务商生成失败', raw
 
     prior_history = (restart or {}).get('history') or {}
+    gemini_config = prior_history.get('gemini_image_config')
     h3_usage = (soon_h3_usage.merge_history_usage(prior_history, soon_h3_usage.history_fields(
         h3.model_channel(route.model), payload.n)) if h3_route else {})
     started_at = prior_history.get('created_at') or _app_main.now_ms()
@@ -1217,7 +1222,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 raise_if_project_image_task_cancelled(task_id)
                 await set_candidate_phase(candidate_index, 'uploading' if references else 'provider_generating')
                 _open_reference_preparation()  # 本子任务内开 box：同一 await 链上的预算发送才能把报告写回来
-                nonlocal received_output, h3_usage
+                nonlocal received_output, h3_usage, gemini_config
                 token = AGENT_IMAGE_ATTEMPT.set(bool(classify))
                 accepted_token = AGENT_IMAGE_ACCEPTED.set(False)
                 slot = receipt['slots'].get(str(candidate_index), {})
@@ -1389,6 +1394,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     candidates = []
                 if not candidates:
                     candidates = [image_data]
+                if wire_config := image_data.get('gemini_image_config'):
+                    gemini_config = wire_config
                 provider_elapsed = _app_main.now_ms() - candidate_start
                 poll_slot = receipt['slots'].get(str(candidate_index), {})
                 observed_usage = (_h3_usage_observation(project_id, task_id, candidate_index, poll_slot, raw, payload.n)
@@ -1406,6 +1413,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     'created_at': started_at, 'createdAt': started_at, 'result_node_id': payload.result_node_id,
                     'actual_provider_id': route.provider_id, 'actual_model': route.model, 'model': route.model,
                     'route': route.to_dict(), 'request_payload': payload.model_dump(), 'outputs': [], **metadata, **h3_usage}
+                if gemini_config:
+                    checkpoint_history['gemini_image_config'] = gemini_config
                 store_reference_reports(checkpoint_history)
                 download_ids = {}
                 if any(str(candidate.get('value', '')).startswith(('https://', 'http://')) for candidate in candidates):
@@ -1474,6 +1483,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     partial_start = _app_main.now_ms()
                     partial_timestamp = partial_start
                     partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id, **h3_usage}
+                    if gemini_config:
+                        partial_record['gemini_image_config'] = gemini_config
                     partial_canvas = None
                     try:
                         partial_canvas = await asyncio.to_thread(
@@ -1613,6 +1624,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         history_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'succeeded', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': timestamp, 'runMs': max(0, timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries(generated_items, 'image'), 'result_node_id': payload.result_node_id}
         history_record.update(metadata)
         history_record.update(h3_usage)
+        if gemini_config:
+            history_record['gemini_image_config'] = gemini_config
         store_reference_reports(history_record)
         history_record['download'] = None
         raise_if_project_image_task_cancelled(task_id)
@@ -1776,7 +1789,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if browser_partial:
             upstream_task_id = ''
             unknown = bound_poll = False
-        if not upstream_task_id and not browser_batch and not classify and not bound_poll and not isinstance(cause, SoonH3SubmitRejected):
+        if (not upstream_task_id and not browser_batch and not classify and not bound_poll
+                and not isinstance(cause, SoonH3SubmitRejected) and not getattr(cause, 'skip_text_task_id', False)):
             upstream_task_id = extract_task_id_from_text(str(recovery_detail))
         failure_time = _app_main.now_ms()
         fail_project_image_task_progress(task_id)
@@ -1796,6 +1810,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         failure_record = {'id': history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
         failure_record.update(h3_usage)
+        if gemini_config:
+            failure_record['gemini_image_config'] = gemini_config
         if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected)):
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
         if isinstance(cause, ImageSubmitNotSent) and not unknown:

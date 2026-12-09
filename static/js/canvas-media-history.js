@@ -1627,7 +1627,18 @@ function ensureSmartHistoryDetail(){
         </div>
         <aside class="smart-log-detail-info">
             <header class="smart-log-detail-head"><h2 id="smartHistoryDetailTitle">${escapeHtml(tr('smart.generationDetail'))}</h2><button class="smart-log-lightbox-close" type="button" title="${escapeAttr(tr('common.close'))}" aria-label="${escapeAttr(tr('common.close'))}"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button></header>
-            <dl class="smart-log-detail-meta"><div><dt>${escapeHtml(tr('smart.generationModel'))}</dt><dd class="smart-log-detail-model"></dd></div><div><dt>${escapeHtml(tr('smart.generationTime'))}</dt><dd class="smart-log-detail-time"></dd></div></dl>
+            <dl class="smart-log-detail-meta">
+                <div><dt>${escapeHtml(tr('smart.generationModel'))}</dt><dd class="smart-log-detail-model"></dd></div>
+                <div><dt>${escapeHtml(tr('smart.generationTime'))}</dt><dd class="smart-log-detail-time"></dd></div>
+                <div class="smart-log-detail-geometry" hidden>
+                    <dt>${escapeHtml(tr('smart.generationSize'))}</dt>
+                    <dd aria-live="polite">
+                        <span class="smart-log-detail-requested-size"></span>
+                        <span class="smart-log-detail-actual-size"></span>
+                        <span class="smart-log-detail-size-warning" hidden></span>
+                    </dd>
+                </div>
+            </dl>
             <section class="smart-log-detail-outputs" aria-labelledby="smartHistoryDetailOutputsTitle"><div class="smart-log-detail-output-head"><h3 id="smartHistoryDetailOutputsTitle">${escapeHtml(tr('smart.generationOutputs'))}</h3><output class="smart-log-detail-output-position" aria-live="polite"></output></div><div class="smart-log-detail-output-strip" role="group"></div></section>
             <section class="smart-log-detail-modes" aria-label="${escapeAttr(tr('canvas.editImage'))}">
                 <button type="button" data-smart-log-detail-mode="preview"><svg class="ico" aria-hidden="true"><use href="#i-eye"/></svg><span>${escapeHtml(tr('smart.modePreview'))}</span></button>
@@ -1654,7 +1665,7 @@ function ensureSmartHistoryDetail(){
             switchSmartHistoryDetailOutput(button.dataset.smartLogDetailOutputNav === 'previous' ? -1 : 1);
         });
     });
-    // #89 第四轮：详情面板工具排——与预览大图同一套编辑器（openImageEditor + setImageEditMode）。
+    // #89：详情工具与画布共用选中原图的编辑器。
     box.querySelectorAll('[data-smart-log-detail-mode]').forEach(button => {
         button.addEventListener('click', event => {
             event.preventDefault();
@@ -1686,6 +1697,35 @@ function smartHistoryDetailPositionLabel(current, total){
         .replace('{total}', String(total));
 }
 
+function syncSmartHistoryDetailGeometry(box, config, item){
+    const row = box.querySelector('.smart-log-detail-geometry');
+    const requested = row.querySelector('.smart-log-detail-requested-size');
+    const actual = row.querySelector('.smart-log-detail-actual-size');
+    const warning = row.querySelector('.smart-log-detail-size-warning');
+    // #698: The saved native wire config and measured original pixels are authoritative, not the layout or preview.
+    const ratio = /^(\d{1,6}):(\d{1,6})$/.exec(config?.aspectRatio);
+    const tier = /^([124])K$/.exec(config?.imageSize);
+    const {natural_w:width, natural_h:height} = item;
+    row.hidden = !ratio || !tier || !(Number(ratio[1]) > 0 && Number(ratio[2]) > 0)
+        || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0;
+    if(row.hidden){
+        requested.textContent = actual.textContent = warning.textContent = '';
+        warning.hidden = true;
+        return;
+    }
+    const relativeRatio = (width * Number(ratio[2])) / (height * Number(ratio[1]));
+    // Allow normal pixel alignment. Judge the tier by area so that a panoramic long edge cannot imply an upgrade.
+    const ratioMismatch = Math.max(relativeRatio, 1 / relativeRatio) > 1.04;
+    const relativeSide = Math.sqrt(width * height) / (1024 * Number(tier[1]));
+    const tierMismatch = relativeSide < 1 / Math.SQRT2 || relativeSide > Math.SQRT2;
+    const warningKey = ratioMismatch && tierMismatch ? 'smart.generationSizeMismatch'
+        : ratioMismatch ? 'smart.generationRatioMismatch' : tierMismatch ? 'smart.generationTierMismatch' : '';
+    requested.textContent = trf('smart.generationSizeRequested', {ratio:ratio[0], tier:tier[0]});
+    actual.textContent = trf('smart.generationSizeActual', {width, height});
+    warning.textContent = warningKey ? tr(warningKey) : '';
+    warning.hidden = !warningKey;
+}
+
 function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     const box = document.querySelector('#smartHistoryLightbox.open') || document.getElementById('smartHistoryLightbox');
     const outputs = smartHistoryDetailSession.outputs;
@@ -1700,6 +1740,8 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     const position = smartHistoryDetailPositionLabel(sessionIndex + 1, total);
     const positionOutput = box.querySelector('.smart-log-detail-output-position');
     if(positionOutput) positionOutput.textContent = position;
+    const log = smartHistoryEntryById(smartHistoryDetailSession.historyId);
+    syncSmartHistoryDetailGeometry(box, log?.gemini_image_config, item);
     box.querySelectorAll('.smart-log-detail-output').forEach(button => {
         const selected = String(button.dataset.outputId || '') === String(item.output_id || '');
         button.classList.toggle('is-selected', selected);
@@ -1726,12 +1768,12 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     deleteOriginal.title = `${tr('canvas.deleteSelectedOriginal')} · ${position}`;
     deleteOriginal.setAttribute('aria-label', deleteOriginal.title);
     // #87：「删除当前原图」需要 log 墓碑上下文，无 log（简化形态）时隐藏。
-    deleteOriginal.hidden = !item.asset_id || !smartHistoryEntryById(smartHistoryDetailSession?.historyId) || canvas?.format !== 'firefly-canvas-v1';
+    deleteOriginal.hidden = !item.asset_id || !log || canvas?.format !== 'firefly-canvas-v1';
     deleteOriginal.onclick = event => {
         event.preventDefault();
         void deleteSmartProjectOriginal(smartHistoryDetailSession.historyId, item.outputIndex);
     };
-    // #89 第四轮：工具排对视频隐藏；当前 output 不在画布节点上时禁用（提示后再点）。
+    // #89：编辑工具依赖画布节点，历史独有的原图不能直接编辑。
     const modesSection = box.querySelector('.smart-log-detail-modes');
     if(modesSection){
         const isVideo = String(item.kind || '').includes('video') || outputUrlLooksVideo(String(item.url || ''));
@@ -1749,8 +1791,7 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
         syncMarkedImageButtons();
     }
     const copy2k = box.querySelector('.smart-log-detail-copy-2k');
-    // #260：2K/4K/8K 三个档位共用同一段绑定（.smart-log-detail-copy-2k 的选择器/行为保持
-    // 不变，#249 前后的 ui_integrity 证据继续可比）。
+    // #260: Keep the existing copy-2k hook while sharing the binding across all three tiers.
     box.querySelectorAll('[data-upscale-tier]').forEach(button => {
         const tier = SMART_UPSCALE_TIERS.find(entry => entry.key === button.dataset.upscaleTier);
         if(!tier) return;

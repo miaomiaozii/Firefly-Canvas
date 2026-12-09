@@ -1014,9 +1014,9 @@ function retrievableImageRecord(record){
         .some(slot => slot?.completed === true && slot.task_id && !slot.settled && !slot.failure);
 }
 
-function isUnsentImageFailure(failure){
-    // A terminal browser failure can be local (#684); only typed pre-submit failures disprove a provider reply.
-    return failure?.code === 'IMAGE_SUBMIT_NOT_SENT' || failure?.code === 'REFERENCE_TOO_LARGE';
+function shouldShowImageFailureConfirmation(failure){
+    // Neither a local admission failure (#684) nor an empty successful reply (#698) proves provider rejection.
+    return !['IMAGE_SUBMIT_NOT_SENT', 'REFERENCE_TOO_LARGE', 'IMAGE_EMPTY_RESPONSE'].includes(failure?.code);
 }
 
 function isConfirmedImageFailure(task){
@@ -1055,7 +1055,7 @@ function resumeSmartProjectImageFailures(){
         if(!pending && record.type === 'online-image' && isConfirmedImageFailure(record)
             && Array.isArray(record.outputs) && !record.outputs.length){
             const reason = confirmedImageFailureReason(record.error, record.failure);
-            const confirmedFailure = !isUnsentImageFailure(record.failure);
+            const confirmedFailure = shouldShowImageFailureConfirmation(record.failure);
             if(!current || Boolean(current.confirmedFailure) !== confirmedFailure || (current.fromHistory && current.error !== reason)){
                 projectImageFailureState(scope, owner.id).set(taskId, {
                     ...task, error:reason, confirmedFailure, fromHistory:true
@@ -1367,7 +1367,7 @@ async function pollSmartCanvasTask(taskId, {nodeId, isCurrent} = {}){
                     : new Error(task.error || tr('smart.errRunFailed'));
                 if(paidRecovery) error.canRecover = task.can_recover === true;
                 error.submissionUnknown = !projectVideo && task.submission_unknown === true;
-                if(safeReason && !recoverTaskId && !isUnsentImageFailure(history?.failure)) error.confirmedImageFailure = safeReason;
+                if(safeReason && !recoverTaskId && shouldShowImageFailureConfirmation(history?.failure)) error.confirmedImageFailure = safeReason;
                 // 服务端终态失败须保留失败卡和入口，不按网络问题重试。
                 error.providerFailure = true;
                 if(failureResult?.history_recorded || pendingHistoryRecorded) error.smartGenerationLogged = true;

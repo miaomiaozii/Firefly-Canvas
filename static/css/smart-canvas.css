@@ -3391,6 +3391,9 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
 .smart-log-detail-meta > div { min-width:0; display:grid; grid-template-columns:68px minmax(0,1fr); gap:10px; padding-bottom:10px; border-bottom:1px solid var(--line); }
 .smart-log-detail-meta dt { color:var(--faint); font-size:12px; }
 .smart-log-detail-meta dd { min-width:0; margin:0; overflow:hidden; color:var(--text); font-size:13px; font-weight:750; text-overflow:ellipsis; white-space:nowrap; }
+.smart-log-detail-geometry dd { white-space:normal; }
+.smart-log-detail-geometry span { display:block; }
+.smart-log-detail-size-warning { color:var(--warn); }
 .smart-log-detail-outputs { min-width:0; display:flex; flex-direction:column; gap:8px; }
 .smart-log-detail-output-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .smart-log-detail-output-head h3 { margin:0; font-size:13px; }
