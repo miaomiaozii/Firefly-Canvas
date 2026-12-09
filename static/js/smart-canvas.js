@@ -1056,6 +1056,10 @@ function smartSettingsForNode(node){
     // #465：已有的生图节点不能继承服务商，必须由用户明确选择。
     if(node && base.engine === 'api' && base.apiKind !== 'video') base.provider_id = nodeSettings.provider_id || '';
     normalizeSmartVideoModeSettings(base, true);
+    if(node && base.ratio === 'source' && apiImageBoundedCapability(base)?.aspect_ratio_mode === 'enumerated'){
+        // Keep the source choice, but take its geometry from the current image when a run starts.
+        base.customRatio = sourceImageRatioLabel('', node);
+    }
     return withOutpaintDisplaySettings(node, base);
 }
 function activeSettingsSubject(){
@@ -3382,10 +3386,29 @@ function boundedImageAllowsRatio(ratio, capability){
     const {width, height} = pair;
     return Math.max(width, height) <= capability.max_ratio * Math.min(width, height);
 }
-function boundedImageAspectRatio(sourceSettings, capability){
+function nearestEnumeratedImageRatio(ratio, options){
+    const log = value => {
+        const pair = /^([0-9]+(?:\.[0-9]+)?)\s*:\s*([0-9]+(?:\.[0-9]+)?)$/.exec(value);
+        return pair && Number(pair[1]) > 0 && Number(pair[2]) > 0 ? Math.log(Number(pair[1])) - Math.log(Number(pair[2])) : NaN;
+    };
+    if(options.includes(ratio)) return ratio;
+    const target = log(ratio);
+    let best = ratio, distance = Infinity;
+    for(const option of options){
+        const score = Math.abs(log(option) - target);
+        // Different log evaluations can round a mathematical tie differently; keep provider order.
+        if(Number.isFinite(score) && (distance === Infinity || distance - score > 4 * Number.EPSILON * Math.max(1, distance, score))){
+            best = option;
+            distance = score;
+        }
+    }
+    return best;
+}
+function boundedImageAspectRatio(sourceSettings, capability, snap=true){
     const key = sourceSettings.ratio || 'square';
     if(key === 'custom' || key === 'source'){
         const custom = String(sourceSettings.customRatio || '').trim();
+        if(snap && capability.aspect_ratio_mode === 'enumerated') return nearestEnumeratedImageRatio(custom || '1:1', capability.aspect_ratios || []);
         if(custom) return custom;
     } else {
         const ratio = IMAGE_RATIO_PRESETS.find(([value]) => value === key)?.[1] || key;
@@ -3754,13 +3777,16 @@ function renderMsParams(){
 function ratioLabel(prefix=''){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const customKey = prefix ? `${prefix}CustomRatio` : 'customRatio';
-    const sourceLabel = sourceImageRatioLabel(prefix) || tr('smart.imageRatio');
     const capability = !prefix && apiImageBoundedCapability(settings);
+    const key = settings[ratioKey] || 'square';
+    if(capability?.aspect_ratio_mode === 'enumerated' && (key === 'source' || key === 'custom')){
+        return boundedImageAspectRatio({ratio:key, customRatio:key === 'source' ? sourceImageRatioLabel(prefix) : settings[customKey]}, capability);
+    }
     const presets = capability ? boundedImagePresetOptions(capability) : IMAGE_RATIO_PRESETS;
     const map = Object.fromEntries(presets.map(([value, ratio]) => [value, ratio]));
-    map.source = sourceLabel;
+    map.source = sourceImageRatioLabel(prefix) || tr('smart.imageRatio');
     map.custom = settings[customKey] || tr('smart.custom');
-    return map[settings[ratioKey] || 'square'] || '1:1';
+    return map[key] || '1:1';
 }
 function gcdInt(a, b){
     a = Math.abs(Math.round(Number(a) || 0));
@@ -3788,8 +3814,7 @@ function reducedRatioForImage(img){
     const d = gcdInt(size.w, size.h);
     return {w:Math.max(1, Math.round(size.w / d)), h:Math.max(1, Math.round(size.h / d))};
 }
-function sourceImageRatioLabel(prefix=''){
-    const node = activeComposerNode() || selectedNode();
+function sourceImageRatioLabel(prefix='', node=activeComposerNode() || selectedNode()){
     const ratio = reducedRatioForImage(sourceRatioImageForNode(node));
     if(!ratio) return '';
     return `${ratio.w}:${ratio.h}`;
@@ -3798,10 +3823,15 @@ function applySourceRatioToSettings(prefix=''){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     if(settings[ratioKey] !== 'source') return;
     const ratio = reducedRatioForImage(sourceRatioImageForNode(activeComposerNode() || selectedNode()));
-    if(!ratio) return;
     const customKey = prefix ? `${prefix}CustomRatio` : 'customRatio';
     const wKey = prefix ? `${prefix}CustomRatioWidth` : 'customRatioWidth';
     const hKey = prefix ? `${prefix}CustomRatioHeight` : 'customRatioHeight';
+    if(!ratio){
+        if(!prefix && apiImageBoundedCapability(settings)?.aspect_ratio_mode === 'enumerated'){
+            settings[customKey] = settings[wKey] = settings[hKey] = '';
+        }
+        return;
+    }
     settings[wKey] = ratio.w;
     settings[hKey] = ratio.h;
     settings[customKey] = `${ratio.w}:${ratio.h}`;
@@ -3941,6 +3971,15 @@ function sizePickerLabel(prefix=''){
     }
     return `${ratioLabel(prefix)} · ${resolutionLabel(prefix)}`;
 }
+function sourceSizePickerOption(prefix, capability){
+    const source = sourceImageRatioLabel(prefix);
+    const adaptive = tr('smart.sizeRatioSourceAdaptive');
+    if(capability?.aspect_ratio_mode === 'enumerated'){
+        const actual = boundedImageAspectRatio({ratio:'source', customRatio:source}, capability);
+        if(actual && actual !== source) return ['source', adaptive, trf('smart.sizeRatioSourceActual', {ratio:actual})];
+    }
+    return ['source', source || tr('smart.sizeRatioSource'), adaptive];
+}
 function renderSizePickerControl(prefix='', includeSource=false){
     const ratioKey = prefix ? `${prefix}Ratio` : 'ratio';
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
@@ -3959,7 +3998,7 @@ function renderSizePickerControl(prefix='', includeSource=false){
     const ratios = [
         ...(capability ? boundedImagePresetOptions(capability) : apiImageRatioPresets(prefix ? null : settings))
             .map(([value, ratio, labelKey]) => [value, ratio, labelKey ? tr(labelKey) : '']),
-        ...(includeSource ? [['source', sourceImageRatioLabel(prefix) || tr('smart.sizeRatioSource'), tr('smart.sizeRatioSourceAdaptive')]] : [])
+        ...(includeSource ? [sourceSizePickerOption(prefix, capability)] : [])
     ];
     if(!prefix && !capability && !apiImageUsesExplicitResolution(settings)){
         return `<div class="smart-control size-picker-control resolution-free">
@@ -15743,7 +15782,8 @@ function boundedImageRunRequest(sourceSettings, capability, outpaintSize){
     }
     normalizeBoundedImageSize(effective, capability);
     const explicit = effective.resolution === 'custom';
-    const aspectRatio = explicit ? '' : boundedImageAspectRatio(effective, capability);
+    // An outpaint ratio describes fixed image geometry, not a requested output shape.
+    const aspectRatio = explicit ? '' : boundedImageAspectRatio(effective, capability, !outpaintSize);
     const size = outpaintSize ? '' : boundedImageSizeForRun(effective, capability, aspectRatio);
     if(outpaintSize ? !boundedImageAllowsRatio(aspectRatio, capability) : !size) throw new Error(tr('smart.imageSizeInvalid'));
     return {size, aspectRatio, resolution:explicit ? '' : effective.resolution};

@@ -167,7 +167,7 @@ test('Seedream explicit 3840×2160 sends no tier or unrelated ratio; invalid cus
     assert.deepEqual(invalid.calls, ['history']);
 });
 
-test('legal source and outpaint ratios remain exact; a narrower enumeration rejects free ratios', async () => {
+test('bounded source and outpaint ratios remain exact, and an enumeration still rejects free outpaint ratios', async () => {
     const free = settingsFor(seedream, {ratio:'source', customRatio:'1920:1081'});
     const sourceSize = fixture(free);
     await sourceSize.run();
@@ -179,6 +179,7 @@ test('legal source and outpaint ratios remain exact; a narrower enumeration reje
     assert.deepEqual([outpaintPayload.size,outpaintPayload.aspect_ratio,outpaintPayload.resolution], ['', '1920:1081', '1k']);
 
     const restricted = fixture(free, {seedCapability:{...seedCap, aspect_ratio_mode:'enumerated'}});
+    restricted.resultNode.outpaintSize = {width:1920, height:1081, aspectRatio:'1920:1081'};
     await assert.rejects(restricted.run(references(1)), {message:'生图尺寸无效'});
     assert.deepEqual(restricted.calls, ['history']);
 });

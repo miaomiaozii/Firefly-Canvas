@@ -6,7 +6,8 @@ import test from 'node:test';
 import {createCanvasContext, evaluate, JS_DIR, loadModules} from './harness.mjs';
 import {declarations} from './smart-human-handlers-harness-392.mjs';
 
-const model = 'runware/google-gemini-nano-banana-3';
+const shared = JSON.parse(readFileSync(new URL('../fixtures/enum-image-ratio-686.json', import.meta.url), 'utf8'));
+const {model} = shared;
 const specs = JSON.parse(readFileSync(new URL('../../app/data/model_specs.json', import.meta.url), 'utf8'));
 const spec = specs.image_models[model];
 const ratios = spec.parameters.aspect_ratio.options;
@@ -23,7 +24,7 @@ function fixture(extra={}){
         model, ratio:'square', resolution:'1k', ...extra};
     const {ctx} = createCanvasContext();
     const calls = [];
-    const resultNode = {id:'result'};
+    const resultNode = {id:'result', runSettings:settings, images:[]};
     loadModules(ctx, ['i18n-core.js','canvas-core.js','canvas-media-history.js','canvas-image-editor.js','canvas-generation-tasks.js']);
     evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n/smart-canvas.js'), 'utf8'));
     evaluate(ctx, `${declarations('smart-canvas.js')}
@@ -32,9 +33,10 @@ function fixture(extra={}){
     `);
     Object.assign(ctx, {
         savedSettings:settings, modelSpecs:specs,
-        canvasState:{nodes:[resultNode]},
+        canvasState:{nodes:[resultNode], selectedImage:{nodeId:'',index:-1}},
+        canvasDefaultSmartSettings:{}, SMART_ONLINE_ENGINES:new Set(['api','volcengine']),
         providers:[{id:'soon', image_models:[model], image_model_capabilities:{[model]:capability}}],
-        sourceImageRatioLabel:() => '',
+        activeComposerNode:() => resultNode,
         canvasProjectDeleted:() => false,
         beginSmartPendingHistoryLog:() => 'pending',
         scheduleSave:() => {},
@@ -48,9 +50,10 @@ function fixture(extra={}){
         },
     });
     evaluate(ctx, `settings = savedSettings; apiProviders = providers; canvas = {format:'firefly-canvas-v1', project_id:'proj', revision:4};`);
-    const run = (count=0) => ctx.runApiGeneration('prompt',
-        Array.from({length:count}, (_,i) => ({url:`https://example.invalid/${i}.png`, kind:'image'})), settings, resultNode);
-    return {ctx, settings, calls, run};
+    const run = (count=0, snapshot=settings) => ctx.runApiGeneration('prompt',
+        Array.from({length:count}, (_,i) => ({url:`https://example.invalid/${i}.png`, kind:'image'})), snapshot, resultNode);
+    const setSource = (width, height) => { resultNode.images = [{url:'/fixture.png', width, height}]; };
+    return {ctx, settings, calls, run, resultNode, setSource};
 }
 
 test('picker offers the 14 schema ratios and 1K/2K/4K, without custom pixels or 8K', () => {
@@ -79,15 +82,53 @@ test('every ratio and tier submits the exact table size', async () => {
     }
 });
 
-test('a source ratio outside the table and a fifteenth reference never submit', async () => {
-    const free = fixture({ratio:'source', customRatio:'179:224'});
-    await assert.rejects(free.run(1), {message:'生图尺寸无效'});
-    assert.equal(free.calls.length, 0);
+test('source and custom shapes follow the same ordered enumeration as Agent', () => {
+    const {ctx} = fixture();
+    for(const {ratio, expected, aspect_ratios=ratios} of shared.cases){
+        for(const key of ['source','custom']){
+            const settings = {ratio:key, customRatio:ratio};
+            assert.equal(ctx.boundedImageAspectRatio(settings, {...capability, aspect_ratios}), expected, `${key} ${ratio} (${aspect_ratios})`);
+            assert.equal(settings.ratio, key);
+            assert.equal(settings.customRatio, ratio);
+        }
+    }
+    assert.equal(ctx.boundedImageAspectRatio({ratio:'source',customRatio:''}, capability), '1:1');
+});
 
-    const exact = fixture({ratio:'source', customRatio:'4:3', resolution:'2k'});
-    await exact.run(1);
-    assert.equal(exact.calls.at(-1).size, spec.size_table['2k']['4:3']);
+test('source option and run use the same table ratio at 2K and 4K without rewriting the saved choice', async () => {
+    const {ctx, calls, run, settings, setSource} = fixture({ratio:'source', customRatio:'3029:2488', resolution:'2k'});
+    setSource(3029, 2488);
+    assert.match(ctx.renderSizePickerControl('', true), /data-smart-value="source"><span>适配输入<\/span><small>按 5:4 生成<\/small>/);
+    assert.match(ctx.sizePickerLabel(), /5:4 · 2K/);
+    await run(1);
+    assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['5:4', spec.size_table['2k']['5:4']]);
+    settings.resolution = '4k';
+    await run(1);
+    assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['5:4', spec.size_table['4k']['5:4']]);
+    assert.deepEqual([settings.ratio, settings.customRatio], ['source', '3029:2488']);
+    assert.equal(calls.length, 2);
+});
 
+test('an exact source keeps its original option, a changed source shows its new submitted ratio', async () => {
+    const {ctx, settings, calls, run, resultNode, setSource} = fixture({ratio:'source', customRatio:'4:3', resolution:'2k'});
+    setSource(400, 300);
+    assert.match(ctx.renderSizePickerControl('', true), /data-smart-value="source"><span>4:3<\/span><small>适配输入<\/small>/);
+    await run(1);
+    assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['4:3', spec.size_table['2k']['4:3']]);
+    setSource(100, 1000);
+    const snapshot = ctx.smartSettingsForNode(resultNode);
+    assert.deepEqual([settings.ratio, settings.customRatio], ['source', '4:3']);
+    assert.match(ctx.renderSizePickerControl('', true), /data-smart-value="source"><span>适配输入<\/span><small>按 1:8 生成<\/small>/);
+    assert.match(ctx.sizePickerLabel(), /1:8 · 2K/);
+    await run(1, snapshot);
+    assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['1:8', spec.size_table['2k']['1:8']]);
+    resultNode.images = [];
+    await run(0, ctx.smartSettingsForNode(resultNode));
+    assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['1:1', spec.size_table['2k']['1:1']]);
+    assert.equal(settings.ratio, 'source');
+});
+
+test('a fifteenth reference never submits', async () => {
     const crowded = fixture();
     await assert.rejects(crowded.run(15), /14/);
     assert.equal(crowded.calls.length, 0);

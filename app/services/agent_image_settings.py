@@ -2,9 +2,12 @@
 import math
 import re
 
+from PIL import Image
+
 from app.services.agent_errors import agent_error
 from app.services.agent_node_state import _RATIO_PRESETS, _saved_ratio
 from firefly_generation import COMMON_IMAGE_SIZES, GEMINI_FLASH_IMAGE_ASPECT_RATIOS, checked_image_model
+from firefly_projects import ProjectStoreError
 
 SPEC_UI_VALUES = {
     "resolution": ("auto", "1k", "2k", "4k"),
@@ -103,6 +106,47 @@ def nearest_aspect_ratio(ratio, allowed):
     return min(candidates, key=score) if candidates else ratio
 
 
+def _nearest_enumerated_aspect_ratio(ratio, options):
+    if not options or ratio in options:
+        return ratio
+    target = _ratio_log(ratio)
+    best, distance = ratio, math.inf
+    for option in options:
+        score = abs(_ratio_log(option) - target)
+        # Match the canvas tolerance so log rounding cannot reorder mathematical ties.
+        if distance == math.inf or distance - score > 4 * math.ulp(1.0) * max(1, distance, score):
+            best, distance = option, score
+    return best
+
+
+def _owned_source_ratio(node, canvas):
+    project_id = canvas.get("project_id")
+    if not project_id or not node.get("images"):
+        return None
+    from app.core import _app_main
+
+    store = _app_main().FIREFLY_PROJECT_STORE
+    # Browser image selection is transient; use the first readable owned image on the saved node.
+    # Replacements may leave stale node dimensions, so open only the current asset's local header.
+    for item in node["images"]:
+        asset_id = item.get("asset_id") if isinstance(item, dict) else None
+        if not isinstance(asset_id, str) or not asset_id:
+            continue
+        try:
+            source, = store.image_tool_sources(project_id, [asset_id])
+            with Image.open(source[1]) as image:
+                width, height = image.size
+                # PNG's getexif override can decode the entire raster to look for late metadata.
+                if Image.Image.getexif(image).get(274) in (5, 6, 7, 8):
+                    width, height = height, width
+            if min(width, height) > 0:
+                divisor = math.gcd(width, height)
+                return f"{width // divisor}:{height // divisor}"
+        except (ProjectStoreError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            continue
+    return None
+
+
 def size_for_ratio(ratio, key, resolution, settings):
     if resolution == "custom":
         return str(settings.get("customSize") or "").strip() or "1024x1024"
@@ -159,10 +203,16 @@ def image_settings(node, canvas, providers, model_spec_for):
     provider = next((p for p in providers if p.get("id") == provider_id.lower()), {})
     parameter_model = checked_image_model(provider, model)
     capabilities = (provider.get("image_model_capabilities") or {}).get(parameter_model)
-    allowed = allowed_aspect_ratios(provider, parameter_model, model_spec_for)
     ratio = outpaint or saved_ratio(settings)
     key = "custom" if outpaint else settings.get("ratio")
-    if key not in ("custom", "source"):
+    if not outpaint and (capabilities or {}).get("aspect_ratio_mode") == "enumerated":
+        if key == "source":
+            ratio = _owned_source_ratio(node, canvas)
+        ratio = _nearest_enumerated_aspect_ratio(ratio or _saved_ratio(key) or "1:1", capabilities.get("aspect_ratios"))
+        if key not in ("custom", "source"):
+            key = _RATIO_KEY.get(ratio, "custom")
+    elif key not in ("custom", "source"):
+        allowed = allowed_aspect_ratios(provider, parameter_model, model_spec_for)
         ratio = nearest_aspect_ratio(ratio, allowed) if ratio in _RATIOS else ratio or "1:1"
         key = _RATIO_KEY.get(ratio, "custom")
     explicit = capabilities is None or capabilities.get("arbitrary_resolution") is True or bool(capabilities.get("resolutions"))

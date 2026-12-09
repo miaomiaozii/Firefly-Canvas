@@ -1,0 +1,12 @@
+{
+    "model": "runware/google-gemini-nano-banana-3",
+    "cases": [
+        {"ratio": "3029:2488", "expected": "5:4"},
+        {"ratio": "10:1", "expected": "8:1"},
+        {"ratio": "1:10", "expected": "1:8"},
+        {"ratio": "4:3", "expected": "4:3"},
+        {"ratio": "10:8", "expected": "5:4"},
+        {"ratio": "4:1", "aspect_ratios": ["8:1", "2:1", "1:1"], "expected": "8:1"},
+        {"ratio": "4:1", "aspect_ratios": ["2:1", "8:1", "1:1"], "expected": "2:1"}
+    ]
+}

@@ -969,6 +969,7 @@
         "smart.sizeRatioLandscape18": { zh: "超长横 8:1", en: "Wide 8:1" },
         "smart.sizeRatioSource": { zh: "原图", en: "Source" },
         "smart.sizeRatioSourceAdaptive": { zh: "适配输入", en: "Fit input" },
+        "smart.sizeRatioSourceActual": { zh: "按 {ratio} 生成", en: "Generate at {ratio}" },
         "smart.sizeTypeAspect": { zh: "画幅", en: "Aspect" },
         "smart.sizeTitleAspect": { zh: "画幅比例", en: "Aspect ratio" },
         "smart.sizeTypeSize": { zh: "尺寸", en: "Size" },
