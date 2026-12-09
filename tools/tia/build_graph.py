@@ -33,6 +33,7 @@ class Builder:
         self.contexts: dict[str, dict[str, set]] = defaultdict(lambda: defaultdict(set))
         self.seconds: dict[str, float] = {}
         self.collect: dict[str, float] = {}
+        self.not_passed: dict[str, str] = {}
         self.items: set[str] = set()
 
     def path_id(self, value: str) -> int:
@@ -59,16 +60,21 @@ class Builder:
         for kind in KINDS:
             for value in record.get(kind, ()):
                 bucket[kind].add(self.path_id(value))
+        for value in record.get("c", ()):
+            bucket["c"].add(value)
         for value in record.get("R", ()):
             file, reader, *qualname = value.split("\t")
             bucket["R"].add((self.path_id(file), self.path_id(reader), qualname[0] if qualname else "<module>"))
 
     def load_run(self, root: Path, run: str) -> None:
-        procs: dict[int, dict] = {}
-        records: dict[int, list[dict]] = defaultdict(list)
-        spawns: dict[int, tuple[int, str]] = {}
+        # 一个文件就是一个进程实例（文件名带启动时刻）；pid 会被复用，只用来配 spawn 和 ppid。
+        procs: dict[str, dict] = {}
+        records: dict[str, list[dict]] = defaultdict(list)
+        spawns: dict[int, list[tuple[float, str, str]]] = defaultdict(list)
+        run_not_passed: dict[str, str] = {}
+        run_items: set[str] = set()
         for path in sorted(root.glob("py-*.jsonl")) + sorted(root.glob("node-*.jsonl")):
-            pid = int(path.stem.split("-", 1)[1])
+            pid = path.stem
             node = path.name.startswith("node-")
             for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
@@ -81,38 +87,63 @@ class Builder:
                 if kind == "proc":
                     procs[pid] = {**record, "node": node}
                 elif kind == "spawn":
-                    spawns[int(record["pid"])] = (pid, record["ctx"])
+                    spawns[int(record["pid"])].append((float(record.get("time", 0)), pid, record["ctx"]))
                 elif kind == "durations":
                     self.seconds.update(record["seconds"])
+                elif kind == "outcomes":
+                    run_not_passed.update(record["not_passed"])
                 elif kind == "collect":
                     self.collect.update(record["seconds"])
                 elif kind == "ctx":
                     records[pid].append(record)
                 elif kind == "dep":
                     records[pid].append({"ctx": "proc", record["k"]: [record["v"]]})
-        # pytest worker：没有父 spawn 记录、也不是任何已知进程的子进程的 Python 进程。
-        roots = {pid for pid, proc in procs.items()
-                 if not proc["node"] and pid not in spawns and proc.get("ppid") not in procs}
+        by_pid: dict[int, list[tuple[float, str]]] = defaultdict(list)
+        for key, proc in procs.items():
+            by_pid[int(proc["pid"])].append((float(proc.get("time", 0)), key))
 
-        def owner(pid: int, seen: frozenset = frozenset()) -> tuple[int, str] | None:
-            """非根进程的依赖归到（根进程, 上下文）。子进程自己不切上下文，全是 proc。"""
-            if pid in roots:
-                return pid, "proc"
-            if pid in seen:
+        def spawned(key: str) -> tuple[str, str] | None:
+            # spawn 记录在 Popen 返回后写，子进程探针在解释器启动后写；两者只差几十毫秒，
+            # 而同一个 pid 被复用必须等前一个进程退出，所以取时间最近的那条。
+            proc = procs[key]
+            options = spawns.get(int(proc["pid"]))
+            if not options:
                 return None
-            seen = seen | {pid}
-            if pid in spawns:
-                parent, ctx = spawns[pid]
-                base = owner(parent, seen)
+            started = float(proc.get("time", 0))
+            best = min(options, key=lambda item: abs(item[0] - started))
+            return (best[1], best[2]) if abs(best[0] - started) < 30 else None
+
+        def parent_of(key: str) -> str | None:
+            proc = procs[key]
+            started = float(proc.get("time", 0))
+            earlier = [item for item in by_pid.get(int(proc.get("ppid") or -1), ()) if item[0] <= started + 0.5]
+            return max(earlier)[1] if earlier else None
+
+        # pytest worker：没有 spawn 记录、父进程也不在记录里、也没继承 PYTEST_CURRENT_TEST 的 Python 进程。
+        # 经 git 钩子（git → sh → python）起的进程父进程不在记录里，只能靠继承的 PYTEST_CURRENT_TEST 归属；
+        # 把它当根会让它的依赖挂到所有测试上。
+        roots = {key for key, proc in procs.items()
+                 if not proc["node"] and spawned(key) is None and parent_of(key) is None
+                 and not proc.get("pytest_current_test")}
+
+        def owner(key: str, seen: frozenset = frozenset()) -> tuple[str, str] | None:
+            """非根进程的依赖归到（根进程, 上下文）。子进程自己不切上下文，全是 proc。"""
+            if key in roots:
+                return key, "proc"
+            if key in seen or key not in procs:
+                return None
+            seen = seen | {key}
+            found = spawned(key)
+            if found is not None:
+                base = owner(found[0], seen)
                 if base is None:
                     return None
-                return (base[0], ctx) if ctx != "proc" else base
-            proc = procs.get(pid, {})
-            parent = proc.get("ppid")
-            base = owner(parent, seen) if parent in procs else None
-            current = proc.get("pytest_current_test")
-            if base is not None and current:
-                return base[0], "item:" + current.rsplit(" (", 1)[0]
+                return (base[0], found[1]) if found[1] != "proc" else base
+            parent = parent_of(key)
+            base = owner(parent, seen) if parent is not None else None
+            current = procs[key].get("pytest_current_test")
+            if current:
+                return (base[0] if base is not None else key), "item:" + current.rsplit(" (", 1)[0]
             return base
 
         for pid, items in records.items():
@@ -127,7 +158,13 @@ class Builder:
                     ctx = mapped[1] if mapped[1] != "proc" else f"proc@{run}:{mapped[0]}"
                 self.add(ctx, record)
                 if ctx.startswith("item:"):
-                    self.items.add(ctx[5:])
+                    run_items.add(ctx[5:])
+        self.items |= run_items
+        if root.name.endswith("-rerun"):
+            # fullpytest 的复跑：复跑通过的算负载抖动（loadonly），不进「总是选中」的名单。
+            for nodeid in run_items - run_not_passed.keys():
+                self.not_passed.pop(nodeid, None)
+        self.not_passed.update(run_not_passed)
 
     def test_contexts(self, nodeid: str) -> list[str]:
         # 祖先：tests/a.py::Class::test → scope:tests/a.py::Class、scope:tests/a.py、scope:tests、scope:
@@ -143,6 +180,18 @@ class Builder:
         names.append("scope:")
         return [name for name in names if name in self.contexts]
 
+    def cache_links(self, names: list[str]) -> list[str]:
+        # 命中 lru_cache 的测试没执行函数体，依赖要从算出结果的那次（cache: 上下文）继承；缓存函数里可能再调缓存函数。
+        found: set[str] = set()
+        pending = [link for name in names for link in self.contexts[name].get("c", ())]
+        while pending:
+            link = pending.pop()
+            if link in found or link not in self.contexts:
+                continue
+            found.add(link)
+            pending.extend(self.contexts[link].get("c", ()))
+        return sorted(found - set(names))
+
     def graph(self, commit: str) -> dict:
         paths = [self.path_case[key] for key in sorted(self.paths, key=self.paths.get)]
         functions = [list(key) for key in sorted(self.functions, key=self.functions.get)]
@@ -156,21 +205,27 @@ class Builder:
         procs = sorted(ctx for ctx in self.contexts if ctx.startswith("proc"))
         tests = {}
         for nodeid in sorted(self.items | set(self.seconds)):
-            tests[nodeid] = {"ctx": self.test_contexts(nodeid) + procs, "seconds": self.seconds.get(nodeid)}
-        return {"version": 1, "commit": commit, "paths": paths, "functions": functions,
-                "contexts": contexts, "tests": tests, "collect_seconds": self.collect}
+            names = self.test_contexts(nodeid) + procs
+            tests[nodeid] = {"ctx": names + self.cache_links(names), "seconds": self.seconds.get(nodeid)}
+        return {"version": 2, "commit": commit, "paths": paths, "functions": functions,
+                "contexts": contexts, "tests": tests, "collect_seconds": self.collect,
+                "not_passed": dict(sorted(self.not_passed.items()))}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--commit", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
+                        help="记进图里的构图环境（python、node 版本等），选择器比对不一致就回退全量")
     parser.add_argument("runs", nargs="+", type=Path)
     args = parser.parse_args(argv)
     builder = Builder()
-    for index, root in enumerate(args.runs):
+    # 复跑最后载入：它的结果覆盖同一条测试在分片里的结果。
+    for index, root in enumerate(sorted(args.runs, key=lambda path: path.name.endswith("-rerun"))):
         builder.load_run(root, str(index))
     graph = builder.graph(args.commit)
+    graph["meta"] = dict(item.split("=", 1) for item in args.meta)
     data = json.dumps(graph, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(args.out, "wb", compresslevel=6) as handle:

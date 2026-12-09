@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import argparse
 import ast
+import atexit
 import difflib
 import fnmatch
+import functools
 import gzip
 import json
 import re
 import subprocess
 import sys
+import warnings
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
@@ -25,10 +28,20 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # 改到这些就跑全量：它们改变的是「所有测试怎么跑」，依赖图看不到（#694 issue 第 3 条）。
 FULL_RUN_PATTERNS = (
-    "pytest.ini", "tests/conftest.py", "tests/stubs/*", "tools/quality_gate.py", "tools/fullpytest*",
-    "tools/tia/*", "tools/process_tree.py", "requirements*.txt", "package.json", "package-lock.json",
-    ".python-version", ".nvmrc", "tools/python_version_guard.py", "sitecustomize.py", "conftest.py",
+    "pytest.ini", "*conftest.py", "tests/stubs/*", "tools/quality_gate.py", "tools/fullpytest*",
+    "tools/tia/*", "tools/process_tree.py", "requirements*", "package.json", "package-lock.json",
+    "jsconfig.json", "packages/*", ".python-version", ".nvmrc", "tools/python_version_guard.py",
+    "sitecustomize.py",
 )
+# 改动文件数超过这个值按全量算：大面积改名、格式化一类提交，逐个映射既慢又容易漏。
+MAX_CHANGED_FILES = 200
+# 依赖图里没人读过、也不该被测试读的扩展名；不在这里、又没人读过的扩展名按「未知类型」回退全量（裁定 8）。
+INERT_PATTERNS = ("docs/*", "*.md", "lessons/*", "reference/*", ".github/*", "LICENSE", "NOTICE*")
+# 靠后端源码指纹（app/backend_source.py，#488）工作的测试。探针不记指纹读取（裁定 6），
+# 所以指纹实现改了、或后端 .py 增删改名时，靠这张显式名单选中它们。
+FINGERPRINT_TESTS = ("tests/test_backend_version_488.py", "tests/test_refresh_cache_exit.py")
+FINGERPRINT_SOURCES = ("app/backend_source.py", "app/backend_version.py")
+FINGERPRINT_SCOPE = re.compile(r"^(?:[^/]+\.py|(?:app|plan_ir)/.+\.py)$")
 # 原生子进程（powershell/cmd/bash）读的文件，Python/Node 探针都看不到。
 NATIVE_SUFFIXES = {".ps1", ".psm1", ".cmd", ".bat", ".vbs", ".sh", ".cs"}
 # 只为算「源码身份」才把整棵后端读一遍的模块（#488）；它们的读取不代表测试语义依赖这些文件。
@@ -51,12 +64,40 @@ def git(*args: str, check: bool = True) -> str:
     return result.stdout
 
 
+@functools.lru_cache(maxsize=8192)
+def git_cached(*args: str) -> str:
+    """只给按提交 SHA 查的只读命令用（grep、show）：结果不会变。"""
+    return git(*args, check=False)
+
+
+class _Blobs:
+    """常驻的 `git cat-file --batch`。一次选择要读几百个文件，逐个 `git show` 在 Windows 上每次约 60 ms（改 app/core.py 常量时 752 次 = 50 s）。"""
+
+    def __init__(self) -> None:
+        self.process: subprocess.Popen | None = None
+
+    def read(self, spec: str) -> bytes | None:
+        if self.process is None or self.process.poll() is not None:
+            self.process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE)
+            atexit.register(self.process.stdin.close)
+        self.process.stdin.write(spec.encode("utf-8") + b"\n")
+        self.process.stdin.flush()
+        header = self.process.stdout.readline().split()
+        if len(header) != 3 or not header[2].isdigit():
+            return None
+        data = self.process.stdout.read(int(header[2]))
+        self.process.stdout.read(1)
+        return data if header[1] == b"blob" else None
+
+
+_BLOBS = _Blobs()
+
+
+@functools.lru_cache(maxsize=8192)
 def show(commit: str, path: str) -> str | None:
-    result = subprocess.run(["git", "-c", "core.autocrlf=false", "show", f"{commit}:{path}"], cwd=ROOT,
-                            capture_output=True)
-    if result.returncode != 0:
-        return None
-    return result.stdout.decode("utf-8", errors="replace")
+    data = _BLOBS.read(f"{commit}:{path}")
+    return None if data is None else data.decode("utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------- 依赖图
@@ -65,6 +106,8 @@ class Graph:
     def __init__(self, path: Path) -> None:
         data = json.loads(gzip.open(path).read())
         self.commit = data["commit"]
+        self.meta = data.get("meta", {})
+        self.not_passed = data.get("not_passed", {})
         self.paths = data["paths"]
         self.functions = [tuple(value) for value in data["functions"]]
         self.tests = data["tests"]
@@ -89,6 +132,9 @@ class Graph:
         self.test_files: dict[str, list[str]] = defaultdict(list)
         for nodeid in self.tests:
             self.test_files[nodeid.split("::", 1)[0].lower()].append(nodeid)
+        self.read_suffixes = {PurePosixPath(path).suffix.lower() for path, kinds in self.path_ctx.items()
+                              if kinds.get("r") or kinds.get("m") or kinds.get("a")}
+        self.read_suffixes |= {PurePosixPath(file).suffix.lower() for file in self.by_file}
 
     def tests_of(self, contexts) -> set[str]:
         found: set[str] = set()
@@ -161,10 +207,11 @@ def _dump(node: ast.AST) -> str:
 
 
 class Definition:
-    __slots__ = ("kind", "body", "header", "names", "cached")
+    __slots__ = ("kind", "body", "header", "names", "cached", "node")
 
-    def __init__(self, kind, body, header, names, cached):
+    def __init__(self, kind, body, header, names, cached, node=None):
         self.kind, self.body, self.header, self.names, self.cached = kind, body, header, names, cached
+        self.node = node
 
 
 def _decorator_names(node) -> set[str]:
@@ -178,9 +225,23 @@ def _decorator_names(node) -> set[str]:
     return names
 
 
+@functools.lru_cache(maxsize=4096)
+def parse(source: str) -> ast.Module:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(source)
+
+
+# 模块级绑定的名字最多追这么多层（再往下按整模块算）。不设限时 045cad75→93ea0a45 选一次超过 10 分钟。
+MAX_NAME_DEPTH = 2
+
+
+@functools.lru_cache(maxsize=4096)
 def definitions(source: str) -> tuple[dict[str, Definition], list[tuple[str, ast.stmt | None]]]:
     """qualname（与 co_qualname 规则一致）→ Definition；以及模块顶层「残余」语句。"""
-    tree = ast.parse(source)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(source)
     found: dict[str, Definition] = {}
 
     def visit(body, prefix):
@@ -194,7 +255,7 @@ def definitions(source: str) -> tuple[dict[str, Definition], list[tuple[str, ast
                     posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
                     body=node.body, decorator_list=[], returns=None, type_params=[])
                 found[qualname] = Definition("def", _dump(body_node), header, _referenced(node),
-                                             bool(_decorator_names(node) & set(CACHE_DECORATORS)))
+                                             bool(_decorator_names(node) & set(CACHE_DECORATORS)), node)
                 visit(node.body, qualname + ".<locals>.")
             elif isinstance(node, ast.ClassDef):
                 qualname = prefix + node.name
@@ -202,7 +263,7 @@ def definitions(source: str) -> tuple[dict[str, Definition], list[tuple[str, ast
                                        body=[_placeholder(item) for item in _strip_docstring(node.body)],
                                        decorator_list=node.decorator_list, type_params=[])
                 found[qualname] = Definition("class", ast.dump(residue, include_attributes=False), "",
-                                             _referenced(residue), False)
+                                             _referenced(residue), False, residue)
                 visit(node.body, qualname + ".")
             else:
                 # if/try/with/match 里的 def 不改变 qualname。
@@ -279,6 +340,7 @@ class Selection:
         self.files: dict[str, set[str]] = defaultdict(set)
         self.full: list[str] = []
         self.notes: list[str] = []
+        self.alarms: list[str] = []
 
     def add(self, tests, reason: str) -> None:
         for nodeid in tests:
@@ -291,25 +353,34 @@ class Selection:
         else:
             self.files[path].add(reason)
 
+    def add_files(self, paths, reason: str) -> None:
+        for path in paths:
+            self.add_file(path, reason)
 
-def referencers(graph: Graph, module: str, names: set[str], head: str, reason: str, selection: Selection) -> None:
+
+def referencers(graph: Graph, module: str, names: set[str], head: str, reason: str, selection: Selection,
+                seen: set[tuple[str, str]] | None = None, depth: int = 0) -> None:
     """module 里绑定的这些名字被哪些函数引用 → 执行过它们的测试。
 
     别的文件只有导入了 module 才拿得到这些名字，所以候选文件 = module 自己 ∪
     （含这些名字 ∩ 含 module 最后一段名）。不加后一个条件，`import json` 一类改动会选中整个仓库。
+    模块级纯绑定语句（`TABLE = {NB3: ...}`、`from m import X`）用到这些名字时，继续追它绑定的名字；
+    只有带副作用的模块级语句才按整模块算。整模块算在 firefly_generation.py 上是 2453 条。
     """
-    names = {name for name in names if name and len(name) > 2}
+    seen = set() if seen is None else seen
+    names = {name for name in names if name and len(name) > 2 and (module, name) not in seen}
     if not names:
         return
+    seen.update((module, name) for name in names)
     stem = PurePosixPath(module).stem
     if stem == "__init__":
         stem = PurePosixPath(module).parent.name
     args = ["grep", "-l", "-w", "-F"]
     for name in sorted(names):
         args += ["-e", name]
-    candidates = {line.split(":", 1)[-1] for line in git(*args, head, "--", "*.py", check=False).splitlines()}
-    importers = {line.split(":", 1)[-1] for line in git("grep", "-l", "-w", "-F", "-e", stem, head, "--", "*.py",
-                                                         check=False).splitlines()}
+    candidates = {line.split(":", 1)[-1] for line in git_cached(*args, head, "--", "*.py").splitlines()}
+    importers = {line.split(":", 1)[-1] for line in git_cached("grep", "-l", "-w", "-F", "-e", stem, head, "--",
+                                                                "*.py").splitlines()}
     for path in sorted((candidates & importers) | ({module} & candidates)):
         source = show(head, path)
         if source is None:
@@ -319,12 +390,93 @@ def referencers(graph: Graph, module: str, names: set[str], head: str, reason: s
         except SyntaxError:
             selection.add(graph.executors(path), f"{reason}（{path} 解析失败，按整模块算）")
             continue
-        hits = [qualname for qualname, item in defs.items() if item.names & names]
+        if path == module:
+            uses = lambda node: bool(_referenced(node) & names)  # noqa: E731
+        else:
+            bare = _imported_from(parse(source), stem, names)
+            uses = lambda node: _uses(node, bare, names, stem)  # noqa: E731
+        hits: list[str] = []
+        for qualname, item in defs.items():
+            if item.node is not None and uses(item.node):
+                # 类体在导入时执行，执行记录落不到具体测试上：按成员算。
+                hits += _members(defs, qualname) if item.kind == "class" else [qualname]
         if hits:
-            selection.add(graph.executors(path, hits), f"{reason}：{path} 里的 {', '.join(sorted(hits)[:3])}")
-        if any(node is not None and _referenced(node) & names for key, node in residue if not key.startswith("def ")):
-            # 别的模块在导入时就用了这个名字（派生常量等）：按那个模块整体改动算。
-            selection.add(graph.executors(path), f"{reason}：{path} 模块级引用")
+            selection.add(graph.executors(path, hits), f"{reason}：{path} 里的 {', '.join(sorted(set(hits))[:3])}")
+        bound, opaque = _residue_hits(residue, uses, names, stem)
+        if opaque:
+            selection.add(graph.executors(path), f"{reason}：{path} 模块级语句引用，按整模块算")
+        bound -= names if path == module else set()
+        if bound and depth >= MAX_NAME_DEPTH:
+            selection.add(graph.executors(path), f"{reason}：{path} 模块级绑定追到第 {depth} 层，按整模块算")
+        elif bound:
+            referencers(graph, path, bound, head, f"{reason} → {path} 模块级 {', '.join(sorted(bound)[:3])}",
+                        selection, seen, depth + 1)
+
+
+def _residue_hits(residue, uses, changed: set[str] = frozenset(), stem: str = "") -> tuple[set[str], bool]:
+    """用到这些名字的模块级语句：纯绑定的返回它绑定的名字，其他的标 opaque。
+
+    `from m import ...` 只算被改的那几个名字（`import *` 算全部被改的名字）。
+    按整条语句算时，main.py:46 的 `from app.core import *` 和 main.py:1569 那条 500 多个名字的 import
+    会把 app/core.py 一个常量的改动扩成全仓 9153 条。
+    """
+    bound: set[str] = set()
+    opaque = False
+    for key, node in residue:
+        if node is None or key.startswith("def ") or not uses(node):
+            continue
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    bound |= set(changed)
+                elif alias.name in changed:
+                    bound.add(alias.asname or alias.name)
+            continue
+        names = _bound_names(node)
+        if names is None:
+            opaque = True
+        else:
+            bound |= names
+    return bound, opaque
+
+
+def _imported_from(tree: ast.Module, stem: str, names: set[str]) -> set[str]:
+    """别的文件里，裸名字只有经 `from <stem> import X [as Y]`（或 import *）才指向那个模块的 X。
+
+    不这样区分，被改模块新增 `from PIL import Image` 会把所有自己导入了 PIL Image、
+    又碰巧 import 了这个模块的文件整片选中（33c92ca8 回放：9153 条全选）。
+    """
+    bare: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").rsplit(".", 1)[-1] == stem:
+            for alias in node.names:
+                if alias.name == "*":
+                    bare |= names
+                elif alias.name in names:
+                    bare.add(alias.asname or alias.name)
+    return bare
+
+
+def _uses(node, bare: set[str], names: set[str], stem: str) -> bool:
+    """属性访问（module.X）和字符串（patch 目标、getattr）按名字算；裸名字只认从该模块导入的。
+
+    从该模块 import 这些名字本身也算：模块级的 re-export 要按整模块引用处理。
+    """
+    for child in ast.walk(node):
+        if isinstance(child, ast.ImportFrom):
+            if (child.module or "").rsplit(".", 1)[-1] == stem and any(
+                    alias.name == "*" or alias.name in names for alias in child.names):
+                return True
+        elif isinstance(child, ast.Name):
+            if child.id in bare:
+                return True
+        elif isinstance(child, ast.Attribute):
+            if child.attr in names:
+                return True
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            if child.value.rsplit(".", 1)[-1] in names:
+                return True
+    return False
 
 
 def python_change(graph: Graph, old_path: str | None, new_path: str | None, base: str, head: str,
@@ -343,28 +495,31 @@ def python_change(graph: Graph, old_path: str | None, new_path: str | None, base
     for qualname in sorted(set(old_defs) | set(new_defs)):
         old, new = old_defs.get(qualname), new_defs.get(qualname)
         short = qualname.rsplit(".", 1)[-1]
+        # 嵌套函数的名字只在外层函数里可见；它的增删和表头改动已经让外层函数体不同、被选中。
+        # 按名字追会拖进同文件里所有 `.checkpoint()` 一类同名属性调用（37d7fc92 回放多选 1500 条）。
+        changed_names_sink = set() if ".<locals>." in qualname else changed_names
         if old is None:
             # 新增：只有引用它名字的代码（或改过的调用方，它们自己会被选中）才会走到它。
-            changed_names.add(short)
+            changed_names_sink.add(short)
             if short.startswith("__") and "." in qualname:
                 owner = qualname.rsplit(".", 1)[0]
                 selection.add(graph.executors(path, _members(old_defs, owner)), f"{path}: 新增 {qualname}")
             continue
         if new is None:
             selection.add(graph.executors(path, [qualname]), f"{path}: 删除 {qualname}")
-            changed_names.add(short)
+            changed_names_sink.add(short)
             continue
         if old.body != new.body:
             if old.kind == "class":
                 selection.add(graph.executors(path, _members(old_defs, qualname)), f"{path}: 类体 {qualname}")
-                changed_names.add(short)
+                changed_names_sink.add(short)
             else:
                 selection.add(graph.executors(path, [qualname]), f"{path}: {qualname}")
                 if old.cached:
-                    changed_names.add(short)
+                    changed_names_sink.add(short)
         if old.header != new.header:
             selection.add(graph.executors(path, [qualname]), f"{path}: {qualname} 表头")
-            changed_names.add(short)
+            changed_names_sink.add(short)
     old_keys = [key for key, _ in old_residue]
     new_keys = [key for key, _ in new_residue]
     matcher = difflib.SequenceMatcher(a=old_keys, b=new_keys, autojunk=False)
@@ -435,15 +590,17 @@ def json_change(graph: Graph, path: str, base: str, head: str, selection: Select
             source = show(head, found)
             try:
                 _, residue = definitions(source or "")
-                tree = ast.parse(source or "")
+                tree = parse(source or "")
             except SyntaxError:
                 selection.add(graph.executors(found), f"{path}: {found} 引用条目 id")
                 continue
             hits = [qualname for qualname, node in _def_nodes(tree) if _strings(node) & changed_ids]
             selection.add(graph.executors(found, hits), f"{path}: {found} 引用条目 id")
-            if any(node is not None and not key.startswith("def ") and _strings(node) & changed_ids
-                   for key, node in residue):
-                selection.add(graph.executors(found), f"{path}: {found} 模块级引用条目 id")
+            bound, opaque = _residue_hits(residue, lambda node: bool(_strings(node) & changed_ids))
+            if opaque:
+                selection.add(graph.executors(found), f"{path}: {found} 模块级语句引用条目 id")
+            if bound:
+                referencers(graph, found, bound, head, f"{path}: {found} 模块级常量引用条目 id", selection)
     return True
 
 
@@ -473,11 +630,14 @@ def test_file_change(graph: Graph, path: str, selection: Selection, reason: str)
     selection.add_file(path, reason)
 
 
-# 依赖图落后候选头超过这么多个提交就不再信它（方案待裁定的阈值）。
+# 依赖图落后候选头超过这么多个提交就算过期（#694 裁定 2）。
 GRAPH_MAX_COMMITS = 50
 
 
 def stale(graph: Graph, head: str) -> str | None:
+    # 提交前 head 是 write-tree 得到的树，没有历史；新鲜度按它将要挂上的 HEAD 算。
+    if git_cached("cat-file", "-t", head).strip() == "tree":
+        head = git("rev-parse", "HEAD").strip()
     probe = subprocess.run(["git", "merge-base", "--is-ancestor", graph.commit, head], cwd=ROOT, capture_output=True)
     if probe.returncode != 0:
         return f"依赖图提交 {graph.commit[:10]} 不在 {head} 的历史上"
@@ -487,20 +647,55 @@ def stale(graph: Graph, head: str) -> str | None:
     return None
 
 
-def select(graph: Graph, base: str, head: str) -> Selection:
-    selection = Selection(graph)
+def changed_files(base: str, head: str) -> list[tuple[str, str | None, str | None]]:
+    """[(状态字母, 旧路径, 新路径)]。"""
+    rows = []
     for line in git("diff", "--name-status", "-M", base, head).splitlines():
         parts = line.split("\t")
         status = parts[0][0]
-        old_path = None if status in "AC" else parts[1]
-        new_path = None if status == "D" else parts[-1]
+        rows.append((status, None if status in "AC" else parts[1], None if status == "D" else parts[-1]))
+    return rows
+
+
+def environment_mismatch(graph: Graph) -> list[str]:
+    import platform
+
+    reasons = []
+    if graph.meta.get("complete") != "1":
+        reasons.append("依赖图没有标记为完整全量构建（meta.complete）")
+    if graph.meta.get("python") and graph.meta["python"] != platform.python_version():
+        reasons.append(f"Python {platform.python_version()} 与构图时 {graph.meta['python']} 不同")
+    node = graph.meta.get("node")
+    if node:
+        found = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
+        if found != node:
+            reasons.append(f"Node {found or '缺失'} 与构图时 {node} 不同")
+    return reasons
+
+
+def select(graph: Graph, base: str, head: str) -> Selection:
+    selection = Selection(graph)
+    rows = changed_files(base, head)
+    if len(rows) > MAX_CHANGED_FILES:
+        selection.full.append(f"改动 {len(rows)} 个文件（阈值 {MAX_CHANGED_FILES}）")
+        return selection
+    # 依赖记录不全的测试：构图时没通过（失败、跳过、xfail）的只记到了早退之前的那部分。
+    selection.add(graph.not_passed, "构图时未通过，依赖记录不全")
+    for status, old_path, new_path in rows:
+        if status != "M" and any(FINGERPRINT_SCOPE.match(path or "") for path in (old_path, new_path)):
+            selection.add_files(FINGERPRINT_TESTS, f"{old_path or new_path}: {status}，后端源码指纹范围变化")
+        if (old_path or new_path) in FINGERPRINT_SOURCES:
+            selection.add_files(FINGERPRINT_TESTS, f"{old_path or new_path}: 指纹实现")
+    for path in sorted({path for row in rows for path in row[1:] if path}):
+        for pattern in FULL_RUN_PATTERNS:
+            if fnmatch.fnmatch(path, pattern):
+                selection.full.append(f"{path} 命中回退规则 {pattern}")
+        if PurePosixPath(path).suffix.lower() in NATIVE_SUFFIXES:
+            selection.full.append(f"{path} 是原生脚本，探针看不到它读了什么")
+    if selection.full:
+        return selection
+    for status, old_path, new_path in rows:
         paths = [path for path in (old_path, new_path) if path]
-        for path in paths:
-            for pattern in FULL_RUN_PATTERNS:
-                if fnmatch.fnmatch(path, pattern):
-                    selection.full.append(f"{path} 命中回退规则 {pattern}")
-            if PurePosixPath(path).suffix.lower() in NATIVE_SUFFIXES:
-                selection.full.append(f"{path} 是原生脚本，探针看不到它读了什么")
         if selection.full:
             continue
         if status != "M":
@@ -511,10 +706,21 @@ def select(graph: Graph, base: str, head: str) -> Selection:
         if new_path and (TEST_FILE.match(new_path) or NODE_TEST.match(new_path)):
             test_file_change(graph, new_path, selection, f"{new_path}: 测试文件改动")
             continue
+        suffix = PurePosixPath(old_path or new_path).suffix.lower()
+        # 内容改动不影响「存不存在」：stat 只对增删改名算。firefly_projects.py 被 5182 个上下文 stat 过（linecache.checkcache）。
+        touched = graph.touching(old_path, "ram" if status == "M" else "rsam") if old_path else set()
+        if not touched and suffix not in graph.read_suffixes and not suffix == ".py":
+            if any(fnmatch.fnmatch(path, pattern) for path in paths for pattern in INERT_PATTERNS):
+                selection.notes.append(f"{old_path or new_path}: 惰性文件，不选")
+            else:
+                selection.full.append(f"{old_path or new_path}: 未知类型 {suffix or '(无扩展名)'}，依赖图里没人读过")
+                selection.alarms.append(f"未知文件类型 {suffix or '(无扩展名)'}: {old_path or new_path}")
+            continue
         if old_path is None:
             continue  # 新增的非测试文件：只有枚举目录的测试和改过的引用方会碰到它。
-        suffix = PurePosixPath(old_path).suffix.lower()
-        selection.add(graph.touching(old_path, "rsam"), f"{old_path}: 被读取")
+        selection.add(touched, f"{old_path}: 被读取")
+        if not touched and suffix != ".py":
+            selection.notes.append(f"{old_path}: 没有测试读过它（无覆盖）")
         if suffix == ".json" and status == "M" and json_change(graph, old_path, base, head, selection):
             continue
         reader_tests(graph, old_path, head, selection)
@@ -530,8 +736,13 @@ def reader_tests(graph: Graph, path: str, head: str, selection: Selection, only_
     装饰器缓存（lru_cache 等）命中时函数体不执行；模块级读取存进全局变量：
     这两种都退到「执行过该模块任一函数」加「引用了该函数名」。
     """
+    # 产品代码读 .py 只有两种：后端指纹（单独处理）和 traceback/warnings 经 linecache 取源码行。
+    # 后者是噪声：69c24247 的图里 main.py::protect_api_origin 「读」了 api_service_restart.py，会带出 3917 条。
+    source_file = path.endswith(".py")
     by_reader: dict[str, set[str]] = defaultdict(set)
     for reader, qualname in graph.readers_of(path):
+        if source_file and not reader.startswith(("tests/", "tools/")):
+            continue
         if reader not in FINGERPRINT_READERS and (not only_tests or reader.startswith("tests/")):
             by_reader[reader].add(qualname)
     for reader, qualnames in sorted(by_reader.items()):
@@ -557,34 +768,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head", required=True)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--why", action="append", default=[], help="打印匹配这段文字的测试的选中原因")
+    parser.add_argument("--replay", action="store_true",
+                        help="回放历史提交：允许图提交不是 head 的祖先，不查环境版本")
     args = parser.parse_args(argv)
-    graph = Graph(args.graph)
-    base = args.base or graph.commit
-    selection = select(graph, base, args.head)
-    reason = stale(graph, args.head)
-    if reason:
-        selection.full.append(reason)
-    nodeids = sorted(selection.tests)
-    node_files = sorted({"tests/canvas_module_units/test-" + nodeid[len(NODE_RUNNER):].replace("_", "-") + ".mjs"
-                         for nodeid in nodeids if nodeid.startswith(NODE_RUNNER)})
-    result = {
-        "base": base, "head": args.head, "full": selection.full,
-        "graph_tests": len(graph.tests), "selected": len(nodeids),
-        "selected_seconds": round(sum(graph.tests.get(nodeid, {}).get("seconds") or 0 for nodeid in nodeids), 2),
-        "nodeids": nodeids, "new_test_files": sorted(selection.files), "node_mjs": node_files,
-    }
+    result = run(Graph(args.graph), args.base, args.head, replay=args.replay)
+    nodeids = result["nodeids"]
     if args.json:
-        result["reasons"] = {nodeid: sorted(reasons) for nodeid, reasons in selection.tests.items()}
         print(json.dumps(result, ensure_ascii=False, indent=1))
     else:
-        print(json.dumps({key: value for key, value in result.items() if key != "nodeids"}, ensure_ascii=False))
+        print(json.dumps({key: value for key, value in result.items() if key not in ("nodeids", "reasons")},
+                         ensure_ascii=False))
         for nodeid in nodeids:
             print(nodeid)
         for pattern in args.why:
             for nodeid in nodeids:
                 if pattern in nodeid:
-                    print("WHY", nodeid, sorted(selection.tests[nodeid])[:6])
+                    print("WHY", nodeid, result["reasons"][nodeid][:6])
     return 0
+
+
+def run(graph: Graph, base: str | None, head: str, replay: bool = False) -> dict:
+    base = base or graph.commit
+    selection = select(graph, base, head)
+    if not replay:
+        reason = stale(graph, head)
+        if reason:
+            selection.full.append(reason)
+        selection.full += environment_mismatch(graph)
+    nodeids = sorted(selection.tests)
+    node_files = sorted({"tests/canvas_module_units/test-" + nodeid[len(NODE_RUNNER):].replace("_", "-") + ".mjs"
+                         for nodeid in nodeids if nodeid.startswith(NODE_RUNNER)})
+    return {
+        "base": base, "head": head, "full": selection.full, "alarms": selection.alarms, "notes": selection.notes,
+        "changed": [list(row) for row in changed_files(base, head)],
+        "graph_tests": len(graph.tests), "selected": len(nodeids),
+        "selected_seconds": round(sum(graph.tests.get(nodeid, {}).get("seconds") or 0 for nodeid in nodeids), 2),
+        "nodeids": nodeids, "new_test_files": sorted(selection.files), "node_mjs": node_files,
+        "reasons": {nodeid: sorted(reasons) for nodeid, reasons in selection.tests.items()},
+    }
 
 
 if __name__ == "__main__":

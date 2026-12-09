@@ -1,0 +1,110 @@
+{
+ "_doc": "#694 按改动类型分风险等级。最终要跑的测试 = 依赖图选出来的 ∪ 命中规则的强制套件。单个文件按 rules 的顺序取第一条命中的规则（具体的在前，兆底的 medium-code 在最后）；一个提交改到多类文件时取最高级；强制套件取所有命中规则的并集。没命中任何规则的文件按 high 处理并报警。只能手动调高（--raise），不能调低。",
+ "levels": ["low", "medium", "high", "release"],
+ "unmatched_level": "high",
+ "rules": [
+  {
+   "id": "release",
+   "level": "release",
+   "why": "发版和打包：改的是用户机器上的安装、启动和离线依赖，测试环境模拟不全。",
+   "paths": ["VERSION", "tools/build_portable.py", "tools/verify_portable.py", "tools/offline_packages.py",
+             "tools/desktop-server.py", "tools/FireflyDesktopProcess.cs", "tools/*.ps1", "tools/*.vbs", "*.bat",
+             "tools/hooks/*", "tools/install_git_hooks.py", "packages/*", "requirements*", "package.json",
+             "package-lock.json", "tools/check_dependencies.py"],
+   "suites": ["full", "portable"]
+  },
+  {
+   "id": "billing",
+   "level": "high",
+   "why": "模型配置和生成通道：参数发错会被上游拒绝，或者白扣钱。",
+   "paths": ["app/data/model_specs.json", "firefly_generation.py", "firefly_usage.py",
+             "app/services/generation.py", "app/services/generation_failures.py", "app/services/image_transport.py",
+             "app/services/image_request_budget.py", "app/services/multipart_edit_budget.py",
+             "app/services/providers.py", "app/provider_origin.py", "app/services/upstream_http.py",
+             "app/services/soon_*.py", "app/services/local_edit_provider.py", "app/services/model_specs.py",
+             "app/services/comfyui_*.py", "app/services/result_downloads.py", "app/services/image_partial_repair.py",
+             "app/services/video_batch_receipts.py", "app/services/agent_image_*.py",
+             "app/services/agent_model_*.py", "app/services/agent_video*.py", "app/services/agent_generation_retry.py",
+             "app/services/agent_codex_usage.py", "app/services/agent_adapters/*",
+             "app/routers/api_ai.py", "app/routers/api_canvas_image_tasks.py", "app/routers/api_canvas_video.py",
+             "app/routers/api_cloud_video.py", "app/routers/api_image_params.py", "app/routers/api_image_task_query.py",
+             "app/routers/api_models.py", "app/routers/api_providers.py", "app/routers/api_online_image.py",
+             "app/routers/api_runninghub.py", "app/routers/api_project_usage.py",
+             "tools/validate_model_specs.py", "tools/test_model_specs_service.py"],
+   "suites": ["billing"]
+  },
+  {
+   "id": "persistence",
+   "level": "high",
+   "why": "全局设置、项目存储和保存、迁移、启动和关机保存、备份：出错会丢用户数据。",
+   "paths": ["main.py", "app/core.py", "firefly_projects*.py", "firefly_project_*.py", "firefly_json_io.py",
+             "firefly_opsdb.py", "firefly_withdrawn_refs.py", "app/project_sessions.py", "app/project_activity.py",
+             "app/services/storage.py", "app/services/projects.py", "app/services/write_guard.py",
+             "app/services/secret_store.py", "app/services/project_history_settlement.py", "app/services/canvas.py",
+             "app/services/agent_ops_store.py", "app/services/agent_ops_journal.py", "app/services/assets.py",
+             "app/routers/startup.py", "app/routers/shutdown.py", "app/routers/api_service_restart.py",
+             "app/routers/api_global_settings.py", "app/routers/api_storage_settings.py",
+             "app/routers/api_storage_files.py", "app/routers/api_projects.py", "app/routers/api_project_library.py",
+             "app/routers/api_canvases.py", "app/routers/api_project_undo.py", "app/routers/api_config.py",
+             "static/js/global-settings.js", "static/js/global-preferences.js", "static/js/project-canvas-mutations.js",
+             "tools/refresh_cache.py", "tools/restart-service.py", "tools/run-server.py"],
+   "suites": ["persistence"]
+  },
+  {
+   "id": "low-style-copy",
+   "level": "low",
+   "why": "纯样式、文案、i18n、文档。依赖图照样选（#685/#676 都是 CSS 改动弄红了源码契约测试），再加页面截图冒烟兜住渲染。",
+   "paths": ["static/css/*", "static/images/*", "static/img/*", "static/js/i18n/api-settings.js",
+             "static/js/i18n/canvas.js", "static/js/i18n/common.js", "static/js/i18n/smart-canvas.js",
+             "static/js/i18n/studio.js", "docs/*", "*.md", "lessons/*", "reference/*", "LICENSE"],
+   "suites": ["screenshot"]
+  },
+  {
+   "id": "medium-code",
+   "level": "medium",
+   "why": "单个前端功能、节点、面板的 JS，或后端接口：依赖图选中的测试加被选中的浏览器旅程即可。",
+   "paths": ["static/*", "app/*", "plan_ir/*", "plan_ir_builder.py", "layout_engine.py", "local_edit.py",
+             "excel_importer.py", "firefly_*.py", "extensions/*", "tests/*", "tools/*", "jsconfig.json", "API/*",
+             "CLI/*", ".gitignore", ".gitattributes", ".github/*"],
+   "suites": []
+  }
+ ],
+ "suites": {
+  "full": {"why": "全量（两套）", "full": true},
+  "portable": {"why": "便携版自检；真机付费冒烟只列清单，需用户逐次授权", "commands": [["python", "tools/verify_portable.py"]],
+               "tests": ["tests/test_offline_packages_362.py"]},
+  "billing": {
+   "why": "模型能力和参数映射、配置结构校验、扣费和退款、Agent 图像参数",
+   "commands": [["python", "tools/validate_model_specs.py"]],
+   "tests": ["tests/test_*model_capabilit*.py", "tests/test_capability_option_matching.py",
+             "tests/test_agent_model_catalog_567.py", "tests/test_aspect_ratio_validation.py",
+             "tests/test_gpt_image2_5_ratio_resolution.py", "tests/test_image_model_geometry_582.py",
+             "tests/test_external_json_resources.py", "tests/test_provider_contract_*.py",
+             "tests/test_image_adapter_wire_571.py", "tests/test_image_submission_policy_493.py",
+             "tests/test_image_generation_pipeline_493.py", "tests/test_generation_poll_download_t_493.py",
+             "tests/test_soon_url_default_493.py", "tests/test_*budget*.py", "tests/test_*usage*.py",
+             "tests/test_image_submit_risk_586.py", "tests/test_project_image_*return*_543.py",
+             "tests/test_project_image_return_543.py", "tests/test_project_paid_image_recovery_543.py",
+             "tests/test_project_fal_recovery_543.py", "tests/test_video_receipt_544.py",
+             "tests/test_video_submit_544.py", "tests/test_video_submit_reasons_629.py",
+             "tests/test_video_unsent_return2_544.py", "tests/test_project_video_admission_544.py",
+             "tests/test_agent_enum_image_ratio_686.py", "tests/test_agent_image_spec_*.py",
+             "tests/test_agent_generation_settings_396.py"],
+   "smoke_checklist": true
+  },
+  "persistence": {
+   "why": "保存/恢复、关机保存守护、迁移、路径身份、原子写",
+   "tests": ["tests/test_*atomic_write*.py", "tests/test_*recovery*.py", "tests/test_*crash*.py",
+             "tests/test_*restart*.py", "tests/test_*migration*.py", "tests/test_project_store_path_identity.py",
+             "tests/test_global_settings.py", "tests/test_global_json*.py", "tests/test_*shutdown*.py",
+             "tests/test_storage_*.py", "tests/test_project_version_*.py", "tests/test_*save*.py",
+             "tests/test_test_storage_isolation_539.py"]
+  },
+  "screenshot": {
+   "why": "受影响页面的浏览器截图冒烟：CSS 渲染结果没有任何断言读得到，只能看图",
+   "pages": {"static/smart-canvas.html": "tests/test_browser_runner_journeys.py::test_browser_runner_journey[edge-compatibility]",
+             "static/project-list.html": "tests/test_browser_runner_journeys.py::test_browser_runner_journey[native-browser]",
+             "static/global-settings.html": null}
+  }
+ }
+}

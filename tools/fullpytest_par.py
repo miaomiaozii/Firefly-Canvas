@@ -178,6 +178,35 @@ class PytestEvidence:
         }
 
 
+def shard_files(tree: Path, targets: list[str]) -> list[str] | None:
+    """#694: a shard of tracked test files runs as one `tests` argument plus an ignore filter.
+
+    One argument per file makes pytest rebuild the `tests` package for every argument
+    (80 files: 20.1 s collection versus 5.4 s). Anything else (options, node IDs, files outside
+    `tests/`) keeps the explicit arguments.
+    """
+    if not targets or any(not target.startswith('tests/') or not target.endswith('.py') or '::' in target
+                          or not (tree / target).is_file() for target in targets):
+        return None
+    return sorted(set(targets))
+
+
+class ShardFiles:
+    def __init__(self, tree: Path, files: list[str]) -> None:
+        self.files = {(tree / path).resolve() for path in files}
+        self.dirs = {parent for path in self.files for parent in path.parents}
+
+    def pytest_ignore_collect(self, collection_path, config):
+        path = Path(collection_path).resolve()
+        if path.is_dir():
+            return None if path in self.dirs else True
+        name = path.name
+        # Only test modules: conftest and helpers are not collection targets either way.
+        if name.endswith('.py') and (name.startswith('test_') or name.endswith('_test.py')) and path not in self.files:
+            return True
+        return None
+
+
 def _fullpytest_native_policy(pytest, scope, tree: Path, run_root: Path):
     class NativeChildren:
         declarations = {}
@@ -235,7 +264,11 @@ def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
 
     evidence = PytestEvidence(receipt.with_name('failures.jsonl'))
     native_policy = _fullpytest_native_policy(pytest, scope, Path.cwd().resolve(), guard_root.parent)
-    rc = int(pytest.main(args, plugins=[evidence, native_policy]))
+    plugins = [evidence, native_policy]
+    listed = receipt.with_name('targets.txt')
+    if listed.is_file():
+        plugins.append(ShardFiles(Path.cwd(), listed.read_text(encoding='utf-8').splitlines()))
+    rc = int(pytest.main(args, plugins=plugins))
     write_json_atomic(receipt, evidence.result(rc))
     return rc
 
@@ -262,6 +295,7 @@ def run_workers(
     limit: float,
     *,
     rerun: bool = False,
+    bytecode: Path | None = None,
 ) -> dict[str, dict]:
     results: dict[str, dict] = {}
     active: dict[str, tuple[subprocess.Popen, float]] = {}
@@ -280,9 +314,22 @@ def run_workers(
                            FIREFLY_QUALITY_GATE_FULLPYTEST_TREE=str(tree),
                            FIREFLY_QUALITY_GATE_FULLPYTEST_PYTHON=sys.executable,
                            FIREFLY_QUALITY_GATE_NODE_OPTIONS=f'--require "{(root / "guard" / "node-guard.cjs").as_posix()}"')
+                if bytecode is not None:
+                    # #694 ruling 5: selected runs keep compiled modules in one cache outside every
+                    # worktree (no .pyc in the tree); a fresh per-run cache costs ~1.5 s per worker.
+                    env.pop('PYTHONDONTWRITEBYTECODE', None)
+                    env['PYTHONPYCACHEPREFIX'] = str(bytecode)
                 options = ['--tb=short'] if rerun else ['--tb=line', '--durations=0', '--durations-min=0.5']
-                command = [sys.executable, '-B', str(Path(__file__).resolve()), '__worker',
-                           str(root / 'receipt.json'), *PYTEST, *options, f'--basetemp={root / "pytest"}', *targets]
+                files = None if rerun else shard_files(tree, targets)
+                listed = root / 'targets.txt'
+                root.mkdir(parents=True, exist_ok=True)
+                if files is None:
+                    listed.unlink(missing_ok=True)
+                else:
+                    listed.write_text(''.join(path + '\n' for path in files), encoding='utf-8', newline='\n')
+                command = [sys.executable, *(['-B'] if bytecode is None else []), str(Path(__file__).resolve()), '__worker',
+                           str(root / 'receipt.json'), *PYTEST, *options, f'--basetemp={root / "pytest"}',
+                           *(targets if files is None else ['tests'])]
                 start = time.monotonic()
                 with (output / f'{name}.log').open('wb') as log:
                     try:

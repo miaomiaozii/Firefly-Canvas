@@ -18,7 +18,9 @@ const rootPrefix = (() => {
   return windows ? withSep.toLowerCase() : withSep;
 })();
 const outDir = path.join(path.dirname(__dirname), 'tia');
-const outFile = path.join(outDir, `node-${process.pid}.jsonl`);
+const started = Date.now() / 1000;
+// Windows 会很快复用 pid；文件名带启动时刻，同 pid 的两个进程不会写进同一个文件。
+const outFile = path.join(outDir, `node-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}.jsonl`);
 const appendFileSync = fs.appendFileSync;
 const mkdirSync = fs.mkdirSync;
 const seen = {m: new Set(), r: new Set(), d: new Set(), s: new Set()};
@@ -60,6 +62,7 @@ write({
   t: 'proc',
   pid: process.pid,
   ppid: process.ppid,
+  time: started,
   argv: process.argv.slice(1, 3).map((value) => relative(value) ?? String(value).slice(0, 200)),
   pytest_current_test: process.env.PYTEST_CURRENT_TEST ?? null,
 });

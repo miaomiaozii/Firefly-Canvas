@@ -10,10 +10,14 @@ _GuardedPopen 启动、强制带 guard PYTHONPATH 的 Python 子进程都会加�
   d  枚举过的目录（os.listdir / os.scandir 审计事件；glob、iterdir、walk 都走这两个）
   s  stat/exists 过的路径（包括不存在的，用来覆盖「某文件不该存在」类断言）
   a  子进程命令行里出现的仓库内路径（原生子进程读文件我们看不到，只能记参数）
-输出：<run_root>/tia/py-<pid>.jsonl。
+  c  调用过的项目内 lru_cache 函数（cache:<file>::<qualname>，建图时并入该缓存上下文的依赖）
+输出：<run_root>/tia/py-<pid>-<time_ns>.jsonl（pid 会被复用，文件名带启动时刻）。
 """
+import functools
 import os
 import sys
+import threading
+import time
 
 _monitoring = sys.monitoring
 # 0 调试器、1 coverage、2 profiler、5 optimizer 是约定占用的；3 留给本探针。
@@ -33,11 +37,15 @@ _real_getframe = sys._getframe
 _real_abspath = os.path.abspath
 _real_normcase = os.path.normcase
 _real_fspath = os.fspath
+# 测试会 patch time.time/monotonic 并给有限的 side_effect；探针多取一次就会改变测试结果。
+_now = time.time
 
 # 子进程可能随时被测试杀掉，所以默认逐条落盘；pytest 插件会切成按测试成批写。
 _buffered = False
 _lines = []
-_out_path = os.path.join(_OUT, f"py-{os.getpid()}.jsonl")
+_started = _now()
+# Windows 会很快复用 pid；文件名带启动时刻，同 pid 的两个进程不会写进同一个文件。
+_out_path = os.path.join(_OUT, f"py-{os.getpid()}-{time.time_ns()}.jsonl")
 
 _MISS = object()
 _code_rel = {}
@@ -50,7 +58,7 @@ _data = {}
 
 
 def _new_bucket():
-    return {"f": set(), "r": set(), "d": set(), "s": set(), "a": set(), "R": set()}
+    return {"f": set(), "r": set(), "d": set(), "s": set(), "a": set(), "R": set(), "c": set()}
 
 
 _cur = _data.setdefault(_ctx, _new_bucket())
@@ -168,7 +176,7 @@ def _bucket_record(ctx, bucket):
     functions = _function_keys(bucket["f"])
     if functions:
         record["f"] = sorted(functions)
-    for kind in ("r", "d", "s", "a", "R"):
+    for kind in ("r", "d", "s", "a", "R", "c"):
         if bucket[kind]:
             record[kind] = sorted(bucket[kind])
     return record if len(record) > 2 else None
@@ -235,6 +243,9 @@ def _add_unbuffered(kind, value):
 # 测试跑在这些文件的栈帧里，但它们不是「发起读取的项目代码」；不跳过的话 pytest 自己的收集扫描
 # 会全记进 proc，每条测试都依赖整棵 tests/。它们自己的改动由选择器的回退规则兜底。
 _HARNESS = frozenset({"tools/fullpytest_par.py", "tools/quality_gate.py", "tools/process_tree.py"})
+# #488 源码指纹为算身份读遍整个后端：记下来会让依赖它的测试对任何 .py 改动都被选中。
+# 靠指纹的测试改由选择器的显式名单（tools/tia/risk_rules.json 的 fingerprint_tests）兜底。
+_FINGERPRINT_READERS = frozenset({"app/backend_source.py"})
 _INLINE = ("<string>", "<stdin>")
 
 
@@ -259,6 +270,8 @@ def _project_frame(depth):
             break
         filename = frame.f_code.co_filename
         relative = _code_file(filename)
+        if relative in _FINGERPRINT_READERS:
+            return None
         if relative is not None and relative not in _HARNESS:
             return relative + "\t" + _qualname(frame.f_code)
         if filename in _INLINE:
@@ -281,6 +294,12 @@ def _audit_open(args):
     # 0 _project_frame、1 _audit_open、2 _audit、3 调用 open 的代码。
     reader = _project_frame(3)
     if reader is None:
+        # 测试服务返回静态文件时，starlette 在 anyio 工作线程里读，栈上没有项目帧；只按栈过滤，
+        # 浏览器旅程对 static/js、static/css 一条读取都记不到（#694 阶段 2 实测 canvas-snap.js 0 条旅程）。
+        # 非 Python 的项目文件照记；.py/.pyc 仍不记，免得 import 和 pytest 扫描把整棵 tests/ 记进来。
+        if relative.endswith((".py", ".pyc")) or _real_getframe(3).f_code.co_filename.startswith(_IMPORT_FRAME):
+            return
+        _add_unbuffered("r", relative)
         return
     _add_unbuffered("r", relative)
     if reader and not reader.startswith(relative + "\t"):
@@ -329,7 +348,17 @@ def _audit_popen(args):
             _add_unbuffered("a", relative)
 
 
+def _audit_sqlite(args):
+    database = args[0] if args else None
+    if database is None or isinstance(database, int):
+        return
+    relative = _rel(database)
+    if relative and _project_frame(3) is not None:
+        _add_unbuffered("r", relative)
+
+
 _handlers = {
+    "sqlite3.connect": _audit_sqlite,
     "open": _audit_open,
     "os.listdir": _audit_dir,
     "os.scandir": _audit_dir,
@@ -386,6 +415,61 @@ def _install_stat_wrappers():
             setattr(os.path, name, _wrap_stat(original))
 
 
+_real_lru_cache = functools.lru_cache
+_main_thread = threading.main_thread()
+
+
+def _cached(user_function, maxsize, typed):
+    code = getattr(user_function, "__code__", None)
+    filename = getattr(code, "co_filename", None)
+    relative = _code_file(filename) if isinstance(filename, str) else None
+    if relative is None:
+        return _real_lru_cache(maxsize, typed)(user_function)
+    key = "cache:" + relative + "::" + _qualname(code)
+    live, link, enter, leave, current_thread = _live, _add_unbuffered, push, pop, threading.current_thread
+
+    def compute(*args, **kwargs):
+        # 只在主线程切上下文：上下文栈是全局的，别的线程压栈会和测试的 push/pop 交错，把后一条测试的依赖记到前一条名下。
+        if not live[0] or current_thread() is not _main_thread:
+            return user_function(*args, **kwargs)
+        enter(key)
+        try:
+            return user_function(*args, **kwargs)
+        finally:
+            leave()
+
+    cached = _real_lru_cache(maxsize, typed)(compute)
+
+    @functools.wraps(user_function)
+    def wrapper(*args, **kwargs):
+        if live[0]:
+            link("c", key)
+        return cached(*args, **kwargs)
+
+    wrapper.cache_info = cached.cache_info
+    wrapper.cache_clear = cached.cache_clear
+    wrapper.cache_parameters = cached.cache_parameters
+    return wrapper
+
+
+def _lru_cache(maxsize=128, typed=False):
+    """项目代码里的 lru_cache/cache：命中缓存时函数体不执行，只有第一个算出结果的上下文记下了依赖
+    （变异 m34：test_canvas_coupling_report 的 19 条测试只有 2 条被记成依赖画布 JS，fast 门禁红的 2 条没选中）。
+    改成每次调用都在当前上下文记一个 cache: 链接，未命中时的计算记进独立的 cache: 上下文；
+    建图时链接到它的测试都继承它的依赖。签名和参数校验照抄 functools.lru_cache。"""
+    if isinstance(maxsize, int):
+        maxsize = max(maxsize, 0)
+    elif callable(maxsize) and isinstance(typed, bool):
+        return _cached(maxsize, 128, typed)
+    elif maxsize is not None:
+        raise TypeError("Expected first argument to be an integer, a callable, or None")
+
+    def decorating_function(user_function):
+        return _cached(user_function, maxsize, typed)
+
+    return decorating_function
+
+
 def _wrap_record_child():
     site = sys.modules.get("sitecustomize")
     original = getattr(site, "_record_child", None)
@@ -395,7 +479,7 @@ def _wrap_record_child():
     def _record_child(pid, target):
         # 子进程的依赖按「谁在什么上下文里起的它」归属，不按它继承到的 PYTEST_CURRENT_TEST：
         # setUpClass 里起的服务属于整个类，不属于恰好排第一的那条测试。
-        _emit({"t": "spawn", "pid": pid, "ctx": _ctx})
+        _emit({"t": "spawn", "pid": pid, "ctx": _ctx, "time": _now()})
         if _buffered:
             flush_lines()
         return original(pid, target)
@@ -425,6 +509,7 @@ def _start():
         "t": "proc",
         "pid": os.getpid(),
         "ppid": os.getppid(),
+        "time": _started,
         "argv": [str(value)[:300] for value in sys.argv[:4]],
         "pytest_current_test": os.environ.get("PYTEST_CURRENT_TEST"),
     })
@@ -433,6 +518,7 @@ def _start():
     _monitoring.set_events(_TOOL, _monitoring.events.PY_START)
     sys.addaudithook(_audit)
     _install_stat_wrappers()
+    functools.lru_cache = _lru_cache
     _wrap_record_child()
     import atexit
 
