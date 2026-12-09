@@ -52,6 +52,7 @@ from app.services.generation import (
     snapshot_reference_preparation as _snapshot_reference_preparation,
 )
 from app.services.image_request_budget import report_note as _report_note
+from app.services.image_transport import shared_tls_context
 from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
 from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.core import SAME_ORIGIN_DETAIL, _reserve_project_video_under_lifecycle_lock, is_registered_conversation_user_message
@@ -969,7 +970,7 @@ async def cancel_bound_h3_image_requests(project_id, provider_id, receipt) -> bo
                 if fal and fal.get('cancel'):
                     async with _image_generation._create_image_transport_client(
                         provider, client_factory=httpx.AsyncClient, target_url=fal['cancel'], direct=load_upstream_direct(),
-                        phase_tag='poll', max_upload_retries=0, timeout=5,
+                        phase_tag='poll', max_upload_retries=0, timeout=5, verify=await shared_tls_context(),
                     ) as client:
                         response = await client.put(fal['cancel'], headers=headers, follow_redirects=False)
                     if response.is_success:
@@ -1003,7 +1004,7 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
     urls = (fal['status'], fal['result']) if fal is not None else image_task_url_for_provider(provider, task_id, model=model)
     async with _image_generation._create_image_transport_client(
         provider, client_factory=httpx.AsyncClient, target_url=urls, direct=load_upstream_direct(),
-        phase_tag='poll', max_upload_retries=0, timeout=_app_main.AI_REQUEST_TIMEOUT,
+        phase_tag='poll', max_upload_retries=0, timeout=_app_main.AI_REQUEST_TIMEOUT, verify=await shared_tls_context(),
     ) as client:
         if manual:
             if fal is not None:
@@ -3002,8 +3003,9 @@ async def _recover_project_image_result_link(queue, item):
             image_task_url_for_provider(provider, upstream_id, model=model))
         token = _PRIVATE_DOWNLOAD.set(True)
         try:
-            from app.services.image_transport import create_image_transport_client, image_response_json
-            async with create_image_transport_client(phase_tag='poll', timeout=30, follow_redirects=False, trust_env=False) as client:
+            from app.services.image_transport import create_image_transport_client, image_response_json, shared_tls_context
+            async with create_image_transport_client(phase_tag='poll', timeout=30, follow_redirects=False, trust_env=False,
+                                                     verify=await shared_tls_context(trust_env=False)) as client:
                 response = await client.get(target, headers={**headers, **pinned_headers}, extensions=extensions)
                 if response.status_code in {403, 404}:
                     raise ResultLinkExpired(EXPIRED)
@@ -4705,7 +4707,8 @@ async def _resume_video_batch(task_id, project_id, durable, source, prior, batch
             headers = await asyncio.to_thread(_app_main.api_headers, provider=provider, model=model)
             verified = True
             async with _create_upstream_async_client(poll_urls, direct=load_upstream_direct(),
-                                                     timeout=_app_main.VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+                                                     timeout=_app_main.VIDEO_POLL_TIMEOUT, follow_redirects=False,
+                                                     verify=await shared_tls_context()) as client:
                 raw = await _app_main.wait_for_video_task(
                     client, provider, provider_task_id, submit_url, poll_urls=poll_urls, headers=headers,
                     single_round=bool(prior),
@@ -4838,7 +4841,8 @@ async def _resume_project_video_generation(task_id: str, project_id: str, durabl
             submit_url, poll_urls = _image_generation.resolve_video_recovery_target(provider, provider_task, model)
             verified = True
             async with _create_upstream_async_client(poll_urls, direct=load_upstream_direct(),
-                                                    timeout=_app_main.VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+                                                    timeout=_app_main.VIDEO_POLL_TIMEOUT, follow_redirects=False,
+                                                    verify=await shared_tls_context()) as client:
                 raw = await _app_main.wait_for_video_task(client, provider, provider_task_id, submit_url,
                                                           poll_urls=poll_urls, headers=headers, single_round=manual)
             urls = [str(url or '').strip() for url in _app_main.video_output_urls(raw) if str(url or '').strip()]

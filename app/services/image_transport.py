@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import io
 import inspect
 import json
 import math
+import os
+import threading
 import time
 
 import httpx
@@ -17,7 +20,8 @@ from httpx._content import ByteStream
 from httpx._multipart import DataField, FileField, MultipartStream
 from httpx._transports.default import AsyncHTTPTransport as _OriginalHTTPTransport
 
-__all__ = ["ImageTransportClient", "create_image_transport_client", "image_response_json", "record_image_decode"]
+__all__ = ["ImageTransportClient", "create_image_transport_client", "image_response_json", "record_image_decode",
+           "shared_tls_context"]
 
 try:  # #493：真包环境下必有；AST/SDK 独立装载夹具（无父包）里置 None，直连注入分支自动跳过。
     from .upstream_http import upstream_client_options
@@ -487,6 +491,48 @@ class ImageTransportClient(_OriginalAsyncClient):
                     request.extensions["trace"] = original_trace
                 else:
                     request.extensions.pop("trace", None)
+
+
+_TLS_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shared-tls-context")
+_TLS_GUARD = threading.Lock()
+_TLS_CONTEXTS = {}
+
+
+async def shared_tls_context(*, trust_env=True):
+    """Default-verification SSLContext for clients created on a running loop (#692, #699).
+
+    Every httpx transport (default, each mount, each proxy) parses the CA bundle synchronously:
+    0.3-1.4 s on the loop per client. One private worker builds it once per CA source instead.
+    Pass the same ``trust_env`` as the client so SSL_CERT_FILE/SSL_CERT_DIR keep httpx semantics.
+
+    Built lazily, never at import: main.py injects the system trust store first, and enterprise
+    TLS interception only verifies against truststore's SSLContext.
+
+    httpcore sets ALPN on the context at each connect, so sharers must all stay HTTP/1.1;
+    a client that enables http2 needs its own context.
+    """
+    source = None
+    if trust_env:
+        if os.environ.get("SSL_CERT_FILE"):
+            source = ("file", os.environ["SSL_CERT_FILE"])
+        elif os.environ.get("SSL_CERT_DIR"):
+            source = ("dir", os.environ["SSL_CERT_DIR"])
+    with _TLS_GUARD:
+        future = _TLS_CONTEXTS.get(source)
+        if future is None:
+            future = _TLS_CONTEXTS[source] = _TLS_WORKER.submit(httpx.create_ssl_context,
+                                                                 trust_env=source is not None)
+    if future.done() and not future.cancelled() and future.exception() is None:
+        # Warm path stays on the loop thread: no cross-thread wakeup for every client built.
+        return future.result()
+    try:
+        # The worker future outlives any one caller's cancellation and any one event loop.
+        return await asyncio.shield(asyncio.wrap_future(future))
+    except Exception:
+        with _TLS_GUARD:
+            if _TLS_CONTEXTS.get(source) is future:
+                del _TLS_CONTEXTS[source]
+        raise
 
 
 def create_image_transport_client(provider=None, *, client_factory=None, telemetry_sink=None,

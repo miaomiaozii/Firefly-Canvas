@@ -283,6 +283,14 @@ def _child_571(source):
 
     # #589 prepares multipart references off-loop; this socketless single-thread loop proves bytes only.
     multipart_edit_budget.run_blocking_to_completion = inline_blocking
+    # #699 builds the shared TLS context on a worker thread; memory streams never read it, so build it up front.
+    from app.services import image_transport
+    prebuilt_tls = httpx.create_ssl_context()
+
+    async def built_tls_context(*, trust_env=True):
+        return prebuilt_tls
+
+    image_transport.shared_tls_context = built_tls_context
 
     importing = False
     assert Path(main.__file__).resolve() == source / 'main.py'

@@ -10,6 +10,7 @@ import base64
 import io
 import re
 import uuid
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
 import httpx
@@ -25,6 +26,7 @@ from .generation_failures import (
     mark_accepted, openai_image_submit_boundary, redact_failure_detail,
 )
 from .image_request_budget import SOON_BODY_LOCAL_BYTES
+from .image_transport import shared_tls_context
 from .media import _generation_reference_value, generation_reference_bytes
 from .model_specs import load_specs
 
@@ -305,10 +307,14 @@ async def runware_nb3_poll(client, task_uuid, headers, *, sensitive=(), progress
     raise _nb3_unknown(task_uuid)
 
 
-def _nb3_client(provider, phase):
-    return generation._create_image_transport_client(
+@asynccontextmanager
+async def _nb3_client(provider, phase):
+    async with generation._create_image_transport_client(
         provider, client_factory=httpx.AsyncClient, phase_tag=phase, max_upload_retries=0,
-        timeout=generation.AI_REQUEST_TIMEOUT, target_url=ORIGIN, direct=generation.load_upstream_direct())
+        timeout=generation.AI_REQUEST_TIMEOUT, target_url=ORIGIN, direct=generation.load_upstream_direct(),
+        verify=await shared_tls_context(),
+    ) as client:
+        yield client
 
 
 async def runware_nb3_reopen(provider, task_uuid, headers, *, manual=False):

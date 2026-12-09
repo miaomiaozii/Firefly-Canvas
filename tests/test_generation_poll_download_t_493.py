@@ -337,6 +337,7 @@ def test_recovery_uses_queue_model_preserves_stored_identity(ns, monkeypatch, gl
     sdk=types.ModuleType('app.services.image_transport')
     sdk.create_image_transport_client=lambda **kw: SDK.create_image_transport_client(transport=httpx.MockTransport(serve),**kw)
     sdk.image_response_json=SDK.image_response_json
+    sdk.shared_tls_context=SDK.shared_tls_context
     monkeypatch.setitem(sys.modules,'app.services.image_transport',sdk)
     queue=dict(project_id='p',task_id='t',provider_id='selected',model='chosen',node_id='n',history_id='h',generation=1,
                provider_identity=ns['provider_identity'](provider,ns['api_headers'](provider=provider)))

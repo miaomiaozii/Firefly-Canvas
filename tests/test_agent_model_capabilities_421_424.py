@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # import. Bootstrap the fixture app before importing those helpers.
 import main
 from app.services import agent_model_capabilities as cap
+from app.services import image_transport
 
 
 SECRET = "SYNTHETIC_NOT_A_CREDENTIAL_DO_NOT_EXPOSE"
@@ -374,7 +375,7 @@ def test_pi_slow_first_catalog_does_not_starve_healthy_catalog(native, monkeypat
             tls_release.wait(2.1)
             return None
 
-        monkeypatch.setattr(cap, '_catalog_tls_context', None)
+        monkeypatch.setattr(image_transport, '_TLS_CONTEXTS', {})
         monkeypatch.setattr(httpx, 'create_ssl_context', load_roots)
 
     def catalog_reply(request):
@@ -415,7 +416,7 @@ def test_pi_slow_first_catalog_does_not_starve_healthy_catalog(native, monkeypat
                 # Allow scheduler jitter; the transport itself stalls past both limits.
                 assert cancelled[0][1] - calls[0][1] < 1.10
             else:
-                assert tls_started.is_set() and not cap._catalog_tls_context.done()
+                assert tls_started.is_set() and not image_transport._TLS_CONTEXTS[None].done()
                 assert [port for port, _ in calls] == [healthy_port]
                 assert not cancelled
             assert finished - calls[0][1] < 1.60

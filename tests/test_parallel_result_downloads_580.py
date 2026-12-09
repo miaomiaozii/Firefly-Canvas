@@ -353,6 +353,7 @@ def test_580_host_connection_limit_is_shared_across_histories(retrieval_580, mon
 def test_692_result_clients_never_load_ca_roots_on_the_event_loop(retrieval_580, monkeypatch):
     # A CA parse per client cost 0.35-1.4 s on the loop and held every result's first request behind it.
     import ssl
+    from app.services import image_transport
     f = retrieval_580
     loads = []
     original = ssl.SSLContext.load_verify_locations
@@ -362,7 +363,7 @@ def test_692_result_clients_never_load_ca_roots_on_the_event_loop(retrieval_580,
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(ssl.SSLContext, 'load_verify_locations', record)
-    monkeypatch.setattr(f.rd, '_tls_context', None)
+    monkeypatch.setattr(image_transport, '_TLS_CONTEXTS', {})
 
     async def run_case():
         run = await _checkpoint_580(f, [_png_580(i) for i in range(4)])

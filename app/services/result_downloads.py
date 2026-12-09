@@ -10,7 +10,6 @@ import math
 import re
 import shutil
 from asyncio import sleep as retry_delay
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from weakref import WeakValueDictionary
@@ -405,33 +404,6 @@ async def _read_segments(client, url, resolve, path, state, save, before_request
     return next((response for response in responses if response is not None), None)
 
 
-_TLS_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix='result-download-tls')
-_TLS_GUARD = threading.Lock()
-_tls_context = None
-
-
-async def _download_tls_context():
-    """One CA context for every result client, built off the event loop on first use.
-
-    Each new httpx client parses the CA bundle synchronously on its loop: 0.35 s per client on an idle
-    Windows host and over 1 s under suite load, so a burst of results held every first request behind
-    the others' parsing. A concurrent future serves the several generation loops; first use comes after
-    main.py injects the system trust store.
-    """
-    global _tls_context
-    with _TLS_GUARD:
-        if _tls_context is None:
-            _tls_context = _TLS_WORKER.submit(httpx.create_ssl_context, trust_env=False)
-        future = _tls_context
-    try:
-        return await asyncio.shield(asyncio.wrap_future(future))
-    except Exception:
-        with _TLS_GUARD:
-            if _tls_context is future:
-                _tls_context = None
-        raise
-
-
 async def stream_result(url, path, state, save, *, client_factory=None, resolve=None, before_request=None):
     """Resume only a validated representation; immutable responses can use a serial range without an ETag."""
     if resolve is None:
@@ -447,11 +419,11 @@ async def stream_result(url, path, state, save, *, client_factory=None, resolve=
 
 
 async def _stream_result(url, path, state, save, client_factory, resolve, before_request, **route):
-    from app.services.image_transport import create_image_transport_client
+    from app.services.image_transport import create_image_transport_client, shared_tls_context
     window = _ReadWindow()
     allow_segments = True
     ready = None
-    verify = await _download_tls_context()
+    verify = await shared_tls_context(trust_env=False)
     async with create_image_transport_client(client_factory=client_factory, phase_tag='download',
                               timeout=httpx.Timeout(connect=20, read=_READ_TIMEOUT, write=60, pool=20),
                               limits=httpx.Limits(max_keepalive_connections=0),

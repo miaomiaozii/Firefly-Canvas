@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
 import ctypes
@@ -57,6 +57,7 @@ import httpx
 from app.constants import RUNTIME_ROOT
 from app.services import agent_host
 from app.services.agent_adapters.codex_adapter import codex_home_dir, _toml_value
+from app.services.image_transport import shared_tls_context
 from tools.process_tree import ProcessJob, kill_process_tree
 
 
@@ -427,9 +428,6 @@ def _pi_provider_configs(snapshot: Path) -> dict:
 
 
 _LOCAL_CATALOG_NETWORKS = tuple(ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
-_catalog_tls_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-catalog-tls")
-_catalog_tls_lock = Lock()
-_catalog_tls_context: Future | None = None
 
 
 def _pi_public_catalog_url(provider: dict, row: dict) -> str | None:
@@ -464,17 +462,6 @@ def _pi_public_catalog_url(provider: dict, row: dict) -> str | None:
     return f"{url.scheme}://{host}:{port}{url.path.rstrip('/')}/models"
 
 
-async def _local_catalog_tls_context():
-    # Loading CA roots is synchronous and slow on some Windows hosts. One private
-    # worker keeps it off the probe loop and out of asyncio.run's executor shutdown.
-    global _catalog_tls_context
-    with _catalog_tls_lock:
-        if _catalog_tls_context is None:
-            _catalog_tls_context = _catalog_tls_worker.submit(httpx.create_ssl_context, trust_env=False)
-        future = _catalog_tls_context
-    return await asyncio.shield(asyncio.wrap_future(future))
-
-
 async def _read_local_model_catalog(url: str, expires_at: float) -> set[str] | None:
     clock = asyncio.get_running_loop().time
     budget = expires_at - clock()
@@ -484,7 +471,8 @@ async def _read_local_model_catalog(url: str, expires_at: float) -> set[str] | N
         # HTTPX timeouts cover separate I/O phases, not one wall-clock deadline.
         async with asyncio.timeout_at(expires_at):
             # Plain HTTP cannot switch to TLS here: the validated URL is fixed and redirects are off.
-            verify = await _local_catalog_tls_context() if url.startswith("https://") else False
+            # The shared worker also keeps CA loading out of asyncio.run's executor shutdown.
+            verify = await shared_tls_context(trust_env=False) if url.startswith("https://") else False
             if clock() >= expires_at:
                 return None
             # Keep cookies and connections isolated between catalogs, even on different ports of one host.

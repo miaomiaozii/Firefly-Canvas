@@ -551,8 +551,10 @@ async def video_reference_to_frame_data_urls(value, max_frames=6, max_size=768):
         suffix = os.path.splitext(urllib.parse.urlparse(value).path)[1] or '.mp4'
         fd, cleanup_path = tempfile.mkstemp(prefix='canvas_llm_video_', suffix=suffix)
         os.close(fd)
+        from app.services.image_transport import shared_tls_context
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=10.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=10.0),
+                                         verify=await shared_tls_context()) as client:
                 response = await client.get(value)
                 response.raise_for_status()
                 with open(cleanup_path, 'wb') as f:

@@ -392,7 +392,8 @@ async def generate_modelscope_provider_image(prompt, size, model, reference_imag
     if refs:
         payload['image_url'] = refs
     api_root = modelscope_image_api_root()
-    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=AI_REQUEST_TIMEOUT, target_url=api_root, direct=load_upstream_direct()) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=AI_REQUEST_TIMEOUT, target_url=api_root, direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         submit_res = await client.post(f'{api_root}/images/generations', headers=headers, json=payload)
         submit_res.raise_for_status()
         raw = submit_res.json()
@@ -924,7 +925,8 @@ async def generate_comfyui_provider_image(prompt, size, model, reference_images=
     provider_key = str((provider or {}).get('api_key') or '').strip()
     if not provider_key and (provider or {}).get('id'):
         provider_key = _svc._main('provider_env_key_value')(provider['id'])
-    async with httpx.AsyncClient(timeout=timeout, auth=_ComfyuiBearerAuth(root, provider_key)) as client:
+    from app.services.image_transport import shared_tls_context
+    async with httpx.AsyncClient(timeout=timeout, auth=_ComfyuiBearerAuth(root, provider_key), verify=await shared_tls_context()) as client:
         names = []
         reference_size = (0, 0)
         for index, ref in enumerate(refs, start=1):
@@ -1125,7 +1127,8 @@ async def generate_runninghub_entry_image(prompt, size, model, reference_images,
         if height and 'height' in names:
             return height
         return None
-    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=timeout, target_url=runninghub_endpoint_url(provider, ''), direct=load_upstream_direct()) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=timeout, target_url=runninghub_endpoint_url(provider, ''), direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         uploaded = []
         for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
             ref_url = ref.get('url') if isinstance(ref, dict) else ref
@@ -1228,7 +1231,8 @@ async def generate_runninghub_provider_image(prompt, size, model, reference_imag
     quality_field = runninghub_schema_field(params, 'quality')
     if quality_field:
         body['quality'] = runninghub_schema_value(quality_field, 'medium')
-    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=180.0, pool=20.0), target_url=runninghub_endpoint_url(provider, ''), direct=load_upstream_direct()) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=180.0, pool=20.0), target_url=runninghub_endpoint_url(provider, ''), direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         image_urls = []
         for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
             url = await _svc.runninghub_upload_reference(client, provider, ref)
@@ -1310,7 +1314,8 @@ async def generate_runninghub_video(payload, provider):
         body['generateAudio'] = bool(payload.generate_audio)
     if runninghub_schema_field(params, 'watermark'):
         body['watermark'] = bool(payload.watermark)
-    async with _create_upstream_async_client(runninghub_endpoint_url(provider, ''), direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_upstream_async_client(runninghub_endpoint_url(provider, ''), direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT, verify=await shared_tls_context()) as client:
         image_refs = []
         for ref in (payload.images or [])[:10]:
             ref_url = getattr(ref, 'url', '') or ''
@@ -1854,7 +1859,8 @@ async def save_remote_video_to_output(url, prefix='video_', category='output'):
     try:
         timeout = httpx.Timeout(connect=20.0, read=VIDEO_POLL_TIMEOUT, write=60.0, pool=20.0)
         headers = {'User-Agent': 'Firefly-Canvas/1.0', 'Accept': 'video/*,application/octet-stream,*/*;q=0.8'}
-        async with _create_upstream_async_client(url, direct=load_upstream_direct(), timeout=timeout, follow_redirects=True, headers=headers) as client:
+        from app.services.image_transport import shared_tls_context
+        async with _create_upstream_async_client(url, direct=load_upstream_direct(), timeout=timeout, follow_redirects=True, headers=headers, verify=await shared_tls_context()) as client:
             response = await client.get(url)
             response.raise_for_status()
             content_type = (response.headers.get('Content-Type') or '').lower()
@@ -1944,7 +1950,8 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
         body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': generation_config}
         return client.build_request('POST', endpoint, headers=_svc._main('api_headers')(provider=provider), json=body)
 
-    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct()) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         try:
             response, _sent_request = await _budgeted_json_send(client, build_gemini_request, prepared_refs, _lookup_known_body_limit(endpoint))
             response.raise_for_status()
@@ -2007,7 +2014,8 @@ async def generate_volcengine_provider_image(prompt, size, model, reference_imag
     images = [value for value in images if value]
     if images:
         body['image'] = images
-    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct()) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         response = await client.post(endpoint, headers=_svc._main('api_headers')(provider=provider), json=body)
         response.raise_for_status()
         raw = response.json()
@@ -2258,7 +2266,8 @@ async def generate_minimax_provider_image(prompt, size, model, reference_images=
             progress_callback('provider_generating')
         except Exception:
             pass
-    async with _create_upstream_async_client(endpoint, direct=load_upstream_direct(), timeout=timeout) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_upstream_async_client(endpoint, direct=load_upstream_direct(), timeout=timeout, verify=await shared_tls_context()) as client:
         try:
             response = await client.post(endpoint, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         except httpx.TimeoutException as exc:
@@ -2787,9 +2796,11 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
     submit_url = f'{h3.ORIGIN}{h3.QUEUES[channel]}/{operation}'
     headers = h3.channel_headers(_svc._main('api_headers')(provider=provider, model=model), channel)
     sensitive = (prompt, *h3.sensitive_receipt_headers(headers), *body.get('image_urls', ()))
+    from app.services.image_transport import shared_tls_context
     async with _create_image_transport_client(
         provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=0,
         timeout=AI_REQUEST_TIMEOUT, target_url=h3.ORIGIN, direct=load_upstream_direct(),
+        verify=await shared_tls_context(),
     ) as client:
         try:
             with openai_image_submit_boundary(prompt, provider):
@@ -3166,7 +3177,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, reference_limit))
     # #249: Long-running image modes share the configured read timeout; other phases are engineering limits.
     request_timeout = httpx.Timeout(connect=20.0, read=AI_REQUEST_TIMEOUT, write=120.0, pool=20.0) if is_gpt2 or is_apimart or image_request_mode in {'openai-json', 'openai-video-proxy', 'openai-responses', 'fal'} else AI_REQUEST_TIMEOUT
-    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=request_timeout, target_url=(gen_url, edit_url, base_url), direct=load_upstream_direct()) as client:
+    from app.services.image_transport import shared_tls_context
+    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=request_timeout, target_url=(gen_url, edit_url, base_url), direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         response = None
         contradictory_edit = False
         prior_json_acceptance = False
@@ -3493,10 +3505,13 @@ _GENERATION_DOWNLOAD_MAX_WORKERS = 6
 async def _download_generation_asset(value: str, temporary_path: Path, timeout: httpx.Timeout, *, https_only=False) -> None:
     """Keep the first full response unless safe, representation-bound ranges are proven."""
     from app.services import download_route
+    from app.services.image_transport import shared_tls_context
     resolve_target = download_route.https_only(ensure_public_generation_target) if https_only else ensure_public_generation_target
+    # Awaited before the direct route starts so a cold CA build never counts as a stalled download.
+    verify = await shared_tls_context(trust_env=False)
 
     async def fetch(resolve, **route):
-        async with _create_image_transport_client(client_factory=httpx.AsyncClient, phase_tag='download', max_upload_retries=0, timeout=timeout, follow_redirects=False, trust_env=False, **route) as client:
+        async with _create_image_transport_client(client_factory=httpx.AsyncClient, phase_tag='download', max_upload_retries=0, timeout=timeout, follow_redirects=False, trust_env=False, verify=verify, **route) as client:
             current_url = value
             for redirect_count in range(6):
                 request_url, request_headers, request_extensions = await resolve(current_url)
@@ -3736,7 +3751,9 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
                 total = 0
                 current_url = value
                 timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
-                async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+                from app.services.image_transport import shared_tls_context
+                verify = await shared_tls_context(trust_env=False)
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, verify=verify) as client:
                     for redirect_count in range(6):
                         request_url, request_headers, request_extensions = await ensure_public_generation_target(current_url, '视频')
                         async with client.stream('GET', request_url, headers=request_headers, extensions=request_extensions) as response:
@@ -4420,8 +4437,10 @@ async def _execute_agent_soon_video(payload, provider, plan: AgentVideoPlan, on_
         raise
     references = ((frame_url, 'first_frame'),) if frame_url else ()
     body = _soon_video_body(current, route.request_model, references)
+    from app.services.image_transport import shared_tls_context
     async with _create_upstream_async_client(AGENT_VIDEO_SUBMIT_URL, direct=load_upstream_direct(),
-                                            timeout=VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+                                            timeout=VIDEO_POLL_TIMEOUT, follow_redirects=False,
+                                            verify=await shared_tls_context()) as client:
         try:
             permitted = await before_submit()
         except HTTPException as exc:
@@ -4478,8 +4497,10 @@ async def _execute_agent_soon_video(payload, provider, plan: AgentVideoPlan, on_
 async def recover_agent_video(provider: Mapping[str, Any], receipt: Mapping[str, Any], model: str, *, single_round=False):
     """Read the original Agent video via exact GETs, never a new generation request."""
     route, task_id = await asyncio.to_thread(_open_agent_video_receipt, provider, receipt, model)
+    from app.services.image_transport import shared_tls_context
     async with _create_upstream_async_client(route.task_url(task_id), direct=load_upstream_direct(),
-                                            timeout=VIDEO_POLL_TIMEOUT, follow_redirects=False) as client:
+                                            timeout=VIDEO_POLL_TIMEOUT, follow_redirects=False,
+                                            verify=await shared_tls_context()) as client:
         return await _agent_soon_result(client, route, task_id, single_round=single_round)
 
 
@@ -5020,9 +5041,10 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
     requested_model = selected_model(payload.model, 'agnes-video-v2.0' if is_agnes else 'veo3-fast')
     is_veo31 = is_apimart and is_apimart_veo31_model(requested_model)
     is_kling = _svc._main('is_kling_model')(requested_model)
+    from app.services.image_transport import shared_tls_context
     if is_kling:
         try:
-            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as kling_client:
+            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT, verify=await shared_tls_context()) as kling_client:
                 return await generate_kling_video(kling_client, payload, provider, base_url, requested_model)
         except httpx.HTTPStatusError as exc:
             text = exc.response.text
@@ -5032,7 +5054,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
             raise HTTPException(status_code=502, detail=f'请求可灵视频接口失败：{exc}') from exc
     if is_agnes:
         try:
-            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as agnes_client:
+            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT, verify=await shared_tls_context()) as agnes_client:
                 return await generate_agnes_video(agnes_client, payload, provider, base_url, requested_model)
         except httpx.HTTPStatusError as exc:
             text = exc.response.text
@@ -5042,7 +5064,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
             raise HTTPException(status_code=502, detail=f'请求 Agnes 视频接口失败：{exc}') from exc
     if is_lingjing:
         try:
-            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as lingjing_client:
+            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT, verify=await shared_tls_context()) as lingjing_client:
                 return await generate_lingjing_openai_video(lingjing_client, payload, provider, base_url, requested_model)
         except httpx.HTTPStatusError as exc:
             text = exc.response.text
@@ -5052,7 +5074,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
             raise HTTPException(status_code=502, detail=f'请求灵境 API 视频接口失败：{exc}') from exc
     if is_soon_openrouter_video_model(provider, requested_model):
         try:
-            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as soon_client:
+            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT, verify=await shared_tls_context()) as soon_client:
                 return await generate_soon_openrouter_video(soon_client, payload, provider, base_url, requested_model)
         except httpx.HTTPStatusError as exc:
             raise HTTPException(status_code=exc.response.status_code, detail=f'soon 视频接口错误：{exc.response.text}') from exc
@@ -5061,7 +5083,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
             raise HTTPException(status_code=502, detail=f'请求 soon 视频接口失败：{exc}') from exc
     if is_yuli and yuli_is_veo_openai_model(requested_model):
         try:
-            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as yuli_client:
+            async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT, verify=await shared_tls_context()) as yuli_client:
                 return await generate_yuli_openai_video(yuli_client, payload, provider, base_url, requested_model)
         except httpx.HTTPStatusError as exc:
             text = exc.response.text
@@ -5072,7 +5094,7 @@ async def execute_canvas_video(payload: CanvasVideoRequest, provider: Mapping[st
     response = None
     submit_reason = ''
     try:
-        async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT) as client:
+        async with _create_upstream_async_client(base_url, direct=load_upstream_direct(), timeout=VIDEO_POLL_TIMEOUT, verify=await shared_tls_context()) as client:
             if is_apimart:
                 image_with_roles = []
                 invalid_images = []

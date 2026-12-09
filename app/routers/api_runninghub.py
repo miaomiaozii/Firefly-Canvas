@@ -12,6 +12,7 @@ from app.core import (Any, BaseModel, Dict, HTTPException, List, RunningHubSubmi
 _from_main_names = ['image_output_meta', 'runninghub_api_key', 'runninghub_app_headers', 'runninghub_local_asset_path', 'runninghub_provider', 'runninghub_store_remote_output']
 import app.services as _svc
 from app.services.providers import load_upstream_direct
+from app.services.image_transport import shared_tls_context
 from app.services.upstream_http import create_upstream_async_client as _create_upstream_async_client
 for _nm in _from_main_names:
     _v = getattr(_app_main, _nm, None)
@@ -57,7 +58,7 @@ async def runninghub_submit(payload: RunningHubSubmitRequest):
     if instance_type:
         body['instanceType'] = instance_type
     url = runninghub_endpoint_url(provider, '/task/openapi/ai-app/run')
-    async with _create_upstream_async_client(url, direct=load_upstream_direct(), timeout=httpx.Timeout(connect=20.0, read=180.0, write=120.0, pool=20.0)) as client:
+    async with _create_upstream_async_client(url, direct=load_upstream_direct(), timeout=httpx.Timeout(connect=20.0, read=180.0, write=120.0, pool=20.0), verify=await shared_tls_context()) as client:
         try:
             response = await client.post(url, headers=runninghub_app_headers(True, payload.useWallet), json=body)
             raw = response.json()
@@ -83,7 +84,7 @@ async def runninghub_query(request: Request, taskId: str='', useWallet: bool=Fal
     provider = runninghub_provider()
     api_key = runninghub_api_key(provider, use_wallet=useWallet)
     url = runninghub_endpoint_url(provider, '/task/openapi/outputs')
-    async with _create_upstream_async_client(url, direct=load_upstream_direct(), timeout=httpx.Timeout(connect=20.0, read=240.0, write=30.0, pool=20.0)) as client:
+    async with _create_upstream_async_client(url, direct=load_upstream_direct(), timeout=httpx.Timeout(connect=20.0, read=240.0, write=30.0, pool=20.0), verify=await shared_tls_context()) as client:
         try:
             response = await client.post(url, headers=runninghub_app_headers(True, useWallet), json={'apiKey': api_key, 'taskId': task_id})
             raw = response.json()
@@ -124,7 +125,7 @@ async def runninghub_upload_asset(payload: RunningHubUploadAssetRequest):
     filename = 'asset.bin'
     content_type = 'application/octet-stream'
     content = b''
-    async with _create_upstream_async_client((source_url, runninghub_endpoint_url(provider, '')), direct=load_upstream_direct(), timeout=httpx.Timeout(connect=20.0, read=240.0, write=240.0, pool=20.0), follow_redirects=True) as client:
+    async with _create_upstream_async_client((source_url, runninghub_endpoint_url(provider, '')), direct=load_upstream_direct(), timeout=httpx.Timeout(connect=20.0, read=240.0, write=240.0, pool=20.0), follow_redirects=True, verify=await shared_tls_context()) as client:
         path = runninghub_local_asset_path(source_url)
         if path:
             filename = os.path.basename(path)

@@ -267,8 +267,8 @@ def _run_offline(result_file):
                     return httpx.Response(200, json={'data': [{'b64_json': output}]})
 
                 def inject_transport(provider=None, **kwargs):
-                    return original_client(provider, transport=httpx.MockTransport(receive),
-                                           trust_env=False, verify=False, **kwargs)
+                    return original_client(provider, **{**kwargs, 'transport': httpx.MockTransport(receive),
+                                                        'trust_env': False, 'verify': False})
 
                 revision = store.open_project(project_id)['canvas']['revision']
                 canvas = store.apply_mutations(project_id, [

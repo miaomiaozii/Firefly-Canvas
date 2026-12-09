@@ -4245,8 +4245,9 @@ async def upload_video_to_litterbox(path: str, source_url: str) -> Dict[str, str
     upload_url = os.getenv('LITTERBOX_UPLOAD_URL', 'https://litterbox.catbox.moe/resources/internals/api.php').strip() or 'https://litterbox.catbox.moe/resources/internals/api.php'
     time_value = os.getenv('LITTERBOX_TIME', '72h').strip() or '72h'
     ct = content_type_for_path(path)
+    from app.services.image_transport import shared_tls_context
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=600.0, write=600.0, pool=20.0), follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=600.0, write=600.0, pool=20.0), follow_redirects=True, verify=await shared_tls_context()) as client:
             with open(path, 'rb') as fh:
                 files = {'fileToUpload': (os.path.basename(path), fh, ct)}
                 data = {'reqtype': 'fileupload', 'time': time_value}
@@ -4265,8 +4266,9 @@ async def upload_video_to_litterbox(path: str, source_url: str) -> Dict[str, str
 async def upload_video_to_temp_sh(path: str, source_url: str) -> Dict[str, str]:
     upload_url = os.getenv('TEMP_SH_UPLOAD_URL', 'https://temp.sh/upload').strip() or 'https://temp.sh/upload'
     ct = content_type_for_path(path)
+    from app.services.image_transport import shared_tls_context
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=600.0, write=600.0, pool=20.0), follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=600.0, write=600.0, pool=20.0), follow_redirects=True, verify=await shared_tls_context()) as client:
             with open(path, 'rb') as fh:
                 files = {'file': (os.path.basename(path), fh, ct)}
                 response = await client.post(upload_url, files=files)

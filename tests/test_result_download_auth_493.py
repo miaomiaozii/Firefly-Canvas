@@ -124,6 +124,9 @@ def auth(runtime, monkeypatch, tmp_path):
     ns['_create_image_transport_client'] = client
     modules['app.services.image_transport'].create_image_transport_client = client
     modules['app.services.image_transport'].image_response_json = lambda response: response.json()
+    async def shared_tls_context(*, trust_env=True):
+        return None
+    modules['app.services.image_transport'].shared_tls_context = shared_tls_context
     async def resolve(url):
         return url, {}, {}
     modules['app.core'].ensure_public_generation_target = resolve
