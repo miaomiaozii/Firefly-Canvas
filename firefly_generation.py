@@ -40,7 +40,11 @@ GEMINI_ASPECT_RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16",
 # 服务商文档（api-420646217 / api-481108294 / api-512112774 / api-512273870）：
 # Nano Banana 2 家族（gemini-3.1-flash-image-preview[-lite]、nano-banana-2*、
 # gemini-nano-banana-2.1*）额外支持极端比例 1:4 / 4:1 / 8:1 / 1:8，共 15 种。
+# #695：gemini-nano-banana-3 按用户裁定与 3.1-flash 用同一组；soon 文档只列 14 种（无 9:21）。
 GEMINI_FLASH_IMAGE_ASPECT_RATIOS = [*GEMINI_ASPECT_RATIOS, "1:4", "4:1", "8:1", "1:8"]
+# soon 原生 Nano Banana 3（#695）。参考图上限来自 https://soonstudio.ai/model/google/gemini-nano-banana-3 。
+NANO_BANANA_3_MODEL = re.compile(r"gemini-nano-banana-3(?:-(?:1k|2k|4k))?")
+NANO_BANANA_3_MAX_REFERENCE_IMAGES = 14
 # gpt-image 家族（gpt-image-2 / -all / 2.5-flare / 2.5-sunburst / gpt-image-1.5 /
 # gpt-4o-image）不吃 aspect_ratio，只接受 size，且服务商硬约束长宽比 ≤3:1
 # （api-447258891 / api-515692647 / api-515693868）。所以极端比例 1:4 / 4:1 /
@@ -319,11 +323,21 @@ def is_soon_openrouter_video_model(provider: Mapping[str, Any] | None, model: st
 def _soon_gemini_native_capabilities(model: str) -> dict[str, Any]:
     # 原生 imageConfig.imageSize 收 1K/2K/4K，不靠 -2k/-4k 变体模型名（soon 的 /v1/models
     # 没有这些变体，查询返回 model_not_found）。实测 gemini-nano-banana-2.1 imageSize=4K 出 5056x3392。
-    return {
-        "aspect_ratios": _banana_aspect_ratios(str(model or "").strip().lower()),
+    identifier = str(model or "").strip().lower()
+    capability: dict[str, Any] = {
+        "aspect_ratios": _banana_aspect_ratios(identifier),
         "resolutions": ["1k", "2k", "4k"],
         "sizes": [size for values in COMMON_IMAGE_SIZES.values() for size in values],
     }
+    if NANO_BANANA_3_MODEL.fullmatch(identifier):
+        # 上架当天添加的配置存的是「未知模型」推断（任意尺寸、20 张参考图），不是用户声明。
+        capability.update({
+            "max_reference_images": NANO_BANANA_3_MAX_REFERENCE_IMAGES,
+            "arbitrary_size": False,
+            "arbitrary_aspect_ratio": False,
+            "arbitrary_resolution": False,
+        })
+    return capability
 
 
 def _numeric_image_bound(value: Any, *, allow_zero: bool = False) -> float | None:
@@ -599,11 +613,13 @@ def _inferred_video_model_capabilities(model: str) -> dict[str, Any]:
 def _banana_aspect_ratios(identifier: str) -> list[str]:
     """Aspect-ratio set for a banana/gemini image model, per provider docs.
 
-    Only the Nano Banana 2 family (3.1-Flash based) accepts the extreme ratios
-    1:4 / 4:1 / 8:1 / 1:8; nano-banana and nano-banana-pro stay on the base set.
+    Only the Nano Banana 2 family (3.1-Flash based) and gemini-nano-banana-3
+    (#695, user decision) accept the extreme ratios 1:4 / 4:1 / 8:1 / 1:8;
+    nano-banana and nano-banana-pro stay on the base set.
     Both sets include the 21:9 mirror 9:21 (paired provider size presets).
     """
-    if re.fullmatch(r"(?:gemini-)?nano-banana-(?:2|2\.1)(?:-(?:1k|2k|4k))?", identifier):
+    if (re.fullmatch(r"(?:gemini-)?nano-banana-(?:2|2\.1)(?:-(?:1k|2k|4k))?", identifier)
+            or NANO_BANANA_3_MODEL.fullmatch(identifier)):
         return list(GEMINI_FLASH_IMAGE_ASPECT_RATIOS)
     if "nano-banana" not in identifier and "3.1-flash" in identifier:
         return list(GEMINI_FLASH_IMAGE_ASPECT_RATIOS)
@@ -613,7 +629,7 @@ def _banana_aspect_ratios(identifier: str) -> list[str]:
 def _inferred_image_model_capabilities(model: str) -> dict[str, Any]:
     identifier = str(model or "").strip().lower()
     capability: dict[str, Any] = {"media_types": ["image"]}
-    banana = re.fullmatch(r"(?:gemini-)?nano-banana-(?:pro|2\.1|2)(?:-(1k|2k|4k))?", identifier)
+    banana = re.fullmatch(r"(?:(?:gemini-)?nano-banana-(?:pro|2\.1|2)|gemini-nano-banana-3)(?:-(1k|2k|4k))?", identifier)
     if identifier == "nano-banana":
         capability.update({
             "aspect_ratios": list(GEMINI_ASPECT_RATIOS),
@@ -641,7 +657,8 @@ def _inferred_image_model_capabilities(model: str) -> dict[str, Any]:
             "aspect_ratios": _banana_aspect_ratios(identifier),
             "resolutions": [banana_resolution],
             "sizes": list(COMMON_IMAGE_SIZES[banana_resolution]),
-            "max_reference_images": 20,
+            "max_reference_images": (NANO_BANANA_3_MAX_REFERENCE_IMAGES
+                                     if NANO_BANANA_3_MODEL.fullmatch(identifier) else 20),
         })
     elif identifier.startswith("gemini-") and "image" in identifier:
         capability.update({

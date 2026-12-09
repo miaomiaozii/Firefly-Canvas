@@ -1896,6 +1896,8 @@ def _gemini_generation_reference_part(r) -> dict:
 async def generate_gemini_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None):
     model_name = gemini_model_name(soon_gemini_native_model(provider, model))
     endpoint = _svc.gemini_endpoint_url(provider, model_name)
+    if (spec_limit := _spec_reference_limit(model)) is not None:
+        _require_image_reference_limit(reference_images or [], spec_limit)
     prepared_refs = _budgeted_prepared_references((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX])
     generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': gemini_image_config(size, image_parameters)}
 
@@ -2131,6 +2133,12 @@ def _split_image_reference_roles(references):
 def _require_image_reference_limit(image_refs, limit):
     if len(image_refs) > limit:
         raise HTTPException(status_code=400, detail=f'当前接口最多接收 {limit} 张参考图（收到 {len(image_refs)} 张），请减少参考图后重试')
+
+
+def _spec_reference_limit(model):
+    # 只有 model_specs 显式声明上限的模型才硬拦（#695 NB3 = 14）；未声明的维持原有截断行为。
+    limit = ((model_spec_for(model) or {}).get('limits') or {}).get('max_reference_images')
+    return limit if type(limit) is int and limit >= 0 else None
 
 
 def _raise_unavailable_image_reference(index):
@@ -3052,6 +3060,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             image_size = apimart_size_resolution(size)[1].upper()
         wire = {'model': model, 'size': size, 'mode': 'openai', 'gpt2': False, 'apimart': False, 'comfly': False,
                 'fields': {'aspect_ratio': config['aspectRatio'], 'image_size': image_size, 'response_format': 'url'}}
+        if (spec_limit := _spec_reference_limit(model)) is not None:
+            wire['reference_limit'] = spec_limit
     else:
         wire = image_request_wire_spec(provider, model, size, quality, image_parameters, preserve_model=preserve_model,
                                        lock_model=lock_model, default_base_url=default_base_url,
