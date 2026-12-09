@@ -104,3 +104,11 @@ test('668 展开「失败说明」：排版框也走覆盖层，批量网格不�
     assert.equal(find(rules(retrievalCss), `${frame} details[open] summary`).position, 'absolute');
     assert.ok(!rules(canvasCss).some(rule => rule.selectors.some(s => /retrieval-node.*:has\(details\[open\]\) > \.thumb-grid/.test(s))));
 });
+
+test('665 排版框节点的汇总条和批量节点一样只显示状态段，完整文案留给 title', async () => {
+    const mixed = await setup(['failed', 'unavailable', 'unavailable', 'unavailable']);
+    for (const layout of [batch, frame, frameSingle]) {
+        assert.match(card(mixed, layout), /<strong class="retrieval-summary-compact" title="原图已生成 · 1 张待取回 · 3 张无法取回"><span class="retrieval-summary-lead">原图已生成 · <\/span>1 张待取回 · 3 张无法取回<\/strong>/);
+    }
+    assert.doesNotMatch(card(mixed, single), /retrieval-summary-compact/);
+});
