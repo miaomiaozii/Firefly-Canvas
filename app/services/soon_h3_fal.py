@@ -28,6 +28,10 @@ REFERENCE_LIMIT = 16
 CHANNEL_MISMATCH = '取回地址与原 H3 渠道不符，已在本地拒绝；本次不会额外扣费或重发。原提交的扣费状态未知。'
 
 
+def task_label(channel):
+    return f'Soon H3 {channel} 渠道'
+
+
 def model_channel(model):
     key = (model or '').strip().casefold() if isinstance(model, str) else ''
     return {WIRE_MODEL.casefold(): 'fal', MEDIA_MODEL.casefold(): 'media'}.get(key)
@@ -87,6 +91,12 @@ def channel_headers(headers, channel):
     if channel == 'media':
         return {**headers, 'x-studio-channel-group': 'media', 'x-studio-request-model': WIRE_MODEL}
     return headers
+
+
+def sensitive_receipt_headers(headers):
+    # Channel/model header values are public labels, not credentials to redact from error text.
+    return tuple(value for key, value in headers.items()
+                 if key.lower() not in {'x-studio-channel-group', 'x-studio-request-model'})
 
 
 def request_url(value, request_id, action, *, channel='fal', endpoint=None):
@@ -179,7 +189,7 @@ def _h3_fal_detail_messages(detail, sensitive):
     return messages
 
 
-def h3_submit_rejection(response, *, sensitive=()):
+def h3_submit_rejection(response, *, channel, sensitive=()):
     """Only before acceptance, a definitive HTTP rejection can rule out a dispatch."""
     status = response.status_code
     if not 400 <= status < 500 or status in (408, 425, 429):
@@ -212,12 +222,12 @@ def h3_submit_rejection(response, *, sensitive=()):
                              r'balance[ _-]+(?:insufficient|exhausted)|saldo)\b|余额不足|额度用尽|配额不足',
                              message, re.I) for message in (*messages, *gateway))
     return SoonH3SubmitRejected(
-        f'Soon H3 Fal 任务提交失败（HTTP {status}）：{reason}', status=status,
+        f'{task_label(channel)}任务提交失败（HTTP {status}）：{reason}', status=status,
         balance_rejection=balance, sensitive=sensitive,
     )
 
 
-def h3_rejection(response, *, sensitive=(), stage, confirmed=False):
+def h3_rejection(response, *, channel, sensitive=(), stage, confirmed=False):
     """Render structured messages only; Fal validation details can echo input and signed URLs."""
     # Auth, lookup, and admission errors do not prove that an accepted job failed.
     if confirmed and response.status_code not in (400, 413, 415, 422):
@@ -234,7 +244,7 @@ def h3_rejection(response, *, sensitive=(), stage, confirmed=False):
     if not messages:
         return None
     error = UpstreamImageFailure(
-        f'Soon H3 Fal {stage}失败（HTTP {response.status_code}）：' + '；'.join(messages),
+        f'{task_label(channel)}{stage}失败（HTTP {response.status_code}）：' + '；'.join(messages),
         status=response.status_code, code='invalid_params', sensitive=sensitive,
     )
     error.provider_confirmed_failure = confirmed

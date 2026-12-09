@@ -222,7 +222,8 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
 function h3ConsoleTask(id, channel, status, overrides = {}) {
     const complete = status === 'known';
     return {
-        task_id: id, h3_channel: channel, status: 'running', kind: 'image', project_id: 'p1', model: 'MiniMax-h3-image',
+        task_id: id, h3_channel: channel, status: 'running', kind: 'image', project_id: 'p1',
+        model: channel === 'media' ? 'MiniMax-h3-image:media' : 'MiniMax-H3-Image',
         h3_usage_estimate: {
             pricing_version: 'soon-h3-v1', status,
             known_candidates: status === 'unknown' ? 0 : 1, total_candidates: complete ? 1 : 2,
@@ -236,6 +237,33 @@ function h3ConsoleTask(id, channel, status, overrides = {}) {
 }
 
 const consoleRow = (page, id) => page.el('taskConsoleList').querySelector(`[data-task-id="${id}"]`);
+
+for (const { language, fal, media, falChannel, mediaChannel } of [
+    { language: 'zh', fal: 'MiniMax-H3-Image（fal 渠道）', media: 'MiniMax-h3-image（media 渠道）', falChannel: 'fal 渠道', mediaChannel: 'media 渠道' },
+    { language: 'en', fal: 'MiniMax-H3-Image (fal channel)', media: 'MiniMax-h3-image (media channel)', falChannel: 'fal channel', mediaChannel: 'media channel' },
+]) {
+    test(`#683 H3 console labels identify both channels in ${language} without changing ordinary model labels`, async () => {
+        const page = await setup({ language, tasks: [
+            h3ConsoleTask('fal', 'fal', 'known'),
+            h3ConsoleTask('media', 'media', 'partial'),
+            { task_id: 'queued-media', status: 'queued', kind: 'image', project_id: 'p1', model: 'MiniMax-h3-image:media' },
+            { task_id: 'ordinary-h3', kind: 'image', project_id: 'p1', model: 'MiniMax-H3-Image', cost_usd: 0.002 },
+            { task_id: 'ordinary-alias', kind: 'image', project_id: 'p1', model: 'other:media' },
+        ] });
+        const modelFor = id => consoleRow(page, id).querySelector('.task-console-meta').textContent.split(' · ')[2];
+        const labelsFor = id => [modelFor(id), ...['summary', 'details p'].map(selector => (
+            consoleRow(page, id).querySelector(selector).textContent.split(' · ')[0]
+        ))];
+        assert.deepEqual([labelsFor('fal'), labelsFor('media')], [
+            [fal, falChannel, falChannel], [media, mediaChannel, mediaChannel],
+        ]);
+        assert.equal(modelFor('queued-media'), media);
+        assert.equal(modelFor('ordinary-h3'), 'MiniMax-H3-Image');
+        assert.equal(modelFor('ordinary-alias'), 'other:media');
+        assert.equal(consoleRow(page, 'queued-media').querySelector('details'), null);
+        assert.match(consoleRow(page, 'ordinary-h3').querySelector('.task-console-meta').textContent, / · \$0\.0020$/);
+    });
+}
 
 test('#683 H3 list and details distinguish estimated USD from recorded cost', async () => {
     const page = await setup({tasks: [
@@ -251,12 +279,12 @@ test('#683 H3 list and details distinguish estimated USD from recorded cost', as
     ]});
     const known = consoleRow(page, 'known');
     assert.equal(known.querySelector('details').open, false);
-    assert.match(known.querySelector('summary').textContent, /H3 channel: Fal · Estimated image cost \(not a bill\): \$0\.1048467 USD$/);
+    assert.match(known.querySelector('summary').textContent, /Estimated image cost \(not a bill\): \$0\.1048$/);
     assert.match(known.querySelector('.task-console-meta').textContent, /Recorded cost: \$0\.0020$/);
-    assert.match(known.querySelector('details p').textContent, /whole task; not a bill.*1\/1.*Input text 8,495.*Input image 15,366.*Output image 16,384/);
+    assert.match(known.querySelector('details p').textContent, /whole task; not a bill\): \$0\.1048 · .*1\/1.*Input text 8,495.*Input image 15,366.*Output image 16,384/);
     assert.doesNotMatch(known.textContent, /private-key/);
     const partial = consoleRow(page, 'partial');
-    assert.match(partial.querySelector('summary').textContent, /H3 channel: Media.*Incomplete.*1\/2/);
+    assert.match(partial.querySelector('summary').textContent, /Incomplete.*1\/2/);
     assert.match(partial.querySelector('.task-console-meta').textContent, /Recorded cost: —$/);
     assert.match(consoleRow(page, 'unknown').querySelector('details p').textContent, /Unknown.*0\/2/);
     for (const id of ['partial', 'unknown', 'invalid']) {
@@ -264,7 +292,7 @@ test('#683 H3 list and details distinguish estimated USD from recorded cost', as
         assert.doesNotMatch(detail.textContent, /\$|999|Observed tokens/);
     }
     assert.match(consoleRow(page, 'invalid').querySelector('summary').textContent, /Unknown/);
-    assert.match(consoleRow(page, 'zero').querySelector('summary').textContent, /\$0\.00 USD$/);
+    assert.match(consoleRow(page, 'zero').querySelector('summary').textContent, /\$0\.0000$/);
     const legacy = consoleRow(page, 'legacy');
     assert.match(legacy.querySelector('.task-console-meta').textContent, /· \$0\.0070$/);
     assert.equal(legacy.querySelector('details'), null);
@@ -275,17 +303,18 @@ test('#683 H3 details keep focus and expansion on refresh for the same task and 
     const tasks = [h3ConsoleTask('media', 'media', 'partial')];
     const page = await setup({language: 'zh', tasks});
     let detail = consoleRow(page, 'media').querySelector('details');
-    assert.match(detail.querySelector('summary').textContent, /H3 渠道: Media.*出图费用估算（非账单）: 不完整.*1\/2/);
+    assert.match(detail.querySelector('summary').textContent, /出图费用估算（非账单）: 不完整.*1\/2/);
     detail.open = true;
     detail.querySelector('summary').focus();
-    tasks[0] = h3ConsoleTask('media', 'media', 'known');
+    tasks[0] = { ...h3ConsoleTask('media', 'media', 'known'), cost_usd: 0.1048467 };
     page.el('consoleRefresh').click();
     await turn();
     detail = consoleRow(page, 'media').querySelector('details');
     assert.equal(detail.open, true);
     assert.equal(page.ctx.document.activeElement, detail.querySelector('summary'));
-    assert.match(detail.querySelector('summary').textContent, /\$0\.1048467 USD/);
-    assert.match(detail.querySelector('p').textContent, /整个任务，非账单.*输入文本 8,495.*输入图像 15,366.*输出图像 16,384/);
+    assert.match(detail.querySelector('summary').textContent, /出图费用估算（非账单）: US\$0\.1048$/);
+    assert.match(consoleRow(page, 'media').querySelector('.task-console-meta').textContent, /已记录成本: US\$0\.1048$/);
+    assert.match(detail.querySelector('p').textContent, /整个任务，非账单）: US\$0\.1048 · .*输入文本 8,495.*输入图像 15,366.*输出图像 16,384/);
 
     tasks[0].project_id = 'p2';
     page.el('consoleRefresh').click();

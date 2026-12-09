@@ -2720,7 +2720,7 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
         body['image_urls'] = values
     submit_url = f'{h3.ORIGIN}{h3.QUEUES[channel]}/{operation}'
     headers = h3.channel_headers(_svc._main('api_headers')(provider=provider, model=model), channel)
-    sensitive = (prompt, *headers.values(), *body.get('image_urls', ()))
+    sensitive = (prompt, *h3.sensitive_receipt_headers(headers), *body.get('image_urls', ()))
     async with _create_image_transport_client(
         provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=0,
         timeout=AI_REQUEST_TIMEOUT, target_url=h3.ORIGIN, direct=load_upstream_direct(),
@@ -2729,24 +2729,24 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
             with openai_image_submit_boundary(prompt, provider):
                 response = await client.post(submit_url, headers=headers, json=body, follow_redirects=False)
         except httpx.HTTPError as exc:
-            raise _fal_unknown_outcome() from exc
+            raise _fal_unknown_outcome(h3_channel=channel) from exc
         if response.status_code >= 300:
             # Some gateways echo the credential without the Authorization scheme.
             submit_secrets = (*sensitive, *(strip_auth_scheme(value) for name, value in headers.items()
                                             if name.lower() == 'authorization'))
-            error = h3.h3_submit_rejection(response, sensitive=submit_secrets)
+            error = h3.h3_submit_rejection(response, channel=channel, sensitive=submit_secrets)
             if error is not None:
                 raise error
-            raise _fal_unknown_outcome()
+            raise _fal_unknown_outcome(h3_channel=channel)
         try:
             submitted = response.json()
         except ValueError as exc:
-            raise _fal_unknown_outcome() from exc
+            raise _fal_unknown_outcome(h3_channel=channel) from exc
         if not isinstance(submitted, dict):
-            raise _fal_unknown_outcome()
+            raise _fal_unknown_outcome(h3_channel=channel)
         request_id = str(submitted.get('request_id') or '')
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
-            raise _fal_unknown_outcome()
+            raise _fal_unknown_outcome(h3_channel=channel)
         mark_accepted()
         urls = h3.receipt_urls(submitted, request_id, channel=channel, endpoint=endpoint)
         crossed = h3.has_cross_channel_receipt(submitted, request_id, channel=channel)
@@ -2755,15 +2755,19 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
             **({'channel_mismatch': True} if crossed else {}),
         }, soon_h3=True, h3_channel=channel)
         if crossed or not (urls['status'] and urls['result']):
-            raise _fal_unknown_outcome(request_id)
+            raise _fal_unknown_outcome(request_id, h3_channel=channel)
         raw = await poll_fal_image_queue(client, provider, request_id, urls, headers,
-                                         progress_callback=progress, soon_h3=True, sensitive=sensitive,
+                                         progress_callback=progress, h3_channel=channel, sensitive=sensitive,
                                          before_poll=before_poll)
     return extract_image(raw), raw
 
 
-def _fal_unknown_outcome(request_id=''):
-    detail = '无法确认 fal 任务是否完成，可能已扣费；系统不会自动重发。'
+def _fal_unknown_outcome(request_id='', *, h3_channel=None):
+    label = 'fal'
+    if h3_channel:
+        from app.services import soon_h3_fal as h3
+        label = h3.task_label(h3_channel)
+    detail = f'无法确认 {label} 任务是否完成，可能已扣费；系统不会自动重发。'
     if request_id:
         detail += f' request_id={request_id}'
     error = HTTPException(status_code=504 if request_id else 502, detail=detail)
@@ -2773,11 +2777,11 @@ def _fal_unknown_outcome(request_id=''):
 
 
 async def poll_fal_image_queue(client, provider, request_id, request_urls, headers, *,
-                               progress_callback=None, soon_h3=False, sensitive=(), before_poll=None):
+                               progress_callback=None, h3_channel=None, sensitive=(), before_poll=None):
     """Poll only the selected endpoints; a completed status does not reset the result deadline."""
     budget = asyncio.timeout(RESPONSES_POLL_MAX_SECONDS)
     last_retry_status = None
-    if soon_h3:
+    if h3_channel:
         from app.services import soon_h3_fal as h3
 
     async def query(name, stage):
@@ -2799,9 +2803,10 @@ async def poll_fal_image_queue(client, provider, request_id, request_urls, heade
                     if retry_after is not None:
                         delay = max(delay, min(30.0, retry_after))
                 elif status >= 300:
-                    if soon_h3:
-                        error = h3.h3_rejection(response, sensitive=sensitive, stage=stage, confirmed=True) if name == 'result' else None
-                        raise error or _fal_unknown_outcome(request_id)
+                    if h3_channel:
+                        error = (h3.h3_rejection(response, channel=h3_channel, sensitive=sensitive, stage=stage,
+                                                 confirmed=True) if name == 'result' else None)
+                        raise error or _fal_unknown_outcome(request_id, h3_channel=h3_channel)
                     if AGENT_IMAGE_ATTEMPT.get() and name == 'status':
                         raise response_failure(response, uncertain=True)
                     # fal 查询地址可能带签名；原始响应不能进入端点错误或生成历史。
@@ -2827,8 +2832,8 @@ async def poll_fal_image_queue(client, provider, request_id, request_urls, heade
                 if outcome == 'completed':
                     break
                 if outcome == 'failed':
-                    if soon_h3:
-                        error = HTTPException(status_code=502, detail='Soon H3 Fal 明确返回任务失败。')
+                    if h3_channel:
+                        error = HTTPException(status_code=502, detail=f'{h3.task_label(h3_channel)}明确返回任务失败。')
                         error.provider_confirmed_failure = True
                         raise error
                     logs = ' | '.join(str(item)[:200] for item in (status_payload.get('logs') or [])[:4])
@@ -2838,8 +2843,8 @@ async def poll_fal_image_queue(client, provider, request_id, request_urls, heade
                 # #235: Allow a single unknown response; only consecutive provider observations stop polling.
                 unknown_streak = unknown_streak + 1 if status in IMAGE_TASK_UNKNOWN_STATUSES else 0
                 if unknown_streak >= IMAGE_TASK_UNKNOWN_TERMINAL_AFTER:
-                    if soon_h3:
-                        raise _fal_unknown_outcome(request_id)
+                    if h3_channel:
+                        raise _fal_unknown_outcome(request_id, h3_channel=h3_channel)
                     raise HTTPException(status_code=502, detail=f'fal 任务不存在或状态未知（request_id={request_id}，连续 {unknown_streak} 次状态查询返回 {status}），请确认请求 ID 后显式重试')
                 if callable(progress_callback):
                     try:
@@ -2848,17 +2853,17 @@ async def poll_fal_image_queue(client, provider, request_id, request_urls, heade
                         pass
                 await asyncio.sleep(RESPONSES_POLL_INTERVAL)
             payload = await query('result', '结果拉取')
-            if soon_h3:
+            if h3_channel:
                 payload = h3.result_payload(payload, request_id)
                 if payload is None:
-                    raise _fal_unknown_outcome(request_id)
+                    raise _fal_unknown_outcome(request_id, h3_channel=h3_channel)
             payload.setdefault('request_id', request_id)
             return payload
     except Exception as exc:
         if not isinstance(exc, TimeoutError) or not budget.expired():
             exc.upstream_task_id = request_id
             raise
-    error = _fal_unknown_outcome(request_id)
+    error = _fal_unknown_outcome(request_id, h3_channel=h3_channel)
     error.upstream_status = last_retry_status
     raise error
 

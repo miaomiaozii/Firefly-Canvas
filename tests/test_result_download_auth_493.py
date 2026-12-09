@@ -20,6 +20,7 @@ from weakref import WeakValueDictionary
 
 import pytest
 
+from app.services import soon_h3_fal, soon_runware
 from app.services.generation_failures import (
     ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure,
     describe_failure, provider_failure, redact_failure_detail,
@@ -94,6 +95,8 @@ def auth(runtime, monkeypatch, tmp_path):
         module.__path__ = []
         modules[name] = module
         monkeypatch.setitem(sys.modules, name, module)
+    modules['app.services'].soon_h3_fal = soon_h3_fal
+    modules['app.services'].soon_runware = soon_runware
     # #493：_mutate 函数内 import 需要显式提供（不能依赖其他测试先导入真模块的顺序污染）；
     # 语义保持：阻塞写入在专属线程跑到完成，取消不得抢先。
     modules['app.core'].__dict__.update(ns)

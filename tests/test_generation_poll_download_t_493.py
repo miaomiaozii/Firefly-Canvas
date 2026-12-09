@@ -20,6 +20,7 @@ from fastapi import HTTPException
 import httpx
 import pytest
 
+from app.services import soon_h3_fal
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.generation_failures import has_image_acceptance_evidence, openai_image_submit_boundary
 from app.services.model_specs import load_specs
@@ -312,7 +313,7 @@ def test_recovery_uses_queue_model_preserves_stored_identity(ns, monkeypatch, gl
               EXPIRED='expired', extract_images=lambda raw:raw['images'],
               result_metadata=lambda candidate,raw,now: candidate)
     modules={'firefly_generation':{'is_soon_provider':ns['is_soon_provider']},
-             'app':{'__path__':[]},'app.services':{'__path__':[]},  # 假父包：防止叶子导入触发真 __init__ 的 _base 星导入（standalone 跑时必炸）
+             'app':{'__path__':[]},'app.services':{'__path__':[], 'soon_h3_fal':soon_h3_fal},  # 隔离装配，但保留真实模型路由
              'app.services.generation':{'image_task_url_for_provider':ns['image_task_url_for_provider']},
              'app.services.providers':{'load_upstream_direct':lambda: False,
                                        '_soon_url_auto_provider':ns['_soon_url_auto_provider'],

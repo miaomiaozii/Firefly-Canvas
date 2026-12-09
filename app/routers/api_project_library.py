@@ -953,11 +953,12 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
     if receipt.get('soon_runware'):
         from app.services import soon_runware
         return await soon_runware.runware_nb3_reopen(provider, task_id, headers, manual=manual)
-    soon_h3 = bool(receipt.get('soon_h3'))
-    if soon_h3:
+    h3_channel = receipt.get('channel', 'fal') if receipt.get('soon_h3') else None
+    if h3_channel:
         from app.services import soon_h3_fal as h3
         if not fal or not (fal['status'] and fal['result']):
             raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
+    sensitive = h3.sensitive_receipt_headers(headers) if h3_channel else ()
     urls = (fal['status'], fal['result']) if fal is not None else image_task_url_for_provider(provider, task_id, model=model)
     async with _image_generation._create_image_transport_client(
         provider, client_factory=httpx.AsyncClient, target_url=urls, direct=load_upstream_direct(),
@@ -969,15 +970,18 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
                 status_response.raise_for_status()
                 outcome, _ = _image_generation.image_query_outcome(status_response.json(), fal=True)
                 if outcome != 'completed':
+                    if h3_channel and outcome == 'failed':
+                        return outcome, {'error': f'{h3.task_label(h3_channel)}明确返回任务失败。'}
                     return outcome, None
                 response = await client.get(fal['result'], headers=headers, follow_redirects=False)
-                if soon_h3 and response.status_code >= 300:
-                    error = h3.h3_rejection(response, sensitive=tuple(headers.values()), stage='结果拉取', confirmed=True)
+                if h3_channel and response.status_code >= 300:
+                    error = h3.h3_rejection(response, channel=h3_channel, sensitive=sensitive,
+                                            stage='结果拉取', confirmed=True)
                     if error is not None:
                         return 'failed', {'error': error.detail, 'provider_confirmed_failure': True}
                 response.raise_for_status()
                 raw = response.json()
-                if soon_h3:
+                if h3_channel:
                     raw = h3.result_payload(raw, task_id)
                     if raw is None:
                         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
@@ -991,7 +995,7 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
         elif fal is not None:
             raw = await _image_generation.poll_fal_image_queue(
                 client, provider, task_id, fal, headers,
-                **({'soon_h3': True, 'sensitive': tuple(headers.values()), 'before_poll': before_poll} if soon_h3 else {}))
+                h3_channel=h3_channel, sensitive=sensitive, before_poll=before_poll if h3_channel else None)
         else:
             raw = await wait_for_image_task(client, task_id, provider, model=model, headers=headers)
     return extract_image(raw), raw
@@ -1757,8 +1761,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         retrieval_only = not hooks and bool(unresolved) and all(map(_image_slot_retrievable, unresolved.values()))
         unknown = (not hooks or agent_poll) and not retrieval_only and (
             bool(unresolved) or getattr(cause, 'submission_unknown', False))
-        unknown_detail = (h3.CHANNEL_MISMATCH if any(slot.get('channel_mismatch') for slot in unresolved.values())
-                          else _IMAGE_UNKNOWN)
+        unknown_detail = _IMAGE_UNKNOWN
+        if h3_route:
+            unknown_detail = (h3.CHANNEL_MISMATCH if any(slot.get('channel_mismatch') for slot in unresolved.values())
+                              else f'{h3.task_label(h3.model_channel(route.model))}：{_IMAGE_UNKNOWN}')
         # Keep the sanitized sibling summary; the separate uncertainty flag carries the charge warning.
         if (unknown or retrieval_only) and not (browser_batch and written_slots and exc is browser_batch_failure):
             detail = _IMAGE_RETRIEVAL if retrieval_only else unknown_detail

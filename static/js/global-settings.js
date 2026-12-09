@@ -1140,12 +1140,25 @@
     if(total < 60) return `${total < 10 ? total.toFixed(1) : Math.round(total)}s`;
     return `${Math.floor(total / 60)}m${Math.round(total % 60)}s`;
   };
-  const formatConsoleCost = task => task.cost_usd == null ? '—' : `$${Number(task.cost_usd).toFixed(4)}`;
-  function formatConsoleH3Usage(task){
-    if(task.kind !== 'image' || !['fal', 'media'].includes(task.h3_channel)) return null;
+  const formatConsoleCost = (usd, symbol = '$') => usd == null ? '—' : `${symbol}${Number(usd).toFixed(4)}`;
+  const formatConsoleH3Cost = usd => formatConsoleCost(usd, localText('US$', '$'));
+  const consoleH3ChannelText = channel => `${channel} ${localText('渠道', 'channel')}`;
+  function consoleModelText(task, channel){
+    const model = task.model;
+    if(task.kind !== 'image' || !model) return model;
+    const wireModel = 'MiniMax-h3-image';
+    const key = model.trim().toLowerCase();
+    const wireKey = wireModel.toLowerCase();
+    // A queued media alias identifies the route before usage metadata arrives; a bare H3 ID could be native.
+    const modelChannel = key === `${wireKey}:media` ? 'media' : key === wireKey ? channel : '';
+    if(!modelChannel) return model;
+    const name = modelChannel === 'media' ? wireModel : model;
+    const label = consoleH3ChannelText(modelChannel);
+    return localText(`${name}（${label}）`, `${name} (${label})`);
+  }
+  function formatConsoleH3Usage(task, channel){
     const locale = localText('zh-CN', 'en-US');
-    const channel = task.h3_channel === 'fal' ? 'Fal' : 'Media';
-    const channelText = `${localText('H3 渠道', 'H3 channel')}: ${channel}`;
+    const channelText = consoleH3ChannelText(channel);
     const estimate = task.h3_usage_estimate;
     const known = estimate?.known_candidates;
     const total = estimate?.total_candidates;
@@ -1158,8 +1171,7 @@
       && Number.isFinite(usd) && usd >= 0 && usd <= Number.MAX_SAFE_INTEGER && tokens.every(isCount);
     const partial = hasCoverage && estimate.status === 'partial' && known > 0 && known < total;
     const unknown = hasCoverage && estimate.status === 'unknown' && known === 0;
-    const amount = complete
-      ? `${usd.toLocaleString(locale, {style:'currency', currency:'USD', maximumFractionDigits:7})} USD`
+    const amount = complete ? formatConsoleH3Cost(usd)
       : partial ? localText('不完整', 'Incomplete') : localText('未知', 'Unknown');
     const estimateLabel = localText('出图费用估算（非账单）', 'Estimated image cost (not a bill)');
     const detailLabel = localText('出图费用估算（整个任务，非账单）', 'Estimated image cost (whole task; not a bill)');
@@ -1201,10 +1213,11 @@
     const title = row.querySelector('.task-console-title');
     title.textContent = `${task.project_name || task.project_id || '—'} · ${task.prompt || localText('（无提示词）', '(no prompt)')}`;
     if(task.error) title.title = task.error;
-    const usage = formatConsoleH3Usage(task);
-    const recorded = formatConsoleCost(task);
-    const cost = usage ? `${localText('已记录成本', 'Recorded cost')}: ${recorded}` : recorded;
-    row.querySelector('.task-console-meta').textContent = `${consoleKindText(task.kind)} · ${task.provider_name || task.provider || '—'}${task.model ? ` · ${task.model}` : ''} · ${formatConsoleDuration(task.duration_sec)} · ${cost}`;
+    const h3Channel = task.kind === 'image' && ['fal', 'media'].includes(task.h3_channel) ? task.h3_channel : '';
+    const usage = h3Channel ? formatConsoleH3Usage(task, h3Channel) : null;
+    const cost = usage ? `${localText('已记录成本', 'Recorded cost')}: ${formatConsoleH3Cost(task.cost_usd)}` : formatConsoleCost(task.cost_usd);
+    const model = consoleModelText(task, h3Channel);
+    row.querySelector('.task-console-meta').textContent = `${consoleKindText(task.kind)} · ${task.provider_name || task.provider || '—'}${model ? ` · ${model}` : ''} · ${formatConsoleDuration(task.duration_sec)} · ${cost}`;
     if(usage){
       const details = document.createElement('details');
       details.className = 'task-console-h3';

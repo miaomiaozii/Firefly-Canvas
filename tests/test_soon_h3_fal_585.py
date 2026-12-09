@@ -69,6 +69,7 @@ def h3_fal_585(soon_edits_590, request):
     h.result_422 = False
     h.result_usage = None
     h.status_first_http_error = False
+    h.status_failed = False
     h.hold_first_status = False
     h.first_status_seen = Event()
     h.release_first_status = Event()
@@ -107,6 +108,8 @@ def h3_fal_585(soon_edits_590, request):
             assert request.headers.get('x-studio-request-model') == ('MiniMax-h3-image' if h.h3_channel == 'media' else None)
         if request.method == 'GET' and url == h.h3_status:
             h.poll_count += 1
+            if h.status_failed and (h.poll_count > 1 or not h.status_first_http_error):
+                return httpx.Response(200, json={'status': 'FAILED', 'request_id': _REQUEST_ID})
             if h.poll_count == 1:
                 with h.reopen() as reader:
                     h.first_poll_pending = [(node['id'], item) for node in reader.canvas(h.pid)['nodes']
@@ -442,6 +445,35 @@ def test_683_h3_restart_preserves_channel_and_reads_legacy_fal(h3_fal_585, legac
     assert history['h3_usage_estimate']['estimated_cost_usd'] == pytest.approx(_ESTIMATED_USD)
 
 
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
+@pytest.mark.parametrize('boundary', ['submit', 'no_ack', 'status', 'result', 'manual_status', 'manual_result'])
+def test_683_failure_messages_label_the_selected_channel(h3_fal_585, boundary):
+    h = h3_fal_585
+    if boundary in ('submit', 'no_ack'):
+        h.transport_failure = 'explicit' if boundary == 'submit' else 'ambiguous'
+    h.status_failed = boundary in ('status', 'manual_status')
+    h.status_first_http_error = boundary.startswith('manual_')
+    h.result_422 = boundary in ('result', 'manual_result')
+
+    assert _submit_browser(h, model=h.h3_model).status_code == 202
+    task = h.wait_browser()
+    assert task['status'] == 'failed'
+    messages = [task['error']]
+    if boundary.startswith('manual_'):
+        response = h.client.get(f'/api/project-library/{h.pid}/image-generation-tasks/{h.task_id}?recover=1')
+        assert response.status_code == 200, response.text
+        recovered = response.json()
+        assert recovered['recover']['status'] == 'failed'
+        messages.append(recovered['recover']['error'])
+    assert len(h.posts) == 1
+    with h.reopen() as reader:
+        messages.append(h.history_entry(reader)['error'])
+    for message in messages:
+        assert f'{h.h3_channel} 渠道' in message, message
+        if h.h3_channel == 'media':
+            assert 'fal' not in message.casefold(), message
+
+
 def test_585_soon_h3_completed_then_422_preserves_safe_detail_and_never_reposts(h3_fal_585):
     h = h3_fal_585
     h.result_422 = True
@@ -560,6 +592,7 @@ def test_585_soon_h3_explicit_cancel_puts_only_a_bound_receipt_once(h3_fal_585, 
     assert _KEY not in json.dumps(history)
 
 
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
 @pytest.mark.parametrize('cancel_status', [204, 307, 503, 'transport-error', 'unbound'])
 def test_684_agent_h3_cancel_copy_depends_on_bound_put_outcome(h3_fal_585, cancel_status):
     h = h3_fal_585
@@ -567,7 +600,7 @@ def test_684_agent_h3_cancel_copy_depends_on_bound_put_outcome(h3_fal_585, cance
     h.hold_first_status = True
     h.cancel_status = cancel_status
     if cancel_status == 'unbound':
-        h.fal_reply['cancel_url'] = str(_CANCEL.copy_with(host='receipt-585.invalid'))
+        h.fal_reply['cancel_url'] = str(h.h3_cancel.copy_with(host='receipt-585.invalid'))
     batch = start_batch(h, ('result',), max_retries=3)
     try:
         assert h.first_status_seen.wait(4), h.calls
@@ -584,7 +617,7 @@ def test_684_agent_h3_cancel_copy_depends_on_bound_put_outcome(h3_fal_585, cance
     row, = final['items']
     assert row['attempts'] == final['spent'] == 1
     bound = cancel_status != 'unbound'
-    assert h.calls == [('POST', h.posts[0].url), ('GET', _STATUS), *([('PUT', _CANCEL)] if bound else [])]
+    assert h.calls == [('POST', h.posts[0].url), ('GET', h.h3_status), *([('PUT', h.h3_cancel)] if bound else [])]
     if bound:
         assert h.cancel_terminal_history['status'] == 'cancelled'
     expected = '任务已取消' if cancel_status == 204 else '任务已取消；仅停止本地取回，服务商可能仍会完成任务并扣费。'

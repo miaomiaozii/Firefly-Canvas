@@ -4406,6 +4406,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 history = [item for item in history if str(item.get("id") or "") not in replace_ids]
             soon_h3_usage.replace_history_usage(clean_history, usage)
             history.append(clean_history)
+            # 取回的输出也必须有稳定身份，才能在历史抽屉独立删除。
             self._ensure_output_occurrence_ids(canvas, history)
             self._persist_settlement_history(project_id, history[-5000:])
             soon_h3_usage.replace_history_usage(history_record, usage)
