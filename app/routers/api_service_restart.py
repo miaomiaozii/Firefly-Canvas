@@ -164,6 +164,15 @@ async def _acquire_shutdown_library_lock(lock, deadline):
     raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
 
 
+async def _save_shutdown_projects(store, deadline):
+    try:
+        # A blocked native write may outlive the deadline; this worker cannot signal the launcher.
+        return await asyncio.wait_for(asyncio.to_thread(store.save_before_shutdown, deadline),
+                                      timeout=max(0.0, deadline - time.monotonic()))
+    except TimeoutError:
+        raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'}) from None
+
+
 async def _request_service_stop(request, *, action, launch, discard_token, check_work):
     state = request.app.state
     if state.service_restart_pending:
@@ -193,13 +202,9 @@ async def _request_service_stop(request, *, action, launch, discard_token, check
             lock.release()
         if store is None:
             raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
-        try:
-            # A blocked native write may outlive the deadline; this worker cannot signal the launcher.
-            dirty = await asyncio.wait_for(asyncio.to_thread(store.save_before_shutdown, deadline),
-                                           timeout=max(0.0, deadline - time.monotonic()))
-        except TimeoutError:
-            raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'}) from None
+        dirty = await _save_shutdown_projects(store, deadline)
         _require_loss_consent(state, store, action, dirty, consent)
+        rechecked = False
         while True:
             await _acquire_shutdown_library_lock(lock, deadline)
             try:
@@ -218,12 +223,19 @@ async def _request_service_stop(request, *, action, launch, discard_token, check
                             logger.exception('Could not request service %s', action)
                             raise HTTPException(503, {'code': 'RESTART_UNAVAILABLE'}) from None
                         break
-                    _require_loss_consent(state, store, action, current, None)
-                    # A concurrent flush made the decision lossless; never reuse stale consent.
-                    dirty = {}
             finally:
                 lock.release()
-            await _wait_for_service_save_progress(deadline)
+            if reservation is None:
+                await _wait_for_service_save_progress(deadline)
+            elif not current:
+                dirty = {}
+            elif rechecked:
+                raise HTTPException(503, {'code': 'SHUTDOWN_CHECK_BUSY'})
+            else:
+                # A newer revision that arrived after the disk check is not proof of a failed save.
+                rechecked = True
+                dirty = await _save_shutdown_projects(store, deadline)
+                _require_loss_consent(state, store, action, dirty, consent)
     finally:
         state.service_save_check_active = False
     logger.info('Local service %s requested; acknowledged unsaved projects=%d', action, len(dirty))

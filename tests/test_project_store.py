@@ -2926,8 +2926,7 @@ class BackgroundSnapshotLifecycleTests(unittest.TestCase):
             return replace(source, target)
 
         self.store.snapshot_delay = 0.02
-        # The red path used to terminate a Timer with an uncaught exception.
-        with patch("firefly_projects.os.replace", side_effect=deny_backup), patch.object(threading, "excepthook"):
+        with patch("firefly_projects.os.replace", side_effect=deny_backup), patch.object(threading, "excepthook") as uncaught:
             accepted = self.mutate("kept", 9)["revision"]
             self.assertTrue(ready.wait(2.0), "no attempt to rotate the locked backup")
             self.assertFalse(self.store.save_status(self.project_id)["saved"])
@@ -2937,6 +2936,7 @@ class BackgroundSnapshotLifecycleTests(unittest.TestCase):
             self.assertEqual(self.store.save_status(self.project_id)["saved_revision"], accepted)
             cold = json.loads(primary.read_text(encoding="utf-8"))
             self.assertEqual([item["id"] for item in cold["nodes"]], ["starter", "kept"])
+            uncaught.assert_not_called()
 
     def test_retired_callback_cannot_persist_or_cancel_its_successor(self):
         persisted = []
@@ -3094,6 +3094,29 @@ class BackgroundSnapshotLifecycleTests(unittest.TestCase):
         self.store.close()
         cold = json.loads(primary.read_text(encoding="utf-8"))
         self.assertEqual((cold["revision"], cold["nodes"][0]["id"]), (accepted, "kept-at-close"))
+
+    def test_close_names_a_failed_revision_newer_than_the_shutdown_reservation(self):
+        self.store.snapshot_delay = 0
+        project_id = self.store.create_project("预约后生成")['id']
+        self.store.apply_mutations(project_id, [
+            {"op": "upsert_node", "node": {"id": "result", "type": "smart-image"}},
+        ], base_revision=0)
+        started = self.store.begin_image_generation(project_id, "result", {"taskId": "late-task", "count": 1}, base_revision=1)
+        expected = {project_id: started["revision"]}
+        self.assertEqual(self.store.reserve_shutdown(expected), (True, expected))
+        result = self.store.fail_image_generation(project_id, "result", "late-task",
+                                                  {"id": "late-receipt", "status": "failed"})
+        revision = result["revision"]
+        self.assertGreater(revision, started["revision"])
+        original = OSError(errno.ENOSPC, "private shutdown write error")
+        with patch.object(self.store, "flush", side_effect=original), self.assertLogs("firefly_projects", level="ERROR") as logs:
+            with self.assertRaises(OSError) as caught:
+                self.store.close()
+        self.assertIs(caught.exception, original)
+        for diagnostic in ("\n".join(caught.exception.__notes__), "\n".join(logs.output)):
+            self.assertIn("预约后生成", diagnostic)
+            self.assertIn(str(revision), diagnostic)
+            self.assertIn(project_id, diagnostic)
 
     def test_wait_for_snapshot_shares_one_deadline_across_retired_and_current_workers(self):
         timeouts = []

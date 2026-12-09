@@ -862,7 +862,7 @@
         {
           "module": "tests/test_agent_ops_review_integrity_393.py",
           "ordinal": 1,
-          "ast_sha256": "793a75a5019daeace6c39a5c6780b349891f9b85ebeace6e5c6d8d18368ecf26"
+          "ast_sha256": "0f27fbf01edbe9a740ce58234b6304e67fcc3c9b7c861c098a0b1c39926ad5c0"
         },
         {
           "module": "tests/test_agent_ops_transform_393.py",
@@ -1736,7 +1736,7 @@
         {
           "module": "tests/canvas_boundaries_browser.py",
           "ordinal": 1,
-          "ast_sha256": "5511e079fd8262d11c1c2a5c10cce4ebf9bea05384020bab4f0b547f293165e6"
+          "ast_sha256": "ffbb0b5761a773385773dfb7b38468e0ba8bcf4e4d05a9310259f0c4297f629a"
         },
         {
           "module": "tests/canvas_experience_browser.py",
@@ -1771,7 +1771,7 @@
         {
           "module": "tests/conversation_browser.py",
           "ordinal": 1,
-          "ast_sha256": "38bccaf13bb7a10e3966d2eff0dc46eba459c38f01e69ca7911106b0d516cf55"
+          "ast_sha256": "4818231b6d7bfd5dcb7036076fb8ef25e559c3e3d7912d35524e7bd40d8a4b5c"
         },
         {
           "module": "tests/conversation_ui_browser.py",
@@ -1811,7 +1811,7 @@
         {
           "module": "tests/excel_import_browser.py",
           "ordinal": 1,
-          "ast_sha256": "5b5ca6d4cba7266f1934d69e043c6c5b0005bd77ffac6f5d3715f88562cdf1cc"
+          "ast_sha256": "3f7ff2a06bb7db0259d3f9c2cadd1ea082698a0047b6d1e1e46309e7a9151e24"
         },
         {
           "module": "tests/generation_browser.py",
@@ -1896,7 +1896,7 @@
         {
           "module": "tests/node_flow_browser.py",
           "ordinal": 1,
-          "ast_sha256": "4a08d7dfe191dfa87c8a0238313958d07a788a8be23f92c8ce28ce3af9d85e34"
+          "ast_sha256": "6bae6e5e3d1c6a9434f42b6a66ea16aff17b444e345483fd47c26c35d70659cf"
         },
         {
           "module": "tests/node_replace_browser.py",
@@ -1971,7 +1971,7 @@
         {
           "module": "tests/video_failure_browser.py",
           "ordinal": 1,
-          "ast_sha256": "49e9e41b0d500034428cdab3cd910e024231b3f2796309d90eb55d5557ba3706"
+          "ast_sha256": "db6358fc2b13dd517c7eef9223e5b5b0fb343a7b05defa705beaa1a8327b15e8"
         },
         {
           "module": "tests/ws_stats_reconnect_browser.py",

@@ -214,10 +214,14 @@ def test_shutdown_reconfirms_if_a_new_revision_lands_after_the_disk_check(privat
         start = client.post(endpoint, headers=headers, json={'action': 'exit'})
         token = start.json()['detail']['discard_token']
         disk_check = store.save_before_shutdown
+        inserted = False
 
         def edit_after_check(deadline):
+            nonlocal inserted
             observed = disk_check(deadline)
-            edit(1, 'just-after-check')
+            if not inserted:
+                inserted = True
+                edit(1, 'just-after-check')
             return observed
 
         with monkeypatch.context() as race:
@@ -245,6 +249,46 @@ def test_shutdown_reconfirms_if_a_new_revision_lands_after_the_disk_check(privat
         assert json.loads(primary.read_bytes())['revision'] == 0
         assert store.save_status(project_id)['saved'] is False
         assert [node['id'] for node in store.open_project(project_id)['canvas']['nodes']] == ['first', 'just-after-check']
+
+
+@pytest.mark.parametrize('arrivals', [1, 2])
+def test_shutdown_rechecks_a_late_revision_on_a_healthy_disk(private_shutdown_650, monkeypatch, arrivals):
+    store, callbacks, client = private_shutdown_650
+    project_id = store.create_project('private healthy race')['id']
+    primary = store.root / project_id / 'canvas.json'
+    disk_check = store.save_before_shutdown
+    deadlines = []
+    # The reservation, not the background timer, must account for this late write.
+    monkeypatch.setattr(store, 'snapshot_delay', 0)
+
+    def edit_after_disk_check(deadline):
+        deadlines.append(deadline)
+        observed = disk_check(deadline)
+        if (check := len(deadlines)) <= arrivals:
+            accepted = store.apply_mutations(project_id, [
+                {'op': 'upsert_node', 'node': {'id': 'late-healthy', 'x': check}},
+            ], base_revision=check - 1)
+            assert accepted['revision'] == check
+            assert json.loads(primary.read_bytes())['revision'] == check - 1
+        return observed
+
+    monkeypatch.setattr(store, 'save_before_shutdown', edit_after_disk_check)
+
+    def observe_handoff():
+        cold = json.loads(primary.read_bytes())
+        assert cold['revision'] == 1 and cold['nodes'][0]['id'] == 'late-healthy'
+
+    callbacks['exit'].side_effect = observe_handoff
+    response = client.post(RESTART + '/desktop', json={'action': 'exit'},
+                           headers={**ORIGIN, 'X-Firefly-Desktop-Control': 'private-650-owner'})
+    assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
+    if arrivals == 1:
+        assert response.status_code == 202, response.text
+        callbacks['exit'].assert_called_once_with()
+    else:
+        assert response.status_code == 503 and response.json() == {'detail': {'code': 'SHUTDOWN_CHECK_BUSY'}}
+        callbacks['exit'].assert_not_called()
+        assert store.save_status(project_id)['save_state'] == 'saving'
 
 
 def test_shutdown_check_timeout_never_accepts_an_edit_or_triggers_a_late_stop(private_shutdown_650, monkeypatch):

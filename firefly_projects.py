@@ -5484,6 +5484,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         current = self._unsaved_revisions().get(project_id)
                         approved = (self._shutdown_revisions or {}).get(project_id)
                         if approved is None or current != approved:
+                            canvas = self._canvases.get(project_id, {})
+                            title = canvas.get("title") or "未命名项目"
+                            revision = current if current is not None else canvas.get("revision", 0)
+                            details = f"项目 {title!r} (id={project_id}) 的修订 {revision} 未能在关闭时保存"
+                            # Preserve the original I/O error while giving the close traceback a project identity.
+                            exc.add_note(details)
+                            logger.error("%s: %s", details, exc)
                             first_error = first_error or exc
             finally:
                 for timer in self._timers.values():
