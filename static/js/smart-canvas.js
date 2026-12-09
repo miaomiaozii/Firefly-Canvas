@@ -3557,18 +3557,16 @@ function syncImageParamRows(){
     if(!rows?.clientWidth) return;
     const controls = [...rows.querySelectorAll('.image-param-group > .smart-control')];
     const minima = controls.map(control => {
-        const style = getComputedStyle(control);
-        return parseFloat(style.minWidth) || control.offsetWidth;
+        const width = parseFloat(getComputedStyle(control).width) || control.offsetWidth;
+        if(!control.classList.contains('model-control')) return width;
+        const label = control.querySelector('.smart-pill > span');
+        const hiddenWidth = label ? Math.max(0, label.scrollWidth - label.clientWidth) : 0;
+        // #685: 68px leaves room for the icon, a few glyphs and an ellipsis, without widening short names.
+        return Math.min(68, width + hiddenWidth);
     });
     const gap = parseFloat(getComputedStyle(rows).columnGap) || 0;
     const minimum = minima.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, minima.length - 1);
-    const compact = minimum > rows.clientWidth;
-    rows.classList.toggle('image-param-two-lines', compact);
-    // #685: The hit-target minima can fit even when the added format pill leaves no room for labels.
-    if(!compact && rows.querySelector('.output-format-control') && controls.some(control => {
-        const label = control.querySelector('.smart-pill > span');
-        return label && label.scrollWidth > label.clientWidth;
-    })) rows.classList.add('image-param-two-lines');
+    rows.classList.toggle('image-param-two-lines', minimum > rows.clientWidth);
     if(!imageParamResizeObserver && typeof ResizeObserver !== 'undefined'){
         imageParamResizeObserver = new ResizeObserver(() => {
             if(composer?.classList.contains('image-params-composer')) syncImageParamRows();

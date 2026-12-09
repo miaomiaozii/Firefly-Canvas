@@ -2888,13 +2888,13 @@ body.prompt-flow-active #world > :not(#composer) { visibility:hidden; pointer-ev
 .smart-settings-panel,
 .image-edit-panel { border-radius:14px; border-color:var(--line); box-shadow:var(--shadow-overlay); }
 
-/* #505: collapse text, not the controls or their popovers. Only the control minima can trigger a second row. */
+/* #505/#685: only the model label yields space before the existing two-row fallback. */
 .composer.image-params-composer .dynamic-params { width:100%; flex-flow:column nowrap; align-items:stretch; }
 .image-param-controls { display:flex; align-items:center; gap:6px; }
 .image-param-group { display:contents; }
-.composer.image-params-composer .image-param-group > .smart-control { flex:0 100 auto; min-width:44px; }
+.composer.image-params-composer .image-param-group > .smart-control { flex:0 0 auto; min-width:44px; }
 .composer.image-params-composer .image-param-group > .model-control { flex-shrink:1; }
-.composer.image-params-composer .image-param-group > :is(.count-control,.size-picker-control) { flex-shrink:0; min-width:max-content; }
+.composer.image-params-composer .image-param-group > :is(.count-control,.size-picker-control) { min-width:max-content; }
 .composer.image-params-composer .image-param-group > .smart-control > .smart-pill { max-width:100%; min-width:100%; overflow:visible; }
 .composer.image-params-composer .image-param-group > .smart-control > .smart-pill > svg { flex:none; }
 .composer.image-params-composer .image-param-group > :not(.size-picker-control) > .smart-pill > span { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }

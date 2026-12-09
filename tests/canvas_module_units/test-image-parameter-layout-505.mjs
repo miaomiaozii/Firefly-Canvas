@@ -10,64 +10,58 @@ function imageLayoutContext(values = {}) {
     return ctx;
 }
 
-test('line count depends on control minima and the container, not model text width', () => {
+function rowFixture({modelWidth, labelWidth, labelScrollWidth, width, format=false}){
     const compact = [];
-    const model = {minWidth:'44px', offsetWidth:55};
+    const control = (width, key, label) => ({
+        width:`${width}px`, minWidth:key === 'model-control' ? '44px' : 'max-content', offsetWidth:width,
+        classList:{contains:className => className === key}, querySelector:() => label,
+    });
+    const model = control(modelWidth, 'model-control', {clientWidth:labelWidth, scrollWidth:labelScrollWidth});
+    const formatControl = format ? control(54, 'output-format-control', {clientWidth:26, scrollWidth:26}) : null;
+    const controls = [control(65, 'provider-control'), model, control(121, 'size-picker-control'), control(105, 'angle-preset-control')];
+    if(formatControl) controls.push(formatControl);
     const rows = {
-        clientWidth:279,
-        columnGap:'6px',
-        classList:{toggle(name, force){assert.equal(name, 'image-param-two-lines'); compact.push(force);}},
-        querySelector(){return null;},
-        querySelectorAll(){return [model, {minWidth:'44px'}, {minWidth:'max-content', offsetWidth:52},
-            {minWidth:'max-content', offsetWidth:121}];},
+        clientWidth:width, columnGap:'6px',
+        classList:{
+            toggle(name, force){assert.equal(name, 'image-param-two-lines'); compact.push(force);},
+            add(){compact[compact.length-1] = true;},
+        },
+        querySelector(selector){return selector === '.output-format-control' ? formatControl : null;},
+        querySelectorAll(){return controls;},
     };
     let onResize;
     const dynamicParams = {querySelector:() => rows};
-    const ctx = imageLayoutContext({dynamicParams, composer:{classList:{contains:() => true}},
-        getComputedStyle:entry => entry,
+    const ctx = imageLayoutContext({dynamicParams, composer:{classList:{contains:() => true}}, getComputedStyle:entry => entry,
         ResizeObserver:class {constructor(callback){onResize = callback;} observe(target){assert.equal(target, dynamicParams);}},
     });
-    ctx.syncImageParamRows();
-    model.offsetWidth = 900;
-    ctx.syncImageParamRows();
-    rows.clientWidth--;
-    onResize();
-    model.offsetWidth = 50;
-    ctx.syncImageParamRows();
-    assert.deepEqual(compact, [false, false, true, true]);
+    return {compact, rows, model, sync:() => ctx.syncImageParamRows(), resize:() => onResize()};
+}
+
+test('only model text may shrink in a single row; below its floor the same rule wraps with or without format', () => {
+    for(const format of [false,true]){
+        const {compact, rows, model, sync, resize} = rowFixture({
+            modelWidth:90, labelWidth:60, labelScrollWidth:202, width:399 + (format ? 60 : 0), format,
+        });
+        sync();
+        rows.clientWidth -= 22;
+        resize();
+        rows.clientWidth--;
+        resize();
+        // Measuring from the two-row layout must not prevent returning to one row.
+        model.width = '232px';
+        model.querySelector = () => ({clientWidth:202, scrollWidth:202});
+        rows.clientWidth++;
+        resize();
+        assert.deepEqual(compact, [false, false, true, false]);
+    }
 });
 
-test('a format-enabled row wraps if a pill label is clipped, but otherwise keeps the usual layout', () => {
-    let hasFormat = true;
-    let oneLineAngleWidth = 0;
-    let twoLines = false;
-    const angle = {
-        minWidth:'44px',
-        querySelector:() => ({clientWidth:twoLines ? 60 : oneLineAngleWidth, scrollWidth:60}),
-    };
-    const format = {minWidth:'44px', querySelector:() => ({clientWidth:26, scrollWidth:26})};
-    const rows = {
-        clientWidth:280, columnGap:'6px',
-        classList:{
-            toggle(name, force){assert.equal(name, 'image-param-two-lines'); twoLines = force;},
-            add(name){assert.equal(name, 'image-param-two-lines'); twoLines = true;},
-        },
-        querySelector:() => hasFormat ? format : null,
-        querySelectorAll:() => hasFormat ? [angle, format] : [angle],
-    };
-    const ctx = imageLayoutContext({dynamicParams:{querySelector:() => rows}, getComputedStyle:entry => entry});
-    ctx.syncImageParamRows();
-    assert.equal(twoLines, true, 'the format-enabled bottom bar must not hide the entire angle label');
-    oneLineAngleWidth = 25;
-    ctx.syncImageParamRows();
-    assert.equal(twoLines, true, 'truncation should still wrap when the controls themselves fit');
-    oneLineAngleWidth = 60;
-    ctx.syncImageParamRows();
-    assert.equal(twoLines, false, 'a readable format-enabled row keeps a single line');
-    hasFormat = false;
-    oneLineAngleWidth = 0;
-    ctx.syncImageParamRows();
-    assert.equal(twoLines, false, 'the legacy compact rule stays unchanged when no format pill renders');
+test('the model floor does not make a naturally shorter model control wider', () => {
+    const {compact, rows, sync, resize} = rowFixture({modelWidth:50, labelWidth:20, labelScrollWidth:20, width:359});
+    sync();
+    rows.clientWidth--;
+    resize();
+    assert.deepEqual(compact, [false, true]);
 });
 
 test('pill title and keyboard-accessible name both preserve the selected label', () => {
