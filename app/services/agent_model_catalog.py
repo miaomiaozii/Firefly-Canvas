@@ -9,13 +9,12 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 
 from app import core
-from app.services import generation, providers
+from app.services import generation, providers, soon_h3_fal as h3
 from app.services.agent_errors import agent_error
 from app.services.agent_image_settings import allowed_aspect_ratios
 from firefly_generation import (
     ImageGenerationRequest,
     ModelRoutingError,
-    checked_image_model,
     checked_image_models,
     soon_gemini_native_model,
 )
@@ -52,7 +51,9 @@ def _agent_model_catalog_http_images(provider, *, allow_edits: bool) -> bool:
 
 
 def _agent_model_catalog_dispatch(main, provider, model: str, caps: dict, account_key: str, private: set[str]) -> bool:
-    # Mirror the ordering of _generate_ai_image_impl, but only inspect local prerequisites.
+    # The H3 queue adapter precedes the legacy adapters and requires a local account key.
+    if h3.matches(provider, model):
+        return bool(account_key) and not (core.is_codex_provider(provider) or core.is_gemini_cli_provider(provider))
     provider = providers._soon_url_auto_provider(provider, model)
     provider_id = provider['id']
     if provider_id == 'modelscope':
@@ -106,9 +107,12 @@ def _agent_model_catalog_route_candidate(provider, model: str, caps: dict) -> bo
     # Membership is not a dry run of a particular prompt, size or reference collection.
     size = next((option for option in caps.get('sizes', ()) if option != '*'), '')
     request = ImageGenerationRequest(prompt='', size=size, width=None, height=None, aspect_ratio=None, resolution=None)
-    pinned = {**provider, 'image_models': [model], 'image_model_capabilities': {model: caps}}
+    # Media is rebuilt from the checked Fal entry; isolating it would remove its source.
+    directory = provider if model == h3.MEDIA_MODEL else {
+        **provider, 'image_models': [model], 'image_model_capabilities': {model: caps},
+    }
     try:
-        core.route_configured_image_generation(request, [pinned], provider_id=provider['id'], model=model)
+        core.route_configured_image_generation(request, [directory], provider_id=provider['id'], model=model)
     except ModelRoutingError:
         return False
     return True
@@ -151,11 +155,11 @@ def _agent_model_catalog_eligible_pairs(configured=None):
         seen.add(provider_id)
         if not provider.get('enabled', True):
             continue
-        models = checked_image_models(provider)
+        # Discovery alone must not admit a model or variant on the canvas.
+        checked = core.effective_image_provider({key: value for key, value in provider.items() if key != 'available_models'})
+        models = checked_image_models(checked)
         if not models:
             continue
-        # The canvas does not admit models or variants merely present in the discovery list.
-        checked = {key: value for key, value in provider.items() if key != 'available_models'}
         capabilities = core.normalize_configured_image_capabilities(checked.get('image_model_capabilities'), models, checked)
         for model in models:
             caps = capabilities[model]
@@ -220,8 +224,11 @@ def list_agent_image_models(*, configured=None) -> list[dict]:
     """List locally eligible checked pairs without probing upstream health or accounts."""
     rows = []
     for provider, model, caps in _agent_model_catalog_eligible_pairs(configured):
-        rows.append({'provider_id': provider['id'], 'provider_name': provider['name'],
-                     'model': model, **_agent_model_catalog_public_capabilities(provider, model, caps)})
+        row = {'provider_id': provider['id'], 'provider_name': provider['name'],
+               'model': model, **_agent_model_catalog_public_capabilities(provider, model, caps)}
+        if display_name := core.h3_image_model_display_names(provider).get(model):
+            row.update(display_name=display_name, max_reference_images=caps['max_reference_images'])
+        rows.append(row)
     return rows
 
 
@@ -238,7 +245,7 @@ def _agent_model_catalog_near_matches(pairs, provider_id: str, model: str) -> li
     for provider, canonical, _ in pairs:
         candidate_provider = provider['id']
         alias = (provider.get('model_names') or {}).get(canonical, '')
-        exact = checked_image_model(provider, model) == canonical
+        exact = core.checked_effective_image_model(provider, model) == canonical
         similarity = max(SequenceMatcher(None, model.casefold(), name.casefold()).ratio() for name in (canonical, alias))
         if exact or similarity >= 0.5 or candidate_provider == provider_id:
             candidates.append((not exact, -similarity, candidate_provider != provider_id, candidate_provider, canonical))
@@ -257,7 +264,7 @@ def validate_agent_image_model_selection(patch: dict, *, saved: dict | None = No
         return
     pairs = []
     for provider, canonical, caps in _agent_model_catalog_eligible_pairs():
-        if (not provider_id or provider['id'] == provider_id) and checked_image_model(provider, model) == canonical:
+        if (not provider_id or provider['id'] == provider_id) and core.checked_effective_image_model(provider, model) == canonical:
             return
         pairs.append((provider, canonical, caps))
     raise agent_error(400, 'INVALID_ARGUMENT', '所选模型没有匹配的可用生图路由。',

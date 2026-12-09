@@ -24,6 +24,7 @@ from tests.test_soon_async_edits_590 import (
 
 
 _H3 = 'MiniMax-H3-Image'
+_H3_MEDIA = 'MiniMax-h3-image:media'
 _ORIGIN = 'https://api.soonstudio.ai'
 _QUEUE = f'{_ORIGIN}/fal/minimax/h3-image'
 _REQUEST_ID = 'offline-fal-585'
@@ -37,24 +38,36 @@ _LOOKALIKE = 'https://api.soonstudio.ai.lookalike.invalid'
 _MINIMAX = 'https://api.minimax.cn'
 _422_MSG = 'Output area must be 655360 to 20000000 pixels'
 _ECHO_DATA = 'data:image/png;base64,' + base64.b64encode(b'synthetic echo to redact').decode('ascii')
+_USAGE = {'input_tokens_details': {'text_tokens': 8495, 'image_tokens': 15366},
+          'output_tokens_details': {'image_tokens': 16384}}
+_ESTIMATED_USD = 0.1048467
 
 
 @pytest.fixture
-def h3_fal_585(soon_edits_590):
+def h3_fal_585(soon_edits_590, request):
     h = soon_edits_590
+    h.h3_channel = getattr(request, 'param', 'fal')
+    h.h3_model = _H3_MEDIA if h.h3_channel == 'media' else _H3
+    h.h3_queue = _QUEUE if h.h3_channel == 'fal' else f'{_ORIGIN}/minimax/h3-image'
+    h.h3_status, h.h3_result, h.h3_cancel = (
+        httpx.URL(str(url).replace(_QUEUE, h.h3_queue)) for url in (_STATUS, _RESULT, _CANCEL))
     legacy_model = h.provider['image_model_capabilities'][_MODEL]
     h.provider.update(image_models=[_H3], image_model_capabilities={
         _H3: {'arbitrary_size': True, 'resolutions': ['1k', '2k', '4k'], 'aspect_ratios': ['1:1', '3:2', '3:1', '1:3']},
         _MODEL: legacy_model,
     })
+    if h.h3_channel == 'media':
+        h.provider['image_models'].append(_H3_MEDIA)
+        h.provider['image_model_capabilities'][_H3_MEDIA] = h.provider['image_model_capabilities'][_H3]
     h.fal_reply = {
         'status': 'IN_QUEUE', 'request_id': _REQUEST_ID,
-        'status_url': str(_STATUS.copy_with(scheme='http')),
-        'response_url': str(_RESULT.copy_with(scheme='http')),
-        'cancel_url': str(_CANCEL.copy_with(scheme='http')),
+        'status_url': str(h.h3_status.copy_with(scheme='http')),
+        'response_url': str(h.h3_result.copy_with(scheme='http')),
+        'cancel_url': str(h.h3_cancel.copy_with(scheme='http')),
         'queue_position': 0,
     }
     h.result_422 = False
+    h.result_usage = None
     h.status_first_http_error = False
     h.hold_first_status = False
     h.first_status_seen = Event()
@@ -64,23 +77,35 @@ def h3_fal_585(soon_edits_590):
     h.hold_cancel_put = False
     h.release_cancel_put = Event()
     h.cancel_status = 307
+    h.asset_rejections = 0
+    h.refresh_service_unavailable = False
     asset_receive = h.receive
 
     async def receive(request):
         url = request.url
         if url == _ASSET:
+            if h.asset_rejections:
+                h.asset_rejections -= 1
+                h.calls.append((request.method, url))
+                assert 'authorization' not in request.headers
+                return httpx.Response(403)
             return asset_receive(request)
         h.calls.append((request.method, url))
         if request.method == 'POST':
             h.posts.append(request)
-            if url not in (httpx.URL(f'{_QUEUE}/text-to-image'), httpx.URL(f'{_QUEUE}/edit')):
+            if url not in (httpx.URL(f'{h.h3_queue}/text-to-image'), httpx.URL(f'{h.h3_queue}/edit')):
                 # A valid legacy reply lets RED report the protocol mismatch rather than a stub failure.
                 return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(h.output).decode()}]})
             if h.transport_failure == 'ambiguous':
                 raise httpx.ReadTimeout('no ACK after upload', request=request)
+            if h.transport_failure == 'explicit':
+                return httpx.Response(422, json={'detail': [{'loc': ['body', 'image_size'], 'msg': _422_MSG}]})
             return httpx.Response(200, json=h.fal_reply)
-        if request.method == 'GET' and url == _STATUS:
+        if (request.method, url) in {('GET', h.h3_status), ('GET', h.h3_result), ('PUT', h.h3_cancel)}:
             assert request.headers['authorization'] == f'Bearer {_KEY}'
+            assert request.headers.get('x-studio-channel-group') == ('media' if h.h3_channel == 'media' else None)
+            assert request.headers.get('x-studio-request-model') == ('MiniMax-h3-image' if h.h3_channel == 'media' else None)
+        if request.method == 'GET' and url == h.h3_status:
             h.poll_count += 1
             if h.poll_count == 1:
                 with h.reopen() as reader:
@@ -98,16 +123,17 @@ def h3_fal_585(soon_edits_590):
                     return httpx.Response(403, json={'error': 'mock status access unavailable'})
                 return httpx.Response(200, json={'status': 'IN_PROGRESS', 'request_id': _REQUEST_ID})
             return httpx.Response(200, json={'status': 'COMPLETED', 'request_id': _REQUEST_ID})
-        if request.method == 'GET' and url == _RESULT:
-            assert request.headers['authorization'] == f'Bearer {_KEY}'
+        if request.method == 'GET' and url == h.h3_result:
+            if h.refresh_service_unavailable and h.calls.count(('GET', url)) > 1:
+                return httpx.Response(503)
             if h.result_422:
                 return httpx.Response(422, json={'detail': [{
                     'loc': ['body', 'image_size'], 'msg': f'Value error, {_422_MSG}. Got 512x512. Bearer {_KEY}',
                     'input': _ECHO_DATA,
                 }]})
-            return httpx.Response(200, json={'images': [{'url': _RESULT_URL, 'content_type': 'image/png'}]})
-        if request.method == 'PUT' and url == _CANCEL:
-            assert request.headers['authorization'] == f'Bearer {_KEY}'
+            return httpx.Response(200, json={'images': [{'url': _RESULT_URL, 'content_type': 'image/png'}],
+                                             'usage': h.result_usage})
+        if request.method == 'PUT' and url == h.h3_cancel:
             with h.reopen() as reader:
                 h.cancel_terminal_history = h.history_entry(reader)
             h.cancel_put_seen.set()
@@ -132,10 +158,10 @@ def h3_fal_585(soon_edits_590):
     return h
 
 
-def _submit_browser(h, *, refs=(), size='1024x1024', ratio='1:1', resolution='1k', output_format=''):
+def _submit_browser(h, *, refs=(), size='1024x1024', ratio='1:1', resolution='1k', output_format='', model=None):
     response = h.client.post(f'/api/project-library/{h.pid}/image-generation-tasks', json={
         'prompt': _PROMPT, 'routing_mode': 'manual', 'provider_id': _PROVIDER,
-        'model': h.provider['image_models'][0], 'size': size, 'aspect_ratio': ratio, 'resolution': resolution,
+        'model': model or h.provider['image_models'][0], 'size': size, 'aspect_ratio': ratio, 'resolution': resolution,
         'output_format': output_format, 'reference_asset_ids': list(refs), 'result_node_id': 'result',
         'base_revision': h.revision, 'n': 1,
     })
@@ -146,7 +172,7 @@ def _submit_browser(h, *, refs=(), size='1024x1024', ratio='1:1', resolution='1k
 
 def _assert_h3_post(h, route):
     post, = h.posts
-    assert post.url == httpx.URL(f'{_QUEUE}/{route}'), 'Soon H3 must use the Fal queue instead of OpenAI Images'
+    assert post.url == httpx.URL(f'{h.h3_queue}/{route}'), 'Soon H3 must use its selected queue instead of OpenAI Images'
     assert post.headers['authorization'] == f'Bearer {_KEY}'
     assert post.headers['content-type'] == 'application/json'
     assert int(post.headers['content-length']) == len(post.content)
@@ -164,7 +190,7 @@ def _assert_receipt(h, *, agent=False):
     assert set(receipt['slots']) == {'0'}
     slot = receipt['slots']['0']
     assert slot['task_id'] == _REQUEST_ID
-    assert slot['model'] == _H3
+    assert slot['model'] == h.h3_model
     assert slot['fal'] is True
     if agent:
         assert receipt['agent_owner']['source_node_id'] == 'result'
@@ -175,7 +201,7 @@ def _assert_receipt(h, *, agent=False):
 
 def _assert_polled(h, *, archived):
     tail = [('GET', _ASSET)] if archived else []
-    assert h.calls == [('POST', h.posts[0].url), ('GET', _STATUS), ('GET', _STATUS), ('GET', _RESULT), *tail]
+    assert h.calls == [('POST', h.posts[0].url), ('GET', h.h3_status), ('GET', h.h3_status), ('GET', h.h3_result), *tail]
 
 
 def _assert_safe_422(*entries):
@@ -199,7 +225,88 @@ def _references(h, count):
 
 def _set_agent_h3(h):
     node = h.store.find_canvas_node(h.pid, 'result')
-    patch_node(h, 'result', runSettings={**node['runSettings'], 'model': _H3})
+    patch_node(h, 'result', runSettings={**node['runSettings'], 'model': h.h3_model})
+
+
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
+@pytest.mark.parametrize('endpoint', ['text-to-image', 'edit'])
+def test_683_h3_selected_channel_wire_and_durable_receipt(h3_fal_585, endpoint):
+    h = h3_fal_585
+    if h.h3_channel == 'media':
+        for action, key in (('status', 'status_url'), ('result', 'response_url'), ('cancel', 'cancel_url')):
+            url = httpx.URL(h.fal_reply[key].replace('/requests/', f'/{endpoint}/requests/'))
+            h.fal_reply[key] = str(url)
+            setattr(h, f'h3_{action}', url.copy_with(scheme='https'))
+    refs = [h.reference['asset_id']] if endpoint == 'edit' else []
+    response = _submit_browser(h, refs=refs, model=h.h3_model)
+    assert response.status_code == 202, response.text
+    task = h.wait_browser()
+
+    body = _assert_h3_post(h, endpoint)
+    post, = h.posts
+    if h.h3_channel == 'media':
+        assert post.headers['x-studio-channel-group'] == 'media'
+        assert post.headers['x-studio-request-model'] == 'MiniMax-h3-image'
+    else:
+        assert 'x-studio-channel-group' not in post.headers
+        assert 'x-studio-request-model' not in post.headers
+    expected = {'prompt': _PROMPT, 'image_size': {'width': 1024, 'height': 1024},
+                'output_format': 'png', 'num_images': 1, 'sync_mode': False}
+    if refs:
+        image_url, = body['image_urls']
+        assert image_url.startswith('data:image/png;base64,')
+        expected['image_urls'] = [image_url]
+    assert body == expected
+    assert post.content == json.dumps(expected, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    _assert_polled(h, archived=True)
+    _assert_receipt(h)
+    _, pending = h.first_poll_pending[0]
+    assert pending['provider_task']['slots']['0']['channel'] == h.h3_channel
+    h.assert_archived(task)
+    assert b':media' not in post.content
+    assert all(':' not in url.path and '%3a' not in url.raw_path.decode().casefold() for _, url in h.calls)
+    assert all(':' not in part and _H3_MEDIA.casefold() not in part.casefold()
+               for path in h.store.root.rglob('*') for part in path.relative_to(h.store.root).parts)
+
+
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
+def test_683_h3_refreshes_expired_asset_from_original_result_without_resubmission(h3_fal_585):
+    h = h3_fal_585
+    h.asset_rejections = 1
+    assert _submit_browser(h, model=h.h3_model).status_code == 202
+    h.assert_archived(h.wait_browser())
+    post, = h.posts
+    assert h.calls == [('POST', post.url), ('GET', h.h3_status), ('GET', h.h3_status),
+                       ('GET', h.h3_result), ('GET', _ASSET), ('GET', h.h3_status),
+                       ('GET', h.h3_result), ('GET', _ASSET)]
+
+
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
+def test_683_h3_manual_redownload_after_restart_never_resubmits(h3_fal_585):
+    h = h3_fal_585
+    h.asset_rejections = 2
+    h.refresh_service_unavailable = True
+    h.result_usage = _USAGE
+    assert _submit_browser(h, model=h.h3_model).status_code == 202
+    h.forget_browser_worker()
+    with h.reopen() as reader:
+        row = h.history_entry(reader)
+        assert row['status'] == 'download_failed'
+        assert not row.get('submission_unknown')
+        assert row['h3_usage_estimate']['estimated_cost_usd'] == pytest.approx(_ESTIMATED_USD)
+        history_id = row['id']
+    assert h.asset_rejections == 1
+    assert h.calls[-2:] == [('GET', h.h3_status), ('GET', h.h3_result)]
+    h.store.close()
+    h.store = ProjectStore(h.store.root, snapshot_delay=0)
+    h.monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', h.store)
+    h.refresh_service_unavailable = False
+    h.calls.clear()
+    response = h.client.post(f'/api/project-library/{h.pid}/image-result-downloads/{history_id}/redownload', json={})
+    assert response.status_code == 200, response.text
+    h.assert_archived(response.json())
+    assert h.calls == [('GET', _ASSET), ('GET', h.h3_status), ('GET', h.h3_result), ('GET', _ASSET)]
+    assert len(h.posts) == 1
 
 
 def test_585_soon_h3_text_fal_wire_receipt_and_archive(h3_fal_585):
@@ -265,6 +372,74 @@ def test_585_soon_h3_restart_reuses_durable_fal_receipt_without_post(h3_fal_585)
     h.assert_archived(h.wait_browser())
     _assert_polled(h, archived=True)
     assert len(h.posts) == 1
+
+
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
+def test_683_h3_definitive_submit_rejection_never_polls_or_resubmits(h3_fal_585):
+    h = h3_fal_585
+    h.transport_failure = 'explicit'
+    assert _submit_browser(h, model=h.h3_model).status_code == 202
+    task = h.wait_browser()
+    _assert_h3_post(h, 'text-to-image')
+    assert h.calls == [('POST', h.posts[0].url)]
+    assert task['status'] == 'failed' and not task['submission_unknown']
+    with h.reopen() as reader:
+        history = h.history_entry(reader)
+    assert history['status'] == 'failed' and not history['submission_unknown']
+    assert history['h3_channel'] == h.h3_channel
+    assert history['h3_usage_estimate']['estimated_cost_usd'] is None
+
+
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
+@pytest.mark.parametrize('field', ['status_url', 'response_url'])
+def test_683_h3_rejects_cross_channel_receipt_before_get(h3_fal_585, field):
+    h = h3_fal_585
+    other = _QUEUE if h.h3_channel == 'media' else f'{_ORIGIN}/minimax/h3-image'
+    h.fal_reply[field] = h.fal_reply[field].replace(h.h3_queue.removeprefix('https:'), other.removeprefix('https:'))
+    response = _submit_browser(h, model=h.h3_model)
+    assert response.status_code == 202, response.text
+    task = h.wait_browser()
+    assert task['status'] == 'failed'
+    assert h.calls == [('POST', h.posts[0].url)]
+    assert '与原 H3 渠道不符' in task['error']
+    assert '不会额外扣费' in task['error']
+    h.forget_browser_worker()
+    h.calls.clear()
+    recovered = h.client.get(f'/api/project-library/{h.pid}/image-generation-tasks/{h.task_id}?recover=1')
+    assert recovered.status_code == 200, recovered.text
+    assert '与原 H3 渠道不符' in recovered.json()['recover']['error']
+    assert not h.calls
+
+
+@pytest.mark.parametrize(('h3_fal_585', 'legacy'), [('fal', True), ('media', False)], indirect=['h3_fal_585'])
+def test_683_h3_restart_preserves_channel_and_reads_legacy_fal(h3_fal_585, legacy):
+    h = h3_fal_585
+    if legacy:
+        attach = h.store.attach_media_generation_provider_task
+
+        def save_legacy_h3_receipt(project_id, task_id, receipt):
+            old = {**receipt, 'slots': {index: {k: v for k, v in slot.items() if k != 'channel'}
+                                        for index, slot in receipt['slots'].items()}}
+            return attach(project_id, task_id, old)
+
+        h.monkeypatch.setattr(h.store, 'attach_media_generation_provider_task', save_legacy_h3_receipt)
+    h.interrupt = True
+    h.result_usage = _USAGE
+    assert _submit_browser(h, model=h.h3_model).status_code == 202
+    h.forget_browser_worker()
+    (_, pending), = h.first_poll_pending
+    saved = pending['provider_task']['slots']['0']
+    assert ('channel' not in saved) if legacy else (saved['channel'] == 'media')
+    h.store.close()
+    h.store = ProjectStore(h.store.root, snapshot_delay=0)
+    h.monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', h.store)
+    h.read_browser_task(recover=True)
+    h.assert_archived(h.wait_browser())
+    _assert_polled(h, archived=True)
+    with h.reopen() as reader:
+        history = h.history_entry(reader)
+    assert history['h3_channel'] == h.h3_channel
+    assert history['h3_usage_estimate']['estimated_cost_usd'] == pytest.approx(_ESTIMATED_USD)
 
 
 def test_585_soon_h3_completed_then_422_preserves_safe_detail_and_never_reposts(h3_fal_585):
@@ -536,6 +711,27 @@ def test_585_soon_h3_agent_approval_persists_owner_before_poll(h3_fal_585):
     h.assert_archived(task)
     row, = h.batch['items']
     assert row['attempts'] == h.batch['approved_count'] == h.batch['spent'] == 1
+
+
+@pytest.mark.parametrize('h3_fal_585', ['fal', 'media'], indirect=True)
+def test_683_h3_agent_single_approval_and_expired_asset_retrieval(h3_fal_585):
+    h = h3_fal_585
+    _set_agent_h3(h)
+    h.result_usage = _USAGE
+    h.asset_rejections = 1
+    task = h.run('agent')
+    _assert_h3_post(h, 'edit')
+    _assert_receipt(h, agent=True)
+    h.assert_archived(task)
+    row, = h.batch['items']
+    assert row['attempts'] == h.batch['approved_count'] == h.batch['spent'] == 1
+    assert h.calls == [('POST', h.posts[0].url), ('GET', h.h3_status), ('GET', h.h3_status),
+                       ('GET', h.h3_result), ('GET', _ASSET), ('GET', h.h3_status),
+                       ('GET', h.h3_result), ('GET', _ASSET)]
+    with h.reopen() as reader:
+        record = h.history_entry(reader)
+        assert record['h3_channel'] == h.h3_channel
+        assert record['h3_usage_estimate']['estimated_cost_usd'] == pytest.approx(_ESTIMATED_USD)
 
 
 def test_585_soon_h3_agent_unknown_submit_is_not_replayed_with_retry_budget(h3_fal_585):

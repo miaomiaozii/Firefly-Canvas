@@ -4,6 +4,7 @@
 - app/core.py CANVAS_TASKS：内存内飞任务（queued/running + 本进程终态），实时 ≤2s 轮询源；
 - 每项目 canvas.history：持久化终态任务（tasks 租户语义随画布快照落盘，ADR 0017/#234）；
 - 每项目 ops.db usage_turns：usage 租户（#258）成本/token，经 result_node_id 归因到产物节点。
+- Soon H3 标价估算来自同一任务的渠道和用量快照，不计入 usage 租户（#683）。
 
 逐任务取消复用 /api/project-library/{pid}/image-generation-tasks/{tid}/cancel
 （前端 controlProjectImageTask 的同一端点），本路由不新增取消面。
@@ -25,6 +26,9 @@ router = APIRouter()
 ACTIVE_STATUSES = ('queued', 'running')
 PROMPT_PREVIEW_MAX = 120
 TASK_ROW_LIMIT_MAX = 200
+H3_PRICING_VERSION = 'soon-h3-v1'
+H3_TOKEN_FIELDS = ('input_text_tokens', 'input_image_tokens', 'output_image_tokens')
+MAX_SAFE_INTEGER = 2**53 - 1
 
 
 def _as_ms(value: Any) -> int:
@@ -56,6 +60,60 @@ def _status_name(raw: Any) -> str:
     if status in ('pending', 'in_progress', 'processing', 'pending_task'):
         return 'queued'
     return status or 'unknown'
+
+
+def _is_h3_count(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= MAX_SAFE_INTEGER
+
+
+def _public_h3_fields(source: Dict[str, Any], task_type: str) -> Dict[str, Any]:
+    channel = source.get('h3_channel')
+    if source.get('type') != task_type or channel not in ('fal', 'media'):
+        return {}
+    fields = {'h3_channel': channel}
+    estimate = source.get('h3_usage_estimate')
+    if not isinstance(estimate, dict) or estimate.get('pricing_version') != H3_PRICING_VERSION:
+        return fields
+
+    known = estimate.get('known_candidates')
+    total = estimate.get('total_candidates')
+    if not _is_h3_count(known) or not _is_h3_count(total) or total == 0 or known > total:
+        return fields
+    status = 'known' if known == total else 'partial' if known else 'unknown'
+    if estimate.get('status') != status:
+        return fields
+
+    cost = None
+    counts = dict.fromkeys(H3_TOKEN_FIELDS)
+    # Partial data cannot price the whole task; observation keys never enter this projection.
+    if status == 'known':
+        cost = estimate.get('estimated_cost_usd')
+        counts = {key: estimate.get(key) for key in H3_TOKEN_FIELDS}
+        if (type(cost) not in (int, float) or not 0 <= cost <= MAX_SAFE_INTEGER
+                or not all(_is_h3_count(value) for value in counts.values())):
+            return fields
+    fields['h3_usage_estimate'] = {
+        'pricing_version': H3_PRICING_VERSION, 'status': status,
+        'estimated_cost_usd': cost, **counts,
+        'known_candidates': known, 'total_candidates': total,
+    }
+    return fields
+
+
+def _prefer_h3_usage(live: Dict[str, Any], durable: Dict[str, Any]) -> Dict[str, Any]:
+    if not live:
+        return durable
+    if live['h3_channel'] != durable.get('h3_channel'):
+        return live
+    committed = durable.get('h3_usage_estimate')
+    current = live.get('h3_usage_estimate')
+    # Coverage is cumulative for one task; equal coverage prefers the committed observation.
+    if committed and (not current or (
+        committed['total_candidates'] == current['total_candidates']
+        and committed['known_candidates'] >= current['known_candidates']
+    )):
+        return durable
+    return live
 
 
 def _row_from_live(task_id: str, task: Dict[str, Any], projects: Dict[str, Dict[str, Any]],
@@ -176,25 +234,37 @@ async def list_global_tasks(
         str(p['id']): {'id': str(p['id']), 'name': str(p.get('name') or ''), 'canvas_id': str(p.get('canvas_id') or p['id']), 'updated_at': int(p.get('updated_at') or 0)}
         for p in project_records
     }
-    # 持久化终态任务（tasks 租户语义：canvas.history 随快照落盘）
     rows: Dict[str, Dict[str, Any]] = {}
+    durable_h3: Dict[tuple[str, str], Dict[str, Any]] = {}
     canvases = await asyncio.to_thread(_collect_history_records, store, list(projects))
     for project_id_key, records in canvases.items():
         for record in records:
             row = _row_from_history(project_id_key, record)
-            if row and row['task_id'] not in rows:
+            if row is None:
+                continue
+            task_id = row['task_id']
+            h3 = _public_h3_fields(record, 'online-image')
+            if h3:
+                durable_h3.setdefault((project_id_key, task_id), h3)
+            if task_id not in rows:
+                row.update(h3)
                 _attach_project(row, projects)
-                rows[row['task_id']] = row
-    # 内存内飞任务优先（同一 task_id 以内存为准——更新）
+                rows[task_id] = row
+    # Keep live status and actions even if the durable H3 usage is ahead of the live snapshot.
     with CANVAS_TASK_LOCK:
         live_tasks = {str(tid): dict(task) for tid, task in CANVAS_TASKS.items() if isinstance(task, dict) and task.get('project_id')}
     for task_id, task in live_tasks.items():
-        rows[task_id] = _row_from_live(task_id, task, projects, {})
-    # usage 租户成本归因（#258）
+        row = _row_from_live(task_id, task, projects, {})
+        if task.get('type') == 'project-online-image':
+            row.update(_prefer_h3_usage(
+                _public_h3_fields(task, 'project-online-image'),
+                durable_h3.get((row['project_id'], task_id), {}),
+            ))
+        rows[task_id] = row
+    # Node-attributed usage remains independent of the H3 estimate (#258, #683).
     usage_by_node = await asyncio.to_thread(_collect_usage_by_node, store, list(projects))
     for row in rows.values():
         _attach_usage(row, usage_by_node)
-    # 项目行（含 usage 汇总，供总控台成本列与 reveal 跳转）
     project_rows: List[Dict[str, Any]] = []
     for pid in sorted(projects, key=lambda key: -int(projects[key].get('updated_at') or 0)):
         project = {key: value for key, value in projects[pid].items() if key != 'updated_at'}

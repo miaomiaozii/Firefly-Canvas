@@ -1,4 +1,4 @@
-"""The verified Soon H3 Fal contract, separate from legacy Fal and native MiniMax."""
+"""Soon H3 queue contracts, separate from legacy Fal and native MiniMax."""
 from __future__ import annotations
 
 import hashlib
@@ -17,15 +17,24 @@ from .generation_failures import (
 )
 
 ORIGIN = 'https://api.soonstudio.ai'
-QUEUE = '/fal/minimax/h3-image'
+WIRE_MODEL = 'MiniMax-h3-image'
+MEDIA_MODEL = 'MiniMax-h3-image:media'
+CHANNEL_PREFIXES = {'fal': 'fal', 'media': ''}
+QUEUES = {'fal': '/fal/minimax/h3-image', 'media': '/minimax/h3-image'}
 ENDPOINTS = {'minimax/h3-image/text-to-image', 'minimax/h3-image/edit'}
 LIMITS = {'min_edge': 468, 'max_edge': 7745, 'min_pixels': 655360, 'max_pixels': 20000000,
           'max_ratio': 3, 'size_multiple': 1}
 REFERENCE_LIMIT = 16
+CHANNEL_MISMATCH = '取回地址与原 H3 渠道不符，已在本地拒绝；本次不会额外扣费或重发。原提交的扣费状态未知。'
+
+
+def model_channel(model):
+    key = (model or '').strip().casefold() if isinstance(model, str) else ''
+    return {WIRE_MODEL.casefold(): 'fal', MEDIA_MODEL.casefold(): 'media'}.get(key)
 
 
 def matches(provider, model):
-    if str(model or '').strip().casefold() != 'minimax-h3-image':
+    if not model_channel(model):
         return False
     try:
         url = httpx.URL(str(provider.get('base_url') or '').strip().rstrip('/'))
@@ -74,8 +83,15 @@ def image_size(size, parameters):
     return {'width': width, 'height': height}
 
 
-def request_url(value, request_id, action):
-    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
+def channel_headers(headers, channel):
+    if channel == 'media':
+        return {**headers, 'x-studio-channel-group': 'media', 'x-studio-request-model': WIRE_MODEL}
+    return headers
+
+
+def request_url(value, request_id, action, *, channel='fal', endpoint=None):
+    queue = QUEUES.get(channel) if isinstance(channel, str) else None
+    if not queue or not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
         return ''
     try:
         url = httpx.URL(value)
@@ -90,8 +106,10 @@ def request_url(value, request_id, action):
     suffix = '/' + action if action in ('status', 'cancel') else ''
     # Only the original task's queue resource can receive credentials or a cancellation.
     path = url.raw_path.partition(b'?')[0]
-    if not any(path == f'{QUEUE}{endpoint}/requests/{request_id}{suffix}'.encode()
-               for endpoint in ('', '/text-to-image', '/edit')):
+    if endpoint is not None and endpoint not in ENDPOINTS:
+        return ''
+    branches = ('', '/' + endpoint.rsplit('/', 1)[-1]) if endpoint else ('', '/text-to-image', '/edit')
+    if not any(path == f'{queue}{branch}/requests/{request_id}{suffix}'.encode() for branch in branches):
         return ''
     return str(url)
 
@@ -109,19 +127,42 @@ def receipt_digest(fal):
     return hashlib.sha256(json.dumps(fal, sort_keys=True).encode()).hexdigest()
 
 
-def receipt_urls(submitted, request_id):
-    return {action: request_url(value, request_id, action) for action, value in (
+def _h3_returned_urls(submitted):
+    return (
         ('status', submitted.get('status_url')),
         ('result', submitted.get('response_url') or submitted.get('result_url')),
         ('cancel', submitted.get('cancel_url')),
-    )}
+    )
+
+
+def receipt_urls(submitted, request_id, *, channel, endpoint):
+    return {action: request_url(value, request_id, action, channel=channel, endpoint=endpoint)
+            for action, value in _h3_returned_urls(submitted)}
+
+
+def has_cross_channel_receipt(submitted, request_id, *, channel):
+    other = 'media' if channel == 'fal' else 'fal'
+    return any(request_url(value, request_id, action, channel=other)
+               for action, value in _h3_returned_urls(submitted))
+
+
+def receipt_matches(fal, request_id, channel, model):
+    endpoint = fal['endpoint']
+    return (isinstance(channel, str) and channel == model_channel(model)
+            and endpoint in ENDPOINTS and fal['prefix'] == CHANNEL_PREFIXES[channel]
+            and all(isinstance(fal.get(action, ''), str) and (not fal.get(action) or
+                    request_url(fal[action], request_id, action, channel=channel, endpoint=endpoint) == fal[action])
+                    for action in ('status', 'result', 'cancel')))
 
 
 def result_payload(payload, request_id):
     images = payload.get('images') if isinstance(payload, dict) else None
     # Ignore URLs elsewhere in the payload, such as echoed reference inputs or diagnostic links.
     outputs = {'images': images, 'request_id': request_id}
-    return outputs if isinstance(images, list) and extract_images(outputs) else None
+    if not isinstance(images, list) or not extract_images(outputs):
+        return None
+    from app.soon_h3_usage import parse_usage
+    return {**outputs, 'h3_result_usage': parse_usage(payload)}
 
 
 def _h3_fal_detail_messages(detail, sensitive):

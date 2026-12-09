@@ -70,7 +70,8 @@ from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
 from firefly_generation import ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_soon_gemini_native_image_model, normalize_video_model_capabilities
-from firefly_generation import match_seedream_image_spec, normalize_image_model_capabilities as _normalize_image_model_capabilities
+from firefly_generation import checked_image_model, checked_image_models, match_seedream_image_spec
+from firefly_generation import normalize_image_model_capabilities as _normalize_image_model_capabilities
 from firefly_generation import route_image_generation as _route_image_generation, route_video_generation
 from local_edit import as_rgba, composite_preserve, composite_rect, encode_png, rasterize_preserve_mask, selection_json
 QUIET_ACCESS_PATHS = {'/api/queue_status', '/api/canvases', '/api/canvases/trash'}
@@ -753,9 +754,80 @@ def normalize_configured_image_capabilities(value, models, provider=None):
                                                bounded_image_specs=_configured_bounded_image_specs())
 
 
+def effective_image_provider(provider):
+    """Project local image choices without changing the provider settings record."""
+    from app.services import soon_h3_fal as h3
+
+    def is_media(model):
+        return h3.model_channel(model) == 'media'
+
+    # Discovery and previously projected rows cannot activate the local Media model.
+    checked = checked_image_models(provider)
+    models = [model for model in checked if not is_media(model)]
+    if models != checked:
+        provider = {**provider, 'image_models': models}
+    for key in ('image_model_capabilities', 'model_names'):
+        entries = provider.get(key)
+        if isinstance(entries, Mapping) and any(is_media(model) for model in entries):
+            provider = {**provider, key: {model: value for model, value in entries.items() if not is_media(model)}}
+    available = provider.get('available_models')
+    if isinstance(available, Mapping):
+        discovered = checked_image_models(available)
+        filtered = [model for model in discovered if not is_media(model)]
+        if filtered != discovered:
+            provider = {**provider, 'available_models': {**available, 'image_models': filtered}}
+
+    if not provider.get('enabled', True):
+        return provider
+    fal = next((model for model in models if h3.matches(provider, model)), '')
+    if not fal or not h3.matches(provider, h3.MEDIA_MODEL):
+        return provider
+
+    # The local channel has the same bounds, including any narrower configured Fal limits.
+    caps = provider.get('image_model_capabilities')
+    caps = caps if isinstance(caps, Mapping) else {}
+    fal_caps = normalize_configured_image_capabilities(caps, [fal], provider)[fal]
+    index = models.index(fal) + 1
+    return {**provider, 'image_models': [*models[:index], h3.MEDIA_MODEL, *models[index:]],
+            'image_model_capabilities': {**caps, fal: fal_caps, h3.MEDIA_MODEL: copy.deepcopy(fal_caps)}}
+
+
+def h3_image_model_display_names(effective_provider):
+    from app.services import soon_h3_fal as h3
+
+    models = checked_image_models(effective_provider)
+    if h3.MEDIA_MODEL not in models:
+        return {}
+    return {model: f'{model if channel == "fal" else h3.WIRE_MODEL}（{channel} 渠道）'
+            for model in models if (channel := h3.model_channel(model)) and h3.matches(effective_provider, model)}
+
+
+def checked_effective_image_model(effective_provider, model):
+    from app.services import soon_h3_fal as h3
+
+    if h3.model_channel(model) == 'media':
+        return h3.MEDIA_MODEL if h3.MEDIA_MODEL in checked_image_models(effective_provider) else ''
+    # Configured display aliases remain valid for saved nodes and Agent calls.
+    checked = checked_image_model(effective_provider, model)
+    if checked:
+        return checked
+    target = str(model or '').strip().casefold()
+    return next((model_id for model_id, label in h3_image_model_display_names(effective_provider).items()
+                 if target == label.casefold()), '')
+
+
 def route_configured_image_generation(request, providers, *, provider_id='', model=''):
-    return _route_image_generation(request, providers, provider_id=provider_id, model=model,
-                                   bounded_image_specs=_configured_bounded_image_specs())
+    from app.services import soon_h3_fal as h3
+
+    effective = [effective_image_provider(provider) for provider in providers]
+    if h3.model_channel(model) == 'media':
+        model = h3.MEDIA_MODEL
+        effective = [provider for provider in effective if model in checked_image_models(provider)]
+    return _route_image_generation(
+        request, effective, provider_id=provider_id, model=model,
+        bounded_image_specs=_configured_bounded_image_specs(),
+        allow_resolution_variant=lambda provider, candidate: not h3.matches(provider, candidate),
+    )
 
 
 normalize_image_model_capabilities = normalize_configured_image_capabilities

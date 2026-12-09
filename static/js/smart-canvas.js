@@ -3165,7 +3165,7 @@ function searchableModelOptions(models, param, selected, emptyText, labelFor=(va
         const label = String(labelFor(value) ?? rawValue);
         const searchable = `${rawValue} ${label}`.toLocaleLowerCase();
         const hint = param === 'videoModel' ? videoAdapterHint(rawValue) : '';
-        return `<button type="button" class="direct-option ${rawValue === String(selected ?? '') ? 'active' : ''}" data-smart-param="${escapeHtml(param)}" data-smart-value="${escapeHtml(rawValue)}" data-model-option="${escapeHtml(rawValue)}" ${hint ? 'data-unadapted="1"' : ''}>${escapeHtml(label)}${hint ? `<span class="model-adapt-badge">${escapeHtml(hint)}</span>` : ''}</button>`;
+        return `<button type="button" class="direct-option ${rawValue === String(selected ?? '') ? 'active' : ''}" data-smart-param="${escapeHtml(param)}" data-smart-value="${escapeHtml(rawValue)}" data-model-option="${escapeHtml(rawValue)}" data-model-search-key="${escapeHtml(searchable)}" ${hint ? 'data-unadapted="1"' : ''}>${escapeHtml(label)}${hint ? `<span class="model-adapt-badge">${escapeHtml(hint)}</span>` : ''}</button>`;
     }).join('');
     return `${modelSearchInputHtml(param, list.length)}
         <div class="model-list" data-model-options="${escapeHtml(param)}">
@@ -4601,7 +4601,8 @@ function bindDynamicParams(){
             const query = String(modelSearchInput.value || '').trim().toLocaleLowerCase();
             let visible = 0;
             optionList.querySelectorAll('[data-model-option]').forEach(option => {
-                const matches = !query || String(option.dataset.modelOption || '').includes(query);
+                const searchKey = option.dataset.modelSearchKey ?? option.dataset.modelOption ?? '';
+                const matches = !query || searchKey.includes(query);
                 option.hidden = !matches;
                 if(matches) visible += 1;
             });

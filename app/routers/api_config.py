@@ -7,7 +7,7 @@ import os
 import json
 import firefly_json_io
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
-from app.core import (AI_API_KEY, CHAT_MODEL, IMAGE_MODEL, MODELSCOPE_CHAT_MODELS, _os, _sys, json, os, preferred_chat_model)
+from app.core import (AI_API_KEY, CHAT_MODEL, IMAGE_MODEL, MODELSCOPE_CHAT_MODELS, _os, _sys, effective_image_provider, h3_image_model_display_names, json, os, preferred_chat_model)
 _from_main_names = ['AI_BASE_URL', 'CHAT_MODELS', 'GLOBAL_CONFIG_FILE', 'IMAGE_MODELS', 'VIDEO_MODELS', 'modelscope_api_key', 'public_api_providers']
 import app.services as _svc
 for _nm in _from_main_names:
@@ -21,7 +21,12 @@ router = APIRouter()
 @router.get('/api/config')
 async def ai_config():
     preferred_chat_model = next((m for hint in ('gpt-5.4', 'chatgpt-5.4') for m in CHAT_MODELS if str(m).lower() == hint or str(m).lower().startswith(hint)), CHAT_MODELS[0] if CHAT_MODELS else CHAT_MODEL)
-    providers = public_api_providers()
+    providers = []
+    for provider in public_api_providers():
+        provider = effective_image_provider(provider)
+        if labels := h3_image_model_display_names(provider):
+            provider = {**provider, 'model_names': {**(provider.get('model_names') or {}), **labels}}
+        providers.append(provider)
     return {'base_url': _app_main.AI_BASE_URL, 'chat_model': preferred_chat_model, 'image_model': IMAGE_MODEL, 'chat_models': CHAT_MODELS, 'image_models': IMAGE_MODELS, 'video_models': VIDEO_MODELS, 'api_providers': providers, 'has_api_key': bool(AI_API_KEY), 'ms_chat_models': MODELSCOPE_CHAT_MODELS, 'has_ms_key': bool(modelscope_api_key())}
 
 @router.get('/api/config/token')

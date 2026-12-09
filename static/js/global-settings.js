@@ -1141,6 +1141,41 @@
     return `${Math.floor(total / 60)}m${Math.round(total % 60)}s`;
   };
   const formatConsoleCost = task => task.cost_usd == null ? '—' : `$${Number(task.cost_usd).toFixed(4)}`;
+  function formatConsoleH3Usage(task){
+    if(task.kind !== 'image' || !['fal', 'media'].includes(task.h3_channel)) return null;
+    const locale = localText('zh-CN', 'en-US');
+    const channel = task.h3_channel === 'fal' ? 'Fal' : 'Media';
+    const channelText = `${localText('H3 渠道', 'H3 channel')}: ${channel}`;
+    const estimate = task.h3_usage_estimate;
+    const known = estimate?.known_candidates;
+    const total = estimate?.total_candidates;
+    const usd = estimate?.estimated_cost_usd;
+    const tokens = [estimate?.input_text_tokens, estimate?.input_image_tokens, estimate?.output_image_tokens];
+    const isCount = value => Number.isSafeInteger(value) && value >= 0;
+    const hasCoverage = estimate?.pricing_version === 'soon-h3-v1'
+      && isCount(known) && isCount(total) && total > 0 && known <= total;
+    const complete = hasCoverage && estimate.status === 'known' && known === total
+      && Number.isFinite(usd) && usd >= 0 && usd <= Number.MAX_SAFE_INTEGER && tokens.every(isCount);
+    const partial = hasCoverage && estimate.status === 'partial' && known > 0 && known < total;
+    const unknown = hasCoverage && estimate.status === 'unknown' && known === 0;
+    const amount = complete
+      ? `${usd.toLocaleString(locale, {style:'currency', currency:'USD', maximumFractionDigits:7})} USD`
+      : partial ? localText('不完整', 'Incomplete') : localText('未知', 'Unknown');
+    const estimateLabel = localText('出图费用估算（非账单）', 'Estimated image cost (not a bill)');
+    const detailLabel = localText('出图费用估算（整个任务，非账单）', 'Estimated image cost (whole task; not a bill)');
+    const coverage = `${localText('有用量的候选', 'Candidates with usage')}: ${known}/${total}`;
+    const summary = [channelText, `${estimateLabel}: ${amount}`];
+    const detail = [channelText, `${detailLabel}: ${amount}`];
+    if(partial) summary.push(coverage);
+    if(complete || partial || unknown) detail.push(coverage);
+    if(complete){
+      const labels = [localText('输入文本', 'Input text'), localText('输入图像', 'Input image'), localText('输出图像', 'Output image')];
+      const counts = tokens.map((value, index) => `${labels[index]} ${value.toLocaleString(locale)}`);
+      detail.push(`${localText('已观测 Token', 'Observed tokens')}: ${counts.join(localText('、', ', '))}`);
+    }
+    return {summary:summary.join(' · '), detail:detail.join(' · ')};
+  }
+
   const consoleRevealHref = task => {
     const project = (consoleProjects.find(item => item.id === task.project_id) || {});
     const canvasId = encodeURIComponent(project.canvas_id || project.id || task.project_id);
@@ -1148,10 +1183,11 @@
     return `/static/smart-canvas.html?id=${canvasId}&project=${encodeURIComponent(task.project_id)}&project_mode=1${focus}`;
   };
 
-  const makeConsoleRow = task => {
+  const makeConsoleRow = (task, expanded) => {
     const row = document.createElement('div');
     row.className = 'task-console-row';
     row.dataset.taskId = task.task_id;
+    row.dataset.projectId = task.project_id;
     row.setAttribute('role', 'listitem');
     const statusClass = task.status === 'succeeded' ? 'ok' : (task.status === 'failed' || task.status === 'uncertain') ? 'err' : ((task.status === 'running' || task.status === 'queued') ? 'busy' : '');
     row.innerHTML = `
@@ -1165,7 +1201,21 @@
     const title = row.querySelector('.task-console-title');
     title.textContent = `${task.project_name || task.project_id || '—'} · ${task.prompt || localText('（无提示词）', '(no prompt)')}`;
     if(task.error) title.title = task.error;
-    row.querySelector('.task-console-meta').textContent = `${consoleKindText(task.kind)} · ${task.provider_name || task.provider || '—'}${task.model ? ` · ${task.model}` : ''} · ${formatConsoleDuration(task.duration_sec)} · ${formatConsoleCost(task)}`;
+    const usage = formatConsoleH3Usage(task);
+    const recorded = formatConsoleCost(task);
+    const cost = usage ? `${localText('已记录成本', 'Recorded cost')}: ${recorded}` : recorded;
+    row.querySelector('.task-console-meta').textContent = `${consoleKindText(task.kind)} · ${task.provider_name || task.provider || '—'}${task.model ? ` · ${task.model}` : ''} · ${formatConsoleDuration(task.duration_sec)} · ${cost}`;
+    if(usage){
+      const details = document.createElement('details');
+      details.className = 'task-console-h3';
+      details.open = expanded;
+      const summary = document.createElement('summary');
+      summary.textContent = usage.summary;
+      const body = document.createElement('p');
+      body.textContent = usage.detail;
+      details.append(summary, body);
+      row.querySelector('.task-console-main').append(details);
+    }
     const actions = row.querySelector('.task-console-actions');
     const reveal = document.createElement('a');
     reveal.href = consoleRevealHref(task);
@@ -1188,12 +1238,19 @@
     const providerFilter = consoleProviderFilter.value;
     const visible = consoleRows.filter(task => !providerFilter || task.provider === providerFilter);
     const focused = document.activeElement;
-    const taskId = focused?.closest('.task-console-row')?.dataset.taskId;
-    const rows = visible.map(makeConsoleRow);
+    const focusRow = focused?.closest('.task-console-row');
+    // Preserve disclosure and focus across polling without carrying them into another project.
+    const expanded = new Map();
+    for(const details of taskConsoleList.querySelectorAll('.task-console-h3')){
+      if(!details.open) continue;
+      const {taskId, projectId} = details.closest('.task-console-row').dataset;
+      expanded.set(taskId, projectId);
+    }
+    const rows = visible.map(task => makeConsoleRow(task, expanded.get(task.task_id) === task.project_id));
     taskConsoleList.replaceChildren(...rows);
-    if(taskId){
-      // Polling must not send keyboard focus back to the top of the page.
-      const row = rows.find(item => item.dataset.taskId === taskId);
+    if(focusRow){
+      const {taskId, projectId} = focusRow.dataset;
+      const row = rows.find(item => item.dataset.taskId === taskId && item.dataset.projectId === projectId);
       const target = row?.querySelector(focused.tagName.toLowerCase()) || row?.querySelector('a') || consoleRefresh;
       target.focus({preventScroll:true});
     }

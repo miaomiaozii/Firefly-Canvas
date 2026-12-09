@@ -4,9 +4,10 @@ import re
 
 from PIL import Image
 
+from app.core import checked_effective_image_model, effective_image_provider
 from app.services.agent_errors import agent_error
 from app.services.agent_node_state import _RATIO_PRESETS, _saved_ratio
-from firefly_generation import COMMON_IMAGE_SIZES, GEMINI_FLASH_IMAGE_ASPECT_RATIOS, checked_image_model
+from firefly_generation import COMMON_IMAGE_SIZES, GEMINI_FLASH_IMAGE_ASPECT_RATIOS
 from firefly_projects import ProjectStoreError
 
 SPEC_UI_VALUES = {
@@ -200,8 +201,8 @@ def image_settings(node, canvas, providers, model_spec_for):
                     resolution=str(node.get("generation_resolution") or "1k"))
     provider_id = node_image_provider_id(node)
     model = str(settings.get("model") or "").strip() if provider_id else ""
-    provider = next((p for p in providers if p.get("id") == provider_id.lower()), {})
-    parameter_model = checked_image_model(provider, model)
+    provider = effective_image_provider(next((p for p in providers if p.get("id") == provider_id.lower()), {}))
+    parameter_model = checked_effective_image_model(provider, model)
     capabilities = (provider.get("image_model_capabilities") or {}).get(parameter_model)
     ratio = outpaint or saved_ratio(settings)
     key = "custom" if outpaint else settings.get("ratio")

@@ -2695,7 +2695,7 @@ async def generate_fal_queue_image(client, base_url, provider, model, image_refs
     return _FalQueueResponse(payload)
 
 
-async def _generate_soon_h3_fal(prompt, size, model, references, provider, parameters, progress):
+async def _generate_soon_h3_fal(prompt, size, model, references, provider, parameters, progress, *, channel):
     from app.services import soon_h3_fal as h3
 
     checkpoint = IMAGE_POLL_RECEIPT.get()
@@ -2706,7 +2706,9 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
     if masks:
         raise HTTPException(status_code=400, detail='Soon H3 编辑不支持蒙版参考图。')
     _require_image_reference_limit(images, h3.REFERENCE_LIMIT)
-    endpoint = 'minimax/h3-image/' + ('edit' if images else 'text-to-image')
+    operation = 'edit' if images else 'text-to-image'
+    endpoint = f'minimax/h3-image/{operation}'
+    # #683: Keep the original Fal body on both channels; leave prompt expansion to the provider.
     body = {'prompt': prompt, **h3.wire_fields(size, parameters or {}), 'num_images': 1, 'sync_mode': False}
     if images:
         values = []
@@ -2716,8 +2718,8 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
                 _raise_unavailable_image_reference(index + 1)
             values.append(value)
         body['image_urls'] = values
-    submit_url = f'{h3.ORIGIN}/fal/{endpoint}'
-    headers = _svc._main('api_headers')(provider=provider, model=model)
+    submit_url = f'{h3.ORIGIN}{h3.QUEUES[channel]}/{operation}'
+    headers = h3.channel_headers(_svc._main('api_headers')(provider=provider, model=model), channel)
     sensitive = (prompt, *headers.values(), *body.get('image_urls', ()))
     async with _create_image_transport_client(
         provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=0,
@@ -2746,11 +2748,13 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
             raise _fal_unknown_outcome()
         mark_accepted()
-        urls = h3.receipt_urls(submitted, request_id)
+        urls = h3.receipt_urls(submitted, request_id, channel=channel, endpoint=endpoint)
+        crossed = h3.has_cross_channel_receipt(submitted, request_id, channel=channel)
         before_poll = await checkpoint(request_id, provider, model, headers=headers, fal={
-            'endpoint': endpoint, 'prefix': 'fal', **urls,
-        }, soon_h3=True)
-        if not (urls['status'] and urls['result']):
+            'endpoint': endpoint, 'prefix': h3.CHANNEL_PREFIXES[channel], **urls,
+            **({'channel_mismatch': True} if crossed else {}),
+        }, soon_h3=True, h3_channel=channel)
+        if crossed or not (urls['status'] and urls['result']):
             raise _fal_unknown_outcome(request_id)
         raw = await poll_fal_image_queue(client, provider, request_id, urls, headers,
                                          progress_callback=progress, soon_h3=True, sensitive=sensitive,
@@ -3004,11 +3008,13 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     # #381: An unavailable selected provider must not silently route to another account.
     provider = approved_provider if approved_provider is not None else (
         _svc._main('get_api_provider_exact')(provider_id) if preserve_model else _svc._main('get_api_provider_required')(provider_id))
-    if str(model or '').strip().casefold() == 'minimax-h3-image':
-        from app.services import soon_h3_fal as h3
+    from app.services import soon_h3_fal as h3
+    if channel := h3.model_channel(model):
         if h3.matches(provider, model):
             return await _generate_soon_h3_fal(prompt, size, model, reference_images, provider,
-                                               image_parameters, progress_callback)
+                                               image_parameters, progress_callback, channel=channel)
+        if channel == 'media':
+            raise HTTPException(status_code=400, detail='MiniMax H3 media 渠道仅支持 Soon 官方接口。')
     if str(model or '').strip().casefold() == SOON_RUNWARE_NB3_MODEL:
         from app.services import soon_runware
         if soon_runware.runware_nb3_matches(provider, model):

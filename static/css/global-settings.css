@@ -446,6 +446,9 @@ input[type="checkbox"], input[type="radio"] { margin: 0; accent-color: var(--acc
 .task-console-status.err { color: var(--danger); }
 .task-console-title, .task-console-meta { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-console-meta { color: var(--faint); font-size: var(--font-caption); }
+.task-console-h3 { margin-top: var(--space-4); color: var(--muted); font-size: var(--font-caption); overflow-wrap: anywhere; }
+.task-console-h3 summary { cursor: pointer; }
+.task-console-h3 p { margin: var(--space-4) 0 0; }
 .task-console-actions { display: flex; gap: var(--space-4); align-items: center; }
 .task-console-empty { margin: 0; padding: var(--space-12); color: var(--faint); font-size: var(--font-control); text-align: center; }
 .console-status { margin: 0; padding: var(--space-8) var(--space-16); }

@@ -16,6 +16,7 @@ import mimetypes
 from app.media_types import MEDIA_EXTENSIONS, media_kind, sniff_media_path, sniff_media_type
 import os
 from app.constants import NODE_TYPE_AGENT, NODE_TYPE_IMAGE, NODE_TYPE_LOCAL_EDIT
+from app import soon_h3_usage
 import re
 import shutil
 import stat
@@ -1026,6 +1027,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 continue
             if record.get("type") == "online-image":
                 record.pop("image_poll", None)
+            # The observation key belongs to its original project, not a portable snapshot.
+            soon_h3_usage.replace_history_usage(record, {})
             if record.get("type") == "online-video":
                 record.pop("agent_video_owner", None)
                 if record.pop("video_poll", None):
@@ -3757,6 +3760,72 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             project_id, result_node_id, task_record, base_revision=base_revision, media_kind="image",
         )
 
+    @staticmethod
+    def _image_usage_history(records, node_id, task_id):
+        return next((row for row in reversed(records) if isinstance(row, dict)
+                     and row.get("type") == "online-image" and row.get("task_id") == task_id
+                     and row.get("result_node_id") == node_id), None)
+
+    def merge_image_generation_usage(self, project_id, node_id, task_id, receipt_history_id, candidate_index, incoming):
+        """Persist one verified result observation without publishing an output or settling its slot."""
+        project_id = _clean_project_id(project_id)
+        if not all(isinstance(value, str) and value for value in (node_id, task_id, receipt_history_id)):
+            raise InvalidMutation("原节点或生成记录已失效")
+        with self._lock:
+            opened = self.open_project(project_id)["canvas"]
+            if opened.get("history_unavailable"):
+                raise ProjectHistoryUnavailable("history.json 暂不可用，请稍后重试")
+            records = self._histories[project_id]
+            prior = self._image_usage_history(records, node_id, task_id)
+            node = next((n for n in opened.get("nodes", []) if n.get("id") == node_id
+                         and n.get("type") in {"image", NODE_TYPE_IMAGE}), None)
+            if not prior or node is None or prior.get("download_restored") or self._image_result_detachment(
+                    project_id, node_id, task_id, prior):
+                raise InvalidMutation("原节点或生成记录已失效")
+            generation = prior.get("download_generation")
+            self._reject_retired_image_result(project_id, prior.get("id"), task_id, generation)
+            if prior.get("id") != receipt_history_id:
+                self._reject_retired_image_result(project_id, receipt_history_id, task_id, generation)
+            status = prior.get("status")
+            if status in {"failed", "timeout"} and prior.get("bound_image_poll") is True:
+                # #682 also keeps a receipt when generation is certain but retrieval is still outstanding.
+                receipt = prior.get("image_poll")
+            elif status in {"running", "generated_pending_download", "download_failed"}:
+                pending = next((p for p in node.get("pendingTasks", []) if p.get("taskId") == task_id), None)
+                receipt = (pending or {}).get("provider_task")
+            else:
+                receipt = None
+            if (not isinstance(receipt, dict) or receipt.get("kind") != "image-poll-v1"
+                    or receipt.get("history_id") != receipt_history_id):
+                raise InvalidMutation("原生图收据已失效")
+            if task_id.startswith("agent_img_"):
+                owner = receipt.get("agent_owner") or {}
+                # recovered_generation_writer revalidates the journal before holding this guard.
+                if (not all(prior.get(key) and owner.get(key) == prior[key] for key in ("op_id", "source_node_id"))
+                        or task_id not in self._agent_generation_tasks.get((project_id, owner.get("op_id")), ())):
+                    raise InvalidMutation("无法确认原 Agent 操作归属")
+            index = str(candidate_index)
+            slots = receipt.get("slots")
+            slot = slots.get(index) if isinstance(slots, dict) else None
+            key = (soon_h3_usage.receipt_request_key(project_id, task_id, index, slot)
+                   if isinstance(slot, dict) and not (slot.get("settled") or slot.get("failure")) else None)
+            fields = soon_h3_usage.merge_history_usage(None, incoming)
+            row = fields.get("h3_usage_observations", {}).get(index)
+            if not key or not row or row["request_key"] != key:
+                raise InvalidMutation("原生图候选收据已失效")
+            total = (prior.get("request_payload") or {}).get("n", 1)
+            bound = soon_h3_usage.history_fields(slot.get("channel", "fal"), total)
+            if (fields.get("h3_channel") != bound.get("h3_channel")
+                    or fields["h3_usage_estimate"]["total_candidates"] != total):
+                raise InvalidMutation("原生图用量与收据不匹配")
+            bound["h3_usage_observations"][index] = row
+            merged = soon_h3_usage.merge_history_usage(prior, bound)
+            if merged != {key: prior[key] for key in soon_h3_usage.HISTORY_KEYS if key in prior}:
+                updated = {**prior, **merged}
+                self._persist_settlement_history(project_id, [updated if r is prior else r for r in records])
+                opened = self.open_project(project_id)["canvas"]
+            return opened
+
     def _commit_detached_image_result(self, project_id, canvas, task_id, record, detachment):
         history = copy.deepcopy(self._histories.get(project_id, []))
         prior = next((item for item in reversed(history)
@@ -3764,11 +3833,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         if prior and prior.get("status") not in {"running", "generated_pending_download", "download_failed"}:
             raise InvalidMutation("生成任务已结束，无法写入结果")
         merged = {**prior, **record, **detachment}
+        owned = self._image_usage_history(history, record.get("result_node_id"), task_id)
+        usage = soon_h3_usage.merge_history_usage(owned, record)
+        soon_h3_usage.replace_history_usage(merged, usage)
         merged["outputs"] = self._merge_generation_outputs(prior.get("outputs") or [], record.get("outputs") or [])
         history = [item for item in history if not isinstance(item, dict) or item.get("task_id") != task_id]
         history.append(merged)
         self._ensure_output_occurrence_ids(canvas, history)
         self._persist_settlement_history(project_id, history[-5000:])
+        soon_h3_usage.replace_history_usage(record, usage)
         return self._commit_generation_canvas(project_id, canvas)
 
     def _image_result_download_owner(self, project_id, node_id, task_id, history_id, generation, *, agent_recovery=False):
@@ -3868,9 +3941,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                                 p["download"] = copy.deepcopy(download)
             records = copy.deepcopy(self._histories.get(project_id, []))
             prior = next((h for h in records if h.get("id") == history["id"]), None)
+            if prior and (prior.get("task_id") != task_id or prior.get("result_node_id") != node_id):
+                raise InvalidMutation("原生成记录已失效")
+            owned = self._image_usage_history(records, node_id, task_id)
+            usage = soon_h3_usage.merge_history_usage(owned, history)
             if prior is None:
                 prior = copy.deepcopy(history)
                 records.append(prior)
+            soon_h3_usage.replace_history_usage(prior, usage)
             # Later slots can contribute sending-copy reports without changing the download owner.
             for key in ("reference_preparation", "reference_note"):
                 if key in history:
@@ -3903,7 +3981,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         records = copy.deepcopy(self._histories[project_id])
         for record in records:
             if record.get("id") == history["id"]:
+                usage = soon_h3_usage.merge_history_usage(record, generation_failure)
                 record.update(copy.deepcopy(generation_failure or {}))
+                soon_h3_usage.replace_history_usage(record, usage)
                 record.update(detached, status="download_failed", download=copy.deepcopy(download),
                               error=download.get("error", ""))
         self._persist_settlement_history(project_id, records)
@@ -3929,6 +4009,64 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             raise InvalidMutation("生成记录标识无效")
         return str(self._safe_project_path(self._project_directory(project_id),
                    f"private-result-downloads/{history_id}.json"))
+
+    def _h3_result_download_receipt_path(self, project_id, history_id, identity):
+        folder = Path(self.image_result_download_queue_path(project_id, history_id)).parent
+        key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return self._safe_project_path(folder.parent, f"private-result-downloads/.h3-receipt-{key}.json")
+
+    def save_h3_result_download_receipt(self, project_id, node_id, task_id, history_id, request_id,
+                                        candidate_index, slot, urls):
+        project_id = _clean_project_id(project_id)
+        if (not all(isinstance(value, str) and value for value in (node_id, task_id, history_id, request_id))
+                or not re.fullmatch(r"[0-7]", str(candidate_index))
+                or not isinstance(slot, dict) or not isinstance(urls, dict)):
+            raise InvalidMutation("原生图候选收据已失效")
+        identity = dict(project_id=project_id, node_id=node_id, task_id=task_id, history_id=history_id,
+                        request_id=request_id)
+        with self._lock, self.result_download_io:
+            self._reject_retired_image_result(project_id, history_id, task_id)
+            path = self._h3_result_download_receipt_path(project_id, history_id, identity)
+            # Poll receipts can retire after settlement; only the live queue lease can authorize this copy.
+            _write_json_atomic(path, {**identity, "candidate_index": int(candidate_index), "slot": slot, "urls": urls},
+                               keep_backup=False)
+
+    def load_h3_result_download_receipt(self, project_id, node_id, task_id, history_id, generation, item_id,
+                                        request_id):
+        project_id = _clean_project_id(project_id)
+        if not all(isinstance(value, str) and value for value in (node_id, task_id, history_id, generation, item_id,
+                                                                  request_id)):
+            raise InvalidMutation("原生图候选收据已失效")
+        identity = dict(project_id=project_id, node_id=node_id, task_id=task_id, history_id=history_id,
+                        request_id=request_id)
+        with self._lock, self.result_download_io:
+            try:
+                queue = _read_json(Path(self.image_result_download_queue_path(project_id, history_id)))
+                if (not self._result_queue_matches(queue, project_id, history_id)
+                        or (queue["node_id"], queue["task_id"], queue["generation"]) != (node_id, task_id, generation)):
+                    raise InvalidMutation("原生成记录已失效")
+                selected = [item for item in queue["items"] if item["id"] == item_id]
+                if len(selected) != 1 or selected[0].get("upstream_task_id") != request_id:
+                    raise InvalidMutation("原结果槽身份已失效")
+                item = selected[0]
+                # Agent journal authorization remains with the queue caller; check its durable owner here.
+                _, history = self._image_result_download_owner(project_id, node_id, task_id, history_id, generation,
+                                                                agent_recovery=True)
+                slots = history.get("result_download_slots", (history.get("download") or {}).get("items", []))
+                if not any(public.get("id") == item_id
+                           and all(public.get(key) == item.get(key) for key in ("index", "output_id")) for public in slots):
+                    raise InvalidMutation("原结果槽身份已失效")
+                path = self._h3_result_download_receipt_path(project_id, history_id, identity)
+                receipt = _read_json(path)
+            except (FileNotFoundError, ValueError) as exc:
+                raise InvalidMutation("原生图候选收据已失效") from exc
+            index = receipt.get("candidate_index")
+            if (any(receipt.get(key) != value for key, value in identity.items())
+                    or type(index) is not int or not 0 <= index < 8
+                    or (item.get("candidate_index") is not None and item["candidate_index"] != index)
+                    or not isinstance(receipt.get("slot"), dict) or not isinstance(receipt.get("urls"), dict)):
+                raise InvalidMutation("原生图候选收据已失效")
+            return {key: receipt[key] for key in ("slot", "urls", "candidate_index")}
 
     def image_result_download_path(self, project_id, node_id, task_id, history_id, generation, item_id, *, agent_recovery=False):
         with self._lock:
@@ -4010,7 +4148,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             self.media_record(project_id, output["asset_id"])
         records = copy.deepcopy(self._histories[project_id])
         record = next(h for h in records if h.get("id") == prior["id"])
+        usage = soon_h3_usage.merge_history_usage(record, metadata)
         record.update(copy.deepcopy(metadata))
+        soon_h3_usage.replace_history_usage(record, usage)
         record["outputs"] = self._merge_generation_outputs(record.get("outputs") or [], outputs)
         record["outputs"].sort(key=lambda o: o.get("output_order", 0))
         self._persist_settlement_history(project_id, records)
@@ -4026,6 +4166,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             failure = prior.get("failure") if prior.get("partial_generation") else None
             terminal = {"status": "failed" if failure else "succeeded", "completed_at": history["completed_at"],
                         "download": history.get("download"), "error": (failure or {}).get("message", "")}
+            # A queue snapshot can predate another slot's checkpoint; it cannot override live usage.
+            if (history.get("id"), history.get("task_id"), history.get("result_node_id")) == (history_id, task_id, node_id):
+                terminal.update(soon_h3_usage.merge_history_usage(prior, history))
             detached = self._image_result_detachment(project_id, node_id, task_id, prior)
             if detached or node is None:
                 result = self._commit_history_only_result_download(project_id, opened, prior, outputs, {**terminal, **detached})
@@ -4197,10 +4340,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if require_pending and detached_key in self._detached_browser_image_tasks:
                 detachment = self._image_result_detachment(*detached_key)
                 result = self._commit_detached_image_result(project_id, canvas, clean_task_id, clean_history, detachment)
+                soon_h3_usage.replace_history_usage(history_record, soon_h3_usage.merge_history_usage(None, clean_history))
                 self._detached_browser_image_tasks.pop(detached_key, None)
                 return result
             if run_id := _generation_history_run_id(clean_history, (node or {}).get("pendingTasks") or [], clean_task_id):
                 clean_history["run_id"] = history_record["run_id"] = run_id
+            owned_usage = self._image_usage_history(history, node_id, clean_task_id)
+            usage = soon_h3_usage.merge_history_usage(owned_usage, clean_history)
             replaced_prior_id = ""
             if require_pending:
                 prior = next(
@@ -4235,6 +4381,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     if clean_task_id not in pending_ids:
                         result = copy.deepcopy(opened)
                         result["history"] = history
+                        soon_h3_usage.replace_history_usage(history_record, soon_h3_usage.merge_history_usage(None, owned_usage))
                         return result
                     if merged_terminal is not None:
                         clean_history = merged_terminal
@@ -4257,10 +4404,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             replace_ids = {value for value in (history_id, replaced_prior_id) if value}
             if replace_ids:
                 history = [item for item in history if str(item.get("id") or "") not in replace_ids]
+            soon_h3_usage.replace_history_usage(clean_history, usage)
             history.append(clean_history)
-            # 取回的输出也必须有稳定身份，才能在历史抽屉独立删除。
             self._ensure_output_occurrence_ids(canvas, history)
             self._persist_settlement_history(project_id, history[-5000:])
+            soon_h3_usage.replace_history_usage(history_record, usage)
             result = self._commit_generation_canvas(project_id, canvas)
             status = str(clean_history.get("status") or "") if isinstance(clean_history, dict) else ""
             if status == "succeeded":
@@ -4576,6 +4724,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 clean_history["outputs"] = clean_history.get("outputs") or clean_media
                 detachment = self._image_result_detachment(*detached_key)
                 result = self._commit_detached_image_result(project_id, canvas, task_id, clean_history, detachment)
+                soon_h3_usage.replace_history_usage(history_record, soon_h3_usage.merge_history_usage(None, clean_history))
                 self._set_generated_media_lifecycle(project_id, generated_asset_ids, "succeeded")
                 if not partial:
                     self._detached_browser_image_tasks.pop(detached_key, None)
@@ -4688,6 +4837,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     node["pending"] = 0
                     node.pop("_generationBatchApplied", None)
             history = copy.deepcopy(self._histories.get(project_id, []))
+            owned_usage = self._image_usage_history(history, node_id, completed_task_id) if media_kind == "image" else None
+            usage = soon_h3_usage.merge_history_usage(owned_usage, clean_history) if media_kind == "image" else {}
+            soon_h3_usage.replace_history_usage(clean_history, usage)
             # #83：同记录的 partial 与 final 累加合并，历史与节点不能丢失已写回的输出。
             if history_id:
                 existing_index = next(
@@ -4705,6 +4857,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     for key, value in clean_history.items():
                         if key != "outputs":
                             merged_record[key] = copy.deepcopy(value)
+                    soon_h3_usage.replace_history_usage(merged_record, usage)
                     if retire_image_poll:
                         merged_record.pop("image_poll", None)
                     if retire_video_poll:
@@ -4741,6 +4894,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     self._order_image_result_download_outputs(node, current_record)
                 self._order_browser_partial_retry(node, history, current_record)
             self._persist_settlement_history(project_id, history)
+            soon_h3_usage.replace_history_usage(history_record, usage)
             # 去重账本不能随已删除的历史无限增长。
             live_ids = {str(item.get("id") or "") for item in history}
             if merge_ledger is not None:
@@ -5038,6 +5192,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             item.pop(AUTO_ARCHIVED_REFS, None)
                             item.pop(WITHDRAWN_HISTORY_REFS, None)
                             item.pop("result_detached_reason", None)
+                            soon_h3_usage.replace_history_usage(item, {})
                             incoming.append(item)
                     incoming_by_id = {
                         str(item.get("id")): item

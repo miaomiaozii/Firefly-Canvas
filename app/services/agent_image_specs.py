@@ -3,10 +3,11 @@
 from math import gcd
 
 from app.core import (
-    effective_protocol, gemini_image_config, is_codex_provider, is_gemini_cli_provider,
-    is_minimax_provider, is_runninghub_provider, is_volcengine_provider, normalize_volcengine_size, parse_size_pair,
+    effective_image_provider, effective_protocol, gemini_image_config, h3_image_model_display_names,
+    is_codex_provider, is_gemini_cli_provider, is_minimax_provider, is_runninghub_provider,
+    is_volcengine_provider, normalize_volcengine_size, parse_size_pair,
 )
-from app.services import generation
+from app.services import generation, soon_h3_fal as h3
 from app.services.providers import _soon_url_auto_provider
 from firefly_generation import SOON_RUNWARE_NB3_MODEL
 
@@ -14,12 +15,12 @@ from firefly_generation import SOON_RUNWARE_NB3_MODEL
 def agent_image_wire_fields(provider, model, size, quality, image_parameters, *, has_images=False, has_masks=False) -> dict | None:
     if not provider:
         return None
-    if str(model or '').strip().casefold() == 'minimax-h3-image':
-        from app.services import soon_h3_fal as h3
-        if h3.matches(provider, model):
-            fields = h3.wire_fields(size, image_parameters or {})
-            dimensions = fields['image_size']
-            return {'size': f"{dimensions['width']}x{dimensions['height']}", 'output_format': fields['output_format']}
+    if h3.matches(provider, model):
+        fields = h3.wire_fields(size, image_parameters or {})
+        dimensions = fields['image_size']
+        return {'size': f"{dimensions['width']}x{dimensions['height']}", 'output_format': fields['output_format']}
+    if h3.model_channel(model) == 'media':
+        return None
     if str(model or '').strip().casefold() == SOON_RUNWARE_NB3_MODEL:
         from app.services import soon_runware
         if soon_runware.runware_nb3_matches(provider, model):
@@ -66,8 +67,13 @@ def agent_image_preflight_spec(plan):
         if width and height:
             divisor = gcd(width, height)
             aspect_ratio = f'{width // divisor}:{height // divisor}'
-    return {'model': plan.route.model, 'provider': plan.route.provider_id,
+    spec = {'model': plan.route.model, 'provider': plan.route.provider_id,
             'size': size, 'aspect_ratio': aspect_ratio,
             'resolution': fields.get('image_size') or fields.get('resolution') or fields.get('area') or None,
             'quality': fields.get('quality') or None, 'output_format': fields.get('output_format') or None,
             'count': request.count}
+    if plan.provider and h3.model_channel(plan.route.model):
+        effective = effective_image_provider(plan.provider)
+        if name := h3_image_model_display_names(effective).get(plan.route.model):
+            spec['display_name'] = name
+    return spec

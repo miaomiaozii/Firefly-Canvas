@@ -68,6 +68,7 @@ from firefly_generation import SOON_RUNWARE_NB3_MODEL
 from firefly_projects import CleanupDrift, ProjectDocumentUnavailable, ProjectImageReferenceError, _read_json, image_result_detachment_reason
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
+from app import soon_h3_usage
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS, historical_image_retry_hint
 from app.routers import api_image_task_query as _api_image_task_query
 _from_main_names = ['FIREFLY_PROJECT_STORE', 'FLY_MAX_PACKAGE_BYTES', 'LOCAL_UPLOAD_DIR', 'PROJECT_AGENT_MAX_PENDING', 'PROJECT_AGENT_MAX_PER_NODE', 'PROJECT_MEDIA_IMPORT_MAX_PER_PROJECT', 'PROJECT_VIDEO_REFERENCE_INLINE_MAX_BYTES', '_agent_active_counts', '_agent_apply_mutations', '_agent_mark_recovered_uncertain', '_agent_result_node', '_agent_submit_task', '_agent_task_node', '_local_upload_item', '_photoshop_mark_returned', '_photoshop_prune_requests_locked', '_photoshop_request_snapshot', 'archive_project_generated_image', 'archive_project_generated_video', 'cleanup_project_generation_orphans', 'execute_canvas_video', 'execute_project_video_generation', 'export_project_package', 'finalize_visible_project_conversation_terminal', 'forget_project_conversation_durable', 'generate_ai_image', 'generate_project_video', 'generate_video_preview_image', 'get_api_provider', 'load_api_providers', 'local_edit_adapter', 'manager', 'now_ms', 'output_file_from_url', 'persist_project_conversation_pending', 'preflight_project_video_providers', 'project_agent_cancel_task', 'project_agent_connected_inputs', 'project_agent_retry_task', 'project_has_active_conversation', 'project_image_references', 'project_lifecycle_store_call', 'project_media_adapter_path', 'project_media_source_path', 'project_store_call', 'project_video_adapter_incompatible_parameters', 'project_video_all_references', 'project_video_references', 'provider_env_key_value', 'reserve_project_media_import', 'route_image_generation', 'route_video_generation', 'run_project_image_task', 'run_project_video_task', 'runninghub_api_key', 'runninghub_model_definition', 'runninghub_wallet_key_value', 'schedule_project_conversation_task', 'video_adapter_incompatible_parameters']
@@ -475,7 +476,8 @@ def durable_project_image_task(canvas: Mapping[str, Any], task_id: str, *, for_p
             'upstream_task_id': record.get('upstream_task_id') or '',
             'history_record': copy.deepcopy(record),
             **{key: record[key] for key in ('source_node_id', 'op_id', AUTO_ARCHIVED_REFS, 'submission_unknown', 'bound_image_poll',
-                                            'candidate_outcomes', 'retry_missing_count', 'partial_generation') if key in record},
+                                            'candidate_outcomes', 'retry_missing_count', 'partial_generation',
+                                            'h3_channel', 'h3_usage_estimate') if key in record},
         }
     for node in canvas.get('nodes') or []:
         if not isinstance(node, dict):
@@ -836,7 +838,18 @@ def _image_poll_route_digest(provider, task_id, model):
     return hashlib.sha256(image_task_url_for_provider(provider, task_id, model=model).encode()).hexdigest()
 
 
-async def _bound_image_poll_profile(project_id, provider_id, history_id, index, receipt):
+def _h3_usage_observation(project_id, task_id, index, slot, raw, total):
+    if (not slot.get('soon_h3') or not slot.get('task_id') or not isinstance(raw, dict)
+            or 'h3_result_usage' not in raw or raw.get('request_id') != slot['task_id']):
+        return {}
+    fields = soon_h3_usage.history_fields(slot.get('channel', 'fal'), total)
+    key = soon_h3_usage.receipt_request_key(project_id, task_id, index, slot)
+    if not fields or not key:
+        return {}
+    return {**fields, 'h3_usage_observations': {str(index): {'request_key': key, 'usage': raw['h3_result_usage']}}}
+
+
+async def _bound_image_poll_profile(project_id, provider_id, history_id, index, receipt, *, saved_h3_urls=None):
     model = receipt['model']
     task_id = receipt['task_id']
     try:
@@ -857,22 +870,27 @@ async def _bound_image_poll_profile(project_id, provider_id, history_id, index, 
         if not soon_runware.runware_nb3_matches(provider, model):
             raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
     fal = None
+    h3_channel = None
     if receipt.get('fal'):
-        try:
-            path = _private_image_poll_path(project_id, history_id, index)
-            fal = json.loads(await asyncio.to_thread(path.read_text, encoding='utf-8'))
-        except (OSError, ValueError) as exc:
-            raise _ImageOutcomeUnknown('原查询地址已不可用。' + _IMAGE_UNKNOWN) from exc
+        if saved_h3_urls is not None and receipt.get('soon_h3'):
+            fal = saved_h3_urls
+        else:
+            try:
+                path = _private_image_poll_path(project_id, history_id, index)
+                fal = json.loads(await asyncio.to_thread(path.read_text, encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise _ImageOutcomeUnknown('原查询地址已不可用。' + _IMAGE_UNKNOWN) from exc
         if not isinstance(fal, dict) or any(not isinstance(fal.get(key), str)
                                             for key in ('endpoint', 'prefix', 'status', 'result')):
             raise _ImageOutcomeUnknown('原查询地址已不可用。' + _IMAGE_UNKNOWN)
         if receipt.get('soon_h3'):
             from app.services import soon_h3_fal as h3
-            if (not h3.matches(provider, model) or fal['endpoint'] not in h3.ENDPOINTS or fal['prefix'] != 'fal'
-                    or receipt.get('fal_digest') != h3.receipt_digest(fal)
-                    or any(fal.get(action) and h3.request_url(fal[action], task_id, action) != fal[action]
-                           for action in ('status', 'result', 'cancel'))):
+            h3_channel = receipt.get('channel', 'fal')
+            if not h3.matches(provider, model) or receipt.get('fal_digest') != h3.receipt_digest(fal):
                 raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
+            if (fal.get('channel_mismatch') or h3_channel != h3.model_channel(model)
+                    or not h3.receipt_matches(fal, task_id, h3_channel, model)):
+                raise _ImageOutcomeUnknown(h3.CHANNEL_MISMATCH)
         else:
             spec = _image_generation.fal_request_spec(provider, model)
             if (
@@ -887,6 +905,8 @@ async def _bound_image_poll_profile(project_id, provider_id, history_id, index, 
         headers = _app_main.api_headers(provider=provider, model=fal['endpoint'] if fal and not receipt.get('soon_h3') else model)
     except HTTPException as exc:
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED) from exc
+    if h3_channel is not None:
+        headers = h3.channel_headers(headers, h3_channel)
     if provider_identity(provider, headers, model=model) != receipt['identity']:
         raise _ImageOutcomeUnknown(_IMAGE_ACCOUNT_CHANGED)
     if 'route_digest' in receipt and receipt['route_digest'] != _image_poll_route_digest(provider, task_id, model):
@@ -922,12 +942,14 @@ async def cancel_bound_h3_image_requests(project_id, provider_id, receipt) -> bo
     return bool(unresolved) and confirmed == len(unresolved)
 
 
-async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt, *, manual=False, before_poll=None):
+async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt, *, manual=False, before_poll=None,
+                             saved_h3_urls=None):
     model = receipt['model']
     task_id = receipt['task_id']
     if not manual and receipt['deadline'] <= time.time():
         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
-    provider, headers, fal = await _bound_image_poll_profile(project_id, provider_id, history_id, index, receipt)
+    provider, headers, fal = await _bound_image_poll_profile(
+        project_id, provider_id, history_id, index, receipt, saved_h3_urls=saved_h3_urls)
     if receipt.get('soon_runware'):
         from app.services import soon_runware
         return await soon_runware.runware_nb3_reopen(provider, task_id, headers, manual=manual)
@@ -998,16 +1020,16 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     metadata = hooks.metadata if hooks else {}
     classify = hooks and hooks.failure_policy
     batch_item = bool(classify and metadata.get('retry_batch_id'))
-    # #585/#680：这两条队列路由在 Agent 路径上也要有回执，且服务商确认失败后不得自动重发。
-    queued_route = False
-    if str(route.model or '').strip().casefold() in ('minimax-h3-image', SOON_RUNWARE_NB3_MODEL):
-        from app.services import soon_h3_fal as h3, soon_runware
+    from app.services import soon_h3_fal as h3, soon_runware
+
+    # #585/#680：队列路由在 Agent 路径上也要有回执，且服务商确认失败后不得自动重发。
+    h3_route = queued_route = False
+    if h3.model_channel(route.model) or str(route.model or '').strip().casefold() == SOON_RUNWARE_NB3_MODEL:
         selected = (getattr(hooks, 'approved_provider', None) if hooks else None) or get_api_provider(route.provider_id)
-        queued_route = bool(selected and (h3.matches(selected, route.model)
-                                          or soon_runware.runware_nb3_matches(selected, route.model)))
-        if restart:
-            queued_route = queued_route or any(slot.get('soon_h3') or slot.get('soon_runware')
-                                               for slot in restart['receipt']['slots'].values())
+        restored = (restart or {}).get('receipt', {}).get('slots', {}).values()
+        h3_route = bool(selected and h3.matches(selected, route.model)) or any(slot.get('soon_h3') for slot in restored)
+        queued_route = (h3_route or bool(selected and soon_runware.runware_nb3_matches(selected, route.model))
+                        or any(slot.get('soon_runware') for slot in restored))
     agent_poll = (batch_item or queued_route) and bool(metadata.get('op_id') and metadata.get('source_node_id'))
     provider_errors = {}
     received_output = False
@@ -1070,6 +1092,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         return '服务商生成失败', raw
 
     prior_history = (restart or {}).get('history') or {}
+    h3_usage = (soon_h3_usage.merge_history_usage(prior_history, soon_h3_usage.history_fields(
+        h3.model_channel(route.model), payload.n)) if h3_route else {})
     started_at = prior_history.get('created_at') or _app_main.now_ms()
     generated_items = copy.deepcopy(prior_history.get('outputs') or [])
     preexisting_asset_ids = set()
@@ -1130,6 +1154,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             return
         task['status'] = 'running'
         task['updated_at'] = time.time()
+        task.update({key: h3_usage[key] for key in ('h3_channel', 'h3_usage_estimate') if key in h3_usage})
     update_project_image_task_progress(task_id, 'preparing_reference')
     try:
         preexisting_asset_ids = {item.get('asset_id') for item in await asyncio.to_thread(_app_main.project_store_call, 'list_media', project_id) if item.get('asset_id')}
@@ -1188,13 +1213,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 raise_if_project_image_task_cancelled(task_id)
                 await set_candidate_phase(candidate_index, 'uploading' if references else 'provider_generating')
                 _open_reference_preparation()  # 本子任务内开 box：同一 await 链上的预算发送才能把报告写回来
-                nonlocal received_output
+                nonlocal received_output, h3_usage
                 token = AGENT_IMAGE_ATTEMPT.set(bool(classify))
                 accepted_token = AGENT_IMAGE_ACCEPTED.set(False)
                 slot = receipt['slots'].get(str(candidate_index), {})
 
                 async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None,
-                                     soon_reference_edit=False, soon_h3=False, soon_runware=False):
+                                     soon_reference_edit=False, soon_h3=False, soon_runware=False, h3_channel=None):
                     # Persist before the first GET, including when it never returns.
                     if fal is not None or soon_runware:
                         poll_timeout = _image_generation.RESPONSES_POLL_MAX_SECONDS
@@ -1211,7 +1236,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         'deadline': min(deadline, time.time() + poll_timeout),
                         # A no-reference or legacy job can share this model but use a different auth profile.
                         **({'soon_reference_edit': True} if soon_reference_edit else {}),
-                        **({'soon_h3': True, 'fal_digest': h3.receipt_digest(fal)} if soon_h3 else {}),
+                        **({'soon_h3': True, 'fal_digest': h3.receipt_digest(fal), 'channel': h3_channel,
+                            **({'channel_mismatch': True} if fal.get('channel_mismatch') else {})} if soon_h3 else {}),
                         **({'soon_runware': True} if soon_runware else {}),
                         **({'fal': True} if fal is not None else
                            {'route_digest': _image_poll_route_digest(provider, upstream_id, model)}
@@ -1360,6 +1386,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 if not candidates:
                     candidates = [image_data]
                 provider_elapsed = _app_main.now_ms() - candidate_start
+                poll_slot = receipt['slots'].get(str(candidate_index), {})
+                observed_usage = (_h3_usage_observation(project_id, task_id, candidate_index, poll_slot, raw, payload.n)
+                                  if h3_route else {})
+                if observed_usage:
+                    h3_usage = soon_h3_usage.merge_history_usage(h3_usage, observed_usage)
+                    with CANVAS_TASK_LOCK:
+                        if current := CANVAS_TASKS.get(task_id):
+                            current.update(h3_channel=h3_usage['h3_channel'], h3_usage_estimate=h3_usage['h3_usage_estimate'])
                 await set_candidate_phase(candidate_index, 'receiving')
                 result_queue = downloads(_app_main)
                 checkpoint_history = {'id': progress_history_id, 'task_id': task_id,
@@ -1367,7 +1401,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     'status': 'generated_pending_download', 'prompt': payload.prompt, 'executed_prompt': executed_prompt,
                     'created_at': started_at, 'createdAt': started_at, 'result_node_id': payload.result_node_id,
                     'actual_provider_id': route.provider_id, 'actual_model': route.model, 'model': route.model,
-                    'route': route.to_dict(), 'request_payload': payload.model_dump(), 'outputs': [], **metadata}
+                    'route': route.to_dict(), 'request_payload': payload.model_dump(), 'outputs': [], **metadata, **h3_usage}
                 store_reference_reports(checkpoint_history)
                 download_ids = {}
                 if any(str(candidate.get('value', '')).startswith(('https://', 'http://')) for candidate in candidates):
@@ -1375,10 +1409,18 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     provider = approved or get_api_provider(route.provider_id)
                     if not provider or provider.get('id') != route.provider_id:
                         raise ProjectStoreError('原服务商配置不可用，已停止结果下载')
-                    poll_slot = receipt['slots'].get(str(candidate_index), {})
+                    h3_request = (poll_slot.get('task_id') if h3_route and poll_slot.get('soon_h3')
+                                  and isinstance(raw, dict) and raw.get('request_id') == poll_slot.get('task_id') else None)
+                    if h3_request:
+                        _, _, urls = await _bound_image_poll_profile(project_id, route.provider_id,
+                            progress_history_id, candidate_index, poll_slot)
+                        await asyncio.to_thread(_app_main.project_store_call, 'save_h3_result_download_receipt',
+                            project_id, payload.result_node_id, task_id, progress_history_id, h3_request,
+                            candidate_index, poll_slot, urls)
+                        raw = {**raw, 'task_id': h3_request}
                     download_ids = await result_queue.checkpoint(project_id, checkpoint_history, candidates, raw,
                         provider, mutate=hooks.mutate if hooks else None,
-                        candidate_index=None if hooks and not classify else candidate_index,
+                        candidate_index=None if hooks and not classify and not h3_request else candidate_index,
                         **({'soon_reference_edit': True} if poll_slot.get('soon_reference_edit') else {}))
                 published = True
                 slot_outputs = []
@@ -1427,7 +1469,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     # Keep the pending slot placeholders until the other browser candidates settle.
                     partial_start = _app_main.now_ms()
                     partial_timestamp = partial_start
-                    partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id}
+                    partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id, **h3_usage}
                     partial_canvas = None
                     try:
                         partial_canvas = await asyncio.to_thread(
@@ -1566,6 +1608,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         timestamp = _app_main.now_ms()
         history_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'succeeded', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': timestamp, 'runMs': max(0, timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries(generated_items, 'image'), 'result_node_id': payload.result_node_id}
         history_record.update(metadata)
+        history_record.update(h3_usage)
         store_reference_reports(history_record)
         history_record['download'] = None
         raise_if_project_image_task_cancelled(task_id)
@@ -1714,9 +1757,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         retrieval_only = not hooks and bool(unresolved) and all(map(_image_slot_retrievable, unresolved.values()))
         unknown = (not hooks or agent_poll) and not retrieval_only and (
             bool(unresolved) or getattr(cause, 'submission_unknown', False))
+        unknown_detail = (h3.CHANNEL_MISMATCH if any(slot.get('channel_mismatch') for slot in unresolved.values())
+                          else _IMAGE_UNKNOWN)
         # Keep the sanitized sibling summary; the separate uncertainty flag carries the charge warning.
         if (unknown or retrieval_only) and not (browser_batch and written_slots and exc is browser_batch_failure):
-            detail = _IMAGE_RETRIEVAL if retrieval_only else _IMAGE_UNKNOWN
+            detail = _IMAGE_RETRIEVAL if retrieval_only else unknown_detail
         bound_poll = (not hooks or agent_poll) and (restart is not None or bool(accepted))
         upstream_task_id = str(getattr(cause, 'upstream_task_id', '') or
                                next((slot['task_id'] for slot in unresolved.values() if slot.get('task_id')),
@@ -1744,6 +1789,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         history_id = progress_history_id if partial_generation or (agent_poll and bound_poll) or written_slots else f'generation-{uuid.uuid4().hex}'
         failure_record = {'id': history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
+        failure_record.update(h3_usage)
         if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected)):
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
         if isinstance(cause, ImageSubmitNotSent) and not unknown:
@@ -1771,7 +1817,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 policy['retry_after_seconds'] = max(outcome.get('retry_after_seconds', 0)
                                                     for outcome in provider_errors.values())
             if unknown and agent_poll:
-                policy = {**policy, 'failure': {'code': 'IMAGE_SUBMISSION_UNKNOWN', 'message': _IMAGE_UNKNOWN},
+                policy = {**policy, 'failure': {'code': 'IMAGE_SUBMISSION_UNKNOWN', 'message': unknown_detail},
                           'replay_safe': False, 'automatic_retry': False}
             detail = policy['failure']['message']
             failure_record.update(policy, error=detail)
@@ -2459,7 +2505,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
         pending = task['status'] == 'pending'
         receipt = _agent_image_receipt(task, canvas)
         node = next((node for node in canvas['nodes'] if node.get('id') == task['result_node_id']), None)
-        if not receipt or node is None or not await asyncio.to_thread(recovered_generation_writer, project_id, task):
+        write = await asyncio.to_thread(recovered_generation_writer, project_id, task) if receipt and node else None
+        if write is None:
             return None
         history_id = receipt['history_id']
         total = int(task['request_payload'].get('n') or 1)
@@ -2482,6 +2529,7 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
             pass  # A broken checkpoint cannot authorize a different retrieval or a new submission.
 
         retained = []
+        h3_usage = {}
         published = {item.get('output_id'): item for item in prior.get('outputs') or []}
         for index in map(str, range(total)):
             slot = slots.setdefault(index, {'dispatching': True})
@@ -2498,7 +2546,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                 try:
                     async with asyncio.timeout(min(10, _app_main.AI_REQUEST_TIMEOUT)):
                         recovered[ordinal] = await result_queue.archive(history_id, item['id'], agent_recovery=True,
-                            project_id=project_id, generation=download_generation)
+                            project_id=project_id, generation=download_generation,
+                            **({'refresh': _recover_project_image_result_link} if slot.get('soon_h3') else {}))
                 except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
                     pass
             await asyncio.gather(*(retrieve_original(ordinal, item) for ordinal, item in items.items()
@@ -2516,6 +2565,11 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                             if queued:
                                 slots[index]['provider_confirmed_failure'] = True
                         elif outcome == 'completed':
+                            observed = _h3_usage_observation(project_id, task_id, index, slot, raw, total)
+                            if observed:
+                                await asyncio.to_thread(write, 'merge_image_generation_usage', project_id,
+                                    task['result_node_id'], task_id, history_id, index, observed)
+                                h3_usage = soon_h3_usage.merge_history_usage(h3_usage, observed)
                             for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
                                 expected.add(ordinal)
                                 if ordinal in recovered:
@@ -2562,6 +2616,9 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                   'partial_generation': bool(error and (outputs or prior.get('outputs'))),
                   'replay_safe': False, 'automatic_retry': False,
                   'image_poll': {**receipt, 'slots': {**_image_slot_outcomes(slots), **outstanding}} if outstanding else None}
+
+        if h3_usage:
+            record.update(soon_h3_usage.merge_history_usage(prior, h3_usage))
 
         def commit_recovery():
             store = _app_main.FIREFLY_PROJECT_STORE
@@ -2667,6 +2724,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
         diagnostics = {}
         changed = False
         for index, slot in bound:
+            observed = {}
             confirmed_error = '服务商明确返回任务失败。'
             try:
                 outcome, raw = await _reopen_image_poll(
@@ -2682,6 +2740,10 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 if outcome == 'completed':
                     if not isinstance(raw, dict):
                         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
+                    observed = _h3_usage_observation(project_id, task_id, index, slot, raw, total)
+                    if observed:
+                        await asyncio.to_thread(_app_main.project_store_call, 'merge_image_generation_usage',
+                            project_id, snapshot['result_node_id'], task_id, receipt['history_id'], index, observed)
                     for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
                         item = await archive_project_generated_image(project_id, candidate, ordinal)
                         identity = _image_slot_output_key(task_id, index, ordinal)
@@ -2717,6 +2779,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                           'error': error,
                           'image_poll': {**receipt, 'slots': {**updated_outcomes, **outstanding}} if outstanding else None,
                           'outputs': outputs}
+                if observed:
+                    record.update(soon_h3_usage.merge_history_usage(prior, observed))
                 if recovered:
                     canvas = await asyncio.to_thread(
                         _app_main.project_store_call, 'complete_image_generation', project_id,
@@ -2771,6 +2835,35 @@ async def _recover_bound_image_once(project_id, task_id, task):
         with CANVAS_TASK_LOCK:
             _MANUAL_IMAGE_POLLS.discard(key)
 
+async def _recover_h3_result_link(queue, item, model):
+    project_id, history_id = queue['project_id'], queue['history_id']
+    request_id = item['upstream_task_id']
+    try:
+        saved = await asyncio.to_thread(_app_main.project_store_call, 'load_h3_result_download_receipt',
+            project_id, queue['node_id'], queue['task_id'], history_id, queue['generation'], item['id'], request_id)
+        slot = saved['slot']
+        if not slot.get('soon_h3') or slot.get('model') != model or slot.get('task_id') != request_id:
+            raise ResultLinkExpired(EXPIRED)
+        outcome, raw = await _reopen_image_poll(project_id, queue['provider_id'], history_id,
+            saved['candidate_index'], slot, manual=True, saved_h3_urls=saved['urls'])
+        if outcome == 'failed':
+            raise ResultLinkExpired(EXPIRED)
+        if outcome != 'completed':
+            raise ResultRecoveryPending('原任务查询暂不可用，可重新取回')
+        candidate = extract_images(raw)[item['upstream_output_index']]
+        if not str(candidate.get('value', '')).startswith(('https://', 'http://')):
+            raise ResultLinkExpired(EXPIRED)
+        return result_metadata(candidate, raw, time.time())
+    except httpx.HTTPError as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {403, 404, 410}:
+            raise ResultLinkExpired(EXPIRED) from None
+        raise ResultRecoveryPending('原任务查询暂不可用，可重新取回') from None
+    except (KeyError, IndexError, ValueError, HTTPException, ProjectStoreError) as exc:
+        if isinstance(exc, (ResultLinkExpired, ResultRecoveryPending)):
+            raise
+        raise ResultLinkExpired(EXPIRED) from None
+
+
 async def _recover_project_image_result_link(queue, item):
     """ADR 0017: query the original Soon task; never submit a generation."""
     from firefly_generation import is_soon_provider
@@ -2793,10 +2886,11 @@ async def _recover_project_image_result_link(queue, item):
     model = queue.get('model') or original.get('actual_model') or (original.get('route') or {}).get('model') or original.get('model')
     if not isinstance(model, str) or not model.strip():
         raise ResultLinkExpired(EXPIRED)
-    if model.strip().casefold() == 'minimax-h3-image':
-        from app.services import soon_h3_fal as h3
-        if h3.matches(provider, model):
-            raise ResultLinkExpired(EXPIRED)  # The generic endpoint is not this Fal task's result address.
+    from app.services import soon_h3_fal as h3
+    if h3.model_channel(model):
+        if not h3.matches(provider, model):
+            raise ResultLinkExpired(EXPIRED)
+        return await _recover_h3_result_link(queue, item, model)
     if model.strip().casefold() == SOON_RUNWARE_NB3_MODEL:
         from app.services import soon_runware
         if soon_runware.runware_nb3_matches(provider, model):

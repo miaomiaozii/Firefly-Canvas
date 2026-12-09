@@ -737,6 +737,7 @@ def route_image_generation(
     provider_id: str = "",
     model: str = "",
     bounded_image_specs: Mapping[str, Mapping[str, Any]] | None = None,
+    allow_resolution_variant: Callable[[Mapping[str, Any], str], bool] | None = None,
 ) -> GenerationRoute:
     """Choose a compatible online model without modifying request parameters."""
     pinned_provider = str(provider_id or "").strip().lower()
@@ -763,7 +764,9 @@ def route_image_generation(
             if effective_model not in known_models:
                 effective_model = _resolve_display_model_name(provider, effective_model) or effective_model
             variant = ""
-            if resolution_tag in {"2k", "4k"}:
+            if resolution_tag in {"2k", "4k"} and (
+                allow_resolution_variant is None or allow_resolution_variant(provider, effective_model)
+            ):
                 if effective_model == "nano-banana":
                     variant = "nano-banana-hd"
                 elif not re.search(r"-(?:1k|2k|4k)$", effective_model):

@@ -1,5 +1,6 @@
 """#465 admission for canvas image generation (project, Agent and legacy canvas)."""
-from firefly_generation import ModelRoutingError, checked_image_model, checked_image_models
+from app.core import checked_effective_image_model, effective_image_provider
+from firefly_generation import ModelRoutingError, checked_image_models
 
 
 def require_canvas_image_provider(provider_id):
@@ -17,14 +18,16 @@ def select_canvas_image_model(providers, provider_id, model):
         raise ModelRoutingError(f'服务商 {label} 不存在或未启用，请在全局设置中启用服务商并勾选生图模型。',
                                 code='image_provider_unavailable')
 
+    provider = effective_image_provider(provider)
     checked = checked_image_models(provider)
     name = provider.get('name') or target
     no_models = f'服务商 {name} 未勾选可用的生图模型，请在全局设置中勾选。'
     model = str(model or '').strip()
-    canonical = checked_image_model(provider, model) if model else ''
+    canonical = checked_effective_image_model(provider, model) if model else ''
     if model and not canonical:
         names = list(dict.fromkeys(item.get('name') or item['id'] for item in providers
-                                   if item.get('enabled', True) and checked_image_model(item, model)))
+                                   if item.get('enabled', True)
+                                   and checked_effective_image_model(effective_image_provider(item), model)))
         hint = (f'请切换服务商到 {"、".join(names)}，或重新选择模型。' if names
                 else '该模型未在任何服务商中启用，请在全局设置里勾选，或换一个模型。')
         raise ModelRoutingError(f'当前模型 {model} 不在服务商 {name} 中。{hint}' + (no_models if not checked and names else ''),

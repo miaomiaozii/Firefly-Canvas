@@ -131,7 +131,7 @@ function settingsDom(ctx, harness) {
     return fire;
 }
 
-async function setup({ embedded = false, savedTheme = 'dark', initialAppliedTheme = 'dark', search = '' } = {}) {
+async function setup({ embedded = false, savedTheme = 'dark', initialAppliedTheme = 'dark', search = '', language = 'en', tasks = [] } = {}) {
     const { ctx, harness } = createCanvasContext();
     const fire = settingsDom(ctx, harness);
     const el = id => ctx.document.getElementById(id);
@@ -159,7 +159,7 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
     ctx.location.search = search;
     ctx.location.assign = path => navigation.push(path);
     ctx.history = { length: 1, back: () => navigation.push('back') };
-    ctx.StudioI18n = { lang: () => 'en', t: key => key };
+    ctx.StudioI18n = { lang: () => language, t: key => key };
     ctx.scrollTo = () => {};
     ctx.fetch = async (url, options = {}) => {
         if (options.method) return new Promise(resolve => {
@@ -170,7 +170,8 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
         if (url === preferencesUrl) return response({ preferences, theme_saved: savedTheme !== null });
         if (url === providersUrl) return response(providerSnapshot);
         if (url === `${settingsUrl}/chat-dock`) return response({ available: false });
-        if (url.startsWith('/api/global-tasks?') || url === '/api/config/data-diagnostics') return response({});
+        if (url.startsWith('/api/global-tasks?')) return response({tasks});
+        if (url === '/api/config/data-diagnostics') return response({});
         throw new Error(`Unexpected fetch: ${url}`);
     };
     const end = settingsScript.lastIndexOf('})();');
@@ -217,6 +218,81 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
         },
     };
 }
+
+function h3ConsoleTask(id, channel, status, overrides = {}) {
+    const complete = status === 'known';
+    return {
+        task_id: id, h3_channel: channel, status: 'running', kind: 'image', project_id: 'p1', model: 'MiniMax-h3-image',
+        h3_usage_estimate: {
+            pricing_version: 'soon-h3-v1', status,
+            known_candidates: status === 'unknown' ? 0 : 1, total_candidates: complete ? 1 : 2,
+            estimated_cost_usd: complete ? 0.1048467 : null,
+            input_text_tokens: complete ? 8495 : null,
+            input_image_tokens: complete ? 15366 : null,
+            output_image_tokens: complete ? 16384 : null,
+            ...overrides,
+        },
+    };
+}
+
+const consoleRow = (page, id) => page.el('taskConsoleList').querySelector(`[data-task-id="${id}"]`);
+
+test('#683 H3 list and details distinguish estimated USD from recorded cost', async () => {
+    const page = await setup({tasks: [
+        {...h3ConsoleTask('known', 'fal', 'known', {request_key: 'private-key'}), cost_usd: 0.002},
+        h3ConsoleTask('partial', 'media', 'partial', {estimated_cost_usd: 999, input_text_tokens: 999}),
+        h3ConsoleTask('unknown', 'media', 'unknown'),
+        h3ConsoleTask('invalid', 'fal', 'known', {input_image_tokens: '0'}),
+        h3ConsoleTask('zero', 'fal', 'known', {
+            estimated_cost_usd: 0, input_text_tokens: 0, input_image_tokens: 0, output_image_tokens: 0,
+        }),
+        {...h3ConsoleTask('legacy', undefined, 'known'), cost_usd: 0.007},
+        {...h3ConsoleTask('other', 'fal', 'known'), kind: 'video'},
+    ]});
+    const known = consoleRow(page, 'known');
+    assert.equal(known.querySelector('details').open, false);
+    assert.match(known.querySelector('summary').textContent, /H3 channel: Fal · Estimated image cost \(not a bill\): \$0\.1048467 USD$/);
+    assert.match(known.querySelector('.task-console-meta').textContent, /Recorded cost: \$0\.0020$/);
+    assert.match(known.querySelector('details p').textContent, /whole task; not a bill.*1\/1.*Input text 8,495.*Input image 15,366.*Output image 16,384/);
+    assert.doesNotMatch(known.textContent, /private-key/);
+    const partial = consoleRow(page, 'partial');
+    assert.match(partial.querySelector('summary').textContent, /H3 channel: Media.*Incomplete.*1\/2/);
+    assert.match(partial.querySelector('.task-console-meta').textContent, /Recorded cost: —$/);
+    assert.match(consoleRow(page, 'unknown').querySelector('details p').textContent, /Unknown.*0\/2/);
+    for (const id of ['partial', 'unknown', 'invalid']) {
+        const detail = consoleRow(page, id).querySelector('details');
+        assert.doesNotMatch(detail.textContent, /\$|999|Observed tokens/);
+    }
+    assert.match(consoleRow(page, 'invalid').querySelector('summary').textContent, /Unknown/);
+    assert.match(consoleRow(page, 'zero').querySelector('summary').textContent, /\$0\.00 USD$/);
+    const legacy = consoleRow(page, 'legacy');
+    assert.match(legacy.querySelector('.task-console-meta').textContent, /· \$0\.0070$/);
+    assert.equal(legacy.querySelector('details'), null);
+    assert.equal(consoleRow(page, 'other').querySelector('details'), null);
+});
+
+test('#683 H3 details keep focus and expansion on refresh for the same task and project', async () => {
+    const tasks = [h3ConsoleTask('media', 'media', 'partial')];
+    const page = await setup({language: 'zh', tasks});
+    let detail = consoleRow(page, 'media').querySelector('details');
+    assert.match(detail.querySelector('summary').textContent, /H3 渠道: Media.*出图费用估算（非账单）: 不完整.*1\/2/);
+    detail.open = true;
+    detail.querySelector('summary').focus();
+    tasks[0] = h3ConsoleTask('media', 'media', 'known');
+    page.el('consoleRefresh').click();
+    await turn();
+    detail = consoleRow(page, 'media').querySelector('details');
+    assert.equal(detail.open, true);
+    assert.equal(page.ctx.document.activeElement, detail.querySelector('summary'));
+    assert.match(detail.querySelector('summary').textContent, /\$0\.1048467 USD/);
+    assert.match(detail.querySelector('p').textContent, /整个任务，非账单.*输入文本 8,495.*输入图像 15,366.*输出图像 16,384/);
+
+    tasks[0].project_id = 'p2';
+    page.el('consoleRefresh').click();
+    await turn();
+    assert.equal(consoleRow(page, 'media').querySelector('details').open, false);
+    assert.equal(page.ctx.document.activeElement, page.el('consoleRefresh'));
+});
 
 test('#610 normalized edits and reverts independently gate the two Save buttons', async () => {
     const page = await setup();

@@ -54,6 +54,27 @@ def make_history_record(task_id, project_id, *, status='succeeded', provider='p1
     }
 
 
+def h3_fixture(channel, known, total, *, durable=False):
+    sample = {"input_text_tokens": 8495, "input_image_tokens": 15366, "output_image_tokens": 16384}
+    complete = known == total
+    fields = {
+        "h3_channel": channel,
+        "h3_usage_estimate": {
+            "pricing_version": "soon-h3-v1",
+            "status": "known" if complete else "partial" if known else "unknown",
+            "estimated_cost_usd": 0.1048467 * known if complete else None,
+            **{key: count * known if complete else None for key, count in sample.items()},
+            "known_candidates": known,
+            "total_candidates": total,
+        },
+    }
+    if durable:
+        fields["h3_usage_observations"] = {
+            str(index): {"request_key": f"{index + 1:064x}", "usage": sample} for index in range(known)
+        }
+    return fields
+
+
 class GlobalTasksConsoleTests(unittest.TestCase):
     def setUp(self):
         # 控制台也会读取进程任务表，临时项目库为空不能隔离前序测试的任务（#467）。
@@ -85,20 +106,21 @@ class GlobalTasksConsoleTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["project"]
 
-    def _begin_task(self, project_id, node_id, task_id):
+    def _begin_task(self, project_id, node_id, task_id, *, count=1):
         canvas = self.store.open_project(project_id)["canvas"]
         if not any(node["id"] == node_id for node in canvas["nodes"]):
             canvas = self.store.apply_mutations(project_id, [
                 {"op": "upsert_node", "node": {"id": node_id, "type": "image", "x": 0, "y": 0}},
             ], base_revision=canvas["revision"])
         self.store.begin_image_generation(
-            project_id, node_id, {"taskId": task_id, "count": 1}, base_revision=canvas["revision"],
+            project_id, node_id, {"taskId": task_id, "count": count}, base_revision=canvas["revision"],
         )
 
     def _add_history(self, project_id, record):
         # Browser metadata saves cannot establish server-owned tasks or terminal rows.
         task_id, node_id = record["task_id"], record["result_node_id"]
-        self._begin_task(project_id, node_id, task_id)
+        count = record.get("h3_usage_estimate", {}).get("total_candidates", 1)
+        self._begin_task(project_id, node_id, task_id, count=count)
         if record["status"] == "succeeded":
             png = BytesIO()
             Image.new("RGB", (1, 1)).save(png, format="PNG")
@@ -240,6 +262,122 @@ class GlobalTasksConsoleTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "running")
         self.assertEqual(rows[0]["error"], "")
         self.assertTrue(rows[0]["cancellable"])
+
+    def test_h3_durable_estimates_do_not_replace_recorded_usage(self):
+        pid = self._create_project("Alpha")["id"]
+        cases = [
+            ("fal-complete", "fal", 1, 1, "succeeded"),
+            ("media-partial", "media", 1, 2, "failed"),
+            ("media-unknown", "media", 0, 1, "failed"),
+        ]
+        for task_id, channel, known, total, status in cases:
+            fields = h3_fixture(channel, known, total, durable=True)
+            # The stored estimate must come from the observations, not an incoming summary.
+            fields["h3_usage_estimate"]["estimated_cost_usd"] = 999
+            self._add_history(pid, {
+                **make_history_record(task_id, pid, status=status, model="MiniMax-h3-image"),
+                **fields,
+            })
+        self._add_history(pid, make_history_record("legacy", pid, model="MiniMax-h3-image"))
+        self.store.record_usage_turn(
+            pid, provider="test", model="test", node_id="n1",
+            usage={"input_tokens": 10, "output_tokens": 5, "cost_usd": 0.002},
+        )
+
+        response = self.client.get("/api/global-tasks")
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        rows = {row["task_id"]: row for row in data["tasks"]}
+        for task_id, channel, known, total, _ in cases:
+            row = rows[task_id]
+            self.assertEqual({key: val for key, val in row.items() if key.startswith("h3_")},
+                             h3_fixture(channel, known, total))
+            self.assertEqual(row["cost_usd"], 0.002)
+            self.assertEqual(row["tokens"], {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+        self.assertFalse(any(key.startswith("h3_") for key in rows["legacy"]))
+        self.assertEqual(data["projects"][0]["usage"], {"turns": 1, "cost_usd": 0.002, "total_tokens": 15})
+
+    def test_h3_durable_coverage_only_enriches_the_same_live_task(self):
+        pid = self._create_project("Alpha")["id"]
+        other = self._create_project("Beta")["id"]
+        for task_id, coverage in (
+            ("stale-live", 2), ("fresh-live", 0), ("same-coverage", 2), ("missing-live", 2),
+            ("other-project", 2), ("other-channel", 2), ("other-total", 2), ("unrelated-kind", 2),
+        ):
+            self._add_history(pid, {
+                **make_history_record(task_id, pid, status="failed"),
+                **h3_fixture("fal", coverage, 2, durable=True),
+            })
+        same_coverage = h3_fixture("fal", 2, 2)
+        same_coverage["h3_usage_estimate"]["estimated_cost_usd"] = 0.5
+        live_cases = [
+            ("stale-live", pid, h3_fixture("fal", 1, 2), h3_fixture("fal", 2, 2)),
+            ("fresh-live", pid, h3_fixture("fal", 1, 2), h3_fixture("fal", 1, 2)),
+            ("same-coverage", pid, same_coverage, h3_fixture("fal", 2, 2)),
+            ("missing-live", pid, {}, h3_fixture("fal", 2, 2)),
+            ("other-project", other, {}, {}),
+            ("other-channel", pid, h3_fixture("media", 0, 2), h3_fixture("media", 0, 2)),
+            ("other-total", pid, h3_fixture("fal", 1, 3), h3_fixture("fal", 1, 3)),
+            ("unrelated-kind", pid, h3_fixture("fal", 1, 2), {}),
+        ]
+        with CANVAS_TASK_LOCK:
+            for task_id, project_id, fields, _ in live_cases:
+                CANVAS_TASKS[task_id] = {
+                    "type": "project-video" if task_id == "unrelated-kind" else "project-online-image",
+                    "project_id": project_id, "status": "running", **fields,
+                }
+
+        rows = {row["task_id"]: row for row in self.client.get("/api/global-tasks").json()["tasks"]}
+        for task_id, project_id, _, expected in live_cases:
+            row = rows[task_id]
+            self.assertEqual(row["status"], "running")
+            self.assertEqual(row["project_id"], project_id)
+            self.assertIsNone(row["cost_usd"])
+            self.assertIsNone(row["tokens"])
+            self.assertEqual({key: val for key, val in row.items() if key.startswith("h3_")}, expected)
+
+    def test_h3_public_fields_allow_valid_zero_but_not_invalid_or_private_data(self):
+        pid = self._create_project("Alpha")["id"]
+        live = {"type": "project-online-image", "project_id": pid, "status": "queued"}
+        with CANVAS_TASK_LOCK:
+            for task_id, changes in {
+                "missing-tokens": {"input_image_tokens": None},
+                "negative-count": {"output_image_tokens": -1},
+                "bool-count": {"input_image_tokens": True},
+                "string-count": {"input_image_tokens": "1"},
+                "float-count": {"input_image_tokens": 1.0},
+                "bad-cost": {"estimated_cost_usd": float("inf")},
+                "unsafe-tokens": {"input_text_tokens": 2**53},
+                "wrong-version": {"pricing_version": "unrecognized"},
+                "bad-coverage": {"total_candidates": 2},
+                "empty-coverage": {"total_candidates": 0, "known_candidates": 0},
+            }.items():
+                fields = h3_fixture("media", 1, 1)
+                fields["h3_usage_estimate"].update(changes)
+                CANVAS_TASKS[task_id] = {**live, **fields}
+            CANVAS_TASKS["bad-channel"] = {**live, **h3_fixture("private-channel", 1, 1)}
+            CANVAS_TASKS["partial"] = {**live, **h3_fixture("fal", 1, 2)}
+            CANVAS_TASKS["partial"]["h3_usage_estimate"].update(estimated_cost_usd=3, input_text_tokens=1)
+            zero = h3_fixture("fal", 1, 1, durable=True)
+            zero_usage = {
+                "estimated_cost_usd": 0, "input_text_tokens": 0, "input_image_tokens": 0, "output_image_tokens": 0,
+            }
+            zero["h3_usage_estimate"].update(zero_usage, response_key="private-key", actual_prompt="private-prompt")
+            CANVAS_TASKS["zero"] = {**live, **zero, "result": {"url": "https://example.test/private-result"}}
+
+        response = self.client.get("/api/global-tasks")
+        self.assertEqual(response.status_code, 200, response.text)
+        for private in ("h3_usage_observations", "request_key", "response_key", "private-"):
+            self.assertNotIn(private, response.text)
+        rows = {row["task_id"]: row for row in response.json()["tasks"]}
+        self.assertNotIn("h3_channel", rows.pop("bad-channel"))
+        self.assertEqual(rows.pop("partial")["h3_usage_estimate"], h3_fixture("fal", 1, 2)["h3_usage_estimate"])
+        self.assertEqual(rows.pop("zero")["h3_usage_estimate"], {
+            **h3_fixture("fal", 1, 1)["h3_usage_estimate"], **zero_usage,
+        })
+        for row in rows.values():
+            self.assertEqual(row["h3_channel"], "media")
+            self.assertNotIn("h3_usage_estimate", row)
 
     def test_status_project_and_limit_filters(self):
         p1 = self._create_project("Alpha")
