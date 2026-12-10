@@ -597,8 +597,11 @@ video.node-img { object-fit:cover; background:var(--panel); }
     text-align:start;
     overflow-wrap:anywhere;
 }
-.image-format-warning { position:absolute; inset-block-start:6px; inset-inline-end:6px; z-index:3; width:10px; height:10px; border-radius:50%; background:var(--warn); box-shadow:0 0 0 2px var(--bg); cursor:help; }
+.image-format-warning { position:absolute; left:13px; top:13px; z-index:5; width:10px; height:10px; border-radius:50%; background:var(--warn); box-shadow:0 0 0 2px var(--bg); cursor:help; }
 .generation-filled-cell:has(.image-format-warning) { position:relative; }
+/* The top-right corner holds the favourite/delete actions; on hover the dot leads the resolution badge. */
+[data-output-id]:has(.image-format-warning) .image-resolution-badge,
+.image-node .node-body [data-output-id]:has(.image-format-warning) .image-resolution-badge { padding-inline-start:22px; }
 .node-hint { padding:0 12px 10px; color:var(--faint); font-size:var(--font-caption); line-height:1.35; font-weight:700; }
 .empty-node .node-hint { flex:0 0 auto; padding:0 12px 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .image-node:not(.empty-node) .node-body { min-height:0; padding:0; }
