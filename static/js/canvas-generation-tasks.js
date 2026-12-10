@@ -238,6 +238,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings, resultNode=n
             resolution:bounded?.resolution ?? (usesExplicitResolution ? (runSettings.resolution || '') : ''),
             quality:runSettings.quality || 'auto',
             output_format:runSettings.outputFormat || '',
+            ...(bounded?.background ? {background:bounded.background} : {}),
             n:count,
             reference_asset_ids,
             media_type:'image',

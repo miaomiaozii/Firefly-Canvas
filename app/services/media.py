@@ -499,15 +499,12 @@ def convert_output_to_jpg(url, quality=88):
     if ext.lower() in ['.jpg', '.jpeg']:
         return url
     jpg_path = f'{root}.jpg'
+    # #703：转 JPG 会把透明区域铺成白底，透明结果原样返回；全不透明的 alpha 丢掉不损失内容。
+    if generated_image_has_alpha(path):
+        return url
     try:
         with Image.open(path) as img:
-            if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
-                bg = Image.new('RGB', img.size, (255, 255, 255))
-                bg.paste(img.convert('RGBA'), mask=img.convert('RGBA').split()[-1])
-                img = bg
-            else:
-                img = img.convert('RGB')
-            img.save(jpg_path, 'JPEG', quality=quality, optimize=True)
+            img.convert('RGB').save(jpg_path, 'JPEG', quality=quality, optimize=True)
         try:
             root = _svc._main('ASSETS_DIR') if os.path.commonpath([os.path.abspath(_svc._main('ASSETS_DIR')), os.path.abspath(jpg_path)]) == os.path.abspath(_svc._main('ASSETS_DIR')) else _svc._main('OUTPUT_DIR')
         except ValueError:
@@ -888,7 +885,9 @@ def build_project_media_preview(project_id: str, asset_id: str, width: int, *, s
     try:
         image.thumbnail((width, width), Image.Resampling.LANCZOS)
         if image.mode not in {'RGB', 'RGBA'}:
-            converted = image.convert('RGBA' if 'transparency' in image.info else 'RGB')
+            # LA/PA 的 alpha 在独立通道里，只看 info['transparency'] 会把它们压成不透明的 RGB（#703）。
+            keep_alpha = 'A' in image.getbands() or 'transparency' in image.info
+            converted = image.convert('RGBA' if keep_alpha else 'RGB')
             image.close()
             image = converted
         temporary = preview_root / f'.{asset_id}-{width}.{uuid.uuid4().hex}.tmp'

@@ -101,13 +101,35 @@ def _nb3_geometry(size, parameters):
     raise invalid()
 
 
+def _background_error(message, parameters):
+    return HTTPException(status_code=400, detail={
+        'code': 'incompatible_image_parameters', 'message': message, 'incompatible_parameters': parameters,
+    })
+
+
+def runware_nb3_transparent(background, output_format=''):
+    """返回是否请求了透明背景；取值非法或与格式冲突时 400 并点名参数。"""
+    value = str(background or '').strip().lower()
+    if value in ('', 'default'):
+        return False
+    if value != 'transparent':
+        raise _background_error('背景只能选择默认或透明。', ['background'])
+    # #703 / ADR 0006：JPEG 没有 alpha 通道；只拒绝，不替用户改格式。
+    if str(output_format or '').strip().lower() in ('jpeg', 'jpg'):
+        raise _background_error('透明背景需要 PNG 或 WebP 输出，JPEG 不支持透明。请改选输出格式。',
+                                ['background', 'output_format'])
+    return True
+
+
 def runware_nb3_wire_fields(size, parameters):
     output_format = str(parameters.get('output_format') or 'png').strip().lower()
     output_format = 'jpeg' if output_format == 'jpg' else output_format
     if output_format not in _OUTPUT_FORMATS:
         raise HTTPException(status_code=400, detail='Nano Banana 3 仅支持 PNG、JPEG、WebP 输出。')
+    transparent = runware_nb3_transparent(parameters.get('background'), output_format)
     size, ratio, tier = _nb3_geometry(size, parameters)
-    return {'size': size, 'aspect_ratio': ratio, 'resolution': tier, 'output_format': output_format}
+    wire = {'size': size, 'aspect_ratio': ratio, 'resolution': tier, 'output_format': output_format}
+    return {**wire, 'background': 'transparent'} if transparent else wire
 
 
 def _nb3_json(response):
@@ -368,10 +390,12 @@ async def runware_nb3_generate(prompt, size, model, references, provider, parame
     wire = runware_nb3_wire_fields(size, parameters or {})
     width, height = parse_size_pair(wire['size'])
     task_uuid = str(uuid.uuid4())
-    # 其余能力（settings、联网搜索等）一律不发，保持模型默认值。
+    # #703：只有明确选了透明才发 settings，其余请求与 #680 逐字节一致；其他 settings（联网搜索等）仍不发。
     task = {'taskType': 'imageInference', 'taskUUID': task_uuid, 'model': AIR, 'positivePrompt': prompt,
             'width': width, 'height': height, 'outputFormat': _OUTPUT_FORMATS[wire['output_format']],
             'includeCost': True, 'deliveryMethod': 'async'}
+    if wire.get('background') == 'transparent':
+        task['settings'] = {'background': 'transparent'}
     values = []
     for index, ref in enumerate(images):
         value = await asyncio.to_thread(_nb3_reference_data_url, ref)

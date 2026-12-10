@@ -1365,6 +1365,8 @@ class ProjectImageGenerationRequest(BaseModel):
     quality: str = 'auto'
     # 只有声明了 output_format 参数的模型会读；空串保留各适配器自身的缺省行为。
     output_format: str = Field(default='', max_length=16)
+    # #703：只有 Runware NB3 接受 transparent；空串与 default 都表示不透明，请求逐字节不变。
+    background: str = Field(default='', max_length=16)
     n: int = 1
     reference_asset_ids: List[str] = Field(default_factory=list)
     # A browser run has already applied exclusions and @ mentions. Roles index that immutable upload list.
@@ -6008,6 +6010,23 @@ def validate_generated_image(source) -> Tuple[int, int, str]:
     if not mime_type or width <= 0 or height <= 0:
         raise ProjectStoreError('在线模型返回了不支持的图片格式')
     return (width, height, mime_type)
+
+def generated_image_has_alpha(source) -> bool:
+    # #703：只看模式会把「有 alpha 通道但全不透明」的结果当成透明，漏掉「上游没有返回透明背景」的提示。
+    try:
+        if hasattr(source, 'seek'):
+            source.seek(0)
+        with Image.open(source) as image:
+            bands = image.getbands()
+            if 'A' not in bands and 'transparency' not in image.info:
+                return False
+            alpha = image.getchannel('A') if 'A' in bands else image.convert('RGBA').getchannel('A')
+            return alpha.getextrema()[0] < 255
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
+    finally:
+        if hasattr(source, 'seek'):
+            source.seek(0)
 
 def validate_generated_video(source) -> Tuple[int, int, str]:
     """Validate a returned video container before it becomes project media."""

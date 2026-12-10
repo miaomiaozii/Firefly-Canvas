@@ -5,8 +5,8 @@ import path from 'node:path';
 import {evaluate, JS_DIR, loadModules} from './harness.mjs';
 import {editor as baseEditor} from './smart-human-handlers-harness-392.mjs';
 
-// 实测 1K 单张扣费 0.3244 积分（#704 R1：0.047013 USD × 6.9）；提示值不能低于它。
-const MEASURED_1K = 0.3244;
+// #704 R1 实测 1K 单张上游成本 0.047013 USD；提示按美元写（积分随 soon 汇率变化，#703 统一），不能低于它。
+const MEASURED_1K = 0.047013;
 const i18n = readFileSync(path.join(JS_DIR, 'i18n', 'smart-canvas.js'), 'utf8');
 
 function editor(node){
@@ -86,6 +86,8 @@ test('#704 model-mask mode sits beside the other modes with a price hint that is
 
     for(const lang of ['zh', 'en']){
         const text = priceFrom('smart.localEditMaskPrice', lang);
+        assert.match(text, lang === 'zh' ? /1K 约 US\$\d+\.\d{4}\/张/ : /1K about \$\d+\.\d{4} per image/);
+        assert.doesNotMatch(text, /积分\/张|credits\/image/);
         const amount = Number(text.match(/(\d+\.\d+)/)[1]);
         assert.ok(amount >= MEASURED_1K, `${lang} hint ${amount} is below the measured ${MEASURED_1K}`);
         assert.match(text, lang === 'zh' ? /估算.*非账单/ : /estimate.*not a bill/i);

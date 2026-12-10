@@ -2039,6 +2039,11 @@ def resolve_generation(project_id, node_id, canvas, catalog, *, saved=None, prom
         raise agent_error(400, 'INVALID_ARGUMENT', exc.message, details={'routing': exc.to_dict()}) from exc
     if providers is None:
         providers = _app_main.load_api_providers()
+    if agent_image_settings.saved_transparent_background(node, canvas, providers):
+        raise agent_error(400, 'INVALID_ARGUMENT',
+                          f'Node {node_id} saves runSettings.imageBackground=transparent, which Agent runs do not support',
+                          'Agent 暂不支持透明背景（runSettings.imageBackground），请在画布里运行这个节点。',
+                          details={'field': 'runSettings.imageBackground', 'value': 'transparent'})
     try:
         wire = ProjectImageGenerationRequest(
             **agent_image_settings.image_settings(node, canvas, providers, _app_main.model_spec_for),

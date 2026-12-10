@@ -459,7 +459,9 @@ function smartPreviewImgHtml(itemOrUrl, size=512, attrs=''){
     // #701: An 8K-scale original is too heavy for selection upgrades or automatic preview fallback.
     const longEdge = Math.max(Number(itemOrUrl?.natural_w || itemOrUrl?.width || 0), Number(itemOrUrl?.natural_h || itemOrUrl?.height || 0));
     const previewOnly = preview !== original && longEdge >= 6144;
-    return `<img src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${previewOnly ? ' data-preview-only="1"' : ''}${attrs ? ` ${attrs}` : ''}>`;
+    // #703: has_alpha is measured from pixels at archive time; CSS draws the checkerboard behind it.
+    const alpha = itemOrUrl?.has_alpha === true ? ' data-alpha="1"' : '';
+    return `<img src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${previewOnly ? ' data-preview-only="1"' : ''}${alpha}${attrs ? ` ${attrs}` : ''}>`;
 }
 function loadSmartOriginalImageDimensions(url){
     const src = displayMediaUrl({url:smartOriginalMediaUrl(url)});
@@ -3084,8 +3086,11 @@ function smartHistoryImageModelSelection(sourceSettings){
     return imageProviderSelection({...sourceSettings, engine});
 }
 function imageGenerationSelectionError(runSettings){
-    if(isApiLikeEngine(runSettings.engine) && runSettings.apiKind !== 'video') return imageProviderSelection(runSettings).error;
-    return '';
+    if(!isApiLikeEngine(runSettings.engine) || runSettings.apiKind === 'video') return '';
+    const selection = imageProviderSelection(runSettings);
+    if(selection.error) return selection.error;
+    const selected = {...runSettings, provider_id:selection.providerId, model:selection.selectedModel};
+    return apiImageBackgroundConflict(selected) ? tr('smart.backgroundJpegConflict') : '';
 }
 function sanitizeSmartApiSelection(target=settings){
     if(!target || typeof target !== 'object') return target;
@@ -3650,6 +3655,7 @@ function renderApiParams(){
                     ${renderAnglePresetControl()}
                     ${renderQualityControl()}
                     ${volcengine ? '' : renderOutputFormatControl()}
+                    ${volcengine ? '' : renderBackgroundControl()}
                 </div>
             </div>
             ${notices.length ? `<div class="image-provider-notice" role="status">${notices.map(text => `<div>${escapeHtml(text)}</div>`).join('')}
@@ -4083,6 +4089,49 @@ function renderSizePickerControl(prefix='', includeSource=false){
         </div>
     </div>`;
 }
+// #703: only the Runware NB3 spec declares background, and only boundedImageRunRequest carries it into the
+// request; without a bound capability the control is hidden so a choice can never be dropped silently.
+function apiImageBackgroundParam(sourceSettings=settings){
+    if(!apiImageBoundedCapability(sourceSettings)) return null;
+    const param = apiImageModelSpec(sourceSettings)?.parameters?.background;
+    return param && Array.isArray(param.options) ? param : null;
+}
+function apiImageBackground(sourceSettings=settings){
+    const param = apiImageBackgroundParam(sourceSettings);
+    if(!param) return '';
+    const value = String(sourceSettings.imageBackground || '');
+    return param.options.includes(value) ? value : String(param.default || '');
+}
+// ADR 0006: JPEG cannot carry alpha, and the user picks the replacement format; never switch it for them.
+function apiImageBackgroundConflict(sourceSettings=settings){
+    return apiImageBackground(sourceSettings) === 'transparent' && apiImageOutputFormat(sourceSettings) === 'jpeg';
+}
+function imageBackgroundLabel(value){
+    return tr(value === 'transparent' ? 'smart.backgroundTransparent' : 'smart.backgroundDefault');
+}
+function renderBackgroundControl(){
+    const param = apiImageBackgroundParam(settings);
+    if(!param) return '';
+    const value = apiImageBackground(settings);
+    const conflict = apiImageBackgroundConflict(settings);
+    const label = imageBackgroundLabel(value);
+    const conflictText = tr('smart.backgroundJpegConflict');
+    // #683 wording: an estimate, never a bill. Amounts stay in US$ because soon's USD-to-credit rate changes;
+    // the shared credit note matches the #704 mask-repaint hint.
+    const prices = Object.entries(param.estimated_usd?.transparent || {})
+        .map(([tier, usd]) => trf('smart.backgroundPriceTier', {tier, usd:Number(usd).toFixed(4)})).join(' · ');
+    return `<div class="smart-control background-control${conflict ? ' is-conflict' : ''}">
+        <button class="smart-pill" type="button" ${imageParamNameAttributes(conflict ? `${label} · ${conflictText}` : label)}${conflict ? ' aria-invalid="true"' : ''}><svg class="ico" aria-hidden="true"><use href="#i-${conflict ? 'triangle-alert' : 'layers'}"/></svg><span>${escapeHtml(label)}</span></button>
+        <div class="smart-popover compact-popover">
+            <div class="smart-popover-title">${escapeHtml(tr('smart.background'))}</div>
+            <div class="seg-row">
+                ${param.options.map(k => `<button type="button" class="${k === value ? 'active' : ''}" data-smart-param="imageBackground" data-smart-value="${escapeHtml(k)}">${escapeHtml(imageBackgroundLabel(k))}</button>`).join('')}
+            </div>
+            ${prices ? `<div class="background-price-note">${escapeHtml(trf('smart.backgroundPrice', {prices, creditNote:tr('smart.priceCreditNote')}))}</div>` : ''}
+            ${conflict ? `<div class="background-conflict-note" role="alert">${escapeHtml(conflictText)}</div>` : ''}
+        </div>
+    </div>`;
+}
 function renderOutputFormatControl(){
     const param = apiImageOutputFormatParam(settings);
     if(!param || !Array.isArray(param.options)) return '';
@@ -4094,8 +4143,9 @@ function renderOutputFormatControl(){
         const label = escapeHtml(String(k).toUpperCase());
         return `<button type="button" class="${selected ? 'active' : ''}" data-smart-param="outputFormat" data-smart-value="${escapeAttr(k)}"${native ? ` aria-pressed="${selected}"` : ''}>${label}${note}</button>`;
     }).join('');
-    return `<div class="smart-control output-format-control">
-        <button class="smart-pill" type="button" ${imageParamNameAttributes(value.toUpperCase())}><svg class="ico" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg><span>${escapeHtml(value.toUpperCase())}</span></button>
+    const conflict = apiImageBackgroundConflict(settings);
+    return `<div class="smart-control output-format-control${conflict ? ' is-conflict' : ''}">
+        <button class="smart-pill" type="button" ${imageParamNameAttributes(conflict ? `${value.toUpperCase()} · ${tr('smart.backgroundJpegConflict')}` : value.toUpperCase())}${conflict ? ' aria-invalid="true"' : ''}><svg class="ico" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg><span>${escapeHtml(value.toUpperCase())}</span></button>
         <div class="smart-popover compact-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.outputFormat'))}</div>
             <div class="seg-row${native ? ' native-format-options' : ''}">
@@ -4521,7 +4571,7 @@ function setDynamicSetting(key, value, {human=false}={}){
     }
     const action = human ? beginSmartSettingsHumanEdit(smartHumanSettingKeys(key), activeComposerNode(), ['outpaintSize']) : null;
     const numericKeys = new Set(['count','width','height','videoDuration','enhanceStrength','enhanceUpscaleRes','editUpscaleRes','customRatioWidth','customRatioHeight','customWidth','customHeight','msCustomRatioWidth','msCustomRatioHeight','msCustomWidth','msCustomHeight']);
-    const layoutKeys = new Set(['routingMode','anglePreset','provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoRoutingMode','videoProvider','videoModel','videoAspect','videoResolution','quality','outputFormat','count','rhConfigKey','rhPayment','rhInstanceType']);
+    const layoutKeys = new Set(['routingMode','anglePreset','provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoRoutingMode','videoProvider','videoModel','videoAspect','videoResolution','quality','outputFormat','imageBackground','count','rhConfigKey','rhPayment','rhInstanceType']);
     const previousProvider = settings.provider_id;
     settings[key] = numericKeys.has(key) && value !== '' ? Number(value) : value;
     if(key === 'provider_id'){
@@ -9311,6 +9361,12 @@ function imageResolutionBadgeHtml(img){
     const label = imageResolutionLabel(img);
     return label ? `<span class="image-resolution-badge">${escapeHtml(label)}</span>` : '';
 }
+// #703: the result is kept as delivered; the notice is the only signal that transparency was lost.
+function imageTransparencyNoticeHtml(img){
+    if(img?.transparent_missing !== true) return '';
+    const text = tr('smart.transparentMissing');
+    return `<span class="image-transparency-notice" role="status" title="${escapeAttr(text)}"><svg class="ico" aria-hidden="true"><use href="#i-triangle-alert"/></svg><span>${escapeHtml(text)}</span></span>`;
+}
 function imageNameLabel(img, fallback='image'){
     const raw = String(img?.name || fileNameFromUrl(img?.url || '') || fallback || 'image').trim();
     return raw || 'image';
@@ -10750,8 +10806,9 @@ function localEditMaskDataUrl(node){
     return paintLocalEditMask(localEditMaskStrokes(node), width, height, {binary:true}).toDataURL('image/png');
 }
 function localEditMaskPriceText(node){
-    // 只有 1K 有实测扣费；2K/4K 不给数字，避免低报。
-    return tr(String(node.generation_resolution || '1k') === '1k' ? 'smart.localEditMaskPrice' : 'smart.localEditMaskPriceUnmeasured');
+    // 只有 1K 有实测扣费；2K/4K 不给数字，避免低报。金额写美元：soon 的美元兑积分汇率会变（#703）。
+    return trf(String(node.generation_resolution || '1k') === '1k' ? 'smart.localEditMaskPrice' : 'smart.localEditMaskPriceUnmeasured',
+               {creditNote:tr('smart.priceCreditNote')});
 }
 function localEditSelectionPayload(node){
     if(node.mode === 'modify') return node.selection;
@@ -11193,7 +11250,7 @@ function nodeBodyHtml(node, layout, state=null){
     if(body === 'video') return recoveryOverlay;
     if(body === 'retrieval') return recoveryOverlay + window.canvasResultRetrieval.nodeHtml(node, layout, (source, index, style) => {
         const img = imageForDisplay(source);
-        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
+        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
     }, retrieval.group);
     if(body === 'recover') return recoveryOverlay + imageTaskRecoverBodyHtml(node, recoverTask, layout);
     if(body === 'failure') return failedGenerationBodyHtml(node, failure, layout, recoveries);
@@ -11220,14 +11277,14 @@ function nodeBodyHtml(node, layout, state=null){
         const batchSlots = !node.pending && Number(node?._batchTotal) > 1 ? Math.min(8, Number(node._batchTotal)) : 0;
         const missingSlots = isBatchSpec && fixedCellH > 0 || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
         const emptySlotHtml = Array.from({length:missingSlots}, () => `<div class="thumb-empty-slot" style="${thumbItemStyleFor(imgs[0])}" aria-hidden="true"></div>`).join('');
-        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
+        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
         const slots = partialBatch ? partialBatch.slots.map(slot => slot.imageIndex >= 0
             ? thumbHtml(imgs[slot.imageIndex], slot.imageIndex, partialBatch.slotImages[slot.index])
             : smartPartialBatchSlotHtml(partialBatch, slot, thumbItemStyleFor(partialBatch.slotImages[slot.index]))).join('') : '';
         const otherImages = imgs.map((img, i) => partialBatch?.used.has(i) ? '' : thumbHtml(img, i)).join('');
         return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${slots}${otherImages}${partialBatch ? '' : emptySlotHtml}</div>`;
     }
-    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}${imageFormatWarningHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
+    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}${imageFormatWarningHtml(imgs[0])}${imageTransparencyNoticeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
     if(body === 'regen'){
         const action = actions.regenerate
             ? `<button type="button" class="generation-failed-url" data-regenerate-node>${ico('refresh-cw')}<span>${escapeHtml(tr('smart.regenerate'))}</span></button>` : '';
@@ -14456,6 +14513,8 @@ function refreshComparePanel(){
         currentImg.dataset.proxyFallbackTried = '1';
         currentImg.src = fallback;
     };
+    if(editing.image?.has_alpha === true) currentImg.dataset.alpha = '1';
+    else delete currentImg.dataset.alpha;
     const previewSrc = displayMediaUrl(editing.image || curUrl);
     const quickPreviewSrc = smartMediaPreviewUrl(editing.image || curUrl, 1536);
     const previewToken = `${editing.node?.id || ''}:${editing.index ?? 0}:${Date.now()}`;
@@ -16013,7 +16072,9 @@ function boundedImageRunRequest(sourceSettings, capability, outpaintSize){
     const aspectRatio = explicit ? '' : boundedImageAspectRatio(effective, capability, !outpaintSize);
     const size = outpaintSize ? '' : boundedImageSizeForRun(effective, capability, aspectRatio);
     if(outpaintSize ? !boundedImageAllowsRatio(aspectRatio, capability) : !size) throw new Error(tr('smart.imageSizeInvalid'));
-    return {size, aspectRatio, resolution:explicit ? '' : effective.resolution};
+    // #703: opaque runs keep the pre-#703 payload; the server rejects background on other routes.
+    const background = apiImageBackground(sourceSettings);
+    return {size, aspectRatio, resolution:explicit ? '' : effective.resolution, ...(background === 'transparent' ? {background} : {})};
 }
 function boundedImageDimensionsAllowed(width, height, capability){
     if(!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) return false;

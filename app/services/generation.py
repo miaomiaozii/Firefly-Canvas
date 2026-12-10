@@ -3653,6 +3653,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
         # Full decoding validates the original before import; a single 8K JPEG can block the loop for >200 ms.
         width, height, mime_type = await asyncio.to_thread(validate_generated_image, BytesIO(content))
         _record_current_image_decode('image', (time.perf_counter() - started) * 1000, len(content))
+        has_alpha = generated_image_has_alpha(BytesIO(content))
         filename = generated_image_filename(index, mime_type)
         record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media', project_id, content, filename, mime_type, {**source_info, 'name': filename})
     else:
@@ -3660,6 +3661,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
         local_path = _svc._main('output_file_from_url')(value)
         if local_path:
             width, height, mime_type = validate_generated_image(local_path)
+            has_alpha = generated_image_has_alpha(local_path)
             filename = generated_image_filename(index, mime_type)
             record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, mime_type, {**source_info, 'name': filename, 'locator': value})
         elif value.startswith(('http://', 'https://')):
@@ -3683,6 +3685,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
                         log_net_error(f'在线生图结果下载失败，重试 attempt={attempt + 1}', sys.exc_info()[1])
                         await asyncio.sleep(min(8.0, 1.5 * (attempt + 1)))
                 width, height, mime_type = validate_generated_image(temporary_path)
+                has_alpha = generated_image_has_alpha(temporary_path)
                 filename = generated_image_filename(index, mime_type)
                 record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, temporary_path, filename, mime_type, {**source_info, 'name': filename, 'locator': value})
             finally:
@@ -3691,9 +3694,11 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
             raise ProjectStoreError('在线模型没有返回可归档的图片')
     store = _svc._main('FIREFLY_PROJECT_STORE')
     await asyncio.to_thread(store.prewarm_project_cover, project_id, record['asset_id'])
-    return {'asset_id': record['asset_id'], 'kind': 'image', 'name': record.get('name') or filename,
-            'natural_w': width, 'natural_h': height,
-            **validated_image_format_metadata(image_data.get('requested_format'), mime_type)}
+    output = {'asset_id': record['asset_id'], 'kind': 'image', 'name': record.get('name') or filename,
+              'natural_w': width, 'natural_h': height,
+              **validated_image_format_metadata(image_data.get('requested_format'), mime_type)}
+    # #703：只在有 alpha 时写键，不透明结果的记录与改动前完全一致。
+    return {**output, 'has_alpha': True} if has_alpha else output
 
 async def archive_project_generated_video(project_id: str, video_data: Dict[str, Any], index: int, *, store_io=asyncio.to_thread, source_locator=None) -> Dict[str, Any]:
     """Verify and atomically archive one online-video result as project media."""

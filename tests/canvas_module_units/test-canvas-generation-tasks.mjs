@@ -171,11 +171,13 @@ function loadGenerationTasksModule({ nodes = [], canvasPayload = null } = {}) {
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
     loadHostFunctions(ctx, source, ['imageProviders', 'primaryProviderId', 'volcengineProvider', 'orderedProviderModels',
         'apiProviderById', 'imageProviderSelection', 'imageGenerationSelectionError', 'isApiLikeEngine',
+        'apiImageModelSpec', 'apiImageOutputFormat', 'apiImageBackgroundParam', 'apiImageBackground', 'apiImageBackgroundConflict',
         'selectedGenerationMedia', 'generationRequestFingerprint', 'generationMediaIdentity', 'assertSavedGenerationMedia',
         'apiImageBoundedCapability', 'isLegacySoonSeedream4k', 'boundedImageRatioPair', 'assertH3RunRatio', 'assertH3RunRatioBeforeReferences',
         'generationOutpaintSize', 'prepareGenerationRequest', 'liveNode', 'projectVideoFailure',
         'applyApiVideoGenerationResult', 'resumeSavedProjectVideo']);
     ctx.AbortSignal = AbortSignal;
+    ctx.modelSpecs = {};
     loadHostFunctions(ctx, readFileSync('static/js/canvas-media-history.js', 'utf8'), ['mediaReferenceSource']);
     ctx.apiProviders = [{id:'p1', image_models:['m1']}];
     // --- 数据驱动注册表：测试显式喂数据，桩零逻辑（防「第二套假核心」） ---
@@ -2528,7 +2530,7 @@ function bindFailedImageCard(ctx, harness, node){
         isSmartGroupNode:()=>false, isSmartImageNode:()=>true, promptNodeFlowView:{},
         imageForDisplay:image=>image, escapeHtml:String, escapeAttr:String, ico:()=>'',
         mediaKindForItem:image=>image.kind, singleMediaHtml:image=>image.url,
-        imageNameBadgeHtml:()=>'', imageResolutionBadgeHtml:()=>'', imageMarkButtonHtml:()=>'',
+        imageNameBadgeHtml:()=>'', imageResolutionBadgeHtml:()=>'', imageTransparencyNoticeHtml:()=>'', imageMarkButtonHtml:()=>'',
         world:{querySelectorAll:selector=>selector === '.image-node' ? [el] : []},
     });
     const render = globalFunction(ctx, 'nodeBodyHtml');

@@ -560,8 +560,40 @@ def _history_output_entries(generated_items: Any, kind: str = '') -> List[Dict[s
                     entry[key] = item[key]
             if all(item.get(key) in TRACKED_IMAGE_OUTPUT_FORMATS for key in ('requested_format', 'actual_format')):
                 entry.update(requested_format=item['requested_format'], actual_format=item['actual_format'])
+            for key in ('has_alpha', 'transparent_missing'):
+                if item.get(key) is True:
+                    entry[key] = True
         entries.append(entry)
     return entries
+
+
+def _require_background_route(payload: ProjectImageGenerationRequest, route: Any, hooks: Any = None) -> None:
+    from app.services import soon_runware
+    if not soon_runware.runware_nb3_transparent(payload.background, payload.output_format):
+        return
+    # #703 / ADR 0006：透明背景只有 Runware NB3 认；路由落到别处时发任何请求前停下并点名，不静默丢弃。
+    provider = (getattr(hooks, 'approved_provider', None) if hooks else None) or get_api_provider(route.provider_id)
+    if not (provider and soon_runware.runware_nb3_matches(provider, route.model)):
+        raise HTTPException(status_code=400, detail={
+            'code': 'incompatible_image_parameters', 'message': '透明背景只支持 Runware 通道的 Nano Banana 3。',
+            'incompatible_parameters': ['background'],
+        })
+
+
+def _requested_transparent(request_payload: Any) -> bool:
+    # 恢复路径拿到的是落盘 dict，提交路径拿到的是请求模型；旧 payload 没有 background 字段。
+    if isinstance(request_payload, Mapping):
+        background = request_payload.get('background')
+    else:
+        background = getattr(request_payload, 'background', '')
+    return str(background or '').strip().lower() == 'transparent'
+
+
+def _flag_missing_transparency(item: Dict[str, Any], request_payload: Any) -> Dict[str, Any]:
+    # #703：要了透明却没拿到 alpha 时照常保存、不转码，只打标记交给前端提示。
+    if _requested_transparent(request_payload) and not item.get('has_alpha'):
+        item['transparent_missing'] = True
+    return item
 
 
 def durable_project_image_result(project_id: str, canvas: Mapping[str, Any], durable: Mapping[str, Any]) -> Dict[str, Any]:
@@ -756,13 +788,15 @@ def project_image_idempotency_signature(payload: Any) -> str:
         data = {}
     data.pop('idempotency_key', None)
     data.pop('base_revision', None)
-    # #396/#441：缺省的可选元数据不能改变旧持久请求的幂等签名。
+    # #396/#441/#703：缺省的可选元数据不能改变旧持久请求的幂等签名。
     if data.get('loop_intent') is None:
         data.pop('loop_intent', None)
     if not data.get('reference_roles'):
         data.pop('reference_roles', None)
     if not data.get('run_id'):
         data.pop('run_id', None)
+    if str(data.get('background') or '').strip().lower() in ('', 'default'):
+        data.pop('background', None)
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
@@ -1186,7 +1220,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             output_slots = retry_slots
         references = [] if restart else await asyncio.to_thread(project_image_references, project_id, payload.reference_asset_ids)
         executed_prompt = project_image_executed_prompt(payload)
-        image_parameters = {'width': request_snapshot.width, 'height': request_snapshot.height, 'aspect_ratio': request_snapshot.aspect_ratio, 'resolution': request_snapshot.resolution, 'media_type': request_snapshot.media_type, 'output_format': payload.output_format}
+        image_parameters = {'width': request_snapshot.width, 'height': request_snapshot.height, 'aspect_ratio': request_snapshot.aspect_ratio, 'resolution': request_snapshot.resolution, 'media_type': request_snapshot.media_type, 'output_format': payload.output_format,
+                            **({'background': 'transparent'} if _requested_transparent(payload) else {})}
         if not references:
             update_project_image_task_progress(task_id, 'provider_generating')
         scope_token = PROJECT_MEDIA_ADAPTER_PROJECT.set(project_id)
@@ -1478,6 +1513,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     except BaseException as exc:
                         raise _CandidateWriteFailure(exc) from exc
                     logger.info(f'[gen-task {task_id[:8]}] provider={provider_elapsed}ms archive={_app_main.now_ms() - archive_start}ms item={len(generated_items) + 1}/{payload.n}')
+                    _flag_missing_transparency(item, payload)
                     # Content-addressed originals may repeat; preserve the captured slot across Agent journal yields.
                     if checkpoint_id:
                         result_queue.remember_saved(progress_history_id, item, checkpoint_id, project_id=project_id)
@@ -2425,7 +2461,9 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
     try:
         recovered_items: List[Dict[str, Any]] = []
         for image_url in image_urls:
-            recovered_items.append(await archive_project_generated_image(project_id, {'type': 'url', 'value': image_url, 'mime_type': 'image/png'}, len(recovered_items)))
+            recovered_items.append(_flag_missing_transparency(await archive_project_generated_image(
+                project_id, {'type': 'url', 'value': image_url, 'mime_type': 'image/png'}, len(recovered_items)),
+                task.get('request_payload')))
     except Exception as exc:
         logger.warning(f'[recover {task_id[:8]}] 成品归档失败: {exc}')
         return {**task, 'recover': {'status': 'failed', 'error': f'成品归档失败：{str(exc)[:200]}'}}
@@ -2787,7 +2825,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                     for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
                         candidate = _image_generation._with_soon_reference_nb3_format(
                             candidate, slot['model'], snapshot['request_payload'], slot.get('soon_reference_edit'))
-                        item = await archive_project_generated_image(project_id, candidate, ordinal)
+                        item = _flag_missing_transparency(await archive_project_generated_image(project_id, candidate, ordinal),
+                                                          snapshot['request_payload'])
                         identity = _image_slot_output_key(task_id, index, ordinal)
                         recovered.append({**item, 'output_id': f'output-{identity}'})
                 outstanding = {k: v for k, v in remaining.items() if k != index}
@@ -3784,6 +3823,7 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ProjectStoreError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _require_background_route(payload, route, hooks)
     task_id = hooks.task_id if hooks else f'project_img_{uuid.uuid4().hex}'
     raced_existing = reserve_project_image_task(project_id, task_id, payload, route)
     if raced_existing is not None:

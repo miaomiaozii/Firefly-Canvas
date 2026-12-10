@@ -1012,7 +1012,7 @@ class ResultDownloads:
                             response = await stream_result(item['url'], path, item, save, before_request=verify_lease)
                     finally:
                         _PRIVATE_DOWNLOAD.reset(token)
-                    from app.core import validate_generated_image, generated_image_filename
+                    from app.core import generated_image_filename, generated_image_has_alpha, validate_generated_image
                     try:
                         started = time.perf_counter()
                         try:
@@ -1026,6 +1026,7 @@ class ResultDownloads:
                         _clear_segments(path, item)
                         _clear_result_prefix(path, item, save)
                         raise
+                    alpha = {'has_alpha': True} if generated_image_has_alpha(path) else {}
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
                         generated_image_filename(item.get('index', queue['items'].index(item)), mime), mime, digest, **scope)
@@ -1033,7 +1034,7 @@ class ResultDownloads:
                                       'natural_w': width, 'natural_h': height,
                                       'output_id': item.get('output_id', 'output-' + item_id),
                                       'output_order': item.get('index', queue['items'].index(item)),
-                                      **validated_image_format_metadata(item.get('requested_format'), mime)}
+                                      **validated_image_format_metadata(item.get('requested_format'), mime), **alpha}
                     item.update(actual_sha256=digest, status='succeeded', error='', downloaded_bytes=path.stat().st_size)
                     save()
                     path.unlink(missing_ok=True)

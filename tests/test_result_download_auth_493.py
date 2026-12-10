@@ -182,6 +182,7 @@ def auth(runtime, monkeypatch, tmp_path):
     bind_result_auth_ast('app/routers/api_project_library.py', {
         '_IMAGE_RECEIPT_KIND', '_image_slot_unresolved', 'run_project_image_task', '_recover_project_image_result_link',
         'project_image_task_cancel_requested', 'raise_if_project_image_task_cancelled', 'ImageGenerationTaskTimeout',
+        '_requested_transparent',
     }, ns)
     async def submit(provider=None):
         saved = copy.deepcopy(PROVIDER if provider is None else provider)

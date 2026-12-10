@@ -1918,6 +1918,13 @@
           "type": "enum",
           "options": ["png", "jpeg", "webp"],
           "default": "png"
+        },
+        "background": {
+          "type": "enum",
+          "options": ["default", "transparent"],
+          "default": "default",
+          "estimated_usd": {"transparent": {"1K": 0.0386, "2K": 0.0594, "4K": 0.1174}},
+          "source": "#703：Runware settings.background；R2 实测 1:1 PNG 上游成本 1K 0.038559 / 2K 0.059319 / 4K 0.117384 USD（soon 用量记录 settled）；规则：保留 4 位小数、向上取整，不低估费用。soon 的美元兑积分汇率会变（6.9→4.5），所以不存积分数。"
         }
       },
       "limits": {

@@ -186,6 +186,23 @@ def allowed_aspect_ratios(provider, model, model_spec_for):
         (model_spec_for(model) or {}).get('parameters', {}).get('aspect_ratio', {}).get('options'))
 
 
+def saved_transparent_background(node, canvas, providers):
+    """#703 / ADR 0006: the Agent cannot request transparency, so a node saved as transparent must be refused rather
+    than charged for an opaque image. Off Runware NB3 the canvas hides the choice and never sends it, so it is ignored."""
+    node_settings = node.get("runSettings")
+    defaults = canvas.get("settings")
+    settings = {**(defaults if isinstance(defaults, dict) else {}),
+                **(node_settings if isinstance(node_settings, dict) else {})}
+    provider_id = node_image_provider_id(node)
+    if settings.get("imageBackground") != "transparent" or not provider_id:
+        return False
+    from app.services import soon_runware
+
+    provider = effective_image_provider(next((p for p in providers if p.get("id") == provider_id.lower()), {}))
+    return soon_runware.runware_nb3_matches(
+        provider, checked_effective_image_model(provider, str(settings.get("model") or "").strip()))
+
+
 def image_settings(node, canvas, providers, model_spec_for):
     node_settings = node.get("runSettings")
     defaults = canvas.get("settings")

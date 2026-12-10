@@ -1680,6 +1680,10 @@ function ensureSmartHistoryDetail(){
                     </dd>
                 </div>
                 <div class="smart-log-detail-filename" hidden><dt>${escapeHtml(tr('imageToolbar.fileName'))}</dt><dd></dd></div>
+                <div class="smart-log-detail-background" hidden>
+                    <dt>${escapeHtml(tr('smart.background'))}</dt>
+                    <dd aria-live="polite"></dd>
+                </div>
             </dl>
             <p class="smart-log-detail-format-warning" role="status" hidden></p>
             <section class="smart-log-detail-outputs" aria-labelledby="smartHistoryDetailOutputsTitle"><div class="smart-log-detail-output-head"><h3 id="smartHistoryDetailOutputsTitle">${escapeHtml(tr('smart.generationOutputs'))}</h3><output class="smart-log-detail-output-position" aria-live="polite"></output></div><div class="smart-log-detail-output-strip" role="group"></div></section>
@@ -1770,6 +1774,19 @@ function syncSmartHistoryDetailGeometry(box, config, item){
     warning.hidden = !warningKey;
 }
 
+// #703: has_alpha / transparent_missing come from the archived pixels, not from what was requested.
+function syncSmartHistoryDetailBackground(box, item){
+    const row = box.querySelector('.smart-log-detail-background');
+    const value = row.querySelector('dd');
+    const missing = item.transparent_missing === true;
+    row.hidden = !missing && item.has_alpha !== true;
+    value.textContent = row.hidden ? '' : tr(missing ? 'smart.transparentMissing' : 'smart.backgroundTransparent');
+    value.classList.toggle('is-warning', missing);
+    const img = box.querySelector('.smart-log-detail-image');
+    if(item.has_alpha === true) img.dataset.alpha = '1';
+    else delete img.dataset.alpha;
+}
+
 function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
     const box = document.querySelector('#smartHistoryLightbox.open') || document.getElementById('smartHistoryLightbox');
     const outputs = smartHistoryDetailSession.outputs;
@@ -1796,6 +1813,7 @@ function selectSmartHistoryDetailOutput(outputIndex, {focus=false}={}){
         formatWarning.hidden = !message;
         formatWarning.textContent = message;
     }
+    syncSmartHistoryDetailBackground(box, item);
     box.querySelectorAll('.smart-log-detail-output').forEach(button => {
         const selected = Number(button.dataset.outputIndex) === item.outputIndex;
         button.classList.toggle('is-selected', selected);
