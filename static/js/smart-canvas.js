@@ -11661,7 +11661,9 @@ function nodeReferenceNoteHtml(node){
     // #493 §4.4：发送副本压缩标注是后端预渲染数据；前端只转义渲染，不重复阶梯语义、不新增文案。
     const note = String(node?.reference_note || '');
     if(!note) return '';
-    return `<div class="node-reference-prepared" role="status" title="${escapeHtml(note)}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(note)}</span></div>`;
+    // A text banner covered the previews; the dot keeps them visible and the history card keeps the full line.
+    const label = escapeHtml(note);
+    return `<div class="node-reference-prepared" role="img" aria-label="${label}" title="${label}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></div>`;
 }
 function runTimePillHtml(node, clock=nodeRunClock(node)){
     if(!clock) return '';

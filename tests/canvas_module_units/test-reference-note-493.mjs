@@ -36,7 +36,10 @@ test('node reference note marker renders escaped data, stays empty without a not
     assert.equal(ctx.nodeReferenceNoteHtml({reference_note:''}), '');
     const marker=ctx.nodeReferenceNoteHtml({reference_note:NOTE});
     assert.ok(marker.includes('node-reference-prepared'));
-    assert.ok(marker.includes(NOTE));
+    assert.ok(marker.includes(`aria-label="${NOTE}"`));
+    assert.ok(marker.includes(`title="${NOTE}"`));
+    // The node shows only a dot; the text lives in the tooltip so it never covers the previews.
+    assert.ok(!marker.includes('<span'), 'no visible note text on the node');
     const evil=ctx.nodeReferenceNoteHtml({reference_note:'<script>alert(1)</script>'});
     assert.ok(!evil.includes('<script>'));
     assert.ok(evil.includes('&lt;script&gt;'));
