@@ -75,10 +75,17 @@ importScripts('protocol.js', 'framing.js', 'settings-hello.js', 'dock-direct.js'
   }
 
   async function applyFraming(enabled) {
-    await chrome.declarativeNetRequest.updateDynamicRules({
+    const update = legacy => chrome.declarativeNetRequest.updateDynamicRules({
       removeRuleIds: [...F.RULE_IDS],
-      addRules: Object.keys(enabled).map(site => F.rule(site, chrome.runtime.id)),
+      addRules: Object.keys(enabled).map(site => F.rule(site, chrome.runtime.id, {legacy})),
     });
+    try {
+      await update(false);
+    } catch (error) {
+      // Chrome before 145 has no topDomains and rejects the whole update; any other failure stays a failure.
+      if (!/topDomains/.test(String(error?.message || error))) throw error;
+      await update(true);
+    }
   }
 
   async function syncFraming() {

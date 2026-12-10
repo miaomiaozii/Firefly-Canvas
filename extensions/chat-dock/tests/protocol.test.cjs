@@ -134,6 +134,9 @@ function sandboxChrome() {
     declarativeNetRequest: {
       updateDynamicRules: async ({removeRuleIds = [], addRules = []}) => {
         if (state.failRules) throw new Error('rule limit');
+        if (state.noTopDomains && addRules.some(rule => 'topDomains' in rule.condition)) {
+          throw new Error("Error at index 0: Unexpected property: 'topDomains'.");
+        }
         state.rules = [...state.rules.filter(rule => !removeRuleIds.includes(rule.id)), ...JSON.parse(JSON.stringify(addRules))];
       },
     },
@@ -353,6 +356,19 @@ test('framing rules exist only for switched-on sites, only for sub frames under 
   assert.deepEqual(await receive(context, command('chatgpt.com', false), option), {ok: true});
   assert.deepEqual(state.rules.map(rule => rule.id), [5152]);
   assert.deepEqual(plain(state.stored[F.KEY]), {'gemini.google.com': true});
+});
+
+test('Chrome without topDomains still saves the switch, limiting the rule to frames our page loads', async () => {
+  const {context, state} = sandboxChrome();
+  vm.runInContext(read('background.js'), context);
+  const option = {id: extensionId, frameId: 0, url: context.chrome.runtime.getURL('options.html')};
+  state.noTopDomains = true;
+  state.stored[P.ORIGIN_KEY] = 'http://127.0.0.1:3000';
+  const command = (site, enabled) => ({action: F.SET_FRAMING, site, enabled});
+  assert.deepEqual(await receive(context, command('chatgpt.com', true), option), {ok: true});
+  assert.deepEqual(plain(state.stored[F.KEY]), {'chatgpt.com': true});
+  assert.deepEqual(plain(state.rules.map(rule => rule.condition)), [{urlFilter: '|https://chatgpt.com/',
+    requestDomains: ['chatgpt.com'], resourceTypes: ['sub_frame'], initiatorDomains: [extensionId]}]);
 });
 
 test('a failed rule update leaves the switch off and startup rebuilds rules from stored switches only', async () => {

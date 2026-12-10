@@ -25,7 +25,7 @@
     return enabled;
   }
 
-  function rule(site, extensionId) {
+  function rule(site, extensionId, {legacy = false} = {}) {
     const config = SITES[site];
     const responseHeaders = [{header: 'x-frame-options', operation: 'remove'}];
     if (config.csp) {
@@ -35,7 +35,10 @@
       id: config.ruleId, priority: 1,
       action: {type: 'modifyHeaders', responseHeaders},
       // topDomains (not initiatorDomains) keeps in-frame navigation working; the top page must be ours.
-      condition: {urlFilter: `|https://${site}/`, requestDomains: [site], resourceTypes: ['sub_frame'], topDomains: [extensionId]},
+      // Chrome before 145 rejects topDomains; there the panel's own frame load (initiated by our page) still
+      // works, only navigation started inside the site's frame loses the header change.
+      condition: {urlFilter: `|https://${site}/`, requestDomains: [site], resourceTypes: ['sub_frame'],
+        ...(legacy ? {initiatorDomains: [extensionId]} : {topDomains: [extensionId]})},
     };
   }
 
