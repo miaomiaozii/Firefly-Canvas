@@ -169,6 +169,14 @@ function formatWarningFrom(root, outputId){
     return item.querySelector('.image-format-warning');
 }
 
+// The image stays visible: the warning is a dot whose text lives in its tooltip and accessible name.
+function warningMessage(warning){
+    if(!warning) return warning;
+    assert.ok(!warning.textContent, 'the dot must not cover the image with text');
+    assert.equal(warning.getAttribute('title'), warning.getAttribute('aria-label'));
+    return warning.getAttribute('aria-label');
+}
+
 test('#705: result node and history card warn on that output only, not matching PNG or legacy JPEG', () => {
     const {ctx} = detailHarness([formatLog]);
     loadModules(ctx, ['canvas-node-ops.js','canvas-agent-tui.js']);
@@ -178,20 +186,20 @@ test('#705: result node and history card warn on that output only, not matching 
     const node = {id:'result',type:'smart-image',images:[saved.outputs[0]]};
     const state = {body:'results',actions:{recoveries:[]}};
     single.innerHTML = ctx.nodeBodyHtml(node, {width:260,height:260}, state);
-    assert.equal(formatWarningFrom(single, 'jpeg-returned')?.textContent, warningCopy);
+    assert.equal(warningMessage(formatWarningFrom(single, 'jpeg-returned')), warningCopy);
 
     const active = new Element();
     active.innerHTML = ctx.generationPlaceholderHtml({}, 2, false, {}, saved.outputs.slice(0, 1));
     const warning = formatWarningFrom(active, 'jpeg-returned');
-    assert.equal(warning?.textContent, warningCopy);
-    assert.equal(warning.getAttribute('role'), 'status');
+    assert.equal(warningMessage(warning), warningCopy);
+    assert.equal(warning.getAttribute('role'), 'img');
     assert.equal(warning.parentNode.getAttribute('role'), 'group', 'the preview does not hide the warning from assistive technology');
 
     const batch = new Element(), history = new Element();
     batch.innerHTML = ctx.nodeBodyHtml({...node,images:saved.outputs}, {cols:3,rows:1,thumb:192,gridHeight:144,naturalBatch:true}, state);
     history.innerHTML = ctx.smartHistoryLogCardHtml(saved, 0);
     for(const surface of [batch, history]){
-        assert.equal(formatWarningFrom(surface, 'jpeg-returned')?.textContent, warningCopy);
+        assert.equal(warningMessage(formatWarningFrom(surface, 'jpeg-returned')), warningCopy);
         assert.equal(formatWarningFrom(surface, 'png-returned'), null);
         assert.equal(formatWarningFrom(surface, 'jpeg-legacy'), null);
     }

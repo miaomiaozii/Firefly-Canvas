@@ -1207,7 +1207,10 @@ function imageFormatWarningText(item){
 
 function imageFormatWarningHtml(item){
     const message = imageFormatWarningText(item);
-    return message ? `<span class="image-format-warning" role="status">${escapeHtml(message)}</span>` : '';
+    if(!message) return '';
+    // A text banner covered the thumbnail; the dot keeps the image visible and the full text stays in the detail view.
+    const label = escapeAttr(message);
+    return `<span class="image-format-warning" role="img" aria-label="${label}" title="${label}"></span>`;
 }
 
 function smartHistoryEntryById(historyId){

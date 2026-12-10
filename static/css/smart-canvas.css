@@ -585,7 +585,7 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .theme-dark .image-resolution-badge { background:color-mix(in srgb, var(--panel) 82%, var(--transparent)); color:var(--text); border-color:color-mix(in srgb, var(--muted) 32%, var(--transparent)); box-shadow:0 8px 18px rgba(0,0,0,.3); }
 .thumb-item:hover .image-resolution-badge, .image-wrap:hover .image-resolution-badge, .thumb-item.image-selected .image-resolution-badge, .image-wrap.image-selected .image-resolution-badge { opacity:1; transform:translateY(0); }
 .image-node.dragging .image-resolution-badge { opacity:0 !important; transform:translateY(-2px) !important; }
-.image-format-warning, .smart-log-detail-format-warning {
+.smart-log-detail-format-warning {
     margin:0;
     padding:5px 7px;
     border:1px solid var(--line);
@@ -597,7 +597,7 @@ video.node-img { object-fit:cover; background:var(--panel); }
     text-align:start;
     overflow-wrap:anywhere;
 }
-.image-format-warning { position:absolute; inset-inline:6px; bottom:6px; z-index:3; pointer-events:none; }
+.image-format-warning { position:absolute; inset-block-start:6px; inset-inline-end:6px; z-index:3; width:10px; height:10px; border-radius:50%; background:var(--warn); box-shadow:0 0 0 2px var(--bg); cursor:help; }
 .generation-filled-cell:has(.image-format-warning) { position:relative; }
 .node-hint { padding:0 12px 10px; color:var(--faint); font-size:var(--font-caption); line-height:1.35; font-weight:700; }
 .empty-node .node-hint { flex:0 0 auto; padding:0 12px 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -3376,7 +3376,6 @@ button.log-prompt-preview svg { width:11px; height:11px; flex:0 0 auto; margin-l
 .log-output-preview.is-selected { border-color:var(--on-media); box-shadow:0 0 0 2px color-mix(in srgb, var(--designer-accent-strong) 72%, var(--on-media)); }
 .log-output-preview img { display:block; width:100%; height:100%; object-fit:cover; pointer-events:none; }
 .log-thumb-square:has(.log-output-preview-list) .log-count-badge { top:7px; bottom:auto; }
-.log-thumb-square:has(.log-output-preview-list) .image-format-warning { bottom:calc(var(--log-output-track-height, 25px) + 8px); }
 
 /* Generation detail keeps the image primary while exposing provenance and sharing. */
 .smart-log-lightbox { padding:20px; cursor:default; }
