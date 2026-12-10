@@ -100,7 +100,7 @@ if (-not (Test-FireflyServer)) {
         $env:FIREFLY_BOOT_REDIRECT = '1'
         # The Python helper executes runpy.run_path('main.py', run_name='__main__').
         $server = Start-Process -FilePath $PythonPath `
-            -ArgumentList @('tools\run-server.py') `
+            -ArgumentList @('tools\run-server.py', '--restartable') `
             -WorkingDirectory $root `
             -WindowStyle Hidden `
             -RedirectStandardOutput $stdout `

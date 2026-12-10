@@ -1636,7 +1636,9 @@ if __name__ == "__main__":
         server.run()
     elif sys.argv[1:] == ["--restartable"] and sys.platform == "win32":
         request_restart = runpy.run_path("tools/restart-service.py")["request_detached_restart"]
-        server = uvicorn.Server(uvicorn.Config(app, **server_options))
+        # Open WebSocket/SSE clients otherwise hold "Shutting down" forever, so the detached
+        # helper never sees this process exit and never starts the successor.
+        server = uvicorn.Server(uvicorn.Config(app, **server_options, timeout_graceful_shutdown=10))
         app.state.restart_service = lambda: request_restart(server, server_options["port"])
         server.run()
         # The detached helper may start a successor only after the Store drains and closes.

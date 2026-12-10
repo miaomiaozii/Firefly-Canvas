@@ -39,6 +39,8 @@ class WindowsLauncherTests(unittest.TestCase):
         detached = (ROOT / "tools" / "launch-firefly.ps1").read_text(encoding="utf-8")
         self.assertIn("Start-Process", detached)
         self.assertIn("WindowStyle Hidden", detached)
+        # The in-page restart button only appears for a --restartable service.
+        self.assertIn("@('tools\\run-server.py', '--restartable')", detached)
         self.assertIn("runpy.run_path('main.py', run_name='__main__')", detached)
         self.assertIn("wait-for-local-server.ps1", detached)
         self.assertIn("Invoke-WebRequest", helper)
