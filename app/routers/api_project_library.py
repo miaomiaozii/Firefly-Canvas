@@ -1769,7 +1769,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 detail = f'图片写回失败：{redact_failure_detail(detail, sensitive=(payload.prompt, project_image_executed_prompt(payload)))}'
             else:
                 detail = redact_failure_detail(detail, sensitive=(payload.prompt, project_image_executed_prompt(payload)))
-            logger.warning('[gen-task %s] failed (%s)', task_id[:8], type(exc).__name__)
+            upstream_status = getattr(getattr(exc, 'response', None), 'status_code', None)
+            # The UI replaces an uncertain failure with the charge warning; keep the redacted provider reason
+            # in the server log so a 5xx can still be diagnosed.
+            logger.warning('[gen-task %s] failed (%s)%s: %s', task_id[:8], type(exc).__name__,
+                           f' HTTP {upstream_status}' if upstream_status else '', str(detail)[:300])
         # #234 手动取回：上游任务 id 随失败终态持久化（内存注册表 + canvas history），
         # 失败/重启后 GET 端点凭它主动重查上游成品。
         cause = exc.cause if isinstance(exc, _CandidateWriteFailure) else exc
