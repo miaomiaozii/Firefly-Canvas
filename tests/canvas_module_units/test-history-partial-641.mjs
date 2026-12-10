@@ -90,7 +90,7 @@ test('#641: partial card uses a non-failed badge and keeps only its own image an
         assert.ok(card.querySelector(selector), selector);
     }
     assert.equal(card.querySelector('.log-prompt-text').textContent, parent.prompt);
-    assert.equal(card.querySelector('.log-reference-prepared').querySelector('span').textContent, parent.reference_note);
+    assert.equal(card.querySelector('.log-reference-prepared').getAttribute('aria-label'), parent.reference_note);
     const reason = card.querySelector('.log-partial-reason');
     assert.equal(reason.querySelector('.log-partial-reason-lines').children[0].textContent, '第 2 张：未发出 · 未扣费');
     assert.equal(reason.getAttribute('aria-haspopup'), 'dialog');

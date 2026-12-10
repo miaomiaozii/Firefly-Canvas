@@ -54,7 +54,7 @@ test('node reference note marker renders escaped data, stays empty without a not
     assert.ok(!('reference_note' in node));
 });
 
-test('history log card renders the note as its own line and omits the block when absent',()=>{
+test('history log card shows the note as a dot in the meta row and omits it when absent',()=>{
     const fixture=JSON.parse(readFileSync(new URL('./fixtures/retrieval-canonical-case10-493.json',import.meta.url),'utf8'));
     const log=structuredClone(fixture.history[0]);
     log.reference_note=NOTE;
@@ -65,8 +65,11 @@ test('history log card renders the note as its own line and omits the block when
     const rendered=parsedHost();
     rendered.innerHTML=ctx.smartHistoryLogCardHtml(log,0);
     const noteEl=rendered.querySelector('.log-reference-prepared');
-    assert.ok(noteEl,'note line must render for a compressed record');
-    assert.ok(rendered.markup.includes(NOTE));
+    assert.ok(noteEl,'note dot must render for a compressed record');
+    assert.equal(noteEl.getAttribute('aria-label'),NOTE);
+    assert.equal(noteEl.getAttribute('title'),NOTE);
+    assert.ok(!noteEl.textContent,'the card shows a dot, same as the node, not the note text');
+    assert.match(noteEl.parentNode.getAttribute('class'),/\blog-meta\b/,'the dot sits with the status chips');
     const bare=structuredClone(log);delete bare.reference_note;
     const bareRendered=parsedHost();
     bareRendered.innerHTML=ctx.smartHistoryLogCardHtml(bare,0);

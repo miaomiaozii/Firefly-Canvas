@@ -2340,11 +2340,11 @@ function smartHistoryLogCardHtml(log, historyIndex){
                     <span class="log-chip">${escapeHtml(log.platform || log.actual_provider_name || '-')}</span>
                     ${modelMeta.label ? `<span class="log-chip model-chip" title="${escapeAttr(modelMeta.raw)}">${escapeHtml(modelMeta.label)}</span>` : ''}
                     ${resolutionTier ? `<span class="log-chip resolution-chip">${escapeHtml(resolutionTier)}</span>` : ''}
+                    ${log.reference_note ? `<span class="log-reference-prepared" role="img" aria-label="${escapeAttr(String(log.reference_note))}" title="${escapeAttr(String(log.reference_note))}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></span>` : ''}
                  </div>
                  <div class="log-subline">${subParts.map(part => { const label = typeof part === 'string' ? part : part.label; const title = typeof part === 'string' ? part : part.title; return `<span title="${escapeAttr(title)}">${escapeHtml(label)}</span>`; }).join('')}</div>
                  ${promptPreview}
                  ${upstreamDeleted ? `<div class="log-reference-deleted" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>` : ''}
-                 ${log.reference_note ? `<div class="log-reference-prepared" role="status"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>${escapeHtml(String(log.reference_note))}</span></div>` : ''}
                  ${errorMessage ? `<button class="log-error long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(errorLabel)}" aria-label="${escapeAttr(errorLabel)}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
              </div>
              ${partialReasons.length ? `<button class="log-partial-reason long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(partialReasonTitle)}" aria-label="${escapeAttr(partialReasonTitle)}"><span class="log-partial-reason-lines">${partialReasons.slice(0, 2).map(row => `<span>${escapeHtml(row.label)}</span>`).join('')}${partialReasons.length > 2 ? `<span class="log-partial-reason-more">${escapeHtml(canvasCore.trf('smart.historyPartialReasonMore', {count:partialReasons.length - 2}))}</span>` : ''}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
