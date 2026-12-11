@@ -5,13 +5,16 @@ Candidates:
   ``git merge-tree --write-tree <main> HEAD`` yields ``<main>^{tree}``. Ancestry and patch-id
   twins are only quoted in the reason. The tree must also show no change in ``git status
   --porcelain --ignored=matching --untracked-files=all`` apart from ignored paths listed in
-  REBUILDABLE_IGNORED_*, and be untouched for 24 h (root dir and its entries, HEAD, index, reflog). Removal is
-  ``git worktree remove`` without --force, after a backup ref ``refs/qa-reclaimed/<dir name>``
-  pointing at HEAD (detached trees included).
+  REBUILDABLE_IGNORED_*, have no file marked skip-worktree or assume-unchanged (status does not
+  look at those), and be untouched for 24 h (root dir and its entries, HEAD, index, reflog).
+  Removal is ``git worktree remove`` without --force, after backup refs: ``refs/qa-reclaimed/<dir
+  name>`` at HEAD (detached trees included) and ``<that ref>-reflog/<sha12>`` at every commit of
+  the tree's HEAD reflog that no ref reaches, since the removal deletes that reflog.
 * inside --qa-root directories whose tickets are all closed: ``tmp/``, ``source/``, ``env/`` and
   ``work-*`` directories and ``pinned-source.tar`` files, at any depth. One holding a checkout
-  (a ``.git`` file or directory anywhere below) or a registered worktree is kept whole. Evidence
-  inside the others (see ``protected``) is kept; only the rest is deleted.
+  (a ``.git`` file or directory anywhere below), a bare repository (HEAD, objects/ and refs/ side
+  by side) or a registered worktree is kept whole. Evidence inside the others (see ``protected``)
+  is kept; only the rest is deleted.
 
 QA directory name -> tickets (top level of --qa-root only):
   ``[a|ui|review|visual][-]<N>[-<N>...]`` followed by ``-<anything>`` or the end of the name,
@@ -61,12 +64,12 @@ class Ticket:
 
 Tickets = Callable[[set[int]], dict[int, Ticket]]
 
-# No leading zero: review-0105 is 5 January, and #105 has long been closed (A37 P1-3).
+# No leading zero: review-0105 is 5 January, and #105 has long been closed (#746).
 QA_NAME = re.compile(r'(?:(?:a|ui|review|visual)-?)?([1-9]\d{2,3}(?:-[1-9]\d{2,3})*)(?=-|$)', re.IGNORECASE)
 REBUILDABLE_DIRS = {'tmp': 'test tmp', 'source': 'source snapshot', 'env': 'environment copy'}
 REBUILDABLE_FILES = {'pinned-source.tar': 'source snapshot tar'}
 # All of .zip, although 3.1 GiB of the 12-11 candidates were media-export zips made by pytest
-# fixtures: a trace or a recording handed in as evidence is a zip as well (#746 ruling on A37 P2-1).
+# fixtures: a trace or a recording handed in as evidence is a zip as well (#746).
 PROTECTED_SUFFIXES = ('.log', '.out', '.txt', '.md', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.webm', '.mp4',
                       '.zip', '.har', '.html', '.htm', '.xml', '.csv', '.json', '.jsonl', '.patch', '.diff')
 # git worktree remove deletes ignored files without asking. Only these may go with a tree; any other
@@ -130,7 +133,7 @@ class Item:
     kept: int = 0
     skip: bool = False
     head: str | None = None
-    # Judges the item afresh; --apply calls it right before removing.
+    reflog: tuple[str, ...] = ()
     recheck: Callable[[], Item] | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
@@ -147,6 +150,15 @@ def _link(entry: os.DirEntry) -> bool:
     return entry.is_symlink() or bool(getattr(entry, 'is_junction', lambda: False)())
 
 
+def _holds_repository(names: set[str]) -> bool:
+    """Whether a directory with these entries is a checkout or a bare repository, which has no .git."""
+    return '.git' in names or {'HEAD', 'objects', 'refs'} <= names
+
+
+def _few(names: list[str]) -> str:
+    return ', '.join(names[:3]) + (' …' if len(names) > 3 else '')
+
+
 def _unlink(path: str) -> None:
     try:
         os.unlink(path)
@@ -157,7 +169,7 @@ def _unlink(path: str) -> None:
 
 def sweep(path: Path, apply: bool) -> Sweep:
     """Size (and with ``apply`` delete) everything under ``path`` except protected files, links and
-    directories holding a ``.git``; also note the newest mtime and every such checkout."""
+    repositories; also note the newest mtime and every repository."""
     result = Sweep()
     try:
         result.newest = path.lstat().st_mtime
@@ -181,7 +193,7 @@ def sweep(path: Path, apply: bool) -> Sweep:
             result.errors.append(f'{directory}: {error}')
             return False
         # Checked here as well as before the item is chosen: a clone made in between must not go.
-        if any(entry.name == '.git' for entry in entries):
+        if _holds_repository({entry.name for entry in entries}):
             result.checkouts.append(Path(directory))
             return False
         for entry in entries:
@@ -220,8 +232,9 @@ class Git:
     def __init__(self, repo: Path):
         self.repo = repo
 
-    def run(self, *args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-        return subprocess.run(['git', '--no-optional-locks', *args], cwd=cwd or self.repo, env=env,
+    def run(self, *args: str, cwd: Path | None = None, env: dict[str, str] | None = None,
+            stdin: str | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(['git', '--no-optional-locks', *args], cwd=cwd or self.repo, env=env, input=stdin,
                               capture_output=True, text=True, encoding='utf-8', errors='replace')
 
     def out(self, *args: str, cwd: Path | None = None) -> str:
@@ -263,7 +276,7 @@ class MainLine:
         return fields[0] if done.returncode == 0 and fields else None
 
     def merged_reason(self, head: str) -> str | None:
-        # A patch-id twin is no proof: main may have reverted it, and patch-id ignores whitespace (A37 P1-2).
+        # A patch-id twin is no proof: main may have reverted it, and patch-id ignores whitespace (#746).
         if self.merged_tree(head) != self.tree:
             return None
         if head in self.commits:
@@ -294,7 +307,7 @@ def last_touched(worktree: Path) -> float:
 def tree_state(git: Git, path: Path) -> tuple[list[str], list[str]]:
     """(changed or untracked paths, ignored paths) of a worktree.
 
-    --untracked-files=all on the command line beats status.showUntrackedFiles=no in any config (A37 P1-1).
+    --untracked-files=all on the command line beats status.showUntrackedFiles=no in any config (#746).
     --ignored=matching names the path an ignore rule matched (node_modules/ once, not every file in it),
     which is what rebuildable_ignored judges."""
     text = git.out('status', '--porcelain', '-z', '--ignored=matching', '--untracked-files=all', cwd=path)
@@ -311,6 +324,29 @@ def tree_state(git: Git, path: Path) -> tuple[list[str], list[str]]:
         if 'R' in code or 'C' in code:
             next(fields, None)
     return changes, ignored
+
+
+def flagged_files(git: Git, path: Path) -> list[str]:
+    """Files marked skip-worktree (tag S) or assume-unchanged (lower-case tag): git status does not
+    compare them, so an edit in them is invisible to tree_state, and worktree remove deletes it."""
+    text = git.out('ls-files', '-v', '-z', cwd=path)
+    return [field[2:] for field in text.split('\0') if field and (field[0] == 'S' or field[0].islower())]
+
+
+def reflog_only(git: Git, path: Path) -> tuple[str, ...]:
+    """Commits of the tree's HEAD reflog that no ref reaches, newest first.
+
+    git worktree remove deletes that reflog with the admin dir, and gc then deletes these commits.
+    --all covers branches, tags, backup refs and the HEAD of every worktree."""
+    entries = list(dict.fromkeys(git.out('log', '-g', '--format=%H', 'HEAD', cwd=path).split()))
+    if not entries:
+        return ()
+    # Command-line --not does not apply to the revisions read from stdin.
+    done = git.run('rev-list', '--stdin', '--not', '--all', cwd=path, stdin='\n'.join(entries) + '\n')
+    if done.returncode:
+        raise RuntimeError(f'git rev-list: {done.stderr.strip()}')
+    loose = set(done.stdout.split())
+    return tuple(sha for sha in entries if sha in loose)
 
 
 def worktree_verdict(git: Git, line: MainLine, here: Path, entry: dict, now: float) -> Item:
@@ -333,13 +369,21 @@ def worktree_verdict(git: Git, line: MainLine, here: Path, entry: dict, now: flo
         return Item('worktree', path, f'{reason}, but {len(changes)} uncommitted change(s)', False, head=head)
     lost = [name for name in ignored if not rebuildable_ignored(name)]
     if lost:
-        shown = ', '.join(lost[:3]) + (' …' if len(lost) > 3 else '')
-        return Item('worktree', path, f'{reason}, but {len(lost)} ignored path(s) not known to be rebuildable: {shown}',
-                    False, head=head)
+        return Item('worktree', path, f'{reason}, but {len(lost)} ignored path(s) not known to be rebuildable: '
+                    f'{_few(lost)}', False, head=head)
+    flagged = flagged_files(git, path)
+    if flagged:
+        return Item('worktree', path, f'{reason}, but {len(flagged)} file(s) marked skip-worktree or assume-unchanged: '
+                    f'{_few(flagged)}', False, head=head)
     idle = now - last_touched(path)
     if idle < WORKTREE_IDLE:
         return Item('worktree', path, f'{reason}; clean, but touched {idle / 3600:.1f} h ago', False, head=head)
-    return Item('worktree', path, f'{reason}; clean', True, disk_guard.tree_size(path), head=head)
+    try:
+        reflog = reflog_only(git, path)
+    except RuntimeError as error:
+        return Item('worktree', path, f'{reason}; clean, but its reflog could not be read: {error}', False, head=head)
+    loose = f'; {len(reflog)} commit(s) only in its reflog, backed up before removal' if reflog else ''
+    return Item('worktree', path, f'{reason}; clean{loose}', True, disk_guard.tree_size(path), head=head, reflog=reflog)
 
 
 def worktree_items(git: Git, main: str, here: Path, entries: list[dict], now: float) -> list[Item]:
@@ -383,7 +427,7 @@ def _rebuildable_paths(root: Path, registered: list[Path]) -> Iterable[tuple[Pat
             continue
         # Nothing inside a checkout is a candidate, whatever its name: its tmp/ or env/ may hold
         # ignored or untracked work, and only registered worktrees fall under the worktree rules.
-        if any(entry.name == '.git' for entry in entries):
+        if _holds_repository({entry.name for entry in entries}):
             continue
         for entry in entries:
             try:
@@ -413,8 +457,7 @@ def qa_verdict(path: Path, label: str, tickets: str, registered: list[Path], now
     holders = [str(checkout) for checkout in plan.checkouts]
     holders += [f'registered worktree {tree}' for tree in registered if tree.is_relative_to(path) and str(tree) not in holders]
     if holders:
-        shown = ', '.join(holders[:3]) + (' …' if len(holders) > 3 else '')
-        return Item('qa', path, f'{tickets}; {label} holds {len(holders)} checkout(s): {shown}', False)
+        return Item('qa', path, f'{tickets}; {label} holds {len(holders)} checkout(s): {_few(holders)}', False)
     if plan.errors:
         return Item('qa', path, f'{tickets}; {label} could not be read whole: {plan.errors[0]}', False)
     if not label.startswith('runner scratch') and now - plan.newest < ACTIVE_WINDOW:
@@ -473,7 +516,8 @@ def qa_items(qa_root: Path, lookup: Tickets, registered: list[Path], now: float)
             continue
         for path, label in _rebuildable_paths(directory, registered):
             item = qa_verdict(path, label, tickets, registered, now)
-            item.recheck = (lambda path=path, label=label: qa_verdict(path, label, tickets, registered, time.time()))
+            item.recheck = (lambda path=path, label=label, tickets=tickets:
+                            qa_verdict(path, label, tickets, registered, time.time()))
             items.append(item)
     return items, unrecognized
 
@@ -498,17 +542,35 @@ def mib_text(size: int | None) -> str:
     return disk_guard.gib(size) if size >= disk_guard.GIB else f'{size / 2 ** 20:.1f} MiB'
 
 
-def backup_ref(git: Git, item: Item) -> str:
-    """Point ``refs/qa-reclaimed/<dir name>`` at the tree's HEAD; never move an existing one."""
+def _pin(git: Git, ref: str, sha: str) -> str | None:
+    """Create ``ref`` at ``sha``, or accept it already there; never move it. The error otherwise."""
+    # The empty old value makes update-ref fail when the ref already exists.
+    done = git.run('update-ref', ref, sha, '')
+    if done.returncode == 0 or git.run('rev-parse', '--verify', '-q', ref).stdout.strip() == sha:
+        return None
+    return done.stderr.strip() or f'update-ref {ref} failed'
+
+
+def backup_refs(git: Git, item: Item) -> list[str]:
+    """``refs/qa-reclaimed/<dir name>`` at the tree's HEAD, then ``<that>-reflog/<sha12>`` at each commit
+    only its reflog holds. A sibling name, because git cannot nest refs under an existing ref."""
     name = re.sub(r'\.{2,}', '.', re.sub(r'[^A-Za-z0-9._-]+', '_', item.path.name)).strip('.') or 'worktree'
     name = name + '_' if name.endswith('.lock') else name
-    done = None
-    for ref in (BACKUP_REFS + name, f'{BACKUP_REFS}{name}-{item.head[:12]}'):
-        # The empty old value makes update-ref fail when the ref already exists.
-        done = git.run('update-ref', ref, item.head, '')
-        if done.returncode == 0 or git.run('rev-parse', '--verify', '-q', ref).stdout.strip() == item.head:
-            return ref
-    raise RuntimeError(f'no backup ref for {item.path}: {done.stderr.strip()}')
+    error = None
+    for head_ref in (BACKUP_REFS + name, f'{BACKUP_REFS}{name}-{item.head[:12]}'):
+        error = _pin(git, head_ref, item.head)
+        if error is None:
+            break
+    else:
+        raise RuntimeError(f'no backup ref for {item.path}: {error}')
+    refs = [head_ref]
+    for sha in item.reflog:
+        ref = f'{head_ref}-reflog/{sha[:12]}'
+        error = _pin(git, ref, sha)
+        if error:
+            raise RuntimeError(f'no backup ref for reflog commit {sha[:12]} of {item.path}: {error}')
+        refs.append(ref)
+    return refs
 
 
 def remove(git: Git, item: Item) -> tuple[str, str | None, int, int]:
@@ -517,7 +579,14 @@ def remove(git: Git, item: Item) -> tuple[str, str | None, int, int]:
         # Without --force git refuses tracked changes and untracked files but deletes ignored files
         # silently; worktree_verdict has let through only REBUILDABLE_IGNORED_* ones.
         done = git.run('worktree', 'remove', str(item.path))
-        return ('removed', None, item.size or 0, 0) if done.returncode == 0 else ('failed', done.stderr.strip(), 0, 0)
+        if done.returncode:
+            return 'failed', done.stderr.strip(), 0, 0
+        # git reports success even when it could not delete something below the tree, e.g. a junction.
+        if os.path.lexists(item.path):
+            left = disk_guard.tree_size(item.path)
+            return ('partial', f'{item.path} still exists after git worktree remove ({mib_text(left)} left)',
+                    max((item.size or 0) - left, 0), 0)
+        return 'removed', None, item.size or 0, 0
     result = sweep(item.path, apply=True)
     problems = result.errors + [f'{checkout}: checkout left alone' for checkout in result.checkouts]
     if problems:
@@ -549,7 +618,8 @@ def _apply(git: Git, chosen: list[Item], receipt: Path) -> bool:
                 continue
             if item.kind == 'worktree':
                 try:
-                    base['backup_ref'] = backup_ref(git, item)
+                    refs = backup_refs(git, item)
+                    base.update(backup_ref=refs[0], reflog_backups=len(refs) - 1, reflog_refs=refs[1:])
                 except RuntimeError as error:
                     note({**base, 'result': 'failed', 'error': str(error)})
                     print(f'failed: {item.path} ({error})')

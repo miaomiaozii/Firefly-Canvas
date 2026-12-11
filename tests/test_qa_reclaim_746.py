@@ -20,9 +20,14 @@ VANISHED_PID = 2 ** 31 - 4
 OLD = time.time() - 2 * 24 * 3600
 STATES = {633: 'CLOSED', 568: 'CLOSED', 569: 'CLOSED', 570: 'OPEN', 378: 'CLOSED', 417: 'OPEN'}
 GITIGNORE = '.env\n__pycache__/\n*.py[cod]\n*.pid\nnode_modules/\ntools/.vendor/\ndata/\ntmp/\n'
-# Worktree name -> commit it checks out, detached: a removed detached tree leaves nothing but the backup ref.
+# Worktree name -> commit it checks out, detached: a removed detached tree leaves nothing but the backup refs.
 # 'nested' (inside a QA tmp/) is also the tree with a tracked edit.
-WORKTREES = {'merged': 'ff', 'secrets': 'ff', 'untracked': 'ff~1', 'fresh': 'main', 'nested': 'ff~1'}
+WORKTREES = {'merged': 'ff', 'secrets': 'ff', 'untracked': 'ff~1', 'fresh': 'main', 'nested': 'ff~1', 'flagged': 'ff'}
+# 'merged' leaves a commit that only its reflog holds; 'flagged' hides its edits from git status.
+AFTER_ADD = {
+    'merged': [('commit', '-q', '--allow-empty', '-m', 'precious'), ('checkout', '-q', '--detach', 'ff')],
+    'flagged': [('update-index', '--skip-worktree', 'ff.txt', '--no-skip-worktree', '--assume-unchanged', 'base.txt')],
+}
 EVIDENCE = ['shot.png', 'frame.JPG', 'thumb.webp', 'result.json', 'events.jsonl', 'pytest.log', 'DELIVERY-DRAFT.md',
             'REVIEW.md', 'RULING-r2.md', 'video.webm', 'trace.zip', 'report.txt', 'NOTES.md', 'junit.xml', 'samples.csv',
             'fix.patch', 'progress.out']
@@ -123,8 +128,10 @@ def add_worktrees(origin_repo: Path, root: Path, qa: Path) -> dict[str, Path]:
     trees = {name: root / f'wt-{name}' for name in WORKTREES}
     trees['nested'] = qa / 'a633-video' / 'runs' / 'tmp' / 'wt-nested'
 
-    def add(name: str) -> str:
-        return run_git(repo, 'worktree', 'add', '-q', '--detach', str(trees[name]), WORKTREES[name])
+    def add(name: str) -> None:
+        run_git(repo, 'worktree', 'add', '-q', '--detach', str(trees[name]), WORKTREES[name])
+        for args in AFTER_ADD.get(name, ()):
+            run_git(trees[name], *args)
 
     # git gives every worktree its own admin dir, so adds of distinct paths may overlap.
     with ThreadPoolExecutor(max_workers=len(trees)) as pool:
@@ -136,6 +143,8 @@ def add_worktrees(origin_repo: Path, root: Path, qa: Path) -> dict[str, Path]:
         write(trees['secrets'] / name, 'mine\n')
     write(trees['untracked'] / 'notes.txt', 'new\n')
     write(trees['nested'] / 'base.txt', 'edited\n')
+    for name in ('ff.txt', 'base.txt'):
+        write(trees['flagged'] / name, 'mine\n')
     for name, tree in trees.items():
         if name != 'fresh':
             backdate_worktree(tree)
@@ -268,13 +277,17 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     write(clones_tmp / 'clone' / '.git' / 'HEAD', 'ref: refs/heads/main\n')
     source = write(qa / 'ui-568' / 'run1' / 'source' / 'app.py').parent
     write(source / '.git' / 'HEAD', 'ref: refs/heads/main\n')
+    mirror_tmp = write(qa / 'a633-video' / 'mirror' / 'tmp' / 'blob.bin').parent
+    run_git(mirror_tmp, 'init', '-q', '--bare', 'backup.git')
     plain_tmp = write(qa / 'review-569' / 'tmp' / 'blob.bin').parent
     backdate(qa)
     recent_tmp = write(qa / 'review-569' / 'later' / 'tmp' / 'new.bin').parent
     receipt = tmp_path / 'receipt.jsonl'
     ff = run_git(origin_repo, 'rev-parse', 'ff').strip()
+    precious = run_git(trees['merged'], 'rev-parse', 'HEAD@{1}').strip()
     expected = {
-        trees['merged']: ('RECLAIM', 'HEAD is in origin/main'),
+        trees['merged']: ('RECLAIM', 'origin/main); clean; 1 commit(s) only in its reflog, backed up'),
+        trees['flagged']: ('KEEP', '2 file(s) marked skip-worktree or assume-unchanged: base.txt, ff.txt'),
         trees['secrets']: ('KEEP', '4 ignored path(s) not known to be rebuildable: .env, API/.env, data/ …'),
         trees['untracked']: ('KEEP', '1 uncommitted change(s)'),
         trees['nested']: ('KEEP', '1 uncommitted change(s)'),
@@ -282,6 +295,7 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
         runs_tmp: ('KEEP', 'wt-nested'),
         clones_tmp: ('KEEP', 'clone'),
         source: ('KEEP', 'holds 1 checkout(s)'),
+        mirror_tmp: ('KEEP', 'backup.git'),
         plain_tmp: ('RECLAIM', '#569 closed'),
         recent_tmp: ('KEEP', 'last hour'),
     }
@@ -318,9 +332,9 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     listed = run_git(trees['repo'], 'worktree', 'list', '--porcelain').replace('\\', '/')
     survivors = [trees[name] / file for name, file in (('secrets', '.env'), ('secrets', 'API/.env'),
                  ('secrets', 'data/projects.json'), ('untracked', 'notes.txt'),
-                 ('nested', 'base.txt'), ('fresh', 'base.txt'))]
+                 ('nested', 'base.txt'), ('fresh', 'base.txt'), ('flagged', 'ff.txt'), ('flagged', 'base.txt'))]
     survivors += [clone_work, clones_tmp / 'clone' / '.git' / 'HEAD', source / 'app.py', source / '.git' / 'HEAD',
-                  recent_tmp / 'new.bin']
+                  mirror_tmp / 'backup.git' / 'HEAD', recent_tmp / 'new.bin']
     wrong += [f'deleted {path}' for path in survivors if not path.is_file()]
     wrong += [f'unregistered {trees[name]}' for name in WORKTREES
               if name != 'merged' and trees[name].as_posix() not in listed]
@@ -331,12 +345,19 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     if results != {str(trees['merged']): ['started', 'removed'], str(plain_tmp): ['started', 'removed'],
                    str(trees['fresh']): ['skipped'], str(recent_tmp): ['skipped']}:
         wrong.append('receipt ' + '; '.join(f'{path} {steps}' for path, steps in results.items()))
+    wrong += [f'receipt reason {record["reason"]}' for record in records
+              if record['path'] in (str(plain_tmp), str(recent_tmp)) and not record['reason'].startswith('#569 closed')]
+    reflog_ref = f'refs/qa-reclaimed/wt-merged-reflog/{precious[:12]}'
+    backups = dict(row.split() for row in run_git(trees['repo'], 'for-each-ref', '--format=%(refname) %(objectname)',
+                                                  'refs/qa-reclaimed/').splitlines())
+    if backups != {'refs/qa-reclaimed/wt-merged': ff, reflog_ref: precious}:
+        wrong.append(f'backup refs {backups}')
     assert not wrong, '\n'.join(wrong).replace(str(tmp_path), '<tmp>')
     assert (trees['secrets'] / '.env').read_text(encoding='utf-8') == 'mine\n'
     assert not trees['merged'].exists() and trees['merged'].as_posix() not in listed and not plain_tmp.exists()
-    assert run_git(trees['repo'], 'rev-parse', 'refs/qa-reclaimed/wt-merged').strip() == ff
     removed = [record for record in records if record['path'] == str(trees['merged'])]
-    assert all(record['head'] == ff and record['backup_ref'] == 'refs/qa-reclaimed/wt-merged' for record in removed)
+    assert all(record['head'] == ff and record['backup_ref'] == 'refs/qa-reclaimed/wt-merged'
+               and record['reflog_refs'] == [reflog_ref] and record['reflog_backups'] == 1 for record in removed)
     assert all(record['time'] and record['reason'] for record in records)
 
 
