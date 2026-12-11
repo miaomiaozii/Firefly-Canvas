@@ -638,6 +638,32 @@ test('#545: local-edit acquires its lock before the media check and releases aft
     assert.doesNotMatch(e.ctx.localEditBodyHtml(e.node('target')),/data-local-edit-submit="target" disabled/);
 });
 
+test('#724: mask preservation label keeps native activation out of node gestures',()=>{
+    const e=editor([{id:'target',type:'local-edit',mode:'mask',maskPreserveOutside:true}]);
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    const target=e.node('target');
+    const label=e.harness.makeElement('label'), checkbox=e.harness.makeElement('input');
+    checkbox.checked=true;
+    label.appendChild(checkbox);
+    const form=e.form({'.local-edit-check':[label],'[data-local-edit-preserve-outside]':[checkbox]});
+    e.ctx.bindLocalEditNodeControls(form,target);
+
+    for(const type of ['mousedown','click']){
+        const calls=[];
+        label.dispatchEvent(event(label,{type,button:0,
+            preventDefault:()=>calls.push('cancelled'),stopPropagation:()=>calls.push('stopped'),
+        }));
+        assert.deepEqual(calls,['stopped'],`${type} must not reach the node or cancel the native default`);
+    }
+    label.dispatchEvent(event(label,{type:'mousedown',button:1,
+        stopPropagation:()=>assert.fail('leave middle-button panning available'),
+    }));
+    assert.equal(target.maskPreserveOutside,true);
+    checkbox.checked=false;
+    checkbox.dispatchEvent(event(checkbox,{type:'change'}));
+    assert.equal(target.maskPreserveOutside,false);
+});
+
 test('local-edit pointer selection is measured in the pinned preview’s original pixels',async()=>{
     const e=editor([
         {id:'source',type:'smart-image',images:[{asset_id:'other',width:40,height:20},{asset_id:'picked'}]},

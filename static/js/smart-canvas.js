@@ -13613,6 +13613,12 @@ function bindLocalEditNodeControls(el, node){
     };
     [[prompt, 'prompt'], [feather, 'feather_radius'], [brush, 'maskBrushSize']].forEach(([input, field]) => input?.addEventListener('input', () => syncHumanInput(input, field)));
     [[ratio, 'aspect_ratio'], [shape, 'selectionType'], [generationSize, 'generation_size'], [generationResolution, 'generation_resolution'], [preserveOutside, 'maskPreserveOutside']].forEach(([input, field]) => input?.addEventListener('change', () => syncHumanInput(input, field)));
+    const preserveOutsideLabel = el.querySelector('.local-edit-check');
+    // #724: let the browser activate the checkbox before node selection can replace the label.
+    preserveOutsideLabel?.addEventListener('mousedown', e => {
+        if(e.button === 0) e.stopPropagation();
+    });
+    preserveOutsideLabel?.addEventListener('click', e => e.stopPropagation());
     el.querySelector('[data-local-edit-submit]')?.addEventListener('click', async e => {
         e.preventDefault(); e.stopPropagation();
         if(canvasState.nodes.find(item => item.id === node.id) !== node || localEditSubmissionBusy(node)) return;
