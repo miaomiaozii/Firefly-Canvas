@@ -6090,15 +6090,41 @@ let pendingAgentMergeUndo = false;
 // 多了一步），合并时就不再推陈旧快照，否则 Ctrl+Z 会连带撤掉用户改动。
 let pendingAgentMergeFingerprint = '';
 function applyMergedServerCanvas(serverCanvas, options={}){
-    if(!serverCanvas || !canvas || smartCanvasResponseIsStale(serverCanvas)) return false;
+    if(!serverCanvas || !canvas) return false;
     const state = smartCanvasPendingState();
-    // The accepted edit is no longer in the journal; an older read cannot replace it.
-    if(state.saveAcknowledgedRevision > Number(serverCanvas.revision || 0)) return false;
+    const serverRevision = Number(serverCanvas.revision || 0);
+    const belowAck = state.saveAcknowledgedRevision > serverRevision;
+    // A response to a request started before the ACK is not evidence of rollback.
+    const recovery = belowAck && options.acknowledgement === state.saveAcknowledgedChange
+        ? state.saveAcknowledgedChange : null;
+    if(belowAck && !recovery) return false;
+    if(!recovery && smartCanvasResponseIsStale(serverCanvas)) return false;
     if(canvas.versionRestoreRequiresReload || (serverCanvas.version_restore_revision && requireCanvasVersionReload(serverCanvas.version_restore_revision))) return false;
+    if(recovery && state.disk.savedRevision >= state.saveAcknowledgedRevision){
+        if(!state.authorityRetryAt){
+            console.warn('[smart-canvas] full canvas revision is below a disk-confirmed save', serverRevision, state.saveAcknowledgedRevision);
+        }
+        state.authorityRetryAt = Date.now() + 15000;
+        return false;
+    }
     if(options.historyAvailabilityAuthoritative !== false) updateProjectHistoryAvailability(serverCanvas);
     const previousTitle = canvas.title;
     finalizePendingCanvasUndo();
     observeSmartCanvasPending();
+    if(recovery){
+        // Only the acknowledged edit returns to the journal, ahead of later user edits.
+        // A full diff of the live view would also resurrect unrelated rolled-back server writes.
+        state.journal.restoreAcknowledged(recovery.checkpoint, recovery.delta);
+        clearTimeout(state.disk.timer);
+        state.disk = {...state.disk, timer:null, polling:false, retrying:false, failed:false, delay:1000,
+            savedRevision:Math.min(state.disk.savedRevision, serverRevision), requiredRevision:serverRevision};
+        state.authorityEpoch = (state.authorityEpoch || 0) + 1;
+        // In-memory task projections from the lost revision must not mask the new anchor.
+        state.taskHistoryReceipts?.clear();
+        smartGenerationNodeRevisions.clear();
+        delete state.authorityNeededRevision;
+        clearSmartCanvasSaveAcknowledgement(state);
+    }
     // #375: agent 工具写入经广播进来时，合并前留一份快照指纹；合并确实改变了
     // 画布结构才把它推进撤回栈（Ctrl+Z 能把 agent 写入撤回去）。去抖窗口内多次
     // agent 写入合并成一步；no-op 合并不进栈（#192 语义不变）。
@@ -6110,7 +6136,6 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     const preMergeSnapshot = wantsAgentUndo ? snapshotForUndo() : null;
     rememberLocalEditReceipts(serverCanvas);
     const remoteNodes = hydrateProjectMediaReferences((Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean));
-    const serverRevision = Number(serverCanvas.revision || 0);
     const {server:previousServer, journal} = smartCanvasPendingState();
     const pruneRetired = isProjectCanvasData(serverCanvas) && options.historyAvailabilityAuthoritative !== false
         ? canvasCore.reconcileSmartImageHistory?.({view:canvas, projectId:smartProjectId(), previousCanvas:previousServer,
@@ -6192,9 +6217,9 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     if(isProjectCanvasData(serverCanvas)) syncProjectMarkedMediaView();
     render();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
-    if(recoveredLoopOutputs || createdRemoteTaskCards) scheduleSave();
-    // #192: 只有合并真正带来了更新的状态才强制历史 rail 重建；no-op 合并不替换 rail 的 DOM。
-    if(remoteStateNewer && smartHistoryModal?.classList.contains('open')) scheduleSmartHistoryWindowRender(true);
+    if(recoveredLoopOutputs || createdRemoteTaskCards || (recovery && state.journal.hasPending())) scheduleSave();
+    // #192: no-op 合并不替换 rail 的 DOM；回退快照虽更旧，仍可能撤掉历史行。
+    if((recovery || remoteStateNewer) && smartHistoryModal?.classList.contains('open')) scheduleSmartHistoryWindowRender(true);
     resumeSmartPendingTasks();
     settleSmartCanvasPendingView();
     finalizePendingCanvasUndo({afterRemote:true});
@@ -6229,6 +6254,10 @@ function applyMergedServerCanvas(serverCanvas, options={}){
 async function mergeReloadCanvasNow(expectedProjectId=canvasId, isCurrent=null){
     if(!canvasId || expectedProjectId !== canvasId || canvas?.versionRestoreRequiresReload || (isCurrent && !isCurrent())) return false;
     const projectId = canvasId;
+    const state = isProjectCanvasData(canvas) ? smartCanvasPendingState() : null;
+    if(state?.authorityRetryAt > Date.now()) return false;
+    const acknowledgement = state?.saveAcknowledgedChange;
+    const epoch = state?.authorityEpoch;
     if(dragState || selectionState){
         scheduleCanvasMergeReload(600);
         return false;
@@ -6238,11 +6267,11 @@ async function mergeReloadCanvasNow(expectedProjectId=canvasId, isCurrent=null){
         if(!res.ok) return false;
         const data = await res.json();
         // A delayed refresh must not install another project's canvas (#413) or settle a closed Undo view (#594).
-        if(canvasId !== projectId || (isCurrent && !isCurrent())) return false;
+        if(canvasId !== projectId || (isCurrent && !isCurrent()) || epoch !== state?.authorityEpoch) return false;
         // Consume here so every reload path retains legacy Agent undo coalescing (#375).
         const agentUndo = pendingAgentMergeUndo;
         pendingAgentMergeUndo = false;
-        return Boolean(data && data.canvas && applyMergedServerCanvas(data.canvas, {agentUndo}));
+        return Boolean(data && data.canvas && applyMergedServerCanvas(data.canvas, {agentUndo, acknowledgement}));
     } catch(e) {
         console.warn('[smart-canvas] 权威画布刷新未确认', e);
         return false;
@@ -8050,7 +8079,11 @@ function releaseSmartCanvasSavedActions(state){
         return;
     }
     delete state.releaseSavedActions;
+    // #189: replay only requests whose pre-generation flush failed. The normal
+    // path registers itself; its idempotency key keeps a race single-task.
     resumeSmartPersistencePendingTasks(canvasState.nodes);
+    // Conversation keeps its outbox after POST until server registration; other
+    // kinds clear on send. Claim before awaiting, including normal sends.
     void resumeSmartPendingActionResumes(canvasState.nodes);
 }
 // Pending-action wiring through registered hooks (no new tasks-module dependency
@@ -8582,6 +8615,7 @@ async function readProjectCanvasDiskState(state, {retry=false}={}){
         const response = await fetch(`/api/project-library/${encodeURIComponent(state.projectId)}/${retry ? 'flush' : 'save-status'}`,
             retry ? {method:'POST'} : {method:'GET', cache:'no-store'});
         const payload = response.ok || (retry && response.status === 503) ? await response.json() : null;
+        if(state.disk !== disk) return false; // A restart retired this in-flight watermark.
         wasPending = projectCanvasDiskPending(state);
         const failed = retry && response.status === 503;
         const receipt = failed ? {revision:requestedRevision, ...payload?.detail} : payload;
@@ -8652,12 +8686,15 @@ function advanceSmartCanvasShadow(serverCanvas){
         const revision = Number(server.revision || 0);
         canvas.revision = revision;
         if(revision >= state.authorityNeededRevision) delete state.authorityNeededRevision;
-        if(revision >= state.saveAcknowledgedRevision){
-            delete state.saveAcknowledgedRevision;
-            delete state.acknowledgedView;
-            delete state.acknowledgedProjection;
-        }
+        if(revision >= state.saveAcknowledgedRevision) clearSmartCanvasSaveAcknowledgement(state);
     }
+}
+function clearSmartCanvasSaveAcknowledgement(state){
+    delete state.saveAcknowledgedRevision;
+    delete state.saveAcknowledgedChange;
+    delete state.acknowledgedView;
+    delete state.acknowledgedProjection;
+    delete state.authorityRetryAt;
 }
 function projectCanvasMutationClient(){
     const client = window.FireflyProjectCanvasMutations;
@@ -8684,20 +8721,27 @@ function freezeSmartCanvasSave(){
     return {state, checkpoint:state.journal.checkpoint(), baseline:isProjectCanvasData(server) ? projectCanvasSnapshot(server) : null,
         server, revision:Number(server?.revision || 0)};
 }
-function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false, acknowledgedRevision=0){
+function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false, acknowledgement=null){
     observeSmartCanvasPending();
     const hasLateChanges = batch.state.journal.entries().some(entry => entry.seq > batch.checkpoint.seq);
     // Keep unsubmitted media and edits made after the frozen batch in the journal.
     batch.state.journal.acknowledge(batch.checkpoint, deferred);
     batch.state.excelMediaDeferredSeq = excelMediaOnly ? batch.checkpoint.seq : null;
-    if(acknowledgedRevision > Number(batch.state.server?.revision || 0)){
+    if(acknowledgement?.revision > Number(batch.state.server?.revision || 0)){
         canvas.history = sortSmartHistoryLogs(canvas.history || []);
+        // #192: this timestamp accounts for our own write without granting a CAS base.
+        canvas.updated_at = Math.max(Number(canvas.updated_at || 0), Number(acknowledgement.updated_at || 0));
         settleSmartCanvasPendingView();
-        batch.state.saveAcknowledgedRevision = acknowledgedRevision;
+        batch.state.saveAcknowledgedRevision = acknowledgement.revision;
+        const delta = acknowledgement.saved_revision >= acknowledgement.revision ? null : smartCanvasActionDelta(
+            smartCanvasPendingData(serverCanvas),
+            smartCanvasPendingData(projectCanvasMutationClient().projectCanvasWithMutations(serverCanvas, acknowledgement.mutations))
+        );
+        batch.state.saveAcknowledgedChange = {checkpoint:batch.checkpoint, delta};
         // This view can settle dirty UI, but the ACK does not grant a new PATCH base.
         batch.state.acknowledgedView = !hasLateChanges && !deferred?.changes.length
             ? durableSnapshotForCanvas(canvasForStorage()) : null;
-        requireSmartCanvasAuthority(acknowledgedRevision);
+        requireSmartCanvasAuthority(acknowledgement.revision);
     } else if(!batch.state.saveAcknowledgedRevision){
         // No-write confirmation or a complete snapshot already won the race with the ACK.
         applyMergedServerCanvas(smartCanvasResponseIsStale(serverCanvas) ? batch.state.server : serverCanvas, {
@@ -9000,9 +9044,10 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     reconcileSmartCanvasSaveMedia(batch, storageCanvas, desired);
     // Repaint from the last real conflict snapshot while the accepted edit can still replay.
     if(conflictCanvas) applyMergedServerCanvas(conflictCanvas);
-    const acknowledgedRevision = flushResult.confirmedWithoutWrite ? 0 : Number(flushResult.response.revision || 0);
-    const hasLateChanges = acceptSmartCanvasSave(batch, conflictCanvas || batch.state.server, deferred, excelMediaOnly, acknowledgedRevision);
-    if(batch.state.saveAcknowledgedRevision === acknowledgedRevision) batch.state.acknowledgedProjection = projection;
+    const acknowledgement = flushResult.confirmedWithoutWrite ? null : {...flushResult.response,
+        revision:Number(flushResult.response.revision || 0), mutations:flushResult.mutations};
+    const hasLateChanges = acceptSmartCanvasSave(batch, conflictCanvas || batch.server, deferred, excelMediaOnly, acknowledgement);
+    if(acknowledgement && batch.state.saveAcknowledgedRevision === acknowledgement.revision) batch.state.acknowledgedProjection = projection;
     // A matching CAS snapshot can also prove workspace acceptance, but not disk durability.
     requireProjectCanvasDiskRevision(batch.state, flushResult.canvas.revision);
     if(!flushResult.confirmedWithoutWrite) observeProjectCanvasDiskReceipt(batch.state, flushResult.response);

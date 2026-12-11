@@ -2390,9 +2390,7 @@ if(typeof window !== 'undefined'){
     window.__fcPendingActionResumeLog = smartPendingActionResumeLog;
 }
 
-// 这些名字本来属于本模块，#200 从 smart-canvas.js 搬回（核心不引用它们，纯搬家）。
 const SMART_REFERENCE_IMAGE_MAX = 20;
-
 function promptNodeLLMInputText(node, ctx=canvasCore.smartLoopContext){
     const upstream = promptNodeUpstreamPromptText(node, ctx).trim();
     const instruction = String(node?.llmInstruction || '').trim() || promptNodePromptItems(node).join('\n\n').trim();

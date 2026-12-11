@@ -1,9 +1,10 @@
 // #738: the metadata-only canvas PATCH ACK cannot attest Store-generated output identities.
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import {evaluate, fromContext, loadModules} from './harness.mjs';
@@ -20,76 +21,115 @@ from PIL import Image
 from firefly_projects import ProjectStore, RevisionConflict
 
 root = Path(sys.argv[1]) / 'projects'
-action, pid = sys.argv[2:4]
-body = json.load(sys.stdin)
 store = ProjectStore(root, snapshot_delay=0)
 
-def read():
-    return store.open_project(pid)['canvas']
+def dispatch(action, pid, body):
+    def read():
+        return store.open_project(pid)['canvas']
 
-if action == 'seed':
-    pid = store.create_project('ACK identity fixture')['id']
-    assets = []
-    for index, color in enumerate(('red', 'blue')):
-        png = io.BytesIO()
-        Image.new('RGB', (8, 8), color).save(png, format='PNG')
-        media = store.import_media(pid, png.getvalue(), f'fixture-{index}.png', 'image/png', {'type': 'upload'})
-        assets.append(media['asset_id'])
-    store.apply_mutations(pid, [{'op': 'upsert_node', 'node': {
-        'id': 'result', 'type': 'smart-image', 'images': [], 'pending': 1,
-    }}], base_revision=read()['revision'])
-    store.flush(pid)
-    result = {'canvas': read(), 'assets': assets}
-elif action == 'patch':
-    try:
-        receipt = store.apply_mutations(pid, body['mutations'], base_revision=body['base_revision'],
-                                        force_empty=bool(body['force_empty']))
-    except RevisionConflict as exc:
-        result = {'status': 409, 'body': {'detail': {'message': str(exc), 'canvas': exc.canvas}}}
-    else:
+    if action == 'seed':
+        pid = store.create_project('ACK identity fixture')['id']
+        assets = []
+        for index, color in enumerate(('red', 'blue')):
+            png = io.BytesIO()
+            Image.new('RGB', (8, 8), color).save(png, format='PNG')
+            media = store.import_media(pid, png.getvalue(), f'fixture-{index}.png', 'image/png', {'type': 'upload'})
+            assets.append(media['asset_id'])
+        store.apply_mutations(pid, [{'op': 'upsert_node', 'node': {
+            'id': 'result', 'type': 'smart-image', 'images': [], 'pending': 1,
+        }}], base_revision=read()['revision'])
+        store.flush(pid)
+        return {'canvas': read(), 'assets': assets}
+    if action == 'patch':
+        try:
+            receipt = store.apply_mutations(pid, body['mutations'], base_revision=body['base_revision'],
+                                            force_empty=bool(body['force_empty']))
+        except RevisionConflict as exc:
+            return {'status': 409, 'body': {'detail': {'message': str(exc), 'canvas': exc.canvas}}}
         store.flush(pid)
         # Observe the write before open_project/save_status can independently normalize it.
         written = json.loads((root / pid / 'canvas.json').read_text(encoding='utf-8'))
         status = store.save_status(pid)
         receipt.update({key: status[key] for key in ('saved', 'saved_revision', 'save_state')})
-        result = {'status': 200, 'body': receipt, 'written': written}
-elif action == 'remote-title':
-    store.apply_mutations(pid, [{'op': 'set_canvas_meta', 'title': body['title']}], base_revision=read()['revision'])
-    store.flush(pid)
-    result = read()
-elif action == 'get':
-    result = {'canvas': read()}
-else:
+        return {'status': 200, 'body': receipt, 'written': written}
+    if action == 'remote-title':
+        store.apply_mutations(pid, [{'op': 'set_canvas_meta', 'title': body['title']}], base_revision=read()['revision'])
+        store.flush(pid)
+        return read()
+    if action == 'get':
+        if body.get('reopen'):
+            # Final-state checks must exercise the persisted canvas and history.
+            reader = ProjectStore(root, snapshot_delay=0)
+            return {'canvas': reader.open_project(pid)['canvas']}
+        return {'canvas': read()}
     raise ValueError(action)
-print(json.dumps(result))
+
+for line in sys.stdin.buffer:
+    request = json.loads(line)
+    result = dispatch(request['action'], request['project_id'], request['body'])
+    print(json.dumps(result), flush=True)
 `;
 
-function projectStore(t){
+async function projectStore(t){
     const temp = mkdtempSync(join(tmpdir(), 'firefly-ack-738-'));
-    t.after(() => rmSync(temp, {force:true, recursive:true}));
-    function call(action, payload={}, projectId=''){
-        const result = spawnSync('python', ['-B', '-c', bridge, temp, action, projectId], {
-            cwd:repo, input:JSON.stringify(payload), encoding:'utf8', timeout:15000,
-        });
-        assert.ifError(result.error);
-        assert.equal(result.status, 0, result.stderr);
-        return JSON.parse(result.stdout);
+    const child = spawn('python', ['-B', '-c', bridge, temp], {cwd:repo});
+    const lines = createInterface({input:child.stdout, crlfDelay:Infinity});
+    let pending;
+    let failure;
+    let stderr = '';
+    function fail(error){
+        failure ??= error;
+        pending?.reject(failure);
     }
-    const {canvas, assets} = call('seed');
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.on('error', fail);
+    child.stdin.on('error', fail);
+    lines.on('error', fail);
+    lines.on('line', line => pending?.resolve(line));
+    const closed = new Promise(resolve => child.once('close', (code, signal) => {
+        fail(new Error(`ProjectStore bridge exited (${code ?? signal}): ${stderr}`));
+        resolve();
+    }));
+    t.after(async () => {
+        child.kill();
+        await closed;
+        rmSync(temp, {force:true, recursive:true});
+    });
+
+    async function call(action, payload={}, projectId=''){
+        if(failure) throw failure;
+        assert.equal(pending, undefined, 'ProjectStore bridge expects one outstanding operation');
+        let timer;
+        try {
+            const line = await new Promise((resolve, reject) => {
+                pending = {resolve, reject};
+                timer = setTimeout(() => {
+                    fail(new Error(`ProjectStore bridge timed out during ${action}: ${stderr}`));
+                    child.kill();
+                }, 15000);
+                child.stdin.write(`${JSON.stringify({action, project_id:projectId, body:payload})}\n`);
+            });
+            return JSON.parse(line);
+        } finally {
+            clearTimeout(timer);
+            pending = undefined;
+        }
+    }
+    const {canvas, assets} = await call('seed');
     const projectId = canvas.project_id;
     const requests = [];
     const unexpected = [];
     return {canvas, assets, requests, unexpected,
         remoteTitle:title => call('remote-title', {title}, projectId),
-        read:() => call('get', {}, projectId).canvas,
+        readPersisted:async () => (await call('get', {reopen:true}, projectId)).canvas,
         fetch:async (url, init={}) => {
             const method = init.method || 'GET';
             const payload = init.body && JSON.parse(init.body);
             let response;
             if(method === 'PATCH' && url === `/api/project-library/${projectId}/canvas`){
-                response = call('patch', payload, projectId);
+                response = await call('patch', payload, projectId);
             } else if(method === 'GET' && url === `/api/canvases/${projectId}`){
-                response = {status:200, body:call('get', {}, projectId)};
+                response = {status:200, body:await call('get', {}, projectId)};
             } else {
                 unexpected.push(`${method} ${url}`);
                 throw new Error(`Unexpected request: ${method} ${url}`);
@@ -134,12 +174,14 @@ async function runAckTimers({ctx, harness}){
             timer.fired = true;
             timer.fn(...timer.args);
         }
+        // The timer starts the authority read without awaiting the asynchronous Store response.
+        await ctx.smartCanvasPendingState().authorityRead;
     }
     assert.fail('ACK-side timers did not settle');
 }
 
 test('#738: canonical output IDs from PATCH must survive a later canvas-only delete and real CAS retry', async t => {
-    const store = projectStore(t);
+    const store = await projectStore(t);
     const e = openEditor(store);
     const {ctx, harness} = e;
     const urls = store.assets.map(ctx.projectMediaUrl);
@@ -168,7 +210,7 @@ test('#738: canonical output IDs from PATCH must survive a later canvas-only del
     const firstAnchor = fromContext(state.server);
     const firstBaseline = fromContext(evaluate(ctx, 'JSON.parse(persistedCoreSnapshot.nodes.result)'));
     const getsBeforeDelete = store.requests.filter(request => request.method === 'GET').length;
-    const remote = store.remoteTitle('Independent title edit');
+    const remote = await store.remoteTitle('Independent title edit');
     assert.equal(remote.revision, first.body.revision + 1);
     assert.deepEqual(idsOf(resultImages(remote)), ids);
     assert.deepEqual(idsOf(remote.history[0].outputs), ids);
@@ -183,18 +225,12 @@ test('#738: canonical output IDs from PATCH must survive a later canvas-only del
     assert.equal(last.status, 200);
     assert.equal(last.payload.base_revision, remote.revision);
     const writes = patches.slice(1, -1);
-    const beforeWrite = store.requests.slice(0, store.requests.indexOf(last));
-    if(writes.length){
-        assert.deepEqual(writes.map(request => request.status), [409]);
-        assert.ok(writes[0].payload.base_revision < remote.revision);
-        assert.equal(writes[0].body.detail.canvas.revision, remote.revision);
-    } else {
-        assert.ok(beforeWrite.some(request => request.method === 'GET' && request.body.canvas.revision === remote.revision),
-            'bypassing the 409 requires observing the peer edit in a full GET');
-    }
+    assert.deepEqual(writes.map(request => request.status), [409]);
+    assert.ok(writes[0].payload.base_revision < remote.revision);
+    assert.equal(writes[0].body.detail.canvas.revision, remote.revision);
     assert.deepEqual(store.unexpected, []);
     assert.deepEqual(harness.toasts, [], 'distinct output occurrences are not a user conflict');
-    const final = store.read();
+    const final = await store.readPersisted();
     t.diagnostic(`PATCH status/base: ${patches.map(request => `${request.status}/${request.payload.base_revision}`).join(', ')}; `
         + `ACK revision/disk: ${first.body.revision}/${first.body.saved_revision}; full GETs before delete: ${getsBeforeDelete}; `
         + `node images after retry: ${resultImages(final).length}`);

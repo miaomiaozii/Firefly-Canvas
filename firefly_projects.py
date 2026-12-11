@@ -3710,8 +3710,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         remaining = [task for task in tasks if str(task.get("taskId") or "") != task_id]
         boundary = self._image_replacement_boundary(tasks)
         if remaining and boundary is not None and self._image_replacement_boundary(remaining) is None:
-            # Pending is server-owned. Pass the same proof to a peer when its carrier settles.
-            remaining[0]["imageReplacementBoundary"] = boundary
+            # Video/local-edit cleanup must not detach the proof from an active image peer.
+            carrier = next((task for task in remaining if task.get("kind") in (None, "image")), remaining[0])
+            carrier["imageReplacementBoundary"] = boundary
         return remaining
 
     def _replace_image_batch_priors(self, node: Dict[str, Any], boundary: List[str]) -> None:

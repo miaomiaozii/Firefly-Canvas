@@ -1021,6 +1021,9 @@ function createSmartCanvasPendingJournal({mergeValue}={}){
             // Deferred edits precede any user input recorded while the safe subset was in flight.
             if(deferred?.changes.length) pending.unshift({seq:token.seq, delta:smartCanvasDataClone(deferred)});
         },
+        restoreAcknowledged(token, delta){
+            if(delta?.changes.length) pending.unshift({seq:token.seq, delta:smartCanvasDataClone(delta)});
+        },
         replay(serverCanvas){
             let replayed = smartCanvasDataClone(serverCanvas || {});
             const conflicts = [];

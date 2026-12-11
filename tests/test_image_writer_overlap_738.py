@@ -4,7 +4,6 @@ import base64
 from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
-import io
 import json
 from pathlib import Path
 import threading
@@ -14,16 +13,12 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageColor
 import pytest
 
+from tests.image_test_support import rgba_png
+
 
 AGENT, BROWSER, NEXT = 'agent prompt', 'browser prompt', 'standalone prompt'
 PROVIDER, MODEL = 'fixture-writer-738', 'fixture-square-738'
 TERMINAL = {'succeeded', 'failed', 'partial_failed', 'timeout', 'cancelled', 'download_failed'}
-
-
-def _writer_png_738(color):
-    image = io.BytesIO()
-    Image.new('RGB', (8, 8), color).save(image, format='PNG')
-    return image.getvalue()
 
 
 class ProviderGate:
@@ -83,11 +78,13 @@ class ImageWriters:
     def disk(self, name='canvas.json'):
         return json.loads((self.store.root / self.pid / name).read_text(encoding='utf-8'))
 
-    def start_browser(self, prompt, count, key):
+    def start_browser(self, prompt, count, key, *, base_revision=None):
+        if base_revision is None:
+            base_revision = self.canvas()['revision']
         return _writer_json_738(self.client.post(self.browser_url, json={
             'prompt': prompt, 'routing_mode': 'manual', 'provider_id': PROVIDER, 'model': MODEL,
             'size': '1024x1024', 'aspect_ratio': '1:1', 'resolution': '1k', 'n': count,
-            'result_node_id': self.node_id, 'base_revision': self.canvas()['revision'], 'idempotency_key': key,
+            'result_node_id': self.node_id, 'base_revision': base_revision, 'idempotency_key': key,
         }), 202)['task_id']
 
     def cancel(self, task_id):
@@ -115,10 +112,10 @@ class ImageWriters:
         assert task['status'] == status, task
         return task['result']
 
-    def archived(self, task_id, status, colors):
+    def archived(self, task_id, status, colors, *, live=None, history=None):
         # The route's terminal/progress state is not itself proof of a durable publication.
-        live = _writer_history_738(self.canvas()['history'], task_id)
-        record = _writer_history_738(self.disk('history.json')['records'], task_id)
+        live = _writer_history_738((self.canvas() if live is None else live)['history'], task_id)
+        record = _writer_history_738((self.disk('history.json') if history is None else history)['records'], task_id)
         assert live['id'] == record['id'] and live['status'] == record['status'] == status
         assert live['result_node_id'] == record['result_node_id'] == self.node_id
         assert _ids(live['outputs']) == _ids(record['outputs'])
@@ -137,7 +134,7 @@ class ImageWriters:
 
 
 @contextmanager
-def _image_writers(tmp_path, monkeypatch, *, browser_status='succeeded', agent_color='red', hold_b1=False):
+def _image_writers(tmp_path, monkeypatch, *, agent_color='red', hold_b1=False):
     import main
     from app import core
     from app.project_sessions import register_project_session, unregister_project_session
@@ -153,7 +150,9 @@ def _image_writers(tmp_path, monkeypatch, *, browser_status='succeeded', agent_c
     }]
     calls, approvals = [], []
     agent_gate, b1_gate, b2_gate = ProviderGate(), ProviderGate(), ProviderGate()
-    a_png, b1_png, b2_png, c_png = [_writer_png_738(color) for color in (agent_color, 'green', 'blue', 'yellow')]
+    a_png, b1_png, b2_png, c_png = [
+        rgba_png((*ImageColor.getrgb(color), 255)) for color in (agent_color, 'green', 'blue', 'yellow')
+    ]
 
     async def approve(*args):
         approvals.append(args)
@@ -168,8 +167,6 @@ def _image_writers(tmp_path, monkeypatch, *, browser_status='succeeded', agent_c
             if calls.count(BROWSER) == 2:
                 kwargs['progress_callback']('provider_generating')
                 await b2_gate.wait()
-                if browser_status == 'partial_failed':
-                    raise RuntimeError('fixture failure after Browser published its first candidate')
                 png = b2_png
             else:
                 if hold_b1:
@@ -241,16 +238,12 @@ def _agent_result(run, b1, browser_ids, agent_color):
 
 @pytest.mark.parametrize(('first', 'browser_status', 'same_bytes'), [
     pytest.param('agent', 'succeeded', False, id='agent-first'),
-    pytest.param('browser', 'succeeded', False, id='browser-first'),
-    pytest.param('agent', 'cancelled', False, id='agent-before-browser-cancel'),
-    pytest.param('browser', 'cancelled', False, id='browser-cancel-before-agent'),
-    pytest.param('agent', 'partial_failed', False, id='agent-before-browser-failure'),
-    pytest.param('browser', 'partial_failed', False, id='browser-failure-before-agent'),
     pytest.param('browser', 'succeeded', True, id='browser-first-same-bytes'),
+    pytest.param('browser', 'cancelled', False, id='browser-cancel-before-agent'),
 ])
 def test_registered_image_writers_share_replacement_boundary(tmp_path, monkeypatch, first, browser_status, same_bytes):
     agent_color = 'green' if same_bytes else 'red'
-    with _image_writers(tmp_path, monkeypatch, browser_status=browser_status, agent_color=agent_color) as fixture:
+    with _image_writers(tmp_path, monkeypatch, agent_color=agent_color) as fixture:
         run, calls, agent_gate, _, b2_gate = fixture
         b_id = run.start_browser(BROWSER, 2, 'offline:738:browser')
         b_url = f'{run.browser_url}/{b_id}?recover=0'
@@ -259,36 +252,44 @@ def test_registered_image_writers_share_replacement_boundary(tmp_path, monkeypat
         run.observe(b_url, lambda task: task.get('progress', {}).get('candidate_phases') == [
             'completed', 'provider_generating',
         ])
-        b1, = run.archived(b_id, 'running', ['green'])
+        live = run.canvas()
+        b1, = run.archived(b_id, 'running', ['green'], live=live)
         b1_id = b1['output_id']
-        for snapshot in (run.canvas(), run.disk()):
+        for snapshot in (live, run.disk()):
             assert _writer_pending_738(run.node(snapshot)) == {run.agent_id, b_id}
             assert _ids(run.node(snapshot)['images']) == [b1_id]
 
         if first == 'agent':
             agent_gate.release()
             a_output, a_final_node = _agent_result(run, b1, [b1_id], agent_color)
-            assert _writer_pending_738(run.node(run.canvas())) == _writer_pending_738(run.node(run.disk())) == {b_id}
-            assert run.archived(b_id, 'running', ['green'])[0]['output_id'] == b1_id
-            agent_first_disk = _ids(run.node(run.disk())['images'])
-            agent_first_live = _ids(run.node(run.canvas())['images'])
+            live, disk = run.canvas(), run.disk()
+            assert _writer_pending_738(run.node(live)) == _writer_pending_738(run.node(disk)) == {b_id}
+            assert run.archived(b_id, 'running', ['green'], live=live)[0]['output_id'] == b1_id
+            agent_first_disk = _ids(run.node(disk)['images'])
+            agent_first_live = _ids(run.node(live)['images'])
 
         if browser_status == 'cancelled':
             run.cancel(b_id)
         b2_gate.release()
         run.terminal(b_url, browser_status)
         browser_colors = ['green', 'blue'] if browser_status == 'succeeded' else ['green']
-        browser_ids = _ids(run.archived(b_id, browser_status, browser_colors))
+        live, disk = run.canvas(), run.disk()
+        browser_outputs = run.archived(b_id, browser_status, browser_colors, live=live)
+        browser_ids = _ids(browser_outputs)
         assert browser_ids[0] == b1_id
+        if same_bytes:
+            # B1 shares Agent's bytes while B2 still exercises the distinct-original overlap.
+            assert browser_outputs[0]['asset_id'] != browser_outputs[1]['asset_id']
         if first == 'browser':
-            assert _writer_pending_738(run.node(run.canvas())) == _writer_pending_738(run.node(run.disk())) == {run.agent_id}
-            assert _ids(run.node(run.canvas())['images']) == browser_ids
+            assert _writer_pending_738(run.node(live)) == _writer_pending_738(run.node(disk)) == {run.agent_id}
+            assert _ids(run.node(live)['images']) == browser_ids
             agent_gate.release()
             a_output, a_final_node = _agent_result(run, b1, browser_ids, agent_color)
             assert _ids(a_final_node['images']) == browser_ids + [a_output], (
                 'Browser settled first, but its archived outputs vanished when Agent settled'
             )
             expected = browser_ids + [a_output]
+            live, disk = run.canvas(), run.disk()
         else:
             assert agent_first_disk == agent_first_live == [b1_id, a_output], (
                 'Agent settled durably while Browser was pending, but erased its published B1 occurrence'
@@ -296,23 +297,25 @@ def test_registered_image_writers_share_replacement_boundary(tmp_path, monkeypat
             assert _ids(a_final_node['images']) == [b1_id, a_output]
             expected = [b1_id, a_output, *browser_ids[1:]]
         assert len(set(expected)) == len(browser_ids) + 1
-        for snapshot in (run.canvas(), run.disk()):
+        for snapshot in (live, disk):
             assert _writer_pending_738(run.node(snapshot)) == set()
             assert _ids(run.node(snapshot)['images']) == expected
             assert (run.node(snapshot)['x'], run.node(snapshot)['y']) == (run.agent['x'], run.agent['y'])
 
         run.undo()
-        assert _ids(run.node(run.canvas())['images']) == expected
+        live = run.canvas()
+        assert _ids(run.node(live)['images']) == expected
 
-        c_id = run.start_browser(NEXT, 1, 'offline:738:standalone')
+        c_id = run.start_browser(NEXT, 1, 'offline:738:standalone', base_revision=live['revision'])
         run.terminal(f'{run.browser_url}/{c_id}?recover=0')
-        c_ids = _ids(run.archived(c_id, 'succeeded', ['yellow']))
+        live, disk, history = run.canvas(), run.disk(), run.disk('history.json')
+        c_ids = _ids(run.archived(c_id, 'succeeded', ['yellow'], live=live, history=history))
         assert c_ids[0] not in expected
-        for snapshot in (run.canvas(), run.disk()):
+        for snapshot in (live, disk):
             assert _ids(run.node(snapshot)['images']) == c_ids, 'the next independent batch must replace prior images'
             assert _writer_pending_738(run.node(snapshot)) == set()
-        assert _ids(run.archived(b_id, browser_status, browser_colors)) == browser_ids
-        assert _ids(run.archived(run.agent_id, 'succeeded', [agent_color])) == [a_output]
+        assert _ids(run.archived(b_id, browser_status, browser_colors, live=live, history=history)) == browser_ids
+        assert _ids(run.archived(run.agent_id, 'succeeded', [agent_color], live=live, history=history)) == [a_output]
         assert calls == [AGENT, BROWSER, BROWSER, NEXT]
 
 

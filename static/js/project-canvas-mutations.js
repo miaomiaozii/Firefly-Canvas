@@ -339,6 +339,10 @@
         return next;
     }
 
+    function projectCanvasWithMutations(canvas, mutations){
+        return mutations.reduce(applyMutation, clone(canvas));
+    }
+
     function rebaseProjectCanvasMutations(serverCanvas, baseline, mutations){
         const working = clone(serverCanvas);
         working.nodes = Array.isArray(working.nodes) ? working.nodes : [];
@@ -527,6 +531,7 @@
     return {
         mergeCanvasValue:mergeThreeWay,
         originalDeletionReadSet,
+        projectCanvasWithMutations,
         flushProjectCanvasMutations,
         rebaseProjectCanvasMutations,
         rebaseProjectCanvasResponse,

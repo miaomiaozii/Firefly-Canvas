@@ -55,7 +55,9 @@ function fixture(mode) {
     const initial = structuredClone(server);
     const patches = [], posts = [], unexpected = [], confirmations = [];
     const heldReads = [], deliveredRevisions = [];
-    let registrations = 0, readsReleased = false;
+    let registrations = 0, readsReleased = false, savedRevision = oldRevision;
+    let writesReachDisk = true, clock = now;
+    let diskSnapshot = initial, deferRead = false;
 
     const {ctx, harness} = createCanvasContext({locationSearch:`?id=${project}`});
     const html = readFileSync(path.join(ROOT, 'static/smart-canvas.html'), 'utf8');
@@ -68,7 +70,8 @@ function fixture(mode) {
         getComputedStyle:el => el.style, ffDialog:{ask:async details => { confirmations.push(details); return true; }},
     });
     ctx.document.elementFromPoint = () => null;
-    evaluate(ctx, `Date.now = () => ${now}; Math.random = () => 0.12345;`);
+    ctx.testClock = () => clock;
+    evaluate(ctx, 'Date.now = testClock; Math.random = () => 0.12345;');
     loadModules(ctx, HTML_SCRIPT_ORDER);
     // The VM has no canvas layout or media elements. History markup and its event bindings stay real.
     ctx.render = () => {};
@@ -117,6 +120,7 @@ function fixture(mode) {
         const timer = harness.timers.findLast(item => item.ms === delay && !item.cancelled && !item.fired);
         assert.ok(timer, `missing production timer: ${delay} ms`);
         timer.fired = true;
+        clock += delay;
         timer.fn(...timer.args);
     }
     function fullRead() {
@@ -130,6 +134,11 @@ function fixture(mode) {
     ctx.fetch = async (url, options = {}) => {
         const method = options.method || 'GET';
         if (method === 'GET' && (url === readUrl || url === projectUrl)) {
+            if (deferRead) {
+                deferRead = false;
+                const beforeRestart = fullRead();
+                return new Promise(resolve => heldReads.push(() => resolve(beforeRestart)));
+            }
             if (!deliveredRevisions.length || readsReleased) return fullRead();
             return new Promise(resolve => heldReads.push(resolve));
         }
@@ -176,10 +185,15 @@ function fixture(mode) {
                 }
             }
             nextRevision();
-            return response(200, {revision:server.revision, updated_at:server.updated_at, saved:true, saved_revision:server.revision});
+            if (writesReachDisk) {
+                diskSnapshot = structuredClone(server);
+                savedRevision = server.revision;
+            }
+            return response(200, {revision:server.revision, updated_at:server.updated_at,
+                saved:writesReachDisk, saved_revision:savedRevision, save_state:writesReachDisk ? 'saved' : 'saving'});
         }
         if (method === 'GET' && url === `${projectUrl}/save-status`) {
-            return response(200, {project_id:project, revision:server.revision, saved_revision:server.revision});
+            return response(200, {project_id:project, revision:server.revision, saved_revision:savedRevision});
         }
         if (method === 'GET' && url === `${projectUrl}/image-result-downloads`) return response(200, {groups:[]});
         if (method === 'GET' && (url === `${projectUrl}/undo-stack` || url === `${projectUrl}/annotations`)) {
@@ -263,8 +277,19 @@ function fixture(mode) {
         assert.deepEqual(outputIds(live('N')), hasPaid);
         assert.deepEqual(unexpected, []);
     }
+    function drag(id, x, y) {
+        const node = live(id);
+        ctx.startSmartNodeDrag(node, node.x, node.y);
+        const pointer = {clientX:x, clientY:y, preventDefault(){}, stopPropagation(){}};
+        ctx.onmousemove(pointer);
+        ctx.onmouseup(pointer);
+    }
     return {ctx, load, archiveFromPeer, clickHistoryRetry, fireTimer, assertSaved, live, posts, confirmations,
-        authority, settleR, releaseReads};
+        authority, settleR, releaseReads, drag, patches, deliveredRevisions, list, harness,
+        skipDiskWrites:() => { writesReachDisk = false; },
+        deferNextRead:() => { deferRead = true; },
+        restartFrom:(snapshot=diskSnapshot) => { server = structuredClone(snapshot); writesReachDisk = true; },
+        persisted:() => structuredClone(diskSnapshot), initial};
 }
 
 test('#738 History retry receipt cannot authorize a stale N position PATCH', async () => {
@@ -315,4 +340,123 @@ test('#738 an intervening complete GET advances only its own anchor without eras
     assert.equal(f.authority().server.revision, receiptRevision);
     assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
     assert.equal(evaluate(f.ctx, `canvas.history.filter(row => row.id === '${record.id}').length`), 1);
+});
+
+test('#738 after a restart below an unpersisted ACK, autosave resends both local edits', async () => {
+    const f = fixture('autosave');
+    await f.load();
+    f.releaseReads();
+    f.skipDiskWrites();
+    f.drag('N', ...movedPosition);
+    assert.equal(await f.ctx.saveCanvas(), false, 'the first PATCH accepted the edit but did not save it to disk');
+    assert.equal(f.patches[0].status, 200);
+    assert.equal(f.persisted().revision, oldRevision);
+
+    f.restartFrom();
+    f.fireTimer(200);
+    await tick();
+    f.drag('R', 744, 458);
+    f.fireTimer(3000);
+    await tick();
+    assert.equal(f.patches.length, 2, 'restarted server must receive the pending edits instead of getting stuck refreshing');
+    const replay = f.patches[1].body;
+    assert.equal(replay.base_revision, oldRevision);
+    assert.deepEqual(replay.mutations.filter(m => m.op === 'upsert_node').map(m => [m.node.id, ...position(m.node)]), [
+        ['N', ...movedPosition], ['R', 744, 458],
+    ]);
+    assert.equal(await f.ctx.flushProjectCanvasBeforeGeneration(), true);
+    assert.deepEqual(position(nodeIn(f.persisted(), 'N')), movedPosition);
+    assert.deepEqual(position(nodeIn(f.persisted(), 'R')), [744, 458]);
+});
+
+test('#738 rollback drops abandoned task projections and rejects an old in-flight full snapshot', async () => {
+    const f = fixture('autosave');
+    await f.load();
+    f.releaseReads();
+    f.skipDiskWrites();
+    f.drag('N', ...movedPosition);
+    assert.equal(await f.ctx.saveCanvas(), false);
+    const {output} = f.settleR();
+    assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
+    f.deferNextRead();
+    const beforeRestart = f.ctx.refreshSmartCanvas();
+    f.restartFrom();
+    assert.equal(await f.ctx.refreshSmartCanvas(), true);
+    assert.equal(f.authority().server.revision, oldRevision);
+    assert.deepEqual(outputIds(f.live('R')), []);
+    assert.deepEqual(position(f.live('N')), movedPosition);
+    f.releaseReads();
+    assert.equal(await beforeRestart, false);
+    assert.equal(f.authority().server.revision, oldRevision);
+});
+
+test('#738 an own autosave does not replace the open History rail on the complete GET', async () => {
+    const f = fixture('autosave');
+    await f.load();
+    f.releaseReads();
+    f.harness.element('smartHistoryModal').classList.add('open');
+    f.ctx.renderSmartHistoryWindow(true);
+    const mounted = f.list.querySelector('.log-empty');
+    assert.ok(mounted, 'the empty rail is really mounted');
+    f.drag('N', ...movedPosition);
+    f.fireTimer(3000);
+    await tick();
+    assert.equal(f.patches[0].status, 200);
+    f.fireTimer(200);
+    await tick();
+    assert.equal(f.authority().server.revision, oldRevision + 1);
+    f.harness.flushRafs();
+    assert.equal(f.list.querySelector('.log-empty') === mounted, true, 'own save must not replace the open rail node');
+});
+
+test('#738 a stale GET started before the ACK cannot trigger recovery', async () => {
+    const f = fixture('autosave');
+    await f.load();
+    f.skipDiskWrites();
+    const earlier = f.ctx.refreshSmartCanvas();
+    f.drag('N', ...movedPosition);
+    assert.equal(await f.ctx.saveCanvas(), false);
+    const accepted = structuredClone(f.initial);
+    accepted.revision++;
+    nodeIn(accepted, 'N').x = movedPosition[0];
+    nodeIn(accepted, 'N').y = movedPosition[1];
+    f.restartFrom();
+    f.releaseReads();
+    assert.equal(await earlier, false, 'the old response did not observe the ACK');
+    f.restartFrom(accepted);
+    f.fireTimer(200);
+    await tick();
+    assert.equal(f.authority().server.revision, oldRevision + 1);
+    assert.deepEqual(position(f.live('N')), movedPosition);
+    assert.equal(f.patches.length, 1, 'the old GET did not cause the accepted edit to be replayed');
+});
+
+test('#738 lower reads after a disk-proven ACK are rejected with a diagnostic and backoff', async () => {
+    const f = fixture('autosave');
+    const warnings = [];
+    f.ctx.console = {...f.ctx.console, warn:(...values) => warnings.push(values.join(' '))};
+    await f.load();
+    f.releaseReads();
+    f.drag('N', ...movedPosition);
+    assert.equal(await f.ctx.saveCanvas(), true);
+    const persisted = f.persisted();
+    assert.equal(persisted.revision, oldRevision + 1);
+    f.restartFrom(f.initial);
+    f.fireTimer(200);
+    await tick();
+    const reads = f.deliveredRevisions.length;
+    f.drag('R', 744, 458);
+    for(let i = 0; i < 4; i++){
+        f.fireTimer(3000);
+        await tick();
+    }
+    assert.equal(f.deliveredRevisions.length, reads, 'do not redownload a rejected full snapshot on every autosave');
+    assert.equal(warnings.length, 1, 'emit one warning about the disk-proven ACK');
+    assert.deepEqual(position(f.live('N')), movedPosition);
+    assert.equal(f.patches.length, 1);
+    f.restartFrom(persisted);
+    f.fireTimer(3000);
+    await tick();
+    assert.equal(await f.ctx.flushProjectCanvasBeforeGeneration(), true);
+    assert.equal(f.patches[1].body.base_revision, oldRevision + 1);
 });

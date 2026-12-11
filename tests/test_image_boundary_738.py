@@ -1,5 +1,6 @@
 """#738: registered image replacement is scoped to pre-batch occurrences."""
 import json
+import shutil
 from contextlib import closing
 
 import pytest
@@ -9,7 +10,7 @@ from app.services.agent_ops_journal import AgentOpsJournal, record_sides
 from app.services.agent_ops_undo import undo_ops
 from firefly_opsdb import OpsDb
 from firefly_projects import ProjectStore
-from tests.image_test_support import rgba_png
+from tests.image_test_support import open_canvas_asset, rgba_png
 
 
 NODE = 'result-738'
@@ -77,6 +78,32 @@ def _complete(store, pid, task_id, outputs, *, kind='image', partial=False):
               'type': f'online-{kind}', 'status': 'running' if partial else 'succeeded', 'outputs': outputs}
     return store.complete_media_generation(pid, NODE, outputs, record, task_id=task_id, media_kind=kind,
                                            require_pending=True, partial=partial)
+
+
+def test_image_boundary_handoff_prefers_image_over_video_and_local_edit(tmp_path):
+    with closing(ProjectStore(tmp_path / 'projects', snapshot_delay=0)) as store:
+        pid = store.create_project('Offline mixed boundary handoff 738')['id']
+        prior = _boundary_image_738(store, pid, 11, 'output-' + 'a' * 32)
+        _upsert(store, pid, {'id': NODE, 'type': 'smart-image', 'images': [prior]})
+        _register(store, pid, BROWSER)
+        _register(store, pid, VIDEO, kind='video')
+        marker = {'taskId': 'local-edit-738', 'kind': 'local-edit', 'count': 1}
+        # A local-edit marker cannot be admitted on a smart-image node; seed the mixed pending state.
+        with store._lock:
+            store._append_local_edit_marker(_boundary_node_738(store._canvases[pid]), marker)
+        registered = _register(store, pid, AGENT)
+        tasks = _boundary_node_738(registered)['pendingTasks']
+        assert [task['taskId'] for task in tasks] == [BROWSER, VIDEO, marker['taskId'], AGENT]
+        assert tasks[0]['imageReplacementBoundary'] == [prior['output_id']]
+
+        handed_off = store.cancel_image_generation(
+            pid, NODE, BROWSER, {'id': f'history-{BROWSER}', 'task_id': BROWSER, 'result_node_id': NODE},
+        )
+
+        tasks = _boundary_node_738(handed_off)['pendingTasks']
+        assert [task['taskId'] for task in tasks] == [VIDEO, marker['taskId'], AGENT]
+        assert {task['taskId']: task['imageReplacementBoundary'] for task in tasks
+                if 'imageReplacementBoundary' in task} == {AGENT: [prior['output_id']]}
 
 
 def test_registered_video_terminal_keeps_browser_partial(tmp_path):
@@ -262,6 +289,144 @@ def test_boundary_id_backfill_causes_clean_raw_agent_inverse_conflict(tmp_path):
             _complete(store, pid, second, [browser_output])
             clean_conflict()
             assert _occurrence_ids(_boundary_node_738(_boundary_canvas_738(store, pid))['images']) == [browser_output['output_id']]
+
+
+def _overlap_agent_write(store, pid, journal, op_id, parent, action):
+    with journal.mutation(pid) as operation:
+        before = _boundary_canvas_738(store, pid)
+        canvas = action()
+        delta = agent_ops_delta.build_delta(before, canvas)
+        old, new = record_sides(delta)
+        operation.register({
+            'op_id': op_id, 'parent_op_id': parent, 'turn_id': None,
+            'agent_node_id': 'actor', 'tool': 'generate.trigger', 'args': {},
+            'before': old, 'after': new, 'touched_node_ids': agent_ops_delta.touched_node_ids(delta),
+            'created_at': '2026-01-01', 'irreversible_effects': [], 'undone': False,
+        }, delta)
+    store.flush(pid)
+    assert operation.result()['status'] == 'settled'
+    return canvas
+
+
+@pytest.fixture(scope='module')
+def paid_browser_partial_738(tmp_path_factory):
+    root = tmp_path_factory.mktemp('terminal-prefix-738')
+    coordinates = (222, 263)
+    parent_id = 'trigger-738'
+    with closing(ProjectStore(root, snapshot_delay=0)) as store:
+        pid = store.create_project('Offline terminal overlap 738')['id']
+        outputs = [
+            _boundary_image_738(store, pid, red, 'output-' + key * 32)
+            for red, key in ((22, 'b'), (11, 'a'), (33, 'c'))
+        ]
+
+        def admit_agent():
+            _upsert(store, pid, {'id': NODE, 'type': 'smart-image', 'x': coordinates[0], 'y': coordinates[1]})
+            return _register(store, pid, AGENT)
+
+        with closing(AgentOpsJournal(store, OpsDb(root))) as journal:
+            _overlap_agent_write(store, pid, journal, parent_id, None, admit_agent)
+        _register(store, pid, BROWSER, count=2)
+        _complete(store, pid, BROWSER, outputs[:1], partial=True)
+        store.flush(pid)
+
+    return root, pid, outputs, coordinates, parent_id
+
+
+@pytest.mark.parametrize(('first', 'browser_status'), [
+    pytest.param('agent', 'cancelled', id='agent-before-browser-cancel'),
+    pytest.param('agent', 'partial_failed', id='agent-before-browser-failure'),
+    pytest.param('browser', 'partial_failed', id='browser-failure-before-agent'),
+])
+def test_registered_image_writer_terminal_preserves_paid_overlap(tmp_path, paid_browser_partial_738, first, browser_status):
+    prefix, pid, (b1, a1, next_output), coordinates, parent_id = paid_browser_partial_738
+    # Each ordering starts from its own copy of the same durably published partial and journal.
+    root = shutil.copytree(prefix, tmp_path / 'projects')
+    with closing(ProjectStore(root, snapshot_delay=0)) as store:
+        directory = root / pid
+        assert b1['asset_id'] != a1['asset_id']
+        b1_id, a1_id, next_id = _occurrence_ids([b1, a1, next_output])
+        child_id = 'agent-terminal-738'
+        db = OpsDb(root)
+
+        def snapshots():
+            disk = json.loads((directory / 'canvas.json').read_text(encoding='utf-8'))
+            return _boundary_canvas_738(store, pid), disk
+
+        def assert_node(images, pending):
+            for canvas in snapshots():
+                node = _boundary_node_738(canvas)
+                assert _occurrence_ids(node['images']) == images
+                assert {task['taskId'] for task in node.get('pendingTasks', [])} == pending
+                assert (node['x'], node['y']) == coordinates
+
+        def assert_archived(task_id, status, asset, red):
+            live = _boundary_history_738(_boundary_canvas_738(store, pid), task_id)
+            history = json.loads((directory / 'history.json').read_text(encoding='utf-8'))['records']
+            disk = _boundary_history_738({'history': history}, task_id)
+            for record in (live, disk):
+                assert record['status'] == status and record['result_node_id'] == NODE
+                assert _occurrence_ids(record['outputs']) == [asset['output_id']]
+                output, = record['outputs']
+                assert output['asset_id'] == asset['asset_id']
+            assert live['id'] == disk['id']
+            with open_canvas_asset(store, pid, asset['asset_id']) as image:
+                assert image.convert('RGB').getpixel((0, 0)) == (red, 40, 80)
+
+        assert_node([b1_id], {AGENT, BROWSER})
+        assert_archived(BROWSER, 'running', b1, 22)
+        with closing(AgentOpsJournal(store, db)) as journal:
+            def finish_agent():
+                canvas = _overlap_agent_write(
+                    store, pid, journal, child_id, parent_id, lambda: _complete(store, pid, AGENT, [a1]),
+                )
+                assert _occurrence_ids(_boundary_node_738(canvas)['images']) == [b1_id, a1_id]
+                assert_archived(AGENT, 'succeeded', a1, 11)
+                records = agent_ops_store.list_operations(db, pid)
+                assert {record['op_id'] for record in records} == {parent_id, child_id}
+                child, = [record for record in records if record.get('parent_op_id') == parent_id]
+                assert child['agent_node_id'] == 'actor' and child['tool'] == 'generate.trigger'
+                before, = [change for change in child['before'] if change['id'] == NODE and change['path'] == ['images']]
+                after, = [change for change in child['after'] if change['id'] == NODE and change['path'] == ['images']]
+                assert _occurrence_ids(before['before']['value']) == [b1_id]
+                assert _occurrence_ids(after['after']['value']) == [b1_id, a1_id]
+
+            if first == 'agent':
+                finish_agent()
+                assert_node([b1_id, a1_id], {BROWSER})
+                assert_archived(BROWSER, 'running', b1, 22)
+
+            record = {'id': f'history-{BROWSER}', 'task_id': BROWSER, 'result_node_id': NODE,
+                      'type': 'online-image', 'status': browser_status}
+            if browser_status == 'cancelled':
+                store.cancel_image_generation(pid, NODE, BROWSER, record)
+            else:
+                store.fail_image_generation(
+                    pid, NODE, BROWSER, {**record, 'outputs': [b1]}, images=[b1], require_pending=True,
+                )
+            store.flush(pid)
+            assert_archived(BROWSER, browser_status, b1, 22)
+
+            if first == 'browser':
+                assert_node([b1_id], {AGENT})
+                finish_agent()
+
+            assert b1_id != a1_id
+            assert_node([b1_id, a1_id], set())
+            before_undo = snapshots()
+            undo = undo_ops(store, pid, op_id=parent_id)
+            assert undo['status'] == 'conflict' and not undo['reverted']
+            assert snapshots() == before_undo
+
+            next_task = BROWSER + '_next'
+            _register(store, pid, next_task)
+            _complete(store, pid, next_task, [next_output])
+            store.flush(pid)
+            assert next_id not in {b1_id, a1_id}
+            assert_node([next_id], set())
+            assert_archived(next_task, 'succeeded', next_output, 33)
+            assert_archived(BROWSER, browser_status, b1, 22)
+            assert_archived(AGENT, 'succeeded', a1, 11)
 
 
 def test_cold_legacy_pending_without_boundary_appends(tmp_path):
