@@ -93,24 +93,13 @@ def project_library_status():
 
 @router.get('/api/global-settings')
 async def global_settings(request: Request):
-    # #342：本 GET fan-out 到 codex/gemini status（最多 spawn 4 个 CLI 子进程），
-    # 属副作用 GET，要求显式同源头（Origin/Referer）；内部 fan-out 走 *_core 不受影响。
+    # 本地设置仍受原同源约束；CLI 探测只从独立状态接口触发（#696）。
     ensure_same_origin_request(request)
     if _app_main.STORAGE_RECOVERY_ERROR is not None:
-        # 设置页属于恢复入口，不启动 CLI，不打开项目库。
+        # 设置页是恢复入口，不能打开项目库。
         return {'storage_recovery': {'message': _app_main.storage_recovery_message()}}
-    statuses = await asyncio.gather(_app_main.codex_status_core(), _app_main.gemini_cli_status_core(), return_exceptions=True)
-
-    def safe_cli_status(label, value):
-        if isinstance(value, BaseException):
-            return {'installed': False, 'logged_in': False, 'message': f'{label} 状态读取失败：{value}'}
-        if isinstance(value, dict):
-            return value
-        return {'installed': False, 'logged_in': False, 'message': f'{label} 状态不可用'}
-    codex = safe_cli_status('Codex', statuses[0])
-    gemini = safe_cli_status('Antigravity', statuses[1])
     library = await asyncio.to_thread(project_library_status)
-    return {'providers': public_api_providers(), 'cli': {'codex': codex, 'gemini': gemini}, 'project_library': library, 'preferences': load_global_preferences(), 'photoshop': photoshop_connection_status()}
+    return {'providers': public_api_providers(), 'project_library': library, 'preferences': load_global_preferences(), 'photoshop': photoshop_connection_status()}
 
 def _chat_dock_bundle() -> tuple[Path, str] | None:
     override = os.environ.get('FIREFLY_CHAT_DOCK_EXTENSION_DIR')

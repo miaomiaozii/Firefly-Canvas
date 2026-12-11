@@ -418,6 +418,8 @@ input[type="checkbox"], input[type="radio"] { margin: 0; accent-color: var(--acc
 .status-card h3 { margin: 0; font-size: var(--font-card-title); font-weight: var(--weight-strong); }
 .status-card .settings-chip, .status-detail { margin: var(--space-8) 0 0; }
 .status-detail { color: var(--muted); }
+[data-cli-retry] { margin-top: var(--space-8); }
+[data-cli-retry][aria-disabled="true"] { opacity: .6; cursor: default; }
 
 .chat-dock-state { margin: 0; }
 .chat-dock-feedback { margin: 0; }

@@ -129,7 +129,7 @@ class GlobalSettingsApiTests(unittest.TestCase):
         for index in range(12):
             os.environ.pop(f"FIREFLY_CONCURRENT_TEST_{index}", None)
         # #342：全局 /api 同源守卫要求回环 Host（默认 base_url testserver 会 403）；
-        # /api/global-settings 与 fetch-models GET 属副作用 GET（D8），还需显式同源头。
+        # /api/global-settings 与 fetch-models GET 仍需显式同源头。
         self.client = TestClient(main.app, base_url="http://127.0.0.1:8765",
                                  headers={"origin": "http://127.0.0.1:8765"})
 
@@ -149,12 +149,14 @@ class GlobalSettingsApiTests(unittest.TestCase):
             os.environ["FIREFLY_PROJECTS_ROOT"] = self.previous_root_env
         self.temp_dir.cleanup()
 
-    def test_global_settings_aggregates_masked_providers_cli_and_library(self):
-        with (
-            patch.object(main, "codex_status_core", AsyncMock(return_value={"installed": True, "logged_in": None})),
-            patch.object(main, "gemini_cli_status_core", AsyncMock(return_value={"installed": False, "logged_in": False})),
-        ):
+    def test_global_settings_returns_masked_providers_library_and_photoshop_without_cli(self):
+        codex = AsyncMock(return_value={"installed": True, "logged_in": None})
+        antigravity = AsyncMock(return_value={"installed": False, "logged_in": False})
+        with patch.object(main, "codex_status_core", codex), patch.object(main, "gemini_cli_status_core", antigravity):
             response = self.client.get("/api/global-settings")
+
+        codex.assert_not_called()
+        antigravity.assert_not_called()
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -164,10 +166,8 @@ class GlobalSettingsApiTests(unittest.TestCase):
         self.assertTrue(provider["has_key"])
         self.assertTrue(provider["key_preview"].endswith("alue"))
         self.assertEqual(provider["image_models"], ["image-one"])
-        # #236：即梦已全量退役，CLI 状态只剩 codex/gemini。
-        self.assertNotIn("jimeng", payload["cli"])
-        self.assertIn("codex", payload["cli"])
-        self.assertIn("gemini", payload["cli"])
+        self.assertNotIn("cli", payload)
+        self.assertIn("preferences", payload)
         self.assertEqual(payload["project_library"]["path"], str(self.store.root))
         self.assertEqual(payload["photoshop"]["connected"], False)
 
@@ -282,16 +282,6 @@ class GlobalSettingsApiTests(unittest.TestCase):
             "video": "veo-3",
         })
 
-    def test_global_settings_survives_cli_status_failure(self):
-        with (
-            patch.object(main, "codex_status_core", AsyncMock(side_effect=RuntimeError("codex probe failed"))),
-            patch.object(main, "gemini_cli_status_core", AsyncMock(side_effect=RuntimeError("gemini probe failed"))),
-        ):
-            response = self.client.get("/api/global-settings")
-        self.assertEqual(response.status_code, 200, response.text)
-        payload = response.json()
-        self.assertIn("probe failed", payload["cli"]["codex"]["message"])
-
     def test_provider_key_is_written_to_global_env_and_only_masked_on_response(self):
         revision = self.client.get("/api/providers").json()["revision"]
         response = self.client.put("/api/providers", json={"revision": revision, "providers": [{
@@ -350,12 +340,7 @@ class GlobalSettingsApiTests(unittest.TestCase):
         expected = {"theme": "light", "language": "zh", "agent_file_access": "read-only",
                     "upstream_direct": True, "chat_dock_enabled": False}
         self.assertEqual(saved.json()["preferences"], expected)
-        with (
-            patch.object(main, "codex_status_core", AsyncMock(return_value={})),
-            patch.object(main, "gemini_cli_status_core", AsyncMock(return_value={})),
-        ):
-            loaded = self.client.get("/api/global-settings")
-        self.assertEqual(loaded.json()["preferences"], expected)
+        self.assertEqual(self.client.get("/api/global-settings").json()["preferences"], expected)
 
     def test_new_install_defaults_are_persisted_only_on_save(self):
         path = Path(main.GLOBAL_SETTINGS_FILE)
@@ -591,9 +576,11 @@ class GlobalSettingsApiTests(unittest.TestCase):
         marker = object()
         main.manager.connection_clients[marker] = "ps_connector_test"
         try:
-            status = main.photoshop_connection_status()
+            response = self.client.get("/api/global-settings")
         finally:
             main.manager.connection_clients.pop(marker, None)
+        self.assertEqual(response.status_code, 200, response.text)
+        status = response.json()["photoshop"]
         self.assertEqual(status["connected"], True)
         self.assertEqual(status["connection_count"], 1)
 

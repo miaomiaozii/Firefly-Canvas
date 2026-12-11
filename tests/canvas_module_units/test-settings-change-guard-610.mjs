@@ -12,6 +12,7 @@ const settingsUrl = '/api/global-settings';
 const providersUrl = '/api/providers';
 const preferencesUrl = `${settingsUrl}/preferences`;
 const libraryUrl = `${settingsUrl}/project-library`;
+const cliUrls = { codex: '/api/codex/status', gemini: '/api/gemini-cli/status' };
 const startingPath = '/library/current';
 const newPath = '/library/new';
 const provider = {
@@ -53,6 +54,7 @@ function settingsDom(ctx, harness) {
         return event;
     }
     function matches(el, selector) {
+        if (selector.startsWith(':is(')) return selector.slice(4, -1).split(',').some(part => matches(el, part.trim()));
         if (selector.endsWith(':checked')) return el.checked && matches(el, selector.slice(0, -8));
         const [simple, attribute, expected] = /^(.*?)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector).slice(1);
         if (attribute && (!el.hasAttribute(attribute) || (expected !== undefined && el.getAttribute(attribute) !== expected))) {
@@ -64,8 +66,8 @@ function settingsDom(ctx, harness) {
     }
     function query(root, selectors) {
         const descendants = el => el.children.flatMap(child => [child, ...descendants(child)]);
-        return descendants(root).filter(el => selectors.split(',').some(selector => {
-            const parts = selector.trim().split(/\s+/);
+        return descendants(root).filter(el => selectors.split(/,(?![^()]*\))/).some(selector => {
+            const parts = selector.trim().split(/\s+(?![^()]*\))/);
             return matches(el, parts.at(-1)) && (parts.length === 1 || Boolean(el.parentNode?.closest(parts[0])));
         }));
     }
@@ -131,7 +133,8 @@ function settingsDom(ctx, harness) {
     return fire;
 }
 
-async function setup({ embedded = false, savedTheme = 'dark', initialAppliedTheme = 'dark', search = '', language = 'en', tasks = [] } = {}) {
+async function setup({ embedded = false, savedTheme = 'dark', initialAppliedTheme = 'dark', search = '', language = 'en', tasks = [],
+    translate = key => key, fetchFixture, readyKind = 'success' } = {}) {
     const { ctx, harness } = createCanvasContext();
     const fire = settingsDom(ctx, harness);
     const el = id => ctx.document.getElementById(id);
@@ -159,14 +162,17 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
     ctx.location.search = search;
     ctx.location.assign = path => navigation.push(path);
     ctx.history = { length: 1, back: () => navigation.push('back') };
-    ctx.StudioI18n = { lang: () => language, t: key => key };
+    ctx.StudioI18n = { lang: () => language, t: translate };
     ctx.scrollTo = () => {};
     ctx.fetch = async (url, options = {}) => {
-        if (options.method) return new Promise(resolve => {
+        const fixture = fetchFixture?.(url, options);
+        if (fixture !== undefined) return fixture;
+        if (options.method && options.method !== 'GET') return new Promise(resolve => {
             timeline.push(options.method);
             writes.push({ url, method: options.method, body: JSON.parse(options.body), resolve });
         });
-        if (url === settingsUrl) return response({ project_library: active, preferences });
+        if (url === settingsUrl) return response({ project_library: active, preferences, photoshop: { connected: true } });
+        if (Object.values(cliUrls).includes(url)) return response({ probe_status: 'checked' });
         if (url === preferencesUrl) return response({ preferences, theme_saved: savedTheme !== null });
         if (url === providersUrl) return response(providerSnapshot);
         if (url === `${settingsUrl}/chat-dock`) return response({ available: false });
@@ -184,7 +190,7 @@ async function setup({ embedded = false, savedTheme = 'dark', initialAppliedThem
         };
     ${settingsScript.slice(end)}`, ctx, { filename: 'static/js/global-settings.js' });
     await turn();
-    assert.equal(el('pageStatus').dataset.kind, 'success', el('pageStatus').textContent);
+    assert.equal(el('pageStatus').dataset.kind, readyKind, el('pageStatus').textContent);
     const card = () => el('providerList').querySelector('.provider-card');
     const update = (control, value, type = 'input') => {
         control[typeof value === 'boolean' ? 'checked' : 'value'] = value;
@@ -237,6 +243,211 @@ function h3ConsoleTask(id, channel, status, overrides = {}) {
 }
 
 const consoleRow = (page, id) => page.el('taskConsoleList').querySelector(`[data-task-id="${id}"]`);
+
+const studioMessages = {};
+vm.runInNewContext(readFileSync(join(JS_DIR, 'i18n/studio.js'), 'utf8'), {
+    window: { StudioI18n: { register: entries => Object.assign(studioMessages, entries) } },
+});
+
+function cliObserver({ language = 'zh', recovery = false } = {}) {
+    const requests = { codex: [], gemini: [] };
+    let settingsRecovery = recovery;
+    const fetchFixture = (url, options) => {
+        const provider = Object.keys(cliUrls).find(key => cliUrls[key] === url);
+        if (provider) return new Promise((resolve, reject) => requests[provider].push({ options, resolve, reject }));
+        if (url === settingsUrl && settingsRecovery) return response({ storage_recovery: { message: 'Storage recovery' } });
+    };
+    return {
+        setup: () => setup({ language, translate: key => studioMessages[key]?.[language] ?? key, fetchFixture,
+            readyKind: settingsRecovery ? 'error' : 'success' }),
+        recovery: value => { settingsRecovery = value; },
+        requests,
+        card: (page, provider) => {
+            const card = page.el('cliGrid').querySelector(`[data-cli-provider="${provider}"]`);
+            assert.ok(card, `expected ${provider} status in the CLI grid`);
+            return card;
+        },
+        complete: async (provider, index, data, status = 200) => {
+            assert.ok(requests[provider][index], `expected ${provider} GET #${index + 1}`);
+            requests[provider][index].resolve(response(data, status));
+            await turn();
+        },
+    };
+}
+
+const checkedCli = (loggedIn, version = 'fixture 1.0') => ({
+    probe_status: 'checked', installed: true, logged_in: loggedIn, raw: { login_status_checked: true }, version,
+});
+const cliState = card => card.dataset.probeStatus;
+const cliPill = card => card.querySelector('.status-pill');
+const cliRetry = card => card.querySelector('[data-cli-retry]');
+
+function openCliPanel(page) {
+    page.el('settingsNav').querySelector('[aria-controls="cliPanel"]').click();
+}
+
+test('#696 the settings page is usable while both same-origin status GETs are pending', async () => {
+    const observer = cliObserver();
+    const page = await observer.setup();
+    for (const request of [observer.requests.codex, observer.requests.gemini]) {
+        assert.equal(request.length, 1, 'GET settings without cli starts one independent request per host');
+        assert.equal(request[0].options.method ?? 'GET', 'GET');
+        assert.equal(request[0].options.mode, 'same-origin');
+    }
+    const codex = observer.card(page, 'codex');
+    const gemini = observer.card(page, 'gemini');
+    for (const card of [codex, gemini]) {
+        assert.equal(cliState(card), 'pending');
+        assert.equal(cliPill(card).textContent, '检查中…');
+        assert.equal(cliRetry(card).hidden, true);
+    }
+    assert.equal(page.el('refreshAll').disabled, false);
+    assert.equal(page.el('addProvider').disabled, false);
+    assert.equal(page.el('photoshopStatus').dataset.connected, 'true');
+    assert.match(page.el('librarySummary').textContent, /\/library\/current/);
+    assert.equal(page.dirty(), false);
+
+    const secret = page.card().querySelector('[data-field="api_key"]');
+    page.update(secret, 'fake-draft-key');
+    page.update(page.el('themeSelect'), 'light', 'change');
+    page.update(page.el('libraryPath'), newPath);
+    assert.equal(page.el('saveProviders').disabled, false);
+    assert.equal(page.el('savePreferences').disabled, false);
+    page.el('savePreferences').click();
+    secret.focus();
+    await observer.complete('codex', 0, checkedCli(true));
+    assert.equal(cliState(codex), 'checked');
+    assert.equal(cliPill(codex).textContent, '已安装 · 已登录');
+    assert.equal(cliState(gemini), 'pending');
+    assert.equal(page.ctx.document.activeElement, secret);
+    assert.equal(secret.value, 'fake-draft-key');
+    assert.equal(page.el('libraryPath').value, newPath);
+    assert.equal(page.dirty(), true);
+    await page.respond(0, { preferences: { theme: 'light', upstream_direct: true } });
+    assert.equal(page.el('savePreferences').disabled, true);
+    assert.equal(page.el('saveProviders').disabled, false);
+
+    page.el('refreshAll').click();
+    await turn();
+    assert.equal(observer.requests.codex.length, 2);
+    assert.equal(observer.requests.gemini.length, 1, 'global refresh never duplicates a pending host request');
+    assert.equal(page.card().querySelector('[data-field="api_key"]'), secret);
+    await observer.complete('gemini', 0, checkedCli(false));
+    assert.equal(cliState(gemini), 'checked');
+    assert.equal(cliPill(gemini).textContent, '已安装 · 未登录');
+    assert.equal(cliPill(gemini).dataset.tone, 'warning');
+    assert.equal(page.el('settingsIssues').hidden, false);
+    assert.equal(page.ctx.document.activeElement, secret);
+    assert.equal(page.dirty(), true);
+    await observer.complete('codex', 1, checkedCli(true));
+});
+
+test('#696 timeout, failed checks and last checked values are distinct, with independent retry', async () => {
+    const observer = cliObserver();
+    const page = await observer.setup();
+    openCliPanel(page);
+    const codex = observer.card(page, 'codex');
+    const gemini = observer.card(page, 'gemini');
+    const lastChecked = checkedCli(false, 'cached version');
+    delete lastChecked.probe_status;
+    await observer.complete('codex', 0, { probe_status: 'timeout', last_checked: lastChecked });
+    assert.equal(cliState(codex), 'timeout');
+    assert.equal(cliPill(codex).textContent, '检查超时');
+    assert.match(codex.textContent, /上次检查.*未登录.*cached version/);
+    assert.equal(cliState(gemini), 'pending');
+    assert.equal(page.el('settingsIssues').hidden, true, 'a last-known sign-out is not current');
+    const retry = cliRetry(codex);
+    assert.equal(retry.hidden, false);
+    assert.equal(retry.textContent, '重试');
+    retry.focus();
+    retry.click();
+    retry.click();
+    assert.equal(observer.requests.codex.length, 2);
+    assert.equal(observer.requests.gemini.length, 1);
+    assert.equal(cliState(codex), 'pending');
+    assert.equal(page.el('refreshAll').disabled, false);
+    assert.equal(page.ctx.document.activeElement, retry);
+    await observer.complete('gemini', 0, { probe_status: 'error', last_checked: null });
+    assert.equal(cliState(gemini), 'error');
+    assert.equal(cliPill(gemini).textContent, '检查失败');
+    assert.doesNotMatch(gemini.textContent, /上次检查|未登录/);
+    assert.equal(page.ctx.document.activeElement, retry);
+    cliRetry(gemini).click();
+    assert.equal(observer.requests.gemini.length, 2);
+    await observer.complete('codex', 1, checkedCli(true));
+    assert.equal(cliRetry(codex).hidden, true);
+    assert.equal(page.ctx.document.activeElement, codex.querySelector('h3'));
+    assert.doesNotMatch(codex.textContent, /上次检查|cached version/);
+    observer.requests.gemini[1].reject(new Error('fixture network error'));
+    await turn();
+    assert.equal(cliState(gemini), 'error');
+    assert.equal(cliRetry(gemini).hidden, false);
+});
+
+test('#696 English status copy handles timeout and a genuine missing CLI', async () => {
+    const observer = cliObserver({ language: 'en' });
+    const page = await observer.setup();
+    const codex = observer.card(page, 'codex');
+    const gemini = observer.card(page, 'gemini');
+    assert.equal(cliPill(codex).textContent, 'Checking…');
+    await observer.complete('gemini', 0, { probe_status: 'checked', installed: false, message: '未找到 Antigravity CLI，请先安装。' });
+    await observer.complete('codex', 0, { probe_status: 'timeout', last_checked: null });
+    assert.equal(cliPill(gemini).textContent, 'Not installed');
+    assert.equal(cliPill(gemini).dataset.tone, 'warning');
+    assert.equal(cliPill(codex).textContent, 'Check timed out');
+    assert.equal(cliRetry(codex).textContent, 'Retry');
+});
+
+test('#696 storage recovery starts no CLI GET and invalidates late results from before recovery', async () => {
+    const observer = cliObserver({ recovery: true });
+    const page = await observer.setup();
+    openCliPanel(page);
+    assert.deepEqual(observer.requests, { codex: [], gemini: [] });
+    page.el('refreshAll').click();
+    await turn();
+    assert.deepEqual(observer.requests, { codex: [], gemini: [] });
+    observer.recovery(false);
+    page.el('refreshAll').click();
+    await turn();
+    const codex = observer.card(page, 'codex');
+    assert.equal(cliState(codex), 'pending');
+
+    await observer.complete('gemini', 0, { probe_status: 'timeout', last_checked: null });
+    observer.recovery(true);
+    page.el('refreshAll').click();
+    await turn();
+    assert.equal(cliRetry(observer.card(page, 'gemini')).hidden, true);
+    assert.equal(observer.requests.codex.length, 1);
+    assert.equal(observer.requests.gemini.length, 1);
+    assert.notEqual(cliState(codex), 'pending');
+    assert.equal(page.el('pageStatus').textContent, 'Storage recovery');
+
+    observer.recovery(false);
+    page.el('refreshAll').click();
+    await turn();
+    await observer.complete('codex', 1, checkedCli(true, 'new result'));
+    await observer.complete('codex', 0, checkedCli(false, 'obsolete result'));
+    assert.equal(cliPill(codex).textContent, '已安装 · 已登录');
+    assert.doesNotMatch(codex.textContent, /obsolete result/);
+    await observer.complete('gemini', 1, checkedCli(true));
+});
+
+test('#696 the Photoshop menu reads only the settings GET without a cli payload', async () => {
+    const { ctx } = createCanvasContext();
+    const requests = [];
+    ctx.fetch = async url => {
+        requests.push(url);
+        return response({ photoshop: { connected: true } });
+    };
+    ctx.scheduleSmartNodeFloatingMenuPosition = () => {};
+    const start = canvasScript.indexOf('async function refreshSmartImageToolbarPhotoshop()');
+    const end = canvasScript.indexOf('function mountSmartImageToolbar()', start);
+    assert.ok(start >= 0 && end > start, 'the canvas still owns the Photoshop menu check');
+    vm.runInContext(`let smartImageToolbarPsRequest, smartImageToolbarPsConnected;\n${canvasScript.slice(start, end)}`, ctx);
+    const connected = await vm.runInContext('refreshSmartImageToolbarPhotoshop().then(() => smartImageToolbarPsConnected)', ctx);
+    assert.equal(connected, true);
+    assert.deepEqual(requests, [settingsUrl]);
+});
 
 for (const { language, fal, media, falChannel, mediaChannel } of [
     { language: 'zh', fal: 'MiniMax-H3-Image（fal 渠道）', media: 'MiniMax-h3-image（media 渠道）', falChannel: 'fal 渠道', mediaChannel: 'media 渠道' },

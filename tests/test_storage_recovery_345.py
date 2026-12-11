@@ -23,11 +23,13 @@ with TestClient(main.app, base_url=base, headers={'Origin': base}, raise_server_
     assert client.get('/api/global-settings/preferences').status_code == 200
     settings = client.get('/api/global-settings')
     assert settings.status_code == 200, settings.text
+    assert set(settings.json()) == {'storage_recovery'}, settings.text
     assert 'storage_settings.json' in settings.json()['storage_recovery']['message'], settings.text
     diagnostics = client.get('/api/config/data-diagnostics')
     assert diagnostics.status_code == 200 and any('storage_settings.json' in item['file'] for item in diagnostics.json()['items']), diagnostics.text
     for method, path in (
         ('GET', '/api/storage-settings'), ('PATCH', '/api/storage-settings'),
+        ('GET', '/api/codex/status'), ('GET', '/api/gemini-cli/status'),
         ('PATCH', '/api/global-settings/preferences'),
         ('POST', '/api/online-image'), ('POST', '/api/canvas-video'),
         ('POST', '/api/project-library/import'), ('POST', '/api/project-library/fake/media/import'),

@@ -43,7 +43,7 @@
   let lockedControls = [];
   let loading = false;
   let currentIssuePanels = '';
-  let cliNeedsAttention = false;
+  let cliAvailable = false;
   let photoshopDisconnected = false;
   let studioApiChannel = null;
   if(typeof BroadcastChannel === 'function'){
@@ -119,7 +119,7 @@
     const providerFailed = !lockSettings && [...providerList.querySelectorAll('.provider-card')].some(card => card._testFailed);
     const issues = [
       ['providersPanel', providerFailed, 'problem', 'providerIssue'],
-      ['cliPanel', cliNeedsAttention, 'warning', 'cliIssue'],
+      ['cliPanel', cliChecks.some(check => check.needsAttention), 'warning', 'cliIssue'],
       ['photoshopPanel', photoshopDisconnected, 'problem', 'photoshopDisconnected'],
     ];
     for(const [panel, present, tone, key] of issues) setNavDot(panel, present ? tone : '', present ? tr(`globalSettings.${key}`) : '');
@@ -606,31 +606,94 @@
   function testProvider(card){ return runProviderAction(card, 'test', '/api/providers/test-connection'); }
   function fetchProviderModels(card){ return runProviderAction(card, 'fetch', '/api/providers/fetch-models'); }
 
-  function renderCli(cli){
-    const labels = {codex:'OpenAI Codex', gemini:'Antigravity'};
-    cliNeedsAttention = false;
-    cliGrid.replaceChildren(...Object.entries(labels).map(([key, label]) => {
-      const status = cli?.[key] || {};
-      const card = document.createElement('article');
-      card.className = 'status-card';
-      const installed = status.installed === true;
-      // The API also uses installed:false on crashes. Only its explicit not-found receipt confirms absence.
-      const notFound = status.installed === false && !status.path && status.message === `未找到 ${label} CLI，请先安装。`;
-      const signedOut = installed && status.raw?.login_status_checked === true && status.logged_in === false;
-      const signedIn = installed && status.raw?.login_status_checked !== false && status.logged_in === true;
-      cliNeedsAttention ||= notFound || signedOut;
-      const login = signedIn ? 'loggedIn' : signedOut ? 'loggedOut' : 'loginUnknown';
-      card.innerHTML = `<h3></h3><span class="settings-chip status-pill"></span><p class="status-detail"></p>`;
-      card.querySelector('h3').textContent = label;
-      const pill = card.querySelector('.status-pill');
-      pill.textContent = installed ? `${tr('globalSettings.installed')} · ${tr(`globalSettings.${login}`)}`
-        : tr(notFound ? 'globalSettings.notInstalled' : 'globalSettings.statusUnknown');
-      if(notFound || signedOut) pill.dataset.tone = 'warning';
-      else if(signedIn) pill.dataset.tone = 'ok';
-      card.querySelector('.status-detail').textContent = status.message || status.version || tr('globalSettings.noStatus');
-      if(status.version && status.message) card.querySelector('.status-detail').textContent += ` · ${status.version}`;
-      return card;
-    }));
+  function describeCli(status, label){
+    const installed = status.installed === true;
+    // A failed version check does not prove absence; only the explicit not-found receipt does.
+    const notFound = status.installed === false && !status.path && status.message === `未找到 ${label} CLI，请先安装。`;
+    const signedOut = installed && status.raw?.login_status_checked === true && status.logged_in === false;
+    const signedIn = installed && status.raw?.login_status_checked !== false && status.logged_in === true;
+    const login = signedIn ? 'loggedIn' : signedOut ? 'loggedOut' : 'loginUnknown';
+    return {
+      text: installed ? `${tr('globalSettings.installed')} · ${tr(`globalSettings.${login}`)}`
+        : tr(notFound ? 'globalSettings.notInstalled' : 'globalSettings.statusUnknown'),
+      tone: notFound || signedOut ? 'warning' : signedIn ? 'ok' : '',
+      detail: [status.message, status.version].filter(Boolean).join(' · ') || tr('globalSettings.noStatus'),
+    };
+  }
+
+  const cliChecks = [
+    ['codex', 'OpenAI Codex', '/api/codex/status'],
+    ['gemini', 'Antigravity', '/api/gemini-cli/status'],
+  ].map(([key, label, url]) => {
+    const card = document.createElement('article');
+    card.className = 'status-card';
+    card.dataset.cliProvider = key;
+    card.innerHTML = `<h3 tabindex="-1"></h3><div role="status" aria-atomic="true">
+      <span class="settings-chip status-pill"></span><p class="status-detail" data-cli-detail hidden></p>
+      <p class="status-detail" data-cli-last-checked hidden></p></div>
+      <button class="quiet-button" type="button" data-cli-retry hidden></button>`;
+    const title = card.querySelector('h3');
+    const retry = card.querySelector('[data-cli-retry]');
+    title.textContent = label;
+    retry.textContent = tr('globalSettings.cliRetry');
+    retry.setAttribute('aria-label', `${retry.textContent} · ${label}`);
+    const check = {label, url, card, title, retry, pill:card.querySelector('.status-pill'),
+      detail:card.querySelector('[data-cli-detail]'), last:card.querySelector('[data-cli-last-checked]'),
+      request:null, needsAttention:false};
+    retry.addEventListener('click', () => { void probeCli(check); });
+    renderCliCheck(check, 'idle');
+    cliGrid.append(card);
+    return check;
+  });
+
+  function renderCliCheck(check, phase, result){
+    const {card, title, pill, detail, last, retry, label} = check;
+    const checked = phase === 'checked' ? describeCli(result, label) : null;
+    const previous = result?.last_checked ? describeCli(result.last_checked, label) : null;
+    card.dataset.probeStatus = phase;
+    pill.textContent = checked?.text ?? tr(`globalSettings.${{
+      idle:'statusUnknown', pending:'cliChecking', timeout:'cliTimeout', error:'cliCheckFailed',
+    }[phase]}`);
+    if(checked?.tone) pill.dataset.tone = checked.tone;
+    else delete pill.dataset.tone;
+    detail.textContent = checked?.detail ?? '';
+    detail.hidden = !checked;
+    last.textContent = previous ? `${tr('globalSettings.cliLastChecked')} · ${previous.text} · ${previous.detail}` : '';
+    last.hidden = !previous;
+    check.needsAttention = checked?.tone === 'warning';
+    // A retry keeps its focus while waiting; only move focus if that very control will disappear.
+    retry.setAttribute('aria-disabled', String(phase === 'pending'));
+    if(phase !== 'pending'){
+      const canRetry = phase === 'timeout' || phase === 'error';
+      if(!canRetry && document.activeElement === retry) title.focus({preventScroll:true});
+      retry.hidden = !canRetry;
+    }
+  }
+
+  async function probeCli(check){
+    if(!cliAvailable || loading || check.request) return;
+    const request = check.request = Symbol();
+    renderCliCheck(check, 'pending');
+    renderIssues();
+    let result;
+    try {
+      result = await requestJson(check.url, {mode:'same-origin', credentials:'same-origin', referrerPolicy:'same-origin', cache:'no-store'});
+      if(!['checked', 'timeout', 'error'].includes(result?.probe_status)) result = {probe_status:'error'};
+    } catch {
+      result = {probe_status:'error'};
+    }
+    if(check.request !== request) return;
+    check.request = null;
+    renderCliCheck(check, result.probe_status, result);
+    renderIssues();
+  }
+
+  function resetCliChecks(){
+    cliAvailable = false;
+    for(const check of cliChecks){
+      check.request = null;
+      renderCliCheck(check, 'idle');
+    }
   }
 
   const savedDirect = preferences => preferences?.upstream_direct !== false;
@@ -680,7 +743,6 @@
     } else if(savedDirect(previous.preferences) !== savedDirect(data.preferences)){
       cards.forEach(card => invalidateProviderTest(card, false));
     }
-    renderCli(data.cli);
     if(!previous || upstreamDirect.checked === savedDirect(previous.preferences)) upstreamDirect.checked = savedDirect(data.preferences);
     if(!previous || libraryPath.value === savedLibraryPath(previous.project_library)) libraryPath.value = savedLibraryPath(data.project_library);
     document.getElementById('librarySummary').textContent = librarySummaryText(data.project_library);
@@ -869,6 +931,7 @@
   async function load(){
     if(loading || pendingWrites.size) return;
     const restoreFocus = document.activeElement === refreshAll;
+    cliAvailable = false;
     loading = true;
     updateWriteControls();
     setStatus(tr('globalSettings.loading'));
@@ -876,13 +939,13 @@
       const data = await requestJson('/api/global-settings');
       if(data.storage_recovery){
         lockSettings = true;
+        resetCliChecks();
         for(const control of document.querySelectorAll('[data-settings-panel] :is(button, input, select, textarea)')){
           if(!control.disabled){
             lockedControls.push(control);
             control.disabled = true;
           }
         }
-        renderCli();
         renderPhotoshop();
         renderIssues();
         updateTaskDot();
@@ -894,11 +957,12 @@
       lockedControls.forEach(control => { control.disabled = false; });
       lockedControls = [];
       applySettings(data, providers);
+      cliAvailable = true;
       const faults = await dataFaultText().catch(() => '');
       if(faults){ setStatus(faults, 'error'); return; }
       setStatus(localText('设置已就绪', 'Settings ready'), 'success', true);
     } catch(error) {
-      renderCli();
+      resetCliChecks();
       renderPhotoshop();
       renderIssues();
       setStatus(error.message || localText('设置读取失败', 'Failed to load settings'), 'error');
@@ -906,6 +970,7 @@
       loading = false;
       updateWriteControls();
       if(restoreFocus && document.activeElement === document.body) refreshAll.focus({preventScroll:true});
+      if(cliAvailable) for(const check of cliChecks) void probeCli(check);
     }
   }
 

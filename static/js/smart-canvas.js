@@ -11505,7 +11505,7 @@ function smartImageToolbarActions(node, media, multi){
 }
 async function refreshSmartImageToolbarPhotoshop(){
     if(smartImageToolbarPsRequest) return;
-    // #514: the only existing status API also checks CLI providers; query on More, not on canvas renders.
+    // #514: read the connection on More rather than on every canvas render.
     smartImageToolbarPsConnected = null;
     scheduleSmartNodeFloatingMenuPosition();
     smartImageToolbarPsRequest = fetch('/api/global-settings', {cache:'no-store'});
