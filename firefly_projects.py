@@ -272,7 +272,7 @@ def _generation_history_run_id(record: Dict[str, Any], pending_tasks: List[Dict[
 def _image_retry_preserves_recovered_outputs(
     node: Dict[str, Any], history: List[Dict[str, Any]], task_id: str,
 ) -> bool:
-    # #543: follow durable retry links without changing the pending request or the node-wide batch flag.
+    # #543: a recovery is part of a retry only if its durable ancestry proves it.
     pending = next((task for task in node.get("pendingTasks") or []
                     if isinstance(task, dict) and task.get("taskId") == task_id), {})
     retry_key = str(pending.get("idempotencyKey") or "")
@@ -3720,6 +3720,19 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             elif not existing_tasks:
                 node["_generationBatchApplied"] = False
             tasks = [item for item in existing_tasks if str(item.get("taskId") or "") != task_id]
+            if media_kind == "image" and task_id.startswith("project_img_"):
+                peers = [item for item in tasks if str(item.get("taskId") or "").startswith("project_img_")]
+                preserve_for_retry = retry and bool(node.get("images"))
+                if preserve_for_retry:
+                    for peer in peers:
+                        peer.setdefault("imageOutputPublication", {})["replacePrior"] = False
+                # A pending task from an older snapshot has no replacement proof; keep its visible media.
+                task["imageOutputPublication"] = {
+                    "replacePrior": not preserve_for_retry and all(
+                        peer.get("imageOutputPublication", {}).get("replacePrior", False) for peer in peers
+                    ),
+                    "outputIds": [],
+                }
             tasks.append(task)
             node["pendingTasks"] = tasks
             if media_kind == "image" and (key := str(task.get("idempotencyKey") or "").strip()):
@@ -4638,6 +4651,55 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     summary["changed_projects"].append(current_project_id)
         return summary
 
+    def _write_browser_image_outputs(self, node, pending_tasks, owner, history, prior_record, media, *, partial):
+        publication = owner.setdefault("imageOutputPublication", {})
+        images = list(node.get("images") or [])
+        if not partial and publication.get("replacePrior") and not _image_retry_preserves_recovered_outputs(
+            node, history, owner["taskId"],
+        ):
+            # #727: the first terminal writer replaces stale media, not occurrences owned by active tasks.
+            pending_ids = {task.get("taskId") for task in pending_tasks}
+            owned = {output_id for task in pending_tasks
+                     for output_id in task.get("imageOutputPublication", {}).get("outputIds", [])}
+            owned.update(
+                output_id for record in history if isinstance(record, dict) and record.get("task_id") in pending_ids
+                and record.get("result_node_id") == node["id"]
+                for item in record.get("outputs") or [] if isinstance(item, dict)
+                and (output_id := self._valid_output_id(item.get("output_id")))
+            )
+            images = [item for item in images if isinstance(item, dict)
+                      and self._valid_output_id(item.get("output_id")) in owned]
+
+        live_ids = {self._valid_output_id(item.get("output_id")) for item in images if isinstance(item, dict)}
+        written_ids = set(publication.get("outputIds") or [])
+        legacy_assets = self._collect_asset_ids(prior_record.get("outputs") or [])
+        explicit_assets = {item.get("asset_id") for item in media if self._valid_output_id(item.get("output_id"))}
+        for image in images:
+            if isinstance(image, dict) and image.get("asset_id") in explicit_assets and not self._valid_output_id(image.get("output_id")):
+                # Do not let legacy asset-based repair assign this new occurrence's ID to an old image.
+                image["output_id"] = f"output-{uuid.uuid4().hex}"
+        for item in media:
+            output_id = self._valid_output_id(item.get("output_id"))
+            asset_id = str(item.get("asset_id") or "")
+            if output_id:
+                # History alone is not proof of a node write. Retry unpublished archives, not removed occurrences.
+                already_written = output_id in live_ids or output_id in written_ids
+                written_ids.add(output_id)
+                if already_written:
+                    continue
+                live_ids.add(output_id)
+            elif asset_id and asset_id in legacy_assets:
+                continue
+            legacy_assets.add(asset_id)
+            images.append(item)
+        node["images"] = images
+        if partial:
+            publication["outputIds"] = sorted(written_ids)
+        else:
+            for peer in pending_tasks:
+                if peer is not owner and str(peer.get("taskId") or "").startswith("project_img_"):
+                    peer.setdefault("imageOutputPublication", {})["replacePrior"] = False
+
     def complete_media_generation(
         self,
         project_id: str,
@@ -4774,9 +4836,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if isinstance(item, dict)
             }:
                 raise InvalidMutation("生成任务已结束，无法写入结果")
-            batch_active = bool(pending_tasks) or "_generationBatchApplied" in node
-            batch_applied = bool(node.get("_generationBatchApplied"))
-            merge_ledger = set(self._generation_written_assets.get(history_id, ())) if history_id else None
+            browser_owner = next((task for task in pending_tasks if task.get("taskId") == completed_task_id), None) if (
+                media_kind == "image" and not append_recovered and completed_task_id.startswith("project_img_")
+            ) else None
+            merge_ledger = set(self._generation_written_assets.get(history_id, ())) if history_id and browser_owner is None else None
 
             def remember_output(item: Dict[str, Any]) -> None:
                 if merge_ledger is None:
@@ -4786,32 +4849,41 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if output_id := self._valid_output_id(item.get("output_id")):
                     merge_ledger.add(("output", output_id))
 
-            # The durable history, not this process-local cache, owns callback
-            # deduplication across restarts. Keep ledgers isolated by history.
-            for item in prior_record.get("outputs") or []:
-                if isinstance(item, dict):
-                    remember_output(item)
-            should_append = append_recovered or (batch_active and batch_applied) or partial
-            if not should_append and media_kind == "image" and completed_task_id:
-                should_append = _image_retry_preserves_recovered_outputs(
-                    node, opened.get("history") or [], completed_task_id,
+            if browser_owner is not None:
+                self._write_browser_image_outputs(
+                    node, pending_tasks, browser_owner, opened.get("history") or [], prior_record, clean_media,
+                    partial=partial,
                 )
-            if should_append:
-                merged_media = copy.deepcopy(node.get("images") or [])
-                for item in clean_media:
-                    output_id = self._valid_output_id(item.get("output_id"))
-                    key = ("output", output_id) if output_id else ("asset", str(item.get("asset_id") or "").strip())
-                    if merge_ledger is not None and key[1] and key in merge_ledger:
-                        continue
-                    merged_media.append(copy.deepcopy(item))
-                    remember_output(item)
-                node["images"] = merged_media
-            else:
-                node["images"] = clean_media
-                if batch_active:
+                if not partial:
+                    # A legacy media writer can still share the node; browser image writers never read this flag.
                     node["_generationBatchApplied"] = True
-                for item in clean_media:
-                    remember_output(item)
+            else:
+                # The durable history owns replay deduplication across restarts for legacy writers.
+                for item in prior_record.get("outputs") or []:
+                    if isinstance(item, dict):
+                        remember_output(item)
+                batch_active = bool(pending_tasks) or "_generationBatchApplied" in node
+                should_append = append_recovered or (batch_active and bool(node.get("_generationBatchApplied"))) or partial
+                if not should_append and media_kind == "image" and completed_task_id:
+                    should_append = _image_retry_preserves_recovered_outputs(
+                        node, opened.get("history") or [], completed_task_id,
+                    )
+                if should_append:
+                    merged_media = copy.deepcopy(node.get("images") or [])
+                    for item in clean_media:
+                        output_id = self._valid_output_id(item.get("output_id"))
+                        key = ("output", output_id) if output_id else ("asset", str(item.get("asset_id") or "").strip())
+                        if merge_ledger is not None and key[1] and key in merge_ledger:
+                            continue
+                        merged_media.append(copy.deepcopy(item))
+                        remember_output(item)
+                    node["images"] = merged_media
+                else:
+                    node["images"] = clean_media
+                    if batch_active:
+                        node["_generationBatchApplied"] = True
+                    for item in clean_media:
+                        remember_output(item)
             result_count = len(node.get("images") or [])
             node["title"] = (
                 "Videos" if result_count > 1 else "Video"
@@ -4833,9 +4905,6 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             node["running"] = False
             node.pop("queued", None)
             if partial:
-                # partial 不是任务终态，必须保留剩余占位和进度。
-                if not completed_task_id and len(pending_tasks) == 1:
-                    completed_task_id = str(pending_tasks[0].get("taskId") or "").strip()
                 node["pendingTasks"] = list(pending_tasks)
                 node["pending"] = max(
                     len(pending_tasks),
@@ -5926,6 +5995,38 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._snapshot_workers[timer] = project_id
         timer.start()
 
+    def _carry_published_image_batch_outputs(self, history, existing, node, active_tasks, incoming_tasks):
+        if not existing or not existing.get("images"):
+            return
+        active_ids = {task["taskId"] for task in active_tasks if task.get("kind") == "image"}
+        incoming_ids = {str(task.get("taskId") or "") for task in (incoming_tasks or [])
+                        if isinstance(task, dict) and task.get("kind") == "image"}
+        if not any(task_id.startswith("project_img_") for task_id in active_ids | incoming_ids):
+            return
+        # A stale save cannot delete candidates published while the node was busy.
+        # An incoming pending marker only matches a terminal receipt, never mints
+        # ownership. Require the live occurrence too: history is not a restore.
+        terminal = {"succeeded", "partial_failed", "failed", "timeout", "cancelled"}
+        published = {
+            output_id
+            for row in history if isinstance(row, dict) and row.get("type") == "online-image"
+            and row.get("result_node_id") == node["id"]
+            and (task_id := str(row.get("task_id") or "")).startswith("project_img_")
+            and (task_id in active_ids or (task_id in incoming_ids and row.get("status") in terminal))
+            for output in row.get("outputs") or [] if isinstance(output, dict)
+            and type(output.get("candidate_index")) is int and (output_id := self._valid_output_id(output.get("output_id")))
+        }
+        if not published:
+            return
+        incoming = node.get("images")
+        if not isinstance(incoming, list):
+            incoming = []
+        missing = published - {self._valid_output_id(image.get("output_id")) for image in incoming if isinstance(image, dict)}
+        retained = [image for image in existing["images"] if isinstance(image, dict)
+                    and self._valid_output_id(image.get("output_id")) in missing]
+        if retained:
+            node["images"] = incoming + copy.deepcopy(retained)
+
     def _apply_mutation(
         self, canvas: Dict[str, Any], mutation: Dict[str, Any], *, trusted_agent_bindings: bool, restoring_media=(),
     ) -> None:
@@ -5985,11 +6086,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if server_owned_generation_node and (isinstance(existing_tasks, list) or "pendingTasks" in node):
                 if existing_type in {"image", NODE_TYPE_IMAGE}:
                     node["type"] = existing_type
+                generation_history = self._histories.get(str(canvas.get("project_id") or ""), [])
                 terminal_task_ids = {
                     str(record.get("task_id") or "")
-                    for record in self._histories.get(str(canvas.get("project_id") or ""), [])
+                    for record in generation_history
                     if isinstance(record, dict)
-                    and str(record.get("status") or "") in {"succeeded", "failed", "cancelled"}
+                    and str(record.get("status") or "") in {"succeeded", "partial_failed", "failed", "timeout", "cancelled"}
                     and str(record.get("task_id") or "")
                 }
                 # Canvas upserts must not invent a paid task or replace its registered request or receipt.
@@ -6002,6 +6104,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     if not task_id or task_id in terminal_task_ids:
                         continue
                     active_tasks.append({**copy.deepcopy(task), "taskId": task_id})
+                if not trusted_agent_bindings:
+                    self._carry_published_image_batch_outputs(
+                        generation_history, existing, node, active_tasks,
+                        incoming_tasks if isinstance(incoming_tasks, list) else [],
+                    )
                 if active_tasks:
                     node["pendingTasks"] = active_tasks
                     node["pending"] = max(

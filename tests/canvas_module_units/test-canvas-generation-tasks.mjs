@@ -2625,6 +2625,32 @@ for(const completed of [true, false]) test(`#682: history failure with ${complet
     assert.equal(harness.fetchLog.filter(({url})=>url.endsWith(`${taskId}?recover=0`)).length, 1);
 });
 
+test('#727: a cold partial timeout keeps the original paid slot available without submitting again', async () => {
+    const taskId = 'project_img_partial_timeout';
+    const output = {output_id:'output-1', url:'/archived.png', candidate_index:0};
+    const node = {id:'img', type:'smart-image', images:[output]};
+    const record = {task_id:taskId, result_node_id:node.id, type:'online-image', status:'partial_failed',
+        partial_generation:true, submission_unknown:true, bound_image_poll:true, outputs:[output], request_payload:{n:2},
+        candidate_outcomes:[{candidate_index:0, status:'succeeded', output_ids:[output.output_id]},
+            {candidate_index:1, status:'unknown', possible_charge:true, retry_eligible:false, output_ids:[]}]};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node], canvasPayload:{format:'firefly-canvas-v1',
+        project_id:'proj-1', revision:7, nodes:[node], history:[record]}});
+    harness.fetchResponder = (_url, options) => {
+        assert.notEqual(options?.method, 'POST');
+        return fakeResponse({data:{status:'partial_failed', submission_unknown:true, can_recover:true}});
+    };
+    globalFunction(ctx, 'resumeSmartPendingTasks')();
+    await tick();
+    const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
+    assert.deepEqual(harness.fetchLog.map(item=>item.url), [`${url}?recover=0`]);
+    const batch = globalFunction(ctx, 'smartPartialBatch')(node);
+    assert.equal(batch.recovery?.canRecover, true);
+    assert.equal(batch.retryCount, 0);
+    assert.deepEqual(fromContext(batch.slots.map(slot=>slot.imageIndex)), [0, -1]);
+    await globalFunction(ctx, 'actOnSmartPartialBatch')(node.id, taskId, 'recover');
+    assert.deepEqual(harness.fetchLog.map(item=>item.url), [`${url}?recover=0`, `${url}?recover=1`]);
+});
+
 for(const check of ['concurrency', 'eligibility', 'deduplication']) test(`#543 return3: 200 history failures: ${check}`, async () => {
     const node = {id:'img', type:'smart-image', images:[]};
     const history = Array.from({length:200}, (_, i) => ({task_id:`project_img_${i}`, result_node_id:node.id,

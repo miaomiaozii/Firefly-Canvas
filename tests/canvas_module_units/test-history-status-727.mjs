@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import test from 'node:test';
+import {evaluate, loadModules} from './harness.mjs';
+import {Element} from './history-dom-493.mjs';
+import {editor} from './smart-human-handlers-harness-392.mjs';
+
+function renderStatus(status, outputCount) {
+    const {ctx} = editor([]);
+    loadModules(ctx, ['i18n-core.js']);
+    for (const bundle of ['canvas', 'smart-canvas']) {
+        const source = new URL(`../../static/js/i18n/${bundle}.js`, import.meta.url);
+        evaluate(ctx, readFileSync(source, 'utf8'));
+    }
+    const record = {
+        id: 'history-727', task_id: 'project_img_727', result_node_id: 'result-727',
+        type: 'online-image', status, created_at: 1_790_000_000_000,
+        candidate_outcomes: status === 'partial_failed' ? [
+            ...Array.from({length: outputCount}, () => ({status:'succeeded'})), {status:'unknown'},
+        ] : undefined,
+        outputs: Array.from({length: outputCount}, (_, index) => ({
+            output_id: `output-${index}`, output_order: index, kind: 'image',
+            url: `/fixture/output-${index}.png`,
+        })),
+    };
+    const card = new Element();
+    card.innerHTML = ctx.smartHistoryLogCardHtml(record, 0);
+    const badge = card.querySelector('.log-meta')?.querySelector('.log-chip');
+    assert.ok(badge, 'the history card must display a status badge');
+    return badge;
+}
+
+for (const {status, outputs, label} of [
+    {status: 'timeout', outputs: 0, label: '生成超时'},
+    {status: 'timeout', outputs: 1, label: '生成超时'},
+    {status: 'failed', outputs: 1, label: '失败'},
+    {status: 'partial_failed', outputs: 1, label: '部分完成 1/2'},
+    {status: 'partial_failed', outputs: 3, label: '部分完成 3/4'},
+    {status: 'running', outputs: 1, label: '生成中'},
+    {status: 'success', outputs: 1, label: '成功'},
+    {status: 'succeeded', outputs: 2, label: '成功'},
+    {status: undefined, outputs: 1, label: '未知状态'},
+]) {
+    test(`#727: ${status} with ${outputs} output(s) displays ${label}`, () => {
+        const badge = renderStatus(status, outputs);
+        assert.equal(badge.textContent, label);
+        assert.equal(badge.matches('.status-ok'), status === 'succeeded' || status === 'success');
+    });
+}

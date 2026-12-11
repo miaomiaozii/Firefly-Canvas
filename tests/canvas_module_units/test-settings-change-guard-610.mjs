@@ -483,6 +483,18 @@ test('#696 the Photoshop menu reads only the settings GET without a cli payload'
     assert.deepEqual(requests, [settingsUrl]);
 });
 
+for (const [status, labels] of [
+    ['timeout', { zh: '超时', en: 'Timed out' }],
+    ['partial_failed', { zh: '部分完成', en: 'Partially complete' }],
+]) {
+    for (const [language, label] of Object.entries(labels)) {
+        test(`#727 console displays the ${status} status label in ${language}`, async () => {
+            const page = await setup({ language, tasks: [{ task_id: 't', status, kind: 'image', project_id: 'p1' }] });
+            assert.equal(consoleRow(page, 't').querySelector('.task-console-status').textContent, label);
+        });
+    }
+}
+
 for (const { language, fal, media, falChannel, mediaChannel } of [
     { language: 'zh', fal: 'MiniMax-H3-Image（fal 渠道）', media: 'MiniMax-h3-image（media 渠道）', falChannel: 'fal 渠道', mediaChannel: 'media 渠道' },
     { language: 'en', fal: 'MiniMax-H3-Image (fal channel)', media: 'MiniMax-h3-image (media channel)', falChannel: 'fal channel', mediaChannel: 'media channel' },

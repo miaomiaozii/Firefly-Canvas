@@ -1011,7 +1011,7 @@ async function actOnSmartPartialBatch(nodeId, taskId, action){
 
 // #682：服务商已完成、只是原图没取回的槽位不带 submission_unknown，但仍可凭回执重新取回。
 function retrievableImageRecord(record){
-    return ['failed', 'timeout'].includes(record?.status) && Object.values(record.image_poll?.slots || {})
+    return ['failed', 'timeout', 'partial_failed'].includes(record?.status) && Object.values(record.image_poll?.slots || {})
         .some(slot => slot?.completed === true && slot.task_id && !slot.settled && !slot.failure);
 }
 
@@ -1045,7 +1045,7 @@ function resumeSmartProjectImageFailures(){
         const owner = owners.get(record?.result_node_id);
         const taskId = smartHistoryTaskId(record);
         if(!owner || !taskId.startsWith('project_img_')) continue;
-        const failed = ['failed', 'timeout'].includes(record.status);
+        const failed = ['failed', 'timeout', 'partial_failed'].includes(record.status);
         const task = {nodeId:owner.id, taskId, error:record.error,
             at:Number(record.completed_at || record.createdAt || record.created_at || 0)};
         const key = smartImageReceiptTaskKey(owner.id, taskId);
@@ -1154,7 +1154,8 @@ async function readSmartImageHistoryStatus(scope, key, taskUrl, read){
     }
     scope.checked.add(key);
     scope.reads.delete(key);
-    if((body?.submission_unknown !== true && body?.can_recover !== true) || !['failed', 'timeout'].includes(body.status)) return;
+    if((body?.submission_unknown !== true && body?.can_recover !== true)
+        || !['failed', 'timeout', 'partial_failed'].includes(body.status)) return;
     showSmartImageHistoryFailure(scope, current, {canRecover:body.can_recover === true,
         submissionUnknown:body.submission_unknown === true, error:body.error || current.error});
 }
@@ -1222,7 +1223,7 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
                         applyResultReferenceNote(target, result);
                         saveOutputs = true;
                     }
-                    if(['succeeded', 'partial_failed'].includes(body.status)){
+                    if(body.status === 'succeeded' || (body.status === 'partial_failed' && !body.can_recover)){
                         if(body.status === 'succeeded') notifySmartImageCompletion(taskUrl, result);
                         paidTasks.delete(task.taskId);
                         if(target?.failedGenerationTasks) target.failedGenerationTasks = target.failedGenerationTasks.filter(item => item.taskId !== task.taskId);

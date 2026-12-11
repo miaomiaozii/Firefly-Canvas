@@ -19,6 +19,22 @@ function setup(fields={}, history=[]){
     return f;
 }
 
+test('#727: an authoritative timeout retains the ready image and retires the stale local placeholder', () => {
+    const taskId = 'project_img_727';
+    const record = {id:'receipt-727', type:'online-image', result_node_id:'result', task_id:taskId, status:'timeout'};
+    const staleNode = {id:'result', type:'smart-image', images:[], running:true, pending:2, pendingTasks:[{taskId, count:2}]};
+    const serverNode = {id:'result', type:'smart-image', images:[{url:'/offline/ready.png', output_id:'ready'}], pending:0};
+    const {ctx} = setup(staleNode, [record]);
+    ctx.smartNodeRunTokens = new Map();
+    const terminal = ctx.terminalSmartGenerationTaskIds([record]);
+    const merged = ctx.mergeSmartNode(staleNode, serverNode, terminal, {authoritativeMedia:true});
+    assert.equal(merged.images[0]?.output_id,'ready');
+    assert.equal(merged.pending,0);
+    assert.equal(merged.pendingTasks?.length || 0,0);
+    const history = ctx.mergeSmartHistoryRecordLists([record], [{...record, status:'running'}]);
+    assert.equal(history[0].status,'timeout');
+});
+
 test('#639 R01 latest cancellation preserves the node but suppresses older ordinary retry actions', () => {
     const {ctx,node} = setup({failedGenerationTasks:[stale]}, [latest]);
     assert.match(ctx.nodeBodyHtml(node(),layout), /data-upload-action="files"/);

@@ -11,11 +11,12 @@ const saved = {url:'/offline/inline.png', output_id:'inline', output_order:0};
 const unrelated = {url:'/offline/unrelated.png', output_id:'unrelated', output_order:0};
 const phases = ['provider_generating', 'provider_generating', 'downloading', 'completed'];
 
-async function fixture({total=4, pending=total, items=[download], images=[], outputs=[], other=null, generationActive}={}) {
+async function fixture({total=4, pending=total, registeredCount, items=[download], images=[], outputs=[], other=null, generationActive, terminalStatus}={}) {
     const group = {history_id:'current', project_id:'unit-392', task_id:taskId, node_id:nodeId, items,
         status:'generated_pending_download', generation_active:generationActive};
-    const history = {id:'current', type:'online-image', task_id:taskId, result_node_id:nodeId, outputs};
-    const tasks = pending ? [{taskId, progress:{candidate_phases:phases}, download:{history_id:'current'}}] : [];
+    const history = {id:'current', type:'online-image', task_id:taskId, result_node_id:nodeId,
+        status:terminalStatus, request_payload:{n:registeredCount}, outputs};
+    const tasks = pending ? [{taskId, count:registeredCount, progress:{candidate_phases:phases}, download:{history_id:'current'}}] : [];
     const logs = [history];
     if(other){
         logs.unshift({id:other.history_id, type:'online-image', task_id:other.task_id, result_node_id:nodeId});
@@ -27,7 +28,7 @@ async function fixture({total=4, pending=total, items=[download], images=[], out
     evaluate(e.ctx,source.split(/\r?\n/).filter(line => /^const MEDIA_(NODE_DEFAULT_SCALE|GROUP_THUMB_BASE|GROUP_MAX_VISIBLE_ROWS) =/.test(line)).join('\n'));
     evaluate(e.ctx,`canvas.history=${JSON.stringify(logs)}`);
     const api = e.ctx.canvasResultRetrieval;
-    const listing = other ? [other,group] : [group];
+    const listing = terminalStatus ? [] : other ? [other,group] : [group];
     api.configure({getProjectId:()=>group.project_id,getHistory:()=>evaluate(e.ctx,'canvas.history'),fetch:async ()=>({ok:true,json:async()=>({groups:listing})})});
     await api.refresh();
     const node = e.node();
@@ -57,6 +58,28 @@ test('#581: inline and download use their owning occurrence and candidate, not a
     assert.match(html,/data-batch-cell-index="0"[\s\S]*data-batch-cell-index="1"[\s\S]*data-retrieval-slot="download"[\s\S]*generation-filled-cell[^>]*data-image-index="1"[^>]*>[\s\S]*inline\.png/);
     assert.equal(count(html,' generation-placeholder '),2);
     assert.doesNotMatch(html,/unrelated\.png|older-download/);
+});
+
+test('#727: an already published image fills one of the two registered cells, not four stale layout cells', async () => {
+    const {html,layout} = await fixture({total:4, pending:2, registeredCount:2, items:[], images:[saved],
+        outputs:[{output_id:'inline', candidate_index:0}]});
+    assert.equal(layout.rows,1);
+    assert.equal(count(html,'generation-filled-cell'),1);
+    assert.equal(count(html,' generation-placeholder '),1);
+    assert.match(html,/generation-filled-cell[^>]*data-output-id="inline"[\s\S]*data-batch-cell-index="1"/);
+    assert.doesNotMatch(html,/data-batch-cell-index="[23]"/);
+});
+
+test('#727: timeout and cancellation keep one saved image and one vacant candidate cell', async () => {
+    const image = {...saved, candidate_index:0};
+    for(const terminalStatus of ['timeout','cancelled']){
+        const {html,layout} = await fixture({total:4, pending:0, registeredCount:2, items:[], images:[image],
+            outputs:[{output_id:'inline', candidate_index:0}], terminalStatus});
+        assert.equal(layout.rows,1, terminalStatus);
+        assert.equal(count(html,'data-output-id="inline"'),1, terminalStatus);
+        assert.equal(count(html,'thumb-empty-slot'),1, terminalStatus);
+        assert.doesNotMatch(html,/generation-placeholder|data-node-cancel-task/);
+    }
 });
 
 test('#581: a settled manual retrieval keeps its existing view even with a pending marker', async () => {

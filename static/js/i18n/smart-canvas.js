@@ -1428,6 +1428,7 @@
         "smart.retrievalOriginal": { zh: "原结果", en: "Original result" },
         "smart.retrievalOriginalOrdinal": { zh: "第 {n} 张原图", en: "Original image {n}" },
         "smart.retrievalStatusPending": { zh: "待取回", en: "Pending retrieval" },
+        "smart.retrievalFailed": { zh: "取回失败", en: "Retrieval failed" },
         "smart.retrievalStatusFailed": { zh: "取回失败，可重试", en: "Retrieval failed; can retry" },
         "smart.retrievalStatusDownloading": { zh: "下载中", en: "Downloading" },
         "smart.retrievalStatusRetrying": { zh: "重试下载中", en: "Retrying download" },

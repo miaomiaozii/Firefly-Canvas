@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
 
 import main
 from app.routers import api_project_library
-from firefly_projects import ProjectStore
+from firefly_projects import ProjectStore, ProjectStoreError
 
 FAKE_PROVIDER_ID = "fake-http"
 
@@ -468,17 +468,18 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
             base_revision=0,
         )
         released = threading.Event()
+        sibling_started = threading.Event()
         call_state = {"calls": 0}
         call_lock = threading.Lock()
 
         async def blocking_generate(prompt, *_args, **_kwargs):
-            # 第一次调用立即返回（触发 partial 逐张写回），其余调用阻塞到 finally 释放——
-            # 模拟用户点停止时 worker 仍卡在 provider 调用里的真实时序。
             with call_lock:
                 call_state["calls"] += 1
                 is_first = call_state["calls"] == 1
             if not is_first:
-                await asyncio.to_thread(released.wait, 2)
+                # Read the test's save revision after the sibling's pre-send checkpoint.
+                sibling_started.set()
+                await asyncio.to_thread(released.wait, 10)
             return ({"type": "b64", "value": tiny_png_base64(), "mime_type": "image/png"}, {"data": [{"b64_json": tiny_png_base64()}], "id": "upstream-stop"})
 
         adapter = AsyncMock(side_effect=blocking_generate)
@@ -504,7 +505,6 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 202, response.text)
                 task_id = response.json()["task_id"]
 
-                # 等第一张落进节点（partial 写回）后再取消，保证有 partial 可保留。
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
                     node = next(
@@ -514,7 +514,18 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
                     if len(node.get("images") or []) >= 1:
                         break
                     time.sleep(0.02)
-                self.assertGreaterEqual(len(node.get("images") or []), 1)
+                ready_image, = node["images"]
+                self.assertTrue(sibling_started.wait(3), 'the sibling must still be in the provider at save time')
+                project_url = f"/api/project-library/{project['id']}"
+                snapshot = self.client.get(project_url).json()['canvas']
+                move = {'base_revision': snapshot['revision'],
+                        'mutations': [{'op': 'upsert_node', 'node': {**response.json()['registered_node'], 'x': 42}}]}
+                saved = self.client.patch(f'{project_url}/canvas', json=move)
+                if saved.status_code == 409:
+                    # The browser rebases an outstanding drag against the returned revision.
+                    move['base_revision'] = saved.json()['detail']['canvas']['revision']
+                    saved = self.client.patch(f'{project_url}/canvas', json=move)
+                self.assertEqual(saved.status_code, 200, saved.text)
 
                 cancelled = self.client.post(
                     f"/api/project-library/{project['id']}/image-generation-tasks/{task_id}/cancel"
@@ -530,13 +541,14 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
                 self.assertIn("取消", str(record.get("error") or ""))
                 self.assertNotIn("失败", str(record.get("error") or ""))
                 self.assertNotIn("错误", str(record.get("error") or ""))
-                # partial 已归档的图必须保留在取消记录里（取回兑底）。
-                self.assertEqual(len(record.get("outputs") or []), 1)
+                self.assertEqual([item['output_id'] for item in record['outputs']], [ready_image['output_id']])
                 # 即时终态快照：final_node 让前端立即清除「生成中」占位，
                 # 不必等 worker 线程结束或下一轮 GET 轮询。
                 final_node = result.get("final_node")
                 self.assertIsInstance(final_node, dict, f"cancel response result missing final_node: {result}")
                 self.assertEqual(final_node["id"], "result-node")
+                self.assertEqual(final_node['x'], 42)
+                self.assertEqual([item['output_id'] for item in final_node['images']], [ready_image['output_id']])
                 self.assertNotIn(task_id, [item.get("taskId") for item in final_node.get("pendingTasks") or []])
                 self.assertFalse(final_node.get("running"))
                 self.assertEqual(final_node.get("pending"), 0)
@@ -1589,6 +1601,198 @@ class ProjectImageGenerationContractTests(unittest.TestCase):
         self.assertEqual(terminal_history["outputs"][0]["output_id"], node["images"][0]["output_id"])
         self.assertNotIn("pendingTasks", node)
         self.assertEqual(len([item for item in canvas["history"] if item.get("task_id") == task_id]), 1)
+
+    def test_727_ready_candidate_survives_canvas_save_and_timeout(self):
+        project_id = self.store.create_project('Offline two-candidate timeout')['id']
+        endpoint = f'/api/project-library/{project_id}'
+        task_endpoint = f'{endpoint}/image-generation-tasks'
+        node_id = 'result-727'
+        calls = []
+
+        def read_canvas():
+            response = self.client.get(endpoint)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()['canvas']
+
+        def result_node(canvas):
+            return next(node for node in canvas['nodes'] if node['id'] == node_id)
+
+        async def fake_provider(*_args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                kwargs['progress_callback']('provider_generating')
+                await asyncio.Event().wait()
+            return {'type': 'b64', 'value': tiny_png_base64(), 'mime_type': 'image/png'}, {'id': 'offline-727'}
+
+        def observe_task(task_id, condition):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                response = self.client.get(f'{task_endpoint}/{task_id}?recover=0')
+                self.assertEqual(response.status_code, 200, response.text)
+                task = response.json()
+                if condition(task):
+                    return task
+                time.sleep(0.02)
+            self.fail(f'project image task did not reach expected state: {task}')
+
+        self.store.apply_mutations(project_id, [{'op': 'upsert_node', 'node': {
+            'id': node_id, 'type': 'smart-image', 'images': [], 'x': 0, 'y': 0,
+        }}], base_revision=0)
+        with (patch.object(main, 'load_api_providers', return_value=self.providers),
+              patch.object(main, 'generate_ai_image', fake_provider),
+              patch.object(api_project_library, 'image_generation_task_timeout_seconds', return_value=4.0)):
+            started = self.client.post(task_endpoint, json={
+                'prompt': 'one ready, one hanging', 'routing_mode': 'manual', 'provider_id': FAKE_PROVIDER_ID,
+                'model': 'fake-square', 'size': '1024x1024', 'aspect_ratio': '1:1', 'resolution': '1k',
+                'n': 2, 'result_node_id': node_id, 'base_revision': 1, 'idempotency_key': 'offline:727',
+            })
+            self.assertEqual(started.status_code, 202, started.text)
+            task_id = started.json()['task_id']
+            stale_node = started.json()['registered_node']
+            self.assertEqual(stale_node['images'], [])
+            observe_task(task_id, lambda task: task.get('progress', {}).get('candidate_phases') == [
+                'completed', 'provider_generating',
+            ])
+            partial = read_canvas()
+            live_node = result_node(partial)
+            self.assertEqual(len(live_node['images']), 1, 'the ready image must appear before its sibling settles')
+            ready_id = live_node['images'][0]['output_id']
+
+            # Apply a drag from the browser's pre-output snapshot after it has the server revision.
+            saved = self.client.patch(f'{endpoint}/canvas', json={
+                'base_revision': partial['revision'],
+                'mutations': [{'op': 'upsert_node', 'node': {**stale_node, 'x': 120}}],
+            })
+            self.assertEqual(saved.status_code, 200, saved.text)
+            saved_node = result_node(read_canvas())
+            terminal = observe_task(task_id, lambda task: task['status'] != 'running')
+            final = read_canvas()
+            final_node = result_node(final)
+            record, = [row for row in final['history'] if row.get('task_id') == task_id]
+            self.assertEqual((terminal['status'], record['status']), ('partial_failed', 'partial_failed'))
+            self.assertEqual([out['output_id'] for out in record['outputs']], [ready_id])
+            self.assertEqual(calls, [1, 1])
+            self.assertEqual((saved_node['x'], final_node['x']), (120, 120))
+            self.assertEqual(
+                [[item['output_id'] for item in node['images']] for node in (saved_node, final_node)],
+                [[ready_id], [ready_id]],
+                'an overlapping canvas save and the timeout must both retain the ready image',
+            )
+
+            # A drag frozen while the task was running can also arrive just after settlement.
+            late_save = self.client.patch(f'{endpoint}/canvas', json={
+                'base_revision': final['revision'],
+                'mutations': [{'op': 'upsert_node', 'node': {**stale_node, 'x': 160}}],
+            })
+            self.assertEqual(late_save.status_code, 200, late_save.text)
+            after_late_save = read_canvas()
+            late_node = result_node(after_late_save)
+            self.assertEqual(([item['output_id'] for item in late_node['images']], late_node['x']), ([ready_id], 160))
+            self.assertFalse(late_node.get('pendingTasks'))
+
+            # A settled node observed by the client is editable; its history alone cannot restore an image.
+            removal = self.client.patch(f'{endpoint}/canvas', json={
+                'base_revision': after_late_save['revision'],
+                'mutations': [{'op': 'upsert_node', 'node': {**late_node, 'images': []}}],
+            })
+            self.assertEqual(removal.status_code, 200, removal.text)
+            self.assertEqual(result_node(read_canvas())['images'], [])
+
+    def test_727_three_archived_candidates_settle_as_partial_failure_at_timeout(self):
+        project_id = self.store.create_project('Offline four-candidate timeout')['id']
+        endpoint = f'/api/project-library/{project_id}'
+        task_endpoint = f'{endpoint}/image-generation-tasks'
+        node_id = 'result-727-four'
+        calls = []
+        deferred_outputs = []
+        complete_image_generation = self.store.complete_image_generation
+
+        def interrupt_one_publish(project, result_node, images, history, **kwargs):
+            if kwargs.get('partial') and images[0].get('candidate_index') == 3:
+                deferred_outputs.append(images[0]['output_id'])
+                raise ProjectStoreError('synthetic partial node publication failure')
+            return complete_image_generation(project, result_node, images, history, **kwargs)
+
+        async def fake_provider(*_args, **kwargs):
+            index = len(calls)
+            calls.append(index)
+            if index == 1:
+                checkpoint = api_project_library.IMAGE_POLL_RECEIPT.get()
+                await checkpoint('offline-upstream-727', self.providers[0], 'fake-square', headers={})
+                kwargs['progress_callback']('provider_generating')
+                await asyncio.Event().wait()
+            return {'type': 'b64', 'value': tiny_png_base64((index * 60, 40, 80)), 'mime_type': 'image/png'}, {}
+
+        self.store.apply_mutations(project_id, [{'op': 'upsert_node', 'node': {
+            'id': node_id, 'type': 'smart-image', 'images': [],
+        }}], base_revision=0)
+        with (patch.object(main, 'load_api_providers', return_value=self.providers),
+              patch.object(main, 'generate_ai_image', fake_provider),
+              patch.object(api_project_library, 'image_generation_task_timeout_seconds', return_value=4.0),
+              patch.object(self.store, 'complete_image_generation', interrupt_one_publish),
+              patch.object(api_project_library, '_reopen_image_poll', new_callable=AsyncMock) as reopen):
+            started = self.client.post(task_endpoint, json={
+                'prompt': 'three ready, one hanging', 'routing_mode': 'manual', 'provider_id': FAKE_PROVIDER_ID,
+                'model': 'fake-square', 'size': '1024x1024', 'aspect_ratio': '1:1', 'resolution': '1k',
+                'n': 4, 'result_node_id': node_id, 'base_revision': 1, 'idempotency_key': 'offline:727-four',
+            })
+            self.assertEqual(started.status_code, 202, started.text)
+            task_id = started.json()['task_id']
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                response = self.client.get(f'{task_endpoint}/{task_id}?recover=0')
+                self.assertEqual(response.status_code, 200, response.text)
+                terminal = response.json()
+                if terminal['status'] != 'running':
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail('the synthetic hanging candidate never settled')
+
+            canvas = self.client.get(endpoint).json()['canvas']
+            node, = [item for item in canvas['nodes'] if item['id'] == node_id]
+            record, = [item for item in canvas['history'] if item.get('task_id') == task_id]
+            node_ids = {out['output_id'] for out in node['images']}
+            self.assertEqual(len(node['images']), 3)
+            self.assertEqual(len(node_ids), 3)
+            self.assertEqual(len(deferred_outputs), 1)
+            self.assertLessEqual(set(deferred_outputs), node_ids)
+            self.assertEqual({out['candidate_index'] for out in record['outputs']}, {0, 2, 3})
+            self.assertEqual({out['output_id'] for out in record['outputs']}, node_ids)
+            self.assertEqual(calls, [0, 1, 2, 3])
+            self.assertFalse(node.get('pendingTasks'))
+            self.assertEqual((terminal['status'], record['status']), ('partial_failed', 'partial_failed'))
+            self.assertEqual(len(terminal['result']['image_items']), 3)
+            self.assertTrue(terminal['submission_unknown'])
+            self.assertFalse(terminal.get('retry_missing_count'))
+            self.assertEqual([(row['candidate_index'], row['status'], row['retry_eligible'])
+                              for row in record['candidate_outcomes']],
+                             [(0, 'succeeded', False), (1, 'unknown', False),
+                              (2, 'succeeded', False), (3, 'succeeded', False)])
+            self.assertTrue(terminal['can_recover'])
+            reopen.assert_not_awaited()
+
+            # Reopen the original paid slot from durable history, not a new submission.
+            with main.CANVAS_TASK_LOCK:
+                main.CANVAS_TASKS.pop(task_id, None)
+            passive = self.client.get(f'{task_endpoint}/{task_id}?recover=0').json()
+            self.assertEqual((passive['status'], passive['can_recover']), ('partial_failed', True))
+            reopen.return_value = ('running', None)
+            running = self.client.get(f'{task_endpoint}/{task_id}?recover=1').json()
+            self.assertEqual((running['status'], running['recover']['status'], running['can_recover']),
+                             ('partial_failed', 'running', True))
+            reopen.return_value = ('completed', {'data': [{'b64_json': tiny_png_base64((60, 40, 80))}]})
+            response = self.client.get(f'{task_endpoint}/{task_id}?recover=1')
+            self.assertEqual(response.status_code, 200, response.text)
+            recovered = response.json()
+            self.assertEqual(recovered['status'], 'succeeded')
+            final_ids = {out['output_id'] for out in recovered['result']['final_node']['images']}
+            self.assertEqual(len(final_ids), 4)
+            self.assertLess(node_ids, final_ids)
+            self.assertEqual(recovered['result']['history_record']['candidate_outcomes'][1]['status'], 'succeeded')
+            self.assertEqual(recovered['result']['image_items'][-1]['candidate_index'], 1)
+            self.assertEqual([call.args[4]['task_id'] for call in reopen.await_args_list], ['offline-upstream-727'] * 2)
+            self.assertEqual(calls, [0, 1, 2, 3])
 
     def test_partial_completion_stages_images_while_keeping_pending_placeholder_state(self):
         project = self.store.create_project("增量写回占位状态")

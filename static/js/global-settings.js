@@ -1192,7 +1192,9 @@
     queued: localText('排队', 'Queued'),
     running: localText('运行中', 'Running'),
     succeeded: localText('成功', 'Succeeded'),
+    partial_failed: localText('部分完成', 'Partially complete'),
     failed: localText('失败', 'Failed'),
+    timeout: localText('超时', 'Timed out'),
     cancelled: localText('已取消', 'Cancelled'),
     uncertain: localText('不确定', 'Uncertain'),
   }[status] || status || localText('未知', 'Unknown'));

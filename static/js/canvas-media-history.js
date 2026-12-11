@@ -437,7 +437,7 @@ function smartHistoryTaskId(log){
 
 function mergeSmartHistoryRecordLists(localLogs, remoteLogs){
     // Deleting an original changes an already finished record, not the task lifecycle.
-    const terminalStatuses = ['succeeded', 'partial_failed', 'failed', 'cancelled', 'original_deleted'];
+    const terminalStatuses = ['succeeded', 'partial_failed', 'failed', 'timeout', 'cancelled', 'original_deleted'];
     const merged = new Map();
     [...(localLogs || []), ...(remoteLogs || [])].forEach(log => {
         if(!log || typeof log !== 'object') return;
@@ -2263,18 +2263,35 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const repaired = partial && smartHistoryHasCompletedRetry(log);
         const partialReasons = partial ? smartHistoryPartialReasons(log) : [];
         const partialReasonTitle = partialReasons.length ? tr('smart.historyPartialReasonFull') : '';
-        const statusClass = partial ? (repaired ? 'status-ok' : 'status-partial')
-            : failed ? 'status-failed' : cancelled ? 'status-deleted' : pending ? 'status-pending' : originalDeleted ? 'status-deleted' : 'status-ok';
-        let statusText;
+        let statusClass, statusText;
         if(partial){
             // The retry only changes the badge. Each immutable history record still owns its outputs.
             const outcomes = Array.isArray(log.candidate_outcomes) ? log.candidate_outcomes : [];
             const total = outcomes.length;
             const done = repaired ? total : outcomes.filter(row => row?.status === 'succeeded').length;
+            statusClass = repaired ? 'status-ok' : 'status-partial';
             statusText = canvasCore.trf(repaired ? 'smart.historyPartialCompleted' : 'smart.historyPartial', {done, total});
+        } else if(failed || log.status === 'timeout'){
+            statusClass = 'status-failed';
+            statusText = tr(failed ? 'canvas.failed' : 'smart.errRunTimeout');
+        } else if(pending || log.status === 'running'){
+            statusClass = 'status-pending';
+            statusText = tr('canvas.generating');
+        } else if(cancelled || originalDeleted){
+            statusClass = 'status-deleted';
+            statusText = tr(cancelled ? 'canvas.historyCancelled' : 'canvas.originalDeleted');
+        } else if(log.status === 'generated_pending_download' || log.status === 'download_failed'){
+            const downloadFailed = log.status === 'download_failed';
+            statusClass = downloadFailed ? 'status-failed' : 'status-pending';
+            statusText = retrievalGroup ? retrieval.generatedText(retrievalGroup)
+                : tr(downloadFailed ? 'smart.retrievalFailed' : 'smart.retrievalStatusPending');
+        } else if(log.status === 'succeeded' || log.status === 'success'){
+            // Client-side history writes 'success'; durable server history writes 'succeeded'.
+            statusClass = 'status-ok';
+            statusText = retrievalGroup ? retrieval.generatedText(retrievalGroup) : tr('canvas.success');
         } else {
-            statusText = retrievalGroup ? retrieval.generatedText(retrievalGroup) : failed ? tr('canvas.failed')
-                : cancelled ? tr('canvas.historyCancelled') : pending ? tr('canvas.generating') : originalDeleted ? tr('canvas.originalDeleted') : tr('canvas.success');
+            statusClass = '';
+            statusText = tr('smart.stUnknown');
         }
         let thumbHtml = '';
         if(originalDeleted){

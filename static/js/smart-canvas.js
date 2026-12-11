@@ -1951,6 +1951,32 @@ function readImageNodeState(node, latest=undefined, partial=undefined, recoverie
         retrieval:window.canvasResultRetrieval?.nodeView?.(node), partial:partial === undefined ? smartPartialBatch(node) : partial,
         videoFailure:projectVideoFailure(node.id), editable:!canvas?.versionRestoreRequiresReload, now:nowMs()});
 }
+function activeGenerationSlotCount(node, fallback=1){
+    const tasks = smartPendingTasks(node);
+    const task = tasks.length === 1 ? tasks[0] : null;
+    const count = Number(task?.count);
+    // One registered image batch has an exact size. Overlapping or legacy
+    // tasks still use the shared layout size, which may include other outputs.
+    if(String(task?.taskId || '').startsWith('project_img_') && Number.isInteger(count) && count >= 1 && count <= 8) return count;
+    return Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node?.pending) || fallback));
+}
+function settledGenerationSlotCount(node){
+    const stored = Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
+    const images = node?.images || [];
+    if(!images.length || images.length > 8 || smartNodeInFlight(node)
+        || !images.every(image => Number.isInteger(image?.candidate_index) && image.output_id)) return stored;
+    // Only an unchanged group of occurrences from one terminal batch can
+    // override the old layout count. Later deletes or mixed albums keep theirs.
+    const ids = new Set(images.map(image => image.output_id));
+    if(ids.size !== images.length) return stored;
+    const receipt = (canvas?.history || []).find(log => log?.result_node_id === node.id && log.type === 'online-image'
+        && ['timeout','cancelled','failed'].includes(log.status) && smartHistoryTaskId(log).startsWith('project_img_')
+        && Array.isArray(log.outputs) && log.outputs.length === ids.size
+        && new Set(log.outputs.map(output => output?.output_id)).size === ids.size
+        && log.outputs.every(output => ids.has(output?.output_id)));
+    const count = Number(receipt?.request_payload?.n);
+    return Number.isInteger(count) && count >= ids.size && count >= 2 && count <= 8 ? count : stored;
+}
 function imageLayout(images, scale=1, node=null){
     if(node?.type === NODE_TYPE_GROUP){
         const frame = isSmartLayoutFrame(node);
@@ -2035,8 +2061,7 @@ function imageLayout(images, scale=1, node=null){
     const s = node?.type === NODE_TYPE_IMAGE || !node?.type ? mediaNodeDefaultScale(node) : (Number.isFinite(scale) && scale > 0 ? scale : 1);
     const pending = Number(node?.pending) > 0 || Boolean(node?.queued);
     if(!partialBatch && (count === 0 || pending)){
-        // 生成中的布局不随 pending 递减，避免已写回的图在网格中跳动。
-        const total = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node?.pending) || count || 1));
+        const total = activeGenerationSlotCount(node, count || 1);
         const aspect = resolveImageAspect(node);
         
         // 智能分组框内的 pending 成员：使用与组网格一致的统一尺寸，组框包住成员
@@ -2090,7 +2115,8 @@ function imageLayout(images, scale=1, node=null){
             pendingLock:true
         };
     }
-    if(count === 1 && !partialBatch && !(Number(node?._batchTotal) > 1)) return {...singleImageLayout(images[0], node, s), ...frameMemberSize};
+    const recordedBatchTotal = settledGenerationSlotCount(node);
+    if(count === 1 && !partialBatch && recordedBatchTotal <= 1) return {...singleImageLayout(images[0], node, s), ...frameMemberSize};
     const thumb = Math.round(MEDIA_GROUP_THUMB_BASE * s);
     const cell = thumb + 8;
     const PAD = 32; // group-node has 16px padding on each side
@@ -2114,8 +2140,7 @@ function imageLayout(images, scale=1, node=null){
     // 占位数不一致而溢出 / 浮出外框。占位 → 逐张写回期间锁 4:3 批量缩略图规范；完成态改按
     // 实际输出图宽高比自适应（#637 C），见下方 settled 分支。
     const genAspect = node?._generationAspect;
-    const batchTotal = partialBatch ? partialBatch.slots.length + count - partialBatch.used.size
-        : Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
+    const batchTotal = partialBatch ? partialBatch.slots.length + count - partialBatch.used.size : recordedBatchTotal;
     const isBatchGenNode = batchTotal > 1 || (Number(genAspect?.w) > 0 && Number(genAspect?.h) > 0);
     if(isBatchGenNode){
         const gridCount = Math.max(2, batchTotal > 1 ? batchTotal : count);
@@ -2127,7 +2152,7 @@ function imageLayout(images, scale=1, node=null){
         // Frames and smart groups own their bounds. Match the completed #637
         // layout elsewhere, using original slot sizes through the retry (#641).
         const settled = !frameMemberSize && !layoutFrame && !smartGroupContainingNode(node?.id) && (partialBatch || !smartNodeInFlight(node)) && batchImagesSized(geometryImages);
-        const partialLayout = partialBatch ? {partialBatch} : {};
+        const partialLayout = partialBatch ? {partialBatch} : {batchTotal};
         if(settled){
             const gap = BATCH_THUMB.GAP;
             const saved = savedSmartNodeSize(node);
@@ -5901,7 +5926,7 @@ function terminalSmartGenerationTaskIds(...logLists){
     logLists.flat().forEach(log => {
         const receiptKey = smartGenerationReceiptKey(log);
         if(receiptKey) terminal.add(receiptKey);
-        if(!log || !['succeeded', 'partial_failed', 'failed', 'cancelled'].includes(String(log.status || ''))) return;
+        if(!log || !['succeeded', 'partial_failed', 'failed', 'timeout', 'cancelled'].includes(String(log.status || ''))) return;
         const taskId = String(log.task_id || log.request?.task_id || log.request?.taskId || '');
         if(taskId) terminal.add(taskId);
     });
@@ -11304,17 +11329,17 @@ function nodeBodyHtml(node, layout, state=null){
     if(body === 'failure') return failedGenerationBodyHtml(node, failure, layout, recoveries);
     if(body === 'queued') return recoveryOverlay + generationPlaceholderHtml(layout, 1, true, progress, [], [], taskInfo, node.id);
     if(body === 'generating'){
-        // 按提交时固化的 _batchTotal 渲染占位格，写回期间格子数和几何不变，已写回的图按候选位置填入。
-        const count = Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node.pending) || 1));
+        const count = activeGenerationSlotCount(node);
         const activeBatch = taskInfo?.kind === 'image' ? window.canvasResultRetrieval?.activeSlots(node, taskInfo.taskId, count) : null;
         return recoveryOverlay + generationPlaceholderHtml(layout, count, false, progress, imgs, progress.candidate_phases, taskInfo, node.id, activeBatch);
     }
-    if(partialBatch || imgs.length > 1 || (imgs.length === 1 && Number(node?._batchTotal) > 1)){
+    const batchTotal = layout.batchTotal ?? Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
+    if(partialBatch || imgs.length > 1 || (imgs.length === 1 && batchTotal > 1)){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
         const maxHeight = Number(layout.gridHeight) || mediaGroupGridHeight(imgs, layout.cols, visibleRows, layout.thumb);
         // 固化比例保证结果与占位的卡片尺寸一致；旧批次缺比例时按 4:3 兜底。
         // #637：完成态允许各列采用实际比例，不再锁 4:3。
-        const fixedAspect = node?._generationAspect || (Number(node?._batchTotal) > 1 ? {w:BATCH_THUMB.ASPECT.w, h:BATCH_THUMB.ASPECT.h} : null);
+        const fixedAspect = node?._generationAspect || (batchTotal > 1 ? {w:BATCH_THUMB.ASPECT.w, h:BATCH_THUMB.ASPECT.h} : null);
         const isBatchSpec = !layout.naturalBatch && (Boolean(layout.batchThumbHeight) || Number(layout.thumb) === BATCH_THUMB.WIDTH && (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0));
         const fixedCellH = layout.naturalBatch ? 0 : isBatchSpec ? (layout.batchThumbHeight || BATCH_THUMB.HEIGHT) : (fixedAspect && Number(fixedAspect.w) > 0 && Number(fixedAspect.h) > 0) ? Math.round(layout.thumb * Number(fixedAspect.h) / Math.max(1, Number(fixedAspect.w))) : 0;
         const thumbItemStyleFor = img => fixedCellH > 0 ? `--thumb-w:${layout.thumb}px;--thumb-h:${fixedCellH}px` : thumbItemStyle(img, layout.thumb);
@@ -11322,7 +11347,7 @@ function nodeBodyHtml(node, layout, state=null){
         const gridColStyle = (fixedCellH > 0 || !Array.isArray(layout.colWidths) || layout.colWidths.length !== layout.cols) ? '' : `grid-template-columns:${layout.colWidths.map(w => `${Math.round(w)}px`).join(' ')};`;
         // 批量生图终态（未运行中）若只成功部分张数：补齐缺失的格子为虚线空位，
         // 让网格几何与占位/生图阶段完全一致，避免 3/8 时只浮 3 张图、框内大片空白。
-        const batchSlots = !node.pending && Number(node?._batchTotal) > 1 ? Math.min(8, Number(node._batchTotal)) : 0;
+        const batchSlots = !node.pending && batchTotal > 1 ? batchTotal : 0;
         const missingSlots = isBatchSpec && fixedCellH > 0 || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
         const emptySlotHtml = Array.from({length:missingSlots}, () => `<div class="thumb-empty-slot" style="${thumbItemStyleFor(imgs[0])}" aria-hidden="true"></div>`).join('');
         const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
