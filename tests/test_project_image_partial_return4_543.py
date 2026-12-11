@@ -145,7 +145,7 @@ class PartialFailureReturn4Harness:
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             task = self.get(task_id)
-            if task['status'] in {'succeeded', 'failed', 'timeout'}:
+            if task['status'] in {'succeeded', 'partial_failed', 'failed', 'timeout'}:
                 return task
             time.sleep(0.01)
         pytest.fail(f'partial failure task did not reach terminal state: {task}; {self.calls}')
@@ -202,11 +202,11 @@ PARTIAL4_VARIANTS = [
 ]
 
 
-def assert_partial4_terminal(h, task_id, task, expected_done, *, archived_numbers=None):
+def assert_partial4_terminal(h, task_id, task, expected_done, *, archived_numbers=None, partial_at_settlement=False):
     count = len(expected_done)
     if archived_numbers is None:
         archived_numbers = expected_done
-    status = 'succeeded' if count == 2 else 'failed'
+    status = 'succeeded' if count == 2 else 'partial_failed' if partial_at_settlement else 'failed'
     assert task['status'] == status, (task['status'], task['error'], count)
     assert task['submission_unknown'] is False and task['can_recover'] is False
     if count == 1:
@@ -236,7 +236,10 @@ def test_return4_partial_failure_matrix(partial_failure_return4, automatic, clic
     h.answers.update(enumerate(automatic, 1))
     task_id = h.submit()
     initial = h.wait_terminal(task_id)
-    assert initial['status'] == 'failed' and initial.get('submission_unknown') and initial['can_recover'], (initial['error'], h.calls)
+    # #727: a result already archived at settlement is partial even if a sibling still needs retrieval.
+    partial_at_settlement = 'completed' in automatic
+    initial_status = 'partial_failed' if partial_at_settlement else 'failed'
+    assert initial['status'] == initial_status and initial.get('submission_unknown') and initial['can_recover'], (initial['error'], h.calls)
     expected_queries = [PARTIAL4_SUBMIT, PARTIAL4_SUBMIT]
     expected_queries.extend(partial4_query(n) for n in (1, 2))
     expected_queries.extend(partial4_query(n, 'result') for n, answer in enumerate(automatic, 1) if answer == 'completed')
@@ -257,18 +260,18 @@ def test_return4_partial_failure_matrix(partial_failure_return4, automatic, clic
         assert h.calls[before:] == expected
         unresolved = [number for number in unresolved if h.answers[number] == 'denied']
         if unresolved:
-            assert task['status'] == 'failed' and task['submission_unknown'] and task['can_recover']
+            assert task['status'] == initial_status and task['submission_unknown'] and task['can_recover']
             assert len(h.private_files()) == len(unresolved)
             assert 'image_poll' in h.snapshot(task_id)[1]
 
     completed = [number for number in (1, 2) if h.answers[number] == 'completed']
-    assert_partial4_terminal(h, task_id, task, completed)
+    assert_partial4_terminal(h, task_id, task, completed, partial_at_settlement=partial_at_settlement)
     h.store.flush(h.project)
     if restart:
         h.restart(task_id)
     before = h.calls.copy()
     stored = h.get(task_id, recover=1)
-    assert_partial4_terminal(h, task_id, stored, completed)
+    assert_partial4_terminal(h, task_id, stored, completed, partial_at_settlement=partial_at_settlement)
     assert h.calls == before
     assert [call for call in h.calls if call[0] == 'POST'] == [PARTIAL4_SUBMIT] * 2
 
@@ -325,7 +328,7 @@ def test_return4_partial_failure_checkpoint_before_terminal(partial_failure_retu
     before = len(h.calls)
     h.answers.update({1: 'completed', 2: 'completed'})
     task = h.wait_terminal(task_id)
-    assert_partial4_terminal(h, task_id, task, [2])
+    assert_partial4_terminal(h, task_id, task, [2], partial_at_settlement=True)
     assert 'fixture job rejected' in task['error']
     assert h.calls[before:] == [partial4_query(2), partial4_query(2, 'result')]
     assert len(h.submissions) == 2

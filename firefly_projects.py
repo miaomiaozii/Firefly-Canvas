@@ -4422,8 +4422,25 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 elif clean_task_id not in pending_ids:
                     raise InvalidMutation("生成任务已结束，无法写入终态")
             if node is not None:
-                tasks = [item for item in node.get("pendingTasks") or [] if str(item.get("taskId") or "") != clean_task_id]
+                pending = node.get("pendingTasks") or []
+                tasks = [item for item in pending if str(item.get("taskId") or "") != clean_task_id]
                 if tasks:
+                    if require_pending and clean_task_id.startswith("project_img_"):
+                        owner = next(item for item in pending if item.get("taskId") == clean_task_id)
+                        publication = owner.get("imageOutputPublication") or {}
+                        live_ids = {self._valid_output_id(item.get("output_id")) for item in node.get("images") or []
+                                    if isinstance(item, dict)}
+                        retained = live_ids.intersection([
+                            *publication.get("outputIds", []), *publication.get("peerOutputIds", []),
+                            *(item.get("output_id") for item in clean_history.get("outputs") or [] if isinstance(item, dict)),
+                        ]) - {""}
+                        # Ending without a terminal publish cannot turn a peer's live paid outputs into stale media.
+                        for peer in tasks:
+                            if retained and str(peer.get("taskId") or "").startswith("project_img_"):
+                                peer_publication = peer.setdefault("imageOutputPublication", {})
+                                peer_publication["peerOutputIds"] = sorted(
+                                    retained.union(peer_publication.get("peerOutputIds", []))
+                                )
                     node["pendingTasks"] = tasks
                     node["pending"] = max(len(tasks), sum(max(1, int(item.get("count") or 1)) for item in tasks))
                 else:
@@ -4657,10 +4674,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         if not partial and publication.get("replacePrior") and not _image_retry_preserves_recovered_outputs(
             node, history, owner["taskId"],
         ):
-            # #727: the first terminal writer replaces stale media, not occurrences owned by active tasks.
+            # #727: the first terminal writer replaces stale media, not live outputs from overlapping tasks.
             pending_ids = {task.get("taskId") for task in pending_tasks}
-            owned = {output_id for task in pending_tasks
-                     for output_id in task.get("imageOutputPublication", {}).get("outputIds", [])}
+            owned = {output_id for task in pending_tasks for key in ("outputIds", "peerOutputIds")
+                     for output_id in task.get("imageOutputPublication", {}).get(key, [])}
             owned.update(
                 output_id for record in history if isinstance(record, dict) and record.get("task_id") in pending_ids
                 and record.get("result_node_id") == node["id"]
@@ -4905,6 +4922,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             node["running"] = False
             node.pop("queued", None)
             if partial:
+                # partial 不是任务终态，必须保留剩余占位和进度。
                 node["pendingTasks"] = list(pending_tasks)
                 node["pending"] = max(
                     len(pending_tasks),

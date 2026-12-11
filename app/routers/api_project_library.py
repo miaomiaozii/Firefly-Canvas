@@ -1086,7 +1086,6 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     writing_outputs = False
     browser_batch = not hooks and payload.n > 1
     browser_partial = None
-    browser_batch_failure = None
     rejected_slots = {}
     written_slots = set()
     archived_slots = set()
@@ -1116,10 +1115,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             cause = cause.__cause__
         return None
 
-    def browser_failure_description(failure):
+    def browser_failure_description(failure, *, has_archive=False):
         cause = failure.cause if isinstance(failure, _CandidateWriteFailure) else failure
         if isinstance(cause, ImageSubmitNotSent):
-            return '未发出', cause.detail
+            return '未发出', '部分图片请求未发出，请检查生成记录。' if has_archive else cause.detail
         if isinstance(cause, MultipartSizeFailure):
             return '参考图太大', cause.detail
         if isinstance(cause, SoonH3SubmitRejected):
@@ -1647,7 +1646,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                    next((failure for failure in failures if not isinstance(_unwrap(failure), ImageSubmitNotSent)),
                                         failures[0]))
                     raise _unwrap(failure) if hooks else failure
-                descriptions = [browser_failure_description(failure) for _, failure in candidate_failures]
+                descriptions = [browser_failure_description(failure, has_archive=True) for _, failure in candidate_failures]
                 if browser_batch and written_slots and all(
                         index in rejected_slots for index, _ in candidate_failures):
                     # An archived file alone is not a successful slot: the Store must have published it.
@@ -1667,8 +1666,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                      **({'upstream_task_id': slot['task_id']} if slot.get('task_id') else {})})
                     if len(rows) == payload.n:
                         browser_partial = rows
-                browser_batch_failure = ProjectStoreError(_image_failure_summary(descriptions, len(generated_items), payload.n))
-                raise browser_batch_failure from _unwrap(candidate_failures[0][1])
+                raise ProjectStoreError(_image_failure_summary(descriptions, len(generated_items), payload.n)) from _unwrap(candidate_failures[0][1])
         finally:
             PROJECT_MEDIA_ADAPTER_PROJECT.reset(scope_token)
         if not generated_items:
@@ -1807,7 +1805,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if not hooks:
             # Classify by the failed boundary, not by words in an exception or the current UI phase.
             if isinstance(exc, _CandidateWriteFailure) or exc in provider_errors:
-                label, reason = browser_failure_description(exc)
+                label, reason = browser_failure_description(exc, has_archive=bool(generated_items))
                 detail = f'图片{label}：{reason}' if isinstance(exc, _CandidateWriteFailure) else reason
                 if label in {'服务商请求失败', '服务商连接或响应接收失败'}:
                     detail = f'{label}：{reason}'
@@ -1824,9 +1822,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         # 失败/重启后 GET 端点凭它主动重查上游成品。
         cause = exc.cause if isinstance(exc, _CandidateWriteFailure) else exc
         accepted = {index: slot for index, slot in receipt['slots'].items() if slot.get('task_id')}
-        partial_timeout = browser_batch and bool(generated_items) and isinstance(exc, ImageGenerationTaskTimeout)
+        browser_archived_failure = not hooks and bool(generated_items)
         # Terminal writeback includes fully archived slots even if their earlier publication failed.
-        resolved_archives = {index: {'settled': True} for index in archived_slots} if partial_timeout else {}
+        resolved_archives = {index: {'settled': True} for index in archived_slots} if browser_archived_failure else {}
         unresolved = {index: slot for index, slot in receipt['slots'].items()
                       if index not in resolved_archives and _image_slot_unresolved(slot)
                       and (slot.get('task_id') or index in uncertain_dispatches or isinstance(exc, ImageGenerationTaskTimeout))}
@@ -1839,7 +1837,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             unknown_detail = (h3.CHANNEL_MISMATCH if any(slot.get('channel_mismatch') for slot in unresolved.values())
                               else f'{h3.task_label(h3.model_channel(route.model))}：{_IMAGE_UNKNOWN}')
         # Keep the sanitized sibling summary; the separate uncertainty flag carries the charge warning.
-        if (unknown or retrieval_only) and not partial_timeout and not (browser_batch and written_slots and exc is browser_batch_failure):
+        if (unknown or retrieval_only) and not browser_archived_failure:
             detail = _IMAGE_RETRIEVAL if retrieval_only else unknown_detail
         bound_poll = (not hooks or agent_poll) and (restart is not None or bool(accepted))
         upstream_task_id = str(getattr(cause, 'upstream_task_id', '') or
@@ -1857,12 +1855,12 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         with CANVAS_TASK_LOCK:
             failure_progress = copy.deepcopy((CANVAS_TASKS.get(task_id) or {}).get('progress') or {})
         failure_result = None
-        resolved_status = ('partial_failed' if browser_partial or partial_timeout else
+        resolved_status = ('partial_failed' if browser_archived_failure else
                            'timeout' if isinstance(exc, ImageGenerationTaskTimeout) else 'failed')
         # Agent archive ownership stays with its journal even when a deadline fired.
         archived = hooks.archived if hooks else generated_items
         failed_outputs = _history_output_entries(archived, 'image')
-        partial_generation = bool(browser_partial or partial_timeout or (batch_item and failed_outputs and resolved_status == 'failed'))
+        partial_generation = bool(browser_archived_failure or (batch_item and failed_outputs and resolved_status == 'failed'))
         # A published Browser sibling and its download queue keep the original history identity even if another slot is unknown.
         history_id = progress_history_id if partial_generation or (agent_poll and bound_poll) or written_slots else f'generation-{uuid.uuid4().hex}'
         failure_record = {'id': history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
@@ -1872,7 +1870,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             failure_record['gemini_image_config'] = gemini_config
         if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected)):
             failure_record.update(submission_unknown=bool(unknown), bound_image_poll=bool(bound_poll))
-        if isinstance(cause, ImageSubmitNotSent) and not unknown:
+        if isinstance(cause, ImageSubmitNotSent) and not unknown and not browser_archived_failure:
             public_failure = describe_failure(cause, route.provider_id)
             failure_record.update(failure=public_failure['failure'], details=public_failure['details'])
         if queued_route and not unknown and getattr(cause, 'provider_confirmed_failure', False):
@@ -1909,8 +1907,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             failure_record.update(candidate_outcomes=browser_partial, submission_unknown=False, bound_image_poll=False,
                                   image_poll=None)
             failure_record['retry_missing_count'] = len(_browser_partial_retry_slots(failure_record))
-        if partial_timeout:
-            # A deadline never authorizes a replacement POST. Keep original slot and receipt identities.
+        elif browser_archived_failure:
+            # Without proved slot rejections, preserve original receipts and do not offer a replacement POST.
             outputs_by_slot = {}
             for item in failed_outputs:
                 outputs_by_slot.setdefault(item.get('candidate_index'), []).append(item['output_id'])
@@ -1949,7 +1947,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 durable = durable_project_image_task(failed_canvas, task_id)
                 failure_result = durable_project_image_result(project_id, failed_canvas, durable)
                 failure_result['registered_revision'] = registered_revision
-                if browser_partial or partial_timeout:
+                if browser_archived_failure:
                     failure_record = durable['history_record']
             else:
                 failure_result = {'history_recorded': True, 'history_record': failure_record, 'project_id': project_id, 'project_revision': failed_canvas['revision'], 'registered_revision': registered_revision, 'result_node_id': payload.result_node_id, 'final_node': next((item for item in failed_canvas.get('nodes') or [] if item.get('id') == payload.result_node_id), None)}

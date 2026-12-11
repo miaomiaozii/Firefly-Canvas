@@ -136,8 +136,8 @@ def worker(tmp_path, monkeypatch):
             sock.close()
 
 
-def assert_failed_with_saved_output(state, expected_error, count=1):
-    assert state.task['status'] == state.history['status'] == 'failed'
+def assert_partial_failure_with_saved_output(state, expected_error, count=1):
+    assert state.task['status'] == state.history['status'] == 'partial_failed'
     assert state.task['error'] == state.history['error'] == expected_error
     assert len(state.archives) == count
     expected_assets = [item['asset_id'] for item in state.archives]
@@ -163,7 +163,7 @@ def assert_failed_with_saved_output(state, expected_error, count=1):
 def test_partial_provider_failures_are_not_local_writeback(worker, failure, label, reason):
     state = asyncio.run(worker.run(['success', failure]))
     assert state.calls == 2
-    assert_failed_with_saved_output(state, f'1 张图片{label}（1/2 已写回画布）：{reason}')
+    assert_partial_failure_with_saved_output(state, f'1 张图片{label}（1/2 已写回画布）：{reason}')
 
 
 @pytest.mark.parametrize('count', [1, 2, 8])
@@ -177,22 +177,23 @@ def test_archive_failure_never_replays_paid_candidate(worker, count):
         assert state.history['outputs'] == state.node['images'] == []
         assert not state.node.get('pendingTasks')
     else:
-        assert_failed_with_saved_output(state,
+        assert_partial_failure_with_saved_output(state,
             f'1 张图片下载或归档失败（{count - 1}/{count} 已写回画布）：archive disk unavailable', count=count - 1)
 
 
 def test_mixed_http_and_archive_failures_keep_both_causes_and_real_success(worker):
     state = asyncio.run(worker.run(['success', http_failure(), 'success'], archive_failures=(2,)))
     assert state.calls == 3
-    assert_failed_with_saved_output(state,
+    assert_partial_failure_with_saved_output(state,
         '1 张图片服务商请求失败；1 张图片下载或归档失败（1/3 已写回画布）：'
         'HTTP 503：服务商暂时无法完成请求；upstream unavailable；archive disk unavailable')
 
 
 def test_final_store_retry_exhaustion_is_writeback_not_provider_failure(worker):
     state = asyncio.run(worker.run(['success', 'success'], final_failures=3))
-    assert state.calls == 2 and state.complete_attempts == 3
-    assert_failed_with_saved_output(state, '图片写回失败：final store unavailable', count=2)
+    # After three ordinary writes, the partial terminal makes one Store-only settlement attempt.
+    assert state.calls == 2 and state.complete_attempts == 4
+    assert_partial_failure_with_saved_output(state, '图片写回失败：final store unavailable', count=2)
 
 
 def test_local_partial_and_final_store_retries_do_not_replay_provider(worker):
@@ -225,7 +226,7 @@ def test_587_project_image_failure_keeps_chinese_in_task_and_history(worker):
     error = httpx.ReadError(f'{reason}；{secret}')
     state = asyncio.run(worker.run(['success', error]))
     assert state.calls == 2
-    assert state.task['status'] == state.history['status'] == 'failed'
+    assert state.task['status'] == state.history['status'] == 'partial_failed'
     for detail in (state.task['error'], state.history['error']):
         assert f'{reason}；[redacted]' in detail
         assert secret not in detail

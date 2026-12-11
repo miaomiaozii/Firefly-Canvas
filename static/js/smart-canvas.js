@@ -2061,6 +2061,7 @@ function imageLayout(images, scale=1, node=null){
     const s = node?.type === NODE_TYPE_IMAGE || !node?.type ? mediaNodeDefaultScale(node) : (Number.isFinite(scale) && scale > 0 ? scale : 1);
     const pending = Number(node?.pending) > 0 || Boolean(node?.queued);
     if(!partialBatch && (count === 0 || pending)){
+        // 生成中的布局不随 pending 递减，避免已写回的图在网格中跳动。
         const total = activeGenerationSlotCount(node, count || 1);
         const aspect = resolveImageAspect(node);
         
