@@ -8,12 +8,15 @@
 - /api/image-task-query：重构后端点契约不变（全局库落图）。
 """
 import base64
+import copy
 import io
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, patch
 
 from fastapi.testclient import TestClient
@@ -51,47 +54,83 @@ def upstream_success_payload():
     return {'id': 'upstream-req-1', 'data': [{'b64_json': tiny_png_base64()}]}
 
 
-class ProjectImageRecoverContractTests(unittest.TestCase):
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.store_root = Path(self.temp_dir.name) / 'projects'
-        self.store = ProjectStore(self.store_root, snapshot_delay=0)
-        self.previous_store = main.FIREFLY_PROJECT_STORE
-        main.FIREFLY_PROJECT_STORE = self.store
-        self.client = TestClient(main.app, base_url='http://127.0.0.1', headers={'origin': 'http://127.0.0.1'})
-        self.task_ids = set()
-        self.providers = [
-            {
-                'id': PROVIDER_ID,
-                'base_url': 'https://recover.example.invalid/v1',
-                'name': '假在线服务',
-                'enabled': True,
-                'protocol': 'openai',
-                'image_models': ['fake-square'],
-                'image_model_capabilities': {
-                    'fake-square': {'sizes': ['1024x1024'], 'aspect_ratios': ['1:1'], 'resolutions': ['1k'], 'max_reference_images': 0},
-                },
-            }
-        ]
+RECOVER_PROVIDERS = [{
+    'id': PROVIDER_ID, 'base_url': 'https://recover.example.invalid/v1', 'name': '假在线服务', 'enabled': True,
+    'protocol': 'openai', 'image_models': ['fake-square'],
+    'image_model_capabilities': {'fake-square': {'sizes': ['1024x1024'], 'aspect_ratios': ['1:1'],
+                                                 'resolutions': ['1k'], 'max_reference_images': 0}},
+}]
 
-    def tearDown(self):
-        self.client.close()
-        self.store.close()
-        main.FIREFLY_PROJECT_STORE = self.previous_store
+
+@contextmanager
+def project_task_harness(store_root):
+    """Temporary project store behind the task routes; ``reopen()`` stands in for a service restart."""
+    previous = main.FIREFLY_PROJECT_STORE
+    h = SimpleNamespace(store=ProjectStore(store_root, snapshot_delay=0), task_ids=set())
+    main.FIREFLY_PROJECT_STORE = h.store
+    h.client = TestClient(main.app, base_url='http://127.0.0.1', headers={'origin': 'http://127.0.0.1'})
+
+    def reopen():
+        h.store.close()
+        h.store = main.FIREFLY_PROJECT_STORE = ProjectStore(store_root, snapshot_delay=0)
+        return h.store
+
+    h.reopen = reopen
+    try:
+        yield h
+    finally:
+        h.client.close()
+        h.store.close()
+        main.FIREFLY_PROJECT_STORE = previous
         with main.CANVAS_TASK_LOCK:
-            for task_id in self.task_ids:
+            for task_id in h.task_ids:
                 main.CANVAS_TASKS.pop(task_id, None)
         main.PROJECT_IMAGE_GENERATION_ORPHANS.clear()
-        self.temp_dir.cleanup()
 
-    def wait_for_task(self, task_id):
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            task = self.client.get(f'/api/canvas-image-tasks/{task_id}').json()
-            if task['status'] in {'succeeded', 'failed', 'cancelled', 'timeout'}:
-                return task
-            time.sleep(0.02)
-        self.fail(f'image task did not finish: {task}')
+
+def wait_for_recover_image_task(client, task_id):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        task = client.get(f'/api/canvas-image-tasks/{task_id}').json()
+        if task['status'] in {'succeeded', 'failed', 'cancelled', 'timeout'}:
+            return task
+        time.sleep(0.02)
+    raise AssertionError(f'image task did not finish: {task}')
+
+
+def submit_failing_image_task(h, project_id, *, base_revision, node_id='result-node'):
+    """提交一个 provider 首查必失败（携带上游任务 id）的任务，返回 (task_id, 终态任务)。"""
+    failing_generate = AsyncMock(side_effect=UpstreamImageError(f'上游生图失败：task_id={UPSTREAM_TASK_ID}'))
+    payload = {
+        'prompt': '失败后取回', 'routing_mode': 'auto', 'provider_id': PROVIDER_ID, 'size': '1024x1024',
+        'width': 1024, 'height': 1024, 'aspect_ratio': '1:1', 'resolution': '1k',
+        'reference_asset_ids': [], 'media_type': 'image', 'result_node_id': node_id,
+        'base_revision': base_revision,
+    }
+    with patch.object(main, 'load_api_providers', return_value=copy.deepcopy(RECOVER_PROVIDERS)), \
+            patch.object(main, 'generate_ai_image', failing_generate):
+        response = h.client.post(f'/api/project-library/{project_id}/image-generation-tasks', json=payload)
+        assert response.status_code == 202, response.text
+        task_id = response.json()['task_id']
+        h.task_ids.add(task_id)
+        task = wait_for_recover_image_task(h.client, task_id)
+    failing_generate.assert_awaited_once()
+    assert task['status'] == 'failed', task
+    return task_id, task
+
+
+class ProjectImageRecoverContractTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.harness = self.enterContext(project_task_harness(Path(temp_dir.name) / 'projects'))
+        self.client = self.harness.client
+        self.task_ids = self.harness.task_ids
+        self.providers = copy.deepcopy(RECOVER_PROVIDERS)
+
+    @property
+    def store(self):
+        return self.harness.store
 
     def create_failing_project(self):
         project = self.store.create_project('取回契约')
@@ -103,23 +142,7 @@ class ProjectImageRecoverContractTests(unittest.TestCase):
         return project
 
     def submit_failing_task(self, project):
-        """提交一个 provider 首查必失败（携带上游任务 id）的任务，返回 (task_id, 终态任务)。"""
-        failing_generate = AsyncMock(side_effect=UpstreamImageError(f'上游生图失败：task_id={UPSTREAM_TASK_ID}'))
-        payload = {
-            'prompt': '失败后取回', 'routing_mode': 'auto', 'provider_id': PROVIDER_ID, 'size': '1024x1024',
-            'width': 1024, 'height': 1024, 'aspect_ratio': '1:1', 'resolution': '1k',
-            'reference_asset_ids': [], 'media_type': 'image', 'result_node_id': 'result-node',
-            'base_revision': 1,
-        }
-        with patch.object(main, 'load_api_providers', return_value=self.providers), patch.object(main, 'generate_ai_image', failing_generate):
-            response = self.client.post(f"/api/project-library/{project['id']}/image-generation-tasks", json=payload)
-            self.assertEqual(response.status_code, 202, response.text)
-            task_id = response.json()['task_id']
-            self.task_ids.add(task_id)
-            task = self.wait_for_task(task_id)
-        failing_generate.assert_awaited_once()
-        self.assertEqual(task['status'], 'failed', task)
-        return task_id, task
+        return submit_failing_image_task(self.harness, project['id'], base_revision=1)
 
     def get_project_task(self, project_id, task_id, query_mock, *, providers=None, expected_provider=None):
         url = f'/api/project-library/{project_id}/image-generation-tasks/{task_id}'
@@ -185,8 +208,7 @@ class ProjectImageRecoverContractTests(unittest.TestCase):
         # 重开磁盘 store，不能靠内存任务记录或当前已勾选的模型取回。
         with main.CANVAS_TASK_LOCK:
             main.CANVAS_TASKS.pop(task_id)
-        self.store.close()
-        self.store = main.FIREFLY_PROJECT_STORE = ProjectStore(self.store_root, snapshot_delay=0)
+        self.harness.reopen()
         unchecked_provider = {**self.providers[0], 'image_models': []}
         query_mock = AsyncMock(return_value=upstream_success_payload())
         response = self.get_project_task(project['id'], task_id, query_mock,

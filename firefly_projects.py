@@ -320,8 +320,9 @@ def _late_image_write_keeps_live_outputs(
     # #747: a task that already left pendingTasks (failed, then retrieved) may only replace what the
     # node showed when it started. Another generation that finished after that start is a newer paid
     # batch. #738's replacement boundary lives on the pending entry, which is gone by now, so the
-    # durable history is the only witness. Unknown times count as live: an extra image can be
-    # deleted, a lost one cannot be brought back. Any record type counts (Agent runs write agent-image).
+    # durable history is the only witness. The start is the task's earliest persisted one: a caller that
+    # rebuilt the task after a restart may not know it. Unknown times count as live: an extra image can
+    # be deleted, a lost one cannot be brought back. Any record type counts (Agent runs write agent-image).
     if any(isinstance(task, dict) and task.get("taskId") == task_id for task in node.get("pendingTasks") or []):
         return False
     images = [item for item in node.get("images") or [] if isinstance(item, dict)]
@@ -330,7 +331,11 @@ def _late_image_write_keeps_live_outputs(
     bare_assets = {str(item.get("asset_id") or "") for item in images if not item.get("output_id")} - {""}
     if not assets and not output_ids:
         return False
-    started = _history_epoch_ms(record.get("created_at") or record.get("createdAt"))
+    starts = [
+        _history_epoch_ms(row.get("created_at") or row.get("createdAt")) for row in (record, *history)
+        if isinstance(row, dict) and (row is record or str(row.get("task_id") or row.get("taskId") or "") == task_id)
+    ]
+    started = min((value for value in starts if value is not None), default=None)
     record_id = str(record.get("id") or "")
     for row in history:
         if (not isinstance(row, dict) or row.get("result_node_id") != node.get("id")

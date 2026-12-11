@@ -2491,6 +2491,18 @@ async def wait_for_project_image_registration(project_id: str, task_id: str, *, 
     raise HTTPException(status_code=409, detail='幂等任务注册超时，请稍后查询')
 
 
+def _late_retrieval_started_ms(task: Mapping[str, Any]) -> Optional[int]:
+    record = task.get('history_record') if isinstance(task.get('history_record'), Mapping) else {}
+    for value in (task.get('created_at'), record.get('created_at'), record.get('createdAt')):
+        try:
+            stamp = float(value or 0)
+        except (TypeError, ValueError):
+            continue
+        if stamp > 0:
+            return int(stamp * 1000) if stamp < 1e12 else int(stamp)
+    return None
+
+
 async def _maybe_recover_project_image_task(project_id: str, task_id: str, task: Dict[str, Any], recover: Optional[int]) -> Optional[Dict[str, Any]]:
     """#234 手动取回：failed/timeout 且带上游任务 id 的任务，GET 主动重查上游成品（recover=0 显式关闭）。
 
@@ -2558,25 +2570,24 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
     if not recovered_items:
         return {**task, 'recover': {'status': 'failed', 'error': '没有可归档的图片成品'}}
     now = _app_main.now_ms()
-    try:
-        created_at = float(task.get('created_at') or 0)
-    except (TypeError, ValueError):
-        created_at = 0.0
-    created_ms = int(created_at * 1000) if created_at and created_at < 1e12 else int(now)
+    # #747: the start decides which later batches this write may replace. A task rebuilt after a restart
+    # or the 24 h registry sweep only has it on the durable record; never substitute now (unknown appends).
+    created_ms = _late_retrieval_started_ms(task)
+    started = {'created_at': created_ms, 'createdAt': created_ms, 'runMs': max(0, now - created_ms)} if created_ms else {}
     route = copy.deepcopy(task.get('route') or {})
     request_payload = copy.deepcopy(task.get('request_payload') or {})
     success_record = {
-        'id': f'generation-{uuid.uuid4().hex}',
+        # #747: a polling GET and a click can both retrieve; one id per task lets the Store replay the
+        # second write as the same record (history and node dedupe by it) instead of appending twice.
+        'id': 'generation-' + hashlib.sha256(f'{task_id}:{upstream_task_id}'.encode()).hexdigest()[:32],
         'task_id': task_id,
         'idempotency_key': str(task.get('idempotency_key') or task_id),
         'type': 'online-image',
         'status': 'succeeded',
         'prompt': str(request_payload.get('prompt') or ''),
         'executed_prompt': str(request_payload.get('prompt') or ''),
-        'created_at': created_ms,
-        'createdAt': created_ms,
+        **started,
         'completed_at': now,
-        'runMs': max(0, now - created_ms),
         'routing_mode': str(request_payload.get('routing_mode') or ''),
         'requested_provider_id': str(request_payload.get('provider_id') or ''),
         'requested_model': str(request_payload.get('model') or ''),
