@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import secrets
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
 import httpx
 from fastapi import HTTPException
@@ -17,11 +19,13 @@ from fastapi import HTTPException
 from app.core import extract_images, strip_auth_scheme
 from app.services import generation
 
-from .generation_failures import ImageSubmitNotSent, redact_failure_detail
+from .generation_failures import ImageSubmitNotSent, UpstreamImageFailure, redact_failure_detail
 from .image_transport import shared_tls_context
 from .project_history_settlement import image_candidate_timeout
 
 logger = logging.getLogger(__name__)
+# (项目生图任务号, 格序号)。断开和取回的日志要能和 apl 的逐格日志、服务商用量对上；其他入口没有这两个号。
+LOG_SCOPE = ContextVar('soon_native_log_scope', default=None)
 
 ORIGIN = 'https://api.soonstudio.ai'
 CLIENT_TASK_HEADER = 'X-Studio-Task-Id'
@@ -31,11 +35,23 @@ MISSING_GRACE_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 10.0
 # 留给最后一次查询和失败终态落盘的时间，避免候选超时先到，把可取回的结果说成「无法确认」。
 FINAL_QUERY_RESERVE_SECONDS = 30.0
+# 候选剩余时间不足 4 倍预留时（任务超时被调小、413 降档重提用掉了大半时间），只留剩余的这一份；
+# 否则截止点落在发送之前，请求体一写完就被断开，几秒内就会回来的正常响应也只能改走取回（#730 d14-C1）。
+FINAL_QUERY_RESERVE_SHARE = 0.25
 QUERY_TIMEOUT = httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=10.0)
 # 状态连续认不出这么多次就停；停了仍可手动取回。
 _UNRECOGNIZED_LIMIT = 3
 # 这些错误发生时请求体还没写完，上游不可能开始生成。
 _UNSENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.WriteError, httpx.WriteTimeout)
+# #726 看门狗。150 s 高于网关 524 的约 125 s（Cloudflare 等不到源站响应头就回 524，V1 第 2 次 127.1 s 收到）：
+# 正常响应的响应头不会晚于 524，请求体写完 150 s 还没有响应头只能是连接卡死（#726 现场：ESTABLISHED、0 I/O，
+# 挂到 1800 s 硬超时）。不按分辨率分档：最慢的 B4 原生 8K 在发出后约 66 s 就收到响应头，F1b 1K 全程 93.8 s。
+FIRST_BYTE_SECONDS = 150.0
+# 响应头在生成结束后才到，正文随后连续推送；B4 的 36.6 MB 正文推了约 93 s。按块重新计时，
+# 所以大图下载慢不会误判；连续 120 s 一个字节都没有才当作卡死。
+IDLE_SECONDS = 120.0
+FIRST_BYTE_ENV = 'FIREFLY_SOON_NATIVE_FIRST_BYTE_SECONDS'
+IDLE_ENV = 'FIREFLY_SOON_NATIVE_IDLE_SECONDS'
 
 # 进入取回的原因还有看门狗断开、其他 5xx、连接重置和服务重启，文案不能一律说成网关超时。
 # 节点里一行只放得下十来个字，「不重发、不再扣费」不能落到省略号后面只靠悬停才看得到。
@@ -64,6 +80,46 @@ def failed_message(task_id, reason):
     quote = f'服务商原话：「{quote}」。' if quote else ''
     return (f'上游生成失败（任务 {task_id}）。{quote}服务商用量没有显示已退回，这次可能仍会扣费，'
             '请先到服务商用量里核对。')
+
+
+def stalled_without_receipt(task_id):
+    """看门狗断开时请求已送达，但这个入口没有落盘回执，不能按任务号取回；只能如实标成结果不明。
+
+    不带 upstream_task_id：没有回执的任务号不能让任何取回路径接手，号只写进文案供用户对账。
+    """
+    error = UpstreamImageFailure(
+        '请求已送达服务商，但结果迟迟没有传回来，连接已主动断开。这个入口没有保存任务回执，无法自动取回；'
+        f'结果不明，可能已扣费（任务 {task_id}）。请先到服务商用量里核对，不要立即重新生成。',
+        uncertain=True)
+    error.charge_failure_code = CHARGE_UNCERTAIN
+    return error
+
+
+def watchdog_seconds(name, default):
+    """看门狗时限可用环境变量调小（离线测试用秒级）；非法值或非正数按默认值。"""
+    try:
+        value = float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+class SoonResponseStalled(httpx.ReadTimeout):
+    """请求体已送达，但响应迟迟不来或中途断流；连接已主动断开，结果只能按任务号取回。"""
+
+
+class _IdleWatch(httpx.AsyncByteStream):
+    def __init__(self, stream, touch):
+        self.stream, self.touch = stream, touch
+
+    async def __aiter__(self):
+        async for chunk in self.stream:
+            if chunk:
+                self.touch()
+            yield chunk
+
+    async def aclose(self):
+        await self.stream.aclose()
 
 
 def is_soon_native_endpoint(url):
@@ -266,7 +322,11 @@ def candidate_deadline():
     when = timer.when() if timer is not None else None
     if when is None:
         return loop.time() + generation.RESPONSES_POLL_MAX_SECONDS
-    return when - FINAL_QUERY_RESERVE_SECONDS
+    return when - _query_reserve(when - loop.time())
+
+
+def _query_reserve(remaining):
+    return min(FINAL_QUERY_RESERVE_SECONDS, max(0.0, remaining) * FINAL_QUERY_RESERVE_SHARE)
 
 
 class NativeSubmit:
@@ -275,21 +335,30 @@ class NativeSubmit:
     413 降档重提也走这里，每次都换号，旧号随即被新回执覆盖。
     """
 
-    def __init__(self, client, provider, model):
+    def __init__(self, client, provider, model, progress_callback=None):
         self.client = client
         self.provider = provider
         self.model = model
+        self.progress_callback = progress_callback
         checkpoint = generation.IMAGE_POLL_RECEIPT.get()
         self.checkpoint = checkpoint if callable(checkpoint) else None
         self.task_id = ''
         self.headers = {}
         self.retract = None
         self.body_sent = False
+        self.headers_received = False
         self.traced = False
+        self.deadline = None
 
     @property
     def receipted(self):
         return self.retract is not None
+
+    @property
+    def phase(self):
+        if self.headers_received:
+            return 'receiving'
+        return 'provider_generating' if self.body_sent else 'uploading'
 
     async def withdraw(self):
         """上游已给出确定结论（显式拒绝、或 200 但没有图）时撤回回执，免得失败记录被当成可取回。"""
@@ -302,24 +371,63 @@ class NativeSubmit:
         request.headers[CLIENT_TASK_HEADER] = self.task_id
         self.headers = dict(request.headers)
         self.retract = None
-        self.body_sent = self.traced = False
+        self.body_sent = self.headers_received = self.traced = False
         if self.checkpoint is not None:
             # 回执写失败时抛 ImageSubmitNotSent，POST 不会发出。
             self.retract = await self.checkpoint(self.task_id, self.provider, self.model, soon_native=True)
             if not callable(self.retract):
                 self.retract = None
         inner = request.extensions.get('trace')
+        loop = asyncio.get_running_loop()
+        watchdog = asyncio.timeout(None)
+        # 断开和随后的取回共用同一个截止点；到取回时再按剩余时间重算，预留会被压缩到不够一次查询。
+        self.deadline = candidate_deadline()
+        # 有回执才能取回，所以只有这时才提前到候选截止前断开，把最后一次查询的时间留出来。
+        cut = self.deadline if self.receipted else None
+        stall = ''
+
+        def arm(seconds, reason):
+            nonlocal stall
+            when, stall = loop.time() + seconds, reason
+            if cut is not None and cut < when:
+                when, stall = cut, 'task deadline'
+            watchdog.reschedule(when)
+
+        def idle():
+            arm(watchdog_seconds(IDLE_ENV, IDLE_SECONDS), 'response body idle')
 
         async def trace(name, info):
             self.traced = True
             if name.endswith('.send_request_body.complete'):
                 self.body_sent = True
+                # 从这一刻起上游已经收到整包，格子不能再显示「上传」。
+                if self.progress_callback is not None:
+                    self.progress_callback('provider_generating')
+                arm(watchdog_seconds(FIRST_BYTE_ENV, FIRST_BYTE_SECONDS), 'no response headers')
+            elif name.endswith('.receive_response_headers.complete'):
+                self.headers_received = True
+                idle()
             if inner is not None:
                 await inner(name, info)
 
         request.extensions['trace'] = trace
         try:
-            response = await self.client.send(request)
+            try:
+                async with watchdog:
+                    response = await self.client.send(request, stream=True)
+                    self.headers_received = True
+                    try:
+                        idle()
+                        response.stream = _IdleWatch(response.stream, idle)
+                        await response.aread()
+                    except BaseException:
+                        await response.aclose()
+                        raise
+            except TimeoutError:
+                if not watchdog.expired():
+                    raise
+                # 看门狗只在请求体写完或收到响应头后才起表，到这里请求一定已经送达。
+                raise SoonResponseStalled(stall, request=request) from None
         except ImageSubmitNotSent:
             await self.withdraw()
             raise
@@ -349,20 +457,33 @@ class NativeSubmit:
         return isinstance(error, httpx.HTTPError) and self.may_have_reached(error)
 
     async def recover(self, cause, progress_callback=None):
-        logger.warning('[soon-native] result unknown after %s; retrieving client task %s',
-                       cause, self.task_id)
+        logger.warning('%s: result unknown after %s at phase %s; retrieving client task %s',
+                       _log_prefix(), cause, self.phase, self.task_id)
+        deadline = self.deadline if self.deadline is not None else candidate_deadline()
         return await retrieve(self.provider, self.task_id, self.headers,
-                              deadline=candidate_deadline(), progress_callback=progress_callback)
+                              deadline=deadline, progress_callback=progress_callback)
 
 
-async def soon_native_reopen(provider, task_id, headers, *, manual=False, deadline=None):
+def _log_prefix(origin=None):
+    """任务里用 (gen-task 号, 格序号)；任务外的手动取回只有历史记录号和格序号，靠客户端任务号和原任务对上。"""
+    scope = LOG_SCOPE.get()
+    if scope:
+        return f'[gen-task {scope[0]}] candidate {scope[1]}'
+    if origin:
+        return f'[history {origin[0]}] candidate {origin[1]}'
+    return '[soon-native]'
+
+
+async def soon_native_reopen(provider, task_id, headers, *, manual=False, deadline=None, origin=None):
     """服务重启后的续查与手动「重新取回」。返回形状与 `runware_nb3_reopen` 一致，但保留全部候选图。
 
     `deadline` 是回执里的墙钟时间；续查只查到这里，之后保留回执，等用户手动取回。
+    `origin` 是 (历史记录号, 格序号)，只用于日志。
     """
     if manual:
         async with query_client(provider) as client:
             outcome, value = await query(client, task_id, headers)
+        logger.warning('%s: manual retrieval of client task %s: %s', _log_prefix(origin), task_id, outcome)
         if outcome == 'failed':
             return outcome, {'error': failed_message(task_id, value), 'provider_confirmed_failure': True,
                              'charge_failure_code': CHARGE_UNCERTAIN}
@@ -376,8 +497,10 @@ async def soon_native_reopen(provider, task_id, headers, *, manual=False, deadli
             # 不是终态，保留回执；带上文案，免得被说成「仍在生成」。
             return outcome, {'error': REFUND_PENDING_MESSAGE}
         return outcome, value if outcome == 'completed' else None
+    logger.warning('%s: resuming retrieval of client task %s after a restart', _log_prefix(origin), task_id)
     loop = asyncio.get_running_loop()
-    remaining = (generation.RESPONSES_POLL_MAX_SECONDS if deadline is None
-                 else max(0.0, deadline - time.time() - FINAL_QUERY_RESERVE_SECONDS))
+    left = None if deadline is None else deadline - time.time()
+    remaining = (generation.RESPONSES_POLL_MAX_SECONDS if left is None
+                 else max(0.0, left - _query_reserve(left)))
     raw = await retrieve(provider, task_id, headers, deadline=loop.time() + remaining)
     return {**extract_images(raw)[0], 'recovered_via': RECOVERED_VIA}, raw

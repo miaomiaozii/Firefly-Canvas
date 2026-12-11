@@ -1968,7 +1968,8 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     recover_after = None
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         # #720: soon 网关截断后只能凭客户端任务号取回；没有回执入口时只带头，不取回。
-        submit = soon_native_recovery.NativeSubmit(client, provider, model) if soon_native else None
+        submit = (soon_native_recovery.NativeSubmit(client, provider, model, progress_callback=progress_callback)
+                  if soon_native else None)
         try:
             response, _sent_request = await _budgeted_json_send(
                 client, build_gemini_request, prepared_refs, _lookup_known_body_limit(endpoint),
@@ -1983,7 +1984,11 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
             raise
         except httpx.HTTPError as exc:
             if submit is not None and submit.retrievable(error=exc):
-                recover_after = type(exc).__name__
+                stalled = isinstance(exc, soon_native_recovery.SoonResponseStalled)
+                recover_after = f'{type(exc).__name__} ({exc})' if stalled else type(exc).__name__
+            elif submit is not None and isinstance(exc, soon_native_recovery.SoonResponseStalled):
+                # 看门狗只在请求体写完后才会断开，上游可能已经在生成；没有回执取不回，不能说成可重试。
+                raise soon_native_recovery.stalled_without_receipt(submit.task_id) from exc
             elif AGENT_IMAGE_ATTEMPT.get():
                 raise UpstreamImageFailure('图片提交结果无法确认，请先核对服务商任务与用量', uncertain=True) from exc
             else:

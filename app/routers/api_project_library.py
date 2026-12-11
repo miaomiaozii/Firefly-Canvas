@@ -857,6 +857,16 @@ class _CandidateWriteFailure(Exception):
         self.cause = cause
 
 
+def _candidate_failure_http_status(exc):
+    """只取状态码用于日志；异常正文可能带提示词或服务商原文，不能进日志。"""
+    for failure in (getattr(exc, 'cause', None), exc, getattr(exc, '__cause__', None)):
+        for status in (getattr(failure, 'status', None), getattr(failure, 'status_code', None),
+                       getattr(getattr(failure, 'response', None), 'status_code', None)):
+            if isinstance(status, int):
+                return status
+    return None
+
+
 def project_image_executed_prompt(payload):
     return apply_angle_preset(with_role_prefix(payload.prompt, payload.reference_roles), payload.angle_preset)
 
@@ -1005,7 +1015,7 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
         return await soon_runware.runware_nb3_reopen(provider, task_id, headers, manual=manual)
     if receipt.get('soon_native'):
         return await soon_native_recovery.soon_native_reopen(provider, task_id, headers, manual=manual,
-                                                             deadline=receipt['deadline'])
+                                                             deadline=receipt['deadline'], origin=(history_id, index))
     h3_channel = receipt.get('channel', 'fal') if receipt.get('soon_h3') else None
     if h3_channel:
         from app.services import soon_h3_fal as h3
@@ -1343,6 +1353,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         return retract
 
                 receipt_token = IMAGE_POLL_RECEIPT.set(checkpoint if not restart and (not hooks or agent_poll) else None)
+                log_token = soon_native_recovery.LOG_SCOPE.set((task_id, candidate_index))
                 try:
                     if restart:
                         if slot.get('settled'):
@@ -1458,6 +1469,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     raise exc
                 finally:
                     IMAGE_POLL_RECEIPT.reset(receipt_token)
+                    soon_native_recovery.LOG_SCOPE.reset(log_token)
                     AGENT_IMAGE_ACCEPTED.reset(accepted_token)
                     AGENT_IMAGE_ATTEMPT.reset(token)
                 raise_if_project_image_task_cancelled(task_id)
@@ -1651,9 +1663,19 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 candidate_results = await asyncio.gather(
                     *(bounded_candidate(index) for index in range(payload.n)), return_exceptions=True,
                 )
-            for result in candidate_results:
-                if isinstance(result, ImageGenerationTaskTimeout):
-                    raise result
+            timeouts = [result for result in candidate_results if isinstance(result, ImageGenerationTaskTimeout)]
+            if timeouts or any(isinstance(result, BaseException) for result in candidate_results):
+                # #726: 任务终态会盖掉每个候选自己的结局；逐格记下来，并带上该格回执里的上游任务号，
+                # 排查时才能和取回日志、服务商用量对上。
+                for index, result in enumerate(candidate_results):
+                    failed = isinstance(result, BaseException)
+                    status = _candidate_failure_http_status(result) if failed else None
+                    upstream = (receipt['slots'].get(str(index)) or {}).get('task_id') or '-'
+                    logger.warning('[gen-task %s] candidate %d (upstream task %s) ended by %s at phase %s, HTTP %s',
+                                   task_id, index, upstream, type(result).__name__ if failed else 'success',
+                                   candidate_phases[index], status if status is not None else '-')
+            if timeouts:
+                raise timeouts[0]
             # #490 (review-batch-ui:3721,3732): archive failure never authorizes another paid POST.
             candidate_failures = [(index, result) for index, result in enumerate(candidate_results) if isinstance(result, BaseException)]
             if candidate_failures and (classify or not hooks or not generated_items):

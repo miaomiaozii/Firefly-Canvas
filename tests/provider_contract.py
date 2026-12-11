@@ -65,6 +65,15 @@ class ContractResponse:
     def json(self) -> dict[str, Any]:
         return copy.deepcopy(self._payload)
 
+    # #726: soon 原生请求按 httpx 的 stream=True 契约收正文（看门狗要逐块计时），夹具跟着真实契约走。
+    stream = None
+
+    async def aread(self) -> bytes:
+        return self.content
+
+    async def aclose(self) -> None:
+        return None
+
     def raise_for_status(self) -> None:
         return None
 
@@ -142,7 +151,8 @@ class _CapturingAsyncClient:
         request._contract_capture_kwargs = kwargs
         return request
 
-    async def send(self, request: httpx.Request) -> ContractResponse:
+    async def send(self, request: httpx.Request, *, stream: bool = False) -> ContractResponse:
+        del stream
         kwargs = request._contract_capture_kwargs
         self._capture(request.method, str(request.url), **kwargs)
         return self.capture.next_response()
