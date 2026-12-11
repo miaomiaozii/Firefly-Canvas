@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -29,6 +31,14 @@ def _tia694_load_l2_full():
 
 L2 = _tia694_load_l2_full()
 RED = "tests/test_x.py::T::test_red"
+
+
+def _tia694_load_run_full():
+    with mock.patch.object(sys, "path", [str(TIA), str(ROOT / "tools"), *sys.path]):
+        spec = importlib.util.spec_from_file_location("tia694_run_full", TIA / "run_full.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
 
 
 def _l2_report(rc: int = 0, new: tuple[str, ...] = (), **extra) -> dict:
@@ -206,6 +216,81 @@ class NoInstallTests(unittest.TestCase):
             decision = L2.conclude({"install": False, "reasons": ["x"]}, built, store, install=True)
             self.assertFalse((store / "graph.json.gz").exists())
             self.assertNotIn("installed", decision)
+
+
+class LowDiskTests(unittest.TestCase):
+    """#746：磁盘余量不足时 fullpytest_par 拒绝启动，退出码 75，不写 .done。没有运行就没有红绿，不能装图。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="tia694-l2-")
+        self.dir = Path(self.temp.name)
+        self.store = self.dir / "store"
+        self.store.mkdir()
+        (self.store / "graph.json.gz").write_bytes(b"old")
+        self.tree = self.dir / "tree"
+        self.tree.mkdir()
+        self.out = self.dir / "out"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_l2(self, codes: dict[str, int]):
+        def stub_runner(tree, output, label, suite, durations):
+            return codes[suite]
+
+        with mock.patch.object(L2, "tree_problems", return_value=[]), \
+                mock.patch.object(L2, "store_dir", return_value=self.store), \
+                mock.patch.object(L2, "_l2_git", return_value="b" * 40 + "\n"), \
+                mock.patch.object(L2, "run_instrumented_suite", side_effect=stub_runner) as suites, \
+                mock.patch.object(L2, "build_graph", side_effect=AssertionError("没运行不能建图")) as build, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = L2._l2_full_main([str(self.tree), "--output-dir", str(self.out)])
+        return code, [call.args[3] for call in suites.call_args_list], build
+
+    def assert_not_run(self, code: int, suite: str) -> None:
+        self.assertEqual(code, L2.run_selected.EXIT_LOW_DISK)
+        self.assertNotIn(code, (0, 1, 2, L2.run_selected.EXIT_FULL))
+        progress = (self.out / "progress").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("磁盘余量不足，未运行" in line for line in progress), progress)
+        self.assertTrue(progress[-1].endswith(" end"), progress)
+        decision = json.loads((self.out / "decision.json").read_text(encoding="utf-8"))
+        self.assertFalse(decision["install"])
+        self.assertIn(suite, decision["not_run"])
+        # 不留红绿清单：空的 reds 会被读成绿。
+        for key in ("reds", "unattributed", "loadonly", "installed", "built"):
+            self.assertNotIn(key, decision)
+        self.assertEqual((self.store / "graph.json.gz").read_bytes(), b"old")
+        self.assertEqual(sorted(path.name for path in self.store.iterdir()), ["graph.json.gz"])
+
+    def test_refused_first_suite_is_not_run_and_skips_the_second(self):
+        code, ran, build = self.run_l2({"nonagent": 75, "agent": 0})
+        self.assert_not_run(code, "nonagent")
+        self.assertEqual(ran, ["nonagent"])
+        build.assert_not_called()
+
+    def test_refused_second_suite_is_still_not_run(self):
+        code, ran, build = self.run_l2({"nonagent": 0, "agent": 75})
+        self.assert_not_run(code, "agent")
+        self.assertEqual(ran, ["nonagent", "agent"])
+        build.assert_not_called()
+
+    def test_run_full_hands_back_the_runner_code(self):
+        full = _tia694_load_run_full()
+        fpp = full.fpp
+        with mock.patch.object(fpp, "_fullpytest_main", return_value=75) as runner, \
+                mock.patch.object(fpp.gate, "isolated_environment", fpp.gate.isolated_environment), \
+                mock.patch.object(fpp, "worker_result", fpp.worker_result), \
+                mock.patch.object(fpp, "PYTEST", list(fpp.PYTEST)), \
+                mock.patch.object(full, "environment_meta", return_value={}):
+            code = full._run_full_main([str(self.tree), "l2-agent-x", "--output-dir", str(self.out)])
+        self.assertEqual(code, L2.run_selected.EXIT_LOW_DISK)
+        runner.assert_called_once()
+
+    def test_code_matches_fullpytest_par(self):
+        # #746 合入前 fullpytest_par 还没有这个常量；合入后这里锁住两边一致。
+        fpp = L2.run_selected.fpp
+        self.assertEqual(getattr(fpp, "EXIT_LOW_DISK", 75), L2.run_selected.EXIT_LOW_DISK)
+        self.assertEqual(L2.run_selected.EXIT_LOW_DISK, 75)
 
 
 class AttributionFileTests(unittest.TestCase):

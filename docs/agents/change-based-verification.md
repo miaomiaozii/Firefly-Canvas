@@ -27,7 +27,7 @@ python -B tools/tia/run_selected.py --layer L1 --head HEAD --out <仓库外目�
 
 - L1 默认插桩（约 2% 开销），`--out` 目录要留到合入后并图。`--no-instrument` 不插桩，但这次合入就并不了图。
 - 直接执行到改动函数的测试文件（计划里的 `isolate`）各在新进程里跑，`--out` 里每个进程一份 `select-<名>.txt` 和日志。只在隔离进程里红、混跑时绿，说明有顺序依赖（如 #699 的共享 TLS 上下文），按红处理。
-- 选中的串行估计超过全量一半时，输出里有 `sharded_full`，脚本自己改跑 `l2_full.py <工作树> --output-dir <out>/full --no-install`（日志 `<out>/l2_full.log`，约 16 分钟，工作树要干净、LF）。合入后并图用 `--from <out>/full`。理由见 ADR 0031「L1 选中过半改跑分片全量」。
+- 选中的串行估计超过全量一半时，输出里有 `sharded_full`，脚本自己改跑 `l2_full.py <工作树> --output-dir <out>/full --no-install`（日志 `<out>/l2_full.log`，约 16 分钟，工作树要干净、LF）。合入后并图用 `--from <out>/full`。理由见 ADR 0031「L1 选中过半改跑分片全量」。退出码 75 是磁盘余量不足、全量没有运行（#746），腾出空间后重跑，不能当通过。
 - 0 才能合入。1 按红用例修。3 跑两套全量：`python -B tools/tia/l2_full.py <本票工作树> --output-dir <仓库外目录> --no-install`（工作树要干净、LF），退出码 0 才能合入；它和后台 L2 共用一把锁，同一时间只跑一个全量。
 - release 级（版本、打包、依赖、启动脚本）一律两套全量，再跑 `python tools/verify_portable.py`。
 - 觉得规则判低了，用 `--raise high` 或 `--raise release` 调高；不能调低。
@@ -55,7 +55,7 @@ main 上每 5 张票或每天一次，先到者为准。命中回退规则、合
 python -B tools/tia/l2_full.py <main 工作树> --output-dir <仓库外目录> --background
 ```
 
-- 进度看 `<目录>/progress`，最后一行是 `end`。退出码 0 表示依赖图已替换；1 表示保留旧图，原因在 `decision.json`。
+- 进度看 `<目录>/progress`，最后一行是 `end`。退出码 0 表示依赖图已替换；1 表示保留旧图，原因在 `decision.json`；75 表示磁盘余量不足、全量没有运行（#746），不算红也不算绿，腾出空间后重跑。
 - 只有 loadonly（全量红、单独重跑通过）时不用归因：图照常替换，把用例记进稳定性票（如 #691）。脚本会把 fullpytest 判的 loadonly 逐条在新进程里再跑一次，仍红的列在 `decision.json` 的 `red_alone`，和 `.new` 一样要归因。
 - 有红时（`.new` 非空）：在最近 5 张票里二分（用 `run_selected.py --layer L1 --base <票前> --head <票后>` 看那条红用例有没有被选中），归因到票，写进归因文件 `{"<nodeid>": "#票号 说明"}`，然后：
 

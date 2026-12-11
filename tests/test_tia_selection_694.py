@@ -370,6 +370,23 @@ class ShardedFullTests(unittest.TestCase):
                 self.assertEqual(code, expected, printed.getvalue())
                 sharded.assert_called_once()
 
+    def test_low_disk_sharded_full_is_not_run_not_a_fallback(self):
+        # #746：两套全量会被同一块盘拒掉，按 3 交回没用；75 原样交回，不算红也不算通过。
+        graph = self.write_graph()
+        with mock.patch.object(RS.planner, "plan", return_value=self.sharded_result()), \
+                mock.patch.object(RS, "run_sharded_full",
+                                  return_value={"rc": 75, "output": "x", "log": "x.log"}), \
+                mock.patch.object(RS, "execute_layer", side_effect=AssertionError("不该按选中清单跑")):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                code = RS._run_selected_main(["--layer", "L1", "--graph", str(graph), "--base", "HEAD",
+                                              "--head", "HEAD", "--tree", str(ROOT), "--out", str(self.dir / "out")])
+        self.assertEqual(code, RS.EXIT_LOW_DISK)
+        summary = json.loads(printed.getvalue().strip().splitlines()[-1])
+        self.assertEqual(summary["exit"], RS.EXIT_LOW_DISK)
+        self.assertIn("磁盘余量不足", summary["not_run"])
+        self.assertEqual(summary["full"], [])
+
     def test_sharded_full_runs_l2_full_without_installing(self):
         out = self.dir
         with mock.patch.object(RS.subprocess, "run", return_value=mock.Mock(returncode=1)) as run:

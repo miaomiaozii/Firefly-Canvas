@@ -21,7 +21,8 @@ fullpytest 判的 .loadonly 要再逐条在新进程里单独跑一次（结果�
 仍红的算红、要归因；单独能过的才算 loadonly，只记进 decision.json，不挡换图。
 已知红清单（tools/tia/known_red.json）里有效条目的红按条目的票号归因，转绿的列进 decision.json 要求删条目。
 risk_rules.json 里 l2_only 的用例红了，从旧图 meta.increments 列出选中过它却推迟的合入，供归因。
-退出码：0 已安装（--no-install 时为可安装）；1 保留旧图；2 前置条件不满足或用法错误。
+退出码：0 已安装（--no-install 时为可安装）；1 保留旧图；2 前置条件不满足或用法错误；
+75 磁盘余量不足，全量没有运行（#746）：不记红、不记绿、不装图，腾出空间后重跑。
 """
 from __future__ import annotations
 
@@ -175,6 +176,14 @@ def l2_only_suspects(reds: list[str], rules: dict, graph_path: Path) -> dict[str
             for nodeid in sorted(wanted)}
 
 
+def not_run_decision(suite: str, console: Path) -> dict:
+    # 不写 reds/loadonly：没有运行就没有红绿，空清单会被读成绿。
+    return {"install": False,
+            "not_run": f"磁盘余量不足，未运行（{suite} 的 fullpytest_par 退出码 {run_selected.EXIT_LOW_DISK}，"
+                       f"详情见 {console}）",
+            "reasons": [f"{suite}: 磁盘余量不足，全量没有运行"]}
+
+
 def install_graph(graph: Path, store: Path) -> Path:
     store.mkdir(parents=True, exist_ok=True)
     target = store / "graph.json.gz"
@@ -297,6 +306,12 @@ def _l2_full_main(argv: list[str] | None = None) -> int:
             started = time.monotonic()
             rc = run_instrumented_suite(tree, output, label, suite, args.durations)
             progress(f"{suite} rc={rc} {time.monotonic() - started:.0f}s")
+            if rc == run_selected.EXIT_LOW_DISK:
+                # 另一套会被同一块盘拒掉，不再跑。
+                decision = not_run_decision(suite, output / f"{label}.console.log")
+                firefly_json_io.write_json_atomic(output / "decision.json", decision, indent=1)
+                progress(f"not_run: {decision['not_run']}；不记红、不记绿、不装图")
+                return run_selected.EXIT_LOW_DISK
         reports = dict(zip(SUITES, (suite_report(output, label) for label in labels)))
         candidates = sorted({nodeid for report in reports.values() if report for nodeid in report["loadonly"]})
         alone = rerun_alone(tree, output, candidates)

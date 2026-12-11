@@ -7,7 +7,8 @@
 
 依赖图默认在 `git rev-parse --git-common-dir`/tia/graph.json.gz（裁定 3），.pyc 缓存在同目录的 pycache（裁定 5）。
 --head 可以是提交，也可以是 `git write-tree` 得到的暂存区树（提交前用）。--tree 是 head 检出所在的工作树。
-退出码：0 通过；1 有失败；3 本工具不选测，调用方退回旧门禁：pre-commit 跑 fast 档，合入前跑两套全量。
+退出码：0 通过；1 有失败；3 本工具不选测，调用方退回旧门禁：pre-commit 跑 fast 档，合入前跑两套全量；
+75 磁盘余量不足，分片全量没有运行（#746），腾出空间后重跑。
 退出码 3 的情形：缺图、图读不出、图过期（裁定 2）、构图环境不符、命中回退规则、风险等级 release、
 L0 规划超过预算（先做完逐文件检查，有坏文件则直接返回 1）。
 L0 返回 3 之前先跑命中的整仓扫描守卫（risk_rules.json 的 repo_scan，fast 档不含它们），红了返回 1。
@@ -15,7 +16,8 @@ pytest 走 fullpytest_par 的 worker：同一套网络守卫、子进程守卫�
 --workers 默认 L0 为 2，L1 为全量分片数（8）。
 L1 默认装探针跑（开销约 2%），输出目录里的 tia/ 和 tia-run.json 合入后交给 merge_graph.py 并图。
 L1 选中的串行估计超过全量一半时，改跑 `l2_full.py <tree> --output-dir <out>/full --no-install`（两套插桩全量），
-合入后用 `merge_graph.py --commit <合入提交> --from <out>/full` 换上整图；它的退出码 2（前置条件不满足）按 3 交回。
+合入后用 `merge_graph.py --commit <合入提交> --from <out>/full` 换上整图；它的退出码 2（前置条件不满足）按 3 交回，
+75 原样交回。
 """
 from __future__ import annotations
 
@@ -47,6 +49,9 @@ import plan as planner  # noqa: E402
 import select_tests as st  # noqa: E402
 
 EXIT_FULL = 3
+# #746：fullpytest_par 磁盘余量不足时拒绝启动的退出码（sysexits EX_TEMPFAIL），不写 .done。
+# 这是「没有运行」：不算红、不算绿；也不能按 3 交回，两套全量会被同一块盘拒掉。
+EXIT_LOW_DISK = 75
 # 提交时等规划的上限（#694 裁定 2）。规划中位数不到 1 s，但满载机器上大改动测到过 80 s；
 # 超过就只做逐文件检查再交给 fast 档，提交最多比今天的 fast 门禁慢 5 s，不会升到全量。
 PLAN_BUDGET_SECONDS = 5.0
@@ -450,6 +455,10 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
         out = (args.out or Path(tempfile.mkdtemp(prefix="tia-run-"))).resolve()
         summary["run"] = run_sharded_full(tree, out)
         rc = summary["run"]["rc"]
+        if rc == EXIT_LOW_DISK:
+            summary["not_run"] = f"磁盘余量不足，分片全量没有运行（见 {summary['run']['log']}）：腾出空间后重跑"
+            print(json.dumps({**summary, "exit": EXIT_LOW_DISK}, ensure_ascii=False))
+            return EXIT_LOW_DISK
         if rc not in (0, 1):
             summary["full"] = [f"分片全量没跑起来（l2_full 退出码 {rc}，见 {summary['run']['log']}）：交回两套全量"]
             print(json.dumps({**summary, "exit": EXIT_FULL}, ensure_ascii=False))
