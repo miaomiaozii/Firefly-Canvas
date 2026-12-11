@@ -28,6 +28,26 @@ class CreativeHistoryExperienceTests(unittest.TestCase):
         self.assertEqual(heights[-1].strip(), "var(--history-rail-expanded)")
         self.assertRegex(CANVAS_CSS, r"\.log-thumb-square\s*\{[^}]*height:168px")
 
+    def test_history_drawer_fades_without_transforming_its_hit_targets(self):
+        css = re.sub(r"/\*.*?\*/", "", CANVAS_CSS, flags=re.S)
+        rules = [
+            (selector.strip(), body)
+            for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+            for selector in selectors.split(",")
+            if re.search(r"\.log-panel(?:[.:#][\w-]+)*\s*$", selector)
+        ]
+        self.assertTrue(rules, "the history panel must have CSS rules")
+        movement = re.compile(
+            r"(?:^|;)\s*(?:-webkit-)?(?:transform\s*:|"
+            r"transition(?:-property)?\s*:[^;]*(?<![\w-])(?:-webkit-)?transform(?![\w-]))",
+            re.I,
+        )
+        self.assertEqual(
+            [(selector, match.group().strip("; ")) for selector, body in rules for match in movement.finditer(body)],
+            [],
+            "#736: moving the interactive history panel can send a Trash click to the list",
+        )
+
     def test_history_card_has_one_image_overlay_action(self):
         self.assertIn('class="log-media-download-original"', SCRIPT)
         self.assertNotIn('class="log-media-delete-original"', SCRIPT)
