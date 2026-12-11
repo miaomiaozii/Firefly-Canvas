@@ -398,6 +398,13 @@ SCOPED_EXCEPTIONS = {
     ("app/backend_source.py", LOGS_PATTERN): {
         '_SKIP_DIRS = {"__pycache__", "node_modules", "data", "assets", "output", "logs", "tmp", "runtime", "projects", "venv", "browser-profiles"}',
     },
+    # #746: git's reflog file in a worktree admin dir (logs/HEAD), not a history field.
+    ("tools/qa_reclaim.py", LOGS_PATTERN): {
+        "for name in ('HEAD', 'index', 'logs/HEAD'):",
+    },
+    ("tests/test_qa_reclaim_746.py", LOGS_PATTERN): {
+        "for path in (*tree.iterdir(), tree, admin / 'HEAD', admin / 'index', admin / 'logs' / 'HEAD'):",
+    },
 }
 
 # #373 (ae997cb, ADR 0004 revision): remove only the exact option inside the
@@ -577,6 +584,7 @@ class TerminologyGuardTests(unittest.TestCase):
             ("tests/test_project_document_reads_553.py", LOGS_PATTERN, "canvas['logs'] = inline", 'history = data["logs"]'),
             ("tests/test_project_fal_recovery_543.py", LOGS_PATTERN, "h.status_responses.append({'status': 'ERRORED', 'logs': ['provider rejected the image']})", 'history = data["logs"]'),
             ("app/backend_source.py", LOGS_PATTERN, '_SKIP_DIRS = {"__pycache__", "node_modules", "data", "assets", "output", "logs", "tmp", "runtime", "projects", "venv", "browser-profiles"}', 'history = data["logs"]'),
+            ("tools/qa_reclaim.py", LOGS_PATTERN, "for name in ('HEAD', 'index', 'logs/HEAD'):", 'history = data["logs"]'),
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
             test_file = Path(tmpdir) / "source.txt"
