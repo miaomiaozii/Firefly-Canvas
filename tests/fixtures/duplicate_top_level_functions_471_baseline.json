@@ -1946,7 +1946,7 @@
         {
           "module": "tests/stubs/fake_pi.py",
           "ordinal": 1,
-          "ast_sha256": "c17fa26983c49ce5f716271c2ee8a2f5f6d3d1cc946b47544f060abd91117304"
+          "ast_sha256": "ec1a7c1189d34649a6114912568a1d8b09f23df28fb819aa5c2ba3f131213ca7"
         },
         {
           "module": "tests/tabbit_e2e_evidence.py",
