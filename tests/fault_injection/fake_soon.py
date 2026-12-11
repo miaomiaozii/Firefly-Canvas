@@ -317,7 +317,7 @@ async def _read_body(reader, headers):
     return await reader.readexactly(length) if length else b''
 
 
-def _encode(payload, content_type):
+def _fake_soon_encode(payload, content_type):
     if isinstance(payload, bytes):
         return payload, content_type
     return json.dumps(payload).encode('utf-8'), content_type or 'application/json'
@@ -330,13 +330,13 @@ def _head(code, body, content_type):
 
 
 async def _respond(writer, code, payload, *, content_type=None):
-    body, content_type = _encode(payload, content_type)
+    body, content_type = _fake_soon_encode(payload, content_type)
     writer.write(_head(code, body, content_type) + body)
     await writer.drain()
 
 
 async def _trickle_then_close(writer, code, payload):
-    body, content_type = _encode(payload, None)
+    body, content_type = _fake_soon_encode(payload, None)
     writer.write(_head(code, body, content_type))
     for offset in range(0, min(len(body) - 1, 24), 8):
         writer.write(body[offset:offset + 8])

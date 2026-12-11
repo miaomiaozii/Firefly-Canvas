@@ -253,7 +253,7 @@ class TaskRun:
         self.status, self.payload, self.elapsed, self.history, self.jobs = None, {}, None, {}, []
 
 
-def _submit(h, n):
+def _matrix_submit(h, n):
     body = {'prompt': _PROMPT, 'routing_mode': 'manual', 'provider_id': _PROVIDER, 'model': h.model, 'size': '1024x1024',
             'reference_asset_ids': h.refs, 'result_node_id': 'result', 'base_revision': h.store.canvas(h.pid)['revision'],
             'n': n, **h.extra}
@@ -268,7 +268,7 @@ def _submit(h, n):
     return TaskRun(response.json()['task_id'], n, started)
 
 
-def _wait(h, run):
+def _matrix_wait(h, run):
     # Observe one second past the grace so a ② failure reports how late the task ended, not just "running".
     deadline = run.started + TASK_TIMEOUT + GRACE + 1.0
     while True:
@@ -310,12 +310,12 @@ def _node_images(h):
 def _run_browser(h, spec):
     n = spec.get('n', 1)
     if not spec.get('interleave'):
-        return [_wait(h, _submit(h, n))]
-    first = _submit(h, n)
+        return [_matrix_wait(h, _matrix_submit(h, n))]
+    first = _matrix_submit(h, n)
     # Task A has both POSTs in flight and one archived sibling on the node before task B starts.
     _until(lambda: len(h.server.snapshot()['attempts']) >= 2 and _node_images(h), TASK_TIMEOUT)
-    second = _wait(h, _submit(h, 1))
-    return [_wait(h, first), second]
+    second = _matrix_wait(h, _matrix_submit(h, 1))
+    return [_matrix_wait(h, first), second]
 
 
 def _run_agent_batch(h):
@@ -326,7 +326,7 @@ def _run_agent_batch(h):
     return [run]
 
 
-def _run_adapter(h):
+def _matrix_run_adapter(h):
     run = TaskRun(f'agent_img_{uuid.uuid4().hex}', 1, time.monotonic())
     request = {'project_id': h.pid, 'task_id': run.task_id, 'prompt': _PROMPT, 'count': 1,
                'params': {'provider_id': _PROVIDER, 'model': h.model, 'size': '1024x1024',
@@ -437,7 +437,7 @@ def test_730_fault_cell(matrix_730, fault, channel, entry, known):
     if spec.get('archive_fail'):
         _fail_generated_archives(h)
     runs = {'browser': lambda: _run_browser(h, spec), 'A1': lambda: _run_agent_batch(h),
-            'A2': lambda: _run_adapter(h)}[entry]()
+            'A2': lambda: _matrix_run_adapter(h)}[entry]()
     _drain(h)
     h.server.settle_held()
     violations = _evaluate(h, runs, channel)
