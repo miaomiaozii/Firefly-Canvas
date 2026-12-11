@@ -29,8 +29,14 @@ def help_timeout_shrunk_739(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows CLI batch wrapper')
-@pytest.mark.parametrize('failure', ['timeout', 'cancel', 'error'])
-@pytest.mark.parametrize('route', sorted(HELP_ROUTES))
+# All three failures end in run_cli_status_command; the routes only need to prove they are wired to it,
+# so each failure runs on one route and the timeout (the reported symptom) runs on both.
+@pytest.mark.parametrize(('route', 'failure'), [
+    ('codex', 'timeout'),
+    ('gemini', 'timeout'),
+    ('codex', 'cancel'),
+    ('gemini', 'error'),
+])
 def test_help_route_reaps_owned_cmd_tree_739(monkeypatch, tmp_path, route, failure):
     path, executable = HELP_ROUTES[route]
     monkeypatch.setattr(main, executable, lambda: str(STUB))
