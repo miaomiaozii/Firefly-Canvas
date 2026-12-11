@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {evaluate, loadModules} from './harness.mjs';
+import {createCanvasContext, evaluate, loadModules} from './harness.mjs';
 import {Element} from './history-dom-493.mjs';
 import {editor} from './smart-human-handlers-harness-392.mjs';
+
+test('#727 a partially completed image history row proves existing submission results', () => {
+    const {ctx} = createCanvasContext();
+    loadModules(ctx, ['canvas-core.js']);
+    const log = {
+        type: 'online-image', status: 'partial_failed', task_id: 'project_img_727',
+        result_node_id: 'result-727', idempotency_key: 'request-727',
+        outputs: [{output_id: 'paid-727'}],
+    };
+    assert.equal(ctx.smartGenerationReceiptKey(log), 'key:["result-727","request-727"]');
+    assert.equal(ctx.smartGenerationReceiptKey({...log, status: 'running'}), '');
+    assert.equal(ctx.smartGenerationReceiptKey({...log, task_id: ''}), '');
+});
 
 function renderStatus(status, outputCount) {
     const {ctx} = editor([]);

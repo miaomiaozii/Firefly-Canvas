@@ -495,6 +495,25 @@ for (const [status, labels] of [
     }
 }
 
+test('#727 failed task filter includes partially completed tasks without changing their status', async () => {
+    const tasks = ['failed', 'partial_failed', 'succeeded', 'timeout'].map(status => ({
+        task_id: status, status, kind: 'image', project_id: 'p1',
+    }));
+    const page = await setup({
+        fetchFixture(url) {
+            if (!url.startsWith('/api/global-tasks?')) return;
+            const wanted = new URL(url, 'http://localhost').searchParams.get('status')?.split(',');
+            return response({tasks: wanted ? tasks.filter(task => wanted.includes(task.status)) : tasks});
+        },
+    });
+    page.update(page.el('consoleStatusFilter'), 'failed', 'change');
+    await turn();
+    assert.ok(consoleRow(page, 'failed'));
+    assert.equal(consoleRow(page, 'partial_failed')?.querySelector('.task-console-status').textContent, 'Partially complete');
+    assert.equal(consoleRow(page, 'succeeded'), null);
+    assert.equal(consoleRow(page, 'timeout'), null);
+});
+
 for (const { language, fal, media, falChannel, mediaChannel } of [
     { language: 'zh', fal: 'MiniMax-H3-Image（fal 渠道）', media: 'MiniMax-h3-image（media 渠道）', falChannel: 'fal 渠道', mediaChannel: 'media 渠道' },
     { language: 'en', fal: 'MiniMax-H3-Image (fal channel)', media: 'MiniMax-h3-image (media channel)', falChannel: 'fal channel', mediaChannel: 'media channel' },

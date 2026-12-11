@@ -211,7 +211,7 @@ function smartGenerationSubmissions(node){
 }
 
 function smartGenerationReceiptKey(log){
-    if(log?.type !== 'online-image' || !['succeeded', 'failed', 'timeout', 'cancelled', 'original_deleted'].includes(log.status)
+    if(log?.type !== 'online-image' || !['succeeded', 'partial_failed', 'failed', 'timeout', 'cancelled', 'original_deleted'].includes(log.status)
         || !(log.task_id || log.taskId)) return '';
     const nodeId = log.result_node_id;
     const key = log.idempotency_key || log.idempotencyKey || log.request?.idempotency_key || log.request?.idempotencyKey;

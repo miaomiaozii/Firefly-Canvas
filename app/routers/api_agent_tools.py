@@ -2171,19 +2171,16 @@ async def wait_for_task_core(project_id: str, task_id: str, timeout: int = 120) 
             status = await get_task_status(project_id, task_id)
         except HTTPException as e:
             if e.status_code == 404:
-                # Task not found yet, keep waiting
                 await asyncio.sleep(0.5)
                 continue
             raise
 
         last_status = status
-        if status["status"] in ("succeeded", "failed", "timeout", "cancelled", "download_failed"):
+        if status["status"] in ("succeeded", "partial_failed", "failed", "timeout", "cancelled", "download_failed"):
             return status
 
-        # Poll with backoff
         await asyncio.sleep(min(1.0, (deadline - time.time()) / 2))
 
-    # Timeout reached
     return {
         "task_id": task_id,
         "status": "timeout",

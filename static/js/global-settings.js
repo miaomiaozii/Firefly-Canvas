@@ -1397,7 +1397,7 @@
     const project = consoleProjectFilter.value;
     try {
       const query = new URLSearchParams({limit: '200'});
-      if(status) query.set('status', status);
+      if(status) query.set('status', status === 'failed' ? 'failed,partial_failed' : status);
       if(project) query.set('project_id', project);
       const data = await requestJson(`/api/global-tasks?${query.toString()}`);
       if(lockSettings || status !== consoleStatusFilter.value || project !== consoleProjectFilter.value) return;

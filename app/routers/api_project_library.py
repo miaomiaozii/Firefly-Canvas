@@ -2376,7 +2376,9 @@ def reserve_project_image_task(project_id: str, task_id: str, payload: ProjectIm
         with CANVAS_TASK_LOCK:
             expiry = time.time() - 24 * 60 * 60
             for expired_id, expired_task in list(CANVAS_TASKS.items()):
-                if expired_task.get('type') == 'project-online-image' and expired_task.get('status') in {'succeeded', 'failed', 'cancelled'} and (float(expired_task.get('updated_at') or 0) < expiry):
+                if (expired_task.get('type') == 'project-online-image'
+                        and expired_task.get('status') in {'succeeded', 'partial_failed', 'failed', 'timeout', 'cancelled'}
+                        and float(expired_task.get('updated_at') or 0) < expiry):
                     CANVAS_TASKS.pop(expired_id, None)
                     PROJECT_IMAGE_GENERATION_FUTURES.pop(expired_id, None)
             if idempotency_key:
@@ -2399,8 +2401,7 @@ def reserve_project_image_task(project_id: str, task_id: str, payload: ProjectIm
             if len(project_active) >= PROJECT_IMAGE_GENERATION_MAX_PER_PROJECT:
                 raise HTTPException(status_code=429, detail='当前项目同时最多运行 8 个在线生图任务')
             CANVAS_TASKS[task_id] = {'id': task_id, 'type': 'project-online-image', 'project_id': project_id, 'result_node_id': payload.result_node_id, 'status': 'registering', 'created_at': time.time(), 'updated_at': time.time(), 'result': None, 'error': '', 'provider_id': route.provider_id, 'model': route.model, 'route': route.to_dict(), 'request_payload': payload.model_dump(), 'idempotency_key': idempotency_key}
-    # 初始就把每张候选的「排队」阶段写入进度，前端首屏即可让每个占位格显示
-    # 各自的阶段标签（此前只有编号，用户看不出逐格进度）。
+    # 首屏需要每个占位格的阶段标签，不能等到候选开始运行再写入。
     update_project_image_task_progress(task_id, 'queued', candidate_phases=['queued'] * int(payload.n))
     return None
 

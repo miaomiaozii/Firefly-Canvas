@@ -79,7 +79,7 @@ GLOBAL_KNOWN = {'⑤': '#734'}
 KNOWN = {
     # Native has no client task id and no receipt before the POST, and calls a lost 5xx/524/cut "可按相同参数重试"
     # (#720); a silent upstream is only cut by the task deadline (#726); archive loss has nothing to reconcile
-    # against (#728); the interleaved sibling is also dropped from the node (#727).
+    # against (#728).
     'd04-503-billed-C1': {'①': '#720', '④': '#720'},
     'd05-524-billed-C1': {'①': '#720', '④': '#720'},
     'd06-502-C1': {'①': '#720', '④': '#720'},
@@ -87,7 +87,7 @@ KNOWN = {
     'd08-trickle-cut-C1': {'①': '#720', '④': '#720'},
     'd12-archive-fail-C1': {'①': '#720 #728'},
     'd13-1-of-4-timeout-C1': {'①': '#720 #726'},
-    'd14-same-node-interleave-C1': {'①': '#720 #727'},
+    'd14-same-node-interleave-C1': {'①': '#720'},
     # Edits / generations write the receipt only after the POST returns, so a charged job behind a lost
     # response has no id to retrieve (#729); generations then also offers "可按相同参数重试".
     'd04-503-billed-C3': {'①': '#729'},
@@ -357,7 +357,7 @@ def _durable_bytes(root):
     return b'\n'.join(chunks)
 
 
-def _evaluate(h, runs, channel):
+def _evaluate(h, runs, channel, *, interleave=False):
     snapshot = h.server.snapshot()
     attempts = snapshot['attempts']
     # Harness guard: a cell that silently routed elsewhere would test the wrong channel.
@@ -373,6 +373,12 @@ def _evaluate(h, runs, channel):
         for run in runs:
             records = [record for record in canvas['history'] if record.get('task_id') == run.task_id]
             run.history = records[-1] if records else {}
+    if interleave and channel == 'C1':
+        # The held native job can still be missing (#720); it must not excuse losing either delivered sibling.
+        answered = [snapshot['jobs'][attempt.job] for attempt in attempts if attempt.kind == 'post' and attempt.behavior == 'ok']
+        assert len(answered) == 2 and all(job.sha256 in delivered for job in answered), (
+            'interleaved siblings already returned by the provider must remain on the node (#727)'
+        )
     for run in runs:
         delivered |= {hashlib.sha256(data).hexdigest() for data in getattr(run, 'returned', ())}
     durable = _durable_bytes(h.store.root)
@@ -440,7 +446,7 @@ def test_730_fault_cell(matrix_730, fault, channel, entry, known):
             'A2': lambda: _matrix_run_adapter(h)}[entry]()
     _drain(h)
     h.server.settle_held()
-    violations = _evaluate(h, runs, channel)
+    violations = _evaluate(h, runs, channel, interleave=spec.get('interleave', False))
     unexpected = {key: value for key, value in violations.items() if key not in known}
     closed = sorted(set(known) - set(violations))
     outcome = [(run.status, str(run.payload.get('error') or run.history.get('error') or '')[:160]) for run in runs]

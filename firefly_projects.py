@@ -3619,7 +3619,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if task_id:
                 if str(record.get("task_id") or record.get("taskId")) != task_id:
                     continue
-            elif record.get("status") not in ("succeeded", "failed", "timeout", "cancelled", "original_deleted"):
+            elif record.get("status") not in (
+                "succeeded", "partial_failed", "failed", "timeout", "cancelled", "original_deleted",
+            ):
                 continue
             keys.add(key)
         keys.discard("")
