@@ -98,7 +98,8 @@
              "tests/test_video_submit_544.py", "tests/test_video_submit_reasons_629.py",
              "tests/test_video_unsent_return2_544.py", "tests/test_project_video_admission_544.py",
              "tests/test_agent_enum_image_ratio_686.py", "tests/test_agent_image_spec_*.py",
-             "tests/test_agent_generation_settings_396.py"],
+             "tests/test_agent_generation_settings_396.py", "tests/fault_injection/test_*.py"],
+   "fault_injection_why": "#730 故障矩阵是生图改动的 L1 门禁：改到生图、归档或下载代码时整个文件都跑（约 53 s，中档）。persistence 套件同样列入",
    "smoke_checklist": true
   },
   "persistence": {
@@ -107,7 +108,7 @@
              "tests/test_*restart*.py", "tests/test_*migration*.py", "tests/test_project_store_path_identity.py",
              "tests/test_global_settings.py", "tests/test_global_json*.py", "tests/test_*shutdown*.py",
              "tests/test_storage_*.py", "tests/test_project_version_*.py", "tests/test_*save*.py",
-             "tests/test_test_storage_isolation_539.py"]
+             "tests/test_test_storage_isolation_539.py", "tests/fault_injection/test_*.py"]
   },
   "chat-dock": {
    "why": "纯 vm 的 4 个脚本合计几秒，进 L0；Playwright 的 4 个要起浏览器，留给 L1。L1 同时跑 L0 的那一组。",

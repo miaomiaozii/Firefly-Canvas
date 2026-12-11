@@ -412,6 +412,42 @@ class ChatDockSuiteTests(unittest.TestCase):
         self.assertTrue(ran["ok"])
 
 
+class FaultMatrixSuiteTests(unittest.TestCase):
+    """#730 故障矩阵是生图改动的 L1 门禁：改到生图、归档或下载代码时整个文件都要跑。依赖图里没有它时也要靠套件选中。"""
+
+    MATRIX = "tests/fault_injection/test_soon_fault_matrix_730.py"
+    LISTING = "\n".join([MATRIX, "tests/fault_injection/helpers_730.py", "tests/test_storage_paths.py"]) + "\n"
+
+    def ls_tree(self, *args, **kwargs):
+        if args and args[0] == "ls-tree":
+            return self.LISTING
+        return self.real_git(*args, **kwargs)
+
+    def setUp(self):
+        self.real_git = RS.st.tia_git
+
+    def test_billing_and_persistence_suites_run_the_whole_matrix(self):
+        rules = RS.planner.load_rules()
+        for name in ("billing", "persistence"):
+            with self.subTest(suite=name), mock.patch.object(RS.st, "tia_git", side_effect=self.ls_tree):
+                tests = RS.planner.resolve_suite(name, rules, "HEAD", [])["tests"]
+                self.assertIn(self.MATRIX, tests)
+                self.assertNotIn("tests/fault_injection/helpers_730.py", tests)
+
+    def test_generation_and_download_changes_put_the_matrix_in_l1(self):
+        selected = {"full": [], "alarms": [], "notes": [], "nodeids": [], "new_test_files": [], "node_mjs": [],
+                    "selected": 0, "reasons": {}}
+        graph = mock.Mock(tests={}, commit="0" * 40, readers_of=mock.Mock(return_value=[]))
+        for path in ("app/services/generation.py", "app/services/result_downloads.py", "app/services/storage.py"):
+            with self.subTest(path=path), \
+                    mock.patch.object(RS.st, "tia_git", side_effect=self.ls_tree), \
+                    mock.patch.object(RS.st, "select_for_diff", return_value=selected), \
+                    mock.patch.object(RS.st, "changed_files", return_value=[("M", path, path)]), \
+                    mock.patch.object(RS.planner, "comment_only", return_value=False):
+                result = RS.planner.plan(graph, "HEAD", "HEAD", durations={})
+                self.assertIn(self.MATRIX, result["L1"]["tests"])
+
+
 class UnknownCostTierTests(unittest.TestCase):
     """没有耗时数据的文件不能当快档：旅程文件曾按 2.5 s 排，实际约 370 s。"""
 
