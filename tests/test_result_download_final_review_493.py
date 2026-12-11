@@ -169,7 +169,8 @@ def test_resuming_task_does_not_duplicate_successful_sibling_occurrence(fixture)
         f.store.complete_image_generation(f.project, 'result', [saved], sibling,
                                          task_id='sibling-A', require_pending=True)
         before = copy.deepcopy(f.store.canvas(f.project))
-        assert before['nodes'][0]['_generationBatchApplied'] is True
+        assert [o['output_id'] for o in before['nodes'][0]['images']] == [saved['output_id']]
+        assert [task['taskId'] for task in before['nodes'][0]['pendingTasks']] == [f.history['task_id']]
         expected_b = f.queue.load(f.history['id'])['items'][0]['output_id']
         async with client() as c:
             response = await c.post(f'/api/project-library/{f.project}/image-result-downloads/{f.history["id"]}/redownload')
