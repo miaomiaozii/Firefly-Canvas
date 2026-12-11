@@ -35,6 +35,7 @@ SCENARIO_TIMEOUTS = {script: {
 RUN_TIMEOUT_SECONDS = 540
 PORTS = range(3100, 3200)
 PREAMBLE = ROOT / "tools/e2e/scenario_preamble.js"
+QUIET_EXIT = ROOT / "tests/tabbit_quiet_exit.js"
 
 
 def launcher() -> Path:
@@ -214,6 +215,11 @@ def run_scene(cli: Path, base: str, title: str, scene: Path, timeout: int, agent
         result = "fail", f"{type(exc).__name__}: {exc}"
     finally:
         # Every task starts a new owned fixture tab. Never acquire or close the user's tabs.
+        try:
+            # A dirty canvas would otherwise raise Chrome's native leave dialog and steal the user's focus.
+            tabbit_call(cli, ["nodejs", "--task", task, "--timeout-ms", "60000"], evidence / f"{name}-quiet", 72, QUIET_EXIT)
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError):
+            pass  # Best effort: finish below still has to run, and the -quiet logs keep the failure.
         try:
             cleanup = tabbit_call(cli, ["finish", "--task", task, "--discard"], evidence / f"{name}-finish", 12)
             if not cleanup.get("finished") or cleanup.get("forcedCleanup"):
