@@ -284,8 +284,12 @@ function fixture(mode) {
         ctx.onmousemove(pointer);
         ctx.onmouseup(pointer);
     }
+    function rename(id, title) {
+        live(id).title = title;
+        ctx.markContentDirty();
+    }
     return {ctx, load, archiveFromPeer, clickHistoryRetry, fireTimer, assertSaved, live, posts, confirmations,
-        authority, settleR, releaseReads, drag, patches, deliveredRevisions, list, harness,
+        authority, settleR, releaseReads, drag, rename, patches, deliveredRevisions, list, harness,
         skipDiskWrites:() => { writesReachDisk = false; },
         deferNextRead:() => { deferRead = true; },
         restartFrom:(snapshot=diskSnapshot) => { server = structuredClone(snapshot); writesReachDisk = true; },
@@ -347,7 +351,7 @@ test('#738 after a restart below an unpersisted ACK, autosave resends both local
     await f.load();
     f.releaseReads();
     f.skipDiskWrites();
-    f.drag('N', ...movedPosition);
+    f.rename('N', 'Title accepted but not saved');
     assert.equal(await f.ctx.saveCanvas(), false, 'the first PATCH accepted the edit but did not save it to disk');
     assert.equal(f.patches[0].status, 200);
     assert.equal(f.persisted().revision, oldRevision);
@@ -361,12 +365,53 @@ test('#738 after a restart below an unpersisted ACK, autosave resends both local
     assert.equal(f.patches.length, 2, 'restarted server must receive the pending edits instead of getting stuck refreshing');
     const replay = f.patches[1].body;
     assert.equal(replay.base_revision, oldRevision);
-    assert.deepEqual(replay.mutations.filter(m => m.op === 'upsert_node').map(m => [m.node.id, ...position(m.node)]), [
-        ['N', ...movedPosition], ['R', 744, 458],
-    ]);
+    assert.deepEqual(replay.mutations.filter(m => m.op === 'upsert_node').map(m => m.node.id), ['N', 'R']);
     assert.equal(await f.ctx.flushProjectCanvasBeforeGeneration(), true);
-    assert.deepEqual(position(nodeIn(f.persisted(), 'N')), movedPosition);
+    assert.equal(nodeIn(f.persisted(), 'N').title, 'Title accepted but not saved');
     assert.deepEqual(position(nodeIn(f.persisted(), 'R')), [744, 458]);
+});
+
+test('#738 two unpersisted ACKs survive a rollback after both authority reads', async () => {
+    const f = fixture('autosave');
+    await f.load();
+    f.releaseReads();
+    f.skipDiskWrites();
+    f.rename('R', 'First edit accepted but not saved');
+    assert.equal(await f.ctx.saveCanvas(), false);
+    f.fireTimer(200);
+    await tick();
+    assert.equal(f.authority().server.revision, oldRevision + 1);
+
+    f.drag('N', ...movedPosition);
+    assert.equal(await f.ctx.saveCanvas(), false);
+    f.fireTimer(200);
+    await tick();
+    assert.equal(f.authority().server.revision, oldRevision + 2);
+    assert.equal(f.persisted().revision, oldRevision);
+    assert.deepEqual(f.patches.map(p => p.status), [200, 200]);
+
+    f.harness.element('smartHistoryModal').classList.add('open');
+    f.harness.flushRafs();
+    f.ctx.renderSmartHistoryWindow(true);
+    const beforeRollback = f.list.querySelector('.log-empty');
+    assert.ok(beforeRollback);
+    f.restartFrom();
+    f.drag('R', 744, 458);
+    await f.ctx.saveCanvas();
+    const canGenerate = await f.ctx.flushProjectCanvasBeforeGeneration();
+    const saved = f.persisted();
+    assert.deepEqual({position:position(nodeIn(saved, 'N')), title:nodeIn(saved, 'R').title,
+        laterPosition:position(nodeIn(saved, 'R'))}, {
+        position:movedPosition, title:'First edit accepted but not saved', laterPosition:[744, 458],
+    });
+    assert.deepEqual(f.patches.map(p => [p.body.base_revision, p.status]), [
+        [oldRevision, 200], [oldRevision + 1, 200], [oldRevision + 2, 409], [oldRevision, 200],
+    ]);
+    assert.equal(canGenerate, true);
+    assert.deepEqual(position(f.live('N')), position(nodeIn(saved, 'N')));
+    assert.equal(f.live('R').title, nodeIn(saved, 'R').title);
+    f.harness.flushRafs();
+    assert.notEqual(f.list.querySelector('.log-empty'), beforeRollback, 'rollback refreshes the open History rail');
 });
 
 test('#738 rollback drops abandoned task projections and rejects an old in-flight full snapshot', async () => {

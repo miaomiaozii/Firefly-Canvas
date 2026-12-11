@@ -28,6 +28,20 @@ function expectThreeWay(field, before, local, remote, expected) {
     assert.deepEqual({ base:fixture.base, local:fixture.local, remote:fixture.remote }, original);
 }
 
+test('#720: a Store pending task receipt survives rebasing a progress-only image update', () => {
+    const task = { taskId:'project_img_r4', kind:'image', count:1 };
+    const node = { id:'recover', type:'image', pendingTasks:[task], images:[] };
+    const baseline = mutations.snapshotFromCanvas({ nodes:[node], connections:[] });
+    const progress = { phase:'retrieving', phase_index:3, phase_count:6 };
+    const local = { ...node, pendingTasks:[{ ...task, progress }] };
+    const receipt = { history_id:'h', slots:{ '0':{ task_id:'ff-x', soon_native:true } } };
+    const remote = { ...node, pendingTasks:[{ ...task, provider_task:receipt }] };
+    const result = mutations.rebaseProjectCanvasMutations({ nodes:[remote], connections:[] }, baseline,
+        [{ op:'upsert_node', node:local }]);
+    assert.deepEqual(result.canvas.nodes[0].pendingTasks, [{ ...task, provider_task:receipt }]);
+    assert.deepEqual(result.mutations, []);
+});
+
 test('#588: distinct failed generation tasks survive rebase; one task combines non-conflicting fields', () => {
     const prior = { taskId:'prior', error:'old', at:1 };
     const left = { taskId:'left', error:'A', at:2 };
