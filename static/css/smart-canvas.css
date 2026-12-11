@@ -1737,8 +1737,8 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .local-edit-card input[type="number"] { cursor:text; }
 .local-edit-card textarea { min-height:40px; padding:6px 8px; resize:vertical; line-height:1.4; }
 .local-edit-card select:focus, .local-edit-card input:focus, .local-edit-card textarea:focus, .local-edit-stage-action:focus { border-color:var(--strong); }
-/* 参数行：4 列单行（比例/尺寸/分辨率/羽化），尺寸列加宽容「1024x1024」 */
-.local-edit-params { display:grid; grid-template-columns:1fr 1.35fr 1fr 1fr; gap:6px; }
+/* #719：固定参数区，预览过高时只滚动内容，不挤压参数或提交按钮。尺寸列留出「1024x1024」。 */
+.local-edit-params { flex:0 0 auto; display:grid; grid-template-columns:1fr 1.35fr 1fr 1fr; gap:6px; }
 .local-edit-params label { display:flex; flex-direction:column; gap:3px; min-width:0; font-size:var(--font-caption); font-weight:650; color:var(--muted); }
 .local-edit-params label.local-edit-check { flex-direction:row; align-items:center; gap:5px; cursor:pointer; }
 .local-edit-card input[type="checkbox"] { flex:0 0 auto; width:14px; height:14px; padding:0; accent-color:var(--strong); }

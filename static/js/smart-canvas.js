@@ -10888,17 +10888,17 @@ function localEditBodyHtml(node){
                 <span class="local-edit-prompt-label">${escapeHtml(tr('smart.promptLabel'))}${promptConnected ? ' · ' + escapeHtml(tr('smart.localEditPromptFromNodes')) : ''}</span>
                 <textarea data-local-edit-role="prompt" ${promptConnected ? 'readonly' : ''} placeholder="${escapeHtml(tr('smart.promptPlaceholderLocal'))}">${escapeHtml(promptValue)}</textarea>
             </div>
-            <div class="local-edit-params">
-                ${node.mode === 'mask' ? `<label>${escapeHtml(tr('smart.localEditBrush'))}<input type="number" min="1" max="1024" step="1" data-local-edit-brush value="${localEditMaskBrushSize(node)}"></label>`
-                    : node.mode === 'modify'
-                    ? `<label>${escapeHtml(tr('smart.fixedRatio'))}<select data-local-edit-ratio><option value="1:1" ${node.aspect_ratio === '1:1' ? 'selected' : ''}>1:1</option><option value="4:3" ${node.aspect_ratio === '4:3' ? 'selected' : ''}>4:3</option><option value="16:9" ${node.aspect_ratio === '16:9' ? 'selected' : ''}>16:9</option><option value="3:4" ${node.aspect_ratio === '3:4' ? 'selected' : ''}>3:4</option></select></label>`
-                    : `<label>${escapeHtml(tr('smart.freeShape'))}<select data-local-edit-shape><option value="freehand" ${node.selectionType === 'freehand' ? 'selected' : ''}>${escapeHtml(tr('smart.freehand'))}</option><option value="polygon" ${node.selectionType === 'polygon' ? 'selected' : ''}>${escapeHtml(tr('smart.polygon'))}</option><option value="curve" ${node.selectionType === 'curve' ? 'selected' : ''}>${escapeHtml(tr('smart.curve'))}</option></select></label>`}
-                ${node.mode === 'mask' ? '' : `<label>${escapeHtml(tr('smart.generationSize'))}<select data-local-edit-size>${['1024x1024','2048x2048','4096x4096'].map(value => `<option value="${value}" ${String(node.generation_size || '1024x1024') === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>`}
-                <label>${escapeHtml(tr('smart.resolution'))}<select data-local-edit-resolution>${['1k','2k','4k'].map(value => `<option value="${value}" ${String(node.generation_resolution || '1k') === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
-                <label>${escapeHtml(tr('smart.feather'))}<input type="number" min="0" max="256" step="1" data-local-edit-feather value="${Number(node.feather_radius || 0)}"></label>
-                ${node.mode === 'mask' ? `<label class="local-edit-check"><input type="checkbox" data-local-edit-preserve-outside${node.maskPreserveOutside !== false ? ' checked' : ''}>${escapeHtml(tr('smart.localEditPreserveOutside'))}</label>` : ''}
-            </div>
             ${resultHtml}
+        </div>
+        <div class="local-edit-params">
+            ${node.mode === 'mask' ? `<label>${escapeHtml(tr('smart.localEditBrush'))}<input type="number" min="1" max="1024" step="1" data-local-edit-brush value="${localEditMaskBrushSize(node)}"></label>`
+                : node.mode === 'modify'
+                ? `<label>${escapeHtml(tr('smart.fixedRatio'))}<select data-local-edit-ratio><option value="1:1" ${node.aspect_ratio === '1:1' ? 'selected' : ''}>1:1</option><option value="4:3" ${node.aspect_ratio === '4:3' ? 'selected' : ''}>4:3</option><option value="16:9" ${node.aspect_ratio === '16:9' ? 'selected' : ''}>16:9</option><option value="3:4" ${node.aspect_ratio === '3:4' ? 'selected' : ''}>3:4</option></select></label>`
+                : `<label>${escapeHtml(tr('smart.freeShape'))}<select data-local-edit-shape><option value="freehand" ${node.selectionType === 'freehand' ? 'selected' : ''}>${escapeHtml(tr('smart.freehand'))}</option><option value="polygon" ${node.selectionType === 'polygon' ? 'selected' : ''}>${escapeHtml(tr('smart.polygon'))}</option><option value="curve" ${node.selectionType === 'curve' ? 'selected' : ''}>${escapeHtml(tr('smart.curve'))}</option></select></label>`}
+            ${node.mode === 'mask' ? '' : `<label>${escapeHtml(tr('smart.generationSize'))}<select data-local-edit-size>${['1024x1024','2048x2048','4096x4096'].map(value => `<option value="${value}" ${String(node.generation_size || '1024x1024') === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>`}
+            <label>${escapeHtml(tr('smart.resolution'))}<select data-local-edit-resolution>${['1k','2k','4k'].map(value => `<option value="${value}" ${String(node.generation_resolution || '1k') === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
+            <label>${escapeHtml(tr('smart.feather'))}<input type="number" min="0" max="256" step="1" data-local-edit-feather value="${Number(node.feather_radius || 0)}"></label>
+            ${node.mode === 'mask' ? `<label class="local-edit-check"><input type="checkbox" data-local-edit-preserve-outside${node.maskPreserveOutside !== false ? ' checked' : ''}>${escapeHtml(tr('smart.localEditPreserveOutside'))}</label>` : ''}
         </div>
         <div class="local-edit-footer">
             <span class="local-edit-status ${['needOriginal', 'maskReference', 'needSelection', 'needPrompt'].includes(selState) ? 'is-blocked' : ''}" data-local-edit-status role="status">${escapeHtml(selStateText)}</span>

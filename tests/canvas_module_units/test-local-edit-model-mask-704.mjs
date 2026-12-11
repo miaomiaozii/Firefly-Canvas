@@ -110,6 +110,20 @@ for(const mode of ['modify', 'mask']){
     });
 }
 
+for(const [mode, fields] of [
+    ['modify', ['ratio', 'size', 'resolution', 'feather']],
+    ['retain', ['shape', 'size', 'resolution', 'feather']],
+    ['mask', ['brush', 'resolution', 'feather', 'preserve-outside']],
+]){
+    test(`#719 ${mode} keeps its parameter controls outside the scrolling preview and result`, () => {
+        const e = editor({mode, images:[{asset_id:'result'}]});
+        const html = e.ctx.localEditBodyHtml(e.node('target'));
+        const parts = html.match(/<div class="local-edit-scroll">[\s\S]*data-local-edit-result><img[^>]*><\/div>\s*<\/div>\s*<div class="local-edit-params">([\s\S]*?)<\/div>\s*<div class="local-edit-footer">/);
+        assert.ok(parts, 'a tall preview or result must not push the parameter controls into the scroll area');
+        assert.deepEqual([...parts[1].matchAll(/data-local-edit-([a-z-]+)/g)].map(match => match[1]), fields);
+    });
+}
+
 test('#704 a mask counts only when strokes were drawn on a known original size', () => {
     const e = editor({mode:'mask', selection:[]});
     const target = e.node('target');
