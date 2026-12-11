@@ -6,7 +6,7 @@
 
 - `git commit` 自动跑 `tools/hooks/pre-commit`：把工作树（含未暂存改动）写成临时 tree，交给 `tools/tia/run_selected.py --layer L0`。
 - 退出码：0 通过；1 有检查或测试红；3 选择器不敢选（缺图、图过期、环境不符、命中回退规则），hook 自动改跑 `python tools/quality_gate.py fast`。
-- 返回 3 之前，L0 先跑这次改动命中的整仓扫描守卫（输出里的 `repo_scan`，如 #471 重名守卫），fast 档不含它们；红了返回 1，不再跑 fast。改 `.py` 的提交通常多出 10–15 秒。L0 目标中位 ≤20 秒，#745 给重名守卫提速后回到 12 秒。
+- 返回 3 之前，L0 先跑这次改动命中的整仓扫描守卫（输出里的 `repo_scan`，如 #471 重名守卫），fast 档不含它们；红了返回 1，不再跑 fast。重名守卫和术语守卫按文件内容哈希缓存（#745），缓存热时两条合计约 3 秒，冷时约 12 秒。L0 目标中位 ≤20 秒，最终 12 秒。
 - 规划超过 5 秒（大的计费或持久化改动）时，L0 只做逐文件检查，然后同样用退出码 3 退回 fast；输出里的 `full` 写着原因。
 - 一次性跳过：`FIREFLY_SKIP_PRECOMMIT=1 git commit ...`，和原来一样。
 - 退回旧的 fast 档（不跑 L0）：这一次 `FIREFLY_PRECOMMIT_GATE=fast git commit ...`；这个克隆 `git config firefly.precommitGate fast`（`--unset` 恢复）；所有人：把 `tools/hooks/pre-commit` 里的 `default_gate=l0` 改成 `fast` 提交合入。L0 误拦或卡住时先用这个。
@@ -77,6 +77,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 
 - 新加的测试 helper、夹具文件、浏览器旅程，在下一次 L2 之前图里没有记录。改到的测试文件会被直接选中，但「被新文件读的旧文件」要等 L2 后才有边。
 - 先列目录再逐个读的守卫（`git ls-files`、`rglob`、`glob`、`os.walk`，如 #471 重名守卫）对新增文件是盲的，靠 `tools/tia/risk_rules.json` 的 `repo_scan` 名单按路径触发（来源：#730 eb525322）。新写这类守卫要加一条：nodeid、触发 glob、实测秒数、why、source；超过 15 秒的只在 L1 跑。
+- 重名守卫、术语守卫的缓存在 `<git-common-dir>/tia/dup-guard-ast-745.json` 和 `terminology-guard-745.json`，不进工作树。损坏、版本不符（Python 版本、守卫文件或 `tests/scan_guard_cache.py` 变了）时整体作废重扫。怀疑缓存时用 `FIREFLY_GUARD_CACHE=off` 跑一遍对照，或直接删这两个文件。
 - 探针看不到原生脚本（`.ps1`、`.bat` 等）读了什么，改它们一律回退全量。
 - L0 的逐文件检查只拦这次带进来的问题。这次把 LF 改成 CRLF 会判红（6ba24d15 对 `tests/tabbit_e2e_evidence.py` 就是这样，fast 档不查换行，没拦住）。base 上已经是 CRLF 的文件再改，不判红。`static/` 以外的 js 过不了 `node --check` 时，会再按异步函数体编译一次，Tabbit 任务脚本（`tests/tabbit_quiet_exit.js`）靠这一步通过；`static/` 下的不放宽。
 - chat-dock 扩展的 `node --test` 脚本不在 pytest 里，图里没有它们。改 `extensions/chat-dock/`、`static/js/chat-dock-client.js`、`static/img/firefly-logo.*` 时由 `risk_rules.json` 的 `chat-dock` 规则强制跑：vm 脚本在 L0，Playwright 脚本在 L1。新增脚本要加进这个套件（`tests/test_tia_selection_694.py` 会核对套件和仓库里的 `*.test.cjs` 一致）。

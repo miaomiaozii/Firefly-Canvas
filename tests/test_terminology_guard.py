@@ -4,15 +4,24 @@ Prevents _Avoid_ terms from CONTEXT.md from reappearing in code/i18n/tests.
 This is the third layer of the #115 root cure: a guard test that fails CI
 when terminology drift is introduced.
 """
+import hashlib
+import json
 import re
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tests.scan_guard_cache import guard_cache_path, guard_cache_version, load_guard_cache, save_guard_cache  # noqa: E402
+
+# #745：逐文件扫描结果按「相对路径 + 内容」哈希缓存；白名单按路径生效，所以路径必须进键。
+TERMINOLOGY_CACHE_NAME = "terminology-guard-745.json"
+GUARD_SELF = Path("tests/test_terminology_guard.py")
 
 
 def load_context_terms():
@@ -435,18 +444,18 @@ def scan_file(file_path, rel_path):
     Returns:
         list: [(rel_path, line_number, term, snippet), ...]
     """
-    violations = []
-
-    # Exclude the guard test itself
-    if rel_path == Path("tests/test_terminology_guard.py"):
-        return violations
-
+    if rel_path == GUARD_SELF:
+        return []
     try:
         content = file_path.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError):
-        # Binary file or read error, skip
-        return violations
+        # 二进制文件不含界面文案，跳过。
+        return []
+    return scan_text(content, rel_path)
 
+
+def scan_text(content, rel_path):
+    violations = []
     path = rel_path.as_posix()
     for i, line in enumerate(content.splitlines(), 1):
         for term in FORBIDDEN_TERMS:
@@ -464,7 +473,58 @@ def scan_file(file_path, rel_path):
     return violations
 
 
-def scan_codebase(root=ROOT):
+def scan_file_cached(file_path, rel_path, cache, used):
+    if cache is None or rel_path == GUARD_SELF:
+        return scan_file(file_path, rel_path)
+    try:
+        content = file_path.read_bytes()
+    except OSError:
+        return []
+    key = hashlib.sha256(rel_path.as_posix().encode("utf-8") + b"\0" + content).hexdigest()
+    used.add(key)
+    hits = cache.get(key)
+    if hits is None:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            hits = []
+        else:
+            # 与 read_text 的通用换行一致，命中与否行号和片段都相同。
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            hits = [[line, term, snippet] for _, line, term, snippet in scan_text(text, rel_path)]
+        cache[key] = hits
+    return [(rel_path, line, term, snippet) for line, term, snippet in hits]
+
+
+def terminology_cache_entries_valid(entries):
+    return all(
+        isinstance(key, str) and len(key) == 64 and isinstance(hits, list) and all(
+            isinstance(hit, list) and len(hit) == 3 and type(hit[0]) is int
+            and isinstance(hit[1], str) and isinstance(hit[2], str)
+            for hit in hits
+        )
+        for key, hits in entries.items()
+    )
+
+
+def scan_repository(root=ROOT):
+    """scan_codebase plus the #745 cache in <git-common-dir>/tia; same result with or without it."""
+    path = guard_cache_path(root, TERMINOLOGY_CACHE_NAME)
+    if path is None:
+        return scan_codebase(root)
+    version = guard_cache_version(Path(__file__))
+    stored = load_guard_cache(path, version, terminology_cache_entries_valid)
+    cache = dict(stored)
+    used = set()
+    violations = scan_codebase(root, cache, used)
+    # 只留本次扫到的文件，缓存大小跟着仓库走，不随提交累积。
+    kept = {key: cache[key] for key in used}
+    if kept != stored:
+        save_guard_cache(path, version, kept)
+    return violations
+
+
+def scan_codebase(root=ROOT, cache=None, used=None):
     """Scan the codebase for forbidden terms and patterns.
 
     Returns:
@@ -510,13 +570,13 @@ def scan_codebase(root=ROOT):
             rel_path = file_path.relative_to(root)
             if should_exclude(rel_path):
                 continue
-            violations.extend(scan_file(file_path, rel_path))
+            violations.extend(scan_file_cached(file_path, rel_path, cache, used))
 
     # Scan root .py files
     for py_file in root_py_files:
         file_path = root / py_file
         if file_path.exists():
-            violations.extend(scan_file(file_path, Path(py_file)))
+            violations.extend(scan_file_cached(file_path, Path(py_file), cache, used))
 
     return violations
 
@@ -535,7 +595,7 @@ class TerminologyGuardTests(unittest.TestCase):
 
     def test_no_forbidden_terms_in_code(self):
         """Scan codebase and verify no forbidden terms appear."""
-        violations = scan_codebase()
+        violations = scan_repository()
         if violations:
             lines = []
             for rel_path, line_num, term, snippet in violations:
@@ -624,6 +684,85 @@ class TerminologyGuardTests(unittest.TestCase):
             self.assertEqual([(rel, line, term) for rel, line, term, _ in violations], [
                 (path, 1, "生成日志"), (path, 2, "生成日志"),
             ])
+
+
+class TerminologyCacheTests(unittest.TestCase):
+    """#745: the per-file cache may only save time, never change or hide a hit."""
+
+    SOURCES = {
+        "app/services/misc.py": "x = '资产库'\n",
+        "app/other.py": "x = '资产库'\n",
+        "static/js/crlf.js": "a\r\n// 普通画布\r\nb\r\n",
+        "tools/clean.py": "x = 1\n",
+        "tests/binary.bin": b"\xff\xfe\x00",
+    }
+
+    def setUp(self):
+        storage = tempfile.TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        self.root = Path(storage.name) / "repo"
+        for rel, content in self.SOURCES.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            data = content if isinstance(content, bytes) else content.encode("utf-8")
+            (self.root / rel).write_bytes(data)
+        self.cache_path = Path(storage.name) / "common" / "tia" / TERMINOLOGY_CACHE_NAME
+        module = sys.modules[__name__]
+        patch = unittest.mock.patch.object(module, "guard_cache_path", lambda root, name: self.cache_path)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.scanned = []
+        original = scan_text
+
+        def counted(content, rel_path):
+            self.scanned.append(rel_path.as_posix())
+            return original(content, rel_path)
+
+        patch = unittest.mock.patch.object(module, "scan_text", counted)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_cached_scan_matches_uncached_and_skips_unchanged_files(self):
+        uncached = scan_codebase(self.root)
+        self.assertEqual({(rel.as_posix(), term) for rel, _, term, _ in uncached},
+                         {("app/other.py", "资产库"), ("static/js/crlf.js", "普通画布")})
+        self.scanned.clear()
+        self.assertEqual(scan_repository(self.root), uncached)
+        self.assertEqual(sorted(self.scanned), ["app/other.py", "app/services/misc.py", "static/js/crlf.js", "tools/clean.py"])
+        self.scanned.clear()
+        self.assertEqual(scan_repository(self.root), uncached)
+        self.assertEqual(self.scanned, [])
+        (self.root / "tools/clean.py").write_text("x = '资产库'\n", encoding="utf-8")
+        changed = scan_repository(self.root)
+        self.assertEqual(self.scanned, ["tools/clean.py"])
+        self.assertEqual(changed, scan_codebase(self.root))
+
+    def test_damaged_or_foreign_cache_is_rescanned_not_trusted(self):
+        scan_repository(self.root)
+        header, body = self.cache_path.read_bytes().split(b"\n", 1)
+        meta = json.loads(header)
+        # 把有命中的条目改成「干净」：信了它守卫就会误报为绿。
+        clean = json.dumps({key: [] for key in json.loads(body)}).encode("utf-8")
+        signed = dict(meta, sha256=hashlib.sha256(clean).hexdigest())
+        damaged = {
+            "checksum": header + b"\n" + clean,
+            "other_version": json.dumps(dict(signed, version="0" * 64)).encode("utf-8") + b"\n" + clean,
+            "other_schema": json.dumps(dict(signed, schema=0)).encode("utf-8") + b"\n" + clean,
+            "bad_shape": json.dumps(dict(meta, sha256=hashlib.sha256(b'{"k":[[1]]}').hexdigest())).encode("utf-8")
+                         + b'\n{"k":[[1]]}',
+            "truncated": header + b"\n" + body[: len(body) // 2],
+            "not_json": b"\xff\xfe",
+        }
+        for label, data in damaged.items():
+            with self.subTest(label):
+                self.cache_path.write_bytes(data)
+                self.scanned.clear()
+                violations = scan_repository(self.root)
+                self.assertEqual(len(self.scanned), 4)
+                self.assertEqual({rel.as_posix() for rel, *_ in violations}, {"app/other.py", "static/js/crlf.js"})
+        self.cache_path.write_bytes(json.dumps(signed).encode("utf-8") + b"\n" + clean)
+        self.scanned.clear()
+        self.assertEqual(scan_repository(self.root), [])
+        self.assertEqual(self.scanned, [], "only a cache signed for this guard version is trusted")
 
 
 if __name__ == "__main__":

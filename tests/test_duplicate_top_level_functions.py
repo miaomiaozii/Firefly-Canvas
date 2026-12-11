@@ -11,19 +11,32 @@ from collections import Counter
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import stat
 import subprocess
+import sys
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.scan_guard_cache import (  # noqa: E402
+    GUARD_CACHE_SWITCH, guard_cache_path, guard_cache_version, load_guard_cache, save_guard_cache,
+)
+
 BASELINE_PATH = ROOT / "tests/fixtures/duplicate_top_level_functions_471_baseline.json"
 # #471：首次提交前的上限必须冻结，不能由待写白名单反向授权。
 ORIGINAL_CEILING_SOURCE_REVISION = "4dccf3c32fe7477eec41672d5ab713839b5a3d9f"
+# #745：逐文件函数指纹按源码内容哈希缓存，和依赖图同放 <git-common-dir>/tia，不写进工作树。
+DUP_GUARD_CACHE_NAME = "dup-guard-ast-745.json"
 
 
+# 值是 ast.dump 的 sha256：基线指纹本来就是它，缓存只需存 64 字符而不是整段 dump（约 29 MB）。
 Inventory = dict[str, dict[tuple[str, int], str]]
+ModuleFunctions = list[list[str]]
 
 
 def _dup_guard_module_path(module: str) -> PurePosixPath:
@@ -141,17 +154,74 @@ def _dup_guard_committed_baselines(root: Path) -> list[dict]:
     return [json.loads(objects[revision]) for revision in revisions]
 
 
-def _dup_guard_inventory(sources: dict[str, bytes]) -> Inventory:
+def _dup_guard_module_functions(module: str, source: bytes) -> ModuleFunctions:
+    tree = ast.parse(source, filename=module, type_comments=True)
+    return [
+        [node.name, hashlib.sha256(ast.dump(node, include_attributes=False).encode("utf-8")).hexdigest()]
+        for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+
+def _dup_guard_inventory(sources: dict[str, bytes], cache: dict[str, ModuleFunctions] | None = None) -> Inventory:
     inventory: Inventory = {}
     for module, source in sorted(sources.items()):
         _dup_guard_module_path(module)
-        tree = ast.parse(source, filename=module, type_comments=True)
+        if cache is None:
+            functions = _dup_guard_module_functions(module, source)
+        else:
+            # 只按内容取键：同一份字节在任何路径下解析结果相同，文件名只影响报错文字。
+            key = hashlib.sha256(source).hexdigest()
+            functions = cache.get(key)
+            if functions is None:
+                functions = cache[key] = _dup_guard_module_functions(module, source)
         ordinals: Counter[str] = Counter()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                ordinals[node.name] += 1
-                inventory.setdefault(node.name, {})[(module, ordinals[node.name])] = ast.dump(node, include_attributes=False)
+        for name, fingerprint in functions:
+            ordinals[name] += 1
+            inventory.setdefault(name, {})[(module, ordinals[name])] = fingerprint
     return inventory
+
+
+def _dup_guard_cache_path(root: Path) -> Path | None:
+    return guard_cache_path(root, DUP_GUARD_CACHE_NAME)
+
+
+def _dup_guard_cache_version() -> str:
+    return guard_cache_version(Path(__file__))
+
+
+def _dup_guard_cache_entries_valid(entries: dict) -> bool:
+    return all(
+        isinstance(key, str) and len(key) == 64 and isinstance(functions, list) and all(
+            isinstance(item, list) and len(item) == 2
+            and isinstance(item[0], str) and item[0].isidentifier()
+            and isinstance(item[1], str) and len(item[1]) == 64
+            for item in functions
+        )
+        for key, functions in entries.items()
+    )
+
+
+def _dup_guard_load_cache(path: Path, version: str) -> dict[str, ModuleFunctions]:
+    return load_guard_cache(path, version, _dup_guard_cache_entries_valid)
+
+
+def _dup_guard_repository_inventories(root: Path) -> tuple[Inventory, Inventory]:
+    worktree = _dup_guard_worktree_sources(root)
+    historical = _dup_guard_historical_sources(root)
+    path = _dup_guard_cache_path(root)
+    if path is None:
+        return _dup_guard_inventory(worktree), _dup_guard_inventory(historical)
+    version = _dup_guard_cache_version()
+    stored = _dup_guard_load_cache(path, version)
+    cache = dict(stored)
+    actual = _dup_guard_inventory(worktree, cache)
+    ceiling = _dup_guard_inventory(historical, cache)
+    # 只留本次用到的条目，缓存大小跟着仓库走，不随提交累积。
+    used = {hashlib.sha256(source).hexdigest() for source in (*worktree.values(), *historical.values())}
+    kept = {key: cache[key] for key in used}
+    if kept != stored:
+        save_guard_cache(path, version, kept)
+    return actual, ceiling
 
 
 def _dup_guard_duplicates(inventory: Inventory) -> Inventory:
@@ -172,9 +242,8 @@ def _dup_guard_entry(members: dict[tuple[str, int], str]) -> dict:
         "category": category,
         "basis": basis,
         "members": [
-            {"module": module, "ordinal": ordinal,
-             "ast_sha256": hashlib.sha256(dump.encode("utf-8")).hexdigest()}
-            for (module, ordinal), dump in sorted(members.items())
+            {"module": module, "ordinal": ordinal, "ast_sha256": fingerprint}
+            for (module, ordinal), fingerprint in sorted(members.items())
         ],
     }
 
@@ -247,8 +316,7 @@ def _dup_guard_violations(
 
 
 def test_duplicate_guard_repository_inventory_matches_baseline():
-    actual = _dup_guard_inventory(_dup_guard_worktree_sources(ROOT))
-    ceiling = _dup_guard_inventory(_dup_guard_historical_sources(ROOT))
+    actual, ceiling = _dup_guard_repository_inventories(ROOT)
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     errors = _dup_guard_violations(actual, baseline, ceiling, _dup_guard_committed_baselines(ROOT))
     assert not errors, "\n".join(errors)
@@ -336,7 +404,9 @@ def repeated(): pass
     assert set(inventory) == {"outer", "asynchronous", "repeated"}
     assert set(_dup_guard_duplicates(inventory)) == {"asynchronous"}
     assert set(inventory["repeated"]) == {("a.py", 1), ("a.py", 2)}
-    assert inventory["asynchronous"][("a.py", 1)].startswith("AsyncFunctionDef(")
+    node = ast.parse(b"async def asynchronous(): pass").body[0]
+    assert isinstance(node, ast.AsyncFunctionDef)
+    assert inventory["asynchronous"][("a.py", 1)] == hashlib.sha256(ast.dump(node).encode("utf-8")).hexdigest()
 
 
 @pytest.mark.parametrize("source", [b"def broken(:", b"def broken(): return '\xff'", b"# coding: nonexistent-codec\ndef broken(): pass", b"\x00"])
@@ -511,6 +581,127 @@ def test_duplicate_guard_missing_history_and_malformed_batch_fail_closed(tmp_pat
         _dup_guard_historical_sources(tmp_path)
     with pytest.raises(ValueError, match="batch"):
         _dup_guard_batch_sources([("a.py", "a" * 40)], b"truncated")
+
+
+_DUP_GUARD_CACHE_SOURCES = {
+    "a.py": b"def debt(): return 1\ndef debt(): return 2\nasync def only_a(): pass",
+    "b.py": b"@decorator\ndef debt(x: int) -> int:\n    '''doc'''\n    return x\nclass Holder:\n    def debt(self): pass",
+    "c.py": b"def debt(): return 1\ndef other(): pass",
+}
+
+
+def _dup_guard_counting_parser(monkeypatch) -> list[str]:
+    parsed = []
+    original = _dup_guard_module_functions
+
+    def _dup_guard_counted_functions(module, source):
+        parsed.append(module)
+        return original(module, source)
+
+    monkeypatch.setitem(globals(), "_dup_guard_module_functions", _dup_guard_counted_functions)
+    return parsed
+
+
+def test_duplicate_guard_cache_hit_reparses_only_changed_files(monkeypatch):
+    parsed = _dup_guard_counting_parser(monkeypatch)
+    cache = {}
+    assert _dup_guard_inventory(_DUP_GUARD_CACHE_SOURCES, cache) == _dup_guard_inventory(_DUP_GUARD_CACHE_SOURCES)
+    assert parsed == ["a.py", "b.py", "c.py"] * 2
+    parsed.clear()
+    edited = {**_DUP_GUARD_CACHE_SOURCES, "b.py": b"def other(): return 3", "d.py": _DUP_GUARD_CACHE_SOURCES["c.py"]}
+    assert _dup_guard_inventory(edited, cache) == _dup_guard_inventory(edited)
+    assert parsed == ["b.py", "a.py", "b.py", "c.py", "d.py"]
+
+
+def test_duplicate_guard_cached_baseline_fingerprints_match_uncached_ast_dump():
+    cache = {}
+    _dup_guard_inventory(_DUP_GUARD_CACHE_SOURCES, cache)
+    cached = _dup_guard_inventory(_DUP_GUARD_CACHE_SOURCES, cache)
+    uncached = _dup_guard_inventory(_DUP_GUARD_CACHE_SOURCES)
+    assert cached == uncached
+    assert _dup_guard_baseline(cached) == _dup_guard_baseline(uncached)
+    node = ast.parse(_DUP_GUARD_CACHE_SOURCES["b.py"]).body[0]
+    dump = ast.dump(node, include_attributes=False)
+    assert cached["debt"][("b.py", 1)] == hashlib.sha256(dump.encode("utf-8")).hexdigest()
+    stale = _dup_guard_baseline(_dup_guard_inventory({**_DUP_GUARD_CACHE_SOURCES, "c.py": b"def debt(): return 9"}))
+    assert _dup_guard_violations(cached, stale, cached) == _dup_guard_violations(uncached, stale, uncached) != []
+
+
+def _dup_guard_cache_repository(tmp_path, monkeypatch, worktree, historical=None):
+    path = tmp_path / "common" / "tia" / DUP_GUARD_CACHE_NAME
+    monkeypatch.setitem(globals(), "_dup_guard_worktree_sources", lambda root: dict(worktree))
+    monkeypatch.setitem(globals(), "_dup_guard_historical_sources", lambda root: dict(historical or worktree))
+    monkeypatch.setitem(globals(), "_dup_guard_cache_path", lambda root: path)
+    return path
+
+
+def test_duplicate_guard_repository_cache_round_trip_and_prune(tmp_path, monkeypatch):
+    path = _dup_guard_cache_repository(tmp_path, monkeypatch, _DUP_GUARD_CACHE_SOURCES)
+    parsed = _dup_guard_counting_parser(monkeypatch)
+    first = _dup_guard_repository_inventories(tmp_path)
+    assert len(parsed) == 3 and path.is_file()
+    written = path.read_bytes()
+    parsed.clear()
+    assert _dup_guard_repository_inventories(tmp_path) == first
+    assert parsed == [] and path.read_bytes() == written
+    smaller = {"a.py": _DUP_GUARD_CACHE_SOURCES["a.py"]}
+    _dup_guard_cache_repository(tmp_path, monkeypatch, smaller)
+    _dup_guard_repository_inventories(tmp_path)
+    assert parsed == [] and set(_dup_guard_load_cache(path, _dup_guard_cache_version())) == {
+        hashlib.sha256(smaller["a.py"]).hexdigest()}
+
+
+@pytest.mark.parametrize("damage", ["flipped_name", "truncated", "other_version", "other_schema", "bad_shape", "not_json"])
+def test_duplicate_guard_damaged_cache_is_rebuilt_not_trusted(tmp_path, monkeypatch, damage):
+    sources = {"a.py": b"def debt(): pass", "b.py": b"def debt():\n    pass\n"}
+    path = _dup_guard_cache_repository(tmp_path, monkeypatch, sources, {"a.py": sources["a.py"]})
+    version = _dup_guard_cache_version()
+    _dup_guard_repository_inventories(tmp_path)
+    header, body = path.read_bytes().split(b"\n", 1)
+    meta = json.loads(header)
+    if damage == "flipped_name":
+        # 校验和守住改名：信了它，debt 就不再是跨模块重名，守卫会误报为绿。
+        damaged = header + b"\n" + body.replace(b'"debt"', b'"debx"')
+    elif damage == "truncated":
+        damaged = header + b"\n" + body[: len(body) // 2]
+    elif damage == "other_version":
+        damaged = json.dumps({**meta, "version": "0" * 64}).encode("utf-8") + b"\n" + body
+    elif damage == "other_schema":
+        damaged = json.dumps({**meta, "schema": 0}).encode("utf-8") + b"\n" + body
+    elif damage == "bad_shape":
+        bad = json.dumps({"0" * 64: [["debt"]]}).encode("utf-8")
+        damaged = json.dumps({**meta, "sha256": hashlib.sha256(bad).hexdigest()}).encode("utf-8") + b"\n" + bad
+    else:
+        damaged = b"\xff\xfe not json"
+    path.write_bytes(damaged)
+    assert _dup_guard_load_cache(path, version) == {}
+    parsed = _dup_guard_counting_parser(monkeypatch)
+    actual, ceiling = _dup_guard_repository_inventories(tmp_path)
+    assert sorted(parsed) == ["a.py", "b.py"]
+    errors = _dup_guard_violations(actual, {"schema_version": 1, "groups": {}}, ceiling)
+    assert any(error.startswith("new duplicate group: debt") for error in errors)
+    assert _dup_guard_load_cache(path, version) != {}
+
+
+def test_duplicate_guard_cache_write_failure_keeps_conclusion(tmp_path, monkeypatch):
+    path = _dup_guard_cache_repository(tmp_path, monkeypatch, _DUP_GUARD_CACHE_SOURCES)
+
+    def _dup_guard_replace_denied(source, target):
+        raise PermissionError("target held open by another reader")
+
+    monkeypatch.setattr(os, "replace", _dup_guard_replace_denied)
+    actual, _ = _dup_guard_repository_inventories(tmp_path)
+    assert actual == _dup_guard_inventory(_DUP_GUARD_CACHE_SOURCES)
+    assert list(path.parent.iterdir()) == []
+
+
+def test_duplicate_guard_cache_sits_in_git_common_dir_and_can_be_switched_off(monkeypatch):
+    common = _dup_guard_git(ROOT, ["rev-parse", "--git-common-dir"]).decode("utf-8").strip()
+    path = _dup_guard_cache_path(ROOT)
+    assert path == (ROOT / common).resolve() / "tia" / DUP_GUARD_CACHE_NAME
+    assert ".git" in path.parts or not path.is_relative_to(ROOT.resolve())
+    monkeypatch.setenv(GUARD_CACHE_SWITCH, "off")
+    assert _dup_guard_cache_path(ROOT) is None
 
 
 if __name__ == "__main__":
