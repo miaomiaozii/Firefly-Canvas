@@ -5,6 +5,7 @@ Same evidence as #722: the thread that ran each step, not loop latency.
 import asyncio
 import base64
 import errno
+import re
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from app import core
 from app.services import generation
 from app.services.local_edit_provider import download_local_edit_result
 from tests.test_alpha_off_loop_722 import (  # noqa: F401
-    _cancel_while_held, _holding_file, _on_loop, _placement, _rgba_png, step_threads)
+    _cancel_while_held, _holding_file, _on_loop, _placement, _rgba_png, archive_host, step_threads)
 
 _RESULT_URL = 'https://w735.invalid/result.png'
 
@@ -79,17 +80,22 @@ def output_writes(monkeypatch):
     return seen
 
 
-def test_735_base64_output_is_decoded_validated_and_written_off_the_loop_thread(
-        step_threads, upstream_result, output_writes, monkeypatch):
-    decodes = []
+@pytest.fixture
+def decodes(monkeypatch):
+    """Thread of every base64.b64decode call; the real result is kept."""
+    threads = []
     real_decode = base64.b64decode
 
     def decode(*args, **kwargs):
-        decodes.append(threading.get_ident())
+        threads.append(threading.get_ident())
         return real_decode(*args, **kwargs)
 
     monkeypatch.setattr(base64, 'b64decode', decode)
+    return threads
 
+
+def test_735_base64_output_is_decoded_validated_and_written_off_the_loop_thread(
+        step_threads, upstream_result, output_writes, decodes):
     loop_thread, url = asyncio.run(_on_loop(generation.save_ai_image_to_output(dict(_B64_RESULT))))
 
     seen = {**step_threads, 'decode': decodes, 'write': output_writes['threads']}
@@ -147,7 +153,27 @@ def test_735_cancelled_base64_save_deletes_its_file_after_the_worker_exits(upstr
     assert output_writes['threads'] and list(upstream_result.iterdir()) == []
 
 
-def test_735_local_edit_reads_an_archived_result_off_the_loop_thread(tmp_path, monkeypatch):
+@pytest.fixture
+def local_edit_result(monkeypatch):
+    """The routed agent behind main.project_local_edit_online_adapter returns `result['image']`."""
+    result = {}
+
+    async def agent(_request):
+        return {'images': [result['image']]}
+
+    monkeypatch.setattr(main, 'route_image_generation',
+                        lambda *_args, **_kwargs: SimpleNamespace(provider_id='custom-api', model='image-model'))
+    monkeypatch.setattr(main, 'load_api_providers', lambda: [])
+    monkeypatch.setattr(main, 'project_agent_default_image_adapter', agent)
+    return result
+
+
+def _local_edit():
+    return main.project_local_edit_online_adapter(
+        {'project_id': 'project-735', 'input_asset_id': 'asset-735', 'prompt': 'offline'})
+
+
+def test_735_local_edit_reads_an_archived_result_off_the_loop_thread(local_edit_result, tmp_path, monkeypatch):
     archived = tmp_path / 'archived-735.png'
     archived.write_bytes(_rgba_png())
     reads = []
@@ -158,22 +184,53 @@ def test_735_local_edit_reads_an_archived_result_off_the_loop_thread(tmp_path, m
             reads.append(threading.get_ident())
         return real_read(self)
 
-    async def agent(_request):
-        return {'images': [{'type': 'url', 'value': '/output/archived-735.png'}]}
-
     monkeypatch.setattr(Path, 'read_bytes', read_bytes)
     monkeypatch.setattr(main, 'output_file_from_url',
                         lambda value: str(archived) if value == '/output/archived-735.png' else None)
-    monkeypatch.setattr(main, 'route_image_generation',
-                        lambda *_args, **_kwargs: SimpleNamespace(provider_id='custom-api', model='image-model'))
-    monkeypatch.setattr(main, 'load_api_providers', lambda: [])
-    monkeypatch.setattr(main, 'project_agent_default_image_adapter', agent)
+    local_edit_result['image'] = {'type': 'url', 'value': '/output/archived-735.png'}
 
-    loop_thread, content = asyncio.run(_on_loop(main.project_local_edit_online_adapter(
-        {'project_id': 'project-735', 'input_asset_id': 'asset-735', 'prompt': 'offline'})))
+    loop_thread, content = asyncio.run(_on_loop(_local_edit()))
 
     assert _placement({'read': reads}, loop_thread) == {'read': ['worker']}
     assert content == _rgba_png()
+
+
+def test_735_local_edit_strips_and_decodes_a_base64_result_off_the_loop_thread(local_edit_result, decodes, monkeypatch):
+    encoded = base64.b64encode(_rgba_png()).decode()
+    wrapped = '\n'.join(encoded[start:start + 76] for start in range(0, len(encoded), 76))
+    strips = []
+    real_sub = re.sub
+
+    def sub(pattern, repl, string, *args, **kwargs):
+        if string is wrapped:
+            strips.append(threading.get_ident())
+        return real_sub(pattern, repl, string, *args, **kwargs)
+
+    monkeypatch.setattr(re, 'sub', sub)
+    local_edit_result['image'] = {'type': 'b64', 'value': wrapped}
+
+    loop_thread, content = asyncio.run(_on_loop(_local_edit()))
+
+    assert _placement({'strip': strips, 'decode': decodes}, loop_thread) == {'strip': ['worker'], 'decode': ['worker']}
+    assert content == _rgba_png()
+
+
+def test_735_archived_image_decodes_base64_off_the_loop_thread(archive_host, decodes):
+    loop_thread, output = asyncio.run(_on_loop(
+        generation.archive_project_generated_image('project-735', dict(_B64_RESULT), 0)))
+
+    assert _placement({'decode': decodes}, loop_thread) == {'decode': ['worker']}
+    assert output['asset_id'] == 'asset-722-import_media'
+
+
+def test_735_archived_video_decodes_base64_off_the_loop_thread(archive_host, decodes, monkeypatch):
+    monkeypatch.setattr(generation, 'validate_generated_video', lambda _source: (16, 16, 'video/mp4'))
+    video = {'type': 'b64', 'value': base64.b64encode(b'video-735').decode()}
+
+    loop_thread, output = asyncio.run(_on_loop(generation.archive_project_generated_video('project-735', video, 0)))
+
+    assert _placement({'decode': decodes}, loop_thread) == {'decode': ['worker']}
+    assert output['asset_id'] == 'asset-722-import_media'
 
 
 def test_735_local_edit_result_is_validated_and_read_off_the_loop_thread(step_threads, upstream_result, monkeypatch):

@@ -3671,7 +3671,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
         try:
             encoded = str(image_data.get('value') or '').strip()
             started = time.perf_counter()
-            content = base64.b64decode(encoded + '=' * (-len(encoded) % 4), validate=True)
+            content = await asyncio.to_thread(base64.b64decode, encoded + '=' * (-len(encoded) % 4), validate=True)
             _record_current_image_decode('base64', (time.perf_counter() - started) * 1000, len(content))
         except (ValueError, TypeError) as exc:
             raise ProjectStoreError('在线模型返回了无效的图片数据') from exc
@@ -3738,7 +3738,7 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
     verified_mime = declared_mime
     if kind == 'b64':
         try:
-            content = base64.b64decode(str(video_data.get('value') or ''), validate=True)
+            content = await asyncio.to_thread(base64.b64decode, str(video_data.get('value') or ''), validate=True)
         except (ValueError, TypeError) as exc:
             raise ProjectStoreError('在线模型返回了无效的视频数据') from exc
         if len(content) > _svc._main('PROJECT_GENERATED_VIDEO_MAX_BYTES'):

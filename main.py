@@ -202,9 +202,13 @@ async def project_local_edit_online_adapter(request: Dict[str, Any]) -> bytes:
             value = value.split(";base64,", 1)[1]
             candidate_type = "b64"
         if candidate_type in {"b64", "base64", "inline_base64"}:
-            encoded = re.sub(r"\s+", "", value)
+            def decode():
+                encoded = re.sub(r"\s+", "", value)
+                return base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+
             try:
-                decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+                # #735：去空白和解码一起放进线程。去空白要用正则扫完整段结果，21 MB 的 base64 实测要 144 ms，比解码本身还慢。
+                decoded = await asyncio.to_thread(decode)
             except (ValueError, binascii.Error):
                 raise local_edit_error("DAMAGED_IMAGE") from None
             if not decoded:
