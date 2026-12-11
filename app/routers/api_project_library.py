@@ -1105,7 +1105,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
     gemini_config = prior_history.get('gemini_image_config')
     h3_usage = (soon_h3_usage.merge_history_usage(prior_history, soon_h3_usage.history_fields(
         h3.model_channel(route.model), payload.n)) if h3_route else {})
-    started_at = prior_history.get('created_at') or _app_main.now_ms()
+    # Before the first history write, the pending task is the only durable start (in seconds).
+    durable_created_at = (restart or {}).get('created_at')
+    started_at = prior_history.get('created_at') or (
+        round(durable_created_at * 1000) if durable_created_at else _app_main.now_ms()
+    )
     generated_items = copy.deepcopy(prior_history.get('outputs') or [])
     preexisting_asset_ids = set()
     receipt = copy.deepcopy((restart or {}).get('receipt')) or {
@@ -3209,7 +3213,7 @@ async def get_project_image_task(request: Request, project_id: str, task_id: str
         snapshot = project_image_request(payload)
         route = _VideoRouteView(durable['route'])
         prior = next((item for item in canvas.get('history') or [] if item.get('id') == receipt['history_id']), None)
-        restart = {'receipt': receipt, 'history': prior}
+        restart = {'receipt': receipt, 'history': prior, 'created_at': durable['created_at']}
         executor = ensure_project_image_generation_executor()
         with CANVAS_TASK_LOCK:
             if existing := CANVAS_TASKS.get(str(task_id)):

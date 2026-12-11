@@ -169,6 +169,42 @@ def test_543_interrupted_poller_recovers_same_paid_task(paid_image_543):
     assert [method for method, _ in h.calls] == ['POST', 'GET', 'GET']
 
 
+def test_688_restarted_paid_image_history_keeps_original_start_and_duration(paid_image_543, monkeypatch):
+    h = paid_image_543
+    h.poll_responses = [asyncio.CancelledError()]
+    earliest_submission = round(time.time() * 1000)
+    task_id = h.submit()
+    latest_submission = round(time.time() * 1000)
+    h.restart(task_id)
+
+    opened = h.client.get(h.endpoint)
+    assert opened.status_code == 200, opened.text
+    canvas = opened.json()['canvas']
+    node = next(node for node in canvas['nodes'] if node['id'] == 'result-node')
+    pending = next(task for task in node['pendingTasks'] if task['taskId'] == task_id)
+    submitted_at = round(pending['createdAt'] * 1000)
+    assert earliest_submission <= submitted_at <= latest_submission
+    assert not any(record.get('task_id') == task_id for record in canvas['history'])
+    assert [method for method, _ in h.calls] == ['POST', 'GET']
+
+    clock = [submitted_at + 54_000]
+    monkeypatch.setattr(main, 'now_ms', lambda: clock[0])
+
+    def finish_after_restart():
+        clock[0] = submitted_at + 118_500
+
+    h.before_poll = finish_after_restart
+    task = h.wait_terminal(task_id)
+    assert task['status'] == 'succeeded', task
+    assert [method for method, _ in h.calls] == ['POST', 'GET', 'GET']
+    opened = h.client.get(h.endpoint)
+    assert opened.status_code == 200, opened.text
+    history, = (record for record in opened.json()['canvas']['history'] if record.get('task_id') == task_id)
+    assert (history['created_at'], history['createdAt'], history['completed_at'], history['runMs']) == (
+        submitted_at, submitted_at, submitted_at + 118_500, 118_500,
+    )
+
+
 def test_543_interrupted_submission_without_id_warns_and_never_resends(paid_image_543):
     h = paid_image_543
     h.interrupt_submit = True
