@@ -253,7 +253,9 @@ def seed_durations(output: Path, labels: list[str]) -> None:
 
 def detach(argv: list[str], output: Path) -> int:
     command = [sys.executable, "-B", str(Path(__file__).resolve()), *[arg for arg in argv if arg != "--background"]]
-    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+    # 不用 DETACHED_PROCESS：没有控制台的子进程再起 git 时各自新建控制台，git 偶发以 0xC000013A 退出，
+    # 后台的 L2 会死在 tree_problems 里。隐藏控制台由后代继承，也不随启动它的终端关闭。
+    flags = (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
     with (output / "l2.log").open("a", encoding="utf-8") as log:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                  creationflags=flags, start_new_session=os.name != "nt")

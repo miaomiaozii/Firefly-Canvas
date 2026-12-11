@@ -309,6 +309,23 @@ class LowDiskTests(unittest.TestCase):
         self.assertNotIn(fpp.EXIT_LOW_DISK, (0, 1, 2, 124, L2.run_selected.EXIT_FULL))
 
 
+@unittest.skipUnless(sys.platform == "win32", "控制台标志只在 Windows 上有")
+class BackgroundLaunchTests(unittest.TestCase):
+    def test_background_child_gets_a_hidden_console_of_its_own(self):
+        # DETACHED_PROCESS 的子进程没有控制台，它再起的 git 各自新建控制台，偶发以 0xC000013A 退出。
+        with tempfile.TemporaryDirectory(prefix="tia694-bg-") as temp, \
+                mock.patch.object(L2.subprocess, "Popen") as popen, \
+                contextlib.redirect_stdout(io.StringIO()):
+            popen.return_value.pid = 4242
+            self.assertEqual(L2.detach(["TREE", "--output-dir", temp, "--background"], Path(temp)), 0)
+        command = popen.call_args.args[0]
+        flags = popen.call_args.kwargs["creationflags"]
+        self.assertNotIn("--background", command)
+        self.assertTrue(flags & subprocess.CREATE_NO_WINDOW)
+        self.assertFalse(flags & subprocess.DETACHED_PROCESS)
+        self.assertTrue(flags & subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
 class AttributionFileTests(unittest.TestCase):
     def test_attribution_file_maps_red_to_ticket(self):
         with tempfile.TemporaryDirectory(prefix="tia694-l2-") as temp:
