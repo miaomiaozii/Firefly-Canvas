@@ -2,7 +2,7 @@
 """#694 跑一次改动的 L0（提交时）或 L1（合入前）。
 
     python -B tools/tia/run_selected.py --layer L0|L1 [--graph G] [--base SHA] [--head SHA|TREE]
-                                        [--tree DIR] [--raise LEVEL] [--workers 2] [--out DIR] [--replay] [--json]
+                                        [--tree DIR] [--raise LEVEL] [--workers N] [--out DIR] [--replay] [--json]
                                         [--no-instrument]
 
 依赖图默认在 `git rev-parse --git-common-dir`/tia/graph.json.gz（裁定 3），.pyc 缓存在同目录的 pycache（裁定 5）。
@@ -10,8 +10,12 @@
 退出码：0 通过；1 有失败；3 本工具不选测，调用方退回旧门禁：pre-commit 跑 fast 档，合入前跑两套全量。
 退出码 3 的情形：缺图、图读不出、图过期（裁定 2）、构图环境不符、命中回退规则、风险等级 release、
 L0 规划超过预算（先做完逐文件检查，有坏文件则直接返回 1）。
+L0 返回 3 之前先跑命中的整仓扫描守卫（risk_rules.json 的 repo_scan，fast 档不含它们），红了返回 1。
 pytest 走 fullpytest_par 的 worker：同一套网络守卫、子进程守卫、浏览器拒绝代理。
+--workers 默认 L0 为 2，L1 为全量分片数（8）。
 L1 默认装探针跑（开销约 2%），输出目录里的 tia/ 和 tia-run.json 合入后交给 merge_graph.py 并图。
+L1 选中的串行估计超过全量一半时，改跑 `l2_full.py <tree> --output-dir <out>/full --no-install`（两套插桩全量），
+合入后用 `merge_graph.py --commit <合入提交> --from <out>/full` 换上整图；它的退出码 2（前置条件不满足）按 3 交回。
 """
 from __future__ import annotations
 
@@ -46,6 +50,8 @@ EXIT_FULL = 3
 # 提交时等规划的上限（#694 裁定 2）。规划中位数不到 1 s，但满载机器上大改动测到过 80 s；
 # 超过就只做逐文件检查再交给 fast 档，提交最多比今天的 fast 门禁慢 5 s，不会升到全量。
 PLAN_BUDGET_SECONDS = 5.0
+L0_WORKERS = 2
+L1_WORKERS = fpp.DEFAULT_SHARDS
 
 
 def common_dir() -> Path:
@@ -297,15 +303,54 @@ def plan_within(budget: float, *args) -> dict | None:
     return box["result"]
 
 
-def checks_only(graph: st.Graph, base: str | None, head: str, tree: Path, budget: float) -> tuple[int, dict]:
+def changed_paths(rows) -> list[str]:
+    return sorted({path for row in rows for path in row[1:] if path})
+
+
+def scan_then_fall_back(summary: dict, scans: list[str], tree: Path, out: Path | None, workers: int,
+                        bytecode: Path) -> int:
+    """L0 交给 fast 档前先跑命中的整仓扫描守卫：它们不依赖图，fast 档也不含（#730 eb525322 就这样漏了 #471 守卫）。
+
+    fast 档自己会跑的不重复跑。红了返回 1，不再跑 fast；绿了返回 3。
+    """
+    pending = [nodeid for nodeid in scans if not planner._entry_matches(nodeid, planner.FAST_GATE_TESTS)]
+    if pending:
+        rules = {entry["nodeid"]: float(entry["seconds"]) for entry in planner.load_rules().get("repo_scan", ())}
+        target = (out or Path(tempfile.mkdtemp(prefix="tia-scan-"))).resolve()
+        tests = run_pytest(tree, target, pending, rules, workers, bytecode, 600.0)
+        listed = apply_known_red(tests, pending, tree)
+        summary["repo_scan"] = {"tests": pending, "out": str(target), "failed": tests["failed"],
+                                "seconds": tests["seconds"], "known_red": listed}
+        if not listed["ok"]:
+            print(json.dumps(summary, ensure_ascii=False))
+            return 1
+    print(json.dumps({**summary, "exit": EXIT_FULL}, ensure_ascii=False))
+    return EXIT_FULL
+
+
+def checks_only(graph: st.Graph, base: str | None, head: str, tree: Path, budget: float) -> tuple[int, dict, list]:
     rows = st.changed_files(base or graph.commit, head)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     checks = run_checks(planner.per_file_checks(rows, head), tree, env)
     summary = {"level": None, "full": [f"依赖图规划超过 L0 预算 {budget:g} s：只做了逐文件检查，测试交给 fast 档"],
                "alarms": [], "docs_only": False, "forced_suites": [], "checks": checks}
+    scans = planner.repo_scan_tests(planner.load_rules(), changed_paths(rows))["L0"]
     if not all(check["ok"] for check in checks):
-        return 1, summary
-    return EXIT_FULL, {**summary, "exit": EXIT_FULL}
+        return 1, summary, []
+    return EXIT_FULL, summary, scans
+
+
+def run_sharded_full(tree: Path, out: Path) -> dict:
+    """L1 选中过半时的两套插桩全量。只建图不安装：这棵树还没合入，合入后再换图。"""
+    target = out / "full"
+    log = out / "l2_full.log"
+    out.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, "-B", str(HERE / "l2_full.py"), str(tree), "--output-dir", str(target), "--no-install"]
+    started = time.monotonic()
+    with log.open("w", encoding="utf-8") as handle:
+        rc = subprocess.run(command, cwd=tree, stdout=handle, stderr=subprocess.STDOUT).returncode
+    return {"rc": rc, "output": str(target), "log": str(log), "seconds": round(time.monotonic() - started, 1),
+            "merge": f"python -B tools/tia/merge_graph.py --commit <合入提交> --from {target}"}
 
 
 def write_merge_record(out: Path, graph: st.Graph, result: dict, head: str, ok: bool,
@@ -330,35 +375,57 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--tree", type=Path, default=Path.cwd())
     parser.add_argument("--raise", dest="raise_to", choices=("low", "medium", "high", "release"))
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--workers", type=int, help=f"默认 L0 {L0_WORKERS}、L1 {L1_WORKERS}")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--replay", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--no-instrument", action="store_true", help="L1 不装探针（跑完不能并图）")
     args = parser.parse_args(argv)
+    workers = args.workers or (L0_WORKERS if args.layer == "L0" else L1_WORKERS)
     store = common_dir()
+    tree = args.tree.resolve()
     graph_path = args.graph or store / "graph.json.gz"
+    head = st.tia_git("rev-parse", args.head).strip()
     try:
         graph = st.Graph(graph_path)
     except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError) as error:
-        print(json.dumps({"exit": EXIT_FULL, "full": [f"依赖图 {graph_path} 读不出：{type(error).__name__}: {error}"]},
-                         ensure_ascii=False))
-        return EXIT_FULL
-    head = st.tia_git("rev-parse", args.head).strip()
+        summary = {"full": [f"依赖图 {graph_path} 读不出：{type(error).__name__}: {error}"]}
+        if args.layer == "L1":
+            print(json.dumps({"exit": EXIT_FULL, **summary}, ensure_ascii=False))
+            return EXIT_FULL
+        # 没有图就没有图的提交：扫描守卫只看这次提交本身的改动。
+        changed = changed_paths(st.changed_files(args.base or "HEAD", head))
+        scans = planner.repo_scan_tests(planner.load_rules(), changed)["L0"]
+        return scan_then_fall_back(summary, scans, tree, args.out, workers, store / "pycache")
     plan_args = (graph, args.base, head, args.raise_to, args.replay)
     # L1 本身要跑几分钟，等规划不设上限。
     result = plan_within(PLAN_BUDGET_SECONDS, *plan_args) if args.layer == "L0" else planner.plan(*plan_args)
     if result is None:
-        code, summary = checks_only(graph, args.base, head, args.tree.resolve(), PLAN_BUDGET_SECONDS)
-        print(json.dumps(summary, ensure_ascii=False, indent=1 if args.json else None))
-        return code
+        code, summary, scans = checks_only(graph, args.base, head, tree, PLAN_BUDGET_SECONDS)
+        if code != EXIT_FULL:
+            print(json.dumps(summary, ensure_ascii=False, indent=1 if args.json else None))
+            return code
+        return scan_then_fall_back(summary, scans, tree, args.out, workers, store / "pycache")
     summary = {"level": result["level"], "full": result["full"], "alarms": result["alarms"],
                "docs_only": result["docs_only"], "forced_suites": result["forced_suites"],
                "l2_only_deferred": result.get("l2_only_deferred", [])}
     # L0 回退时不用图里记下的 fast 门禁测试凑数：图过期时那份清单本身就旧了，交给调用方跑真正的 fast 档。
-    if result["full"] and (args.layer == "L0" or result["L1"] is not None):
+    if result["full"] and args.layer == "L0":
+        return scan_then_fall_back(summary, result["L0"]["repo_scan"], tree, args.out, workers, store / "pycache")
+    if result["full"] and result["L1"] is not None:
         print(json.dumps({**summary, "exit": EXIT_FULL}, ensure_ascii=False))
         return EXIT_FULL
+    if args.layer == "L1" and result["L1"] is not None and result["L1"].get("sharded_full"):
+        summary["sharded_full"] = result["L1"]["sharded_full"]
+        out = (args.out or Path(tempfile.mkdtemp(prefix="tia-run-"))).resolve()
+        summary["run"] = run_sharded_full(tree, out)
+        rc = summary["run"]["rc"]
+        if rc not in (0, 1):
+            summary["full"] = [f"分片全量没跑起来（l2_full 退出码 {rc}，见 {summary['run']['log']}）：交回两套全量"]
+            print(json.dumps({**summary, "exit": EXIT_FULL}, ensure_ascii=False))
+            return EXIT_FULL
+        print(json.dumps(summary, ensure_ascii=False, indent=1 if args.json else None))
+        return rc
     if args.layer == "L1" and result["L1"] is None:
         summary["skipped"] = "只改文档或注释：L1 不跑"
     else:
@@ -367,8 +434,8 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
         instrumented = args.layer == "L1" and not args.no_instrument
         # L0 不联网（提交时不能因为 gh 没登录卡住）；L1 查票状态，票关了条目还在就判红。
         ticket_state = known_red.ticket_state_from_gh if args.layer == "L1" else None
-        summary["run"] = execute_layer(args.layer, result, graph, args.tree.resolve(), out,
-                                       args.workers, store / "pycache", instrument=instrumented,
+        summary["run"] = execute_layer(args.layer, result, graph, tree, out,
+                                       workers, store / "pycache", instrument=instrumented,
                                        ticket_state=ticket_state)
         if instrumented:
             write_merge_record(out, graph, result, head, summary["run"]["ok"],

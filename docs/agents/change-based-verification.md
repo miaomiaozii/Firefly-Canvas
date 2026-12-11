@@ -6,6 +6,7 @@
 
 - `git commit` 自动跑 `tools/hooks/pre-commit`：把工作树（含未暂存改动）写成临时 tree，交给 `tools/tia/run_selected.py --layer L0`。
 - 退出码：0 通过；1 有检查或测试红；3 选择器不敢选（缺图、图过期、环境不符、命中回退规则），hook 自动改跑 `python tools/quality_gate.py fast`。
+- 返回 3 之前，L0 先跑这次改动命中的整仓扫描守卫（输出里的 `repo_scan`，如 #471 重名守卫），fast 档不含它们；红了返回 1，不再跑 fast。改 `.py` 的提交通常多出 10–15 秒。
 - 规划超过 5 秒（大的计费或持久化改动）时，L0 只做逐文件检查，然后同样用退出码 3 退回 fast；输出里的 `full` 写着原因。
 - 一次性跳过：`FIREFLY_SKIP_PRECOMMIT=1 git commit ...`，和原来一样。
 - 退回旧的 fast 档（不跑 L0）：这一次 `FIREFLY_PRECOMMIT_GATE=fast git commit ...`；这个克隆 `git config firefly.precommitGate fast`（`--unset` 恢复）；所有人：把 `tools/hooks/pre-commit` 里的 `default_gate=l0` 改成 `fast` 提交合入。L0 误拦或卡住时先用这个。
@@ -17,13 +18,16 @@
 ## 合入前（L1）
 
 ```
-python -B tools/tia/run_selected.py --layer L1 --head HEAD --workers 8 --out <仓库外目录>
+python -B tools/tia/run_selected.py --layer L1 --head HEAD --out <仓库外目录>
 ```
+
+- `--workers` 默认 8，和全量分片数一样（L0 默认 2）。
 
 - 不要给 `--base <合并基>`：图之后、合并基之前 main 上的改动图里没有，只看本票的差异会漏掉它们引入的新依赖。
 
 - L1 默认插桩（约 2% 开销），`--out` 目录要留到合入后并图。`--no-instrument` 不插桩，但这次合入就并不了图。
 - 直接执行到改动函数的测试文件（计划里的 `isolate`）各在新进程里跑，`--out` 里每个进程一份 `select-<名>.txt` 和日志。只在隔离进程里红、混跑时绿，说明有顺序依赖（如 #699 的共享 TLS 上下文），按红处理。
+- 选中的串行估计超过全量一半时，输出里有 `sharded_full`，脚本自己改跑 `l2_full.py <工作树> --output-dir <out>/full --no-install`（日志 `<out>/l2_full.log`，约 16 分钟，工作树要干净、LF）。合入后并图用 `--from <out>/full`。理由见 ADR 0031「L1 选中过半改跑分片全量」。
 - 0 才能合入。1 按红用例修。3 跑两套全量：`python -B tools/tia/l2_full.py <本票工作树> --output-dir <仓库外目录> --no-install`（工作树要干净、LF），退出码 0 才能合入；它和后台 L2 共用一把锁，同一时间只跑一个全量。
 - release 级（版本、打包、依赖、启动脚本）一律两套全量，再跑 `python tools/verify_portable.py`。
 - 觉得规则判低了，用 `--raise high` 或 `--raise release` 调高；不能调低。
@@ -61,7 +65,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 
 - 已知红清单里的红自动按条目的票号归因，不用写进归因文件。`decision.json` 的 `known_red.went_green` 非空就去删条目，`problems` 非空（如票已关）就修清单。
 - `l2_only` 的用例红了：`decision.json` 的 `l2_only_suspects` 列出推迟过它的合入，从里面找票归因。
-- 归因后必须补盲区：被漏选的红要么补探针记录，要么在 `tools/tia/select_tests.py` 加显式名单或回退规则，并在 `tests/test_tia_selection_694.py` 加一条用例。
+- 归因后必须补盲区：被漏选的红要么补探针记录，要么在 `tools/tia/select_tests.py` 或 `tools/tia/risk_rules.json`（`repo_scan` 等）加显式名单或回退规则，并在 `tests/test_tia_selection_694.py` 加一条用例。
 
 ## 依赖图
 
@@ -72,7 +76,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 ## 常见坑
 
 - 新加的测试 helper、夹具文件、浏览器旅程，在下一次 L2 之前图里没有记录。改到的测试文件会被直接选中，但「被新文件读的旧文件」要等 L2 后才有边。
-- 用 `git ls-files` 列出再逐个读的守卫（如 #471 重名守卫）对新增文件是盲的，已经用显式名单补；同类新守卫要加进名单。
+- 先列目录再逐个读的守卫（`git ls-files`、`rglob`、`glob`、`os.walk`，如 #471 重名守卫）对新增文件是盲的，靠 `tools/tia/risk_rules.json` 的 `repo_scan` 名单按路径触发（来源：#730 eb525322）。新写这类守卫要加一条：nodeid、触发 glob、实测秒数、why、source；超过 15 秒的只在 L1 跑。
 - 探针看不到原生脚本（`.ps1`、`.bat` 等）读了什么，改它们一律回退全量。
 - chat-dock 扩展的 `node --test` 脚本不在 pytest 里，图里没有它们。改 `extensions/chat-dock/`、`static/js/chat-dock-client.js`、`static/img/firefly-logo.*` 时由 `risk_rules.json` 的 `chat-dock` 规则强制跑：vm 脚本在 L0，Playwright 脚本在 L1。新增脚本要加进这个套件（`tests/test_tia_selection_694.py` 会核对套件和仓库里的 `*.test.cjs` 一致）。
 - 用 `python -I` 或 `-E` 起的子进程不加载探针。这类测试由 `select_tests.ISOLATED_PYTHON` 在非文档改动时整文件选中（来源：#571 wire 测试的漏检）。新测试要是用别的写法起隔离子进程（比如参数先放进变量里），正则识别不到，要改正则。

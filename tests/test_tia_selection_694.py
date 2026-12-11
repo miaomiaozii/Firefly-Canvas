@@ -6,6 +6,7 @@ L0（提交时）和 L1（合入前）遇到这些情况都返回退出码 3：p
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import gzip
 import importlib.util
@@ -34,6 +35,25 @@ def _tia694_load_run_selected():
 
 
 RS = _tia694_load_run_selected()
+
+
+def _tia694_plan(rows, full=(), rules=None, tests=None, nodeids=()):
+    """plan() 的替身输入：依赖图选择结果和改动清单都给定，不读真图。"""
+    selected = {"full": list(full), "alarms": [], "notes": [], "nodeids": list(nodeids), "new_test_files": [],
+                "node_mjs": [], "selected": len(nodeids), "reasons": {nodeid: ["改到的函数"] for nodeid in nodeids}}
+    graph = mock.Mock(tests=tests or {}, commit="0" * 40, readers_of=mock.Mock(return_value=[]))
+    with mock.patch.object(RS.st, "select_for_diff", return_value=selected), \
+            mock.patch.object(RS.st, "changed_files", return_value=rows), \
+            mock.patch.object(RS.planner, "comment_only", return_value=False):
+        return RS.planner.plan(graph, "HEAD", "HEAD", durations={}, rules=rules)
+
+
+def _tia694_green_pytest(calls: list, red: bool = False):
+    def run_pytest(tree, out, nodeids, *args, **kwargs):
+        calls.append(list(nodeids))
+        failed = [f"{nodeids[0]}::Tia694::test_red"] if red else []
+        return {"workers": 1, "rc": 1 if red else 0, "failed": failed, "counts": {}, "seconds": 0.1}
+    return run_pytest
 
 
 class DegradedGraphExitTests(unittest.TestCase):
@@ -105,9 +125,14 @@ class DegradedGraphExitTests(unittest.TestCase):
 
     def test_fallback_rule_exits_full_in_both_layers(self):
         rows = [("M", "tests/conftest.py", "tests/conftest.py")]
+        calls = []
         with mock.patch.object(RS.st, "changed_files", return_value=rows), \
-                mock.patch.object(RS.planner, "comment_only", return_value=False):
+                mock.patch.object(RS.planner, "comment_only", return_value=False), \
+                mock.patch.object(RS, "run_pytest", side_effect=_tia694_green_pytest(calls)):
             self.assert_both_layers_exit_full(self.write_graph(), "conftest.py")
+        # 只有 L0 在退回 fast 档前跑整仓扫描守卫；L1 退回的两套全量本来就包含它们。
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn(DUPLICATE_GUARD_FILE, calls[0])
 
 
 class PlanBudgetTests(unittest.TestCase):
@@ -129,6 +154,7 @@ class PlanBudgetTests(unittest.TestCase):
     def run_over_budget(self, check_ok: bool) -> tuple[int, dict, list]:
         rows = [("M", "tools/tia/plan.py", "tools/tia/plan.py")]
         checked = []
+        self.scanned = []
 
         def run_checks(checks, tree, env):
             checked.append([check["id"] for check in checks])
@@ -137,7 +163,8 @@ class PlanBudgetTests(unittest.TestCase):
                 mock.patch.object(RS.planner, "plan", side_effect=self.slow_plan(3.0)), \
                 mock.patch.object(RS.st, "changed_files", return_value=rows), \
                 mock.patch.object(RS, "run_checks", side_effect=run_checks), \
-                mock.patch.object(RS, "execute_layer", side_effect=AssertionError("超预算时不能跑测试")):
+                mock.patch.object(RS, "run_pytest", side_effect=_tia694_green_pytest(self.scanned)), \
+                mock.patch.object(RS, "execute_layer", side_effect=AssertionError("超预算时不能跑依赖图选的测试")):
             started = time.monotonic()
             code, summary = self.run_layer("L0", self.write_graph())
             self.assertLess(time.monotonic() - started, 2.5, "L0 不能等规划跑完")
@@ -150,10 +177,13 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertTrue(any("预算" in reason for reason in summary["full"]), summary)
         self.assertEqual(checked, [["py-compile", "utf8-lf"]])
         self.assertTrue(all(check["ok"] for check in summary["checks"]), summary)
+        self.assertEqual(len(self.scanned), 1, self.scanned)
+        self.assertIn(DUPLICATE_GUARD_FILE, self.scanned[0])
 
     def test_plan_over_budget_with_a_broken_file_fails_without_fast(self):
         code, summary, _ = self.run_over_budget(check_ok=False)
         self.assertEqual(code, 1, summary)
+        self.assertEqual(self.scanned, [])
 
     def test_l1_has_no_plan_budget(self):
         graph = self.write_graph()
@@ -165,31 +195,200 @@ class PlanBudgetTests(unittest.TestCase):
 
 
 class DuplicateGuardRuleTests(unittest.TestCase):
-    """#697：新增或改动的 .py 在构图时没人读过，#471 重名守卫只能靠规则选中。"""
+    """#697：新增或改动的 .py 在构图时没人读过，#471 重名守卫只能靠 repo_scan 规则选中，而且进 L0。"""
 
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="tia694-")
-        self.addCleanup(temp.cleanup)
-        path = Path(temp.name) / "graph.json.gz"
-        path.write_bytes(gzip.compress(json.dumps({
-            "commit": "0" * 40, "meta": {}, "paths": [], "functions": [], "tests": {}, "contexts": {},
-        }).encode("utf-8")))
-        self.graph = RS.st.Graph(path)
-
-    def selected_files(self, rows) -> set[str]:
-        with mock.patch.object(RS.st, "changed_files", return_value=rows):
-            return set(RS.st.select(self.graph, "HEAD", "HEAD").files)
+    def l0_tests(self, rows) -> list[str]:
+        return _tia694_plan(rows)["L0"]["tests"]
 
     def test_new_python_helper_selects_the_duplicate_guard(self):
-        files = self.selected_files([("A", None, "tests/tia694_new_browser_helper.py")])
-        self.assertIn(DUPLICATE_GUARD_FILE, files)
+        self.assertIn(DUPLICATE_GUARD_FILE, self.l0_tests([("A", None, "tests/tia694_new_browser_helper.py")]))
 
     def test_modified_python_selects_the_duplicate_guard(self):
-        files = self.selected_files([("M", "tests/history_drawer_browser.py", "tests/history_drawer_browser.py")])
-        self.assertIn(DUPLICATE_GUARD_FILE, files)
+        path = "tests/history_drawer_browser.py"
+        self.assertIn(DUPLICATE_GUARD_FILE, self.l0_tests([("M", path, path)]))
+
+    def test_deleted_python_selects_the_duplicate_guard(self):
+        # 删掉的文件还在基线里，守卫报基线过期。
+        self.assertIn(DUPLICATE_GUARD_FILE, self.l0_tests([("D", "tests/history_drawer_browser.py", None)]))
 
     def test_markdown_only_change_does_not_select_the_guard(self):
-        self.assertNotIn(DUPLICATE_GUARD_FILE, self.selected_files([("M", "docs/notes.md", "docs/notes.md")]))
+        result = _tia694_plan([("M", "docs/notes.md", "docs/notes.md")])
+        self.assertNotIn(DUPLICATE_GUARD_FILE, result["L0"]["tests"])
+
+
+class RepoScanRuleTests(unittest.TestCase):
+    """#694 裁定 2230 §4：输入是文件树本身（rglob、git ls-files、整仓 AST）的守卫，依赖图选不到，按路径规则选中。
+
+    #730 eb525322 在 tests/fault_injection 新增了重名的顶层函数。提交时 tools/fullpytest_durations.json 命中回退规则，
+    L0 直接退回 fast 档；fast 档不含 #471 守卫，全量里才红。
+    """
+
+    EB525322 = [("A", None, "tests/fault_injection/__init__.py"), ("A", None, "tests/fault_injection/fake_soon.py"),
+                ("A", None, "tests/fault_injection/test_soon_fault_matrix_730.py"),
+                ("M", "tools/fullpytest_durations.json", "tools/fullpytest_durations.json")]
+    HIDDEN_GUARD = "tests/test_canvas_hidden_attribute_semantics.py"
+
+    def test_every_entry_names_a_real_test(self):
+        entries = RS.planner.load_rules()["repo_scan"]
+        self.assertTrue(entries)
+        for entry in entries:
+            with self.subTest(nodeid=entry["nodeid"]):
+                file, *names = entry["nodeid"].split("::")
+                scope = ast.parse((ROOT / file).read_text(encoding="utf-8")).body
+                for name in names:
+                    found = [node for node in scope if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+                             and node.name == name]
+                    self.assertTrue(found, f"{file} 里没有 {name}")
+                    scope = found[0].body
+                self.assertTrue(entry["paths"])
+                self.assertGreater(entry["seconds"], 0)
+                self.assertTrue(entry["why"] and entry["source"])
+
+    def test_eb525322_puts_the_duplicate_guard_into_l0_even_when_falling_back(self):
+        result = _tia694_plan(self.EB525322, full=["tools/fullpytest_durations.json 命中回退规则 tools/fullpytest*"])
+        self.assertTrue(result["full"])
+        self.assertIn(DUPLICATE_GUARD_FILE, result["L0"]["repo_scan"])
+
+    def test_css_rule_selects_the_hidden_attribute_guard(self):
+        # #676：d06ea117 在 smart-canvas.css 加的规则让这个 glob static/css/*.css 的守卫变红。
+        path = "static/css/smart-canvas.css"
+        result = _tia694_plan([("M", path, path)])
+        self.assertIn(self.HIDDEN_GUARD, result["L0"]["tests"])
+        self.assertNotIn(DUPLICATE_GUARD_FILE, result["L0"]["tests"])
+
+    def test_scan_over_the_l0_limit_runs_in_l1_only(self):
+        slow = "tests/test_slow_scan_694.py"
+        rules = {**RS.planner.load_rules(), "repo_scan": [{
+            "nodeid": slow, "paths": ["*.py"], "seconds": RS.planner.REPO_SCAN_L0_SECONDS + 1, "why": "慢", "source": "测"}]}
+        result = _tia694_plan([("M", "app/tia694_x.py", "app/tia694_x.py")], rules=rules)
+        self.assertNotIn(slow, result["L0"]["tests"])
+        self.assertNotIn(slow, result["L0"]["repo_scan"])
+        self.assertIn(slow, result["L1"]["tests"])
+
+
+class RepoScanFallbackTests(unittest.TestCase):
+    """L0 退回 fast 档之前先跑命中的整仓扫描守卫：fast 档不含它们，红了就不必再跑 fast。"""
+
+    setUp = DegradedGraphExitTests.setUp
+    tearDown = DegradedGraphExitTests.tearDown
+    write_graph = DegradedGraphExitTests.write_graph
+    run_layer = DegradedGraphExitTests.run_layer
+
+    def run_l0(self, graph: Path, red: bool) -> tuple[int, dict, list]:
+        calls = []
+        with mock.patch.object(RS.st, "changed_files", return_value=RepoScanRuleTests.EB525322), \
+                mock.patch.object(RS.planner, "comment_only", return_value=False), \
+                mock.patch.object(RS, "run_pytest", side_effect=_tia694_green_pytest(calls, red)):
+            code, summary = self.run_layer("L0", graph)
+        return code, summary, calls
+
+    def test_green_scans_hand_over_to_fast(self):
+        code, summary, calls = self.run_l0(self.write_graph(), red=False)
+        self.assertEqual(code, RS.EXIT_FULL, summary)
+        self.assertEqual(summary["exit"], RS.EXIT_FULL)
+        self.assertIn(DUPLICATE_GUARD_FILE, calls[0])
+        # fast 档自己会跑的守卫不在这里重复跑。
+        self.assertFalse([nodeid for nodeid in calls[0] if nodeid.startswith("tests/test_canvas_frontend_sources.py")])
+        self.assertEqual(summary["repo_scan"]["failed"], [])
+
+    def test_red_scan_fails_the_commit_without_fast(self):
+        code, summary, _ = self.run_l0(self.write_graph(), red=True)
+        self.assertEqual(code, 1, summary)
+        self.assertNotIn("exit", summary)
+        self.assertTrue(summary["repo_scan"]["failed"])
+
+    def test_unreadable_graph_still_runs_the_scans(self):
+        code, summary, calls = self.run_l0(self.dir / "absent.json.gz", red=False)
+        self.assertEqual(code, RS.EXIT_FULL, summary)
+        self.assertTrue(any("依赖图" in reason for reason in summary["full"]), summary)
+        self.assertIn(DUPLICATE_GUARD_FILE, calls[0])
+
+
+class ShardedFullTests(unittest.TestCase):
+    """#694 裁定 2230 §2：L1 选中的串行估计超过全量串行一半时，直接分片跑两套插桩全量，顺带出整图。"""
+
+    SELECTED = "tests/test_known_694.py::T::test_a"
+
+    setUp = DegradedGraphExitTests.setUp
+    tearDown = DegradedGraphExitTests.tearDown
+    write_graph = DegradedGraphExitTests.write_graph
+
+    def plan_with(self, selected_seconds: float, rest_seconds: float) -> dict:
+        tests = {self.SELECTED: {"seconds": selected_seconds}, "tests/test_rest_694.py::T::test_b": {"seconds": rest_seconds}}
+        rules = {**RS.planner.load_rules(), "repo_scan": []}
+        return _tia694_plan([("M", "app/tia694_x.py", "app/tia694_x.py")], rules=rules, tests=tests,
+                            nodeids=[self.SELECTED])
+
+    def test_selection_over_half_of_full_runs_sharded_full(self):
+        result = self.plan_with(60.0, 40.0)
+        self.assertTrue(result["L1"]["full"])
+        self.assertIn("50%", result["L1"]["sharded_full"])
+        self.assertEqual(result["L1"]["tests"], [])
+        # 只影响 L1：提交时照常按图选。
+        self.assertEqual(result["full"], [])
+
+    def test_selection_up_to_half_runs_the_selection(self):
+        result = self.plan_with(50.0, 50.0)
+        self.assertFalse(result["L1"]["full"])
+        self.assertIsNone(result["L1"]["sharded_full"])
+        self.assertEqual(result["L1"]["tests"], [self.SELECTED])
+
+    def test_l1_uses_the_full_shard_count_and_l0_two_workers(self):
+        self.assertEqual(RS.L1_WORKERS, RS.fpp.DEFAULT_SHARDS)
+        self.assertEqual(RS.L1_WORKERS, 8)
+        seen = {}
+        graph = self.write_graph()
+
+        def execute_layer(layer, result, graph, tree, out, workers, *args, **kwargs):
+            seen[layer] = workers
+            return {"ok": True, "known_red": {"failed": []}}
+        for layer in ("L0", "L1"):
+            with mock.patch.object(RS, "execute_layer", side_effect=execute_layer), \
+                    mock.patch.object(RS, "write_merge_record"), contextlib.redirect_stdout(io.StringIO()):
+                RS._run_selected_main(["--layer", layer, "--graph", str(graph), "--base", "HEAD", "--head", "HEAD",
+                                       "--tree", str(ROOT), "--out", str(self.dir / layer)])
+        self.assertEqual(seen, {"L0": 2, "L1": 8})
+
+    def sharded_result(self) -> dict:
+        return {"base": "HEAD", "head": "HEAD", "level": "high", "full": [], "alarms": [], "docs_only": False,
+                "forced_suites": [], "l2_only_deferred": [], "L0": {"checks": [], "tests": [], "repo_scan": []},
+                "L1": {"full": True, "sharded_full": "L1 串行估计超过全量的 50%", "tests": []}}
+
+    def test_l1_exit_follows_the_sharded_full_run(self):
+        graph = self.write_graph()
+        for rc, expected in ((0, 0), (1, 1), (2, RS.EXIT_FULL)):
+            with self.subTest(rc=rc), \
+                    mock.patch.object(RS.planner, "plan", return_value=self.sharded_result()), \
+                    mock.patch.object(RS, "run_sharded_full",
+                                      return_value={"rc": rc, "output": "x", "log": "x.log"}) as sharded, \
+                    mock.patch.object(RS, "execute_layer", side_effect=AssertionError("不该按选中清单跑")):
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    code = RS._run_selected_main(["--layer", "L1", "--graph", str(graph), "--base", "HEAD",
+                                                  "--head", "HEAD", "--tree", str(ROOT),
+                                                  "--out", str(self.dir / f"out-{rc}")])
+                self.assertEqual(code, expected, printed.getvalue())
+                sharded.assert_called_once()
+
+    def test_sharded_full_runs_l2_full_without_installing(self):
+        out = self.dir
+        with mock.patch.object(RS.subprocess, "run", return_value=mock.Mock(returncode=1)) as run:
+            done = RS.run_sharded_full(ROOT, out)
+        command = run.call_args.args[0]
+        self.assertTrue(command[2].endswith("l2_full.py"), command)
+        self.assertEqual(command[3:], [str(ROOT), "--output-dir", str(out / "full"), "--no-install"])
+        self.assertEqual(done["rc"], 1)
+        self.assertIn("merge_graph.py", done["merge"])
+
+
+class BillingPathTests(unittest.TestCase):
+    """#694 裁定 2230 §3：下载路由和媒体服务处理付费结果的落地，归 billing。"""
+
+    def test_download_route_and_media_are_billing(self):
+        rules = RS.planner.load_rules()
+        for path in ("app/services/download_route.py", "app/services/media.py"):
+            with self.subTest(path=path):
+                self.assertEqual(RS.planner.classify(path, rules), ("billing", "high"))
 
 
 class IsolatedChildRuleTests(unittest.TestCase):
@@ -246,8 +445,10 @@ class DirectFileIsolationTests(unittest.TestCase):
         path.write_bytes(gzip.compress(json.dumps({
             "commit": "0" * 40, "meta": {}, "paths": [],
             "functions": [[self.MODULE, "work"], [self.MODULE, "other"]],
+            # 图里其余的全量用一条 6000 s 代表：否则选中部分超过全量一半，L1 改走分片全量。
             "tests": {work: {"ctx": [f"item:{work}"], "seconds": 1.0},
-                      other: {"ctx": [f"item:{other}"], "seconds": 1.0}},
+                      other: {"ctx": [f"item:{other}"], "seconds": 1.0},
+                      "tests/test_tia694_rest.py::test_rest": {"ctx": [], "seconds": 6000.0}},
             "contexts": {f"item:{work}": {"f": [0]}, f"item:{other}": {"f": [1]}},
         }).encode("utf-8")))
         self.graph = RS.st.Graph(path)
@@ -470,13 +671,16 @@ class UnknownCostTierTests(unittest.TestCase):
         self.assertEqual(RS.cost_tiers.tier("tests/test_a_694.py", merged), "medium")
 
     def test_unknown_file_skips_l0_and_is_estimated_as_slow_in_l1(self):
-        graph = mock.Mock(tests={self.KNOWN: {"seconds": 0.5}}, commit="0" * 40)
+        # 图里其余的全量用一条 6000 s 代表：否则选中部分超过全量一半，L1 改走分片全量。
+        graph = mock.Mock(tests={self.KNOWN: {"seconds": 0.5}, "tests/test_rest_694.py::T::test_b": {"seconds": 6000.0}},
+                          commit="0" * 40)
         selected = {"alarms": [], "full": [], "notes": [], "nodeids": [self.KNOWN], "new_test_files": [self.NEW],
                     "node_mjs": [], "selected": 2, "reasons": {self.KNOWN: ["改到的函数"]}}
         rows = [("A", None, self.NEW)]
+        rules = {**RS.planner.load_rules(), "repo_scan": []}
         with mock.patch.object(RS.planner.st, "select_for_diff", return_value=selected), \
                 mock.patch.object(RS.planner.st, "changed_files", return_value=rows):
-            result = RS.planner.plan(graph, "HEAD", "HEAD", durations={"tests/test_known_694.py": 0.5})
+            result = RS.planner.plan(graph, "HEAD", "HEAD", durations={"tests/test_known_694.py": 0.5}, rules=rules)
         self.assertEqual(result["L0"]["tests"], [self.KNOWN])
         self.assertIn(self.NEW, result["L1"]["tests"])
         self.assertEqual(result["L1"]["tiers"][RS.cost_tiers.UNKNOWN], 1)

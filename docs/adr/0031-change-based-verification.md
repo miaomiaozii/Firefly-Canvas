@@ -20,7 +20,7 @@
 | 层 | 触发 | 跑什么 | 时间 |
 |---|---|---|---|
 | L0 提交 | `tools/hooks/pre-commit` 调 `tools/tia/run_selected.py --layer L0` | 改动文件的逐文件检查（node-check、py-compile、json-parse、utf8-lf，改 static 下的 js/html 时加 i18n-validate，改文档时加 doc-link-check）；图选中的 fast 门禁测试；其他快档测试在 8 秒预算内按「改到的测试文件优先、再按耗时从小到大」填；计费级的 AST 沙箱哨兵 | 2 进程中位约 10 秒 |
-| L1 合入前 | 每张票合入前 `run_selected.py --layer L1 --workers 8`；合入后 `merge_graph.py` 并图 | 图选中的全部测试（含选中的浏览器旅程和 Agent 套件）加风险级别的强制套件，插桩运行 | 中位约 2 分钟 |
+| L1 合入前 | 每张票合入前 `run_selected.py --layer L1`（默认 8 个 worker，和全量分片数相同）；合入后 `merge_graph.py` 并图 | 图选中的全部测试（含选中的浏览器旅程和 Agent 套件）加风险级别的强制套件和命中的整仓扫描守卫，插桩运行；串行估计超过全量一半时改跑分片全量 | 中位约 2 分钟 |
 | L2 合入后安全网 | main 每 5 张票或每天一次，先到者为准；命中回退规则、合入前没用 `l2_full.py --no-install` 跑全量的提交，合入后立即跑 | `tools/tia/l2_full.py`：两套插桩全量，顺带重建依赖图 | 约 21 分钟，后台跑 |
 | L3 发版 | 发版、打便携包 | 两套全量、`tools/verify_portable.py`、经用户授权的少量真实付费冒烟 | 全量加人工 |
 
@@ -38,7 +38,7 @@
 
 ### 回退规则（`run_selected.py` 退出码 3）
 
-L0 收到 3 时退回 `tools/quality_gate.py fast`，所以 L0 不会比原来的 fast 门禁弱。L1 收到 3 时跑两套全量。触发条件：
+L0 收到 3 时退回 `tools/quality_gate.py fast`，所以 L0 不会比原来的 fast 门禁弱。L0 在返回 3 之前，先跑这次改动命中的整仓扫描守卫（见下文），红了直接返回 1。L1 收到 3 时跑两套全量。触发条件：
 
 - 图缺失、读不出来、记录的提交不在当前历史里、落后超过 50 个提交、距上次整图重建超过 50 个提交、构图时的 Python 或 Node 版本和本机不同、图标记为不完整。
 - 改到 `pytest.ini`、任何 `conftest.py`、`tests/stubs/`、`tools/quality_gate.py`、`tools/fullpytest*`、`tools/tia/`、`tools/process_tree.py`、`requirements*`、`package*.json`、`jsconfig.json`、`packages/`、`.python-version`、`.nvmrc`、`tools/python_version_guard.py`、`sitecustomize.py`。
@@ -49,10 +49,28 @@ L0 收到 3 时退回 `tools/quality_gate.py fast`，所以 L0 不会比原来�
 
 另有四条显式名单补探针的盲区。它们不退回全量，只把名单里的测试加进选择：
 
-- 改到任何 `.py`，都选 #471 重名守卫（`tests/test_duplicate_top_level_functions.py`）。
+- 整仓扫描守卫（`risk_rules.json` 的 `repo_scan`，见下文），含 #471 重名守卫。
 - 改到后端指纹实现或增删后端 `.py` 时，选指纹相关测试（#488）。
 - 只要不是只改文档，就选所有用 `python -I` 或 `-E` 起子进程的测试文件（`select_tests.ISOLATED_PYTHON`，在 head 上用 `git grep` 现扫）。这类子进程不读 `PYTHONPATH`，guard 的 sitecustomize 和探针都加载不进去，图里只有父进程那一侧的依赖。来源：#694 阶段 3 的变异批量全量里，`tests/test_image_adapter_wire_571.py`（#571）变红了，但依赖图没有选中它。
 - 改到 `extensions/chat-dock/`、`static/js/chat-dock-client.js` 或 `static/img/firefly-logo.*` 时（`risk_rules.json` 的 `chat-dock` 规则，medium），`extensions/chat-dock/tests/` 下 4 个纯 vm 的 `node --test` 脚本进 L0（约 1 秒），4 个 Playwright 脚本进 L1（约 64 秒）。这些脚本不在 pytest 里，插桩全量从来没跑过它们，图里没有边。来源：#694 阶段 3 的孤儿脚本清单；8 个变异里 7 个改代码的全部被这组脚本抓到（5 个在 L0，2 个在 L1），改 README 的只跑 L0。
+
+### 整仓扫描守卫（repo_scan）
+
+有一类守卫的输入是文件树本身：`git ls-files`、`rglob`、`glob`、`os.walk` 列出文件，再逐个读或做 AST。探针只记下守卫读了列表里当时有的文件，新文件、新函数和它们没有边，依赖图选不到这类守卫。
+
+- 来源：#730 的 eb525322 在 `tests/fault_injection/` 新加了顶层函数 `_encode`、`_run_adapter`、`_submit`、`_wait`，和仓库里已有的函数重名，#471 重名守卫变红。作者跑了 fast 档（9/9 通过），审查只跑了相关文件，到全量才发现。那个提交还改了 `tools/fullpytest_durations.json`，命中回退规则，L0 退回 fast，而 fast 档不含这个守卫。
+- 名单在 `tools/tia/risk_rules.json` 的 `repo_scan`：每条有 nodeid、触发路径 glob、秒数、why、source。改动路径命中触发 glob 就必选，不看依赖图，图缺失、规划超预算、命中回退规则时都照样算。
+- 单条不超过 15 秒（`plan.REPO_SCAN_L0_SECONDS`）进 L0，不占 L0 的 8 秒预算；更慢的只进 L1。L0 要退回 fast 时，先跑命中的守卫（fast 档自己会跑的跳过），红了返回 1，绿了再返回 3。
+- 盘点（#694 阶段 3 第 15 轮）：在 `tests/` 里搜 `rglob`、`glob`、`os.walk`、`os.listdir`、`git ls-files`/`ls-tree`、对仓库文件的 `ast.parse`，再对照依赖图里枚举过目录的测试，去掉只扫临时目录、夹具仓库、固定文件的。现有 24 条，串行共约 35 秒，最慢的是 #471 重名守卫，约 11.6 秒。
+- 新写的守卫只要会列目录，就要加进名单；`tests/test_tia_selection_694.py` 会核对名单里的每条 nodeid 在仓库里存在。
+
+### L1 选中过半改跑分片全量
+
+L1 的串行估计超过全量串行的 50%（`plan.L1_FULL_SHARE`）时，计划里的 `L1.sharded_full` 写明原因，`run_selected.py --layer L1` 改跑 `l2_full.py <工作树> --output-dir <out>/full --no-install`（两套插桩全量，各 8 个分片），合入后照常用 `merge_graph.py --from <out>/full` 换成整图。
+
+- 理由：L1 和全量都是 8 个进程，L1 的墙钟大约是选中比例乘全量墙钟（240ea2f0 的两套全量共约 980 秒）。过半时 L1 最多省约 490 秒，选中比例越高省得越少；而全量不受依赖图盲区的影响，合入后还能直接换整图，重置「距上次整图重建 50 个提交」的期限，清掉增量并图积累的偏差。
+- 选中过半的都是大改动：第 14 轮按图 @240ea2f0 预演，35bd02f3..09b61544 占 47%、09b61544..68f00da0 占 42%、68f00da0..1f0e8405 占 64%，三个都是 high 级。
+- l2_full 的退出码 0、1 原样交回；2（前置条件不满足，如工作树不干净）按 3 交回，由调用方跑两套全量。
 
 ### L2 与依赖图的替换
 
@@ -134,3 +152,5 @@ L0 接管 pre-commit 影响所有人。`tools/hooks/pre-commit` 有三级开关�
 - L0 只是子集，L0 绿不等于能合入；合入以 L1 为准。
 - `l2_only` 的 8 条用例守的回归最多晚 5 张票发现；8 条全被选中时，L1 省下的串行时间按图 @240ea2f0 合计约 305 秒。
 - 已知红清单里的用例在票修好之前不挡任何一层；靠条数上限、票必须开着、转绿即红来限制。
+- 整仓扫描守卫让 L0 变慢：按最近 50 个 main 提交的改动路径算，每个提交都命中至少一条，38 个命中 #471 重名守卫；命中的 L0 守卫串行中位 28.4 秒，2 进程装箱后墙钟下限中位 14.4 秒、最大 16.7 秒。命中回退规则的提交，在 fast 档之前也要多跑这一段（eb525322 实测 16.7 秒）。
+- L1 选中刚过半时改跑全量，最多比只跑选中的多花约 490 秒墙钟。

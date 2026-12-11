@@ -3,8 +3,9 @@
 
     python -B tools/tia/plan.py --graph G.json.gz --base SHA --head SHA [--raise LEVEL] [--replay] [--json]
 
-L0 = 改到的文件的逐文件检查 + 依赖图选中的快档测试（含拆开后的 fast 门禁项）。
-L1 = 依赖图选中的全部测试 ∪ 风险等级的强制套件；命中回退规则时是全量。
+L0 = 改到的文件的逐文件检查 + 依赖图选中的快档测试（含拆开后的 fast 门禁项）+ 命中的整仓扫描守卫。
+L1 = 依赖图选中的全部测试 ∪ 风险等级的强制套件 ∪ 命中的整仓扫描守卫；命中回退规则时是全量，
+串行估计超过全量一半时改为分片跑全量（sharded_full）。
 只改文档、注释的提交只跑 L0；选中却没跑的非快档测试列在 deferred，由 L2 安全网兜底。
 L2（合入后全量）和 L3（发版）不在这里规划，见 docs/adr/0031-change-based-verification.md。
 """
@@ -29,6 +30,13 @@ RULES = HERE / "risk_rules.json"
 # 单进程回放 30 个提交：预算 8 s 时 L0 墙钟中位 11.3 s；
 # 预算 6/8/10/20 s 回放 30 个提交的红测试都还在 L0 里，降预算只把变异 m22 的抓获从 L0 推到 L1。
 L0_BUDGET_SECONDS = 8.0
+# 整仓扫描守卫（risk_rules.json 的 repo_scan）单条不超过这个秒数就进 L0，不占 L0 预算（#694 裁定 2230 §4）。
+# 今天最慢的是 #471 重名守卫，约 11.6 s。
+REPO_SCAN_L0_SECONDS = 15.0
+# L1 串行估计超过全量串行的这个比例，就直接分片跑两套插桩全量（#694 裁定 2230 §2）。
+# L1 和全量都是 8 进程，L1 墙钟约等于选中比例乘全量墙钟（240ea2f0 两套共约 980 s）。
+# 过半时 L1 最多省约 490 s；全量不受图的盲区影响，合入后还能直接换整图、清掉增量并图的偏差。
+L1_FULL_SHARE = 0.5
 DOC_PATTERNS = ("docs/*", "*.md", "lessons/*", "reference/*", "LICENSE")
 TEXT_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".json", ".css", ".html", ".md", ".txt", ".ini", ".toml",
                  ".yml", ".yaml", ".svg", ".jsonl"}
@@ -95,6 +103,17 @@ def l2_only_skipped(rules: dict, changed: list[str], selected: list[str]) -> lis
                for item in selected):
             skipped.append(nodeid)
     return sorted(skipped)
+
+
+def repo_scan_tests(rules: dict, changed: list[str]) -> dict[str, list[str]]:
+    """改动路径命中触发规则的整仓扫描守卫：它们的输入是文件树本身，依赖图看不见（#730 eb525322 漏了 #471 守卫）。
+
+    不看依赖图，所以图缺失或回退全量时也能算出来。返回 L0 要跑的（不超过 REPO_SCAN_L0_SECONDS）和 L1 要跑的（全部）。
+    """
+    hits = [entry for entry in rules.get("repo_scan", ())
+            if any(fnmatch.fnmatch(path, pattern) for path in changed for pattern in entry["paths"])]
+    return {"L0": sorted(entry["nodeid"] for entry in hits if entry["seconds"] <= REPO_SCAN_L0_SECONDS),
+            "L1": sorted(entry["nodeid"] for entry in hits)}
 
 
 def load_rules(path: Path = RULES) -> dict:
@@ -255,32 +274,41 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
         spent += cost
     sandbox_globs = [pattern for name in forced_suites for pattern in rules["suites"][name].get("l0_sandboxes", ())]
     sentinels = sandbox_sentinels(graph, changed, selected, sandbox_globs, seconds) if sandbox_globs else []
-    l0 = sorted(set(l0) | set(sentinels))
-    l1 = sorted(set(nodeids) | forced_tests)
+    scans = repo_scan_tests(rules, changed)
+    l0 = sorted(set(l0) | set(sentinels) | set(scans["L0"]))
+    l1 = sorted(set(nodeids) | forced_tests | set(scans["L1"]))
     l2_only = l2_only_skipped(rules, changed, l1)
     l0 = [nodeid for nodeid in l0 if nodeid not in l2_only]
     l1 = [nodeid for nodeid in l1 if nodeid not in l2_only]
     l1_files = {nodeid.split("::", 1)[0] for nodeid in l1}
     isolate = sorted(set(selected.get("direct_files", ())) & l1_files)
     deferred = sorted(set(l1) - set(l0) - set(PER_FILE_REPLACED)) if docs_only else []
+    l1_seconds = estimate(l1)
+    full_seconds = sum(float(info["seconds"]) for info in graph.tests.values() if info.get("seconds") is not None)
+    sharded = None
+    if not full and not docs_only and full_seconds and l1_seconds > L1_FULL_SHARE * full_seconds:
+        sharded = (f"L1 串行估计 {l1_seconds:g} s，超过全量串行 {full_seconds:.0f} s 的 {L1_FULL_SHARE:.0%}："
+                   "直接分片跑两套插桩全量，顺带出整图")
     return {
         "base": base, "head": head, "level": levels[level_index], "files": files, "alarms": alarms,
         "docs_only": docs_only, "full": full, "forced_suites": forced_suites, "notes": selected["notes"],
         "L0": {"checks": per_file_checks(rows, head), "tests": l0, "commands": l0_commands,
                "fast_selected": len(fast),
                "sandbox_sentinels": sentinels, "exclude": l2_only,
+               "repo_scan": [nodeid for nodeid in scans["L0"] if nodeid not in l2_only],
                "estimated_seconds": estimate(l0)},
         "L1": None if docs_only else {
-            "full": bool(full), "tests": [] if full else l1, "commands": l0_commands + commands,
+            "full": bool(full or sharded), "sharded_full": sharded,
+            "tests": [] if full or sharded else l1, "commands": l0_commands + commands,
             "node_mjs": selected["node_mjs"], "forced": sorted(forced_tests),
-            "isolate": [] if full else isolate,
+            "isolate": [] if full or sharded else isolate,
             # 整文件或整类被选中时，运行时按这份清单剔掉只在 L2 跑的用例。
-            "exclude": [] if full else l2_only,
-            "estimated_seconds": None if full else estimate(l1),
+            "exclude": [] if full or sharded else l2_only,
+            "estimated_seconds": None if full else l1_seconds,
             "tiers": {name: sum(1 for nodeid in l1 if file_tier(nodeid) == name) for name in cost_tiers.TIERS},
         },
         "deferred_to_L2": deferred,
-        "l2_only_deferred": [] if full or docs_only else l2_only,
+        "l2_only_deferred": [] if full or sharded or docs_only else l2_only,
         "smoke_checklist": "billing" in forced_suites,
         "manual_screenshots": sorted(set(manual)),
         "selected": selected["selected"],

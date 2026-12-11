@@ -43,11 +43,6 @@ INERT_PATTERNS = ("docs/*", "*.md", "lessons/*", "reference/*", ".github/*", "LI
 FINGERPRINT_TESTS = ("tests/test_backend_version_488.py", "tests/test_refresh_cache_exit.py")
 FINGERPRINT_SOURCES = ("app/backend_source.py", "app/backend_version.py")
 FINGERPRINT_SCOPE = re.compile(r"^(?:[^/]+\.py|(?:app|plan_ir)/.+\.py)$")
-# 原生子进程（powershell/cmd/bash）读的文件，Python/Node 探针都看不到。
-# #471 重名守卫用 git ls-files 列出全部 .py 再逐个解析，探针只记到构图那一刻已有文件的读取：
-# 新增的 .py 没人「读过」，图选不到它。改到任何 .py 都选（#697：改 tests/history_drawer_browser.py 的
-# seed_store 让基线指纹失配，fast 门禁没拦住，全量才红）。整个文件约 3 s。
-DUPLICATE_GUARD = ("tests/test_duplicate_top_level_functions.py",)
 # python -I / -E 起的子进程不读 PYTHONPATH，guard 的 sitecustomize 和探针都加载不进去：子进程导入和读了什么，
 # 图里一概没有（裁定 7：变异批量全量里 test_image_adapter_wire_571 红了，图没选中）。
 # 这类测试文件在任何非惰性改动时整文件都选；文件清单在 head 上现扫，新写的也跟得上。
@@ -853,8 +848,6 @@ def select(graph: Graph, base: str, head: str) -> Selection:
         return selection
     # 依赖记录不全的测试：构图时没通过（失败、跳过、xfail）的只记到了早退之前的那部分。
     selection.add(graph.not_passed, "构图时未通过，依赖记录不全")
-    if any(path.endswith(".py") for row in rows for path in row[1:] if path):
-        selection.add_files(DUPLICATE_GUARD, "改到 .py：#471 重名守卫扫描全部模块的顶层函数")
     if any(not any(fnmatch.fnmatch(path, pattern) for pattern in INERT_PATTERNS)
            for row in rows for path in row[1:] if path):
         selection.add_files(isolated_child_tests(head), "用 python -I/-E 起子进程，探针看不到子进程的依赖")

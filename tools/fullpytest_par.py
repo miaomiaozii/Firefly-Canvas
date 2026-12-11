@@ -73,6 +73,8 @@ DEFAULT_MIN_FREE_GB = 10.0
 SKIP_DIRS = {'node_modules', 'build', 'dist', 'venv', '__pycache__'}
 AGENT_EXTRA = {'tests/test_codex_adapter.py', 'tests/test_firefly_usage.py'}
 DEFAULT_WEIGHT = 2.5  # Budget for importing each file even when no test phase was measured.
+# tools/tia/run_selected.py runs L1 with the same number of workers (#694 ruling 2230).
+DEFAULT_SHARDS = 8
 PYTEST = ['-q', '-p', 'no:cacheprovider', '-rfE', '--color=no']
 
 
@@ -555,7 +557,7 @@ def _fullpytest_main(argv: list[str] | None = None) -> int:
     parser.add_argument('worktree', nargs='?', type=Path)
     parser.add_argument('label', nargs='?', help='unique run name under --output-dir')
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--shards', type=int, default=8)
+    parser.add_argument('--shards', type=int, default=DEFAULT_SHARDS)
     parser.add_argument('--limit', type=float, default=1800.0, help='seconds per shard and serial rerun')
     parser.add_argument('--no-rerun', action='store_true')
     parser.add_argument('--suite', choices=('nonagent', 'agent'), default='nonagent')
