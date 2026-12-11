@@ -11,6 +11,7 @@
  "tests/eval/trajectory/test_soon_smoke.py": 2.07,
  "tests/eval/trajectory/test_strata.py": 2.4,
  "tests/eval/trajectory/test_stub.py": 3.2,
+ "tests/fault_injection/test_soon_fault_matrix_730.py": 51.51,
  "tests/test_agent_attachment_receipts_562.py": 31.75,
  "tests/test_agent_batch_400.py": 7.89,
  "tests/test_agent_batch_confirmation_journal_487.py": 30.4,
