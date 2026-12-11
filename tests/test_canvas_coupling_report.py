@@ -225,23 +225,23 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
         # #637 / #641: share batch geometry; project partial slots and settle pending tasks (ADR 0020).
         # #639: adopt retired image receipts through the task owner and share one render projection.
-        # #717: let the connection owner resolve mask bindings before drop and replay.
+        # #717: let explicit mask selection share the connection and undo boundaries (ADR 0020).
         self.assertEqual(rev["reverse_names"], 298)
-        self.assertEqual(rev["reverse_core_refs"], 1102)
+        self.assertEqual(rev["reverse_core_refs"], 1105)
         self.assertEqual(rev["core_dominant_names"], 195)
-        self.assertEqual(rev["core_dominant_core_refs"], 892)
+        self.assertEqual(rev["core_dominant_core_refs"], 894)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
-        for name, owner_refs in (("localEditConnectionRole", 1), ("localEditConnectionImage", 2),
-                                 ("isLocalEditMaskConnection", 4)):
+        for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
+                                            ("isLocalEditMaskConnection", 2, 4)):
             row = rows[("canvas-connections.js", name)]
-            self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (1, owner_refs, "hub"))
+            self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
         warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]
         self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (5, 1, "hub"))
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
         self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 35)
-        self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 34)
+        self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 35)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),
                                            ("clearSmartFailedGenerationTasks", 2, 2),

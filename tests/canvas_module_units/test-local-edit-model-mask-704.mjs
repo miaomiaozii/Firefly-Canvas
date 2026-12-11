@@ -3,7 +3,7 @@ import test from 'node:test';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {evaluate, JS_DIR, loadModules} from './harness.mjs';
-import {editor as baseEditor} from './smart-human-handlers-harness-392.mjs';
+import {declarations, editor as baseEditor} from './smart-human-handlers-harness-392.mjs';
 
 // #704 R1 实测 1K 单张上游成本 0.047013 USD；提示按美元写（积分随 soon 汇率变化，#703 统一），不能低于它。
 const MEASURED_1K = 0.047013;
@@ -151,13 +151,66 @@ test('#717 up to one mask image is resolved without taking the first of an unsel
     const node = e.node('target');
     assert.match(e.ctx.localEditBodyHtml(node), /smart\.localEditMaskPickImage/);
     assert.equal(e.ctx.localEditSubmissionState(node), 'maskUnready');
-    evaluate(e.ctx, `canvasState.selectedImage={nodeId:'stencil',index:1}`);
+    evaluate(e.ctx, `canvas.connections.at(-1).asset_id='b'`);
     const union = e.ctx.localEditSelectionPayload(node);
     assert.equal(union.mask_source.asset_id, 'b');
     assert.match(union.mask, /^data:image\/png;base64,/);
     evaluate(e.ctx, `canvas.connections.at(-1).asset_id='a'`);
     assert.equal(e.ctx.localEditSelectionPayload(node).mask_source.asset_id, 'a');
 });
+
+test('#717 choosing a non-first mask thumbnail saves the binding as one deliberate edit', () => {
+    const e = editor({mode:'mask', selection:[]});
+    evaluate(e.ctx, `canvasState.nodes.push({id:'stencil',type:'smart-image',images:[{asset_id:'a'},{asset_id:'b'}]});
+        canvas.connections.push({id:'mask-edge',from:'stencil',to:'target',kind:'input',role:'mask'})`);
+    evaluate(e.ctx, declarations('canvas-agent-tui.js'));
+    const thumb = e.harness.makeElement();
+    thumb.dataset.imageIndex = '1';
+    const source = e.form({'.thumb-item,.image-wrap':[thumb]});
+    source.dataset.id = 'stencil';
+    e.ctx.world.querySelectorAll = selector => selector === '.image-node' ? [source] : [];
+    Object.assign(e.ctx, {imageClickTimer:null, suppressImageClickUntil:0, suppressNodeClickUntil:0,
+        smartCascadeRuns:new Map(), syncSelectionUi(){}, scheduleComposerUpdate(){}});
+    const node = e.node('target');
+    assert.equal(e.ctx.localEditSubmissionState(node), 'maskUnready');
+    e.ctx.bindNodeEvents();
+    const click = {type:'click', detail:1, target:{closest:() => null}, preventDefault(){}, stopPropagation(){}, stopImmediatePropagation(){}};
+    thumb.dispatchEvent(click);
+    e.harness.advanceTimers();
+    evaluate(e.ctx, `canvasState.selectedImage={nodeId:'',index:-1}`);
+    const stored = e.ctx.canvasForStorage();
+    assert.equal(stored.connections.find(edge => edge.id === 'mask-edge').asset_id, 'b');
+    assert.equal(e.ctx.localEditSubmissionState(node), 'ready');
+    assert.equal(node.userTouchedAt, 1234);
+    assert.equal(e.ctx.contentDirty, true);
+});
+
+for(const [error, approximate, disabled, message] of [
+    ['empty', false, true, 'smart.localEditMaskEmpty'],
+    ['empty', true, false, 'smart.localEditMaskPreviewApproximate'],
+    ['alpha', false, true, 'smart.localEditMaskNoAlpha'],
+]){
+    test(`#717 a connected mask preview of ${message} sets submit readiness even with a brush`, async () => {
+        const e = editor({mode:'mask', selection:[{w:2,points:[[1,1]]}], maskSourceSize:[8,8],
+            localEditMaskOptions:{channel:error === 'alpha' ? 'alpha' : 'auto'}});
+        evaluate(e.ctx, `canvasState.nodes.push({id:'stencil',type:'smart-image',images:[{asset_id:'mask-png'}]});
+            canvas.connections.push({from:'stencil',to:'target',kind:'input',role:'mask',asset_id:'mask-png'})`);
+        const [preview, prompt, submit, notice] = Array.from({length:4}, () => e.harness.makeElement());
+        Object.assign(preview, {complete:true, naturalWidth:8, naturalHeight:8, closest:() => null});
+        prompt.value = 'paint a cat';
+        const form = e.form({'[data-local-edit-preview]':[preview], '[data-local-edit-role="prompt"]':[prompt],
+            '[data-local-edit-submit]':[submit], '[data-local-edit-mask-notice]':[notice]});
+        e.ctx.fetch = async url => {
+            assert.match(url, /\/media\/mask-png$/);
+            return {ok:true, blob:async () => ({})};
+        };
+        e.ctx.previewConnectedLocalEditMask = async () => ({error, approximate});
+        e.ctx.bindLocalEditNodeControls(form, e.node('target'));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(notice.textContent, message);
+        assert.equal(submit.disabled, disabled);
+    });
+}
 
 test('#704 a mask counts only when strokes were drawn on a known original size', () => {
     const e = editor({mode:'mask', selection:[]});

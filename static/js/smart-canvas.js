@@ -10749,19 +10749,35 @@ function localEditOriginalItem(node){
 function localEditOriginalUnavailableText(node){
     return tr(Object.hasOwn(node, 'source_media_id') ? 'smart.localEditPinnedOriginalUnavailable' : 'smart.localEditNeedOriginal');
 }
+function localEditMaskAssets(source){
+    return new Map((source?.images || []).filter(item => item && isLocalEditOriginalItem({...item, role:''}))
+        .map(image => [image.asset_id, image]));
+}
 function localEditMaskInput(node){
     const edges = (canvas?.connections || []).filter(edge => edge?.to === node.id && edge.kind === 'input' && edge.role === 'mask');
     const edge = edges.length === 1 ? edges[0] : null;
-    const source = edge && canvasState.nodes.find(item => item.id === edge.from);
-    const images = source?.images || [];
-    const eligible = item => item && isLocalEditOriginalItem({...item, role:''});
-    const byAsset = new Map(images.filter(eligible).map(image => [image.asset_id, image]));
-    const selected = canvasState.selectedImage;
-    const item = edge?.asset_id ? byAsset.get(edge.asset_id)
-        : source && selected?.nodeId === source.id && selected.index >= 0 ? images[selected.index]
-        : byAsset.size === 1 ? byAsset.values().next().value : null;
-    return {connected:edges.length > 0, asset:eligible(item) ? item : null,
-        ambiguous:!edge?.asset_id && byAsset.size > 1 && !eligible(item)};
+    const byAsset = localEditMaskAssets(edge && canvasState.nodes.find(item => item.id === edge.from));
+    const item = edge?.asset_id ? byAsset.get(edge.asset_id) : byAsset.size === 1 ? byAsset.values().next().value : null;
+    return {connected:edges.length > 0, asset:item || null, ambiguous:!edge?.asset_id && byAsset.size > 1};
+}
+function pinPendingLocalEditMaskSelection(sourceId, assetId){
+    if(!assetId || !canvas || canvas.versionRestoreRequiresReload) return false;
+    const edges = (canvas.connections || []).filter(isLocalEditMaskConnection);
+    const pending = edges.filter(edge => edge.from === sourceId && !edge.asset_id
+        && edges.filter(other => other.to === edge.to).length === 1);
+    if(!pending.length) return false;
+    const byAsset = localEditMaskAssets(canvasState.nodes.find(node => node.id === sourceId));
+    if(byAsset.size < 2 || !byAsset.has(assetId)) return false;
+    const targets = canvasState.nodes.filter(node => node.type === NODE_TYPE_LOCAL_EDIT && pending.some(edge => edge.to === node.id));
+    if(!targets.length) return false;
+    // Focus is transient; an explicit choice resolves each pending binding once, without replacing any existing pin.
+    const action = beginSmartNodeInputEdit(targets);
+    pushUndo();
+    const ids = new Set(targets.map(node => node.id));
+    pending.forEach(edge => { if(ids.has(edge.to)) edge.asset_id = assetId; });
+    finishSmartNodeHumanEdit(action);
+    scheduleSave();
+    return true;
 }
 function localEditMaskOptions(node){
     const options = node.localEditMaskOptions || {};
@@ -13683,7 +13699,7 @@ function bindLocalEditNodeControls(el, node){
     const maskPreviewState = () => {
         if(node.mode !== 'mask' || !localEditMaskInput(node).asset) return '';
         if(!maskPreview) return 'maskPreview';
-        const mayHaveWhite = maskPreview.error === 'empty' && (maskPreview.approximate || (!maskOnly?.checked && localEditHasMaskBrush(node)));
+        const mayHaveWhite = maskPreview.error === 'empty' && maskPreview.approximate;
         if(maskPreview.error && !mayHaveWhite) return 'maskInvalid';
         return '';
     };
@@ -14115,6 +14131,10 @@ function bindNodeEvents(){
                     // Composer 绑定节点本身；这里记录图层焦点，用于交叠时置顶和工具栏目标。
                     canvasState.selectedImage = {nodeId:target.targetNodeId, index:target.imageIndex};
                     if(smartCascadeAnyRunning()) smartCascadeSilentSelection = false;
+                    if(pinPendingLocalEditMaskSelection(target.targetNodeId, target.image?.asset_id)){
+                        render();
+                        return;
+                    }
                     syncSelectionUi();
                     scheduleComposerUpdate(180);
                 }, 220);

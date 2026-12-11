@@ -297,6 +297,9 @@ const LOCAL_EDIT_MASK_MAX_EDGE = 16384;
 const LOCAL_EDIT_MASK_MAX_PIXELS = 150_000_000;
 const LOCAL_EDIT_MASK_ANALYSIS_PIXELS = 4_194_304;
 const LOCAL_EDIT_MASK_OVERLAY_EDGE = 1024;
+// RESEARCH-1211 §D1.2：只作提示，不作校验；经验值、未校准；须与后端饱和阈值同步。
+const LOCAL_EDIT_MASK_SATURATION_THRESHOLD = .5;
+const LOCAL_EDIT_MASK_SATURATED_FRACTION = .1;
 
 function localEditMaskTooLarge(width, height){
     return Math.max(width, height) > LOCAL_EDIT_MASK_MAX_EDGE || width * height > LOCAL_EDIT_MASK_MAX_PIXELS;
@@ -429,7 +432,7 @@ function localEditMaskGrayscale(rgba, channel, alpha, invert){
         opaque++;
         const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
         const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        if((max - min) * 2 > max) vivid++;
+        if(max - min > max * LOCAL_EDIT_MASK_SATURATION_THRESHOLD) vivid++;
         if(channel === 'auto' && alpha){
             sum[0] += r; sum[1] += g; sum[2] += b;
             squares[0] += r * r; squares[1] += g * g; squares[2] += b * b;
@@ -448,7 +451,7 @@ function localEditMaskGrayscale(rgba, channel, alpha, invert){
         }
         gray[p] = invert ? 255 - level : level;
     }
-    return {gray, saturated:!useAlpha && vivid > opaque * .1};
+    return {gray, saturated:!useAlpha && vivid > opaque * LOCAL_EDIT_MASK_SATURATED_FRACTION};
 }
 
 function localEditMaskResampleAxis(input, width, height, size, first, extent, horizontal){

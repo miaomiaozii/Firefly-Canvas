@@ -26,7 +26,7 @@ _USER_MASK_MAX_EDGE = 16384
 _USER_MASK_MAX_PIXELS = 150_000_000
 _USER_MASK_FORMATS = ('PNG', 'JPEG', 'WEBP')
 _BINARY_LUT = [0] * 128 + [255] * 128
-# RESEARCH-1211 §D1.2/§G(7): saturation is a hint, not a validity check; warn above 10% of A>127 pixels.
+# RESEARCH-1211 §D1.2/§G(7): warn above 10% of A>127 pixels; an empirical, uncalibrated hint, not a validity check.
 _SATURATED_FRACTION = 0.10
 
 

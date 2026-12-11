@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+from os import stat_result
 from pathlib import Path
 import shutil
 from threading import Event
@@ -15,9 +16,10 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageChops, ImageDraw
 
 import main
+from app.routers.api_ai import _MAX_UPLOAD_BYTES
 from app.services import generation, soon_runware
 from app.services.projects import is_persisted_local_edit_mask
-from firefly_projects import ProjectStore
+from firefly_projects import LOCAL_EDIT_RECEIPTS_NAME, ProjectStore
 
 
 _NB3 = 'runware/google-gemini-nano-banana-3'
@@ -306,6 +308,25 @@ def test_717_connected_archived_mask_is_binary_on_wire_and_soft_in_composite(mas
     assert conflict.status_code == 409 and len(h.runware.submits) == 1
 
 
+def _assert_no_model_or_receipt(h):
+    assert h.runware.submits == [] and h.runware.checkpoints == [] and h.downloads == []
+    assert not (h.store.root / h.project / LOCAL_EDIT_RECEIPTS_NAME).exists()
+    assert h.history() == []
+
+
+def test_717_rejects_all_black_connected_mask_with_brush(mask_edit_704):
+    h = mask_edit_704
+    _, body = _connection_mask_request(h, Image.new('L', h.base.size))
+    body['selection']['mask'] = _data_url_704(_png_704(_mask()))
+
+    response = h.submit(**body)
+
+    assert response.status_code == 400, response.text
+    assert response.json()['detail'] == (
+        '蒙版里没有白色区域（白色 = 要重绘的区域）；如果你的蒙版用黑色表示重绘，请打开「反相」。')
+    _assert_no_model_or_receipt(h)
+
+
 @pytest.mark.parametrize('case,message', [
     ('unbound', '蒙版'),
     ('different-image', '蒙版'),
@@ -314,14 +335,34 @@ def test_717_connected_archived_mask_is_binary_on_wire_and_soft_in_composite(mas
     ('missing-source', '蒙版'),
     ('two-edges', '只能连一张'),
     ('wrong-mode', '蒙版'),
+    ('foreign-project', '连入的蒙版无法读取，请重新选择本项目中的图片'),
+    ('traversal', '媒体资源标识无效'),
 ])
-def test_717_rejects_unowned_or_unready_mask_before_provider_or_receipt(mask_edit_704, case, message):
+def test_717_rejects_unowned_or_unready_mask_before_provider_or_receipt(mask_edit_704, monkeypatch, case, message):
     h = mask_edit_704
-    _, body = _connection_mask_request(h, _mask(), link=case != 'unbound', source_asset=case != 'different-image',
+    mask = _mask()
+    _, body = _connection_mask_request(h, mask, link=case != 'unbound', source_asset=case != 'different-image',
                                        channel='alpha' if case == 'no-alpha' else 'auto')
     # A valid brush cannot make an explicitly invalid connection safe for paid generation.
-    body['selection']['mask'] = _data_url_704(_png_704(_mask()))
-    if case == 'missing-source':
+    body['selection']['mask'] = _data_url_704(_png_704(mask))
+    if case in ('foreign-project', 'traversal'):
+        asset_id = '../synthetic-mask'
+        if case == 'foreign-project':
+            other_project = h.store.create_project('Other synthetic project')['id']
+            other_mask = _mask(box=(100, 100, 200, 200))
+            asset_id = h.store.import_media(other_project, _png_704(other_mask), 'mask.png', 'image/png')['asset_id']
+        body['selection']['mask_source']['asset_id'] = asset_id
+        open_project = h.store.open_project
+
+        # Mutation guards reject these IDs; simulate an invalid saved binding to exercise submit-time validation.
+        def open_with_invalid_mask(project_id):
+            opened = open_project(project_id)
+            if project_id == h.project:
+                h.node(opened['canvas'], 'mask-source')['images'] = [{'asset_id': asset_id}]
+            return opened
+
+        monkeypatch.setattr(h.store, 'open_project', open_with_invalid_mask)
+    elif case == 'missing-source':
         del body['selection']['mask_source']
     elif case == 'wrong-mode':
         body.update(mode='modify', selection=[200, 200, 300, 300])
@@ -336,8 +377,38 @@ def test_717_rejects_unowned_or_unready_mask_before_provider_or_receipt(mask_edi
         }}], base_revision=body['base_revision'])
         body['base_revision'] = h.canvas()['revision']
     response = h.submit(**body)
-    assert response.status_code == 400 and message in response.text, response.text
-    assert h.history() == [] and h.runware.submits == [] and h.downloads == []
+    assert response.status_code == 400 and message in response.json()['detail'], response.text
+    _assert_no_model_or_receipt(h)
+
+
+def test_717_rejects_connected_mask_over_upload_limit_without_reading(mask_edit_704, monkeypatch):
+    h = mask_edit_704
+    asset_id, body = _connection_mask_request(h, _mask())
+    mask_path = Path(h.store.media_record(h.project, asset_id)['path'])
+    original_stat, original_read = Path.stat, Path.read_bytes
+    read_mask = False
+
+    def stat(path, *args, **kwargs):
+        result = original_stat(path, *args, **kwargs)
+        if path == mask_path:
+            return stat_result((*result[:6], _MAX_UPLOAD_BYTES + 1, *result[7:]))
+        return result
+
+    def read_bytes(path):
+        nonlocal read_mask
+        if path == mask_path:
+            read_mask = True
+            raise OSError('test must not read an oversized mask')
+        return original_read(path)
+
+    monkeypatch.setattr(Path, 'stat', stat)
+    monkeypatch.setattr(Path, 'read_bytes', read_bytes)
+    response = h.submit(**body)
+
+    _assert_no_model_or_receipt(h)
+    assert not read_mask, 'oversized connected mask reached read_bytes()'
+    assert response.status_code == 400, response.text
+    assert response.json()['detail'] == '连入的蒙版文件过大，超过单个上传文件的大小上限'
 
 
 def test_704_mask_mode_settles_new_output_preserving_outside_and_upstream(mask_edit_704):
