@@ -13,6 +13,10 @@ shown to pass on the diagnostic serial rerun (or all candidates with --no-rerun)
 Exit and .done status: 0 clean, 1 failures or policy violations, 2 incomplete.
 No .done means no verdict. Treat test logs as private run evidence.
 
+Before a run starts, interrupted runs' <directory>/*/work-* scratch is removed
+and exit 75 (no .done) refuses to start while the output or system temp volume
+has less than --min-free-gb (or FIREFLY_FULLPYTEST_MIN_FREE_GB, default 10) free.
+
 The quality-gate envelope supplies per-worker private runtime, project, home
 and temp roots, Python socket/DNS and subprocess hooks, a Node preload for
 supported tool launches, and a loopback deny proxy for supported browser
@@ -40,9 +44,10 @@ from pathlib import Path, PureWindowsPath
 if __package__:
     from firefly_json_io import write_json_atomic
     from tools.process_tree import ProcessJob, kill_process_tree
-    from tools import quality_gate as gate
+    from tools import disk_guard, quality_gate as gate
 else:
     from process_tree import ProcessJob, kill_process_tree
+    import disk_guard
     import quality_gate as gate
 
     # Import the writer from this runner's checkout without changing pytest's
@@ -55,6 +60,16 @@ else:
 
 
 DURATIONS = Path(__file__).with_name('fullpytest_durations.json')
+# #746: sysexits' EX_TEMPFAIL, i.e. free space and retry. Not 3: that is pytest's INTERNAL_ERROR and
+# #694's EXIT_FULL / EXIT_REFUSED in tools/tia; shards also report pytest's 0-5 and 124 on timeout.
+EXIT_LOW_DISK = 75
+MIN_FREE_ENV = 'FIREFLY_FULLPYTEST_MIN_FREE_GB'
+# #746: 12-11 a run on a 1.7 GiB-free D: died of ENOSPC mid-run. Sampled at 2 s on the review-1212b
+# acceptance run: one suite peaks at ~1.3 GiB (work-* 1.17 / 1.29 GiB, %TEMP% +0.69 / +0.00 GiB,
+# largest drop in free space 1.24 / 1.34 GiB, non-Agent / Agent). 10 GiB leaves room for two full
+# runs side by side plus env and source snapshots (300 MB+ each). A false refusal costs one
+# cleanup; a full disk costs a whole run and false reds.
+DEFAULT_MIN_FREE_GB = 10.0
 SKIP_DIRS = {'node_modules', 'build', 'dist', 'venv', '__pycache__'}
 AGENT_EXTRA = {'tests/test_codex_adapter.py', 'tests/test_firefly_usage.py'}
 DEFAULT_WEIGHT = 2.5  # Budget for importing each file even when no test phase was measured.
@@ -390,6 +405,8 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
     rerun = None
     with tempfile.TemporaryDirectory(prefix='work-', dir=output, ignore_cleanup_errors=True) as temporary:
         scratch = Path(temporary).resolve()
+        # A killed runner skips TemporaryDirectory cleanup; the record lets a later start reclaim it.
+        disk_guard.claim_work_dir(scratch, label=label, tree=str(tree))
         proxy_events = scratch / 'proxy-events.jsonl'
         with gate.BrowserDenyProxy(proxy_events) as proxy:
             executions = run_workers(tree, output, scratch, proxy.url, groups, args.limit)
@@ -455,6 +472,37 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
     return verdict
 
 
+def refuse_low_disk(output: Path, cli_threshold: float | None) -> int | None:
+    """Reclaim interrupted scratch, then refuse a run the free space cannot carry to the end."""
+    # Removed whole, as TemporaryDirectory does on a normal exit: work-* holds per-shard runtime, home
+    # and temp roots, caches, receipts, event journals and pytest basetemp; logs and verdicts go to output.
+    for path, reason in disk_guard.interrupted_work_dirs(output):
+        size = disk_guard.tree_size(path)
+        error = disk_guard.remove_tree(path)
+        outcome = f'could not remove ({error})' if error else 'removed'
+        print(f'fullpytest: {outcome} interrupted scratch {path} ({disk_guard.gib(size)}; {reason})', file=sys.stderr)
+    raw = os.environ.get(MIN_FREE_ENV, '').strip()
+    if cli_threshold is not None:
+        threshold, source = cli_threshold, '--min-free-gb'
+    elif raw:
+        threshold, source = raw, MIN_FREE_ENV
+    else:
+        threshold, source = DEFAULT_MIN_FREE_GB, 'default'
+    try:
+        threshold = float(threshold)
+    except ValueError:
+        threshold = math.nan
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError(f'{source} must be a finite, non-negative number of GiB, not {raw or cli_threshold!r}')
+    shortfalls = disk_guard.free_space_shortfalls(
+        {'output-dir': output, 'temp': Path(tempfile.gettempdir())}, int(threshold * disk_guard.GIB))
+    for item in shortfalls:
+        print(f'fullpytest: refusing to start: {item["volume"]} has {disk_guard.gib(item["free"])} free, '
+              f'{disk_guard.gib(item["required"])} required ({source}) for {item["role"]} {item["path"]}; '
+              f'free space, or lower --min-free-gb / {MIN_FREE_ENV}', file=sys.stderr)
+    return EXIT_LOW_DISK if shortfalls else None
+
+
 def _fullpytest_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('worktree', nargs='?', type=Path)
@@ -468,6 +516,9 @@ def _fullpytest_main(argv: list[str] | None = None) -> int:
     parser.add_argument('--baseline', type=Path, help='explicit historical IDs, for classification only')
     parser.add_argument('--durations', type=Path, default=DURATIONS, help='shard weights (default: repository seed)')
     parser.add_argument('--seed', type=Path, nargs='+', help='write a new durations.json from pytest duration logs instead of running')
+    parser.add_argument('--min-free-gb', type=float,
+                        help=f'free GiB required on the output and temp volumes (env {MIN_FREE_ENV}, '
+                             f'default {DEFAULT_MIN_FREE_GB:g}); below it exit {EXIT_LOW_DISK}')
     args = parser.parse_args(argv)
     output = args.output_dir.resolve()
     try:
@@ -490,6 +541,8 @@ def _fullpytest_main(argv: list[str] | None = None) -> int:
         tree = args.worktree.resolve(strict=True)
         if output.is_relative_to(tree):
             parser.error('--output-dir must be outside the worktree')
+        if (refused := refuse_low_disk(output, args.min_free_gb)) is not None:
+            return refused
         files = test_files(tree, args.suite, args.match)
         if not files:
             parser.error('no test files selected')

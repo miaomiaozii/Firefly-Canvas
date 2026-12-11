@@ -80,6 +80,7 @@
 - 不变量：证据目录必须在仓库外；任何 guard 阻断事件或 retry 证据事件即判失败；首次失败永久保留不被重试覆盖；预算超限 exit 124 且不能靠超时/跳过/重试制造绿色；dirty worktree 保留并在报告记录。
 - #497：共享拒绝代理无法识别调用者，不能按发生时间归给正在运行的步骤。共享阻断仍是门级 S0（没有失败步骤时显示 `boundary-events`）；既有可忽略的控制面噪声分类不变。
 - #512：`report.json` 的 `termination` 独立记录纯总预算超限（`mode_budget_only`）、未完成步骤及原因（`incomplete_steps`），以及实际失败、前置条件、S0、retry 与工作树变化。同一轮可有多个原因，`first_failure` 与退出码仍是原有契约。
+- 全量 pytest 磁盘护栏（#746）：`tools/fullpytest_par.py` 启动时先回收同一 `--output-dir` 下中断残留的 `<label>/work-*`，再检查 output-dir 盘和系统临时目录盘的剩余空间。任一盘不足时以退出码 75（`EXIT_LOW_DISK`，sysexits 的 EX_TEMPFAIL；不写 `.done`）拒绝启动，stderr 写明盘符、剩余和所需。不用 3：3 是 pytest 的 INTERNAL_ERROR，也是 #694 `tools/tia` 的 `EXIT_FULL`、`EXIT_REFUSED`；runner 其余退出码为 0 通过、1 有红或策略违规、2 不完整或用法错误，分片超时记 124。阈值优先级为 `--min-free-gb` > `FIREFLY_FULLPYTEST_MIN_FREE_GB` > `DEFAULT_MIN_FREE_GB`（10 GiB：验收全量实测单套峰值约 1.3 GiB，留出两套并发和 env、源码快照的余量，依据见常量旁注释），非法值退出码 2。持有者判定见 `tools/disk_guard.py`：run 在 work 目录写 `fullpytest-owner.json`（pid、进程创建时间、主机）；只有持有进程已退出或 PID 被复用才回收，没有可用记录的目录 24 小时未变才回收，持有进程仍在的目录永不删除。work-* 整棵删除：其中只有各分片的 runtime/home/temp 根目录、缓存、receipt、事件日志和 pytest basetemp，正常结束时 TemporaryDirectory 也整删，日志和结果写在 output-dir。测试：`tests/test_fullpytest_disk_guard_746.py`。
 
 ### Agent 方案应用（#475）
 
