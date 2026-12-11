@@ -103,7 +103,7 @@ class PaidImageHarness:
             response = self.client.get(self.task_url(task_id) + '?recover=0')
             assert response.status_code == 200, response.text
             result = response.json()
-            if result['status'] in {'succeeded', 'failed', 'timeout'}:
+            if result['status'] in {'succeeded', 'partial_failed', 'failed', 'timeout'}:
                 return result
             time.sleep(0.02)
         pytest.fail(f'task did not settle: {result}')
