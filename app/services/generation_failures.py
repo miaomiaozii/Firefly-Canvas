@@ -217,7 +217,7 @@ _SECRET = re.compile(
     r'(?i)(?:https?://[^\s<>"\']+|(?:bearer|basic)\s+[^\s,;"\']+|'
     r'["\']?(?:[\w-]*(?:key|token|secret|password|authorization|credential|signature|cookie)[\w-]*)["\']?\s*[:=]\s*'
     r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s,;}]*)|(?a:[\w+/=.-]{20,}))')
-# 本地生成的 soon 客户端任务号（#720，纯随机串）是用户拿去用量里对账的凭据，不是密钥；
+# 由客户端自己生成的 soon 任务号（#720，纯随机串）是用户拿去用量里对账的凭据，不是密钥；
 # 只放过整串恰好是这个形状的，粘连了别的字符就照样抹掉。
 _CLIENT_TASK_ID = re.compile(r'ff-[0-9a-f]{32}')
 
