@@ -47,8 +47,11 @@ else:
     )
 
 
-# MISSION.md requires the pre-commit gate to finish within 30 seconds.
+# 30 s 是提示预算（MISSION.md）：超出只告警，不 kill、不改退出码。机器忙不忙是噪声，
+# 不该挡提交（#694 裁定；满载时 fast 实测 28–32 s）。
 MODE_BUDGETS = {"fast": 30}
+# 卡死上限：到这里才 kill 步骤并返回 124。取预算的 10 倍，留足满载余量，又不让卡住的步骤拖住提交。
+MODE_HANG_LIMITS = {"fast": 300}
 
 
 STEP_DEFINITIONS = {
@@ -1461,7 +1464,8 @@ if (typeof globalThis.WebSocket === 'function') {
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     budget_help = ", ".join(
-        f"{mode} ({MODE_BUDGETS[mode]} s)" for mode in MODE_BUDGETS
+        f"{mode} ({MODE_BUDGETS[mode]} s advisory, {MODE_HANG_LIMITS[mode]} s hang limit)"
+        for mode in MODE_BUDGETS
     )
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2696,10 +2700,12 @@ def default_evidence_dir(mode: str) -> Path:
     return Path(tempfile.gettempdir()) / "firefly-quality-gate" / f"{stamp}-{mode}-{os.getpid()}"
 
 
-def effective_budget(declared_budget: int) -> float:
+def effective_budget(
+    declared_budget: int, variable: str = "FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS"
+) -> float:
     if os.environ.get("FIREFLY_TEST_MODE") != "1":
         return float(declared_budget)
-    raw_value = os.environ.get("FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS", "").strip()
+    raw_value = os.environ.get(variable, "").strip()
     if not raw_value:
         return float(declared_budget)
     try:
@@ -2893,23 +2899,6 @@ def final_failure_verdict(
     return final_exit_code, first_failure
 
 
-def _mode_budget_failure(
-    final_exit_code: int, elapsed: float, run_budget: float, *, writing_evidence: bool = False
-) -> dict | None:
-    if elapsed > run_budget and final_exit_code == 0:
-        return {
-            "name": "mode-budget",
-            "status": "timed-out",
-            "exit_code": 124,
-            "message": (
-                "mode budget was exceeded while writing quality gate evidence"
-                if writing_evidence
-                else "mode budget was exceeded during quality gate finalization"
-            ),
-        }
-    return None
-
-
 def _report_termination(
     configured_steps: tuple[str, ...],
     steps: list[dict],
@@ -2917,7 +2906,6 @@ def _report_termination(
     budget_prevented: dict[str, str],
     *,
     mode_budget_exceeded: bool,
-    mode_budget_only: bool,
     s0_boundary_failure: bool,
     retry_detected: bool,
     worktree_changed: bool,
@@ -2926,7 +2914,7 @@ def _report_termination(
     precondition_failures = [name for name, status in statuses.items() if status == "precondition-failed"]
     omission = (
         "omitted-after-workspace-precondition" if "execution-workspace" in precondition_failures
-        else "omitted-after-budget-break"
+        else "omitted-after-hang-limit"
     )
     incomplete_steps = []
     for name in configured_steps:
@@ -2941,7 +2929,6 @@ def _report_termination(
             continue
         incomplete_steps.append({"name": name, "reason": reason})
     all_passed = all(statuses.get(name) == "passed" for name in configured_steps)
-    # A timeout can leave work unfinished without proving that the work failed.
     no_failures = not any((
         failed_steps, precondition_failures, s0_boundary_failure, retry_detected,
         worktree_changed,
@@ -2950,7 +2937,6 @@ def _report_termination(
         "all_configured_steps_passed": all_passed,
         "no_real_or_boundary_failures": no_failures,
         "mode_budget_exceeded": mode_budget_exceeded,
-        "mode_budget_only": mode_budget_only and all_passed and no_failures,
         "incomplete_steps": incomplete_steps,
         "failed_steps": failed_steps,
         "precondition_failures": precondition_failures,
@@ -2969,7 +2955,7 @@ def verdict_reasons(
         "fully offline dry run; no real provider traffic is possible inside the isolated envelope",
         "S0/S1/S2 block; S3 is recorded only",
         "evidence retry policy: zero retries allowed, first failure always preserved",
-        f"budget {MODE_BUDGETS[mode]}s ({mode} mode)",
+        f"advisory budget {MODE_BUDGETS[mode]}s, hang limit {MODE_HANG_LIMITS[mode]}s ({mode} mode)",
     ]
     if final_exit_code != 0:
         reasons.append(f"gate failed with exit code {final_exit_code}")
@@ -2998,6 +2984,9 @@ def main(argv: list[str] | None = None) -> int:
     evidence_dir.mkdir(parents=True, exist_ok=True)
     budget = MODE_BUDGETS[args.mode]
     run_budget = effective_budget(budget)
+    hang_limit = effective_budget(
+        MODE_HANG_LIMITS[args.mode], "FIREFLY_QUALITY_GATE_TEST_HANG_LIMIT_SECONDS"
+    )
     started_at = utc_now()
     started = time.monotonic()
     before = git_state(repo_root)
@@ -3065,10 +3054,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
                 for group_kind, group_names in execution_groups(configured_steps, fast=True):
-                    remaining = run_budget - (time.monotonic() - started)
+                    remaining = hang_limit - (time.monotonic() - started)
                     if remaining <= 0:
                         for name in group_names:
-                            budget_prevented[name] = "budget-before-group"
+                            budget_prevented[name] = "hang-limit-before-group"
                             command = STEP_DEFINITIONS[name](sys.executable)
                             steps.append(
                                 {
@@ -3080,7 +3069,7 @@ def main(argv: list[str] | None = None) -> int:
                                     "status": "timed-out",
                                     "exit_code": 124,
                                     "stdout_tail": "",
-                                    "stderr_tail": "mode budget exhausted before step started",
+                                    "stderr_tail": "hang limit reached before step started",
                                     **({'failure_diagnostics': {'completeness': 'incomplete', 'failures': []}} if is_private_test_step(name, command) else {}),
                                     "guard_events": [],
                                     "retry_events": [],
@@ -3142,7 +3131,7 @@ def main(argv: list[str] | None = None) -> int:
                     }
 
                     def run_group_step(name: str) -> tuple[dict, str | None]:
-                        step_remaining = run_budget - (time.monotonic() - started)
+                        step_remaining = hang_limit - (time.monotonic() - started)
                         if step_remaining <= 0:
                             return {
                                 "name": name,
@@ -3153,9 +3142,9 @@ def main(argv: list[str] | None = None) -> int:
                                 "status": "timed-out",
                                 "exit_code": 124,
                                 "stdout_tail": "",
-                                "stderr_tail": "mode budget exhausted before parallel worker started",
+                                "stderr_tail": "hang limit reached before parallel worker started",
                                 **({'failure_diagnostics': {'completeness': 'incomplete', 'failures': []}} if is_private_test_step(name, commands[name]) else {}),
-                            }, "budget-before-worker"
+                            }, "hang-limit-before-worker"
                         step_environment = dict(environment)
                         if name in FAST_APP_STEPS:
                             # App steps must not share settings, project files or temporary state.
@@ -3248,10 +3237,6 @@ def main(argv: list[str] | None = None) -> int:
         changed_during_run=changed_during_run,
     )
     elapsed = time.monotonic() - started
-    budget_failure = _mode_budget_failure(final_exit_code, elapsed, run_budget)
-    if budget_failure is not None:
-        final_exit_code = budget_failure["exit_code"]
-        first_failure = budget_failure
     # #361：删不掉的临时目录是进程泄漏线索，但也可能只是退出竞态，不改变 verdict。
     workspace_leftovers = remove_execution_workspace(run_root)
     report = {
@@ -3259,6 +3244,8 @@ def main(argv: list[str] | None = None) -> int:
         "mode": args.mode,
         "budget_seconds": budget,
         "effective_budget_seconds": run_budget,
+        "hang_limit_seconds": MODE_HANG_LIMITS[args.mode],
+        "effective_hang_limit_seconds": hang_limit,
         "started_at": started_at,
         "ended_at": utc_now(),
         "duration_seconds": round(time.monotonic() - started, 3),
@@ -3304,7 +3291,6 @@ def main(argv: list[str] | None = None) -> int:
     termination = _report_termination(
         configured_steps, steps, failed_steps, budget_prevented,
         mode_budget_exceeded=elapsed > run_budget,
-        mode_budget_only=budget_failure is not None,
         s0_boundary_failure=bool(blocking_event_attribution) or any(
             finding["severity"] == "S0" for finding in findings
         ),
@@ -3314,27 +3300,23 @@ def main(argv: list[str] | None = None) -> int:
     report["termination"] = termination
     write_report(evidence_dir, report)
     elapsed = time.monotonic() - started
-    budget_failure = _mode_budget_failure(final_exit_code, elapsed, run_budget, writing_evidence=True)
-    if budget_failure is not None:
-        final_exit_code = budget_failure["exit_code"]
-        report["ended_at"] = utc_now()
-        report["duration_seconds"] = round(time.monotonic() - started, 3)
-        report["verdict"] = "failed"
-        report["final_exit_code"] = final_exit_code
-        report["first_failure"] = budget_failure
-        termination["mode_budget_only"] = (
-            termination["all_configured_steps_passed"] and termination["no_real_or_boundary_failures"]
-        )
-    late_overrun = elapsed > run_budget and not termination["mode_budget_exceeded"]
-    if budget_failure is not None or late_overrun:
-        # A late overrun is evidence even if an earlier failure controls the verdict.
+    if elapsed > run_budget and not termination["mode_budget_exceeded"]:
         termination["mode_budget_exceeded"] = True
+        report["ended_at"] = utc_now()
+        report["duration_seconds"] = round(elapsed, 3)
         write_report(evidence_dir, report)
     # #370：提交前 hook 依赖 stderr 展示各步红点，不必读取 evidence JSON。
     for step in report.get("steps", []):
         print(
             f"[{step['status']}] {step['name']}"
             f" ({step.get('duration_seconds', 0)}s, exit={step.get('exit_code')})",
+            file=sys.stderr,
+        )
+    # stderr 保持 ASCII：调用方按本地代码页（GBK）解码管道，中文在 PYTHONIOENCODING=utf-8 下会解码失败。
+    if termination["mode_budget_exceeded"]:
+        print(
+            f"[warning] {args.mode} took {report['duration_seconds']}s, over the {budget}s"
+            " advisory budget; warning only, the exit code reflects step results.",
             file=sys.stderr,
         )
     print(
@@ -3344,6 +3326,7 @@ def main(argv: list[str] | None = None) -> int:
                 "verdict": report["verdict"],
                 "final_exit_code": report["final_exit_code"],
                 "duration_seconds": report["duration_seconds"],
+                "budget_exceeded": termination["mode_budget_exceeded"],
                 "evidence_dir": report["evidence_dir"],
             },
             ensure_ascii=False,

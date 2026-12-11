@@ -105,6 +105,11 @@ class MergeIncrementTests(unittest.TestCase):
         self.assertEqual(graph["meta"]["complete"], "1")
         self.assertEqual(graph["meta"]["increments"], [{"commit": NEW, "from": OLD, "tests": 1}])
 
+    def test_l2_only_tests_deferred_by_the_merge_are_remembered_for_l2(self):
+        deferred = ["tests/test_slow.py::test_sixty[60s]"]
+        graph = MG.merge_increment(_old_graph(), _partial_graph(), NEW, set(), deferred)
+        self.assertEqual(graph["meta"]["increments"][-1]["l2_only"], deferred)
+
     def test_rerun_test_gets_its_new_edges_only(self):
         graph = self.merged()
         edges = _names(graph, "tests/test_a.py::test_one")
@@ -244,7 +249,7 @@ class InstrumentedL1RecordTests(unittest.TestCase):
         result = {"base": self.head, "level": "medium", "full": [], "alarms": [], "docs_only": False,
                   "forced_suites": [], "L0": {"checks": [], "tests": [], "commands": []},
                   "L1": {"full": False, "tests": ["tests/test_a.py::test_one"], "commands": []}}
-        executed = mock.Mock(return_value={"ok": True, "wall_seconds": 0.0})
+        executed = mock.Mock(return_value={"ok": True, "wall_seconds": 0.0, "known_red": {"failed": []}})
         with mock.patch.object(RS.planner, "plan", return_value=result), \
                 mock.patch.object(RS, "execute_layer", executed), \
                 contextlib.redirect_stdout(io.StringIO()):

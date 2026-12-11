@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -252,6 +253,29 @@ class SelectedL0HookTests(unittest.TestCase):
         self.assertIn("note.txt", committed)
         self.assertNotIn("unstaged.txt", committed, "写工作树的树不能改动真正的暂存区")
         self.assertIn("?? unstaged.txt", git(self.repo, "status", "--porcelain").stdout)
+
+    def test_clone_switch_returns_to_the_fast_gate(self):
+        self.wire(selector_exit=0, gate_exit=1)
+        git(self.repo, "config", "firefly.precommitGate", "fast")
+        result = git(self.repo, "commit", "-m", "fast only")
+        self.assertNotEqual(result.returncode, 0, "回退到 fast 档后，fast 红就要挡住")
+        self.assertIn("fake quality gate ran", result.stderr)
+        self.assertNotIn("fake selector ran", result.stderr)
+
+    def test_env_switch_returns_to_the_fast_gate_for_one_commit(self):
+        self.wire(selector_exit=1, gate_exit=0)
+        with mock.patch.dict(os.environ, {"FIREFLY_PRECOMMIT_GATE": "fast"}):
+            result = git(self.repo, "commit", "-m", "fast only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("fake selector ran", result.stderr)
+
+    def test_unknown_switch_value_runs_the_fast_gate(self):
+        self.wire(selector_exit=0, gate_exit=1)
+        with mock.patch.dict(os.environ, {"FIREFLY_PRECOMMIT_GATE": "L0-typo"}):
+            result = git(self.repo, "commit", "-m", "typo")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fake quality gate ran", result.stderr)
+        self.assertNotIn("fake selector ran", result.stderr)
 
 
 if __name__ == "__main__":

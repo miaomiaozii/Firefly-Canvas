@@ -1,0 +1,6 @@
+{
+ "_doc": "#694 已知红清单，规则见 tools/tia/known_red.py 和 docs/agents/change-based-verification.md。每条：nodeid（精确到用例）、ticket（开着的票号）、source（在哪次运行里红的）、approved（同意人和日期）。最多 5 条；加条目要评审同意。",
+ "_example": {"nodeid": "tests/test_x.py::XTests::test_y[param]", "ticket": 725,
+              "source": "L2 @240ea2f0 decision.json red_alone", "approved": "评审人 2026-12-11"},
+ "entries": []
+}

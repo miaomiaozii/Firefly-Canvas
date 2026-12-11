@@ -70,16 +70,17 @@
 
 ### 质量门（quality gates）
 
-- 稳定符号：`tools/quality_gate.py` 的 `MODE_BUDGETS`、`MODE_STEPS`（fast 30 秒、九步）、`execution_groups`（#661 的并行组）、`GUARD_SOURCE`（硬拒绝）、`build_severity_findings`（S0/S1/S2/S3）、`RETRY_POLICY` 与 `main`。
+- 稳定符号：`tools/quality_gate.py` 的 `MODE_BUDGETS`（fast 30 秒，提示预算）、`MODE_HANG_LIMITS`（fast 300 秒，卡死上限）、`MODE_STEPS`（九步）、`execution_groups`（#661 的并行组）、`GUARD_SOURCE`（硬拒绝）、`build_severity_findings`（S0/S1/S2/S3）、`RETRY_POLICY` 与 `main`。
 - 最相关测试：`tests/test_quality_gate.py`（外连拒绝、重试不能转绿、首败保留、预算和子树回收、写入隔离与归属）。
 - 权威依据：MISSION.md 与 issue #21/#39/#655。
-- #370：剩余预算允许时继续跑后续步骤；`report["steps"]` 和 stderr 都保留逐步结果。退出码累积最严重值：124 超时 > 2 前置不成立 > 1 步骤红。
+- #370：没到卡死上限就继续跑后续步骤；`report["steps"]` 和 stderr 都保留逐步结果。退出码累积最严重值：124 卡死 > 2 前置不成立 > 1 步骤红。
+- #694：超出 30 秒提示预算只告警（stderr `[warning]`、`termination.mode_budget_exceeded`、摘要 `budget_exceeded`），不 kill、不改退出码；到 `MODE_HANG_LIMITS` 才 kill 步骤并返回 124。理由：负载高时 fast 28–32 秒，机器忙不该挡提交（#694 裁定）。
 - 提交前 hook（#370、#694）：`tools/hooks/pre-commit` 跑按改动选的 L0（`tools/tia/run_selected.py --layer L0`），选择器退出码 3 时退回 `python tools/quality_gate.py fast`（模式是位置参数不是 `--mode`），分层见 `docs/agents/change-based-verification.md` 和 ADR 0031；一次性绕过 `FIREFLY_SKIP_PRECOMMIT=1 git commit ...`；安装/检查：`python tools/install_git_hooks.py`（= `git config core.hooksPath tools/hooks`，`--check` / `--uninstall`）。hook 文件跟着代码走，不要往 `.git/hooks/` 拷副本。
 - 最相关测试（#370）：`tests/test_quality_gate.py::test_fast_mode_keeps_running_later_steps_after_an_early_failure`、`::test_fast_mode_reports_every_failing_step_not_just_the_first`、`ContinueOnFailureExitCodeTests`；`tests/test_pre_commit_hook.py`（真 `git commit` 被红门拦住 / 绿门放行 / 幂等安装 / 缺 hook 文件时拒绝安装）。
 - Windows 进程回收（#361）：`tools/process_tree.py` 的 `ProcessJob` 负责门级兜底；`kill_process_tree` 在启动器先退出时从原始进程句柄取得生存窗口，`select_orphan_children(children, root_started_at, root_exited_at)` 筛选该窗口内创建的候选。回收证据不足的进程会有误杀风险，因此不做猜测。
-- 不变量：证据目录必须在仓库外；任何 guard 阻断事件或 retry 证据事件即判失败；首次失败永久保留不被重试覆盖；预算超限 exit 124 且不能靠超时/跳过/重试制造绿色；dirty worktree 保留并在报告记录。
+- 不变量：证据目录必须在仓库外；任何 guard 阻断事件或 retry 证据事件即判失败；首次失败永久保留不被重试覆盖；卡死上限 exit 124，超出提示预算只告警；不能靠超时/跳过/重试制造绿色；dirty worktree 保留并在报告记录。
 - #497：共享拒绝代理无法识别调用者，不能按发生时间归给正在运行的步骤。共享阻断仍是门级 S0（没有失败步骤时显示 `boundary-events`）；既有可忽略的控制面噪声分类不变。
-- #512：`report.json` 的 `termination` 独立记录纯总预算超限（`mode_budget_only`）、未完成步骤及原因（`incomplete_steps`），以及实际失败、前置条件、S0、retry 与工作树变化。同一轮可有多个原因，`first_failure` 与退出码仍是原有契约。
+- #512：`report.json` 的 `termination` 独立记录超出提示预算（`mode_budget_exceeded`，#694 起只告警）、未完成步骤及原因（`incomplete_steps`），以及实际失败、前置条件、S0、retry 与工作树变化。同一轮可有多个原因，`first_failure` 与退出码仍是原有契约。
 - 全量 pytest 磁盘护栏（#746）：`tools/fullpytest_par.py` 启动时先回收同一 `--output-dir` 下中断残留的 `<label>/work-*`，再检查 output-dir 盘和系统临时目录盘的剩余空间。任一盘不足时以退出码 75（`EXIT_LOW_DISK`，sysexits 的 EX_TEMPFAIL；不写 `.done`）拒绝启动，stderr 写明盘符、剩余和所需。不用 3：3 是 pytest 的 INTERNAL_ERROR，也是 #694 `tools/tia` 的 `EXIT_FULL`、`EXIT_REFUSED`；runner 其余退出码为 0 通过、1 有红或策略违规、2 不完整或用法错误，分片超时记 124。阈值优先级为 `--min-free-gb` > `FIREFLY_FULLPYTEST_MIN_FREE_GB` > `DEFAULT_MIN_FREE_GB`（10 GiB：验收全量实测单套峰值约 1.3 GiB，留出两套并发和 env、源码快照的余量，依据见常量旁注释），非法值退出码 2。持有者判定见 `tools/disk_guard.py`：run 在 work 目录写 `fullpytest-owner.json`（pid、进程创建时间、主机）；只有持有进程已退出或 PID 被复用才回收，没有可用记录的目录 24 小时未变才回收，持有进程仍在的目录永不删除。work-* 整棵删除：其中只有各分片的 runtime/home/temp 根目录、缓存、receipt、事件日志和 pytest basetemp，正常结束时 TemporaryDirectory 也整删，日志和结果写在 output-dir。测试：`tests/test_fullpytest_disk_guard_746.py`。
 
 ### Agent 方案应用（#475）

@@ -10,6 +10,10 @@
 #     python tools/install_git_hooks.py
 # 只跳过这次提交：
 #     FIREFLY_SKIP_PRECOMMIT=1 git commit ...
+# 退回旧的 fast 档（不跑 L0）：
+#     FIREFLY_PRECOMMIT_GATE=fast git commit ...        这一次
+#     git config firefly.precommitGate fast             这个克隆以后都是（git config --unset 恢复）
+#     所有人：把下面 default_gate 改成 fast 提交合入（见 docs/agents/change-based-verification.md）
 #
 # 门在临时沙箱中检查当前工作树（包括未暂存改动），而不是只检查暂存区。
 
@@ -34,9 +38,20 @@ else
     exit 1
 fi
 
+# 全员回退开关：L0 出问题时改成 fast，一行提交就回到 #694 之前的行为。
+default_gate=l0
+gate=${FIREFLY_PRECOMMIT_GATE:-$(git config --get firefly.precommitGate 2>/dev/null)}
+gate=${gate:-$default_gate}
+if [ "$gate" != "l0" ] && [ "$gate" != "fast" ]; then
+    echo "pre-commit: 不认识的门禁档位 '$gate'（只认 l0 / fast），按 fast 跑。" >&2
+    gate=fast
+fi
+
 status=3
 selector=tools/tia/run_selected.py
-if [ -f "$selector" ]; then
+if [ "$gate" = "fast" ]; then
+    echo "pre-commit: 门禁档位 fast，不跑 L0。" >&2
+elif [ -f "$selector" ]; then
     # 选测器按「工作树」选：在临时索引里 add -A 再 write-tree，真正的暂存区不动。
     # 提交时 git 设的 GIT_INDEX_FILE 可能是 index.lock 或 commit -a 的临时索引，从它复制。
     real_index=${GIT_INDEX_FILE:-$(git rev-parse --git-path index)}

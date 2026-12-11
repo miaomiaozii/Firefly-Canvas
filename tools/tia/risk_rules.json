@@ -126,5 +126,24 @@
              "static/project-list.html": "tests/test_browser_runner_journeys.py::test_browser_runner_journey[native-browser]",
              "static/global-settings.html": "tests/test_browser_runner_journeys.py::test_browser_runner_journey[global-settings-smoke]"}
   }
- }
+ },
+ "_l2_only_doc": "#694 裁定：这些用例不进 L0/L1，只在 L2 两套全量里跑；它们守的回归最多晚 5 张票（L2 每 5 张票或每天一次）发现。精确到用例和参数。用例所在的测试文件本身被改时照常进 L1。每次 L1 把选中却推迟的这些用例记进依赖图 meta.increments，L2 红时据此列出嫌疑合入。",
+ "l2_only": [
+  {"nodeid": "tests/test_paid_history_lock_553.py::test_paid_result_retains_owner_when_history_is_locked[video-60s]",
+   "why": "故意锁 60 s 的场景，约 65 s；[video-12s] 留在 L1 守同一条路径", "source": "#694 PHASE3 §15.7 第 7 项"},
+  {"nodeid": "tests/test_paid_history_lock_553.py::test_paid_result_retains_owner_when_history_is_locked[image-60s]",
+   "why": "同上，约 63 s；[image-12s] 留在 L1", "source": "#694 PHASE3 §15.7 第 7 项"},
+  {"nodeid": "tests/test_project_video_sibling_recovery_579.py::test_restart_twice_only_gets_unarchived_original_siblings[n2-last]",
+   "why": "五组参数各 21–25 s；L1 留 n2-first 和 n3-second（两种兄弟数、首个和中间断点）", "source": "#694 PHASE3 §15.7 第 8 项"},
+  {"nodeid": "tests/test_project_video_sibling_recovery_579.py::test_restart_twice_only_gets_unarchived_original_siblings[n3-first]",
+   "why": "同上", "source": "#694 PHASE3 §15.7 第 8 项"},
+  {"nodeid": "tests/test_project_video_sibling_recovery_579.py::test_restart_twice_only_gets_unarchived_original_siblings[n3-last]",
+   "why": "同上", "source": "#694 PHASE3 §15.7 第 8 项"},
+  {"nodeid": "tests/eval/trajectory/test_offline.py::test_stub_check_reports_observed_pipeline_separately_from_model_metrics",
+   "why": "起 9 个子进程，约 52 s", "source": "#694 PHASE3 §15.7 第 9 项"},
+  {"nodeid": "tests/test_agent_cli_boundary.py::TestAgentCliSpawnBoundary::test_agent_unit_tests_produce_no_subprocess_executable_events",
+   "why": "在守卫下重跑 4 个 agent 测试模块，约 27 s；那 4 个模块自己照常按图选", "source": "#694 PHASE3 §15.7 第 10 项"},
+  {"nodeid": "tests/test_history_undo_receipts_594.py::test_count_keeps_latest_64_deletions_per_project",
+   "why": "70 个检查点的循环，约 27 s", "source": "#694 PHASE3 §15.7 第 11 项"}
+ ]
 }

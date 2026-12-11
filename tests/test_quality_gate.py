@@ -40,6 +40,7 @@ from tools.quality_gate import (
     EXIT_HOOKS_INSTALLED,
     GUARD_SOURCE,
     MODE_BUDGETS,
+    MODE_HANG_LIMITS,
     MODE_STEPS,
     STEP_DEFINITIONS,
     blocking_guard_events,
@@ -467,6 +468,7 @@ class GateWiringTests(unittest.TestCase):
 
     def test_gate_configures_only_fast_and_its_nine_steps(self):
         self.assertEqual(MODE_BUDGETS, {"fast": 30})
+        self.assertEqual(MODE_HANG_LIMITS, {"fast": 300})
         self.assertEqual(MODE_STEPS, {"fast": (
             "javascript-syntax",
             "javascript-types",
@@ -593,7 +595,6 @@ class GateTerminationTests(InProcessGateFixture):
             "all_configured_steps_passed": True,
             "no_real_or_boundary_failures": True,
             "mode_budget_exceeded": False,
-            "mode_budget_only": False,
             "incomplete_steps": [],
             "failed_steps": [],
             "precondition_failures": [],
@@ -611,7 +612,24 @@ class GateTerminationTests(InProcessGateFixture):
         self.assertIsNone(report["first_failure"])
         self.assert_termination(report)
 
-    def test_only_finalization_crosses_the_mode_budget(self):
+    def test_slow_step_past_the_budget_is_not_killed_and_only_warns(self):
+        def spawn(command, _root, _environment):
+            if command == STEP_DEFINITIONS["javascript-types"](sys.executable):
+                self.elapsed = 45.0
+
+        result = self.run_gate(spawn=spawn, FIREFLY_QUALITY_GATE_PARALLEL_WORKERS="1")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[warning] fast", result.stderr)
+        self.assertIn('"budget_exceeded": true', result.stdout)
+        report = self.report()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertIsNone(report["first_failure"])
+        self.assertEqual([step["name"] for step in report["steps"]], list(MODE_STEPS["fast"]))
+        self.assertTrue(all(step["status"] == "passed" for step in report["steps"]))
+        self.assert_termination(report, mode_budget_exceeded=True)
+
+    def test_finalization_past_the_budget_only_warns(self):
         git_state = quality_gate.git_state
         snapshots = []
 
@@ -625,15 +643,15 @@ class GateTerminationTests(InProcessGateFixture):
         with mock.patch.object(quality_gate, "git_state", side_effect=slow_final_snapshot):
             result = self.run_gate(verify_git=True)
 
-        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[warning] fast", result.stderr)
         report = self.report()
         self.assertEqual(report["effective_budget_seconds"], 30)
-        self.assertEqual(report["first_failure"]["name"], "mode-budget")
-        self.assertIn("finalization", report["first_failure"]["message"])
+        self.assertIsNone(report["first_failure"])
         self.assertTrue(all(step["status"] == "passed" for step in report["steps"]))
-        self.assert_termination(report, mode_budget_exceeded=True, mode_budget_only=True)
+        self.assert_termination(report, mode_budget_exceeded=True)
 
-    def test_only_evidence_write_crosses_the_mode_budget(self):
+    def test_evidence_write_past_the_budget_only_warns(self):
         write_report = quality_gate.write_report
 
         def slow_write(evidence_dir, report):
@@ -643,27 +661,28 @@ class GateTerminationTests(InProcessGateFixture):
         with mock.patch.object(quality_gate, "write_report", side_effect=slow_write) as writer:
             result = self.run_gate()
 
-        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[warning] fast", result.stderr)
         self.assertEqual(writer.call_count, 2)
         report = self.report()
-        self.assertEqual(report["final_exit_code"], 124)
-        self.assertEqual(report["first_failure"]["name"], "mode-budget")
-        self.assertIn("writing quality gate evidence", report["first_failure"]["message"])
-        self.assert_termination(report, mode_budget_exceeded=True, mode_budget_only=True)
+        self.assertEqual(report["final_exit_code"], 0)
+        self.assertIsNone(report["first_failure"])
+        self.assert_termination(report, mode_budget_exceeded=True)
 
-    def test_child_timeout_is_not_a_mode_budget_only_termination(self):
+    def test_child_timeout_is_a_hang_not_a_budget_overrun(self):
         def spawn(command, _root, _environment):
             if command == STEP_DEFINITIONS["surface-contract"](sys.executable):
                 return StepResponse(timed_out=True)
 
         result = self.run_gate(
-            spawn=spawn, FIREFLY_TEST_MODE="1", FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS="8",
+            spawn=spawn, FIREFLY_TEST_MODE="1", FIREFLY_QUALITY_GATE_TEST_HANG_LIMIT_SECONDS="8",
         )
 
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         report = self.report()
         self.assertEqual(report["budget_seconds"], 30)
-        self.assertEqual(report["effective_budget_seconds"], 8)
+        self.assertEqual(report["hang_limit_seconds"], 300)
+        self.assertEqual(report["effective_hang_limit_seconds"], 8)
         self.assertEqual(report["first_failure"]["name"], "surface-contract")
         self.assertEqual(report["first_failure"]["status"], "timed-out")
         self.assert_termination(
@@ -679,7 +698,7 @@ class GateTerminationTests(InProcessGateFixture):
             if command == STEP_DEFINITIONS["javascript-syntax"](sys.executable):
                 return StepResponse(returncode=7)
             if command == STEP_DEFINITIONS["javascript-types"](sys.executable):
-                self.elapsed = 31.0
+                self.elapsed = 301.0
                 return StepResponse(timed_out=True)
 
         result = self.run_gate(spawn=spawn, FIREFLY_QUALITY_GATE_PARALLEL_WORKERS="1")
@@ -694,10 +713,10 @@ class GateTerminationTests(InProcessGateFixture):
             mode_budget_exceeded=True, failed_steps=["javascript-syntax"],
             incomplete_steps=[
                 {"name": "javascript-types", "reason": "in-flight-timeout"},
-                {"name": "canvas-coupling", "reason": "budget-before-worker"},
-                {"name": "excel-api-smoke", "reason": "budget-before-group"},
-                {"name": "surface-contract", "reason": "budget-before-group"},
-                *({"name": name, "reason": "omitted-after-budget-break"} for name in MODE_STEPS["fast"][5:]),
+                {"name": "canvas-coupling", "reason": "hang-limit-before-worker"},
+                {"name": "excel-api-smoke", "reason": "hang-limit-before-group"},
+                {"name": "surface-contract", "reason": "hang-limit-before-group"},
+                *({"name": name, "reason": "omitted-after-hang-limit"} for name in MODE_STEPS["fast"][5:]),
             ],
         )
 
@@ -2905,7 +2924,30 @@ class GateRetryIntegrationTests(GateFixture):
 
 
 class GateProcessIntegrationTests(GateFixture):
-    def test_mode_budget_timeout_is_red_and_uses_exit_code_124(self):
+    def test_real_step_past_the_budget_passes_with_a_warning(self):
+        (self.fixture_root / "tests" / "test_product_surface_behavior.py").write_text(
+            "import time\n"
+            "import unittest\n\n"
+            "class SlowContract(unittest.TestCase):\n"
+            "    def test_contract(self):\n"
+            "        time.sleep(2)\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_gate(
+            FIREFLY_TEST_MODE="1",
+            FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS="1",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[warning] fast", result.stderr)
+        report = self.report()
+        self.assertEqual(report["effective_budget_seconds"], 1)
+        self.assertEqual(report["verdict"], "passed")
+        self.assertTrue(report["termination"]["mode_budget_exceeded"])
+        self.assertGreaterEqual(report["duration_seconds"], 2)
+
+    def test_hang_limit_timeout_is_red_and_uses_exit_code_124(self):
         (self.fixture_root / "tests" / "test_product_surface_behavior.py").write_text(
             "import time\n"
             "import unittest\n\n"
@@ -2917,15 +2959,15 @@ class GateProcessIntegrationTests(GateFixture):
 
         result = self.run_gate(
             FIREFLY_TEST_MODE="1",
-            FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS="1",
+            FIREFLY_QUALITY_GATE_TEST_HANG_LIMIT_SECONDS="1",
         )
 
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         report = self.report()
-        self.assertEqual(report["budget_seconds"], 30)
-        self.assertEqual(report["effective_budget_seconds"], 1)
+        self.assertEqual(report["hang_limit_seconds"], 300)
+        self.assertEqual(report["effective_hang_limit_seconds"], 1)
         self.assertEqual(report["first_failure"]["status"], "timed-out")
-        # A completed five-second sleep would mean the gate did not enforce its budget.
+        # A completed five-second sleep would mean the gate did not enforce its hang limit.
         self.assertLess(report["duration_seconds"], 5)
         # #361：报告要说清楚本轮子进程到底挂进作业了没有。挂不上不是错（受限环境），
         # 但不能闭着不说——那样只有主动杀树在兜底，没人知道。
@@ -2955,7 +2997,7 @@ class GateProcessIntegrationTests(GateFixture):
             "    time.sleep(0.2)\n"
         )
         # 故意把漏网进程放在 fast 的**第一个** unittest 步骤（javascript-syntax 跑的就是
-        # tests/test_canvas_frontend_sources.py，见 setUp 里的桩）：预算一到它一定已经在跑，
+        # tests/test_canvas_frontend_sources.py，见 setUp 里的桩）：卡死上限一到它一定已经在跑，
         # 不会出现「还没轮到这一步就超时」的飘。桩自己 20 秒后会退出，不会漏在后台。
         (self.fixture_root / "tests" / "test_canvas_frontend_sources.py").write_text(
             "import subprocess, sys, time\n"
@@ -2970,7 +3012,7 @@ class GateProcessIntegrationTests(GateFixture):
 
         result = self.run_gate(
             FIREFLY_TEST_MODE="1",
-            FIREFLY_QUALITY_GATE_TEST_BUDGET_SECONDS="3",
+            FIREFLY_QUALITY_GATE_TEST_HANG_LIMIT_SECONDS="3",
         )
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         report = self.report()

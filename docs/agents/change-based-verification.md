@@ -8,6 +8,9 @@
 - 退出码：0 通过；1 有检查或测试红；3 选择器不敢选（缺图、图过期、环境不符、命中回退规则），hook 自动改跑 `python tools/quality_gate.py fast`。
 - 规划超过 5 秒（大的计费或持久化改动）时，L0 只做逐文件检查，然后同样用退出码 3 退回 fast；输出里的 `full` 写着原因。
 - 一次性跳过：`FIREFLY_SKIP_PRECOMMIT=1 git commit ...`，和原来一样。
+- 退回旧的 fast 档（不跑 L0）：这一次 `FIREFLY_PRECOMMIT_GATE=fast git commit ...`；这个克隆 `git config firefly.precommitGate fast`（`--unset` 恢复）；所有人：把 `tools/hooks/pre-commit` 里的 `default_gate=l0` 改成 `fast` 提交合入。L0 误拦或卡住时先用这个。
+- fast 档超过 30 秒只在 stderr 打 `[warning]`，退出码只看测试结果；300 秒才按卡死 kill，返回 124。
+- 输出里 `run.known_red.failed` 是已知红清单里的红，不算失败；`went_green` 非空说明票修好了，删掉 `tools/tia/known_red.json` 里的条目再提交。
 - 只看会跑什么、不执行：`python -B tools/tia/plan.py --graph "$(git rev-parse --git-common-dir)/tia/graph.json.gz" --head HEAD`。
 - 不给 `--base` 时，差异从依赖图记录的提交算起。每次合入后都并图（见下文），这个提交就是你开分支时的 main；有人合入后没并图，差异会多含他的改动，只多选。
 
@@ -24,6 +27,7 @@ python -B tools/tia/run_selected.py --layer L1 --head HEAD --workers 8 --out <�
 - 0 才能合入。1 按红用例修。3 跑两套全量：`python -B tools/tia/l2_full.py <本票工作树> --output-dir <仓库外目录> --no-install`（工作树要干净、LF），退出码 0 才能合入；它和后台 L2 共用一把锁，同一时间只跑一个全量。
 - release 级（版本、打包、依赖、启动脚本）一律两套全量，再跑 `python tools/verify_portable.py`。
 - 觉得规则判低了，用 `--raise high` 或 `--raise release` 调高；不能调低。
+- `risk_rules.json` 的 `l2_only` 用例选中了也不跑，列在输出的 `l2_only_deferred`，并图时记进图里，由 L2 补跑。改到它们所在的测试文件时照常在 L1 跑。
 - 输出里的 `smoke_checklist` 是计费类改动的「建议真机冒烟」，只列不跑；要真跑必须经用户授权。
 - L2 有没处理完的红时，禁止 push。
 
@@ -55,6 +59,8 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <仓库外目录> -
 python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --reuse --attributed <归因文件>
 ```
 
+- 已知红清单里的红自动按条目的票号归因，不用写进归因文件。`decision.json` 的 `known_red.went_green` 非空就去删条目，`problems` 非空（如票已关）就修清单。
+- `l2_only` 的用例红了：`decision.json` 的 `l2_only_suspects` 列出推迟过它的合入，从里面找票归因。
 - 归因后必须补盲区：被漏选的红要么补探针记录，要么在 `tools/tia/select_tests.py` 加显式名单或回退规则，并在 `tests/test_tia_selection_694.py` 加一条用例。
 
 ## 依赖图

@@ -38,6 +38,7 @@ import cost_tiers  # noqa: E402
 import firefly_json_io  # noqa: E402
 import fullpytest_par as fpp  # noqa: E402
 import instrument  # noqa: E402
+import known_red  # noqa: E402
 import plan as planner  # noqa: E402
 import select_tests as st  # noqa: E402
 
@@ -155,7 +156,7 @@ def slots_for(nodeids: list[str], seconds: dict[str, float], workers: int,
 
 
 def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, float], workers: int,
-               bytecode: Path, limit: float, instrument_run: bool = False, isolate=frozenset()) -> dict:
+               bytecode: Path, limit: float, instrument_run: bool = False, isolate=frozenset(), exclude=()) -> dict:
     if not nodeids:
         return {"workers": 0, "rc": 0, "failed": [], "counts": {}, "seconds": 0.0}
     original = fpp.gate.isolated_environment
@@ -174,7 +175,8 @@ def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, flo
         for position, members in enumerate(slot):
             name = f"w{index}" if position == 0 else f"w{index}-{position}"
             listed = out / f"select-{name}.txt"
-            listed.write_text("".join(nodeid + "\n" for nodeid in members), encoding="utf-8", newline="\n")
+            listed.write_text("".join(nodeid + "\n" for nodeid in members)
+                              + "".join(f"-{nodeid}\n" for nodeid in exclude), encoding="utf-8", newline="\n")
             probe = ["-p", "tia_pytest"] if instrument_run else []
             groups[name] = [*probe, "-p", "tia_select", f"--tia-select={listed}", "tests"]
             slot_names[-1].append(name)
@@ -239,8 +241,25 @@ def run_commands(commands: list[list[str] | str], tree: Path, out: Path) -> list
     return results
 
 
+def apply_known_red(tests: dict, nodeids: list[str], tree: Path, graph_ids: set[str] | None = None,
+                    ticket_state=None) -> dict:
+    """已知红清单（tools/tia/known_red.py）：清单里的红单列、不算失败；转绿或清单本身有问题都算失败。
+
+    清单按被测的树读：清单跟代码一起评审，删条目和修复应该在同一个提交里。
+    """
+    entries, problems = known_red.read_known_red(tree / known_red.LIST_RELATIVE)
+    valid, more = known_red.check_known_red(entries, graph_ids, ticket_state)
+    problems = problems + more
+    split = known_red.split_known_red(tests["failed"], nodeids, valid)
+    # worker 崩了就不知道哪些真跑过，不判转绿；崩溃本身已经判红。
+    went_green = [] if tests.get("broken") else split["went_green"]
+    ok = not split["others"] and not tests.get("broken") and not went_green and not problems
+    return {"ok": ok, "failed": split["failed"], "went_green": went_green, "problems": problems,
+            "listed": len(valid)}
+
+
 def execute_layer(layer: str, result: dict, graph: st.Graph, tree: Path, out: Path, workers: int, bytecode: Path,
-                  limit: float = 1800.0, instrument: bool = False) -> dict:
+                  limit: float = 1800.0, instrument: bool = False, ticket_state=None) -> dict:
     started = time.monotonic()
     out.mkdir(parents=True, exist_ok=True)
     seconds = {nodeid: float(info["seconds"]) for nodeid, info in graph.tests.items() if info.get("seconds") is not None}
@@ -250,11 +269,13 @@ def execute_layer(layer: str, result: dict, graph: st.Graph, tree: Path, out: Pa
     nodeids, commands = layer_plan["tests"], layer_plan.get("commands", [])
     # L0 有 10 秒预算，不为隔离多开进程；顺序掩盖的红留给 L1。
     isolate = set(layer_plan.get("isolate", ())) if layer == "L1" else set()
-    tests = run_pytest(tree, out, nodeids, seconds, workers, bytecode, limit, instrument, isolate=isolate)
+    tests = run_pytest(tree, out, nodeids, seconds, workers, bytecode, limit, instrument, isolate=isolate,
+                       exclude=layer_plan.get("exclude", ()))
+    listed = apply_known_red(tests, nodeids, tree, set(graph.tests) | set(graph.not_passed), ticket_state)
     ran = run_commands(commands, tree, out)
-    ok = all(check["ok"] for check in checks) and tests["rc"] == 0 and all(item["rc"] == 0 for item in ran)
-    return {"layer": layer, "ok": ok, "checks": checks, "tests": tests, "commands": ran, "selected": len(nodeids),
-            "wall_seconds": round(time.monotonic() - started, 1)}
+    ok = all(check["ok"] for check in checks) and listed["ok"] and all(item["rc"] == 0 for item in ran)
+    return {"layer": layer, "ok": ok, "checks": checks, "tests": tests, "known_red": listed, "commands": ran,
+            "selected": len(nodeids), "wall_seconds": round(time.monotonic() - started, 1)}
 
 
 def plan_within(budget: float, *args) -> dict | None:
@@ -287,14 +308,16 @@ def checks_only(graph: st.Graph, base: str | None, head: str, tree: Path, budget
     return EXIT_FULL, {**summary, "exit": EXIT_FULL}
 
 
-def write_merge_record(out: Path, graph: st.Graph, result: dict, head: str, ok: bool) -> None:
+def write_merge_record(out: Path, graph: st.Graph, result: dict, head: str, ok: bool,
+                       known_red_failed: list[str] = ()) -> None:
     """merge_graph.py 并图前要核对的事实：按哪张图、从哪个 base 选的，测的是哪棵树，环境是什么。"""
     node = fpp.gate.trusted_node_executable()
     node_version = subprocess.run([node, "--version"], capture_output=True, text=True).stdout.strip() if node else ""
     record = {"layer": "L1", "instrumented": True, "ok": ok, "full": result["full"], "graph_commit": graph.commit,
               "base": result["base"], "head": head,
               "head_tree": st.tia_git("rev-parse", f"{head}^{{tree}}").strip(),
-              "selected": result["L1"]["tests"],
+              "selected": result["L1"]["tests"], "known_red": sorted(known_red_failed),
+              "l2_only_deferred": result.get("l2_only_deferred", []),
               "meta": {"python": platform.python_version(), "node": node_version}}
     firefly_json_io.write_json_atomic(out / "tia-run.json", record, indent=1)
 
@@ -330,7 +353,8 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=1 if args.json else None))
         return code
     summary = {"level": result["level"], "full": result["full"], "alarms": result["alarms"],
-               "docs_only": result["docs_only"], "forced_suites": result["forced_suites"]}
+               "docs_only": result["docs_only"], "forced_suites": result["forced_suites"],
+               "l2_only_deferred": result.get("l2_only_deferred", [])}
     # L0 回退时不用图里记下的 fast 门禁测试凑数：图过期时那份清单本身就旧了，交给调用方跑真正的 fast 档。
     if result["full"] and (args.layer == "L0" or result["L1"] is not None):
         print(json.dumps({**summary, "exit": EXIT_FULL}, ensure_ascii=False))
@@ -341,10 +365,14 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
         out = (args.out or Path(tempfile.mkdtemp(prefix="tia-run-"))).resolve()
         summary["out"] = str(out)
         instrumented = args.layer == "L1" and not args.no_instrument
+        # L0 不联网（提交时不能因为 gh 没登录卡住）；L1 查票状态，票关了条目还在就判红。
+        ticket_state = known_red.ticket_state_from_gh if args.layer == "L1" else None
         summary["run"] = execute_layer(args.layer, result, graph, args.tree.resolve(), out,
-                                       args.workers, store / "pycache", instrument=instrumented)
+                                       args.workers, store / "pycache", instrument=instrumented,
+                                       ticket_state=ticket_state)
         if instrumented:
-            write_merge_record(out, graph, result, head, summary["run"]["ok"])
+            write_merge_record(out, graph, result, head, summary["run"]["ok"],
+                               summary["run"]["known_red"]["failed"])
     print(json.dumps(summary, ensure_ascii=False, indent=1 if args.json else None))
     run = summary.get("run")
     return 0 if run is None or run["ok"] else 1

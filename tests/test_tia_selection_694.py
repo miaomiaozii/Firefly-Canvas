@@ -331,7 +331,7 @@ class DirectFileIsolationTests(unittest.TestCase):
                   "L1": {"tests": ["tests/test_a.py::t"], "commands": [], "isolate": ["tests/test_a.py"]}}
         for layer, expected in (("L0", set()), ("L1", {"tests/test_a.py"})):
             with self.subTest(layer=layer), \
-                    mock.patch.object(RS, "run_pytest", return_value={"rc": 0}) as run_pytest, \
+                    mock.patch.object(RS, "run_pytest", return_value={"rc": 0, "failed": []}) as run_pytest, \
                     mock.patch.object(RS, "run_checks", return_value=[]), \
                     mock.patch.object(RS, "run_commands", return_value=[]):
                 RS.execute_layer(layer, result, self.graph, ROOT, self.dir / layer, 2, self.dir / "pycache")
@@ -407,7 +407,7 @@ class ChatDockSuiteTests(unittest.TestCase):
     def test_l0_runs_its_commands(self):
         result = {"L0": {"checks": [], "tests": [], "commands": [["node", "--version"]]}}
         out = Path(tempfile.mkdtemp(prefix="tia694-cd-"))
-        ran = RS.execute_layer("L0", result, mock.Mock(tests={}), ROOT, out, 1, out / "pycache")
+        ran = RS.execute_layer("L0", result, mock.Mock(tests={}, not_passed={}), ROOT, out, 1, out / "pycache")
         self.assertEqual([item["rc"] for item in ran["commands"]], [0])
         self.assertTrue(ran["ok"])
 

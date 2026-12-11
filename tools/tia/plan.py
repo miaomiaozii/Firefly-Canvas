@@ -79,6 +79,24 @@ def sandbox_sentinels(graph: st.Graph, changed: list[str], selected: dict, globs
     return sorted(picked)
 
 
+def l2_only_skipped(rules: dict, changed: list[str], selected: list[str]) -> list[str]:
+    """选中了、但按 risk_rules.json 的 l2_only 推迟到 L2 的用例。
+
+    改到用例所在的测试文件时不推迟：改测试的人要当场看到它的结果。
+    选中的是整文件或整类时也算选中（运行时靠 L1 的 exclude 剔掉）。
+    """
+    changed_files = set(changed)
+    skipped = []
+    for entry in rules.get("l2_only", ()):
+        nodeid = entry["nodeid"]
+        if nodeid.split("::", 1)[0] in changed_files:
+            continue
+        if any(nodeid == item or nodeid.startswith(item + "::") or nodeid.split("[", 1)[0] == item
+               for item in selected):
+            skipped.append(nodeid)
+    return sorted(skipped)
+
+
 def load_rules(path: Path = RULES) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -239,6 +257,9 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
     sentinels = sandbox_sentinels(graph, changed, selected, sandbox_globs, seconds) if sandbox_globs else []
     l0 = sorted(set(l0) | set(sentinels))
     l1 = sorted(set(nodeids) | forced_tests)
+    l2_only = l2_only_skipped(rules, changed, l1)
+    l0 = [nodeid for nodeid in l0 if nodeid not in l2_only]
+    l1 = [nodeid for nodeid in l1 if nodeid not in l2_only]
     l1_files = {nodeid.split("::", 1)[0] for nodeid in l1}
     isolate = sorted(set(selected.get("direct_files", ())) & l1_files)
     deferred = sorted(set(l1) - set(l0) - set(PER_FILE_REPLACED)) if docs_only else []
@@ -247,16 +268,19 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
         "docs_only": docs_only, "full": full, "forced_suites": forced_suites, "notes": selected["notes"],
         "L0": {"checks": per_file_checks(rows, head), "tests": l0, "commands": l0_commands,
                "fast_selected": len(fast),
-               "sandbox_sentinels": sentinels,
+               "sandbox_sentinels": sentinels, "exclude": l2_only,
                "estimated_seconds": estimate(l0)},
         "L1": None if docs_only else {
             "full": bool(full), "tests": [] if full else l1, "commands": l0_commands + commands,
             "node_mjs": selected["node_mjs"], "forced": sorted(forced_tests),
             "isolate": [] if full else isolate,
+            # 整文件或整类被选中时，运行时按这份清单剔掉只在 L2 跑的用例。
+            "exclude": [] if full else l2_only,
             "estimated_seconds": None if full else estimate(l1),
             "tiers": {name: sum(1 for nodeid in l1 if file_tier(nodeid) == name) for name in cost_tiers.TIERS},
         },
         "deferred_to_L2": deferred,
+        "l2_only_deferred": [] if full or docs_only else l2_only,
         "smoke_checklist": "billing" in forced_suites,
         "manual_screenshots": sorted(set(manual)),
         "selected": selected["selected"],

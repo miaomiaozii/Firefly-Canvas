@@ -84,7 +84,7 @@ def dropped_tests(graph: dict, partial: dict, record: dict, rows) -> set[str]:
             or (nodeid not in rerun and _covered(nodeid, entries, whole_files))}
 
 
-def merge_increment(old: dict, partial: dict, commit: str, dropped: set[str]) -> dict:
+def merge_increment(old: dict, partial: dict, commit: str, dropped: set[str], deferred=()) -> dict:
     paths = list(old["paths"])
     path_index = {value.lower(): index for index, value in enumerate(paths)}
     functions = [list(value) for value in old["functions"]]
@@ -144,8 +144,11 @@ def merge_increment(old: dict, partial: dict, commit: str, dropped: set[str]) ->
     not_passed.update(partial.get("not_passed", {}))
     meta = dict(old.get("meta", {}))
     meta["full_commit"] = meta.get("full_commit", old["commit"])
-    meta["increments"] = [*meta.get("increments", []),
-                          {"commit": commit, "from": old["commit"], "tests": len(rerun)}][-KEEP_INCREMENTS:]
+    increment = {"commit": commit, "from": old["commit"], "tests": len(rerun)}
+    # L1 选中却推迟到 L2 的用例：L2 里它们红了，l2_full.py 用这里列出嫌疑合入。
+    if deferred:
+        increment["l2_only"] = sorted(deferred)
+    meta["increments"] = [*meta.get("increments", []), increment][-KEEP_INCREMENTS:]
     return {**old, "commit": commit, "meta": meta, "paths": paths, "functions": functions, "contexts": contexts,
             "tests": dict(sorted(tests.items())), "not_passed": dict(sorted(not_passed.items())),
             "collect_seconds": {**old.get("collect_seconds", {}), **partial.get("collect_seconds", {})}}
@@ -211,7 +214,8 @@ def _merge_graph_main(argv: list[str] | None = None) -> int:
         if not problems:
             partial = partial_from_run(args.source, commit)
             rows = st.changed_files(graph["commit"], commit)
-            merged = merge_increment(graph, partial, commit, dropped_tests(graph, partial, record, rows))
+            merged = merge_increment(graph, partial, commit, dropped_tests(graph, partial, record, rows),
+                                     record.get("l2_only_deferred", ()))
     else:
         kind = "full"
         decision_path, built = args.source / "decision.json", args.source / "graph.json.gz"

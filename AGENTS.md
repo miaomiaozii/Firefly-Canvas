@@ -16,7 +16,7 @@
 
 ### 按改动验证
 
-提交跑 L0，合入前跑 L1，main 上定期跑 L2 全量安全网，发版跑 L3。命令、退出码和 L2 归因流程详见 `docs/agents/change-based-verification.md`，规则见 `docs/adr/0031-change-based-verification.md`。
+提交跑 L0，合入前跑 L1，main 上定期跑 L2 全量安全网，发版跑 L3。命令、退出码和 L2 归因流程详见 `docs/agents/change-based-verification.md`，规则见 `docs/adr/0031-change-based-verification.md`。L0 误拦或卡住时，用 `FIREFLY_PRECOMMIT_GATE=fast git commit ...` 退回旧的 fast 档。
 
 ### Domain docs
 

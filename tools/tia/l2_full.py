@@ -19,11 +19,14 @@ DIR/graph.json.gz、DIR/seed/durations.json（本次分片实测耗时，供刷�
 旧图留作 graph.prev.json.gz。否则保留旧图，未归因清单写进 DIR/decision.json。
 fullpytest 判的 .loadonly 要再逐条在新进程里单独跑一次（结果在 DIR/alone.json）：
 仍红的算红、要归因；单独能过的才算 loadonly，只记进 decision.json，不挡换图。
+已知红清单（tools/tia/known_red.json）里有效条目的红按条目的票号归因，转绿的列进 decision.json 要求删条目。
+risk_rules.json 里 l2_only 的用例红了，从旧图 meta.increments 列出选中过它却推迟的合入，供归因。
 退出码：0 已安装（--no-install 时为可安装）；1 保留旧图；2 前置条件不满足或用法错误。
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import shutil
@@ -143,6 +146,33 @@ def l2_decision(reports: dict[str, dict | None], attributed: dict[str, str],
     return {"install": not reasons, "reasons": reasons, "reds": sorted(set(reds)),
             "attributed": {red: attributed[red] for red in sorted(set(reds)) if red in attributed},
             "unattributed": unattributed, "loadonly": sorted(set(loadonly)), "red_alone": red_alone}
+
+
+def known_red_report(tree: Path, reports: dict[str, dict | None], ticket_state=None) -> dict:
+    """已知红清单在 L2 的结论。两套全量都完整才判转绿：缺一套就不知道它跑没跑。"""
+    known = run_selected.known_red
+    entries, problems = known.read_known_red(tree / known.LIST_RELATIVE)
+    valid, more = known.check_known_red(entries, None, known.ticket_state_from_gh if ticket_state is None
+                                        else ticket_state)
+    complete = all(report is not None and report["rc"] in (0, 1) and not report["broken"]
+                   for report in reports.values())
+    reds = {nodeid for report in reports.values() if report for nodeid in report["new"] + report["loadonly"]}
+    listed = {entry["nodeid"]: f"#{entry['ticket']}（已知红清单）" for entry in valid}
+    return {"attributed": listed, "red": sorted(set(listed) & reds),
+            "went_green": sorted(set(listed) - reds) if complete else [], "problems": problems + more}
+
+
+def l2_only_suspects(reds: list[str], rules: dict, graph_path: Path) -> dict[str, list[str]]:
+    """l2_only 用例的红对应的嫌疑合入：旧图以来 L1 选中了它却推迟到 L2 的那些。"""
+    wanted = {entry["nodeid"] for entry in rules.get("l2_only", ())} & set(reds)
+    if not wanted:
+        return {}
+    increments = []
+    if graph_path.is_file():
+        with gzip.open(graph_path, "rb") as handle:
+            increments = json.loads(handle.read()).get("meta", {}).get("increments", [])
+    return {nodeid: [item["commit"] for item in increments if nodeid in item.get("l2_only", ())]
+            for nodeid in sorted(wanted)}
 
 
 def install_graph(graph: Path, store: Path) -> Path:
@@ -273,7 +303,14 @@ def _l2_full_main(argv: list[str] | None = None) -> int:
         if candidates:
             progress(f"alone {len(candidates)} 条 loadonly 在新进程单独重跑："
                      f"{sum(result['red'] for result in alone.values())} 条仍红")
-        decision = l2_decision(reports, attributed, alone)
+        listed = known_red_report(tree, reports)
+        decision = l2_decision(reports, {**listed["attributed"], **attributed}, alone)
+        decision["known_red"] = {key: listed[key] for key in ("red", "went_green", "problems")}
+        decision["l2_only_suspects"] = l2_only_suspects(decision["reds"], run_selected.planner.load_rules(),
+                                                        store / "graph.json.gz")
+        if listed["went_green"] or listed["problems"]:
+            progress(f"known_red 转绿 {len(listed['went_green'])} 条、清单问题 {len(listed['problems'])} 条："
+                     "见 decision.json，删或改条目")
         graph = None
         if all(report is not None and report["rc"] in (0, 1) for report in reports.values()):
             seed_durations(output, labels)

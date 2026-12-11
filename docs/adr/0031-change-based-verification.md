@@ -83,6 +83,44 @@ L1 里直接执行到改动函数的测试文件（`plan.py` 的 `L1.isolate`）
 - 代价（回放 30 个 main 提交，估算）：额外墙钟中位 0 秒、P90 58.5 秒、最大 61.9 秒。直接触达的文件多时，才会多出这么多。
 - 没选逆序或随机种子重跑：wire_583 逆序时前面仍有 9 个触达 TLS 的文件；200 个随机种子只有 12 个（6%）能让它排在这些文件前面。
 
+### 已知红清单
+
+main 上已知会红、有开着的票在修的用例，列在 `tools/tia/known_red.json`，跟代码一起评审（`tools/tia/known_red.py` 校验）。
+
+- 每条写精确 nodeid（具体到用例和参数，不能是文件、类或通配符）、开着的票号、来源（在哪次运行里红的）和同意人。加条目要评审同意。最多 5 条，超过就整张清单作废。
+- 清单里的测试照常跑。L0、L1 和并图不把它们的红算失败，在输出的 `run.known_red` 和 `tia-run.json` 的 `known_red` 里单列。
+- 跑了没红（转绿）判不通过，要求删条目。worker 崩溃时不判转绿。
+- 票关了条目还在，清单检查判红。L1 和 L2 用 `gh` 查票的状态，查不到也判红；L0 不联网，只查格式、条数和 nodeid 是否在依赖图里。有问题的条目不豁免任何红。
+- L2 照样报告它们：红按条目的票号归因，转绿和清单问题写进 `decision.json` 的 `known_red`。
+- 来源：#725 修好前，`tests/test_comfly_seedream_wire_583.py` 的 2 条在每次 L0 都红（图的 `not_passed` 每次都选中它们），每次提交都要绕过。
+
+### 只在 L2 跑的用例
+
+`tools/tia/risk_rules.json` 的 `l2_only` 列出几条慢用例（精确到参数），它们不进 L0/L1，只在 L2 的两套全量里跑。
+
+- 代价：它们守的回归最多晚 5 张票（L2 的周期）发现。
+- 归因：L1 选中却推迟的用例记进 `tia-run.json` 的 `l2_only_deferred`，并图时写进 `meta.increments`。L2 里它们红了，`decision.json` 的 `l2_only_suspects` 列出推迟过它的合入，红必须归因到其中一张票，和其他红一样挡换图。
+- 改到用例所在的测试文件时不推迟：改测试的人要当场看到结果。
+- 整文件或整类被选中时，运行时由 `select_plugin.py` 按计划里的 `exclude` 剔掉这几条，同文件的其他用例照跑。
+- 当前 8 条（图 @240ea2f0 秒数）：#553 的 `[video-60s]`/`[image-60s]` 约 65/63 秒（`[*-12s]` 留在 L1 守同一路径）；#579 `restart_twice` 的 `n2-last`/`n3-first`/`n3-last` 各约 24 秒（`n2-first`、`n3-second` 留在 L1）；eval 轨迹 stub_check 约 52 秒；`test_agent_cli_boundary` 的子进程审计约 27 秒；#594 64 条删除上限约 27 秒。来源：#694 PHASE3 §15.7 第 7–11 项。
+- 加条目要评审同意，写明 why 和 source。
+
+### fast 门禁的 30 秒只告警
+
+`tools/quality_gate.py` 的 `MODE_BUDGETS["fast"] = 30` 是提示预算：超了在 stderr 打 `[warning]`，报告记 `termination.mode_budget_exceeded`，摘要记 `budget_exceeded`，不 kill、不改退出码。只有到 `MODE_HANG_LIMITS["fast"] = 300` 才按卡死处理：kill 步骤、退出码 124。
+
+- 来源：满载时 fast 实测 28–32 秒（走查 600804b4：30.95/31.69 秒 rc 124、28.18 秒 rc 0）。机器忙不该挡提交，退出码只反映测试结果。真正的提速另开票。
+
+### 回退到旧的 fast 档
+
+L0 接管 pre-commit 影响所有人。`tools/hooks/pre-commit` 有三级开关，都回到 #694 之前的行为（只跑 `python tools/quality_gate.py fast`）：
+
+- 这一次：`FIREFLY_PRECOMMIT_GATE=fast git commit ...`。
+- 这个克隆：`git config firefly.precommitGate fast`；`git config --unset firefly.precommitGate` 恢复。
+- 所有人：把 hook 里的 `default_gate=l0` 改成 `default_gate=fast`，提交合入。一行改动，不删工具、不删图。
+
+不认识的值按 fast 跑并告警。`FIREFLY_SKIP_PRECOMMIT=1` 仍是一次性跳过全部检查。
+
 ### 影子期
 
 切换后的前 5 张票，父代理照常跑 L1，同时加跑两套全量。任何一条全量红而 L1 没有选中，就退回「每张票跑全量」的门禁，并开票补选择器。5 张票都没有这种情况才结束影子期。
@@ -94,3 +132,5 @@ L1 里直接执行到改动函数的测试文件（`plan.py` 的 `L1.isolate`）
 - L1 里直接触达改动的文件各起进程，回放 P90 多约 1 分钟。L0 规划超预算的提交走 fast，约 30 秒。
 - L1 要插桩，多约 2% 时间；合入后多一步并图（不跑测试，秒级）。并图被拒绝时这次合入的依赖要等下一次 L2 才进图，期间只多选。
 - L0 只是子集，L0 绿不等于能合入；合入以 L1 为准。
+- `l2_only` 的 8 条用例守的回归最多晚 5 张票发现；8 条全被选中时，L1 省下的串行时间按图 @240ea2f0 合计约 305 秒。
+- 已知红清单里的用例在票修好之前不挡任何一层；靠条数上限、票必须开着、转绿即红来限制。
