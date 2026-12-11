@@ -77,7 +77,7 @@ L1 的串行估计超过全量串行的 50%（`plan.L1_FULL_SHARE`）时，计�
 ### L2 与依赖图的替换
 
 - `tools/tia/l2_full.py` 要求干净的 LF 工作树，进度写到输出目录的 `progress`，最后一行总是 `end`。
-- 磁盘余量不足时 `fullpytest_par.py` 拒绝启动，退出码 75，不写 `.done`（#746）。l2_full 把它记成「没有运行」：不跑另一套，不记红也不记绿（`decision.json` 只有 `not_run` 和 `reasons`），不装图，自己也返回 75。不按 3 交回，因为两套全量会被同一块盘拒掉；75 也不和 0（通过）、1（保留旧图）混用。
+- 磁盘余量不足时 `fullpytest_par.py` 拒绝启动，退出码 75，不写 `.done`（#746）。l2_full 把它记成「没有运行」：不跑另一套，不记红也不记绿（`decision.json` 只有 `not_run` 和 `reasons`），不装图，自己也返回 75。不按 3 交回，因为两套全量会被同一块盘拒掉；75 也不和 0（通过）、1（保留旧图）混用。对这样的目录用 `--reuse` 也返回 75：它不重跑，被拒的那套仍然没有结果。
 - 两套全量都给出结论、复跑后仍红的用例全部归因到票，才替换共享图（旧图留作 `graph.prev.json.gz`）。否则保留旧图，未归因清单写进 `decision.json`。
 - 全量里红、单独重跑通过的用例记为 loadonly（只在满载时出现），不算漏检，不挡换图，也不禁止 push；清单写进 `decision.json`，并入稳定性票（12-11 的 591 4k-browser、396 deadline 并入 #691）。
 - 「单独重跑」指每条在新进程里各跑一次（`l2_full.rerun_alone`），仍红的按红处理、要归因（`decision.json` 的 `red_alone`）。`fullpytest_par.py` 自己的复跑把同一分片的红用例放在一个进程里，前面的用例可能把共享状态预热，后面的就绿了。来源：#699 的共享 TLS 上下文。240ea2f0 的 L2 里 `tests/test_comfly_seedream_wire_583.py` 红 9 条，复跑后 7 条被记成 loadonly，单独跑全红。

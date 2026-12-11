@@ -22,7 +22,8 @@ fullpytest 判的 .loadonly 要再逐条在新进程里单独跑一次（结果�
 已知红清单（tools/tia/known_red.json）里有效条目的红按条目的票号归因，转绿的列进 decision.json 要求删条目。
 risk_rules.json 里 l2_only 的用例红了，从旧图 meta.increments 列出选中过它却推迟的合入，供归因。
 退出码：0 已安装（--no-install 时为可安装）；1 保留旧图；2 前置条件不满足或用法错误；
-75 磁盘余量不足，全量没有运行（#746）：不记红、不记绿、不装图，腾出空间后重跑。
+75 磁盘余量不足，全量没有运行（#746）：不记红、不记绿、不装图，腾出空间后重跑；
+对报过 75 的目录用 --reuse 也返回 75。
 """
 from __future__ import annotations
 
@@ -300,6 +301,13 @@ def _l2_full_main(argv: list[str] | None = None) -> int:
         return 2
     try:
         progress(f"start head={commit[:8]} reuse={args.reuse}")
+        previous = output / "decision.json"
+        if args.reuse and previous.is_file():
+            refused = json.loads(previous.read_text(encoding="utf-8")).get("not_run")
+            if refused:
+                # --reuse 不重跑，上次拒跑的那套仍然没有结果；退成 1 就和「有红、保留旧图」分不开。
+                progress(f"not_run: {refused}；--reuse 不重跑，腾出空间后去掉 --reuse 重跑")
+                return run_selected.EXIT_LOW_DISK
         for suite, label in zip(SUITES, labels):
             if args.reuse:
                 continue

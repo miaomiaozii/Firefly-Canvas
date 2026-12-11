@@ -234,7 +234,7 @@ class LowDiskTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_l2(self, codes: dict[str, int]):
+    def run_l2(self, codes: dict[str, int], *extra: str):
         def stub_runner(tree, output, label, suite, durations):
             return codes[suite]
 
@@ -244,7 +244,7 @@ class LowDiskTests(unittest.TestCase):
                 mock.patch.object(L2, "run_instrumented_suite", side_effect=stub_runner) as suites, \
                 mock.patch.object(L2, "build_graph", side_effect=AssertionError("没运行不能建图")) as build, \
                 contextlib.redirect_stdout(io.StringIO()):
-            code = L2._l2_full_main([str(self.tree), "--output-dir", str(self.out)])
+            code = L2._l2_full_main([str(self.tree), "--output-dir", str(self.out), *extra])
         return code, [call.args[3] for call in suites.call_args_list], build
 
     def assert_not_run(self, code: int, suite: str) -> None:
@@ -286,11 +286,27 @@ class LowDiskTests(unittest.TestCase):
         self.assertEqual(code, L2.run_selected.EXIT_LOW_DISK)
         runner.assert_called_once()
 
+    def test_reuse_after_refusal_stays_not_run(self):
+        # 1 是「有红、保留旧图」：--reuse 读到上次的 not_run 不能退成 1。
+        self.run_l2({"nonagent": 75, "agent": 0})
+        code, ran, build = self.run_l2({}, "--reuse")
+        self.assert_not_run(code, "nonagent")
+        self.assertEqual(ran, [])
+        build.assert_not_called()
+
+    def test_reuse_without_a_refusal_record_still_has_no_verdict(self):
+        code, ran, _ = self.run_l2({}, "--reuse")
+        self.assertEqual(code, 1)
+        self.assertEqual(ran, [])
+        decision = json.loads((self.out / "decision.json").read_text(encoding="utf-8"))
+        self.assertNotIn("not_run", decision)
+
     def test_code_matches_fullpytest_par(self):
-        # #746 合入前 fullpytest_par 还没有这个常量；合入后这里锁住两边一致。
         fpp = L2.run_selected.fpp
-        self.assertEqual(getattr(fpp, "EXIT_LOW_DISK", 75), L2.run_selected.EXIT_LOW_DISK)
-        self.assertEqual(L2.run_selected.EXIT_LOW_DISK, 75)
+        self.assertEqual(fpp.EXIT_LOW_DISK, L2.run_selected.EXIT_LOW_DISK)
+        self.assertEqual(fpp.EXIT_LOW_DISK, 75)
+        # runner 的 0/1/2、分片超时 124、tia 的 3 都有别的含义。
+        self.assertNotIn(fpp.EXIT_LOW_DISK, (0, 1, 2, 124, L2.run_selected.EXIT_FULL))
 
 
 class AttributionFileTests(unittest.TestCase):

@@ -49,9 +49,9 @@ import plan as planner  # noqa: E402
 import select_tests as st  # noqa: E402
 
 EXIT_FULL = 3
-# #746：fullpytest_par 磁盘余量不足时拒绝启动的退出码（sysexits EX_TEMPFAIL），不写 .done。
+# #746：fullpytest_par 磁盘余量不足时拒绝启动的退出码，不写 .done。
 # 这是「没有运行」：不算红、不算绿；也不能按 3 交回，两套全量会被同一块盘拒掉。
-EXIT_LOW_DISK = 75
+EXIT_LOW_DISK = fpp.EXIT_LOW_DISK
 # 提交时等规划的上限（#694 裁定 2）。规划中位数不到 1 s，但满载机器上大改动测到过 80 s；
 # 超过就只做逐文件检查再交给 fast 档，提交最多比今天的 fast 门禁慢 5 s，不会升到全量。
 PLAN_BUDGET_SECONDS = 5.0

@@ -503,7 +503,7 @@ def _stop_probe():
     flush_lines()
 
 
-def _start():
+def _start_probe():
     os.makedirs(_OUT, exist_ok=True)
     _emit({
         "t": "proc",
@@ -525,4 +525,4 @@ def _start():
     atexit.register(_stop_probe)
 
 
-_start()
+_start_probe()
