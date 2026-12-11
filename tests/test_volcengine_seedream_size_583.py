@@ -1,14 +1,14 @@
 """#583: enforce Seedream's native Ark size bounds, including the final POST."""
-import asyncio
 from importlib import import_module
 import json
 from pathlib import Path
 import re
-import selectors
 import socket
 
 import httpx
 import pytest
+
+from tests.shared_tls_warmup import strict_in_memory_runner
 
 
 _BANDS = {
@@ -126,24 +126,6 @@ def test_ark_45_raises_same_low_preset_that_40_accepts():
     _assert_ark_size('4.5', normalize_volcengine_size(size, _MODELS['4.5']), source=size)
 
 
-class _InMemorySelector(selectors.SelectSelector):
-    def select(self, timeout=None):
-        assert not self.get_map() and timeout == 0, 'unexpected I/O or wait in native Ark wire test'
-        return []
-
-
-class _InMemoryLoop(asyncio.SelectorEventLoop):
-    def __init__(self):
-        super().__init__(selector=_InMemorySelector())
-
-    # Even MockTransport normally causes Windows asyncio to open a socketpair.
-    def _make_self_pipe(self):
-        pass
-
-    def _close_self_pipe(self):
-        pass
-
-
 @pytest.fixture(autouse=True)
 def no_socket_io(monkeypatch):
     def deny_socket(*_args, **_kwargs):
@@ -187,7 +169,7 @@ def ark_request(monkeypatch):
         monkeypatch.setattr(generation, 'load_upstream_direct', lambda: False)
         monkeypatch.setattr(generation, '_create_image_transport_client', offline_client)
         provider = {'id': 'offline-ark-583', 'protocol': 'volcengine', 'base_url': _HOST}
-        with asyncio.Runner(loop_factory=_InMemoryLoop) as runner:
+        with strict_in_memory_runner('native Ark wire test') as runner:
             image, raw = runner.run(generation.generate_volcengine_provider_image(
                 _PROMPT, size, model, list(refs), provider=provider, preserve_size=preserve_size,
                 image_parameters=image_parameters,

@@ -1,5 +1,4 @@
 """#583: exercise Comfly's actual OpenAI-compatible HTTPX request serializer offline."""
-import asyncio
 import base64
 from email import policy
 from email.parser import BytesParser
@@ -7,13 +6,14 @@ from importlib import import_module
 import io
 import json
 import re
-import selectors
 import socket
 import traceback
 
 import httpx
 from PIL import Image
 import pytest
+
+from tests.shared_tls_warmup import strict_in_memory_runner
 
 
 _BASE_URL = 'https://comfly-583.invalid/v1'
@@ -33,24 +33,6 @@ _WIRE_CASES = [
     pytest.param('openai-json', False, id='generations-openai-json'),
     pytest.param('openai', True, id='edits-multipart'),
 ]
-
-
-class _InMemorySelector(selectors.SelectSelector):
-    def select(self, timeout=None):
-        assert not self.get_map() and timeout == 0, 'unexpected I/O or wait in the #583 wire test'
-        return []
-
-
-class _InMemoryLoop(asyncio.SelectorEventLoop):
-    def __init__(self):
-        super().__init__(selector=_InMemorySelector())
-
-    # Windows asyncio normally creates a TCP loopback socketpair even with MockTransport.
-    def _make_self_pipe(self):
-        pass
-
-    def _close_self_pipe(self):
-        pass
 
 
 def _comfly_png_583():
@@ -129,7 +111,7 @@ def comfly_wire_583(tmp_path, monkeypatch):
             return image_transport.create_image_transport_client(
                 provider, transport=httpx.MockTransport(receive), trust_env=False, **options)
 
-        with monkeypatch.context() as request_patch, asyncio.Runner(loop_factory=_InMemoryLoop) as runner:
+        with monkeypatch.context() as request_patch, strict_in_memory_runner('the #583 wire test') as runner:
             request_patch.setattr(generation, '_create_image_transport_client', offline_client)
             image, _raw = runner.run(generation.generate_ai_image(
                 _PROMPT, _SIZE, 'high', model, [{'url': reference_url}] if edits else [],

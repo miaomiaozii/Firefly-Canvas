@@ -1,5 +1,4 @@
 """#584: intercept actual Soon generation JSON and multipart requests in HTTPX."""
-import asyncio
 import base64
 from email import policy
 from email.parser import BytesParser
@@ -7,13 +6,14 @@ from importlib import import_module
 import io
 import json
 import re
-import selectors
 import socket
 
 from fastapi import HTTPException
 import httpx
 from PIL import Image
 import pytest
+
+from tests.shared_tls_warmup import strict_in_memory_runner
 
 
 _SOON = 'https://api.soonstudio.ai/v1'
@@ -23,24 +23,6 @@ _TOKEN = 'synthetic-wire-584'
 _MIN_PIXELS = 921_600
 _MAX_PIXELS = 8_294_400
 _OTHER_GEOMETRY = {'resolution', 'aspect_ratio', 'aspectRatio', 'image_size', 'imageSize', 'width', 'height'}
-
-
-class _InMemorySelector(selectors.SelectSelector):
-    def select(self, timeout=None):
-        assert not self.get_map() and timeout == 0, 'unexpected I/O or wait in the in-memory wire test'
-        return []
-
-
-class _InMemoryLoop(asyncio.SelectorEventLoop):
-    def __init__(self):
-        super().__init__(selector=_InMemorySelector())
-
-    # Windows asyncio normally creates a loopback socketpair, even with MockTransport.
-    def _make_self_pipe(self):
-        pass
-
-    def _close_self_pipe(self):
-        pass
 
 
 def _png(color):
@@ -107,7 +89,7 @@ def seedream_wire_584(tmp_path, monkeypatch):
             'id': 'offline-584', 'name': 'Offline #584', 'protocol': 'openai',
             'base_url': base_url, 'image_request_mode': mode, 'image_models': [model],
         }
-        with asyncio.Runner(loop_factory=_InMemoryLoop) as runner:
+        with strict_in_memory_runner('the in-memory wire test') as runner:
             image, _raw = runner.run(generation.generate_ai_image(
                 _PROMPT, size, 'high', model, list(refs), provider_id=provider['id'],
                 preserve_model=True, lock_model=True, approved_provider=provider,
