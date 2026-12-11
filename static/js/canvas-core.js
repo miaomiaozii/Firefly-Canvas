@@ -92,6 +92,14 @@ function confirmedImageFailureReason(detail, failure){
     return message + separator + tr(hintKey);
 }
 
+// #683 wording: an estimate, never a bill. Amounts stay in US$ because soon's USD-to-credit rate changes; the
+// shared credit note matches the #704 mask-repaint hint. #712 Q3: the canvas background control and the Agent paid
+// confirmation both price from the model spec's estimated_usd through this one formatter.
+function imageBackgroundPriceText(transparentUsd){
+    const prices = Object.entries(transparentUsd || {})
+        .map(([tier, usd]) => trf('smart.backgroundPriceTier', {tier, usd:Number(usd).toFixed(4)})).join(' · ');
+    return prices ? trf('smart.backgroundPrice', {prices, creditNote:tr('smart.priceCreditNote')}) : '';
+}
 function uid(prefix){ return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`; }
 
 // #380：图标统一 SVG sprite（<symbol> 内联在 smart-canvas.html 顶部），id = i-<总表 key>。

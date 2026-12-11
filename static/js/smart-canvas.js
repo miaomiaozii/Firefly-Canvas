@@ -4116,10 +4116,7 @@ function renderBackgroundControl(){
     const conflict = apiImageBackgroundConflict(settings);
     const label = imageBackgroundLabel(value);
     const conflictText = tr('smart.backgroundJpegConflict');
-    // #683 wording: an estimate, never a bill. Amounts stay in US$ because soon's USD-to-credit rate changes;
-    // the shared credit note matches the #704 mask-repaint hint.
-    const prices = Object.entries(param.estimated_usd?.transparent || {})
-        .map(([tier, usd]) => trf('smart.backgroundPriceTier', {tier, usd:Number(usd).toFixed(4)})).join(' · ');
+    const price = imageBackgroundPriceText(param.estimated_usd?.transparent);
     return `<div class="smart-control background-control${conflict ? ' is-conflict' : ''}">
         <button class="smart-pill" type="button" ${imageParamNameAttributes(conflict ? `${label} · ${conflictText}` : label)}${conflict ? ' aria-invalid="true"' : ''}><svg class="ico" aria-hidden="true"><use href="#i-${conflict ? 'triangle-alert' : 'layers'}"/></svg><span>${escapeHtml(label)}</span></button>
         <div class="smart-popover compact-popover">
@@ -4127,7 +4124,7 @@ function renderBackgroundControl(){
             <div class="seg-row">
                 ${param.options.map(k => `<button type="button" class="${k === value ? 'active' : ''}" data-smart-param="imageBackground" data-smart-value="${escapeHtml(k)}">${escapeHtml(imageBackgroundLabel(k))}</button>`).join('')}
             </div>
-            ${prices ? `<div class="background-price-note">${escapeHtml(trf('smart.backgroundPrice', {prices, creditNote:tr('smart.priceCreditNote')}))}</div>` : ''}
+            ${price ? `<div class="background-price-note">${escapeHtml(price)}</div>` : ''}
             ${conflict ? `<div class="background-conflict-note" role="alert">${escapeHtml(conflictText)}</div>` : ''}
         </div>
     </div>`;

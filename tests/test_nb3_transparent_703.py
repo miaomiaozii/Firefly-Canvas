@@ -12,12 +12,11 @@ from PIL import Image
 import main
 from app import core
 from app.core import ProjectImageGenerationRequest
-from app.routers import api_agent_tools, api_project_library
+from app.routers import api_project_library
 from app.services import agent_canvas_duplicate, agent_image_settings, generation, media
 from app.services.model_specs import load_specs
-from tests.test_agent_batch_400 import rest
 from tests.test_soon_async_edits_590 import _PROMPT, _PROVIDER, _png_590, soon_edits_590  # noqa: F401
-from tests.test_soon_runware_nb3_680 import _NB3, _SUBMIT, _body, _set_agent_nb3, nb3_680  # noqa: F401
+from tests.test_soon_runware_nb3_680 import _NB3, _SUBMIT, _body, nb3_680  # noqa: F401
 
 _TRANSPARENT = {'background': 'transparent'}
 
@@ -226,37 +225,27 @@ def test_703_transparent_output_never_flattens_to_jpg(tmp_path, monkeypatch):
     assert media.convert_output_to_jpg('/output/flat.png') == '/output/flat.jpg'
 
 
-def test_703_agent_cannot_reach_transparent_background(nb3_680):
+def test_703_agent_runs_but_cannot_set_the_saved_background(nb3_680):
+    # #712 Q1: the Agent runs the background saved on the canvas; choosing or changing it stays a canvas action.
     for key in ('background', 'imageBackground'):
         with pytest.raises(HTTPException) as caught:
             agent_image_settings.validate_patch({key: 'transparent'})
         assert caught.value.status_code == 400
     assert not {'background', 'imageBackground'} & agent_image_settings.RUN_SETTINGS_PROPERTIES.keys()
 
-    h = nb3_680
-    h.output = _rgba_png()
-    _set_agent_nb3(h, imageBackground='transparent', outputFormat='png')
-    # ADR 0006: a node saved as transparent must not be charged for an opaque image behind the user's back.
-    with pytest.raises(HTTPException) as caught:
-        asyncio.run(api_agent_tools.prepare_generation(h.pid, 'result'))
-    assert caught.value.status_code == 400
-    reported = json.dumps(caught.value.detail, ensure_ascii=False)
-    assert 'imageBackground' in reported and 'Agent 暂不支持透明背景' in reported and '画布' in reported, reported
-    # Batch preflight blockers carry only the code (existing contract); the node is still blocked before any request.
-    status, preflight = rest(h, 'preflight', {'node_ids': ['result']})
-    assert status == 200 and preflight['items'] == [], preflight
-    assert preflight['blockers'] == [{'node_id': 'result', 'code': 'INVALID_ARGUMENT'}]
-    assert h.posts == [] and h.calls == []
-
     providers = main.load_api_providers()
     saved = {'provider_id': _PROVIDER, 'model': _NB3, 'imageBackground': 'transparent'}
-    refused = agent_image_settings.saved_transparent_background
-    assert refused({'runSettings': saved}, {}, providers)
-    assert refused({'runSettings': {'provider_id': _PROVIDER, 'model': _NB3}}, {'settings': {'imageBackground': 'transparent'}},
-                   providers)
-    # The canvas hides the control off Runware NB3 and never sends a stale choice, so neither does the Agent refuse it.
-    assert not refused({'runSettings': {**saved, 'model': 'gemini-nano-banana-3'}}, {}, providers)
-    assert not refused({'runSettings': {**saved, 'imageBackground': 'default'}}, {}, providers)
+
+    def background(run_settings, canvas_settings=None):
+        canvas = {'settings': canvas_settings} if canvas_settings else {}
+        return agent_image_settings.image_settings(
+            {'runSettings': run_settings}, canvas, providers, main.model_spec_for)['background']
+
+    assert background(saved) == 'transparent'
+    assert background({'provider_id': _PROVIDER, 'model': _NB3}, {'imageBackground': 'transparent'}) == 'transparent'
+    # The canvas hides the control where the model spec has no background and never sends a stale choice.
+    assert background({**saved, 'model': 'gemini-nano-banana-3'}) == ''
+    assert background({**saved, 'imageBackground': 'default'}) == ''
 
 
 def test_703_agent_duplicate_keeps_the_saved_background():

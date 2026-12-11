@@ -68,6 +68,10 @@ def _nb3_spec():
     return load_specs()['image_models'][SOON_RUNWARE_NB3_MODEL]
 
 
+def runware_nb3_background_prices():
+    return dict(_nb3_spec()['parameters']['background']['estimated_usd']['transparent'])
+
+
 def _nb3_geometry(size, parameters):
     """返回 (尺寸, 比例, 档位)。
 

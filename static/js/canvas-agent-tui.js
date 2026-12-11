@@ -2726,13 +2726,24 @@ function agentImageSpecLine(row, fields = agentImageSpecFields) {
     })).join(' · ');
 }
 
+// #712 Q3: only a transparent request names its background, so opaque cards stay as they were; the price is the
+// canvas control's text built from the model spec the backend copied into the row.
+function agentImageBackgroundLine(row) {
+    if (row?.background !== 'transparent') return '';
+    const choice = trf('smart.agentApprovalImageSpecField', {
+        label: tr('smart.background'), value: tr('smart.backgroundTransparent'),
+    });
+    return [choice, imageBackgroundPriceText(row.background_estimated_usd)].filter(Boolean).join(' · ');
+}
+
 function agentOrdinaryImageSpecLines(confirmation) {
     if (!['generate.trigger', 'generate.retry', 'canvas.batch_edit'].includes(confirmation.tool)) return [];
     const preflight = confirmation.params?.preflight;
     const rows = Array.isArray(preflight) ? preflight : [preflight];
     return rows.filter(row => row && agentImageSpecFields.some(field => Object.hasOwn(row, field))).map(row => {
         const label = typeof row.node_id === 'string' ? agentBatchRowLabel(row) : '';
-        return [label, agentImageSpecLine(row)].filter(Boolean).join(' — ');
+        const spec = [agentImageSpecLine(row), agentImageBackgroundLine(row)].filter(Boolean).join(' · ');
+        return [label, spec].filter(Boolean).join(' — ');
     });
 }
 
@@ -2750,8 +2761,10 @@ function agentBatchImageMeta(row) {
         return field === 'size' ? '默认尺寸' : '';
     }).filter(Boolean).join(' · ');
     const extra = ['provider', 'resolution', 'quality', 'output_format'].filter(field => Object.hasOwn(row, field));
+    const background = agentImageBackgroundLine(row);
     return `<div class="agent-batch-meta">${escapeHtml(primary)}</div>${extra.length
-        ? `<div class="agent-batch-summary">${escapeHtml(agentImageSpecLine(row, extra))}</div>` : ''}`;
+        ? `<div class="agent-batch-summary">${escapeHtml(agentImageSpecLine(row, extra))}</div>` : ''}${background
+        ? `<div class="agent-batch-summary">${escapeHtml(background)}</div>` : ''}`;
 }
 
 function agentBatchRefHtml(ref) {

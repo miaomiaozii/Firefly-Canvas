@@ -1201,21 +1201,25 @@ def _retry_preserving_specs(plan, candidate, *, adjust_aspect=False):
     approved = agent_image_preflight_spec(plan)
     actual = agent_image_preflight_spec(candidate)
     shape = ('size', 'aspect_ratio')
-    fixed = ('resolution', 'quality', 'output_format', 'count') + (() if adjust_aspect else shape)
-    if any(actual[key] != approved[key] for key in fixed):
+    fixed = ('resolution', 'quality', 'output_format', 'background', 'count') + (() if adjust_aspect else shape)
+    if any(actual.get(key) != approved.get(key) for key in fixed):
         return None
     if adjust_aspect and any(approved[key] is not None and actual[key] is None for key in shape):
         return None
     return candidate
 
 
-def _approved_fallback_plan(plan, providers, model):
+def _approved_fallback_plan(plan, providers, model, refusals=None):
     from app.services.agent_generation_retry import model_plan
     from firefly_generation import ModelRoutingError
 
     try:
         return _retry_preserving_specs(plan, model_plan(plan, providers, model))
-    except (ModelRoutingError, HTTPException, ValueError):
+    except HTTPException as exc:
+        if refusals is not None and agent_image_settings.names_background(exc):
+            refusals.append(exc.detail)
+        return None
+    except (ModelRoutingError, ValueError):
         return None
 
 
@@ -1463,14 +1467,20 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
             return
         delay = 0
         if code == 'MODEL_UNAVAILABLE':
+            refusals = []
             for model in batch.models:
                 if model in tried:
                     continue
                 tried.add(model)
-                if fallback := _approved_fallback_plan(plan, providers, model):
+                if fallback := _approved_fallback_plan(plan, providers, model, refusals):
                     plan = fallback
                     break
             else:
+                if refusals:
+                    # #712 Q2: say why no fallback ran, so the user sees the transparent background was kept on purpose.
+                    with _LOCK:
+                        row['failure'] = {**failure, 'hint': refusals[0]['hint']}
+                        batch.signal()
                 return
         elif code == 'TRANSIENT':
             delay = (5, 20)[attempt]

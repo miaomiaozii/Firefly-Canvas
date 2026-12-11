@@ -2039,11 +2039,6 @@ def resolve_generation(project_id, node_id, canvas, catalog, *, saved=None, prom
         raise agent_error(400, 'INVALID_ARGUMENT', exc.message, details={'routing': exc.to_dict()}) from exc
     if providers is None:
         providers = _app_main.load_api_providers()
-    if agent_image_settings.saved_transparent_background(node, canvas, providers):
-        raise agent_error(400, 'INVALID_ARGUMENT',
-                          f'Node {node_id} saves runSettings.imageBackground=transparent, which Agent runs do not support',
-                          'Agent 暂不支持透明背景（runSettings.imageBackground），请在画布里运行这个节点。',
-                          details={'field': 'runSettings.imageBackground', 'value': 'transparent'})
     try:
         wire = ProjectImageGenerationRequest(
             **agent_image_settings.image_settings(node, canvas, providers, _app_main.model_spec_for),
@@ -2052,6 +2047,7 @@ def resolve_generation(project_id, node_id, canvas, catalog, *, saved=None, prom
             reference_roles=[role for _, role in refs] if any(role for _, role in refs) else [],
             result_node_id=node_id, base_revision=canvas.get("revision", 0),
         )
+        agent_image_settings.require_background_format(wire)
         request = project_image_request(wire)
         route = route_canvas_image(request, wire, providers, _app_main.route_image_generation)
         final_prompt = project_image_executed_prompt(wire)
@@ -2063,10 +2059,11 @@ def resolve_generation(project_id, node_id, canvas, catalog, *, saved=None, prom
         raise agent_image_settings.invalid(str(exc)) from exc
     from app.services.agent_image_specs import agent_image_preflight_spec
 
+    provider = deepcopy(next((p for p in providers if p.get('id') == route.provider_id), None))
+    agent_image_settings.require_background_route(wire, provider, route.model)
     plan = _PreparedGeneration(request, wire, route, str(node.get("type", "")), _node_prompt_fields(node),
                                tuple(images.values()), selection['displayPrompt'], final_prompt,
-                               tuple(role for _, role in refs), files,
-                               deepcopy(next((p for p in providers if p.get('id') == route.provider_id), None)))
+                               tuple(role for _, role in refs), files, provider)
     return replace(plan, wire_spec=agent_image_preflight_spec(plan))
 
 

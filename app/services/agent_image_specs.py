@@ -61,7 +61,8 @@ def agent_image_preflight_spec(plan):
     fields = agent_image_wire_fields(
         plan.provider, plan.route.model, payload.size, payload.quality,
         {'width': request.width, 'height': request.height, 'aspect_ratio': request.aspect_ratio,
-         'resolution': request.resolution, 'media_type': request.media_type, 'output_format': payload.output_format},
+         'resolution': request.resolution, 'media_type': request.media_type, 'output_format': payload.output_format,
+         'background': payload.background},
         has_images=bool(payload.reference_asset_ids),
     ) or {}
     size = fields.get('size') or None
@@ -76,6 +77,10 @@ def agent_image_preflight_spec(plan):
             'resolution': fields.get('image_size') or fields.get('resolution') or fields.get('area') or None,
             'quality': fields.get('quality') or None, 'output_format': fields.get('output_format') or None,
             'count': request.count}
+    if fields.get('background') == 'transparent':
+        from app.services import soon_runware
+        # #712 Q3: opaque rows keep their pre-#712 keys; the confirmation card prices from the model spec itself.
+        spec.update(background='transparent', background_estimated_usd=soon_runware.runware_nb3_background_prices())
     if plan.provider and h3.model_channel(plan.route.model):
         effective = effective_image_provider(plan.provider)
         if name := h3_image_model_display_names(effective).get(plan.route.model):

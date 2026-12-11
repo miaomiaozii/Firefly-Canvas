@@ -186,21 +186,53 @@ def allowed_aspect_ratios(provider, model, model_spec_for):
         (model_spec_for(model) or {}).get('parameters', {}).get('aspect_ratio', {}).get('options'))
 
 
-def saved_transparent_background(node, canvas, providers):
-    """#703 / ADR 0006: the Agent cannot request transparency, so a node saved as transparent must be refused rather
-    than charged for an opaque image. Off Runware NB3 the canvas hides the choice and never sends it, so it is ignored."""
-    node_settings = node.get("runSettings")
-    defaults = canvas.get("settings")
-    settings = {**(defaults if isinstance(defaults, dict) else {}),
-                **(node_settings if isinstance(node_settings, dict) else {})}
-    provider_id = node_image_provider_id(node)
-    if settings.get("imageBackground") != "transparent" or not provider_id:
-        return False
+BACKGROUND_SETTING = "runSettings.imageBackground"
+_BACKGROUND_WIRE_SETTINGS = {"background": BACKGROUND_SETTING, "output_format": "runSettings.outputFormat"}
+
+
+def _saved_background(settings, capabilities, model_spec_for):
+    # #712 Q2: same rule as the canvas apiImageBackground. Only a model whose spec declares background offers the
+    # choice; elsewhere the canvas hides it and never sends it, so a stale saved value is not part of the request.
+    spec_model = (capabilities or {}).get("spec_model")
+    param = ((model_spec_for(spec_model) or {}).get("parameters") or {}).get("background") if spec_model else None
+    if not isinstance(param, dict) or not isinstance(param.get("options"), list):
+        return ""
+    value = str(settings.get("imageBackground") or "")
+    value = value if value in param["options"] else str(param.get("default") or "")
+    # The opaque default is never sent, so opaque Agent requests stay identical to pre-#703 ones.
+    return "transparent" if value == "transparent" else ""
+
+
+def names_background(exc):
+    details = exc.detail.get("details") if isinstance(exc.detail, dict) else None
+    return isinstance(details, dict) and BACKGROUND_SETTING in (details.get("field"), *(details.get("fields") or ()))
+
+
+def require_background_format(payload):
+    """ADR 0006: JPEG cannot carry alpha and the user picks the replacement format, so refuse and name both settings."""
+    from fastapi import HTTPException
+
     from app.services import soon_runware
 
-    provider = effective_image_provider(next((p for p in providers if p.get("id") == provider_id.lower()), {}))
-    return soon_runware.runware_nb3_matches(
-        provider, checked_effective_image_model(provider, str(settings.get("model") or "").strip()))
+    try:
+        soon_runware.runware_nb3_transparent(payload.background, payload.output_format)
+    except HTTPException as exc:
+        fields = [_BACKGROUND_WIRE_SETTINGS[name] for name in exc.detail["incompatible_parameters"]]
+        raise agent_error(400, "INVALID_ARGUMENT", f"{' and '.join(fields)} conflict: {exc.detail['message']}",
+                          exc.detail["message"], details={"fields": fields}) from exc
+
+
+def require_background_route(payload, provider, model):
+    """#712 Q2 / ADR 0006: automatic routing, a fallback or a retry may only land where the transparent background
+    still applies; stop and name the setting rather than generate an opaque image."""
+    from app.services import soon_runware
+
+    if payload.background != "transparent" or (provider and soon_runware.runware_nb3_matches(provider, model)):
+        return
+    raise agent_error(400, "INVALID_ARGUMENT", f"{BACKGROUND_SETTING}=transparent is not supported by model {model}",
+                      f"透明背景（{BACKGROUND_SETTING}）只支持 Runware 通道的 Nano Banana 3，{model} 不支持；"
+                      "不会去掉透明再生成。请换回该模型，或在画布里把背景改回默认。",
+                      details={"field": BACKGROUND_SETTING, "value": "transparent", "model": model})
 
 
 def image_settings(node, canvas, providers, model_spec_for):
@@ -254,4 +286,5 @@ def image_settings(node, canvas, providers, model_spec_for):
                 n=_count(settings.get("count")), routing_mode="manual" if manual else "auto",
                 provider_id=provider_id, model=model,
                 quality=str(settings.get("quality") or "auto"), output_format=str(settings.get("outputFormat") or ""),
+                background=_saved_background(settings, capabilities, model_spec_for),
                 angle_preset=str(settings.get("anglePreset") or "none"))

@@ -81,6 +81,7 @@ def model_plan(plan, providers, model, *, provider_id='', change=None):
         # Routing aliases or resolution variants are not an approval for another identifier.
         raise _model_error()
     provider = next(p for p in providers if p['id'] == route.provider_id)
+    agent_image_settings.require_background_route(wire, provider, route.model)
     routed = replace(plan, payload=wire, request=request, route=route, provider=provider, wire_spec=None)
     return replace(routed, wire_spec=agent_image_preflight_spec(routed))
 
@@ -238,7 +239,8 @@ def prepare(caller, args):
         except (OSError, ProjectStoreError, ValueError, sqlite3.Error) as exc:
             raise _stale() from exc
         except HTTPException as exc:
-            if isinstance(exc.detail, dict) and exc.detail.get('code') in ('MODEL_NOT_APPROVED', 'REF_REATTACH_REQUIRED'):
+            if (isinstance(exc.detail, dict) and exc.detail.get('code') in ('MODEL_NOT_APPROVED', 'REF_REATTACH_REQUIRED')
+                    or agent_image_settings.names_background(exc)):
                 raise
             raise _stale() from exc
         if missing:

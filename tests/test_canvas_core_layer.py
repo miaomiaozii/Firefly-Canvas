@@ -28,6 +28,7 @@ CORE_NAMES = (
     "smartGenerationSubmissions",
     "tr",
     "trf",
+    "imageBackgroundPriceText",
     "escapeHtml",
     "escapeAttr",
     "uid",
