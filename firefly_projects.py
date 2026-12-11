@@ -304,6 +304,50 @@ def _image_retry_preserves_recovered_outputs(
     return False
 
 
+def _history_epoch_ms(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return number * 1000 if number < 1e12 else number
+
+
+def _late_image_write_keeps_live_outputs(
+    node: Dict[str, Any], history: List[Dict[str, Any]], task_id: str, record: Dict[str, Any],
+) -> bool:
+    # #747: a task that already left pendingTasks (failed, then retrieved) may only replace what the
+    # node showed when it started. Another generation that finished after that start is a newer paid
+    # batch. #738's replacement boundary lives on the pending entry, which is gone by now, so the
+    # durable history is the only witness. Unknown times count as live: an extra image can be
+    # deleted, a lost one cannot be brought back. Any record type counts (Agent runs write agent-image).
+    if any(isinstance(task, dict) and task.get("taskId") == task_id for task in node.get("pendingTasks") or []):
+        return False
+    images = [item for item in node.get("images") or [] if isinstance(item, dict)]
+    output_ids = {str(item["output_id"]) for item in images if item.get("output_id")}
+    assets = {str(item.get("asset_id") or "") for item in images} - {""}
+    bare_assets = {str(item.get("asset_id") or "") for item in images if not item.get("output_id")} - {""}
+    if not assets and not output_ids:
+        return False
+    started = _history_epoch_ms(record.get("created_at") or record.get("createdAt"))
+    record_id = str(record.get("id") or "")
+    for row in history:
+        if (not isinstance(row, dict) or row.get("result_node_id") != node.get("id")
+                or str(row.get("task_id") or "") == task_id or (record_id and str(row.get("id") or "") == record_id)):
+            continue
+        if not any(
+            (str(output["output_id"]) in output_ids if output.get("output_id") else str(output.get("asset_id") or "") in assets)
+            or str(output.get("asset_id") or "") in bare_assets
+            for output in row.get("outputs") or [] if isinstance(output, dict)
+        ):
+            continue
+        finished = _history_epoch_ms(row.get("completed_at") or row.get("completedAt"))
+        if started is None or finished is None or finished >= started:
+            return True
+    return False
+
+
 class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMixin, ProjectUsageMixin, ProjectUndoStackMixin, ProjectAnnotationsMixin):
     _MEDIA_ASSET_ID_FIELDS = frozenset({
         "original_asset_id", "originalAssetId",
@@ -4910,6 +4954,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 should_append = append_recovered or partial or image_group or (
                     legacy_video_batch and bool(node.get("_generationBatchApplied"))
                 )
+                if not should_append and media_kind == "image" and owner is None and completed_task_id:
+                    # #747: a late write has no pending carrier, so no #738 boundary; durable history decides.
+                    should_append = _late_image_write_keeps_live_outputs(
+                        node, opened.get("history") or [], completed_task_id, clean_history,
+                    )
                 if should_append:
                     merged_media = copy.deepcopy(node.get("images") or [])
                     for item in clean_media:
