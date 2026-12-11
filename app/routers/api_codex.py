@@ -7,7 +7,7 @@ import asyncio
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from app.core import (BASE_DIR, BaseModel, CodexHelpRequest, HTTPException, _os, _sys, asyncio, codex_decode_output, ensure_same_origin_request)
-from app.services.cli_status import read_cli_status, run_cli_status_command
+from app.services.cli_status import CLI_HELP_TIMEOUT_SECONDS, read_cli_status, run_cli_status_command
 _from_main_names = ['codex_cli_executable', 'gpt_image_2_skill_executable']
 import app.services as _svc
 for _nm in _from_main_names:
@@ -65,9 +65,8 @@ async def codex_help(payload: CodexHelpRequest):
     if command:
         args.append(command)
     args.append('--help')
-    proc = await asyncio.create_subprocess_exec(*args, cwd=BASE_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+    code, stdout, stderr = await run_cli_status_command(*args, timeout=CLI_HELP_TIMEOUT_SECONDS)
     out_text, err_text = codex_decode_output(stdout, stderr)
-    if proc.returncode != 0:
-        raise HTTPException(status_code=502, detail=(err_text or out_text or f'exit={proc.returncode}')[:1000])
+    if code != 0:
+        raise HTTPException(status_code=502, detail=(err_text or out_text or f'exit={code}')[:1000])
     return {'text': out_text or err_text, 'raw': {'stdout': out_text, 'stderr': err_text}}

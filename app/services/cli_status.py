@@ -14,10 +14,12 @@ logger = logging.getLogger(__name__)
 
 CLI_STATUS_TTL_SECONDS = 5.0
 CLI_STATUS_REAP_SECONDS = 1.0
+CLI_HELP_TIMEOUT_SECONDS = 20
 
 
 class CliStatusCheck:
-    def __init__(self):
+    def __init__(self, host):
+        self._host = host
         self._task = None
         self._last_checked = None
         self._checked_at = 0.0
@@ -34,8 +36,9 @@ class CliStatusCheck:
     async def _refresh(self, probe):
         try:
             result = await probe()
-        except Exception:
-            logger.warning('CLI status probe failed')
+        except Exception as exc:
+            # Type only, no message or traceback: they can carry executable paths and CLI output (#696).
+            logger.warning('CLI status probe failed (cli=%s, error=%s)', self._host, type(exc).__name__)
             result = {'probe_status': 'error', 'message': 'CLI 状态检查失败。'}
         if result.get('probe_status') in ('timeout', 'error'):
             return {**result, 'last_checked': self._last_checked}
@@ -49,7 +52,7 @@ async def read_cli_status(app, host, probe):
     if checks is None:
         checks = app.state.cli_status_checks = {}
     if host not in checks:
-        checks[host] = CliStatusCheck()
+        checks[host] = CliStatusCheck(host)
     return await checks[host].read(probe)
 
 
@@ -59,7 +62,8 @@ async def run_cli_status_command(exe, *args, timeout):
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         return proc.returncode, stdout, stderr
-    except (TimeoutError, asyncio.CancelledError):
+    except (Exception, asyncio.CancelledError):
+        # Not only a timeout: any failed wait leaves the child (and its descendants) running (#739).
         if proc.returncode is None:
             # Give the shared tree killer its own deadline before the original pipe/reap wait.
             await kill_owned_process_tree(proc, is_running=lambda: proc.returncode is None)
