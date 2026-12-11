@@ -40,7 +40,8 @@ def main():
     browser=harness.find_browser();harness.CLIENT_SCRIPT=CLIENT_SCRIPT; runs=[]
     with tempfile.TemporaryDirectory(prefix='firefly-issue15-projects-') as root:
       for i,vp in enumerate(((1424,805),(390,844))):
-        store=ProjectStore(Path(root)/f'p{i}',snapshot_delay=0);pid=seed(store);app=harness.load_production_app(Path(root)/f'r{i}',store)
+        # Zero disables background snapshots, leaving #650's durable-save gate pending in this smoke test (#713).
+        store=ProjectStore(Path(root)/f'p{i}',snapshot_delay=0.05);pid=seed(store);app=harness.load_production_app(Path(root)/f'r{i}',store)
         # Browser acceptance is offline by design; production defaults to the
         # routed online adapter and this explicit seam keeps the test hermetic.
         app.state.issue13_module.local_edit_adapter = app.state.issue13_module._offline_local_edit_adapter

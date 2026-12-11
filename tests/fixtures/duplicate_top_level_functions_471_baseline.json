@@ -1881,7 +1881,7 @@
         {
           "module": "tests/local_edit_browser.py",
           "ordinal": 1,
-          "ast_sha256": "82422c8c0ac51586dbb15bfd17f1d3af24217474d34759b750459e44336836f3"
+          "ast_sha256": "ff129c1d8d99caaa551c8af35726c9b607de174e6d0e9ee76cb747b4d82d4c57"
         },
         {
           "module": "tests/marked_export_browser.py",
