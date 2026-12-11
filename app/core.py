@@ -2172,6 +2172,11 @@ def gemini_image_candidate_parts(candidate):
     return (part for part in parts if isinstance(part, dict)) if isinstance(parts, list) else ()
 
 
+def gemini_thought_part(part):
+    # #720: thought text and thought images are reasoning drafts, never results.
+    return isinstance(part, dict) and part.get('thought') is True
+
+
 _GEMINI_MARKDOWN_IMAGE = re.compile(
     r'''(?<!\\)!\[(?:\\.|[^\]\\\r\n])*\]\([ \t]*(?:<(?P<angle>[^<>\s]+)>|(?P<bare>(?:[^<>\s()]|\([^<>\s()]*\))+))'''
     r'''(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)'''
@@ -2182,7 +2187,7 @@ def _gemini_markdown_images(candidates):
     for candidate in candidates:
         for part in gemini_image_candidate_parts(candidate):
             text = part.get('text')
-            if not isinstance(text, str) or part.get('thought') is True:
+            if not isinstance(text, str) or gemini_thought_part(part):
                 continue
             for match in _GEMINI_MARKDOWN_IMAGE.finditer(text):
                 value = match['angle'] or match['bare']
@@ -2251,14 +2256,26 @@ def extract_images(data):
             collect(value.get(key), depth + 1)
     candidates = data.get('candidates') if isinstance(data, dict) else None
     if isinstance(candidates, list):
+        response_index = 0
         for candidate in candidates:
             for part in gemini_image_candidate_parts(candidate):
                 inline = part.get('inlineData') or part.get('inline_data') or {}
-                if not isinstance(inline, dict):
+                if not isinstance(inline, dict) or gemini_thought_part(part):
                     continue
                 value = inline.get('data')
                 if value:
-                    add_image({'type': 'b64', 'value': value, 'mime_type': inline.get('mimeType') or inline.get('mime_type') or 'image/png'})
+                    # #720: identical layers (e.g. two fully transparent ones) are distinct outputs;
+                    # `seen` only stops the generic walk below from adding the same part again.
+                    seen.add(('b64', value))
+                    found.append({'type': 'b64', 'value': value, 'response_index': response_index,
+                                  'mime_type': inline.get('mimeType') or inline.get('mime_type') or 'image/png'})
+                    response_index += 1
+    nested = data.get('data') if isinstance(data, dict) else None
+    if isinstance(nested, dict) and isinstance(nested.get('urls'), list):
+        # #720: Soon `GET /v1/images/tasks/{id}` lists every output in `data.urls`; `data.url` repeats urls[0].
+        for response_index, url in enumerate(nested['urls']):
+            if isinstance(url, str) and (image := image_payload_from_string(url)) and image['type'] == 'url':
+                add_image({**image, 'response_index': response_index})
     current = data
     if isinstance(current, dict) and isinstance(current.get('data'), dict) and isinstance(current['data'].get('result'), dict):
         current = current['data']
@@ -2279,8 +2296,8 @@ def extract_images(data):
         collect(data['data']['data'])
     if not found and isinstance(candidates, list):
         # #698: a Markdown image is a fallback for native text parts, not an extra output alongside inlineData.
-        for image in _gemini_markdown_images(candidates):
-            add_image(image)
+        for response_index, image in enumerate(_gemini_markdown_images(candidates)):
+            add_image({**image, 'response_index': response_index})
     if found:
         return found
     raise HTTPException(status_code=502, detail='无法识别生图接口返回格式')
@@ -2302,7 +2319,7 @@ def extract_image(data):
             if not isinstance(parts, list):
                 continue
             for part in parts:
-                if not isinstance(part, dict):
+                if not isinstance(part, dict) or gemini_thought_part(part):
                     continue
                 inline = part.get('inlineData') or part.get('inline_data') or {}
                 if not isinstance(inline, dict):

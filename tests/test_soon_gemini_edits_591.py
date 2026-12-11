@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 
 import httpx
 import pytest
@@ -235,7 +236,12 @@ def test_591_unchanged_cases_match_legacy_request_bytes(soon_edits_590, entry, m
             'generationConfig': {'responseModalities': ['TEXT', 'IMAGE'],
                                  'imageConfig': {'aspectRatio': '3:2', 'imageSize': '1K'}},
         }
-        assert not studio_headers
+        if base_url == _SOON:
+            # #720: soon 原生请求只多一个随机客户端任务号，用来在网关超时后取回；请求体不变。
+            assert set(studio_headers) == {'x-studio-task-id'}
+            assert re.fullmatch(r'ff-[0-9a-f]{32}', studio_headers['x-studio-task-id'])
+        else:
+            assert not studio_headers
     elif legacy == 'json':
         expected_url = f'{_SOON}/images/generations?async=true'
         body = {'model': model, 'prompt': prompt, 'response_format': 'url', 'n': 1,

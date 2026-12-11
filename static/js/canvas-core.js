@@ -92,6 +92,12 @@ function confirmedImageFailureReason(detail, failure){
     return message + separator + tr(hintKey);
 }
 
+function imageFailurePossiblyCharged(failure){
+    // #720 S2: these two were or may have been charged, so another generation charges a second time.
+    // Shared here so the history drawer in smart-canvas.js needs no reverse reference (ADR 0020).
+    return ['RESULT_EXPIRED', 'CHARGE_UNCERTAIN'].includes(failure?.code);
+}
+
 // #683 wording: an estimate, never a bill. Amounts stay in US$ because soon's USD-to-credit rate changes; the
 // shared credit note matches the #704 mask-repaint hint. #712 Q3: the canvas background control and the Agent paid
 // confirmation both price from the model spec's estimated_usd through this one formatter.

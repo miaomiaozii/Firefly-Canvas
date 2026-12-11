@@ -1,0 +1,102 @@
+// #720: 网关超时后的取回仍占「模型生成」那一格进度；取回成功的图带角标，便于和服务商用量对账。
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import {createCanvasContext, evaluate, JS_DIR, loadModules} from './harness.mjs';
+import {declarations, editor} from './smart-human-handlers-harness-392.mjs';
+
+const source = readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8');
+const tasks = readFileSync(path.join(JS_DIR, 'canvas-generation-tasks.js'), 'utf8');
+const css = readFileSync(path.join(JS_DIR, '..', 'css', 'smart-canvas.css'), 'utf8');
+
+function fixture(){
+    const {ctx} = createCanvasContext();
+    loadModules(ctx, ['i18n-core.js', 'canvas-core.js']);
+    evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n/smart-canvas.js'), 'utf8'));
+    evaluate(ctx, `${source.match(/const GENERATION_PROGRESS_PHASES = \[[\s\S]*?\n\];/)[0]}
+        ${declarations('smart-canvas.js')}
+        ${tasks.match(/function shouldShowImageFailureConfirmation\(failure\)\{[\s\S]*?\n\}/)[0]}`);
+    return ctx;
+}
+
+test('retrieving shares the model-generating slot and only swaps the label', () => {
+    const ctx = fixture();
+    const generating = ctx.generationPhaseInfo('provider_generating');
+    const retrieving = ctx.generationPhaseInfo('retrieving');
+    assert.equal(retrieving.index, generating.index);
+    assert.ok(retrieving.index > 0);
+    assert.notEqual(retrieving.label, generating.label);
+    assert.match(retrieving.label, /任务号|task ID/);
+    assert.equal(ctx.generationPhaseInfo('unknown-phase').index, -1);
+});
+
+test('only images recovered by client task id carry the notice', () => {
+    const ctx = fixture();
+    assert.match(ctx.imageRecoveredNoticeHtml({recovered_via:'soon_task'}), /class="image-recovered-notice" role="status"/);
+    assert.match(ctx.imageRecoveredNoticeHtml({recovered_via:'soon_task'}), /超时后已取回|Recovered after timeout/);
+    assert.equal(ctx.imageRecoveredNoticeHtml({}), '');
+    assert.equal(ctx.imageRecoveredNoticeHtml({recovered_via:'other'}), '');
+    assert.match(css, /\.image-recovered-notice\s*\{/);
+    // 三处出图位置都要挂角标：两种缩略图和单图。
+    assert.equal(source.match(/\$\{imageRecoveredNoticeHtml\(/g)?.length, 3);
+});
+
+test('an expired result reads as charged, never as "no result" or "try again later"', () => {
+    const ctx = fixture();
+    const message = '结果已过期，取不回了。这次已扣费（任务 ff-0123456789abcdef0123456789abcdef），可以在服务商用量里核对。';
+    const failure = {code:'RESULT_EXPIRED', message, hint:''};
+    assert.equal(ctx.confirmedImageFailureReason(message, failure), message);
+    assert.equal(ctx.shouldShowImageFailureConfirmation(failure), false);
+    assert.equal(ctx.shouldShowImageFailureConfirmation({code:'TRANSIENT', message:'x'}), true);
+});
+
+test('a failure without a refund reads as a possible charge, never as "no result"', () => {
+    const ctx = fixture();
+    const message = '上游生成失败（任务 ff-0123456789abcdef0123456789abcdef）。服务商用量没有显示已退回，这次可能仍会扣费，请先到服务商用量里核对。';
+    const failure = {code:'CHARGE_UNCERTAIN', message, hint:''};
+    assert.equal(ctx.confirmedImageFailureReason(message, failure), message);
+    assert.equal(ctx.shouldShowImageFailureConfirmation(failure), false);
+});
+
+// S2（用户裁定）：可能已扣费的失败从生成记录抽屉重试，同样先用「会再扣一次」确认；取消零请求。
+for(const [code, message] of [
+    ['CHARGE_UNCERTAIN', 'smart.retryPossiblyCharged'],
+    ['RESULT_EXPIRED', 'smart.retryPossiblyCharged'],
+    ['UNKNOWN', 'smart.retryConfirmedImageCharge'],
+]) test(`history drawer retry of a ${code} failure asks ${message} before one POST`, async () => {
+    const {ctx} = editor([{id:'result', images:[]}]);
+    const log = {id:'log-s2', type:'online-image', task_id:'project_img_s2', result_node_id:'result',
+        status:'failed', outputs:[], failure:{code, message:'m', hint:''}};
+    evaluate(ctx, `canvas = {...canvas, history:[${JSON.stringify(log)}]}`);
+    ctx.activeProjectTaskCancellations = new Set();
+    ctx.apiErrorMessage = (data, fallback) => data.detail || fallback;
+    const asked = [];
+    const requests = [];
+    let consent = false;
+    ctx.window.ffDialog = {ask: async options => {
+        asked.push(options.message);
+        return consent;
+    }};
+    ctx.fetch = async (url, options) => {
+        requests.push([url, options?.method]);
+        return {ok:false, status:409, json:async () => ({detail:'stop here'})};
+    };
+    await ctx.controlProjectImageTask(log.id, log.task_id, 'retry');
+    assert.deepEqual(asked, [message]);
+    assert.deepEqual(requests, []);
+    consent = true;
+    await ctx.controlProjectImageTask(log.id, log.task_id, 'retry');
+    assert.deepEqual(asked, [message, message]);
+    assert.equal(requests.length, 1);
+    assert.match(requests[0][0], /project_img_s2\/retry$/);
+    assert.equal(requests[0][1], 'POST');
+});
+
+test('the second-charge warning is translated in both languages', () => {
+    const i18n = readFileSync(path.join(JS_DIR, 'i18n/smart-canvas.js'), 'utf8');
+    const line = i18n.split(/\r?\n/).find(text => text.includes('"smart.retryPossiblyCharged"'));
+    assert.ok(line, 'smart.retryPossiblyCharged is missing');
+    assert.match(line, /zh: "这张可能已经扣费，重新生成会再扣一次，确定吗？"/);
+    assert.match(line, /en: "[^"]*charge[^"]*"/i);
+});

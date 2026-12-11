@@ -9391,6 +9391,12 @@ function imageTransparencyNoticeHtml(img){
     const text = tr('smart.transparentMissing');
     return `<span class="image-transparency-notice" role="status" title="${escapeAttr(text)}"><svg class="ico" aria-hidden="true"><use href="#i-triangle-alert"/></svg><span>${escapeHtml(text)}</span></span>`;
 }
+// #720: 网关超时后按任务号取回的图要让用户看得出来，便于和服务商用量对账。
+function imageRecoveredNoticeHtml(img){
+    if(img?.recovered_via !== 'soon_task') return '';
+    const text = tr('smart.recoveredAfterTimeout');
+    return `<span class="image-recovered-notice" role="status" title="${escapeAttr(text)}">${escapeHtml(text)}</span>`;
+}
 function imageNameLabel(img, fallback='image'){
     const raw = String(img?.name || fileNameFromUrl(img?.url || '') || fallback || 'image').trim();
     return raw || 'image';
@@ -9719,6 +9725,13 @@ const GENERATION_PROGRESS_PHASES = [
     ['receiving', tr('smart.phaseReceiving')],
     ['saving', tr('smart.phaseSaving')]
 ];
+// #720: 取回仍属于「模型生成」这一段进度，只换标签，免得进度条多出一格。
+function generationPhaseInfo(phaseKey){
+    const retrieving = phaseKey === 'retrieving';
+    const key = retrieving ? 'provider_generating' : phaseKey;
+    const index = GENERATION_PROGRESS_PHASES.findIndex(item => item[0] === key);
+    return {index, label:retrieving ? tr('smart.phaseRetrieving') : GENERATION_PROGRESS_PHASES[index]?.[1] || ''};
+}
 function generationProgressBytes(value){
     const bytes = Math.max(0, Number(value) || 0);
     if(bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
@@ -9729,9 +9742,9 @@ function generationStageProgressHtml(progress={}, terminalRecord=null){
     const phase = String(progress?.phase || 'queued');
     const failed = Boolean(progress?.failed);
     const configuredIndex = Number(progress?.phase_index);
-    const fallbackIndex = GENERATION_PROGRESS_PHASES.findIndex(item => item[0] === phase);
-    const phaseIndex = Math.max(0, Math.min(5, Number.isFinite(configuredIndex) ? configuredIndex : Math.max(0, fallbackIndex)));
-    const phaseLabel = String(progress?.label || GENERATION_PROGRESS_PHASES[phaseIndex]?.[1] || tr('smart.phaseQueued'));
+    const fallback = generationPhaseInfo(phase);
+    const phaseIndex = Math.max(0, Math.min(5, Number.isFinite(configuredIndex) ? configuredIndex : Math.max(0, fallback.index)));
+    const phaseLabel = String(progress?.label || fallback.label || GENERATION_PROGRESS_PHASES[phaseIndex]?.[1] || tr('smart.phaseQueued'));
     const label = failed ? trf('smart.phaseFailed', {label: phaseLabel}) : phaseLabel;
     const startedAt = Number(progress?.started_at || 0);
     const recordedElapsed = progress?.elapsed_ms;
@@ -10208,7 +10221,8 @@ async function controlProjectImageTask(historyId, taskId, action, button=null, c
             if(sourceLog?.submission_unknown === true || (sourceLog?.outputs || []).length) return;
             const confirmed = await window.ffDialog?.ask({
                 activation:'background', danger:true,
-                title:tr('smart.retryUnknownTitle'), message:tr('smart.retryConfirmedImageCharge'),
+                title:tr('smart.retryUnknownTitle'),
+                message:tr(imageFailurePossiblyCharged(sourceLog?.failure) ? 'smart.retryPossiblyCharged' : 'smart.retryConfirmedImageCharge'),
                 confirmText:tr('smart.retryUnknownConfirm'), cancelText:tr('common.cancel'),
             });
             const currentLog = readSourceLog();
@@ -11017,8 +11031,9 @@ function smartBatchTaskRows(node){
         const status = log?.status === 'cancelled' ? 'cancelled' : log?.status === 'failed' ? 'failed'
             : ['succeeded','completed'].includes(log?.status) ? 'completed' : 'active';
         const phaseKey = String(task?.progress?.phase || candidatePhases[index] || '');
-        const phaseIndex = Math.max(0, GENERATION_PROGRESS_PHASES.findIndex(item => item[0] === phaseKey));
-        const phaseLabel = GENERATION_PROGRESS_PHASES[phaseIndex]?.[1] || phaseKey || '';
+        const phaseInfo = generationPhaseInfo(phaseKey);
+        const phaseIndex = Math.max(0, phaseInfo.index);
+        const phaseLabel = phaseInfo.label || GENERATION_PROGRESS_PHASES[phaseIndex]?.[1] || phaseKey || '';
         const taskProgress = task?.progress || {};
         const startedAt = Number(taskProgress.started_at || task?.createdAt || 0);
         let progressText = '—';
@@ -11169,8 +11184,9 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
         const cellDetail = nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="${index}" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : '';
         const cellPhase = String(phases[index] || '');
         if(cellPhase && cellPhase !== 'completed'){
-            const stageIndex = Math.max(0, GENERATION_PROGRESS_PHASES.findIndex(item => item[0] === cellPhase));
-            const stageLabel = GENERATION_PROGRESS_PHASES[stageIndex]?.[1] || cellPhase;
+            const stageInfo = generationPhaseInfo(cellPhase);
+            const stageIndex = Math.max(0, stageInfo.index);
+            const stageLabel = stageInfo.label || GENERATION_PROGRESS_PHASES[stageIndex]?.[1] || cellPhase;
             const stageSegments = GENERATION_PROGRESS_PHASES.map(([key, title], stageIdx) => `<span class="cell-stage-seg${stageIdx < stageIndex ? ' done' : stageIdx === stageIndex ? ' active' : ''}" title="${escapeAttr(title)}"></span>`).join('');
             return `<div class="loading-cell generation-placeholder cell-with-stage${nodeId ? ' batch-cell-clickable' : ''}"${cellDetail} role="status" aria-label="${escapeAttr(stageLabel)}"><div class="generation-placeholder-panel cell-stage-panel"><span class="cell-stage-label">${escapeHtml(stageLabel)}</span><span class="cell-stage-track" aria-hidden="true">${stageSegments}</span></div></div>`;
         }
@@ -11324,7 +11340,7 @@ function nodeBodyHtml(node, layout, state=null){
     if(body === 'video') return recoveryOverlay;
     if(body === 'retrieval') return recoveryOverlay + window.canvasResultRetrieval.nodeHtml(node, layout, (source, index, style) => {
         const img = imageForDisplay(source);
-        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
+        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}${imageRecoveredNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
     }, retrieval.group);
     if(body === 'recover') return recoveryOverlay + imageTaskRecoverBodyHtml(node, recoverTask, layout);
     if(body === 'failure') return failedGenerationBodyHtml(node, failure, layout, recoveries);
@@ -11351,14 +11367,14 @@ function nodeBodyHtml(node, layout, state=null){
         const batchSlots = !node.pending && batchTotal > 1 ? batchTotal : 0;
         const missingSlots = isBatchSpec && fixedCellH > 0 || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
         const emptySlotHtml = Array.from({length:missingSlots}, () => `<div class="thumb-empty-slot" style="${thumbItemStyleFor(imgs[0])}" aria-hidden="true"></div>`).join('');
-        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
+        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}${imageRecoveredNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
         const slots = partialBatch ? partialBatch.slots.map(slot => slot.imageIndex >= 0
             ? thumbHtml(imgs[slot.imageIndex], slot.imageIndex, partialBatch.slotImages[slot.index])
             : smartPartialBatchSlotHtml(partialBatch, slot, thumbItemStyleFor(partialBatch.slotImages[slot.index]))).join('') : '';
         const otherImages = imgs.map((img, i) => partialBatch?.used.has(i) ? '' : thumbHtml(img, i)).join('');
         return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${slots}${otherImages}${partialBatch ? '' : emptySlotHtml}</div>`;
     }
-    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}${imageFormatWarningHtml(imgs[0])}${imageTransparencyNoticeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
+    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}${imageFormatWarningHtml(imgs[0])}${imageTransparencyNoticeHtml(imgs[0])}${imageRecoveredNoticeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
     if(body === 'regen'){
         const action = actions.regenerate
             ? `<button type="button" class="generation-failed-url" data-regenerate-node>${ico('refresh-cw')}<span>${escapeHtml(tr('smart.regenerate'))}</span></button>` : '';

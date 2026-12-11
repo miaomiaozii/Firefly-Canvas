@@ -1935,7 +1935,8 @@ def _with_soon_reference_nb3_format(image, model, image_parameters, soon_referen
     return image
 
 
-async def generate_gemini_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None):
+async def generate_gemini_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None,
+                                         progress_callback=None):
     if any(is_explicit_image_mask(ref) for ref in reference_images or []):
         raise HTTPException(status_code=400, detail=MASK_NEEDS_RUNWARE)
     model_name = gemini_model_name(soon_gemini_native_model(provider, model))
@@ -1962,28 +1963,49 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
         return client.build_request('POST', endpoint, headers=_svc._main('api_headers')(provider=provider), json=body)
 
     from app.services.image_transport import shared_tls_context
+    from app.services import soon_native_recovery
+    soon_native = soon_native_recovery.is_soon_native_endpoint(endpoint)
+    recover_after = None
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
+        # #720: soon 网关截断后只能凭客户端任务号取回；没有回执入口时只带头，不取回。
+        submit = soon_native_recovery.NativeSubmit(client, provider, model) if soon_native else None
         try:
-            response, _sent_request = await _budgeted_json_send(client, build_gemini_request, prepared_refs, _lookup_known_body_limit(endpoint))
-            response.raise_for_status()
+            response, _sent_request = await _budgeted_json_send(
+                client, build_gemini_request, prepared_refs, _lookup_known_body_limit(endpoint),
+                send_request=submit.send if submit is not None else None)
+            if submit is not None and submit.retrievable(response=response):
+                recover_after = f'HTTP {response.status_code}'
+            else:
+                response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             if AGENT_IMAGE_ATTEMPT.get():
                 raise response_failure(response) from exc
             raise
         except httpx.HTTPError as exc:
-            if AGENT_IMAGE_ATTEMPT.get():
+            if submit is not None and submit.retrievable(error=exc):
+                recover_after = type(exc).__name__
+            elif AGENT_IMAGE_ATTEMPT.get():
                 raise UpstreamImageFailure('图片提交结果无法确认，请先核对服务商任务与用量', uncertain=True) from exc
-            raise
-        raw = _image_response_json(response)
-        try:
-            image = _extract_generation_image(raw, response)
-        except HTTPException as exc:
-            raise GeminiImageMissing(_gemini_no_image_detail(raw, prompt, provider, _sent_request.headers)) from exc
-        # Keep wire parameters separate from provider-controlled response data (ADR 0006).
-        result = {**image, 'gemini_image_config': image_config}
-        if requested_format is not None:
-            result['requested_format'] = requested_format
-        return result, raw
+            else:
+                raise
+        if recover_after is None:
+            raw = _image_response_json(response)
+            try:
+                image = _extract_generation_image(raw, response)
+            except HTTPException as exc:
+                if submit is not None:
+                    # 200 但没有图是确定结论，按任务号也取不到图。
+                    await submit.withdraw()
+                raise GeminiImageMissing(_gemini_no_image_detail(raw, prompt, provider, _sent_request.headers)) from exc
+    if recover_after is not None:
+        # 只发 GET；生成请求绝不重发（重发会再扣一次费）。
+        raw = await submit.recover(recover_after, progress_callback)
+        image = {**extract_images(raw)[0], 'recovered_via': soon_native_recovery.RECOVERED_VIA}
+    # Keep wire parameters separate from provider-controlled response data (ADR 0006).
+    result = {**image, 'gemini_image_config': image_config}
+    if requested_format is not None:
+        result['requested_format'] = requested_format
+    return result, raw
 
 
 def _gemini_no_image_detail(raw, prompt, provider, headers):
@@ -3105,7 +3127,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         if not is_gemini_nb3_native_route(provider, model):
             raise HTTPException(status_code=400, detail='只有原生 Nano Banana 3 支持 8K。')
         # The legacy Soon multipart edit endpoint only sends 1K/2K/4K. Keep 8K on generateContent even with references.
-        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
+        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters,
+                                                    progress_callback=progress_callback)
     from app.services import soon_h3_fal as h3
     if channel := h3.model_channel(model):
         if h3.matches(provider, model):
@@ -3124,7 +3147,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     soon_reference_edit = edit_provider is not provider
     if (not soon_reference_edit and is_gemini_nb3_native_route(provider, model)
             and _native_nb3_requested_format(image_parameters) != 'jpeg'):
-        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
+        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters,
+                                                    progress_callback=progress_callback)
     if soon_reference_edit and any(is_explicit_image_mask(ref) for ref in reference_images or []):
         raise HTTPException(status_code=400, detail=MASK_NEEDS_RUNWARE)
     runtime_provider = edit_provider if soon_reference_edit else _soon_url_auto_provider(provider, model)
@@ -3153,7 +3177,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     if is_runninghub_provider(provider):
         return await generate_runninghub_provider_image(prompt, size, model, reference_images, provider, image_parameters)
     if effective_protocol(provider, model) == 'gemini':
-        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
+        return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters,
+                                                    progress_callback=progress_callback)
     if is_volcengine_provider(provider):
         return await generate_volcengine_provider_image(prompt, size, model, reference_images, provider, preserve_model, image_parameters)
     if is_minimax_provider(provider):

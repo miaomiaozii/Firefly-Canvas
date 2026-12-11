@@ -21,7 +21,7 @@ from weakref import WeakValueDictionary
 import pytest
 
 from app.media_types import TRACKED_IMAGE_OUTPUT_FORMATS, validated_image_format_metadata
-from app.services import soon_h3_fal, soon_runware
+from app.services import soon_h3_fal, soon_native_recovery, soon_runware
 from app.services.generation_failures import (
     ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure,
     describe_failure, provider_failure, redact_failure_detail,
@@ -99,6 +99,8 @@ def auth(runtime, monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, name, module)
     modules['app.services'].soon_h3_fal = soon_h3_fal
     modules['app.services'].soon_runware = soon_runware
+    modules['app.services'].soon_native_recovery = soon_native_recovery
+    ns['soon_native_recovery'] = soon_native_recovery
     # #493：_mutate 函数内 import 需要显式提供（不能依赖其他测试先导入真模块的顺序污染）；
     # 语义保持：阻塞写入在专属线程跑到完成，取消不得抢先。
     modules['app.core'].__dict__.update(ns)
@@ -185,7 +187,7 @@ def auth(runtime, monkeypatch, tmp_path):
     bind_result_auth_ast('app/routers/api_project_library.py', {
         '_IMAGE_RECEIPT_KIND', '_image_slot_unresolved', 'run_project_image_task', '_recover_project_image_result_link',
         'project_image_task_cancel_requested', 'raise_if_project_image_task_cancelled', 'ImageGenerationTaskTimeout',
-        '_requested_transparent',
+        '_requested_transparent', '_CANDIDATE_SCOPED_PHASES',
     }, ns)
     async def submit(provider=None):
         saved = copy.deepcopy(PROVIDER if provider is None else provider)

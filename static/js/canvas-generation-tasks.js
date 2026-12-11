@@ -1016,8 +1016,10 @@ function retrievableImageRecord(record){
 }
 
 function shouldShowImageFailureConfirmation(failure){
-    // Neither a local admission failure (#684) nor an empty successful reply (#698) proves provider rejection.
-    return !['IMAGE_SUBMIT_NOT_SENT', 'REFERENCE_TOO_LARGE', 'IMAGE_EMPTY_RESPONSE'].includes(failure?.code);
+    // Neither a local admission failure (#684) nor an empty successful reply (#698) proves provider rejection;
+    // an expired or unrefunded #720 result was or may have been charged, so "no result to retrieve" would mislead.
+    return !['IMAGE_SUBMIT_NOT_SENT', 'REFERENCE_TOO_LARGE', 'IMAGE_EMPTY_RESPONSE', 'RESULT_EXPIRED', 'CHARGE_UNCERTAIN']
+        .includes(failure?.code);
 }
 
 function isConfirmedImageFailure(task){
@@ -1798,7 +1800,8 @@ async function retryFailedGenerationInner(node, expectedTaskId){
                     if(ownedPayload) unknownRetry = {url, payload, canRecover:task.can_recover === true};
                 }else if(isPaidProjectTask){
                     if(task.status === 'failed' && task.can_recover !== true && (!task.upstream_task_id || task.bound_image_poll) && !task.recover){
-                        if(ownedPayload) durableRetry = {url, payload};
+                        if(ownedPayload) durableRetry = {url, payload,
+                            possiblyCharged:imageFailurePossiblyCharged(task.result?.history_record?.failure)};
                     }else{
                         unverifiedPaidTask = true;
                     }
@@ -1818,7 +1821,7 @@ async function retryFailedGenerationInner(node, expectedTaskId){
             title: tr('smart.retryUnknownTitle'),
             message: tr(unknownRetry
                 ? (unknownRetry.canRecover ? 'smart.retryUnknownChargeRecover' : 'smart.retryUnknownCharge')
-                : 'smart.retryConfirmedImageCharge'),
+                : retry.possiblyCharged ? 'smart.retryPossiblyCharged' : 'smart.retryConfirmedImageCharge'),
             confirmText: tr('smart.retryUnknownConfirm'),
             cancelText: tr('common.cancel'),
             danger: true,

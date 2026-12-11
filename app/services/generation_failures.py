@@ -34,6 +34,7 @@ class Failure:
 
 
 _UNKNOWN = Failure('UNKNOWN', '生成失败', '已标红；请检查生成记录后决定下一步。')
+GATEWAY_TIMEOUT_MESSAGE = '服务商网关超时（约 2 分钟），上游可能已经生成并扣费。请先到服务商用量里核对，不要立即重试。'
 
 
 def classify_generation_failure(error_text, http_status, provider, *, error_code=None):
@@ -58,6 +59,9 @@ def classify_generation_failure(error_text, http_status, provider, *, error_code
     aspect = matches(r'aspect[ -]ratio|宽高比|画幅|比例')
     if (aspect or matches(r'\bsize\b|尺寸|分辨率')) and matches(r'unsupported|not support|invalid|不支持|不合法|无效'):
         return Failure('INVALID_PARAMS', '服务商不支持生成参数', '请检查模型支持的比例或尺寸。', aspect, aspect)
+    if http_status == 524:
+        # #720: Cloudflare gives up on the origin after ~125 s, yet Soon still finishes and bills the task.
+        return Failure('TRANSIENT', GATEWAY_TIMEOUT_MESSAGE, '请先到服务商用量里核对，不要立即重试。')
     if http_status == 408 or (http_status is not None and 500 <= http_status <= 599) or matches(
             r'connection (?:error|refused|reset|failed)|\btimeout\b|timed? out|超时|连接(?:错误|失败)'):
         return Failure('TRANSIENT', '服务商暂时无法完成请求', '稍后可按相同参数重试。', True)
@@ -213,6 +217,14 @@ _SECRET = re.compile(
     r'(?i)(?:https?://[^\s<>"\']+|(?:bearer|basic)\s+[^\s,;"\']+|'
     r'["\']?(?:[\w-]*(?:key|token|secret|password|authorization|credential|signature|cookie)[\w-]*)["\']?\s*[:=]\s*'
     r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s,;}]*)|(?a:[\w+/=.-]{20,}))')
+# 本地生成的 soon 客户端任务号（#720，纯随机串）是用户拿去用量里对账的凭据，不是密钥；
+# 只放过整串恰好是这个形状的，粘连了别的字符就照样抹掉。
+_CLIENT_TASK_ID = re.compile(r'ff-[0-9a-f]{32}')
+
+
+def _redact_match(match):
+    text = match.group(0)
+    return text if _CLIENT_TASK_ID.fullmatch(text) else '[redacted]'
 
 
 def sensitive_provider_values(provider):
@@ -243,7 +255,7 @@ def redact_failure_detail(value, *, sensitive=()):
     raw = str(value)
     for secret in sorted({s for s in sensitive if isinstance(s, str) and s}, key=len, reverse=True):
         raw = raw.replace(secret, '[redacted]')
-    return _SECRET.sub('[redacted]', raw[:16000])[:500]
+    return _SECRET.sub(_redact_match, raw[:16000])[:500]
 
 
 def video_submit_failure(status, reason, *, sensitive=()):
@@ -274,6 +286,11 @@ def describe_failure(exc, provider, *, no_replay=False, sensitive=(), agent_batc
                 'details': {'raw': exc.raw}, 'replay_safe': False, 'automatic_retry': False}
     if isinstance(exc, GeminiImageMissing):
         return {'failure': Failure('IMAGE_EMPTY_RESPONSE', exc.detail, '').public(),
+                'replay_safe': False, 'automatic_retry': False}
+    if charge_code := getattr(exc, 'charge_failure_code', None):
+        # #720: 结果已扣费但过期（RESULT_EXPIRED），或失败了却没退回（CHARGE_UNCERTAIN）。
+        # 重试可能再扣一次，所以不给重试建议，也不算「未产生结果」。
+        return {'failure': Failure(charge_code, exc.detail, '').public(),
                 'replay_safe': False, 'automatic_retry': False}
     if isinstance(exc, MultipartSizeFailure):
         return {'failure': Failure('REFERENCE_TOO_LARGE', exc.detail, '请换小一点的参考图。').public(),

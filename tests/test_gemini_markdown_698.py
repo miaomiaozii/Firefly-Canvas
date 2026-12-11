@@ -116,7 +116,9 @@ def test_inline_result_takes_precedence_over_markdown(a1_capture_698, a1_native_
     image, raw = asyncio.run(native(a1_capture_698))
     expected = {'type': 'b64', 'mime_type': 'image/jpeg', 'value': 'YWJj'}
     assert {key: image[key] for key in expected} == expected
-    assert core.extract_images(raw) == [expected]
+    # #720: `response_index` is in-memory ordering only; the #698 precedence rule is unchanged.
+    assert [{key: value for key, value in item.items() if key != 'response_index'}
+            for item in core.extract_images(raw)] == [expected]
 
 
 def test_missing_native_result_reports_finish_reason_and_bounded_text(a1_capture_698, a1_native_transport_698):

@@ -2530,7 +2530,7 @@ function bindFailedImageCard(ctx, harness, node){
         isSmartGroupNode:()=>false, isSmartImageNode:()=>true, promptNodeFlowView:{},
         imageForDisplay:image=>image, escapeHtml:String, escapeAttr:String, ico:()=>'',
         mediaKindForItem:image=>image.kind, singleMediaHtml:image=>image.url,
-        imageNameBadgeHtml:()=>'', imageResolutionBadgeHtml:()=>'', imageTransparencyNoticeHtml:()=>'', imageMarkButtonHtml:()=>'',
+        imageNameBadgeHtml:()=>'', imageResolutionBadgeHtml:()=>'', imageTransparencyNoticeHtml:()=>'', imageRecoveredNoticeHtml:()=>'', imageMarkButtonHtml:()=>'',
         world:{querySelectorAll:selector=>selector === '.image-node' ? [el] : []},
     });
     const render = globalFunction(ctx, 'nodeBodyHtml');
@@ -3292,6 +3292,44 @@ test('#607: known failure retries only the selected original after confirmation'
     await Promise.all([retry(node.id, 'project_img_confirmed'), retry(node.id, 'project_img_confirmed')]);
     assert.equal(confirmations, 2);
     assert.deepEqual(harness.fetchLog.filter(entry => entry.options?.method === 'POST').map(entry => entry.url), [`${url}/retry`]);
+});
+
+// #720 S2（用户裁定）：已扣费取不回、用量没显示退回的两种卡片，确认框要说清「会再扣一次」；
+// 其余失败沿用 #607 的通用确认。取消零提交，确定后只提交一次原快照。
+for(const [code, message] of [
+    ['CHARGE_UNCERTAIN', 'smart.retryPossiblyCharged'],
+    ['RESULT_EXPIRED', 'smart.retryPossiblyCharged'],
+    ['UNKNOWN', 'smart.retryConfirmedImageCharge'],
+    ['', 'smart.retryConfirmedImageCharge'],
+]) test(`#720 S2: card retry of a ${code || 'plain'} failure asks ${message} before one POST`, async () => {
+    const taskId = 'project_img_s2';
+    const node = {id:'img', type:'smart-image', images:[], failedGenerationTasks:[{taskId, error:'failed'}]};
+    const payload = {result_node_id:'img', prompt:'original'};
+    const {ctx, harness} = loadGenerationTasksModule({nodes:[node]});
+    const url = `/api/project-library/proj-1/image-generation-tasks/${taskId}`;
+    const asked = [];
+    let consent = false;
+    ctx.ffDialog = {ask: async options => {
+        asked.push(options.message);
+        return consent;
+    }};
+    harness.fetchResponder = (requestUrl, options) => {
+        if(requestUrl === `${url}?recover=0`) return fakeResponse({data:{status:'failed', can_recover:false,
+            submission_unknown:false, upstream_task_id:'ff-s2', bound_image_poll:true, request_payload:payload,
+            result:{history_record:{status:'failed', outputs:[], ...(code ? {failure:{code, message:'m', hint:''}} : {})}}}});
+        assert.equal(requestUrl, `${url}/retry`, 'only the original is replayed, without acknowledging an unknown submission');
+        assert.equal(options.method, 'POST');
+        throw new Error('response lost');
+    };
+    const posts = () => harness.fetchLog.filter(entry => entry.options?.method === 'POST').map(entry => entry.url);
+    const retry = globalFunction(ctx, 'retryFailedGeneration');
+    await retry(node.id, taskId);
+    assert.deepEqual(asked, [message]);
+    assert.deepEqual(harness.fetchLog.map(entry => entry.url), [`${url}?recover=0`], 'cancel sends no request after the read-only lookup');
+    consent = true;
+    await retry(node.id, taskId);
+    assert.deepEqual(asked, [message, message]);
+    assert.deepEqual(posts(), [`${url}/retry`]);
 });
 
 test('#438/#550: retry uses the registered request, even if the current graph has unsaved media', async () => {

@@ -20,7 +20,7 @@ from fastapi import HTTPException
 import httpx
 import pytest
 
-from app.services import soon_h3_fal
+from app.services import soon_h3_fal, soon_native_recovery
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.generation_failures import has_image_acceptance_evidence, openai_image_submit_boundary
 from app.services.model_specs import load_specs
@@ -310,7 +310,7 @@ def test_recovery_uses_queue_model_preserves_stored_identity(ns, monkeypatch, gl
               'model_protocols':{'chosen':'openai'},'model_request_modes':{'chosen':'openai-json'}}
     app=types.SimpleNamespace(api_headers=ns['api_headers'],get_api_provider_required=lambda *a,**k:provider,
                               project_store_call=lambda *a:None)
-    ns.update(_app_main=app, recover_project_image_task=lambda *a,**k:({},{}),
+    ns.update(_app_main=app, recover_project_image_task=lambda *a,**k:({},{}), soon_native_recovery=soon_native_recovery,
               ResultLinkExpired=type('Expired',(RuntimeError,),{}), ResultRecoveryPending=type('Pending',(RuntimeError,),{}),
               EXPIRED='expired', extract_images=lambda raw:raw['images'],
               result_metadata=lambda candidate,raw,now: candidate)

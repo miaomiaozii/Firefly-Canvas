@@ -70,6 +70,7 @@ from firefly_generation import SOON_RUNWARE_NB3_MODEL
 from firefly_projects import CleanupDrift, ProjectDocumentUnavailable, ProjectImageReferenceError, _read_json, image_result_detachment_reason
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
+from app.services import soon_native_recovery
 from app import soon_h3_usage
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS, historical_image_retry_hint
 from app.routers import api_image_task_query as _api_image_task_query
@@ -275,6 +276,7 @@ PROJECT_IMAGE_PROGRESS_PHASES = {
     'preparing_reference': (1, '准备参考图'),
     'uploading': (2, '上传'),
     'provider_generating': (3, '模型生成'),
+    'retrieving': (3, soon_native_recovery.RETRIEVING_LABEL),
     'receiving': (4, '接收结果'),
     'downloading': (4, '图已生成，下载中'),
     'saving': (5, '写入画布'),
@@ -282,6 +284,9 @@ PROJECT_IMAGE_PROGRESS_PHASES = {
     'cancelled': (6, '已取消'),
     'timeout': (6, '已超时'),
 }
+# soon 原生格子回报的这两个阶段只属于发出它的那一格（#720/#726）。其他适配器的同名阶段带着任务级细节
+# （fal 排队位次等），仍按任务级进度上报。
+_CANDIDATE_SCOPED_PHASES = frozenset({'provider_generating', 'retrieving'})
 
 
 def update_project_image_task_progress(task_id: str, phase: str, **details):
@@ -565,6 +570,8 @@ def _history_output_entries(generated_items: Any, kind: str = '') -> List[Dict[s
             for key in ('has_alpha', 'transparent_missing'):
                 if item.get(key) is True:
                     entry[key] = True
+            if item.get('recovered_via') == soon_native_recovery.RECOVERED_VIA:
+                entry['recovered_via'] = soon_native_recovery.RECOVERED_VIA
         entries.append(entry)
     return entries
 
@@ -996,6 +1003,9 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
     if receipt.get('soon_runware'):
         from app.services import soon_runware
         return await soon_runware.runware_nb3_reopen(provider, task_id, headers, manual=manual)
+    if receipt.get('soon_native'):
+        return await soon_native_recovery.soon_native_reopen(provider, task_id, headers, manual=manual,
+                                                             deadline=receipt['deadline'])
     h3_channel = receipt.get('channel', 'fal') if receipt.get('soon_h3') else None
     if h3_channel:
         from app.services import soon_h3_fal as h3
@@ -1140,6 +1150,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
 
     prior_history = (restart or {}).get('history') or {}
     gemini_config = prior_history.get('gemini_image_config')
+    recovered_via = prior_history.get('recovered_via')
     h3_usage = (soon_h3_usage.merge_history_usage(prior_history, soon_h3_usage.history_fields(
         h3.model_channel(route.model), payload.n)) if h3_route else {})
     # Before the first history write, the pending task is the only durable start (in seconds).
@@ -1189,7 +1200,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise ProjectStoreError('生成任务已不存在')
                     await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
                     receipt.update(updated)
-                    if not observed and flags.get('soon_runware'):
+                    if not observed and (flags.get('soon_runware') or flags.get('soon_native')):
                         publish_memory()
                     break
                 except (OSError, ProjectStoreError):
@@ -1232,15 +1243,26 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         candidate_phases = ['queued'] * payload.n
         candidate_lock = asyncio.Lock()
 
-        async def set_candidate_phase(index, phase):
+        def mark_candidate_phase(index, phase):
             if not (isinstance(index, int) and 0 <= index < len(candidate_phases)):
                 return
+            candidate_phases[index] = phase
+            # Ignore completed siblings so the task cannot appear done while candidates still run.
+            active_phases = [p for p in candidate_phases if p != 'completed'] or ['queued']
+            top_phase = max(active_phases, key=lambda name: PROJECT_IMAGE_PROGRESS_PHASES.get(name, (0, ''))[0])
+            update_project_image_task_progress(task_id, top_phase, candidate_phases=list(candidate_phases))
+
+        async def set_candidate_phase(index, phase):
             async with candidate_lock:
-                candidate_phases[index] = phase
-                # Ignore completed siblings so the task cannot appear done while candidates still run.
-                active_phases = [p for p in candidate_phases if p != 'completed'] or ['queued']
-                top_phase = max(active_phases, key=lambda name: PROJECT_IMAGE_PROGRESS_PHASES.get(name, (0, ''))[0])
-                update_project_image_task_progress(task_id, top_phase, candidate_phases=list(candidate_phases))
+                mark_candidate_phase(index, phase)
+
+        def candidate_progress(index):
+            def report(phase, **details):
+                if phase in _CANDIDATE_SCOPED_PHASES and (receipt['slots'].get(str(index)) or {}).get('soon_native'):
+                    mark_candidate_phase(index, phase)
+                else:
+                    progress_callback(phase, **details)
+            return report
         try:
             # Bounded concurrent candidates need a task deadline so a hung provider cannot leave pending slots forever.
             timeout_seconds = image_generation_task_timeout_seconds()
@@ -1266,15 +1288,17 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 raise_if_project_image_task_cancelled(task_id)
                 await set_candidate_phase(candidate_index, 'uploading' if references else 'provider_generating')
                 _open_reference_preparation()  # 本子任务内开 box：同一 await 链上的预算发送才能把报告写回来
-                nonlocal received_output, h3_usage, gemini_config
+                nonlocal received_output, h3_usage, gemini_config, recovered_via
                 token = AGENT_IMAGE_ATTEMPT.set(bool(classify))
                 accepted_token = AGENT_IMAGE_ACCEPTED.set(False)
                 slot = receipt['slots'].get(str(candidate_index), {})
 
                 async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None,
-                                     soon_reference_edit=False, soon_h3=False, soon_runware=False, h3_channel=None):
+                                     soon_reference_edit=False, soon_h3=False, soon_runware=False, h3_channel=None,
+                                     soon_native=False):
                     # Persist before the first GET, including when it never returns.
-                    if fal is not None or soon_runware:
+                    pre_submit = soon_runware or soon_native
+                    if fal is not None or pre_submit:
                         poll_timeout = _image_generation.RESPONSES_POLL_MAX_SECONDS
                     else:
                         poll_timeout = (_image_generation.APIMART_IMAGE_TASK_TIMEOUT if is_apimart_provider(provider)
@@ -1292,23 +1316,24 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         **({'soon_h3': True, 'fal_digest': h3.receipt_digest(fal), 'channel': h3_channel,
                             **({'channel_mismatch': True} if fal.get('channel_mismatch') else {})} if soon_h3 else {}),
                         **({'soon_runware': True} if soon_runware else {}),
+                        **({'soon_native': True} if soon_native else {}),
                         **({'fal': True} if fal is not None else
                            {'route_digest': _image_poll_route_digest(provider, upstream_id, model)}
                            if agent_poll or soon_reference_edit else {}),
                     }
                     try:
-                        await record_slot(candidate_index, checkpoint_slot, fal=fal, observed=not soon_runware)
+                        await record_slot(candidate_index, checkpoint_slot, fal=fal, observed=not pre_submit)
                     except (OSError, ProjectStoreError):
-                        if not soon_runware:
+                        if not pre_submit:
                             raise
-                        # #680: This checkpoint precedes the POST; later write failures cannot prove it was unsent.
+                        # #680/#720: This checkpoint precedes the POST; later write failures cannot prove it was unsent.
                         raise ImageSubmitNotSent(
                             '本地任务回执保存失败', agent_replay_safe=False,
                             message='本地任务回执保存失败，请求未发出，不会扣费。请检查磁盘空间和写入权限后重试。',
                         ) from None
                     if soon_h3:
                         return lambda: raise_if_project_image_task_cancelled(task_id)
-                    if soon_runware:
+                    if pre_submit:
                         async def retract():
                             # 明确未受理时撤回任务号，否则会被当成可取回的已受理任务。
                             try:
@@ -1333,6 +1358,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             if slot:
                                 raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
                             raise ProjectStoreError('服务重启前未提交这张图片')
+                        if slot.get('soon_native'):
+                            await set_candidate_phase(candidate_index, 'retrieving')
                         if slot.get('completed'):
                             # One status/result GET only; the provider already finished this slot (#682).
                             outcome, raw = await _reopen_image_poll(
@@ -1348,6 +1375,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                        if slot.get('soon_h3') else {}))
                         image_data = _image_generation._with_soon_reference_nb3_format(
                             image_data, slot['model'], image_parameters, slot.get('soon_reference_edit'))
+                        if slot.get('soon_native'):
+                            image_data = {**image_data, 'recovered_via': soon_native_recovery.RECOVERED_VIA}
                         if isinstance(raw, dict):
                             raw = {**raw, 'task_id': slot['task_id']}
                     else:
@@ -1356,7 +1385,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             await record_slot(candidate_index, {'dispatching': True})
                         image_data, raw = await run_routed_image_candidate(
                             route.provider_id, route.model, executed_prompt, payload.size, payload.quality,
-                            references, image_parameters, progress_callback=progress_callback, retry_budget=retry_budget,
+                            references, image_parameters, progress_callback=candidate_progress(candidate_index),
+                            retry_budget=retry_budget,
                             **({'approved_provider': hooks.approved_provider}
                                if hooks and getattr(hooks, 'approved_provider', None) is not None else {}),
                         )
@@ -1383,15 +1413,18 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         typed_cause = browser_upstream_cause(exc)
                         if typed_cause is not None:
                             policy_cause = typed_cause
-                        elif getattr(exc, 'provider_confirmed_failure', False):
+                        elif (getattr(exc, 'provider_confirmed_failure', False)
+                              and not getattr(exc, 'charge_failure_code', None)):
                             # The task's rejection, not the synthetic HTTP status of its wrapper, is evidence.
+                            # A #720 failure that was or may have been charged keeps its own category: no retry advice.
                             policy_cause = UpstreamImageFailure(getattr(exc, 'detail', None) or str(exc), uncertain=True)
                     provider_errors[exc] = describe_failure(
                         policy_cause, route.provider_id,
                         no_replay=AGENT_IMAGE_ACCEPTED.get() or bool(getattr(exc, 'upstream_task_id', '')),
                         sensitive=hooks.failure_secrets(executed_prompt) if classify else (executed_prompt, payload.prompt),
                         agent_batch=bool(classify))
-                    if queued_route and getattr(exc, 'provider_confirmed_failure', False):
+                    if ((queued_route or getattr(exc, 'soon_native_retrieval', False))
+                            and getattr(exc, 'provider_confirmed_failure', False)):
                         policy = provider_errors[exc]
                         policy.update(replay_safe=False, automatic_retry=False)
                         policy['failure'] = {**policy['failure'], 'message': browser_failure_description(exc)[1]}
@@ -1416,9 +1449,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                 # A gateway or read error can hide an accepted sibling even without a queryable receipt.
                                 uncertain_dispatches.add(str(candidate_index))
                         elif accepted_slot.get('failure'):
+                            # #720: 只有服务商用量明确显示已退回，这一格才算没扣费、可以补生成。
+                            refunded = bool(getattr(exc, 'charge_refunded', False))
                             rejected_slots[candidate_index] = {
                                 'status': 'failed', 'reason': accepted_slot['failure'],
-                                'possible_charge': True, 'retry_eligible': False,
+                                'possible_charge': not refunded, 'retry_eligible': refunded,
                             }
                     raise exc
                 finally:
@@ -1445,6 +1480,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     candidates = [{**candidate, 'requested_format': requested_format} for candidate in candidates]
                 if wire_config := image_data.get('gemini_image_config'):
                     gemini_config = wire_config
+                if image_data.get('recovered_via') == soon_native_recovery.RECOVERED_VIA:
+                    recovered_via = soon_native_recovery.RECOVERED_VIA
                 provider_elapsed = _app_main.now_ms() - candidate_start
                 poll_slot = receipt['slots'].get(str(candidate_index), {})
                 observed_usage = (_h3_usage_observation(project_id, task_id, candidate_index, poll_slot, raw, payload.n)
@@ -1464,6 +1501,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     'route': route.to_dict(), 'request_payload': payload.model_dump(), 'outputs': [], **metadata, **h3_usage}
                 if gemini_config:
                     checkpoint_history['gemini_image_config'] = gemini_config
+                if recovered_via:
+                    checkpoint_history['recovered_via'] = recovered_via
                 store_reference_reports(checkpoint_history)
                 download_ids = {}
                 if any(str(candidate.get('value', '')).startswith(('https://', 'http://')) for candidate in candidates):
@@ -1516,6 +1555,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise _CandidateWriteFailure(exc) from exc
                     logger.info(f'[gen-task {task_id[:8]}] provider={provider_elapsed}ms archive={_app_main.now_ms() - archive_start}ms item={len(generated_items) + 1}/{payload.n}')
                     _flag_missing_transparency(item, payload)
+                    if image_data.get('recovered_via') == soon_native_recovery.RECOVERED_VIA:
+                        # #720: 结果节点要标「超时后已取回」，让用户知道这张图来自网关超时后的取回。
+                        item['recovered_via'] = soon_native_recovery.RECOVERED_VIA
                     # Content-addressed originals may repeat; preserve the captured slot across Agent journal yields.
                     if checkpoint_id:
                         result_queue.remember_saved(progress_history_id, item, checkpoint_id, project_id=project_id)
@@ -1535,6 +1577,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id, **h3_usage}
                     if gemini_config:
                         partial_record['gemini_image_config'] = gemini_config
+                    if recovered_via:
+                        partial_record['recovered_via'] = recovered_via
                     partial_canvas = None
                     try:
                         partial_canvas = await asyncio.to_thread(
@@ -1677,6 +1721,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         history_record.update(h3_usage)
         if gemini_config:
             history_record['gemini_image_config'] = gemini_config
+        if recovered_via:
+            history_record['recovered_via'] = recovered_via
         store_reference_reports(history_record)
         history_record['download'] = None
         raise_if_project_image_task_cancelled(task_id)
@@ -1832,7 +1878,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         retrieval_only = not hooks and bool(unresolved) and all(map(_image_slot_retrievable, unresolved.values()))
         unknown = (not hooks or agent_poll) and not retrieval_only and (
             bool(unresolved) or getattr(cause, 'submission_unknown', False))
-        unknown_detail = _IMAGE_UNKNOWN
+        unknown_detail = getattr(cause, 'unknown_detail', '') or _IMAGE_UNKNOWN
         if h3_route:
             unknown_detail = (h3.CHANNEL_MISMATCH if any(slot.get('channel_mismatch') for slot in unresolved.values())
                               else f'{h3.task_label(h3.model_channel(route.model))}：{_IMAGE_UNKNOWN}')
@@ -1873,7 +1919,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if isinstance(cause, ImageSubmitNotSent) and not unknown and not browser_archived_failure:
             public_failure = describe_failure(cause, route.provider_id)
             failure_record.update(failure=public_failure['failure'], details=public_failure['details'])
-        if queued_route and not unknown and getattr(cause, 'provider_confirmed_failure', False):
+        if ((queued_route or getattr(cause, 'soon_native_retrieval', False)) and not unknown
+                and getattr(cause, 'provider_confirmed_failure', False)):
             failure_record['provider_confirmed_failure'] = True
         store_reference_reports(failure_record)
         if unresolved:
@@ -2653,7 +2700,7 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                         outcome, raw = await _reopen_image_poll(
                             project_id, task['provider_id'], history_id, index, slot, manual=True)
                         if outcome == 'failed':
-                            queued = slot.get('soon_h3') or slot.get('soon_runware')
+                            queued = slot.get('soon_h3') or slot.get('soon_runware') or slot.get('soon_native')
                             slots[index] = {'failure': ((raw or {}).get('error') if queued else '')
                                                         or '服务商明确返回任务失败。'}
                             if queued:
@@ -2677,6 +2724,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                                 candidate = _image_generation._with_soon_reference_nb3_format(
                                     candidate, slot['model'], task['request_payload'], slot.get('soon_reference_edit'))
                                 archived = await archive_project_generated_image(project_id, candidate, ordinal)
+                                if slot.get('soon_native'):
+                                    archived['recovered_via'] = soon_native_recovery.RECOVERED_VIA
                                 recovered[ordinal] = {**archived, 'output_id': output_id,
                                                       **({'output_order': item['index']} if 'index' in item else {})}
                 except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
@@ -2709,6 +2758,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                   'failure': {'code': 'IMAGE_SUBMISSION_UNKNOWN' if outstanding else 'GENERATION_FAILED',
                               'message': error} if error else None,
                   **({'provider_confirmed_failure': True} if h3_failures and not outstanding else {}),
+                  **({'recovered_via': soon_native_recovery.RECOVERED_VIA}
+                     if any(item.get('recovered_via') == soon_native_recovery.RECOVERED_VIA for item in retained) else {}),
                   'partial_generation': bool(error and (outputs or prior.get('outputs'))),
                   'replay_safe': False, 'automatic_retry': False,
                   'image_poll': {**receipt, 'slots': {**_image_slot_outcomes(slots), **outstanding}} if outstanding else None}
@@ -2828,9 +2879,10 @@ async def _recover_bound_image_once(project_id, task_id, task):
                     project_id, snapshot.get('provider_id') or (snapshot.get('route') or {}).get('provider_id'),
                     receipt['history_id'], index, slot, manual=True)
                 if outcome not in {'completed', 'failed'}:
-                    diagnostics.setdefault(outcome, '服务商仍在生成。' if outcome == 'running' else _IMAGE_UNKNOWN)
+                    diagnostics.setdefault(outcome, (raw or {}).get('error')
+                                           or ('服务商仍在生成。' if outcome == 'running' else _IMAGE_UNKNOWN))
                     continue
-                queued = slot.get('soon_h3') or slot.get('soon_runware')
+                queued = slot.get('soon_h3') or slot.get('soon_runware') or slot.get('soon_native')
                 if queued and outcome == 'failed':
                     confirmed_error = (raw or {}).get('error') or confirmed_error
                 recovered = []
@@ -2851,6 +2903,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                             candidate, slot['model'], snapshot['request_payload'], slot.get('soon_reference_edit'))
                         item = _flag_missing_transparency(await archive_project_generated_image(project_id, candidate, ordinal),
                                                           snapshot['request_payload'])
+                        if slot.get('soon_native'):
+                            item['recovered_via'] = soon_native_recovery.RECOVERED_VIA
                         identity = _image_slot_output_key(task_id, index, ordinal)
                         recovered.append({**item, 'output_id': f'output-{identity}',
                                           **({'candidate_index': candidate_index} if partial else {})})
@@ -2882,6 +2936,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                           **({'provider_confirmed_failure': True}
                              if queued and outcome == 'failed' and not outstanding else {}),
                           'recovered': bool(recovered) or prior.get('recovered', False),
+                          **({'recovered_via': soon_native_recovery.RECOVERED_VIA}
+                             if recovered and slot.get('soon_native') else {}),
                           'error': error,
                           'image_poll': {**receipt, 'slots': {**updated_outcomes, **outstanding}} if outstanding else None,
                           'outputs': outputs}
@@ -2893,6 +2949,10 @@ async def _recover_bound_image_once(project_id, task_id, task):
                          'retry_eligible': False, 'output_ids': slot_ids}
                         if row.get('candidate_index') == candidate_index else row
                         for row in prior.get('candidate_outcomes') or [] if isinstance(row, dict)]
+                charge_code = (raw or {}).get('charge_failure_code') if queued and outcome == 'failed' else None
+                if charge_code and not outstanding:
+                    # #720: 已扣费或可能扣费，前端据此不配「未产生结果」和重试建议。
+                    record['failure'] = {'code': charge_code, 'message': error, 'hint': ''}
                 if observed:
                     record.update(soon_h3_usage.merge_history_usage(prior, observed))
                 if recovered:
@@ -3038,6 +3098,10 @@ async def _recover_project_image_result_link(queue, item):
             from app.services.image_transport import create_image_transport_client, image_response_json, shared_tls_context
             async with create_image_transport_client(phase_tag='poll', timeout=30, follow_redirects=False, trust_env=False,
                                                      verify=await shared_tls_context(trust_env=False)) as client:
+                if original.get('recovered_via') == soon_native_recovery.RECOVERED_VIA:
+                    # 这批链接是超时后按客户端任务号查回来的；重查沿用取回时 V2 实测可用的 Bearer。
+                    # 其他队列保持原鉴权（#493）。
+                    headers = soon_native_recovery.query_headers(headers)
                 response = await client.get(target, headers={**headers, **pinned_headers}, extensions=extensions)
                 if response.status_code in {403, 404}:
                     raise ResultLinkExpired(EXPIRED)

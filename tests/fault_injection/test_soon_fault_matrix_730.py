@@ -77,23 +77,13 @@ AGENT_CELLS = [('d03-503-unbilled', 'C3', 'A1'), ('d04-503-billed', 'C3', 'A1'),
 # ⑤ everywhere: product logs tag every task as "[gen-task project_]" (task_id[:8]) and no line names the task.
 GLOBAL_KNOWN = {'⑤': '#734'}
 KNOWN = {
-    # Native has no client task id and no receipt before the POST, and calls a lost 5xx/524/cut "可按相同参数重试"
-    # (#720); a silent upstream is only cut by the task deadline (#726); archive loss has nothing to reconcile
-    # against (#728).
-    'd04-503-billed-C1': {'①': '#720', '④': '#720'},
-    'd05-524-billed-C1': {'①': '#720', '④': '#720'},
-    'd06-502-C1': {'①': '#720', '④': '#720'},
-    'd07-hang-C1': {'①': '#720 #726'},
-    'd08-trickle-cut-C1': {'①': '#720', '④': '#720'},
-    'd12-archive-fail-C1': {'①': '#720 #728'},
-    'd13-1-of-4-timeout-C1': {'①': '#720 #726'},
-    'd14-same-node-interleave-C1': {'①': '#720'},
     # Edits / generations write the receipt only after the POST returns, so a charged job behind a lost
-    # response has no id to retrieve (#729); generations then also offers "可按相同参数重试".
+    # response has no id to retrieve (#729); generations then also offers "可按相同参数重试" after a 503, 502 or cut
+    # (a 524 no longer does, #720).
     'd04-503-billed-C3': {'①': '#729'},
     'd04-503-billed-C4': {'①': '#729', '④': '#729'},
     'd05-524-billed-C3': {'①': '#729'},
-    'd05-524-billed-C4': {'①': '#729', '④': '#729'},
+    'd05-524-billed-C4': {'①': '#729'},
     'd06-502-C3': {'①': '#729'},
     'd06-502-C4': {'①': '#729', '④': '#729'},
     'd07-hang-C3': {'①': '#729'},
