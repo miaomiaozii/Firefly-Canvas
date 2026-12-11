@@ -11,6 +11,7 @@ from requests import exceptions as requests_errors
 
 from firefly_generation import ModelRoutingError
 from firefly_projects import ProjectStoreError
+from .agent_ops_async import run_blocking_to_completion
 from .generation_failures import (
     AGENT_IMAGE_ACCEPTED,
     AGENT_IMAGE_ATTEMPT,
@@ -143,8 +144,10 @@ async def download_local_edit_result(url: str) -> bytes:
             raise local_edit_error('NETWORK_ERROR') from None
         except (httpx.DecodingError, httpx.InvalidURL, OSError, ValueError):
             raise local_edit_error('DAMAGED_IMAGE') from None
+        # #735：校验要解码整张图，读取要读整个文件，都放到线程里。退出 with 时会删掉这个目录，
+        # 取消时要等线程放开文件再退出，Windows 删不掉打开着的文件。
         try:
-            generation.validate_generated_image(path)
-            return path.read_bytes()
+            await run_blocking_to_completion(generation.validate_generated_image, path)
+            return await run_blocking_to_completion(path.read_bytes)
         except (ProjectStoreError, OSError):
             raise local_edit_error('DAMAGED_IMAGE') from None

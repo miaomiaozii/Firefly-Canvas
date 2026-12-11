@@ -161,10 +161,6 @@ def test_722_cancelled_result_download_keeps_its_slot_until_the_worker_exits(ret
     _assert_archived_580(f, run, result)
 
 
-# Out of #722's scope, still decoding on the loop; listed as open in the #722 delivery.
-_UNDECIDED_VALIDATIONS = {'save_ai_image_to_output', 'download_local_edit_result'}
-
-
 def test_722_no_coroutine_decodes_a_generated_image_directly():
     """New call sites must hand decoding to a thread too; passing the function to a thread helper is not a call."""
     root = Path(__file__).resolve().parents[1]
@@ -181,8 +177,7 @@ def test_722_no_coroutine_decodes_a_generated_image_directly():
                 else:
                     func = getattr(child, 'func', None) if isinstance(child, ast.Call) else None
                     name = getattr(func, 'id', None) or getattr(func, 'attr', None)
-                    if coroutine and (name == 'generated_image_has_alpha' or (
-                            name == 'validate_generated_image' and coroutine not in _UNDECIDED_VALIDATIONS)):
+                    if coroutine and name in {'generated_image_has_alpha', 'validate_generated_image'}:
                         offenders.append(f'{path.relative_to(root).as_posix()}:{child.lineno} {name}')
                     visit(child, coroutine)
 

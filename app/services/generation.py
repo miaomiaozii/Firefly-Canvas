@@ -1833,7 +1833,8 @@ async def save_ai_image_to_output(image_data, prefix='online_', category='output
         await _download_generation_asset(value, temporary_path, timeout,
                                          **({'https_only': True} if image_data.get('https_only') else {}))
         started = time.perf_counter()
-        _width, _height, mime_type = validate_generated_image(temporary_path)
+        # #735：finally 会删这个临时文件。取消时要等线程放开文件再走到那里，Windows 删不掉打开着的文件。
+        _width, _height, mime_type = await run_blocking_to_completion(validate_generated_image, temporary_path)
         _record_current_image_decode('image', (time.perf_counter() - started) * 1000, temporary_path.stat().st_size)
         suffix = '.jpg' if mime_type == 'image/jpeg' else '.webp' if mime_type == 'image/webp' else '.gif' if mime_type == 'image/gif' else '.png'
         filename = filename[:-4] + suffix
