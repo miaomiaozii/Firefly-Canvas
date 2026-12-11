@@ -18,12 +18,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+sys.path.append(str(HERE.parents[1]))
 
+import firefly_json_io  # noqa: E402
 import fullpytest_par as fpp  # noqa: E402
 import instrument  # noqa: E402
 
 
-def main(argv: list[str] | None = None) -> int:
+def _run_sample_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--mode", choices=("plain", "tia"), required=True)
     parser.add_argument("--label", required=True)
@@ -44,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
 
     targets = list(args.targets)
     isolated_environment = fpp.gate.isolated_environment
-    install = instrument.install if args.mode == "tia" else instrument.install_selector
+    install = instrument.install_probe if args.mode == "tia" else instrument.install_selector
 
     def prepared_environment(run_root, repo_root, proxy_url):
         environment = isolated_environment(run_root, repo_root, proxy_url)
@@ -79,11 +81,11 @@ def main(argv: list[str] | None = None) -> int:
         "failed": result.get("failed"),
         "blocking_guard_events": result.get("blocking_guard_events"),
     }
-    (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    firefly_json_io.write_json_atomic(output / "summary.json", summary, indent=1)
     print(json.dumps({key: summary[key] for key in ("label", "mode", "wall_seconds", "rc", "summary", "incomplete")},
                      ensure_ascii=False))
     return 0 if result.get("rc") == 0 and not result.get("incomplete") else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_run_sample_main())

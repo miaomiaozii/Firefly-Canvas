@@ -1,0 +1,70 @@
+# 按改动验证（#694）
+
+规则和理由见 [ADR 0031](../adr/0031-change-based-verification.md)。这里只写怎么用。
+
+## 提交（L0）
+
+- `git commit` 自动跑 `tools/hooks/pre-commit`：把工作树（含未暂存改动）写成临时 tree，交给 `tools/tia/run_selected.py --layer L0`。
+- 退出码：0 通过；1 有检查或测试红；3 选择器不敢选（缺图、图过期、环境不符、命中回退规则），hook 自动改跑 `python tools/quality_gate.py fast`。
+- 一次性跳过：`FIREFLY_SKIP_PRECOMMIT=1 git commit ...`，和原来一样。
+- 只看会跑什么、不执行：`python -B tools/tia/plan.py --graph "$(git rev-parse --git-common-dir)/tia/graph.json.gz" --head HEAD`。
+- 不给 `--base` 时，差异从依赖图记录的提交算起。每次合入后都并图（见下文），这个提交就是你开分支时的 main；有人合入后没并图，差异会多含他的改动，只多选。
+
+## 合入前（L1）
+
+```
+python -B tools/tia/run_selected.py --layer L1 --head HEAD --workers 8 --out <仓库外目录>
+```
+
+- 不要给 `--base <合并基>`：图之后、合并基之前 main 上的改动图里没有，只看本票的差异会漏掉它们引入的新依赖。
+
+- L1 默认插桩（约 2% 开销），`--out` 目录要留到合入后并图。`--no-instrument` 不插桩，但这次合入就并不了图。
+- 0 才能合入。1 按红用例修。3 跑两套全量：`python -B tools/tia/l2_full.py <本票工作树> --output-dir <仓库外目录> --no-install`（工作树要干净、LF），退出码 0 才能合入；它和后台 L2 共用一把锁，同一时间只跑一个全量。
+- release 级（版本、打包、依赖、启动脚本）一律两套全量，再跑 `python tools/verify_portable.py`。
+- 觉得规则判低了，用 `--raise high` 或 `--raise release` 调高；不能调低。
+- 输出里的 `smoke_checklist` 是计费类改动的「建议真机冒烟」，只列不跑；要真跑必须经用户授权。
+- L2 有没处理完的红时，禁止 push。
+
+## 合入后并图
+
+合入 main 后马上跑，秒级，不跑测试：
+
+```
+python -B tools/tia/merge_graph.py --commit <合入后的 main> --from <L1 的 --out 目录，或 l2_full --no-install 的目录>
+python -B tools/tia/merge_graph.py --commit <合入后的 main>    # 只改文档、没跑 L1 的票
+```
+
+- 退出码 0 已前移。3 拒绝，图原样不动，原因在输出的 `refused` 里。常见原因：别的票先并了图（你的 L1 是按旧图选的）、合入时又变基过（测过的树和合入的树不同）。被拒不用补跑：下一次选择只会多选，L2 重建时归位。
+- 为什么安全、哪些依赖不在论证里，见 ADR 0031「合入后增量并图」。
+
+## 合入后安全网（L2）
+
+main 上每 5 张票或每天一次，先到者为准。命中回退规则、合入前却没用 `l2_full.py --no-install` 跑全量的提交，合入后立即跑。在一个干净的 main 检出上：
+
+```
+python -B tools/tia/l2_full.py <main 工作树> --output-dir <仓库外目录> --background
+```
+
+- 进度看 `<目录>/progress`，最后一行是 `end`。退出码 0 表示依赖图已替换；1 表示保留旧图，原因在 `decision.json`。
+- 只有 loadonly（全量红、单独重跑通过）时不用归因：图照常替换，把用例记进稳定性票（如 #691）。
+- 有红时（`.new` 非空）：在最近 5 张票里二分（用 `run_selected.py --layer L1 --base <票前> --head <票后>` 看那条红用例有没有被选中），归因到票，写进归因文件 `{"<nodeid>": "#票号 说明"}`，然后：
+
+```
+python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --reuse --attributed <归因文件>
+```
+
+- 归因后必须补盲区：被漏选的红要么补探针记录，要么在 `tools/tia/select_tests.py` 加显式名单或回退规则，并在 `tests/test_tia_selection_694.py` 加一条用例。
+
+## 依赖图
+
+- 位置：`git rev-parse --git-common-dir` 下的 `tia/graph.json.gz`，所有工作树共用，不入库；旧图 `graph.prev.json.gz`。
+- 图的提交落后超过 50 个提交，或距上次整图重建（L2 或回退全量）超过 50 个提交，即视为过期，L0/L1 都退回全量。增量并图不重置后一个期限，所以 L2 停摆时提交仍会变慢。
+- 成本档：`python -B tools/tia/cost_tiers.py` 打印每个测试文件的快/中/慢档，数据来自 `tools/fullpytest_durations.json`。刷新：用 L2 输出目录里的 `seed/durations.json` 替换后提交。
+
+## 常见坑
+
+- 新加的测试 helper、夹具文件、浏览器旅程，在下一次 L2 之前图里没有记录。改到的测试文件会被直接选中，但「被新文件读的旧文件」要等 L2 后才有边。
+- 用 `git ls-files` 列出再逐个读的守卫（如 #471 重名守卫）对新增文件是盲的，已经用显式名单补；同类新守卫要加进名单。
+- 探针看不到原生脚本（`.ps1`、`.bat` 等）读了什么，改它们一律回退全量。
+- chat-dock 扩展的 `node --test` 脚本不在 pytest 里，图里没有它们。改 `extensions/chat-dock/`、`static/js/chat-dock-client.js`、`static/img/firefly-logo.*` 时由 `risk_rules.json` 的 `chat-dock` 规则强制跑：vm 脚本在 L0，Playwright 脚本在 L1。新增脚本要加进这个套件（`tests/test_tia_selection_694.py` 会核对套件和仓库里的 `*.test.cjs` 一致）。
+- 用 `python -I` 或 `-E` 起的子进程不加载探针。这类测试由 `select_tests.ISOLATED_PYTHON` 在非文档改动时整文件选中（来源：#571 wire 测试的漏检）。新测试要是用别的写法起隔离子进程（比如参数先放进变量里），正则识别不到，要改正则。

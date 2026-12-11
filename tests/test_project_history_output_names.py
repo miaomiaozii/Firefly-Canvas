@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import unittest
 
+import main  # noqa: F401 - bind router globals before importing server modules
 from app.routers.api_project_library import _history_output_entries
 
 

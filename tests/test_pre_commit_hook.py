@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -171,6 +172,86 @@ class HookInstallTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("已跳过质量门", run.stderr)
         self.assertNotIn("fake quality gate ran", run.stderr)
+
+
+class SelectedL0HookTests(unittest.TestCase):
+    """#694：hook 先跑按改动选测的 L0，选测器缺席或退出码 3 时退回 fast 档。
+
+    缺席的情形由 HookInstallTests 覆盖：那里的临时仓库没有 tools/tia，门照样要拦、要放。
+    """
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="firefly-hook-l0-")
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name) / "clone"
+        self.repo.mkdir()
+        self.assertEqual(git(self.repo, "init", "-q").returncode, 0)
+        for key, value in (("user.name", "hook test"), ("user.email", "hook@test.invalid")):
+            git(self.repo, "config", key, value)
+
+    def wire(self, selector_exit: int, gate_exit: int) -> None:
+        (self.repo / HOOKS_DIR).mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(HOOK_SOURCE, self.repo / HOOKS_DIR / "pre-commit")
+        (self.repo / "tools" / "tia").mkdir(parents=True)
+        (self.repo / "tools" / "tia" / "run_selected.py").write_text(
+            "import sys\n"
+            "open('selector_args.txt', 'w', encoding='utf-8').write(' '.join(sys.argv[1:]))\n"
+            "print('fake selector ran', file=sys.stderr)\n"
+            f"sys.exit({selector_exit})\n",
+            encoding="utf-8",
+        )
+        (self.repo / "tools" / "quality_gate.py").write_text(
+            "import sys\n"
+            "print('fake quality gate ran', file=sys.stderr)\n"
+            f"sys.exit({gate_exit})\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(install(self.repo), 0)
+        (self.repo / "note.txt").write_text("change\n", encoding="utf-8")
+        self.assertEqual(git(self.repo, "add", "note.txt").returncode, 0)
+
+    def selector_head(self) -> str:
+        args = (self.repo / "selector_args.txt").read_text(encoding="utf-8")
+        match = re.fullmatch(r"--layer L0 --head ([0-9a-f]{40})", args)
+        self.assertIsNotNone(match, f"hook 调选测器的参数不对：{args!r}")
+        return match.group(1)
+
+    def test_passing_l0_commits_without_the_fast_gate(self):
+        self.wire(selector_exit=0, gate_exit=1)
+        result = git(self.repo, "commit", "-m", "l0 green")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fake selector ran", result.stderr)
+        self.assertNotIn("fake quality gate ran", result.stderr)
+
+    def test_failing_l0_blocks_the_commit_without_the_fast_gate(self):
+        self.wire(selector_exit=1, gate_exit=0)
+        result = git(self.repo, "commit", "-m", "l0 red")
+        self.assertNotEqual(result.returncode, 0, "L0 红时必须挡住提交")
+        self.assertNotIn("fake quality gate ran", result.stderr)
+        self.assertNotEqual(git(self.repo, "log", "--oneline").returncode, 0, "仓库里不该多出这条提交")
+
+    def test_exit_3_falls_back_to_the_fast_gate(self):
+        for gate_exit, committed in ((1, False), (0, True)):
+            with self.subTest(gate_exit=gate_exit):
+                if (self.repo / "tools").exists():
+                    shutil.rmtree(self.repo / "tools")
+                self.wire(selector_exit=3, gate_exit=gate_exit)
+                result = git(self.repo, "commit", "-m", f"fallback gate {gate_exit}")
+                self.assertIn("fake selector ran", result.stderr)
+                self.assertIn("fake quality gate ran", result.stderr)
+                self.assertEqual(result.returncode == 0, committed, result.stderr)
+
+    def test_l0_sees_unstaged_work_without_touching_the_index(self):
+        self.wire(selector_exit=0, gate_exit=1)
+        (self.repo / "unstaged.txt").write_text("not added\n", encoding="utf-8")
+        result = git(self.repo, "commit", "-m", "staged only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checked = git(self.repo, "ls-tree", "-r", "--name-only", self.selector_head()).stdout.split()
+        self.assertIn("unstaged.txt", checked, "L0 要检查工作树，包括未暂存的改动")
+        committed = git(self.repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.split()
+        self.assertIn("note.txt", committed)
+        self.assertNotIn("unstaged.txt", committed, "写工作树的树不能改动真正的暂存区")
+        self.assertIn("?? unstaged.txt", git(self.repo, "status", "--porcelain").stdout)
 
 
 if __name__ == "__main__":

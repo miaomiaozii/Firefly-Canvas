@@ -14,6 +14,10 @@
 
 改到哪个函数，就顺手清理该函数里的三类注释：复述代码的、记录改动过程的、已与代码不一致的。决策注释保留；判断不准时保留，并在交付里列出。
 
+### 按改动验证
+
+提交跑 L0，合入前跑 L1，main 上定期跑 L2 全量安全网，发版跑 L3。命令、退出码和 L2 归因流程详见 `docs/agents/change-based-verification.md`，规则见 `docs/adr/0031-change-based-verification.md`。
+
 ### Domain docs
 
 本项目采用 single-context 领域文档结构：根目录使用 `CONTEXT.md`，架构决策存放在 `docs/adr/`。详见 `docs/agents/domain.md`。

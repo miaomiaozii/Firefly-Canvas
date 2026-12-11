@@ -20,7 +20,7 @@ def install_selector(guard_root: Path) -> None:
     shutil.copyfile(HERE / "select_plugin.py", guard_root / "tia_select.py")
 
 
-def install(guard_root: Path) -> None:
+def install_probe(guard_root: Path) -> None:
     install_selector(guard_root)
     shutil.copyfile(HERE / "probe.py", guard_root / "tia_probe.py")
     shutil.copyfile(HERE / "pytest_plugin.py", guard_root / "tia_pytest.py")

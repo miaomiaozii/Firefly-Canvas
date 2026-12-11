@@ -212,7 +212,7 @@ class Builder:
                 "not_passed": dict(sorted(self.not_passed.items()))}
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_graph_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--commit", required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -237,4 +237,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_build_graph_main())

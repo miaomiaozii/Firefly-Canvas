@@ -51,6 +51,13 @@
    "suites": ["persistence"]
   },
   {
+   "id": "chat-dock",
+   "level": "medium",
+   "why": "chat-dock 扩展的测试是 node --test 脚本，pytest 全量不跑，依赖图里没有边，只能按路径选。画布侧的 chat-dock-client.js 和对比用的 logo 也被这些测试读。排在 low-style-copy 前：扩展里的 README 和图标也要跑它们。",
+   "paths": ["extensions/chat-dock/*", "static/js/chat-dock-client.js", "static/img/firefly-logo.*"],
+   "suites": ["chat-dock"]
+  },
+  {
    "id": "low-style-copy",
    "level": "low",
    "why": "纯样式、文案、i18n、文档。依赖图照样选（#685/#676 都是 CSS 改动弄红了源码契约测试），再加页面截图冒烟兜住渲染。",
@@ -76,6 +83,8 @@
   "billing": {
    "why": "模型能力和参数映射、配置结构校验、扣费和退款、Agent 图像参数",
    "commands": [["python", "tools/validate_model_specs.py"]],
+   "l0_sandboxes": ["tests/test_*_493.py"],
+   "l0_sandboxes_why": "493 系列 AST 沙箱测试：每个沙箱文件对每个改动函数取最便宜一条进 L0（裁定 5，c695 必须在 L0 变红）",
    "tests": ["tests/test_*model_capabilit*.py", "tests/test_capability_option_matching.py",
              "tests/test_agent_model_catalog_567.py", "tests/test_aspect_ratio_validation.py",
              "tests/test_gpt_image2_5_ratio_resolution.py", "tests/test_image_model_geometry_582.py",
@@ -100,11 +109,22 @@
              "tests/test_storage_*.py", "tests/test_project_version_*.py", "tests/test_*save*.py",
              "tests/test_test_storage_isolation_539.py"]
   },
+  "chat-dock": {
+   "why": "纯 vm 的 4 个脚本合计几秒，进 L0；Playwright 的 4 个要起浏览器，留给 L1。L1 同时跑 L0 的那一组。",
+   "l0_commands": [["node", "--test", "extensions/chat-dock/tests/protocol.test.cjs",
+                    "extensions/chat-dock/tests/dock-direct.test.cjs",
+                    "extensions/chat-dock/tests/dock-visibility.test.cjs",
+                    "extensions/chat-dock/tests/collection-theme-634.test.cjs"]],
+   "commands": [["node", "--test", "extensions/chat-dock/tests/browser.test.cjs",
+                 "extensions/chat-dock/tests/dock-shell-browser.test.cjs",
+                 "extensions/chat-dock/tests/dock-canvas-ws-browser.test.cjs",
+                 "extensions/chat-dock/tests/framing-browser.test.cjs"]]
+  },
   "screenshot": {
    "why": "受影响页面的浏览器截图冒烟：CSS 渲染结果没有任何断言读得到，只能看图",
    "pages": {"static/smart-canvas.html": "tests/test_browser_runner_journeys.py::test_browser_runner_journey[edge-compatibility]",
              "static/project-list.html": "tests/test_browser_runner_journeys.py::test_browser_runner_journey[native-browser]",
-             "static/global-settings.html": null}
+             "static/global-settings.html": "tests/test_browser_runner_journeys.py::test_browser_runner_journey[global-settings-smoke]"}
   }
  }
 }

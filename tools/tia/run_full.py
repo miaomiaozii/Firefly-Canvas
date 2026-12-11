@@ -21,7 +21,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+sys.path.append(str(HERE.parents[1]))
 
+import firefly_json_io  # noqa: E402
 import fullpytest_par as fpp  # noqa: E402
 import instrument  # noqa: E402
 
@@ -33,7 +35,7 @@ def environment_meta(tree: Path) -> dict:
     return {"commit": commit, "python": platform.python_version(), "node": node_version}
 
 
-def main(argv: list[str]) -> int:
+def _run_full_main(argv: list[str]) -> int:
     if len(argv) < 4 or argv[0].startswith("-") or argv[1].startswith("-") or "--output-dir" not in argv:
         print(__doc__, file=sys.stderr)
         return 2
@@ -44,7 +46,7 @@ def main(argv: list[str]) -> int:
 
     def instrumented_environment(run_root, repo_root, proxy_url):
         environment = isolated_environment(run_root, repo_root, proxy_url)
-        instrument.install(Path(run_root) / "guard")
+        instrument.install_probe(Path(run_root) / "guard")
         return environment
 
     def harvested_result(name, output, scratch, execution):
@@ -57,9 +59,9 @@ def main(argv: list[str]) -> int:
     fpp.worker_result = harvested_result
     fpp.PYTEST = [*fpp.PYTEST, "-p", "tia_pytest"]
     rc = fpp._fullpytest_main(argv)
-    (output / "tia-meta.json").write_text(json.dumps(environment_meta(tree), indent=1) + "\n", encoding="utf-8")
+    firefly_json_io.write_json_atomic(output / "tia-meta.json", environment_meta(tree), indent=1)
     return rc
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(_run_full_main(sys.argv[1:]))

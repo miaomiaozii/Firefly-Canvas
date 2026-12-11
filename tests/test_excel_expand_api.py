@@ -1,6 +1,8 @@
 """Issue #108：Excel 展开 API 返回 bounds 的测试。"""
 
 import pytest
+
+import main  # noqa: F401 - bind router globals before importing server modules
 from app.routers.api_excel_expand import _calculate_bounds
 
 

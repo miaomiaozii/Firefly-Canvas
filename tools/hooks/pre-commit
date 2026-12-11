@@ -2,6 +2,9 @@
 # #370：提交前检查。
 #
 # 用 fast 档挡住 #359 这类前端文件与测试清单不同步的提交；步骤由门定义。
+# #694：先跑按改动选测的 L0（tools/tia/run_selected.py）。选测器缺席、写不出工作树的树、
+# 或者它退出码为 3（缺图、图过期、环境不符、命中回退规则）时，照旧跑 quality_gate.py fast，
+# 所以提交时的保护不会比 fast 档弱。
 #
 # 安装（一次，仓库级，不用每人手工 git config）：
 #     python tools/install_git_hooks.py
@@ -31,15 +34,39 @@ else
     exit 1
 fi
 
-echo "pre-commit: 跑质量门 fast 档（约 20 秒）…" >&2
-# shellcheck disable=SC2086  # $PYTHON 允许 "py -3" 这种带参数的形式
-# 先把退出码接下来再判：写成 `if cmd; then ...; fi` 后拿 `$?` 会是 if 语句自己的 0，
-# 门红也会当成绿放提交过去（上面那个写法就是这么错让提交溜过去的）。
-$PYTHON tools/quality_gate.py fast
-status=$?
+status=3
+selector=tools/tia/run_selected.py
+if [ -f "$selector" ]; then
+    # 选测器按「工作树」选：在临时索引里 add -A 再 write-tree，真正的暂存区不动。
+    # 提交时 git 设的 GIT_INDEX_FILE 可能是 index.lock 或 commit -a 的临时索引，从它复制。
+    real_index=${GIT_INDEX_FILE:-$(git rev-parse --git-path index)}
+    temp_index="$real_index.firefly-l0.$$"
+    trap 'rm -f "$temp_index"' EXIT
+    tree=
+    if cp "$real_index" "$temp_index" 2>/dev/null &&
+        GIT_INDEX_FILE=$temp_index git -c core.safecrlf=false add -A; then
+        tree=$(GIT_INDEX_FILE=$temp_index git write-tree)
+    fi
+    rm -f "$temp_index"
+    if [ -n "$tree" ]; then
+        echo "pre-commit: 跑 L0（按改动选测，#694）…" >&2
+        # shellcheck disable=SC2086  # $PYTHON 允许 "py -3" 这种带参数的形式
+        $PYTHON -B "$selector" --layer L0 --head "$tree"
+        status=$?
+    fi
+fi
+
+if [ "$status" -eq 3 ]; then
+    echo "pre-commit: 跑质量门 fast 档（约 20 秒）…" >&2
+    # shellcheck disable=SC2086
+    # 先把退出码接下来再判：写成 `if cmd; then ...; fi` 后拿 `$?` 会是 if 语句自己的 0，
+    # 门红也会当成绿放提交过去（上面那个写法就是这么错让提交溜过去的）。
+    $PYTHON tools/quality_gate.py fast
+    status=$?
+fi
 if [ "$status" -eq 0 ]; then
     exit 0
 fi
 echo "pre-commit: 质量门没过，提交已拦住（退出码 $status）。" >&2
-echo "pre-commit: 上面每步的结果都列出来了；完整证据在 stderr 里 evidence_dir 指向的目录。" >&2
+echo "pre-commit: 上面列出了结果；fast 档的完整证据在 evidence_dir，L0 的在摘要 out 指向的目录。" >&2
 exit "$status"

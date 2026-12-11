@@ -6,6 +6,9 @@ FILE 每行一个 node id 或测试文件路径。由 tools/tia/instrument.py �
 （列 450 个文件、逐个过 pytest_collect_file），实测每个参数约 0.15 秒，80 个文件就是 12 秒。
 只给一个 `tests` 参数、在 pytest_ignore_collect 里跳过没选中的文件，包只收集一次，
 没选中的模块也不会被导入。
+
+与仓库里别的插件同名的钩子用 specname 换个函数名实现：#471 重名守卫不许新增跨模块同名的顶层函数，
+pytest_configure 等钩子名在 conftest 和插桩插件里都有。
 """
 from __future__ import annotations
 
@@ -19,11 +22,13 @@ _ids: set[str] = set()
 _root: Path | None = None
 
 
-def pytest_addoption(parser):
+@pytest.hookimpl(specname="pytest_addoption")
+def pytest_tia_select_addoption(parser):
     parser.addoption("--tia-select", default=None, help="只收集这个文件里列出的 node id / 测试文件")
 
 
-def pytest_configure(config):
+@pytest.hookimpl(specname="pytest_configure")
+def pytest_tia_select_configure(config):
     global _root
     source = config.getoption("--tia-select")
     if not source:
@@ -72,7 +77,8 @@ def _wanted(nodeid: str) -> bool:
     return nodeid.split("[", 1)[0] in _ids
 
 
-def pytest_collection_modifyitems(config, items):
+@pytest.hookimpl(specname="pytest_collection_modifyitems")
+def pytest_tia_select_modifyitems(config, items):
     if _root is None:
         return
     keep, drop = [], []

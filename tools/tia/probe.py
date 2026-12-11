@@ -64,14 +64,14 @@ def _new_bucket():
 _cur = _data.setdefault(_ctx, _new_bucket())
 
 
-def _json(value):
+def _jsonable(value):
     import json
 
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def _emit(record):
-    line = _json(record) + "\n"
+    line = _jsonable(record) + "\n"
     if _buffered:
         _lines.append(line)
         return
@@ -493,7 +493,7 @@ def flush_lines():
     _write_lines(lines)
 
 
-def _finish():
+def _stop_probe():
     # 先停掉回调：之后的模块清理会把本模块全局变量置 None，回调再触发就会报错。
     _monitoring.set_events(_TOOL, 0)
     _monitoring.register_callback(_TOOL, _monitoring.events.PY_START, None)
@@ -522,7 +522,7 @@ def _start():
     _wrap_record_child()
     import atexit
 
-    atexit.register(_finish)
+    atexit.register(_stop_probe)
 
 
 _start()

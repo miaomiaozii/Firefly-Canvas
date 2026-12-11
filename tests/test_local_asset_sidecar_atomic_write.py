@@ -16,11 +16,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import firefly_json_io
+import main  # noqa: F401 - bind router globals before importing server modules
 import app.services as svc
 from app.routers import api_local_assets as r_local_assets
 from app.services import local_assets as s_local_assets
-
-import main
 
 
 class SidecarCaseMixin:

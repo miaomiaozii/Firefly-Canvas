@@ -43,6 +43,16 @@ FINGERPRINT_TESTS = ("tests/test_backend_version_488.py", "tests/test_refresh_ca
 FINGERPRINT_SOURCES = ("app/backend_source.py", "app/backend_version.py")
 FINGERPRINT_SCOPE = re.compile(r"^(?:[^/]+\.py|(?:app|plan_ir)/.+\.py)$")
 # 原生子进程（powershell/cmd/bash）读的文件，Python/Node 探针都看不到。
+# #471 重名守卫用 git ls-files 列出全部 .py 再逐个解析，探针只记到构图那一刻已有文件的读取：
+# 新增的 .py 没人「读过」，图选不到它。改到任何 .py 都选（#697：改 tests/history_drawer_browser.py 的
+# seed_store 让基线指纹失配，fast 门禁没拦住，全量才红）。整个文件约 3 s。
+DUPLICATE_GUARD = ("tests/test_duplicate_top_level_functions.py",)
+# python -I / -E 起的子进程不读 PYTHONPATH，guard 的 sitecustomize 和探针都加载不进去：子进程导入和读了什么，
+# 图里一概没有（裁定 7：变异批量全量里 test_image_adapter_wire_571 红了，图没选中）。
+# 这类测试文件在任何非惰性改动时整文件都选；文件清单在 head 上现扫，新写的也跟得上。
+# 正则同时给 git grep -E 和 re 用，只能写两边都认的子集。
+ISOLATED_PYTHON = r"""sys\.executable, *(['"][^'"]*['"], *)*['"]-[A-Za-z]*[IE][A-Za-z]*['"]"""
+
 NATIVE_SUFFIXES = {".ps1", ".psm1", ".cmd", ".bat", ".vbs", ".sh", ".cs"}
 # 只为算「源码身份」才把整棵后端读一遍的模块（#488）；它们的读取不代表测试语义依赖这些文件。
 FINGERPRINT_READERS = {"app/backend_source.py"}
@@ -56,7 +66,17 @@ NODE_RUNNER = "tests/test_canvas_module_units.py::CanvasModuleUnitsTests::test_u
 CACHE_DECORATORS = ("cache", "lru_cache", "cached_property")
 
 
-def git(*args: str, check: bool = True) -> str:
+def launches_isolated_python(text: str) -> bool:
+    return re.search(ISOLATED_PYTHON, text) is not None
+
+
+def isolated_child_tests(head: str) -> list[str]:
+    found = tia_git("grep", "-l", "-E", ISOLATED_PYTHON, head, "--", "tests", check=False)
+    paths = (line.split(":", 1)[-1] for line in found.splitlines() if line)
+    return sorted(path for path in paths if TEST_FILE.match(path))
+
+
+def tia_git(*args: str, check: bool = True) -> str:
     result = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.quotepath=false", *args], cwd=ROOT,
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and result.returncode != 0:
@@ -67,7 +87,7 @@ def git(*args: str, check: bool = True) -> str:
 @functools.lru_cache(maxsize=8192)
 def git_cached(*args: str) -> str:
     """只给按提交 SHA 查的只读命令用（grep、show）：结果不会变。"""
-    return git(*args, check=False)
+    return tia_git(*args, check=False)
 
 
 class _Blobs:
@@ -226,7 +246,7 @@ def _decorator_names(node) -> set[str]:
 
 
 @functools.lru_cache(maxsize=4096)
-def parse(source: str) -> ast.Module:
+def parse_python(source: str) -> ast.Module:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         return ast.parse(source)
@@ -291,7 +311,7 @@ def _residue_key(node) -> str:
     return ast.dump(_Stub(None).visit(__import__("copy").deepcopy(node)), include_attributes=False)
 
 
-def _strings(node) -> set[str]:
+def _string_constants(node) -> set[str]:
     return {child.value for child in ast.walk(node) if isinstance(child, ast.Constant) and isinstance(child.value, str)}
 
 
@@ -393,7 +413,7 @@ def referencers(graph: Graph, module: str, names: set[str], head: str, reason: s
         if path == module:
             uses = lambda node: bool(_referenced(node) & names)  # noqa: E731
         else:
-            bare = _imported_from(parse(source), stem, names)
+            bare = _imported_from(parse_python(source), stem, names)
             uses = lambda node: _uses(node, bare, names, stem)  # noqa: E731
         hits: list[str] = []
         for qualname, item in defs.items():
@@ -581,7 +601,7 @@ def json_change(graph: Graph, path: str, base: str, head: str, selection: Select
     args = ["grep", "-l", "-F"]
     for entry in sorted(changed_ids):
         args += ["-e", entry]
-    for line in git(*args, head, "--", "*.py", "*.mjs", check=False).splitlines():
+    for line in tia_git(*args, head, "--", "*.py", "*.mjs", check=False).splitlines():
         found = line.split(":", 1)[1] if ":" in line else line
         if TEST_FILE.match(found) or NODE_TEST.match(found):
             test_file_change(graph, found, selection, f"{path}: 测试引用条目 id")
@@ -590,13 +610,13 @@ def json_change(graph: Graph, path: str, base: str, head: str, selection: Select
             source = show(head, found)
             try:
                 _, residue = definitions(source or "")
-                tree = parse(source or "")
+                tree = parse_python(source or "")
             except SyntaxError:
                 selection.add(graph.executors(found), f"{path}: {found} 引用条目 id")
                 continue
-            hits = [qualname for qualname, node in _def_nodes(tree) if _strings(node) & changed_ids]
+            hits = [qualname for qualname, node in _def_nodes(tree) if _string_constants(node) & changed_ids]
             selection.add(graph.executors(found, hits), f"{path}: {found} 引用条目 id")
-            bound, opaque = _residue_hits(residue, lambda node: bool(_strings(node) & changed_ids))
+            bound, opaque = _residue_hits(residue, lambda node: bool(_string_constants(node) & changed_ids))
             if opaque:
                 selection.add(graph.executors(found), f"{path}: {found} 模块级语句引用条目 id")
             if bound:
@@ -630,27 +650,33 @@ def test_file_change(graph: Graph, path: str, selection: Selection, reason: str)
     selection.add_file(path, reason)
 
 
-# 依赖图落后候选头超过这么多个提交就算过期（#694 裁定 2）。
+# 依赖图上次整图重建落后候选头超过这么多个提交就算过期（#694 裁定 2）。
+# 增量并图只前移 diff 的起点，不重置这个年龄：没重跑的测试的边一直是整图那次的，要靠 L2 定期校准。
 GRAPH_MAX_COMMITS = 50
 
 
-def stale(graph: Graph, head: str) -> str | None:
+def graph_staleness(graph: Graph, head: str) -> str | None:
     # 提交前 head 是 write-tree 得到的树，没有历史；新鲜度按它将要挂上的 HEAD 算。
     if git_cached("cat-file", "-t", head).strip() == "tree":
-        head = git("rev-parse", "HEAD").strip()
+        head = tia_git("rev-parse", "HEAD").strip()
     probe = subprocess.run(["git", "merge-base", "--is-ancestor", graph.commit, head], cwd=ROOT, capture_output=True)
     if probe.returncode != 0:
         return f"依赖图提交 {graph.commit[:10]} 不在 {head} 的历史上"
-    behind = int(git("rev-list", "--count", f"{graph.commit}..{head}").strip() or 0)
+    behind = int(tia_git("rev-list", "--count", f"{graph.commit}..{head}").strip() or 0)
     if behind > GRAPH_MAX_COMMITS:
         return f"依赖图落后 {behind} 个提交（阈值 {GRAPH_MAX_COMMITS}）"
+    full = graph.meta.get("full_commit")
+    if full and full != graph.commit:
+        age = int(tia_git("rev-list", "--count", f"{full}..{head}", check=False).strip() or GRAPH_MAX_COMMITS + 1)
+        if age > GRAPH_MAX_COMMITS:
+            return f"依赖图上次整图重建在 {age} 个提交之前（阈值 {GRAPH_MAX_COMMITS}），等 L2 重建"
     return None
 
 
 def changed_files(base: str, head: str) -> list[tuple[str, str | None, str | None]]:
     """[(状态字母, 旧路径, 新路径)]。"""
     rows = []
-    for line in git("diff", "--name-status", "-M", base, head).splitlines():
+    for line in tia_git("diff", "--name-status", "-M", base, head).splitlines():
         parts = line.split("\t")
         status = parts[0][0]
         rows.append((status, None if status in "AC" else parts[1], None if status == "D" else parts[-1]))
@@ -681,6 +707,11 @@ def select(graph: Graph, base: str, head: str) -> Selection:
         return selection
     # 依赖记录不全的测试：构图时没通过（失败、跳过、xfail）的只记到了早退之前的那部分。
     selection.add(graph.not_passed, "构图时未通过，依赖记录不全")
+    if any(path.endswith(".py") for row in rows for path in row[1:] if path):
+        selection.add_files(DUPLICATE_GUARD, "改到 .py：#471 重名守卫扫描全部模块的顶层函数")
+    if any(not any(fnmatch.fnmatch(path, pattern) for pattern in INERT_PATTERNS)
+           for row in rows for path in row[1:] if path):
+        selection.add_files(isolated_child_tests(head), "用 python -I/-E 起子进程，探针看不到子进程的依赖")
     for status, old_path, new_path in rows:
         if status != "M" and any(FINGERPRINT_SCOPE.match(path or "") for path in (old_path, new_path)):
             selection.add_files(FINGERPRINT_TESTS, f"{old_path or new_path}: {status}，后端源码指纹范围变化")
@@ -761,7 +792,7 @@ def reader_tests(graph: Graph, path: str, head: str, selection: Selection, only_
                 referencers(graph, reader, names, head, f"{path}: 缓存读取方 {reader}", selection)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _select_tests_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--graph", type=Path, required=True)
     parser.add_argument("--base")
@@ -771,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replay", action="store_true",
                         help="回放历史提交：允许图提交不是 head 的祖先，不查环境版本")
     args = parser.parse_args(argv)
-    result = run(Graph(args.graph), args.base, args.head, replay=args.replay)
+    result = select_for_diff(Graph(args.graph), args.base, args.head, replay=args.replay)
     nodeids = result["nodeids"]
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=1))
@@ -787,11 +818,11 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def run(graph: Graph, base: str | None, head: str, replay: bool = False) -> dict:
+def select_for_diff(graph: Graph, base: str | None, head: str, replay: bool = False) -> dict:
     base = base or graph.commit
     selection = select(graph, base, head)
     if not replay:
-        reason = stale(graph, head)
+        reason = graph_staleness(graph, head)
         if reason:
             selection.full.append(reason)
         selection.full += environment_mismatch(graph)
@@ -809,4 +840,4 @@ def run(graph: Graph, base: str | None, head: str, replay: bool = False) -> dict
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_select_tests_main())

@@ -5,7 +5,7 @@
                                   [--execute L0,L1] [--tree REPLAY_WORKTREE] [--l1-budget SECONDS]
 
 CASES.json：[{"id": "...", "base": "...", "head": "...", "expect": ["nodeid", ...]}]，expect 是已知会红的用例。
-依赖图是 main 上某一个提交的；对更早的提交按 --replay 用（不查过期、不查环境），这是近似，见 PHASE2.md。
+依赖图是 main 上某一个提交的；对更早的提交按 --replay 用（不查过期、不查环境），这是近似：历史提交上的测试和依赖可能和图里记的不同，回放结论只作选择器的证据，不代替全量。
 --execute 会把 --tree 检出到每个 head（detached）；只用专门的回放工作树。
 """
 from __future__ import annotations
@@ -19,15 +19,17 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.append(str(HERE.parents[1]))
 
 import cost_tiers  # noqa: E402
+import firefly_json_io  # noqa: E402
 import plan as planner  # noqa: E402
 import run_selected  # noqa: E402
 import select_tests as st  # noqa: E402
 
 
 def first_parent_commits(start: str, count: int) -> list[dict]:
-    rows = st.git("log", "--first-parent", f"-{count}", "--format=%H%x09%P%x09%s", start).splitlines()
+    rows = st.tia_git("log", "--first-parent", f"-{count}", "--format=%H%x09%P%x09%s", start).splitlines()
     cases = []
     for row in rows:
         sha, parents, subject = row.split("\t", 2)
@@ -40,7 +42,7 @@ def checkout(tree: Path, head: str) -> None:
                    check=True)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _replay_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--graph", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -95,14 +97,13 @@ def main(argv: list[str] | None = None) -> int:
                                     if (l1 and l1["full"]) or any(nodeid.startswith(path + "::") for nodeid in selected)],
             "L0_fast_selected": result["L0"].get("fast_selected"),
         }
-        (args.out / f"plan-{case['id']}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1) + "\n",
-                                                           encoding="utf-8")
+        firefly_json_io.write_json_atomic(args.out / f"plan-{case['id']}.json", result, indent=1)
         for layer in layers:
             if layer == "L1" and (l1 is None or l1["full"] or (l1["estimated_seconds"] or 0) > args.l1_budget):
                 row["L1_run"] = None
                 continue
             checkout(args.tree, case["head"])
-            run = run_selected.execute(layer, result, graph, args.tree.resolve(), args.out / f"{case['id']}-{layer}",
+            run = run_selected.execute_layer(layer, result, graph, args.tree.resolve(), args.out / f"{case['id']}-{layer}",
                                        args.workers, store / "pycache")
             row[f"{layer}_run"] = {"ok": run["ok"], "wall_seconds": run["wall_seconds"],
                                    "pytest_seconds": run["tests"]["seconds"], "failed": run["tests"]["failed"],
@@ -121,4 +122,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_replay_main())

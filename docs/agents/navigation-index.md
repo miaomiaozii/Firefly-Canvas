@@ -74,7 +74,7 @@
 - 最相关测试：`tests/test_quality_gate.py`（外连拒绝、重试不能转绿、首败保留、预算和子树回收、写入隔离与归属）。
 - 权威依据：MISSION.md 与 issue #21/#39/#655。
 - #370：剩余预算允许时继续跑后续步骤；`report["steps"]` 和 stderr 都保留逐步结果。退出码累积最严重值：124 超时 > 2 前置不成立 > 1 步骤红。
-- 提交前 hook（#370）：`tools/hooks/pre-commit`（跑 `python tools/quality_gate.py fast`，模式是位置参数不是 `--mode`），一次性绕过 `FIREFLY_SKIP_PRECOMMIT=1 git commit ...`；安装/检查：`python tools/install_git_hooks.py`（= `git config core.hooksPath tools/hooks`，`--check` / `--uninstall`）。hook 文件跟着代码走，不要往 `.git/hooks/` 拷副本。
+- 提交前 hook（#370、#694）：`tools/hooks/pre-commit` 跑按改动选的 L0（`tools/tia/run_selected.py --layer L0`），选择器退出码 3 时退回 `python tools/quality_gate.py fast`（模式是位置参数不是 `--mode`），分层见 `docs/agents/change-based-verification.md` 和 ADR 0031；一次性绕过 `FIREFLY_SKIP_PRECOMMIT=1 git commit ...`；安装/检查：`python tools/install_git_hooks.py`（= `git config core.hooksPath tools/hooks`，`--check` / `--uninstall`）。hook 文件跟着代码走，不要往 `.git/hooks/` 拷副本。
 - 最相关测试（#370）：`tests/test_quality_gate.py::test_fast_mode_keeps_running_later_steps_after_an_early_failure`、`::test_fast_mode_reports_every_failing_step_not_just_the_first`、`ContinueOnFailureExitCodeTests`；`tests/test_pre_commit_hook.py`（真 `git commit` 被红门拦住 / 绿门放行 / 幂等安装 / 缺 hook 文件时拒绝安装）。
 - Windows 进程回收（#361）：`tools/process_tree.py` 的 `ProcessJob` 负责门级兜底；`kill_process_tree` 在启动器先退出时从原始进程句柄取得生存窗口，`select_orphan_children(children, root_started_at, root_exited_at)` 筛选该窗口内创建的候选。回收证据不足的进程会有误杀风险，因此不做猜测。
 - 不变量：证据目录必须在仓库外；任何 guard 阻断事件或 retry 证据事件即判失败；首次失败永久保留不被重试覆盖；预算超限 exit 124 且不能靠超时/跳过/重试制造绿色；dirty worktree 保留并在报告记录。
@@ -136,6 +136,7 @@
 | 0012 | Agent 使用独立节点 | 工具调用在画布上产生可观察任务或结果 |
 | 0013 | 生成历史使用避让缩略图的底部抽屉 | 可折叠调高的历史抽屉 |
 | 0014 | 生成输出项拥有独立身份 | 输出项/记录/任务/原件独立，删除单项不级联 |
+| 0031 | 按改动验证 | 提交跑 L0、合入前跑 L1（依赖图选测 + 风险级强制套件），main 后台 L2 全量兜底 |
 
 ## 旧对话卡（#520、#523）
 

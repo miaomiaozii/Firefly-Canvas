@@ -1,4 +1,4 @@
-"""Manifest adapter for the five #651 journeys with trusted browser input."""
+"""Manifest adapter for the #651 trusted-input journeys and the #694 screenshot smoke."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosed
 from tools.composer_flow_evidence import validate_composer_flow_artifacts
 from tools.edge_compatibility_evidence import validate_edge_compatibility_artifacts
 from tools.generation_lifecycle_evidence import validate_generation_lifecycle_artifacts
+from tools.global_settings_smoke_evidence import validate_global_settings_smoke_artifacts
 from tools.native_browser_evidence import validate_native_browser_artifacts
 from tools.project_linked_generation_evidence import validate_project_linked_generation_artifacts
 
@@ -34,6 +35,9 @@ MANIFEST_CASES = {
     "composer-flow": ("composer_flow_native_browser", "composer_flow_main", validate_composer_flow_artifacts, (1, 5)),
     "edge-compatibility": (
         "edge_compatibility_browser", "edge_compatibility_main", validate_edge_compatibility_artifacts, (1, 1),
+    ),
+    "global-settings-smoke": (
+        "global_settings_smoke_browser", "global_settings_smoke_main", validate_global_settings_smoke_artifacts, (1, 1),
     ),
 }
 EDGE_ABSENT = "Microsoft Edge executable (msedge.exe) not found"

@@ -22,6 +22,7 @@ from unittest import mock
 
 from fastapi import HTTPException
 
+import main  # noqa: F401 - bind router globals before importing server modules
 from app.routers import api_ocr as mod
 from firefly_projects import ProjectNotFound
 

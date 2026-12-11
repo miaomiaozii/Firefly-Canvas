@@ -6,7 +6,7 @@
 L0 = 改到的文件的逐文件检查 + 依赖图选中的快档测试（含拆开后的 fast 门禁项）。
 L1 = 依赖图选中的全部测试 ∪ 风险等级的强制套件；命中回退规则时是全量。
 只改文档、注释的提交只跑 L0；选中却没跑的非快档测试列在 deferred，由 L2 安全网兜底。
-L2（合入后全量）和 L3（发版）不在这里规划，见 PHASE2.md。
+L2（合入后全量）和 L3（发版）不在这里规划，见 docs/adr/0031-change-based-verification.md。
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import argparse
 import ast
 import fnmatch
 import json
+import re
 import sys
 from pathlib import Path, PurePosixPath
 
@@ -24,8 +25,8 @@ import cost_tiers  # noqa: E402
 import select_tests as st  # noqa: E402
 
 RULES = HERE / "risk_rules.json"
-# L0 测试的串行秒数上限。两个 worker 分摆后约 10 s，加 pytest 启动和收集约 4 s（PHASE2.md 实测）。
-# 单进程实测（D:/ff-qa/tia/p2/l0time-b8w1，30 个提交）：预算 8 s 时 L0 墙钟中位 11.3 s；
+# L0 测试的串行秒数上限。两个 worker 分摆后约 10 s，加 pytest 启动和收集约 4 s（#694 阶段 2 实测）。
+# 单进程回放 30 个提交：预算 8 s 时 L0 墙钟中位 11.3 s；
 # 预算 6/8/10/20 s 回放 30 个提交的红测试都还在 L0 里，降预算只把变异 m22 的抓获从 L0 推到 L1。
 L0_BUDGET_SECONDS = 8.0
 DOC_PATTERNS = ("docs/*", "*.md", "lessons/*", "reference/*", "LICENSE")
@@ -43,6 +44,39 @@ FAST_GATE_TESTS = (
     "tests/test_excel_export.py", "tests/test_product_surface_behavior.py",
     "tests/test_tool_surface_consistency.py::SourceSameOriginTests", "tests/test_product_egress_attribution.py",
 )
+
+
+# 选中原因「<文件>: <函数 qualname>」表示这条测试执行过改动的函数；「被读取」「读取方 …」等是文件级原因。
+FUNCTION_REASON = re.compile(r"(\S+\.py): ([A-Za-z_<][A-Za-z0-9_.<>]*)", re.ASCII)
+
+
+def sandbox_sentinels(graph: st.Graph, changed: list[str], selected: dict, globs, seconds) -> list[str]:
+    """AST 沙箱测试的 L0 哨兵（裁定 5）。
+
+    沙箱测试把产品函数的源码抄进自己的命名空间再执行，漏抄新 helper 就 NameError（c695）。
+    整个文件太贵（test_soon_url_default_493 约 98 s），每个沙箱文件对每个「执行过改动函数」的原因取最便宜的一条：
+    NameError 发生在沙箱里的改动函数被调用时，执行过它的任何一条都会红。其余仍在 L1。
+    """
+    files = sorted({reader for path in changed if path.endswith(".py") for reader, _ in graph.readers_of(path)
+                    if any(fnmatch.fnmatch(reader, pattern) for pattern in globs)})
+    reasons = selected["reasons"]
+    picked = set()
+    for file in files:
+        candidates = sorted((nodeid for nodeid in reasons if nodeid.startswith(file + "::")),
+                            key=lambda nodeid: (seconds(nodeid), nodeid))
+        if not candidates:
+            # 回退全量时没有图选清单：取读过改动文件的最便宜一条，至少把沙箱加载跑一遍。
+            touched = {nodeid for path in changed for nodeid in graph.touching(path, "r")
+                       if nodeid.startswith(file + "::")}
+            picked.update(sorted(touched, key=lambda nodeid: (seconds(nodeid), nodeid))[:1])
+            continue
+        best: dict[str, str] = {}
+        for nodeid in candidates:
+            for reason in reasons[nodeid]:
+                if FUNCTION_REASON.fullmatch(reason):
+                    best.setdefault(reason, nodeid)
+        picked.update(best.values() or candidates[:1])
+    return sorted(picked)
 
 
 def load_rules(path: Path = RULES) -> dict:
@@ -63,7 +97,7 @@ def comment_only(base: str, head: str, old_path: str | None, new_path: str | Non
         return False
     old, new = st.show(base, old_path), st.show(head, new_path)
     try:
-        return ast.dump(st.parse(old or "")) == ast.dump(st.parse(new or ""))
+        return ast.dump(st.parse_python(old or "")) == ast.dump(st.parse_python(new or ""))
     except SyntaxError:
         return False
 
@@ -90,15 +124,15 @@ def per_file_checks(rows, head: str) -> list[dict]:
     return checks
 
 
-def _matches(nodeid: str, entries) -> bool:
+def _entry_matches(nodeid: str, entries) -> bool:
     return any(nodeid == entry or nodeid.startswith(entry + "::") for entry in entries)
 
 
 def resolve_suite(name: str, rules: dict, head: str, changed: list[str]) -> dict:
     suite = rules["suites"][name]
     if suite.get("full"):
-        return {"full": True, "tests": [], "commands": [], "manual": []}
-    files = st.git("ls-tree", "-r", "--name-only", head, "--", "tests").splitlines()
+        return {"full": True, "tests": [], "commands": [], "l0_commands": [], "manual": []}
+    files = st.tia_git("ls-tree", "-r", "--name-only", head, "--", "tests").splitlines()
     tests = sorted({path for path in files for pattern in suite.get("tests", ()) if fnmatch.fnmatch(path, pattern)})
     manual = []
     pages = suite.get("pages", {})
@@ -109,7 +143,8 @@ def resolve_suite(name: str, rules: dict, head: str, changed: list[str]) -> dict
                 # 没有 pytest 旅程打开这一页（依赖图实测）的，只能列进人工截图清单。
                 (tests if journey else manual).append(journey or page)
         tests = sorted(set(tests))
-    return {"full": False, "tests": tests, "commands": suite.get("commands", []), "manual": manual}
+    return {"full": False, "tests": tests, "commands": suite.get("commands", []),
+            "l0_commands": suite.get("l0_commands", []), "manual": manual}
 
 
 def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, replay: bool = False,
@@ -118,7 +153,7 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
     base = base or graph.commit
     durations = cost_tiers.from_graph(graph.tests, cost_tiers.load()) if durations is None else durations
     levels = rules["levels"]
-    selected = st.run(graph, base, head, replay=replay)
+    selected = st.select_for_diff(graph, base, head, replay=replay)
     rows = st.changed_files(base, head)
     changed = sorted({path for row in rows for path in row[1:] if path})
     files, alarms = {}, list(selected["alarms"])
@@ -140,22 +175,38 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
 
     forced_suites = sorted({suite for rule in rules["rules"] if rule["id"] in matched for suite in rule["suites"]})
     full = list(selected["full"])
-    forced_tests, commands, manual = set(), [], []
+    forced_tests, commands, l0_commands, manual = set(), [], [], []
     for name in forced_suites:
         resolved = resolve_suite(name, rules, head, changed)
         if resolved["full"]:
             full.append(f"风险套件 {name}")
         forced_tests.update(resolved["tests"])
         commands += resolved["commands"]
+        l0_commands += resolved["l0_commands"]
         manual += resolved["manual"]
     if levels[level_index] == "release" and not any(reason.startswith("风险套件 full") for reason in full):
         full.append("风险等级 release（手动调高或命中发版规则）")
 
-    def seconds(nodeid: str) -> float:
+    def recorded(nodeid: str) -> float | None:
         info = graph.tests.get(nodeid)
-        if info and info.get("seconds") is not None:
-            return float(info["seconds"])
-        return durations.get(nodeid.split("::", 1)[0], 0.0)
+        return float(info["seconds"]) if info and info.get("seconds") is not None else None
+
+    def seconds(nodeid: str) -> float:
+        value = recorded(nodeid)
+        if value is not None:
+            return value
+        return durations.get(nodeid.split("::", 1)[0], cost_tiers.UNKNOWN_FILE_SECONDS)
+
+    def estimate(nodeids) -> float:
+        # 没有单条秒数的按文件计一次：整文件 id（新测试文件）或图里没有的用例，不能每条都算整文件的时间。
+        total, files = 0.0, set()
+        for nodeid in nodeids:
+            value = recorded(nodeid)
+            if value is None:
+                files.add(nodeid.split("::", 1)[0])
+            else:
+                total += value
+        return round(total + sum(durations.get(path, cost_tiers.UNKNOWN_FILE_SECONDS) for path in files), 1)
 
     def file_tier(nodeid: str) -> str:
         return cost_tiers.tier(nodeid.split("::", 1)[0], durations)
@@ -164,12 +215,12 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
     # 回退全量时依赖图不给清单，L0 退回到今天 fast 门禁的测试，提交时的保护不比现在少。
     candidates = set(nodeids)
     if full:
-        candidates |= {nodeid for nodeid in graph.tests if _matches(nodeid, FAST_GATE_TESTS)}
+        candidates |= {nodeid for nodeid in graph.tests if _entry_matches(nodeid, FAST_GATE_TESTS)}
     fast = [nodeid for nodeid in candidates
-            if nodeid not in PER_FILE_REPLACED and (file_tier(nodeid) == "fast" or _matches(nodeid, FAST_GATE_TESTS))]
+            if nodeid not in PER_FILE_REPLACED and (file_tier(nodeid) == "fast" or _entry_matches(nodeid, FAST_GATE_TESTS))]
     # 图选中的 fast 门禁测试一律进 L0 且不占预算：今天它们每次提交都跑，L0 不能比 fast 门禁弱（裁定 1）。
     # 变异 m22 的 test_excel_export 红曾被预算挤到 L1，而 fast 门禁 excel-api-smoke 当场就红；
-    # 反过来让门禁测试占预算，又把 #685/#676 的契约测试挤出 L0（D:/ff-qa/tia/p2/l0budget-final.log）。
+    # 反过来让门禁测试占预算，又把 #685/#676 的契约测试挤出 L0（#694 阶段 2 预算回放）。
     # 其余快档测试先放改到的测试文件，再按单条耗时从小到大填到预算；放不下的留给 L1，
     # L1 跑全部选中，所以不影响不漏测。
     changed_tests = {path for path in changed if st.TEST_FILE.match(path)}
@@ -177,25 +228,29 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
     l0, spent = [], 0.0
     for nodeid in fast:
         cost = seconds(nodeid)
-        if _matches(nodeid, FAST_GATE_TESTS):
+        if _entry_matches(nodeid, FAST_GATE_TESTS):
             l0.append(nodeid)
             continue
         if spent + cost > L0_BUDGET_SECONDS and spent:
             continue
         l0.append(nodeid)
         spent += cost
-    l0.sort()
+    sandbox_globs = [pattern for name in forced_suites for pattern in rules["suites"][name].get("l0_sandboxes", ())]
+    sentinels = sandbox_sentinels(graph, changed, selected, sandbox_globs, seconds) if sandbox_globs else []
+    l0 = sorted(set(l0) | set(sentinels))
     l1 = sorted(set(nodeids) | forced_tests)
     deferred = sorted(set(l1) - set(l0) - set(PER_FILE_REPLACED)) if docs_only else []
     return {
         "base": base, "head": head, "level": levels[level_index], "files": files, "alarms": alarms,
         "docs_only": docs_only, "full": full, "forced_suites": forced_suites, "notes": selected["notes"],
-        "L0": {"checks": per_file_checks(rows, head), "tests": l0, "fast_selected": len(fast),
-               "estimated_seconds": round(sum(seconds(nodeid) for nodeid in l0), 1)},
+        "L0": {"checks": per_file_checks(rows, head), "tests": l0, "commands": l0_commands,
+               "fast_selected": len(fast),
+               "sandbox_sentinels": sentinels,
+               "estimated_seconds": estimate(l0)},
         "L1": None if docs_only else {
-            "full": bool(full), "tests": [] if full else l1, "commands": commands,
+            "full": bool(full), "tests": [] if full else l1, "commands": l0_commands + commands,
             "node_mjs": selected["node_mjs"], "forced": sorted(forced_tests),
-            "estimated_seconds": None if full else round(sum(seconds(nodeid) for nodeid in l1), 1),
+            "estimated_seconds": None if full else estimate(l1),
             "tiers": {name: sum(1 for nodeid in l1 if file_tier(nodeid) == name) for name in cost_tiers.TIERS},
         },
         "deferred_to_L2": deferred,
@@ -205,7 +260,7 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def _plan_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--graph", type=Path, required=True)
     parser.add_argument("--base")
@@ -235,4 +290,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_plan_main())

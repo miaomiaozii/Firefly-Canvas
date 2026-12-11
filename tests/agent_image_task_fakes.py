@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import main  # noqa: F401 - bind router globals before importing server modules
 from app.routers import api_project_library
 
 

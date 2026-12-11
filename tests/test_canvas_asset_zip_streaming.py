@@ -22,6 +22,7 @@ import urllib.parse
 import zipfile
 from unittest import mock
 
+import main  # noqa: F401 - bind router globals before importing server modules
 from app.routers import api_canvas_assets as mod
 
 REPORT_HEADER = 'X-Download-Report'

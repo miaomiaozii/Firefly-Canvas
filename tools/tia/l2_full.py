@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""#694 L2 安全网一键脚本：两套插桩全量 → 依赖图 → 满足条件才替换共享图。
+
+    python -B tools/tia/l2_full.py TREE --output-dir DIR [--attributed FILE] [--durations FILE] [--background]
+    python -B tools/tia/l2_full.py TREE --output-dir DIR --reuse --attributed FILE
+    python -B tools/tia/l2_full.py TREE --output-dir DIR --no-install   # L1 回退全量：合入前跑，合入后并图
+
+TREE 必须是干净的 LF 工作树（通常是 main 的检出）。DIR 在工作树外。
+--background  脱离当前终端在后台跑，立即返回；输出在 DIR/l2.log。
+--reuse       不再跑全量，用 DIR 里已有的结果重新判定和安装（归因写好后用）。
+--attributed  JSON：{nodeid: "#票号 说明"}，列出已归因到票的红用例。
+--no-install  只建图不安装；合入后用 `merge_graph.py --commit <合入提交> --from DIR` 换上这张图。
+
+进度逐行追加到 DIR/progress，最后一行总是 `end ...`。产物：DIR/l2-<suite>-<sha>/（全量原样输出）、
+DIR/graph.json.gz、DIR/seed/durations.json（本次分片实测耗时，供刷新分片权重）、DIR/decision.json。
+
+替换规则（ADR 0031）：两套全量都给出结论（rc 0 或 1、没有坏分片、没有策略违规），
+复跑后仍红的用例全部在 --attributed 里，才把图装到 `git rev-parse --git-common-dir`/tia/graph.json.gz，
+旧图留作 graph.prev.json.gz。否则保留旧图，未归因清单写进 DIR/decision.json。
+单独重跑通过的（fullpytest 的 .loadonly）不算红，只记进 decision.json 的 loadonly。
+退出码：0 已安装（--no-install 时为可安装）；1 保留旧图；2 前置条件不满足或用法错误。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.append(str(HERE.parents[1]))
+
+import firefly_json_io  # noqa: E402
+
+SUITES = ("nonagent", "agent")
+# 开发者终端里的这些变量会把全量指向真实项目目录或改变编码；两套全量和阶段 2 的插桩全量一样清掉。
+SCRUBBED_ENV = ("PYTHONUTF8", "PI_PACKAGE_DIR", "FIREFLY_PROJECTS_ROOT", "FIREFLY_RUNTIME_ROOT", "FIREFLY_TEST_MODE")
+
+
+def _l2_git(tree: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "core.autocrlf=false", *args], cwd=tree, check=True,
+                          capture_output=True, text=True, encoding="utf-8").stdout
+
+
+def tree_problems(tree: Path) -> list[str]:
+    problems = []
+    dirty = _l2_git(tree, "status", "--porcelain").splitlines()
+    if dirty:
+        problems.append(f"工作树不干净：{len(dirty)} 项，如 {dirty[0].strip()}")
+    crlf = []
+    for line in _l2_git(tree, "ls-files", "--eol").splitlines():
+        if "\t" not in line:
+            continue
+        head, path = line.split("\t", 1)
+        index, work, *attr = head.split()
+        # 只拦 autocrlf 转出来的 CRLF：.gitattributes 要求 eol=crlf 的（.bat）和入库就是 CRLF 的，
+        # 工作树字节和提交一致，全量测的就是它们。
+        if work in {"w/crlf", "w/mixed"} and work[2:] != index[2:] and "eol=crlf" not in " ".join(attr):
+            crlf.append(path)
+    if crlf:
+        problems.append(f"工作树有 CRLF 文件：{len(crlf)} 个，如 {crlf[0]}")
+    return problems
+
+
+def store_dir(tree: Path) -> Path:
+    return (tree / _l2_git(tree, "rev-parse", "--git-common-dir").strip()).resolve() / "tia"
+
+
+def load_attributed(path: Path | None) -> dict[str, str]:
+    if path is None:
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not all(isinstance(value, str) and value.strip() for value in data.values()):
+        raise ValueError(f"{path}: 每条红用例都要写明归因的票号")
+    return data
+
+
+def suite_report(output: Path, label: str) -> dict | None:
+    """fullpytest_par 的结论；没有 .done 就是没有结论。"""
+    run = output / label
+    if not (run / f"{label}.done").is_file():
+        return None
+    report = json.loads((run / f"{label}.json").read_text(encoding="utf-8"))
+
+    def ids(suffix: str) -> list[str]:
+        path = run / f"{label}.{suffix}"
+        return [line for line in path.read_text(encoding="utf-8").splitlines() if line] if path.is_file() else []
+
+    return {"rc": report.get("rc"), "new": ids("new"), "loadonly": ids("loadonly"),
+            "broken": report.get("broken_shards") or [], "policy_violation": bool(report.get("policy_violation"))}
+
+
+def l2_decision(reports: dict[str, dict | None], attributed: dict[str, str]) -> dict:
+    reasons, reds, loadonly = [], [], []
+    for suite, report in reports.items():
+        if report is None:
+            reasons.append(f"{suite}: 全量没有结论")
+            continue
+        if report["rc"] not in (0, 1) or report["broken"] or report["policy_violation"]:
+            reasons.append(f"{suite}: 全量不完整（rc={report['rc']} 坏分片={report['broken']} "
+                           f"策略违规={report['policy_violation']}）")
+            continue
+        # 单独重跑通过的是 loadonly（只在满载时红），不算漏检、不挡换图；归 #691 一类的稳定性票。
+        if report["rc"] == 1 and not report["new"] and not report["loadonly"]:
+            reasons.append(f"{suite}: 全量判红但没有红用例清单")
+        reds.extend(report["new"])
+        loadonly.extend(report["loadonly"])
+    unattributed = sorted(red for red in set(reds) if red not in attributed)
+    if unattributed:
+        reasons.append(f"{len(unattributed)} 条红用例没有归因到票")
+    return {"install": not reasons, "reasons": reasons, "reds": sorted(set(reds)),
+            "attributed": {red: attributed[red] for red in sorted(set(reds)) if red in attributed},
+            "unattributed": unattributed, "loadonly": sorted(set(loadonly))}
+
+
+def install_graph(graph: Path, store: Path) -> Path:
+    store.mkdir(parents=True, exist_ok=True)
+    target = store / "graph.json.gz"
+    staged = store / f"graph.{os.getpid()}.tmp"
+    shutil.copyfile(graph, staged)
+    if target.is_file():
+        shutil.copyfile(target, store / "graph.prev.json.gz")
+    # 同目录 replace：并发的 L0 要么读到旧图要么读到新图，不会读到半张图。
+    os.replace(staged, target)
+    return target
+
+
+def conclude(decision: dict, graph: Path | None, store: Path, install: bool) -> dict:
+    if graph is not None and decision["install"]:
+        if install:
+            decision["installed"] = str(install_graph(graph, store))
+        else:
+            decision["built"] = str(graph)
+    return decision
+
+
+class Progress:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def __call__(self, message: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')} {message}"
+        with self.path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line + "\n")
+        print(line, flush=True)
+
+
+def run_instrumented_suite(tree: Path, output: Path, label: str, suite: str, durations: Path | None) -> int:
+    command = [sys.executable, "-B", str(HERE / "run_full.py"), str(tree), label, "--output-dir", str(output),
+               "--suite", suite]
+    if durations is not None:
+        command += ["--durations", str(durations)]
+    environment = {key: value for key, value in os.environ.items() if key not in SCRUBBED_ENV}
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    with (output / f"{label}.console.log").open("w", encoding="utf-8") as console:
+        return subprocess.run(command, cwd=tree, env=environment, stdout=console, stderr=subprocess.STDOUT).returncode
+
+
+def build_graph(output: Path, labels: list[str], commit: str) -> Path:
+    metas = [json.loads((output / label / "tia-meta.json").read_text(encoding="utf-8")) for label in labels]
+    if any(meta != metas[0] for meta in metas):
+        raise RuntimeError(f"两套全量的环境不一致：{metas}")
+    if metas[0]["commit"] != commit:
+        raise RuntimeError(f"全量跑的是 {metas[0]['commit']}，不是 {commit}")
+    runs = sorted(path for label in labels for path in (output / label / "tia").iterdir() if path.is_dir())
+    graph = output / "graph.json.gz"
+    command = [sys.executable, "-B", str(HERE / "build_graph.py"), "--commit", commit, "--out", str(graph),
+               "--meta", f"python={metas[0]['python']}", "--meta", f"node={metas[0]['node']}",
+               "--meta", "complete=1", *map(str, runs)]
+    subprocess.run(command, check=True, capture_output=True)
+    return graph
+
+
+def seed_durations(output: Path, labels: list[str]) -> None:
+    logs = sorted(log for label in labels for log in (output / label).glob(f"{label}-s*.log"))
+    seed = output / "seed"
+    if logs and not (seed / "durations.json").exists():
+        subprocess.run([sys.executable, "-B", str(HERE.parent / "fullpytest_par.py"), "--seed", *map(str, logs),
+                        "--output-dir", str(seed)], check=True, capture_output=True)
+
+
+def detach(argv: list[str], output: Path) -> int:
+    command = [sys.executable, "-B", str(Path(__file__).resolve()), *[arg for arg in argv if arg != "--background"]]
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+    with (output / "l2.log").open("a", encoding="utf-8") as log:
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                 creationflags=flags, start_new_session=os.name != "nt")
+    print(json.dumps({"pid": child.pid, "progress": str(output / "progress"), "log": str(output / "l2.log")},
+                     ensure_ascii=False))
+    return 0
+
+
+def _l2_full_main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("tree", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--attributed", type=Path)
+    parser.add_argument("--durations", type=Path, help="分片权重（默认用仓库里的 tools/fullpytest_durations.json）")
+    parser.add_argument("--reuse", action="store_true")
+    parser.add_argument("--no-install", action="store_true")
+    parser.add_argument("--background", action="store_true")
+    args = parser.parse_args(argv)
+    tree = args.tree.resolve(strict=True)
+    output = args.output_dir.resolve()
+    if output.is_relative_to(tree):
+        parser.error("--output-dir 必须在工作树外")
+    problems = tree_problems(tree)
+    if problems:
+        print("\n".join(problems), file=sys.stderr)
+        return 2
+    attributed = load_attributed(args.attributed)
+    output.mkdir(parents=True, exist_ok=True)
+    if args.background:
+        return detach(argv, output)
+
+    commit = _l2_git(tree, "rev-parse", "HEAD").strip()
+    labels = [f"l2-{suite}-{commit[:8]}" for suite in SUITES]
+    store = store_dir(tree)
+    progress = Progress(output / "progress")
+    lock = store / "l2.lock"
+    store.mkdir(parents=True, exist_ok=True)
+    try:
+        with lock.open("x", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()} {commit} {output}\n")
+    except FileExistsError:
+        progress(f"refused: 另一个 L2 正在跑（{lock}，确认它已退出后删掉再跑）")
+        progress("end")
+        return 2
+    try:
+        progress(f"start head={commit[:8]} reuse={args.reuse}")
+        for suite, label in zip(SUITES, labels):
+            if args.reuse:
+                continue
+            started = time.monotonic()
+            rc = run_instrumented_suite(tree, output, label, suite, args.durations)
+            progress(f"{suite} rc={rc} {time.monotonic() - started:.0f}s")
+        reports = dict(zip(SUITES, (suite_report(output, label) for label in labels)))
+        decision = l2_decision(reports, attributed)
+        graph = None
+        if all(report is not None and report["rc"] in (0, 1) for report in reports.values()):
+            seed_durations(output, labels)
+            graph = build_graph(output, labels, commit)
+            progress(f"graph {graph} {graph.stat().st_size} bytes")
+        decision = conclude(decision, graph, store, install=not args.no_install)
+        firefly_json_io.write_json_atomic(output / "decision.json", decision, indent=1)
+        if decision.get("installed") or decision.get("built"):
+            done = "installed" if decision.get("installed") else "built"
+            progress(f"{done} {decision[done]} reds={len(decision['reds'])} 全部已归因 "
+                     f"loadonly={len(decision['loadonly'])}")
+            return 0
+        progress("kept: 保留旧图；" + "；".join(decision["reasons"]))
+        return 1
+    finally:
+        lock.unlink(missing_ok=True)
+        progress("end")
+
+
+if __name__ == "__main__":
+    raise SystemExit(_l2_full_main())
