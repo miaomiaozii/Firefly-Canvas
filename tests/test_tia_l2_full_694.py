@@ -70,6 +70,58 @@ class InstallDecisionTests(unittest.TestCase):
         self.assertEqual(decision["reds"], [])
         self.assertEqual(decision["loadonly"], [flaky])
 
+    def test_loadonly_that_fails_alone_is_a_red(self):
+        # 12-11 L2 @240ea2f0：#699 的 wire_583 只在进程里第一次用共享 TLS context 时红，全量复跑把 7 条判成 loadonly。
+        wire = "tests/test_comfly_seedream_wire_583.py::ComflySeedreamWireTests::test_wire[doubao-x]"
+        reports = {"nonagent": _l2_report(1, loadonly=[wire]), "agent": _l2_report()}
+        decision = L2.l2_decision(reports, {}, alone={wire: {"rc": 1, "red": True}})
+        self.assertFalse(decision["install"], decision)
+        self.assertEqual(decision["reds"], [wire])
+        self.assertEqual(decision["unattributed"], [wire])
+        self.assertEqual(decision["red_alone"], [wire])
+        self.assertEqual(decision["loadonly"], [])
+        attributed = L2.l2_decision(reports, {wire: "#725 #699 共享 TLS"}, alone={wire: {"rc": 1, "red": True}})
+        self.assertTrue(attributed["install"], attributed)
+
+    def test_loadonly_that_passes_alone_stays_loadonly(self):
+        flaky = "tests/test_soon_gemini_edits_591.py::test_x[4k-browser]"
+        reports = {"nonagent": _l2_report(1, loadonly=[flaky]), "agent": _l2_report()}
+        decision = L2.l2_decision(reports, {}, alone={flaky: {"rc": 0, "red": False}})
+        self.assertTrue(decision["install"], decision)
+        self.assertEqual(decision["loadonly"], [flaky])
+        self.assertEqual(decision["red_alone"], [])
+
+
+class AloneRerunTests(unittest.TestCase):
+    """loadonly 候选逐条在新进程里单独重跑；结果存盘，--reuse 重判时不再跑。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="tia694-alone-")
+        self.output = Path(self.temp.name)
+        self.calls = []
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def runner(self, tree, out, nodeid):
+        self.calls.append(nodeid)
+        return {"rc": 1 if "wire" in nodeid else 0, "failed": [nodeid] if "wire" in nodeid else [], "seconds": 1.0}
+
+    def test_each_candidate_runs_in_its_own_process_once(self):
+        ids = ["tests/test_wire.py::t[a]", "tests/test_wire.py::t[b]", "tests/test_flaky.py::t"]
+        alone = L2.rerun_alone(ROOT, self.output, ids, runner=self.runner)
+        self.assertEqual(self.calls, ids)
+        self.assertEqual({nodeid: result["red"] for nodeid, result in alone.items()},
+                         {ids[0]: True, ids[1]: True, ids[2]: False})
+        again = L2.rerun_alone(ROOT, self.output, ids, runner=self.runner)
+        self.assertEqual(self.calls, ids, "已有结果的不再重跑")
+        self.assertEqual(again, alone)
+
+    def test_broken_alone_run_counts_as_red(self):
+        alone = L2.rerun_alone(ROOT, self.output, ["tests/test_x.py::t"],
+                               runner=lambda tree, out, nodeid: {"rc": 2, "failed": [], "seconds": 0.1})
+        self.assertTrue(alone["tests/test_x.py::t"]["red"])
+
 
 class InstallTests(unittest.TestCase):
     def setUp(self):

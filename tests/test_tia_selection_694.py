@@ -14,6 +14,7 @@ import json
 import platform
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -109,6 +110,60 @@ class DegradedGraphExitTests(unittest.TestCase):
             self.assert_both_layers_exit_full(self.write_graph(), "conftest.py")
 
 
+class PlanBudgetTests(unittest.TestCase):
+    """#694 裁定 2：L0 的规划超出硬预算时只做逐文件检查，然后交给 fast 档，绝不升到全量。"""
+
+    setUp = DegradedGraphExitTests.setUp
+    tearDown = DegradedGraphExitTests.tearDown
+    write_graph = DegradedGraphExitTests.write_graph
+    run_layer = DegradedGraphExitTests.run_layer
+
+    def slow_plan(self, delay: float):
+        real = RS.planner.plan
+
+        def plan(*args, **kwargs):
+            time.sleep(delay)
+            return real(*args, **kwargs)
+        return plan
+
+    def run_over_budget(self, check_ok: bool) -> tuple[int, dict, list]:
+        rows = [("M", "tools/tia/plan.py", "tools/tia/plan.py")]
+        checked = []
+
+        def run_checks(checks, tree, env):
+            checked.append([check["id"] for check in checks])
+            return [{**check, "ok": check_ok, "problems": [] if check_ok else ["坏"]} for check in checks]
+        with mock.patch.object(RS, "PLAN_BUDGET_SECONDS", 0.2), \
+                mock.patch.object(RS.planner, "plan", side_effect=self.slow_plan(3.0)), \
+                mock.patch.object(RS.st, "changed_files", return_value=rows), \
+                mock.patch.object(RS, "run_checks", side_effect=run_checks), \
+                mock.patch.object(RS, "execute_layer", side_effect=AssertionError("超预算时不能跑测试")):
+            started = time.monotonic()
+            code, summary = self.run_layer("L0", self.write_graph())
+            self.assertLess(time.monotonic() - started, 2.5, "L0 不能等规划跑完")
+        return code, summary, checked
+
+    def test_plan_over_budget_runs_per_file_checks_then_hands_over_to_fast(self):
+        code, summary, checked = self.run_over_budget(check_ok=True)
+        self.assertEqual(code, RS.EXIT_FULL, summary)
+        self.assertEqual(summary.get("exit"), RS.EXIT_FULL, summary)
+        self.assertTrue(any("预算" in reason for reason in summary["full"]), summary)
+        self.assertEqual(checked, [["py-compile", "utf8-lf"]])
+        self.assertTrue(all(check["ok"] for check in summary["checks"]), summary)
+
+    def test_plan_over_budget_with_a_broken_file_fails_without_fast(self):
+        code, summary, _ = self.run_over_budget(check_ok=False)
+        self.assertEqual(code, 1, summary)
+
+    def test_l1_has_no_plan_budget(self):
+        graph = self.write_graph()
+        with mock.patch.object(RS, "PLAN_BUDGET_SECONDS", 0.2), \
+                mock.patch.object(RS.planner, "plan", side_effect=self.slow_plan(0.5)):
+            code, summary = self.run_layer("L1", graph)
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["full"], [])
+
+
 class DuplicateGuardRuleTests(unittest.TestCase):
     """#697：新增或改动的 .py 在构图时没人读过，#471 重名守卫只能靠规则选中。"""
 
@@ -170,6 +225,117 @@ class IsolatedChildRuleTests(unittest.TestCase):
 
     def test_markdown_only_change_does_not_select_them(self):
         self.assertNotIn(self.WIRE, self.selected_files([("M", "docs/notes.md", "docs/notes.md")]))
+
+
+class DirectFileIsolationTests(unittest.TestCase):
+    """#699：L1 选中了 wire_583，但它在 worker 里排在先建好共享 TLS context 的文件后面，红被盖住；
+    单独跑 10 条红 9 条。直接执行到改动函数的测试文件（和改动的测试文件），L1 里各用一个新进程跑。"""
+
+    MODULE = "app/tia694_direct_fake.py"
+    WORK = "tests/test_tia694_work.py"
+    OTHER = "tests/test_tia694_other.py"
+    OLD = "def work():\n    return 1\n\n\ndef other():\n    return 2\n"
+    NEW = "def work():\n    return 3\n\n\ndef other():\n    return 2\n\n\nprint('tia694')\n"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="tia694-")
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        work, other = f"{self.WORK}::test_work", f"{self.OTHER}::test_other"
+        path = self.dir / "graph.json.gz"
+        path.write_bytes(gzip.compress(json.dumps({
+            "commit": "0" * 40, "meta": {}, "paths": [],
+            "functions": [[self.MODULE, "work"], [self.MODULE, "other"]],
+            "tests": {work: {"ctx": [f"item:{work}"], "seconds": 1.0},
+                      other: {"ctx": [f"item:{other}"], "seconds": 1.0}},
+            "contexts": {f"item:{work}": {"f": [0]}, f"item:{other}": {"f": [1]}},
+        }).encode("utf-8")))
+        self.graph = RS.st.Graph(path)
+
+    def patched(self, rows, sources):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(RS.st, "changed_files", return_value=rows))
+        stack.enter_context(mock.patch.object(RS.st, "show", side_effect=lambda commit, path: sources.get((commit, path))))
+
+    def module_change(self):
+        self.patched([("M", self.MODULE, self.MODULE)],
+                     {("BASE", self.MODULE): self.OLD, ("HEAD", self.MODULE): self.NEW})
+
+    def test_changed_function_marks_only_its_executors_direct(self):
+        self.module_change()
+        result = RS.st.select_for_diff(self.graph, "BASE", "HEAD", replay=True)
+        # 模块级 print 让两个文件都被选中，但只有 work 的执行者直接执行到改动的函数。
+        self.assertIn(f"{self.OTHER}::test_other", result["nodeids"])
+        self.assertEqual(result["direct_files"], [self.WORK])
+
+    def test_changed_test_file_is_direct(self):
+        new = "tests/test_tia694_brand_new.py"
+        self.patched([("A", None, new)], {("HEAD", new): "def test_brand_new():\n    assert True\n"})
+        result = RS.st.select_for_diff(self.graph, "BASE", "HEAD", replay=True)
+        self.assertIn(new, result["direct_files"])
+
+    def test_plan_lists_direct_files_for_l1_isolation(self):
+        self.module_change()
+        result = RS.planner.plan(self.graph, "BASE", "HEAD", replay=True, durations={})
+        self.assertEqual(result["L1"]["isolate"], [self.WORK])
+
+    def test_isolated_files_get_their_own_process(self):
+        seconds = {"tests/test_a.py::t1": 3.0, "tests/test_a.py::t2": 1.0, "tests/test_b.py::t": 2.0,
+                   "tests/test_c.py::t": 2.0, "tests/test_d.py::t": 1.0}
+        nodeids = sorted(seconds)
+        isolate = {"tests/test_b.py", "tests/test_c.py"}
+        slots = RS.slots_for(nodeids, seconds, 2, isolate)
+        self.assertLessEqual(len(slots), 2)
+        groups = [group for slot in slots for group in slot]
+        self.assertEqual(sorted(nodeid for group in groups for nodeid in group), nodeids)
+        for path in isolate:
+            owners = [group for group in groups if any(nodeid.startswith(path) for nodeid in group)]
+            self.assertEqual(len(owners), 1, path)
+            self.assertTrue(all(nodeid.startswith(path) for nodeid in owners[0]), owners)
+
+    def test_without_isolation_slots_match_the_old_packing(self):
+        seconds = {"tests/test_a.py::t": 3.0, "tests/test_b.py::t": 2.0, "tests/test_c.py::t": 1.0}
+        nodeids = sorted(seconds)
+        self.assertEqual(RS.slots_for(nodeids, seconds, 2, set()),
+                         [[group] for group in RS.groups_for(nodeids, seconds, 2)])
+
+    def test_run_pytest_starts_one_worker_per_isolated_file(self):
+        nodeids = ["tests/test_a.py::t", "tests/test_b.py::t1", "tests/test_b.py::t2", "tests/test_c.py::t"]
+        launched = []
+
+        def run_workers(tree, output, scratch, proxy_url, groups, limit, **_):
+            launched.append(dict(groups))
+            return {name: {"rc": 0, "seconds": 0.1} for name in groups}
+
+        def worker_result(name, output, scratch, execution):
+            return {"rc": 0, "failed": [], "counts": {"passed": 1}}
+
+        proxy = mock.MagicMock()
+        proxy.__enter__.return_value.url = "http://127.0.0.1:9"
+        out = self.dir / "run"
+        with mock.patch.object(RS.fpp, "run_workers", side_effect=run_workers), \
+                mock.patch.object(RS.fpp, "worker_result", side_effect=worker_result), \
+                mock.patch.object(RS.fpp.gate, "BrowserDenyProxy", return_value=proxy):
+            # 一个槽：共享的 a、c 一个进程，跑完再给 b 起一个。
+            result = RS.run_pytest(ROOT, out, nodeids, {}, 1, self.dir / "pycache", 60.0,
+                                   isolate={"tests/test_b.py"})
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual([len(groups) for groups in launched], [1, 1], launched)
+        listed = {path.name: path.read_text(encoding="utf-8").split() for path in out.glob("select-*.txt")}
+        self.assertEqual(sorted(nodeid for ids in listed.values() for nodeid in ids), nodeids)
+        self.assertIn(["tests/test_b.py::t1", "tests/test_b.py::t2"], list(listed.values()))
+
+    def test_only_l1_isolates(self):
+        result = {"L0": {"checks": [], "tests": ["tests/test_a.py::t"], "commands": []},
+                  "L1": {"tests": ["tests/test_a.py::t"], "commands": [], "isolate": ["tests/test_a.py"]}}
+        for layer, expected in (("L0", set()), ("L1", {"tests/test_a.py"})):
+            with self.subTest(layer=layer), \
+                    mock.patch.object(RS, "run_pytest", return_value={"rc": 0}) as run_pytest, \
+                    mock.patch.object(RS, "run_checks", return_value=[]), \
+                    mock.patch.object(RS, "run_commands", return_value=[]):
+                RS.execute_layer(layer, result, self.graph, ROOT, self.dir / layer, 2, self.dir / "pycache")
+                self.assertEqual(set(run_pytest.call_args.kwargs.get("isolate", ())), expected)
 
 
 class ScreenshotSuiteTests(unittest.TestCase):

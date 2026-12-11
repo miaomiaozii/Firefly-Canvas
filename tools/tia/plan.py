@@ -239,6 +239,8 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
     sentinels = sandbox_sentinels(graph, changed, selected, sandbox_globs, seconds) if sandbox_globs else []
     l0 = sorted(set(l0) | set(sentinels))
     l1 = sorted(set(nodeids) | forced_tests)
+    l1_files = {nodeid.split("::", 1)[0] for nodeid in l1}
+    isolate = sorted(set(selected.get("direct_files", ())) & l1_files)
     deferred = sorted(set(l1) - set(l0) - set(PER_FILE_REPLACED)) if docs_only else []
     return {
         "base": base, "head": head, "level": levels[level_index], "files": files, "alarms": alarms,
@@ -250,6 +252,7 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
         "L1": None if docs_only else {
             "full": bool(full), "tests": [] if full else l1, "commands": l0_commands + commands,
             "node_mjs": selected["node_mjs"], "forced": sorted(forced_tests),
+            "isolate": [] if full else isolate,
             "estimated_seconds": None if full else estimate(l1),
             "tiers": {name: sum(1 for nodeid in l1 if file_tier(nodeid) == name) for name in cost_tiers.TIERS},
         },

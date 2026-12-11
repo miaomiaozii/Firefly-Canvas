@@ -6,6 +6,7 @@
 
 - `git commit` 自动跑 `tools/hooks/pre-commit`：把工作树（含未暂存改动）写成临时 tree，交给 `tools/tia/run_selected.py --layer L0`。
 - 退出码：0 通过；1 有检查或测试红；3 选择器不敢选（缺图、图过期、环境不符、命中回退规则），hook 自动改跑 `python tools/quality_gate.py fast`。
+- 规划超过 5 秒（大的计费或持久化改动）时，L0 只做逐文件检查，然后同样用退出码 3 退回 fast；输出里的 `full` 写着原因。
 - 一次性跳过：`FIREFLY_SKIP_PRECOMMIT=1 git commit ...`，和原来一样。
 - 只看会跑什么、不执行：`python -B tools/tia/plan.py --graph "$(git rev-parse --git-common-dir)/tia/graph.json.gz" --head HEAD`。
 - 不给 `--base` 时，差异从依赖图记录的提交算起。每次合入后都并图（见下文），这个提交就是你开分支时的 main；有人合入后没并图，差异会多含他的改动，只多选。
@@ -19,6 +20,7 @@ python -B tools/tia/run_selected.py --layer L1 --head HEAD --workers 8 --out <�
 - 不要给 `--base <合并基>`：图之后、合并基之前 main 上的改动图里没有，只看本票的差异会漏掉它们引入的新依赖。
 
 - L1 默认插桩（约 2% 开销），`--out` 目录要留到合入后并图。`--no-instrument` 不插桩，但这次合入就并不了图。
+- 直接执行到改动函数的测试文件（计划里的 `isolate`）各在新进程里跑，`--out` 里每个进程一份 `select-<名>.txt` 和日志。只在隔离进程里红、混跑时绿，说明有顺序依赖（如 #699 的共享 TLS 上下文），按红处理。
 - 0 才能合入。1 按红用例修。3 跑两套全量：`python -B tools/tia/l2_full.py <本票工作树> --output-dir <仓库外目录> --no-install`（工作树要干净、LF），退出码 0 才能合入；它和后台 L2 共用一把锁，同一时间只跑一个全量。
 - release 级（版本、打包、依赖、启动脚本）一律两套全量，再跑 `python tools/verify_portable.py`。
 - 觉得规则判低了，用 `--raise high` 或 `--raise release` 调高；不能调低。
@@ -46,7 +48,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <仓库外目录> -
 ```
 
 - 进度看 `<目录>/progress`，最后一行是 `end`。退出码 0 表示依赖图已替换；1 表示保留旧图，原因在 `decision.json`。
-- 只有 loadonly（全量红、单独重跑通过）时不用归因：图照常替换，把用例记进稳定性票（如 #691）。
+- 只有 loadonly（全量红、单独重跑通过）时不用归因：图照常替换，把用例记进稳定性票（如 #691）。脚本会把 fullpytest 判的 loadonly 逐条在新进程里再跑一次，仍红的列在 `decision.json` 的 `red_alone`，和 `.new` 一样要归因。
 - 有红时（`.new` 非空）：在最近 5 张票里二分（用 `run_selected.py --layer L1 --base <票前> --head <票后>` 看那条红用例有没有被选中），归因到票，写进归因文件 `{"<nodeid>": "#票号 说明"}`，然后：
 
 ```

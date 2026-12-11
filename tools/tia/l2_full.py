@@ -17,7 +17,8 @@ DIR/graph.json.gz、DIR/seed/durations.json（本次分片实测耗时，供刷�
 替换规则（ADR 0031）：两套全量都给出结论（rc 0 或 1、没有坏分片、没有策略违规），
 复跑后仍红的用例全部在 --attributed 里，才把图装到 `git rev-parse --git-common-dir`/tia/graph.json.gz，
 旧图留作 graph.prev.json.gz。否则保留旧图，未归因清单写进 DIR/decision.json。
-单独重跑通过的（fullpytest 的 .loadonly）不算红，只记进 decision.json 的 loadonly。
+fullpytest 判的 .loadonly 要再逐条在新进程里单独跑一次（结果在 DIR/alone.json）：
+仍红的算红、要归因；单独能过的才算 loadonly，只记进 decision.json，不挡换图。
 退出码：0 已安装（--no-install 时为可安装）；1 保留旧图；2 前置条件不满足或用法错误。
 """
 from __future__ import annotations
@@ -35,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.append(str(HERE.parents[1]))
 
 import firefly_json_io  # noqa: E402
+import run_selected  # noqa: E402
 
 SUITES = ("nonagent", "agent")
 # 开发者终端里的这些变量会把全量指向真实项目目录或改变编码；两套全量和阶段 2 的插桩全量一样清掉。
@@ -94,7 +96,27 @@ def suite_report(output: Path, label: str) -> dict | None:
             "broken": report.get("broken_shards") or [], "policy_violation": bool(report.get("policy_violation"))}
 
 
-def l2_decision(reports: dict[str, dict | None], attributed: dict[str, str]) -> dict:
+def run_alone(tree: Path, out: Path, nodeid: str) -> dict:
+    result = run_selected.run_pytest(tree, out, [nodeid], {}, 1, store_dir(tree) / "pycache", 600.0)
+    return {"rc": result["rc"], "failed": result["failed"], "seconds": result["seconds"]}
+
+
+def rerun_alone(tree: Path, output: Path, nodeids: list[str], runner=run_alone) -> dict[str, dict]:
+    """每条一个新进程，串行跑：L2 在后台，不抢别人的进程名额。已有结果的不重跑（--reuse）。"""
+    path = output / "alone.json"
+    done = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    for nodeid in nodeids:
+        if nodeid in done:
+            continue
+        result = runner(tree, output / "alone" / f"{len(done):03d}", nodeid)
+        # 无结论（rc 不是 0）一律按红：没证明单独能过，就不能当成只在满载时红。
+        done[nodeid] = {**result, "red": result["rc"] != 0}
+        firefly_json_io.write_json_atomic(path, done, indent=1)
+    return {nodeid: done[nodeid] for nodeid in nodeids}
+
+
+def l2_decision(reports: dict[str, dict | None], attributed: dict[str, str],
+                alone: dict[str, dict] | None = None) -> dict:
     reasons, reds, loadonly = [], [], []
     for suite, report in reports.items():
         if report is None:
@@ -109,12 +131,18 @@ def l2_decision(reports: dict[str, dict | None], attributed: dict[str, str]) -> 
             reasons.append(f"{suite}: 全量判红但没有红用例清单")
         reds.extend(report["new"])
         loadonly.extend(report["loadonly"])
+    # fullpytest 的复跑把红用例放在同一个进程里接着跑，前面的用例会替后面的把进程状态预热好：
+    # #699 的共享 TLS context 让 wire_583 的 7 条被误判成 loadonly。新进程里单独仍红的就是红。
+    alone = alone or {}
+    red_alone = sorted({nodeid for nodeid in loadonly if alone.get(nodeid, {}).get("red")})
+    reds.extend(red_alone)
+    loadonly = [nodeid for nodeid in loadonly if nodeid not in red_alone]
     unattributed = sorted(red for red in set(reds) if red not in attributed)
     if unattributed:
         reasons.append(f"{len(unattributed)} 条红用例没有归因到票")
     return {"install": not reasons, "reasons": reasons, "reds": sorted(set(reds)),
             "attributed": {red: attributed[red] for red in sorted(set(reds)) if red in attributed},
-            "unattributed": unattributed, "loadonly": sorted(set(loadonly))}
+            "unattributed": unattributed, "loadonly": sorted(set(loadonly)), "red_alone": red_alone}
 
 
 def install_graph(graph: Path, store: Path) -> Path:
@@ -240,7 +268,12 @@ def _l2_full_main(argv: list[str] | None = None) -> int:
             rc = run_instrumented_suite(tree, output, label, suite, args.durations)
             progress(f"{suite} rc={rc} {time.monotonic() - started:.0f}s")
         reports = dict(zip(SUITES, (suite_report(output, label) for label in labels)))
-        decision = l2_decision(reports, attributed)
+        candidates = sorted({nodeid for report in reports.values() if report for nodeid in report["loadonly"]})
+        alone = rerun_alone(tree, output, candidates)
+        if candidates:
+            progress(f"alone {len(candidates)} 条 loadonly 在新进程单独重跑："
+                     f"{sum(result['red'] for result in alone.values())} 条仍红")
+        decision = l2_decision(reports, attributed, alone)
         graph = None
         if all(report is not None and report["rc"] in (0, 1) for report in reports.values()):
             seed_durations(output, labels)

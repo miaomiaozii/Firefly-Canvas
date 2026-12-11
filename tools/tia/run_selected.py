@@ -8,7 +8,8 @@
 依赖图默认在 `git rev-parse --git-common-dir`/tia/graph.json.gz（裁定 3），.pyc 缓存在同目录的 pycache（裁定 5）。
 --head 可以是提交，也可以是 `git write-tree` 得到的暂存区树（提交前用）。--tree 是 head 检出所在的工作树。
 退出码：0 通过；1 有失败；3 本工具不选测，调用方退回旧门禁：pre-commit 跑 fast 档，合入前跑两套全量。
-退出码 3 的情形：缺图、图读不出、图过期（裁定 2）、构图环境不符、命中回退规则、风险等级 release。
+退出码 3 的情形：缺图、图读不出、图过期（裁定 2）、构图环境不符、命中回退规则、风险等级 release、
+L0 规划超过预算（先做完逐文件检查，有坏文件则直接返回 1）。
 pytest 走 fullpytest_par 的 worker：同一套网络守卫、子进程守卫、浏览器拒绝代理。
 L1 默认装探针跑（开销约 2%），输出目录里的 tia/ 和 tia-run.json 合入后交给 merge_graph.py 并图。
 """
@@ -23,7 +24,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,6 +42,9 @@ import plan as planner  # noqa: E402
 import select_tests as st  # noqa: E402
 
 EXIT_FULL = 3
+# 提交时等规划的上限（#694 裁定 2）。规划中位数不到 1 s，但满载机器上大改动测到过 80 s；
+# 超过就只做逐文件检查再交给 fast 档，提交最多比今天的 fast 门禁慢 5 s，不会升到全量。
+PLAN_BUDGET_SECONDS = 5.0
 
 
 def common_dir() -> Path:
@@ -101,22 +107,55 @@ def run_checks(checks: list[dict], tree: Path, env: dict[str, str]) -> list[dict
 SPLIT_PER_CASE = ("tests/test_browser_runner_journeys.py",)
 
 
-def groups_for(nodeids: list[str], seconds: dict[str, float], workers: int) -> list[list[str]]:
-    """按文件装箱：同一文件的用例共用 setUpClass 和模块导入，拆开会重复付这笔钱。"""
-    by_file: dict[str, list[str]] = {}
+# 新起一个 fullpytest worker 跑一个文件的额外代价（单条测试新进程实测 1.5–2.5 s，含测试本身）。
+FRESH_PROCESS_SECONDS = 1.5
+
+
+def _packed_keys(nodeids: list[str], seconds: dict[str, float], workers: int,
+                 isolate: set[str]) -> tuple[list[list[str]], dict[str, list[str]]]:
+    by_key: dict[str, list[str]] = {}
     for nodeid in nodeids:
         file = nodeid.split("::", 1)[0]
-        by_file.setdefault(nodeid if file in SPLIT_PER_CASE else file, []).append(nodeid)
+        by_key.setdefault(nodeid if file in SPLIT_PER_CASE else file, []).append(nodeid)
     # 图里没有秒数的（新测试文件、图之后新增的用例）按慢档排，免得和旅程一类的大文件装进同一个箱子。
-    weight = {path: sum(seconds[nodeid] for nodeid in members if nodeid in seconds)
+    weight = {key: sum(seconds[nodeid] for nodeid in members if nodeid in seconds)
               if any(nodeid in seconds for nodeid in members) else cost_tiers.UNKNOWN_FILE_SECONDS
-              for path, members in by_file.items()}
-    bins, _ = fpp.pack(sorted(by_file), max(1, min(workers, len(by_file))), weight)
-    return [[nodeid for path in group for nodeid in by_file[path]] for group in bins if group]
+              for key, members in by_key.items()}
+    for key in weight:
+        if key.split("::", 1)[0] in isolate:
+            weight[key] += FRESH_PROCESS_SECONDS
+    bins, _ = fpp.pack(sorted(by_key), max(1, min(workers, len(by_key))), weight)
+    return [group for group in bins if group], by_key
+
+
+def groups_for(nodeids: list[str], seconds: dict[str, float], workers: int) -> list[list[str]]:
+    """按文件装箱：同一文件的用例共用 setUpClass 和模块导入，拆开会重复付这笔钱。"""
+    bins, by_key = _packed_keys(nodeids, seconds, workers, set())
+    return [[nodeid for key in group for nodeid in by_key[key]] for group in bins]
+
+
+def slots_for(nodeids: list[str], seconds: dict[str, float], workers: int,
+              isolate: set[str]) -> list[list[list[str]]]:
+    """workers 个并发槽，每槽依次跑几个进程：先是共享的一箱，再是 isolate 里的文件各一个进程。
+
+    #699 防范 2：同进程里先跑的文件能把被测代码预热（wire_583 的共享 TLS context），
+    直接执行到改动的文件单独起进程才看得到它自己的红。没选「这些文件倒序或随机顺序再跑一遍」：
+    回放 30 个提交估算，单独进程额外墙钟中位数 0 s、P90 58.5 s，再跑一遍是 3.7 s / 666 s；
+    #699 上倒序仍排在预热文件后面，随机顺序 200 个种子只抓到 12 次。
+    """
+    if not isolate:
+        return [[group] for group in groups_for(nodeids, seconds, workers)]
+    bins, by_key = _packed_keys(nodeids, seconds, workers, isolate)
+    slots = []
+    for keys in bins:
+        shared = [nodeid for key in keys if key.split("::", 1)[0] not in isolate for nodeid in by_key[key]]
+        alone = [by_key[key] for key in keys if key.split("::", 1)[0] in isolate]
+        slots.append(([shared] if shared else []) + alone)
+    return slots
 
 
 def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, float], workers: int,
-               bytecode: Path, limit: float, instrument_run: bool = False) -> dict:
+               bytecode: Path, limit: float, instrument_run: bool = False, isolate=frozenset()) -> dict:
     if not nodeids:
         return {"workers": 0, "rc": 0, "failed": [], "counts": {}, "seconds": 0.0}
     original = fpp.gate.isolated_environment
@@ -129,19 +168,35 @@ def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, flo
         return environment
 
     out.mkdir(parents=True, exist_ok=True)
-    groups = {}
-    for index, members in enumerate(groups_for(nodeids, seconds, workers)):
-        listed = out / f"select-w{index}.txt"
-        listed.write_text("".join(nodeid + "\n" for nodeid in members), encoding="utf-8", newline="\n")
-        probe = ["-p", "tia_pytest"] if instrument_run else []
-        groups[f"w{index}"] = [*probe, "-p", "tia_select", f"--tia-select={listed}", "tests"]
+    groups, slot_names = {}, []
+    for index, slot in enumerate(slots_for(nodeids, seconds, workers, set(isolate))):
+        slot_names.append([])
+        for position, members in enumerate(slot):
+            name = f"w{index}" if position == 0 else f"w{index}-{position}"
+            listed = out / f"select-{name}.txt"
+            listed.write_text("".join(nodeid + "\n" for nodeid in members), encoding="utf-8", newline="\n")
+            probe = ["-p", "tia_pytest"] if instrument_run else []
+            groups[name] = [*probe, "-p", "tia_select", f"--tia-select={listed}", "tests"]
+            slot_names[-1].append(name)
     started = time.monotonic()
     fpp.gate.isolated_environment = with_selector
     try:
         with tempfile.TemporaryDirectory(prefix="work-", dir=out, ignore_cleanup_errors=True) as temporary:
             scratch = Path(temporary).resolve()
             with fpp.gate.BrowserDenyProxy(scratch / "proxy-events.jsonl") as proxy:
-                executions = fpp.run_workers(tree, out, scratch, proxy.url, groups, limit, bytecode=bytecode)
+                if all(len(names) == 1 for names in slot_names):
+                    executions = fpp.run_workers(tree, out, scratch, proxy.url, groups, limit, bytecode=bytecode)
+                else:
+                    def run_slot(names: list[str]) -> dict[str, dict]:
+                        done: dict[str, dict] = {}
+                        for name in names:
+                            done.update(fpp.run_workers(tree, out, scratch, proxy.url, {name: groups[name]}, limit,
+                                                        bytecode=bytecode))
+                        return done
+                    executions = {}
+                    with ThreadPoolExecutor(max_workers=len(slot_names), thread_name_prefix="tia-slot") as pool:
+                        for done in pool.map(run_slot, slot_names):
+                            executions.update(done)
             results = {name: fpp.worker_result(name, out, scratch, executions[name]) for name in groups}
             # 探针写在 worker 的临时目录里，删之前拷出来给 merge_graph.py。
             for name in groups:
@@ -193,11 +248,43 @@ def execute_layer(layer: str, result: dict, graph: st.Graph, tree: Path, out: Pa
     checks = run_checks(result["L0"]["checks"], tree, env)
     layer_plan = result["L0"] if layer == "L0" else result["L1"]
     nodeids, commands = layer_plan["tests"], layer_plan.get("commands", [])
-    tests = run_pytest(tree, out, nodeids, seconds, workers, bytecode, limit, instrument)
+    # L0 有 10 秒预算，不为隔离多开进程；顺序掩盖的红留给 L1。
+    isolate = set(layer_plan.get("isolate", ())) if layer == "L1" else set()
+    tests = run_pytest(tree, out, nodeids, seconds, workers, bytecode, limit, instrument, isolate=isolate)
     ran = run_commands(commands, tree, out)
     ok = all(check["ok"] for check in checks) and tests["rc"] == 0 and all(item["rc"] == 0 for item in ran)
     return {"layer": layer, "ok": ok, "checks": checks, "tests": tests, "commands": ran, "selected": len(nodeids),
             "wall_seconds": round(time.monotonic() - started, 1)}
+
+
+def plan_within(budget: float, *args) -> dict | None:
+    """超时返回 None。用线程而不是子进程：图已经载入，子进程要再载一次；没跑完的守护线程随进程退出。"""
+    box: dict = {}
+
+    def work() -> None:
+        try:
+            box["result"] = planner.plan(*args)
+        except BaseException as error:  # noqa: BLE001 - 原样交回主线程抛出
+            box["error"] = error
+    thread = threading.Thread(target=work, name="tia-plan", daemon=True)
+    thread.start()
+    thread.join(budget)
+    if thread.is_alive():
+        return None
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def checks_only(graph: st.Graph, base: str | None, head: str, tree: Path, budget: float) -> tuple[int, dict]:
+    rows = st.changed_files(base or graph.commit, head)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    checks = run_checks(planner.per_file_checks(rows, head), tree, env)
+    summary = {"level": None, "full": [f"依赖图规划超过 L0 预算 {budget:g} s：只做了逐文件检查，测试交给 fast 档"],
+               "alarms": [], "docs_only": False, "forced_suites": [], "checks": checks}
+    if not all(check["ok"] for check in checks):
+        return 1, summary
+    return EXIT_FULL, {**summary, "exit": EXIT_FULL}
 
 
 def write_merge_record(out: Path, graph: st.Graph, result: dict, head: str, ok: bool) -> None:
@@ -235,7 +322,13 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
                          ensure_ascii=False))
         return EXIT_FULL
     head = st.tia_git("rev-parse", args.head).strip()
-    result = planner.plan(graph, args.base, head, args.raise_to, args.replay)
+    plan_args = (graph, args.base, head, args.raise_to, args.replay)
+    # L1 本身要跑几分钟，等规划不设上限。
+    result = plan_within(PLAN_BUDGET_SECONDS, *plan_args) if args.layer == "L0" else planner.plan(*plan_args)
+    if result is None:
+        code, summary = checks_only(graph, args.base, head, args.tree.resolve(), PLAN_BUDGET_SECONDS)
+        print(json.dumps(summary, ensure_ascii=False, indent=1 if args.json else None))
+        return code
     summary = {"level": result["level"], "full": result["full"], "alarms": result["alarms"],
                "docs_only": result["docs_only"], "forced_suites": result["forced_suites"]}
     # L0 回退时不用图里记下的 fast 门禁测试凑数：图过期时那份清单本身就旧了，交给调用方跑真正的 fast 档。

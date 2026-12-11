@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import warnings
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
@@ -95,20 +96,23 @@ class _Blobs:
 
     def __init__(self) -> None:
         self.process: subprocess.Popen | None = None
+        # run_selected 在后台线程里规划，超预算时主线程接着做逐文件检查：请求和应答不能交错。
+        self.lock = threading.Lock()
 
     def read(self, spec: str) -> bytes | None:
-        if self.process is None or self.process.poll() is not None:
-            self.process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT, stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE)
-            atexit.register(self.process.stdin.close)
-        self.process.stdin.write(spec.encode("utf-8") + b"\n")
-        self.process.stdin.flush()
-        header = self.process.stdout.readline().split()
-        if len(header) != 3 or not header[2].isdigit():
-            return None
-        data = self.process.stdout.read(int(header[2]))
-        self.process.stdout.read(1)
-        return data if header[1] == b"blob" else None
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                self.process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT, stdin=subprocess.PIPE,
+                                                stdout=subprocess.PIPE)
+                atexit.register(self.process.stdin.close)
+            self.process.stdin.write(spec.encode("utf-8") + b"\n")
+            self.process.stdin.flush()
+            header = self.process.stdout.readline().split()
+            if len(header) != 3 or not header[2].isdigit():
+                return None
+            data = self.process.stdout.read(int(header[2]))
+            self.process.stdout.read(1)
+            return data if header[1] == b"blob" else None
 
 
 _BLOBS = _Blobs()
@@ -118,6 +122,65 @@ _BLOBS = _Blobs()
 def show(commit: str, path: str) -> str | None:
     data = _BLOBS.read(f"{commit}:{path}")
     return None if data is None else data.decode("utf-8", errors="replace")
+
+
+WORD = re.compile(rb"[A-Za-z0-9_]+")
+
+
+class _WordIndex:
+    """head 上所有 .py 的词 → 文件。
+
+    referencers 每追一层都要问「哪些文件含这些名字、含模块名」。逐次 `git grep` 每次约 0.09 s，
+    4a9dcabe（#690）一次规划要 532 次 = 48 s；整树建一次索引约 0.5 s。
+    词的切法与 `git grep -w` 相同：[A-Za-z0-9_] 的连续段（git 的字符分类只认 ASCII）。
+    """
+
+    def __init__(self, head: str) -> None:
+        listing = subprocess.run(["git", "ls-tree", "-r", "-z", head], cwd=ROOT, capture_output=True,
+                                 check=True).stdout
+        rows = []
+        for entry in listing.split(b"\0"):
+            meta, _, path = entry.partition(b"\t")
+            parts = meta.split()
+            if len(parts) == 3 and parts[1] == b"blob" and path.endswith(b".py"):
+                rows.append((parts[2], path.decode("utf-8", errors="replace")))
+        process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE)
+
+        def feed():
+            # 先写完全部请求再读会死锁：cat-file 的输出填满管道后不再读输入。
+            process.stdin.write(b"".join(sha + b"\n" for sha, _ in rows))
+            process.stdin.close()
+
+        threading.Thread(target=feed, daemon=True).start()
+        self.blobs: dict[str, bytes] = {}
+        self.index: dict[bytes, set[str]] = defaultdict(set)
+        for _, path in rows:
+            header = process.stdout.readline().split()
+            data = b""
+            if len(header) == 3 and header[2].isdigit():
+                data = process.stdout.read(int(header[2]))
+                process.stdout.read(1)
+            self.blobs[path] = data
+            for word in set(WORD.findall(data)):
+                self.index[word].add(path)
+        process.wait()
+
+    def files_with(self, words) -> set[str]:
+        found: set[str] = set()
+        for word in words:
+            raw = word.encode("utf-8")
+            if WORD.fullmatch(raw):
+                found |= self.index.get(raw, set())
+            else:
+                # 非 ASCII 名字按子串找：只会多选。
+                found |= {path for path, data in self.blobs.items() if raw in data}
+        return found
+
+
+@functools.lru_cache(maxsize=4)
+def python_words(head: str) -> _WordIndex:
+    return _WordIndex(head)
 
 
 # ---------------------------------------------------------------- 依赖图
@@ -227,11 +290,52 @@ def _dump(node: ast.AST) -> str:
 
 
 class Definition:
-    __slots__ = ("kind", "body", "header", "names", "cached", "node")
+    """def 的 node 是原始定义节点，class 的 node 是去掉成员定义后的类体。
 
-    def __init__(self, kind, body, header, names, cached, node=None):
-        self.kind, self.body, self.header, self.names, self.cached = kind, body, header, names, cached
-        self.node = node
+    body/header 只在比较改动前后时才用，按需算：referencers 一次规划要过几百个文件，
+    提前 dump 每个定义在 4a9dcabe（#690）上占 26 s。
+    """
+    __slots__ = ("kind", "node", "cached", "_body", "_header", "lines", "span")
+
+    def __init__(self, kind: str, node: ast.AST, cached: bool = False, lines: list[str] | None = None,
+                 span: tuple[int, int] | None = None) -> None:
+        self.kind, self.node, self.cached = kind, node, cached
+        self._body: str | None = None
+        self._header: str | None = None
+        self.lines, self.span = lines, span
+
+    def same_text(self, other: Definition) -> bool:
+        """源码行完全相同就不必 dump：同样的文本解析出同样的树。
+
+        改动文件里绝大多数定义没动，逐个 deepcopy+dump 在 4a9dcabe（#690）上占 4 s。文本不同仍按 dump 比，
+        只改注释或空白的定义照旧算未改。
+        """
+        if self.lines is None or other.lines is None or self.span is None or other.span is None:
+            return False
+        (a, b), (c, d) = self.span, other.span
+        return self.lines[a:b] == other.lines[c:d]
+
+    @property
+    def body(self) -> str:
+        if self._body is None:
+            node = self.node
+            if self.kind == "class":
+                self._body = ast.dump(node, include_attributes=False)
+            else:
+                self._body = _dump(ast.FunctionDef(name=node.name, args=ast.arguments(
+                    posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                    body=node.body, decorator_list=[], returns=None, type_params=[]))
+        return self._body
+
+    @property
+    def header(self) -> str:
+        if self._header is None:
+            node = self.node
+            self._header = "" if self.kind == "class" else (
+                "|".join(ast.dump(item, include_attributes=False) for item in node.decorator_list)
+                + "|" + ast.dump(node.args, include_attributes=False)
+                + "|" + (ast.dump(node.returns, include_attributes=False) if node.returns else ""))
+        return self._header
 
 
 def _decorator_names(node) -> set[str]:
@@ -258,32 +362,30 @@ MAX_NAME_DEPTH = 2
 
 @functools.lru_cache(maxsize=4096)
 def definitions(source: str) -> tuple[dict[str, Definition], list[tuple[str, ast.stmt | None]]]:
-    """qualname（与 co_qualname 规则一致）→ Definition；以及模块顶层「残余」语句。"""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", SyntaxWarning)
-        tree = ast.parse(source)
+    """qualname（与 co_qualname 规则一致）→ Definition；以及模块顶层「残余」语句。
+
+    残余语句里 def/class 的键是 "def 名字"，其余语句的键是 ""；比较用的键由 residue_keys 按需算。
+    """
+    tree = parse_python(source)
     found: dict[str, Definition] = {}
+    lines = source.splitlines()
+
+    def span(node) -> tuple[int, int]:
+        return min([node.lineno, *(item.lineno for item in node.decorator_list)]) - 1, node.end_lineno
 
     def visit(body, prefix):
         for node in body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qualname = prefix + node.name
-                header = "|".join(ast.dump(item, include_attributes=False) for item in node.decorator_list) \
-                    + "|" + ast.dump(node.args, include_attributes=False) \
-                    + "|" + (ast.dump(node.returns, include_attributes=False) if node.returns else "")
-                body_node = ast.FunctionDef(name=node.name, args=ast.arguments(
-                    posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-                    body=node.body, decorator_list=[], returns=None, type_params=[])
-                found[qualname] = Definition("def", _dump(body_node), header, _referenced(node),
-                                             bool(_decorator_names(node) & set(CACHE_DECORATORS)), node)
+                found[qualname] = Definition("def", node, bool(_decorator_names(node) & set(CACHE_DECORATORS)),
+                                             lines, span(node))
                 visit(node.body, qualname + ".<locals>.")
             elif isinstance(node, ast.ClassDef):
                 qualname = prefix + node.name
                 residue = ast.ClassDef(name=node.name, bases=node.bases, keywords=node.keywords,
                                        body=[_placeholder(item) for item in _strip_docstring(node.body)],
                                        decorator_list=node.decorator_list, type_params=[])
-                found[qualname] = Definition("class", ast.dump(residue, include_attributes=False), "",
-                                             _referenced(residue), False, residue)
+                found[qualname] = Definition("class", residue, lines=lines, span=span(node))
                 visit(node.body, qualname + ".")
             else:
                 # if/try/with/match 里的 def 不改变 qualname。
@@ -295,8 +397,13 @@ def definitions(source: str) -> tuple[dict[str, Definition], list[tuple[str, ast
                     visit(branch.body, prefix)
 
     visit(tree.body, "")
-    residue = [(_residue_key(node), node) for node in _strip_docstring(tree.body)]
+    residue = [("def " + node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                else "", node) for node in _strip_docstring(tree.body)]
     return found, residue
+
+
+def residue_keys(residue) -> list[str]:
+    return [key or _residue_key(node) for key, node in residue]
 
 
 def _placeholder(node):
@@ -315,19 +422,64 @@ def _string_constants(node) -> set[str]:
     return {child.value for child in ast.walk(node) if isinstance(child, ast.Constant) and isinstance(child.value, str)}
 
 
-def _referenced(node) -> set[str]:
-    names = set()
-    for child in ast.walk(node):
+class _Refs:
+    __slots__ = ("ids", "attrs", "tails", "imports", "extra", "referenced")
+
+
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _refs(node) -> _Refs:
+    """子树里出现的名字，挂在节点上只算一次。
+
+    referencers 对同一批文件会被调几百次（每次名字不同），每次重走 AST 在 4a9dcabe（#690）上占 33 s。
+    节点来自 parse_python 的缓存，挂的结果跟着同一棵树走。嵌套的 def/class 用它自己挂着的结果：
+    整模块和外层函数各自重走一遍里层的子树，在 #690 上又占 7 s。
+    """
+    refs = getattr(node, "_tia_refs", None)
+    if refs is not None:
+        return refs
+    ids: set[str] = set()
+    attrs: set[str] = set()
+    tails: set[str] = set()
+    referenced: set[str] = set()
+    imports: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    pending = [node]
+    while pending:
+        child = pending.pop()
+        if child is not node and isinstance(child, _SCOPES):
+            inner = _refs(child)
+            ids |= inner.ids
+            attrs |= inner.attrs
+            tails |= inner.tails
+            referenced |= inner.extra
+            for module, pairs in inner.imports.items():
+                imports[module] += pairs
+            continue
+        pending.extend(ast.iter_child_nodes(child))
         if isinstance(child, ast.Name):
-            names.add(child.id)
+            ids.add(child.id)
         elif isinstance(child, ast.Attribute):
-            names.add(child.attr)
+            attrs.add(child.attr)
         elif isinstance(child, ast.alias):
-            names.add(child.asname or child.name.split(".")[0])
-            names.add(child.name.rsplit(".", 1)[-1])
-        elif isinstance(child, ast.Constant) and isinstance(child.value, str) and child.value.isidentifier():
-            names.add(child.value)
-    return names
+            referenced.add(child.asname or child.name.split(".")[0])
+            referenced.add(child.name.rsplit(".", 1)[-1])
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            tails.add(child.value.rsplit(".", 1)[-1])
+            if child.value.isidentifier():
+                referenced.add(child.value)
+        elif isinstance(child, ast.ImportFrom):
+            imports[(child.module or "").rsplit(".", 1)[-1]] += [
+                (alias.name, alias.asname or alias.name) for alias in child.names]
+    refs = _Refs()
+    refs.ids, refs.attrs, refs.tails, refs.imports, refs.extra = ids, attrs, tails, dict(imports), referenced
+    refs.referenced = ids | attrs | referenced
+    node._tia_refs = refs
+    return refs
+
+
+def _referenced(node) -> set[str]:
+    return _refs(node).referenced
 
 
 def _bound_names(node) -> set[str] | None:
@@ -361,17 +513,25 @@ class Selection:
         self.full: list[str] = []
         self.notes: list[str] = []
         self.alarms: list[str] = []
+        # 直接执行到改动函数（或本身被改）的测试文件。L1 让它们各自进新进程跑：#699 的 wire_583
+        # 排在先建好共享 TLS context 的文件后面，红被盖住；单独跑 10 条红 9 条。只经调用链选中的不算，
+        # 全算的话 4a9dcabe 一类大改动要多开 300 多个进程。
+        self.direct_files: set[str] = set()
 
-    def add(self, tests, reason: str) -> None:
+    def add(self, tests, reason: str, direct: bool = False) -> None:
         for nodeid in tests:
             self.tests[nodeid].add(reason)
+            if direct and not nodeid.startswith(NODE_RUNNER):
+                self.direct_files.add(nodeid.split("::", 1)[0])
 
-    def add_file(self, path: str, reason: str) -> None:
+    def add_file(self, path: str, reason: str, direct: bool = False) -> None:
         known = self.graph.test_files.get(path.lower())
         if known:
-            self.add(known, reason)
+            self.add(known, reason, direct)
         else:
             self.files[path].add(reason)
+            if direct:
+                self.direct_files.add(path)
 
     def add_files(self, paths, reason: str) -> None:
         for path in paths:
@@ -395,12 +555,9 @@ def referencers(graph: Graph, module: str, names: set[str], head: str, reason: s
     stem = PurePosixPath(module).stem
     if stem == "__init__":
         stem = PurePosixPath(module).parent.name
-    args = ["grep", "-l", "-w", "-F"]
-    for name in sorted(names):
-        args += ["-e", name]
-    candidates = {line.split(":", 1)[-1] for line in git_cached(*args, head, "--", "*.py").splitlines()}
-    importers = {line.split(":", 1)[-1] for line in git_cached("grep", "-l", "-w", "-F", "-e", stem, head, "--",
-                                                                "*.py").splitlines()}
+    words = python_words(head)
+    candidates = words.files_with(names)
+    importers = words.files_with([stem])
     for path in sorted((candidates & importers) | ({module} & candidates)):
         source = show(head, path)
         if source is None:
@@ -467,13 +624,11 @@ def _imported_from(tree: ast.Module, stem: str, names: set[str]) -> set[str]:
     又碰巧 import 了这个模块的文件整片选中（33c92ca8 回放：9153 条全选）。
     """
     bare: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and (node.module or "").rsplit(".", 1)[-1] == stem:
-            for alias in node.names:
-                if alias.name == "*":
-                    bare |= names
-                elif alias.name in names:
-                    bare.add(alias.asname or alias.name)
+    for name, bound in _refs(tree).imports.get(stem, ()):
+        if name == "*":
+            bare |= names
+        elif name in names:
+            bare.add(bound)
     return bare
 
 
@@ -482,21 +637,10 @@ def _uses(node, bare: set[str], names: set[str], stem: str) -> bool:
 
     从该模块 import 这些名字本身也算：模块级的 re-export 要按整模块引用处理。
     """
-    for child in ast.walk(node):
-        if isinstance(child, ast.ImportFrom):
-            if (child.module or "").rsplit(".", 1)[-1] == stem and any(
-                    alias.name == "*" or alias.name in names for alias in child.names):
-                return True
-        elif isinstance(child, ast.Name):
-            if child.id in bare:
-                return True
-        elif isinstance(child, ast.Attribute):
-            if child.attr in names:
-                return True
-        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
-            if child.value.rsplit(".", 1)[-1] in names:
-                return True
-    return False
+    refs = _refs(node)
+    if any(name == "*" or name in names for name, _ in refs.imports.get(stem, ())):
+        return True
+    return not (refs.ids.isdisjoint(bare) and refs.attrs.isdisjoint(names) and refs.tails.isdisjoint(names))
 
 
 def python_change(graph: Graph, old_path: str | None, new_path: str | None, base: str, head: str,
@@ -523,25 +667,27 @@ def python_change(graph: Graph, old_path: str | None, new_path: str | None, base
             changed_names_sink.add(short)
             if short.startswith("__") and "." in qualname:
                 owner = qualname.rsplit(".", 1)[0]
-                selection.add(graph.executors(path, _members(old_defs, owner)), f"{path}: 新增 {qualname}")
+                selection.add(graph.executors(path, _members(old_defs, owner)), f"{path}: 新增 {qualname}", True)
             continue
         if new is None:
-            selection.add(graph.executors(path, [qualname]), f"{path}: 删除 {qualname}")
+            selection.add(graph.executors(path, [qualname]), f"{path}: 删除 {qualname}", True)
             changed_names_sink.add(short)
+            continue
+        if old.same_text(new):
             continue
         if old.body != new.body:
             if old.kind == "class":
-                selection.add(graph.executors(path, _members(old_defs, qualname)), f"{path}: 类体 {qualname}")
+                selection.add(graph.executors(path, _members(old_defs, qualname)), f"{path}: 类体 {qualname}", True)
                 changed_names_sink.add(short)
             else:
-                selection.add(graph.executors(path, [qualname]), f"{path}: {qualname}")
+                selection.add(graph.executors(path, [qualname]), f"{path}: {qualname}", True)
                 if old.cached:
                     changed_names_sink.add(short)
         if old.header != new.header:
-            selection.add(graph.executors(path, [qualname]), f"{path}: {qualname} 表头")
+            selection.add(graph.executors(path, [qualname]), f"{path}: {qualname} 表头", True)
             changed_names_sink.add(short)
-    old_keys = [key for key, _ in old_residue]
-    new_keys = [key for key, _ in new_residue]
+    old_keys = residue_keys(old_residue)
+    new_keys = residue_keys(new_residue)
     matcher = difflib.SequenceMatcher(a=old_keys, b=new_keys, autojunk=False)
     opaque = False
     for tag, a1, a2, b1, b2 in matcher.get_opcodes():
@@ -641,13 +787,13 @@ def _def_nodes(tree: ast.Module):
                         stack.append((inner, prefix))
 
 
-def test_file_change(graph: Graph, path: str, selection: Selection, reason: str) -> None:
+def test_file_change(graph: Graph, path: str, selection: Selection, reason: str, direct: bool = False) -> None:
     node = NODE_TEST.match(path)
     if node:
         stem = node.group(1)[len("test-"):-len(".mjs")].replace("-", "_")
         selection.add([NODE_RUNNER + stem], reason)
         return
-    selection.add_file(path, reason)
+    selection.add_file(path, reason, direct)
 
 
 # 依赖图上次整图重建落后候选头超过这么多个提交就算过期（#694 裁定 2）。
@@ -735,7 +881,7 @@ def select(graph: Graph, base: str, head: str) -> Selection:
                 selection.add(graph.touching(str(PurePosixPath(path).parent), "d"), f"{path}: {status}，父目录被枚举")
                 selection.add(graph.touching(path, "s"), f"{path}: {status}，路径被 stat")
         if new_path and (TEST_FILE.match(new_path) or NODE_TEST.match(new_path)):
-            test_file_change(graph, new_path, selection, f"{new_path}: 测试文件改动")
+            test_file_change(graph, new_path, selection, f"{new_path}: 测试文件改动", direct=True)
             continue
         suffix = PurePosixPath(old_path or new_path).suffix.lower()
         # 内容改动不影响「存不存在」：stat 只对增删改名算。firefly_projects.py 被 5182 个上下文 stat 过（linecache.checkcache）。
@@ -835,6 +981,7 @@ def select_for_diff(graph: Graph, base: str | None, head: str, replay: bool = Fa
         "graph_tests": len(graph.tests), "selected": len(nodeids),
         "selected_seconds": round(sum(graph.tests.get(nodeid, {}).get("seconds") or 0 for nodeid in nodeids), 2),
         "nodeids": nodeids, "new_test_files": sorted(selection.files), "node_mjs": node_files,
+        "direct_files": sorted(selection.direct_files),
         "reasons": {nodeid: sorted(reasons) for nodeid, reasons in selection.tests.items()},
     }
 
