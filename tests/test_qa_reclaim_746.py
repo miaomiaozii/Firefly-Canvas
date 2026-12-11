@@ -25,11 +25,12 @@ GITIGNORE = '.env\n__pycache__/\n*.py[cod]\n*.pid\nnode_modules/\ntools/.vendor/
 WORKTREES = {'merged': 'ff', 'secrets': 'ff', 'untracked': 'ff~1', 'fresh': 'main', 'nested': 'ff~1', 'flagged': 'ff',
              'marked': 'ff'}
 # 'merged' leaves a commit that only its reflog holds; 'flagged' hides its edits from git status;
-# 'marked' has refs of its own, as a bisect left half done does.
+# 'marked' has refs of its own, as a bisect or a rebase -r left half done does.
 AFTER_ADD = {
     'merged': [('commit', '-q', '--allow-empty', '-m', 'precious'), ('checkout', '-q', '--detach', 'ff')],
     'flagged': [('update-index', '--skip-worktree', 'ff.txt', '--no-skip-worktree', '--assume-unchanged', 'base.txt')],
-    'marked': [('update-ref', 'refs/worktree/keep', 'HEAD'), ('update-ref', 'refs/bisect/bad', 'HEAD')],
+    'marked': [('update-ref', 'refs/worktree/keep', 'HEAD'), ('update-ref', 'refs/bisect/bad', 'HEAD'),
+               ('update-ref', 'refs/rewritten/onto', 'HEAD')],
 }
 EVIDENCE = ['shot.png', 'frame.JPG', 'thumb.webp', 'result.json', 'events.jsonl', 'pytest.log', 'DELIVERY-DRAFT.md',
             'REVIEW.md', 'RULING-r2.md', 'video.webm', 'trace.zip', 'report.txt', 'NOTES.md', 'junit.xml', 'samples.csv',
@@ -286,12 +287,11 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     backdate(qa)
     recent_tmp = write(qa / 'review-569' / 'later' / 'tmp' / 'new.bin').parent
     receipt = tmp_path / 'receipt.jsonl'
-    ff = run_git(origin_repo, 'rev-parse', 'ff').strip()
     precious = run_git(trees['merged'], 'rev-parse', 'HEAD@{1}').strip()
     expected = {
         trees['merged']: ('RECLAIM', 'origin/main); clean; 1 commit(s) only in its reflog, backed up'),
         trees['flagged']: ('KEEP', '2 file(s) marked skip-worktree or assume-unchanged: base.txt, ff.txt'),
-        trees['marked']: ('KEEP', '2 per-worktree ref(s): refs/bisect/bad, refs/worktree/keep'),
+        trees['marked']: ('KEEP', '3 per-worktree ref(s): refs/bisect/bad, refs/rewritten/onto, refs/worktree/keep'),
         trees['secrets']: ('KEEP', '4 ignored path(s) not known to be rebuildable: .env, API/.env, data/ …'),
         trees['untracked']: ('KEEP', '1 uncommitted change(s)'),
         trees['nested']: ('KEEP', '1 uncommitted change(s)'),
@@ -325,9 +325,14 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     wrong = [f'listed {lines[path]}' for path, (verdict, why) in expected.items()
              if not (lines[path].startswith(verdict) and why in lines[path])]
 
-    # The plan goes stale between listing and removing: --apply has to judge each item again.
+    # The plan goes stale between listing and removing: --apply has to judge each item again, with the
+    # tree's HEAD and the time of the removal. wt-fresh is held by the 24 h window alone; wt-merged gets a
+    # commit after the listing, which only its new HEAD reaches.
     for item in [*plans['worktree_items'], *plans['qa_items'][0]]:
-        item.reclaim = item.reclaim or item.path in (trees['marked'], recent_tmp)
+        item.reclaim = item.reclaim or item.path in (trees['marked'], trees['fresh'], recent_tmp)
+    run_git(trees['merged'], 'commit', '-q', '--allow-empty', '-m', 'late')
+    late = run_git(trees['merged'], 'rev-parse', 'HEAD').strip()
+    backdate_worktree(trees['merged'])
     rc, out, _ = reclaim(capsys, '--repo', str(trees['repo']), '--qa-root', str(qa), '--apply', '--receipt', str(receipt))
 
     assert rc == 0, out
@@ -345,7 +350,7 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     for record in records:
         results.setdefault(record['path'], []).append(record.get('result'))
     if results != {str(trees['merged']): ['started', 'removed'], str(plain_tmp): ['started', 'removed'],
-                   str(trees['marked']): ['skipped'], str(recent_tmp): ['skipped']}:
+                   str(trees['marked']): ['skipped'], str(trees['fresh']): ['skipped'], str(recent_tmp): ['skipped']}:
         wrong.append('receipt ' + '; '.join(f'{path} {steps}' for path, steps in results.items()))
     wrong += [f'receipt reason {record["reason"]}' for record in records
               if record['path'] in (str(plain_tmp), str(recent_tmp)) and not record['reason'].startswith('#569 closed')]
@@ -354,13 +359,13 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     reflog_ref = f'refs/qa-reclaimed-reflog/wt-merged/{precious[:12]}'
     backups = dict(row.split() for row in run_git(trees['repo'], 'for-each-ref', '--format=%(refname) %(objectname)',
                                                   'refs/qa-reclaimed/', 'refs/qa-reclaimed-reflog/').splitlines())
-    if backups != {'refs/qa-reclaimed/wt-merged': ff, reflog_ref: precious}:
+    if backups != {'refs/qa-reclaimed/wt-merged': late, reflog_ref: precious}:
         wrong.append(f'backup refs {backups}')
     assert not wrong, '\n'.join(wrong).replace(str(tmp_path), '<tmp>')
     assert (trees['secrets'] / '.env').read_text(encoding='utf-8') == 'mine\n'
     assert not trees['merged'].exists() and trees['merged'].as_posix() not in listed and not plain_tmp.exists()
     removed = [record for record in records if record['path'] == str(trees['merged'])]
-    assert all(record['head'] == ff and record['backup_ref'] == 'refs/qa-reclaimed/wt-merged'
+    assert all(record['head'] == late and record['backup_ref'] == 'refs/qa-reclaimed/wt-merged'
                and record['reflog_refs'] == [reflog_ref] and record['reflog_backups'] == 1 for record in removed)
     assert all(record['time'] and record['reason'] for record in records)
 
@@ -403,11 +408,18 @@ class FakeGit:
         return qa_reclaim.Git.out(self, *args, cwd=cwd)
 
 
-def test_a_failed_backup_keeps_the_tree_and_names_the_refs_already_made(tmp_path):
-    head, pinned, unpinned = 'a' * 40, 'b' * 40, 'c' * 40
-    git = FakeGit({('update-ref', f'refs/qa-reclaimed-reflog/wt/{unpinned[:12]}'): (1, ''), ('update-ref',): (0, ''),
+HEAD, PINNED, UNPINNED = 'a' * 40, 'b' * 40, 'c' * 40
+
+
+# Without its HEAD ref a squashed or rebased tree's HEAD is reachable from that tree alone.
+@pytest.mark.parametrize(('failing', 'made'), [
+    ([f'refs/qa-reclaimed-reflog/wt/{UNPINNED[:12]}'], ('refs/qa-reclaimed/wt', [f'refs/qa-reclaimed-reflog/wt/{PINNED[:12]}'])),
+    (['refs/qa-reclaimed/wt', f'refs/qa-reclaimed/wt-{HEAD[:12]}'], (None, [])),
+], ids=['reflog-ref', 'head-ref'])
+def test_a_failed_backup_keeps_the_tree_and_names_the_refs_already_made(tmp_path, failing, made):
+    git = FakeGit({**{('update-ref', ref): (1, '') for ref in failing}, ('update-ref',): (0, ''),
                    ('rev-parse',): (1, ''), ('worktree', 'remove'): (0, '')})
-    item = qa_reclaim.Item('worktree', tmp_path / 'wt', 'merged; clean', True, 1, head=head, reflog=(pinned, unpinned))
+    item = qa_reclaim.Item('worktree', tmp_path / 'wt', 'merged; clean', True, 1, head=HEAD, reflog=(PINNED, UNPINNED))
     receipt = tmp_path / 'receipt.jsonl'
 
     assert not qa_reclaim._apply(git, [item], receipt)
@@ -415,7 +427,7 @@ def test_a_failed_backup_keeps_the_tree_and_names_the_refs_already_made(tmp_path
     assert not [call for call in git.calls if call[:2] == ('worktree', 'remove')]
     [record] = receipt_records(receipt)
     assert (record['result'], record['backup_ref'], record['reflog_refs'], record['reflog_backups']) == (
-        'failed', 'refs/qa-reclaimed/wt', [f'refs/qa-reclaimed-reflog/wt/{pinned[:12]}'], 1)
+        'failed', *made, len(made[1]))
     assert 'fake failure' in record['error']
 
 
