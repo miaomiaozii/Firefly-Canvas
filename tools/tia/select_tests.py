@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # 改到这些就跑全量：它们改变的是「所有测试怎么跑」，依赖图看不到（#694 issue 第 3 条）。
 FULL_RUN_PATTERNS = (
-    "pytest.ini", "*conftest.py", "tests/stubs/*", "tools/quality_gate.py", "tools/fullpytest*",
+    "pytest.ini", "*conftest.py", "tests/stubs/*", "tools/quality_gate.py", "tools/fullpytest_par.py",
     "tools/tia/*", "tools/process_tree.py", "requirements*", "package.json", "package-lock.json",
     "jsconfig.json", "packages/*", ".python-version", ".nvmrc", "tools/python_version_guard.py",
     "sitecustomize.py",
@@ -43,6 +43,11 @@ INERT_PATTERNS = ("docs/*", "*.md", "lessons/*", "reference/*", ".github/*", "LI
 FINGERPRINT_TESTS = ("tests/test_backend_version_488.py", "tests/test_refresh_cache_exit.py")
 FINGERPRINT_SOURCES = ("app/backend_source.py", "app/backend_version.py")
 FINGERPRINT_SCOPE = re.compile(r"^(?:[^/]+\.py|(?:app|plan_ir)/.+\.py)$")
+# 分片权重表只决定全量怎么分片、L1 怎么分成本档，不改变任何测试的行为，所以不回退全量（#694 第 15 轮追加裁定 3）；
+# 分片变化暴露的顺序依赖由 L2 兜底。它的读取方 fullpytest_par 和 cost_tiers 都在 pytest 外跑，
+# 图里只记到整仓扫描的守卫，按名单补选用真读取方读它的测试。
+SHARD_WEIGHTS = "tools/fullpytest_durations.json"
+SHARD_WEIGHT_TESTS = ("tests/test_fullpytest_durations_694.py",)
 # python -I / -E 起的子进程不读 PYTHONPATH，guard 的 sitecustomize 和探针都加载不进去：子进程导入和读了什么，
 # 图里一概没有（裁定 7：变异批量全量里 test_image_adapter_wire_571 红了，图没选中）。
 # 这类测试文件在任何非惰性改动时整文件都选；文件清单在 head 上现扫，新写的也跟得上。
@@ -856,6 +861,8 @@ def select(graph: Graph, base: str, head: str) -> Selection:
             selection.add_files(FINGERPRINT_TESTS, f"{old_path or new_path}: {status}，后端源码指纹范围变化")
         if (old_path or new_path) in FINGERPRINT_SOURCES:
             selection.add_files(FINGERPRINT_TESTS, f"{old_path or new_path}: 指纹实现")
+        if SHARD_WEIGHTS in (old_path, new_path):
+            selection.add_files(SHARD_WEIGHT_TESTS, f"{SHARD_WEIGHTS}: 分片权重表的读取方")
     for path in sorted({path for row in rows for path in row[1:] if path}):
         for pattern in FULL_RUN_PATTERNS:
             if fnmatch.fnmatch(path, pattern):

@@ -6,7 +6,7 @@
 
 - `git commit` 自动跑 `tools/hooks/pre-commit`：把工作树（含未暂存改动）写成临时 tree，交给 `tools/tia/run_selected.py --layer L0`。
 - 退出码：0 通过；1 有检查或测试红；3 选择器不敢选（缺图、图过期、环境不符、命中回退规则），hook 自动改跑 `python tools/quality_gate.py fast`。
-- 返回 3 之前，L0 先跑这次改动命中的整仓扫描守卫（输出里的 `repo_scan`，如 #471 重名守卫），fast 档不含它们；红了返回 1，不再跑 fast。改 `.py` 的提交通常多出 10–15 秒。
+- 返回 3 之前，L0 先跑这次改动命中的整仓扫描守卫（输出里的 `repo_scan`，如 #471 重名守卫），fast 档不含它们；红了返回 1，不再跑 fast。改 `.py` 的提交通常多出 10–15 秒。L0 目标中位 ≤20 秒，#745 给重名守卫提速后回到 12 秒。
 - 规划超过 5 秒（大的计费或持久化改动）时，L0 只做逐文件检查，然后同样用退出码 3 退回 fast；输出里的 `full` 写着原因。
 - 一次性跳过：`FIREFLY_SKIP_PRECOMMIT=1 git commit ...`，和原来一样。
 - 退回旧的 fast 档（不跑 L0）：这一次 `FIREFLY_PRECOMMIT_GATE=fast git commit ...`；这个克隆 `git config firefly.precommitGate fast`（`--unset` 恢复）；所有人：把 `tools/hooks/pre-commit` 里的 `default_gate=l0` 改成 `fast` 提交合入。L0 误拦或卡住时先用这个。
@@ -71,7 +71,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 
 - 位置：`git rev-parse --git-common-dir` 下的 `tia/graph.json.gz`，所有工作树共用，不入库；旧图 `graph.prev.json.gz`。
 - 图的提交落后超过 50 个提交，或距上次整图重建（L2 或回退全量）超过 50 个提交，即视为过期，L0/L1 都退回全量。增量并图不重置后一个期限，所以 L2 停摆时提交仍会变慢。
-- 成本档：`python -B tools/tia/cost_tiers.py` 打印每个测试文件的快/中/慢档，数据来自 `tools/fullpytest_durations.json`。刷新：用 L2 输出目录里的 `seed/durations.json` 替换后提交。
+- 成本档：`python -B tools/tia/cost_tiers.py` 打印每个测试文件的快/中/慢档，数据来自 `tools/fullpytest_durations.json`。刷新：用 L2 输出目录里的 `seed/durations.json` 替换后提交。改这张表不回退全量，会选 `tests/test_fullpytest_durations_694.py`（用 `fullpytest_par` 和 `cost_tiers` 各读一遍并校验）和图里读它的测试；改 `tools/fullpytest_par.py` 仍回退。
 
 ## 常见坑
 

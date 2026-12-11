@@ -279,6 +279,15 @@ def read_log(path: Path) -> str:
     return path.read_text(encoding='utf-8', errors='replace')
 
 
+def read_shard_weights(path: Path) -> dict[str, float]:
+    known = json.loads(read_log(path))
+    if not isinstance(known, dict) or not all(
+        type(weight) in {int, float} and math.isfinite(weight) and weight >= 0 for weight in known.values()
+    ):
+        raise ValueError('duration weights must be finite non-negative numbers')
+    return known
+
+
 def summary_counts(text: str) -> tuple[str, Counter]:
     lines = [line for line in text.splitlines() if re.search(r'\bin [\d.]+s(?: \([^)]*\))?\s*$', line)]
     line = lines[-1].strip() if lines else ''
@@ -595,11 +604,7 @@ def _fullpytest_main(argv: list[str] | None = None) -> int:
         files = test_files(tree, args.suite, args.match)
         if not files:
             parser.error('no test files selected')
-        known = json.loads(read_log(args.durations))
-        if not isinstance(known, dict) or not all(
-            type(weight) in {int, float} and math.isfinite(weight) and weight >= 0 for weight in known.values()
-        ):
-            parser.error('duration weights must be finite non-negative numbers')
+        known = read_shard_weights(args.durations)
         baseline = set(read_log(args.baseline).splitlines()) if args.baseline else set()
         output = output / args.label
         output.mkdir(parents=True, exist_ok=False)

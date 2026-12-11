@@ -245,7 +245,7 @@ class RepoScanRuleTests(unittest.TestCase):
                 self.assertTrue(entry["why"] and entry["source"])
 
     def test_eb525322_puts_the_duplicate_guard_into_l0_even_when_falling_back(self):
-        result = _tia694_plan(self.EB525322, full=["tools/fullpytest_durations.json 命中回退规则 tools/fullpytest*"])
+        result = _tia694_plan(self.EB525322, full=["依赖图距上次整图重建超过 50 个提交"])
         self.assertTrue(result["full"])
         self.assertIn(DUPLICATE_GUARD_FILE, result["L0"]["repo_scan"])
 
@@ -424,6 +424,51 @@ class IsolatedChildRuleTests(unittest.TestCase):
 
     def test_markdown_only_change_does_not_select_them(self):
         self.assertNotIn(self.WIRE, self.selected_files([("M", "docs/notes.md", "docs/notes.md")]))
+
+
+class ShardWeightRuleTests(unittest.TestCase):
+    """#694 第 15 轮追加裁定 3：改分片权重表不回退全量，只选用真读取方读它的测试；改分片脚本本身仍回退。"""
+
+    TABLE = "tools/fullpytest_durations.json"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="tia694-")
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "graph.json.gz"
+        path.write_bytes(gzip.compress(json.dumps({
+            "commit": "0" * 40, "meta": {}, "paths": [], "functions": [], "tests": {}, "contexts": {},
+        }).encode("utf-8")))
+        self.graph = RS.st.Graph(path)
+        # 真图里 .json 一直有人读；空图里没有，会被当成未知类型回退。
+        self.graph.read_suffixes = {".json"}
+
+    def select(self, rows):
+        with mock.patch.object(RS.st, "changed_files", return_value=rows):
+            return RS.st.select(self.graph, "HEAD", "HEAD")
+
+    def test_table_change_selects_its_readers_without_falling_back(self):
+        selection = self.select([("M", self.TABLE, self.TABLE)])
+        self.assertEqual(selection.full, [])
+        self.assertTrue(RS.st.SHARD_WEIGHT_TESTS)
+        for path in RS.st.SHARD_WEIGHT_TESTS:
+            self.assertIn(path, selection.files)
+
+    def test_listed_tests_read_the_table_through_both_tools(self):
+        for path in RS.st.SHARD_WEIGHT_TESTS:
+            with self.subTest(path=path):
+                text = (ROOT / path).read_text(encoding="utf-8")
+                self.assertIn("fullpytest_par.read_shard_weights(fullpytest_par.DURATIONS)", text)
+                self.assertIn("cost_tiers.py", text)
+
+    def test_eb525322_no_longer_falls_back(self):
+        selection = self.select(RepoScanRuleTests.EB525322)
+        self.assertEqual(selection.full, [])
+        self.assertIn("tests/fault_injection/test_soon_fault_matrix_730.py", selection.files)
+        self.assertIn(RS.st.SHARD_WEIGHT_TESTS[0], selection.files)
+
+    def test_shard_runner_change_still_falls_back(self):
+        path = "tools/fullpytest_par.py"
+        self.assertIn(f"{path} 命中回退规则 {path}", self.select([("M", path, path)]).full)
 
 
 class DirectFileIsolationTests(unittest.TestCase):
