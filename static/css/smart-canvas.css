@@ -1287,10 +1287,10 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 
 .log-modal { position:absolute; left:calc(16px + var(--agent-dock-left)); right:calc(190px + 44px + var(--agent-dock-right)); bottom:16px; z-index:86; height:min(300px, calc(100dvh - 32px)); display:block; pointer-events:none; cursor:default; }
 .log-modal.open { pointer-events:auto; }
-.log-panel { position:relative; width:100%; height:100%; min-height:0; display:flex; flex-direction:column; border-radius:var(--radius-panel); background:var(--panel); border:1px solid var(--line); box-shadow:var(--shadow-overlay); overflow:hidden; opacity:0; visibility:hidden; pointer-events:none; transform:translateY(calc(100% + 22px)); transition:opacity .16s ease, transform .16s ease, visibility .16s ease; }
-.log-modal.open .log-panel { opacity:1; visibility:visible; pointer-events:auto; transform:translateY(0); }
+/* #736: Fade in place so the history list cannot slide under a header button's click. */
+.log-panel { position:relative; width:100%; height:100%; min-height:0; display:flex; flex-direction:column; border-radius:var(--radius-panel); background:var(--panel); border:1px solid var(--line); box-shadow:var(--shadow-overlay); overflow:hidden; opacity:0; visibility:hidden; pointer-events:none; transition:opacity .16s ease; }
+.log-modal.open .log-panel { opacity:1; visibility:visible; pointer-events:auto; }
 .log-modal.collapsed { height:46px; }
-.log-modal.collapsed .log-panel { transform:translateY(0); }
 .log-modal.collapsed .log-list,.log-modal.collapsed .history-resize-handle { display:none; }
 .history-resize-handle { position:absolute; left:50%; top:4px; z-index:2; width:58px; height:5px; border-radius:999px; background:var(--line); transform:translateX(-50%); cursor:ns-resize; }
 .history-resize-handle:hover,.log-modal.is-resizing .history-resize-handle { background:var(--strong); }
