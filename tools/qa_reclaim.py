@@ -6,10 +6,12 @@ Candidates:
   twins are only quoted in the reason. The tree must also show no change in ``git status
   --porcelain --ignored=matching --untracked-files=all`` apart from ignored paths listed in
   REBUILDABLE_IGNORED_*, have no file marked skip-worktree or assume-unchanged (status does not
-  look at those), and be untouched for 24 h (root dir and its entries, HEAD, index, reflog).
+  look at those), hold no per-worktree ref (WORKTREE_REFS) and be untouched for 24 h (root dir and
+  its entries, HEAD, index, reflog).
   Removal is ``git worktree remove`` without --force, after backup refs: ``refs/qa-reclaimed/<dir
-  name>`` at HEAD (detached trees included) and ``<that ref>-reflog/<sha12>`` at every commit of
-  the tree's HEAD reflog that no ref reaches, since the removal deletes that reflog.
+  name>`` at HEAD (detached trees included) and ``refs/qa-reclaimed-reflog/<that name>/<sha12>``
+  at every commit of the tree's HEAD reflog that no ref reaches, since the removal deletes that
+  reflog. A tree whose backup fails stays; the receipt lists the refs made before the failure.
 * inside --qa-root directories whose tickets are all closed: ``tmp/``, ``source/``, ``env/`` and
   ``work-*`` directories and ``pinned-source.tar`` files, at any depth. One holding a checkout
   (a ``.git`` file or directory anywhere below), a bare repository (HEAD, objects/ and refs/ side
@@ -71,7 +73,8 @@ REBUILDABLE_FILES = {'pinned-source.tar': 'source snapshot tar'}
 # All of .zip, although 3.1 GiB of the 12-11 candidates were media-export zips made by pytest
 # fixtures: a trace or a recording handed in as evidence is a zip as well (#746).
 PROTECTED_SUFFIXES = ('.log', '.out', '.txt', '.md', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.webm', '.mp4',
-                      '.zip', '.har', '.html', '.htm', '.xml', '.csv', '.json', '.jsonl', '.patch', '.diff')
+                      '.zip', '.har', '.html', '.htm', '.xml', '.csv', '.json', '.jsonl', '.patch', '.diff',
+                      '.bundle')
 # git worktree remove deletes ignored files without asking. Only these may go with a tree; any other
 # ignored path (.env, API/.env, data/, assets/, output/, codex-home/, .local/, tmp/, python/Lib/, ...)
 # keeps it. Directory names count at any depth, file patterns match the last part.
@@ -98,7 +101,14 @@ ACTIVE_WINDOW = 3600.0
 # was, minutes after a #746 dry-run listed it). A run only reads the tree, so the window has to cover
 # the wait after checkout plus the whole run, not just recent writes.
 WORKTREE_IDLE = 24 * 3600.0
+# Refs of one worktree alone (a bisect or rebase left half done, a mark set on purpose): rev-list --all
+# run inside the tree counts them, and git worktree remove deletes them with the admin dir, so a
+# commit only they reach would be lost. Rare enough to keep such a tree rather than back them up.
+WORKTREE_REFS = ('refs/worktree/', 'refs/bisect/', 'refs/rewritten/')
 BACKUP_REFS = 'refs/qa-reclaimed/'
+# Not below BACKUP_REFS: git cannot create a ref inside an existing one (refs/qa-reclaimed/<name>),
+# and a sibling <name>-reflog/ would collide with the HEAD backup of a tree named <name>-reflog.
+REFLOG_BACKUP_REFS = 'refs/qa-reclaimed-reflog/'
 
 
 def protected(name: str) -> bool:
@@ -152,7 +162,9 @@ def _link(entry: os.DirEntry) -> bool:
 
 def _holds_repository(names: set[str]) -> bool:
     """Whether a directory with these entries is a checkout or a bare repository, which has no .git."""
-    return '.git' in names or {'HEAD', 'objects', 'refs'} <= names
+    # git on Windows takes .GIT for .git.
+    folded = {name.casefold() for name in names}
+    return '.git' in folded or {'head', 'objects', 'refs'} <= folded
 
 
 def _few(names: list[str]) -> str:
@@ -337,7 +349,8 @@ def reflog_only(git: Git, path: Path) -> tuple[str, ...]:
     """Commits of the tree's HEAD reflog that no ref reaches, newest first.
 
     git worktree remove deletes that reflog with the admin dir, and gc then deletes these commits.
-    --all covers branches, tags, backup refs and the HEAD of every worktree."""
+    --all covers branches, tags, backup refs, the HEAD of every worktree and this tree's own
+    WORKTREE_REFS, which the removal deletes too: worktree_verdict keeps a tree that has any."""
     entries = list(dict.fromkeys(git.out('log', '-g', '--format=%H', 'HEAD', cwd=path).split()))
     if not entries:
         return ()
@@ -347,6 +360,11 @@ def reflog_only(git: Git, path: Path) -> tuple[str, ...]:
         raise RuntimeError(f'git rev-list: {done.stderr.strip()}')
     loose = set(done.stdout.split())
     return tuple(sha for sha in entries if sha in loose)
+
+
+def worktree_refs(git: Git, path: Path) -> list[str]:
+    """The tree's own WORKTREE_REFS; run inside a worktree, for-each-ref lists no other tree's."""
+    return git.out('for-each-ref', '--format=%(refname)', *WORKTREE_REFS, cwd=path).split()
 
 
 def worktree_verdict(git: Git, line: MainLine, here: Path, entry: dict, now: float) -> Item:
@@ -378,6 +396,10 @@ def worktree_verdict(git: Git, line: MainLine, here: Path, entry: dict, now: flo
     idle = now - last_touched(path)
     if idle < WORKTREE_IDLE:
         return Item('worktree', path, f'{reason}; clean, but touched {idle / 3600:.1f} h ago', False, head=head)
+    own = worktree_refs(git, path)
+    if own:
+        return Item('worktree', path, f'{reason}; clean, but it holds {len(own)} per-worktree ref(s): {_few(own)}',
+                    False, head=head)
     try:
         reflog = reflog_only(git, path)
     except RuntimeError as error:
@@ -551,9 +573,10 @@ def _pin(git: Git, ref: str, sha: str) -> str | None:
     return done.stderr.strip() or f'update-ref {ref} failed'
 
 
-def backup_refs(git: Git, item: Item) -> list[str]:
-    """``refs/qa-reclaimed/<dir name>`` at the tree's HEAD, then ``<that>-reflog/<sha12>`` at each commit
-    only its reflog holds. A sibling name, because git cannot nest refs under an existing ref."""
+def backup_refs(git: Git, item: Item) -> tuple[list[str], str | None]:
+    """Pin ``refs/qa-reclaimed/<dir name>`` at the tree's HEAD, then ``refs/qa-reclaimed-reflog/<that
+    name>/<sha12>`` at each commit only its reflog holds. (refs pinned, error): an error stops the
+    pinning, and the tree must then stay."""
     name = re.sub(r'\.{2,}', '.', re.sub(r'[^A-Za-z0-9._-]+', '_', item.path.name)).strip('.') or 'worktree'
     name = name + '_' if name.endswith('.lock') else name
     error = None
@@ -562,15 +585,15 @@ def backup_refs(git: Git, item: Item) -> list[str]:
         if error is None:
             break
     else:
-        raise RuntimeError(f'no backup ref for {item.path}: {error}')
+        return [], f'no backup ref for {item.path}: {error}'
     refs = [head_ref]
     for sha in item.reflog:
-        ref = f'{head_ref}-reflog/{sha[:12]}'
+        ref = f'{REFLOG_BACKUP_REFS}{head_ref[len(BACKUP_REFS):]}/{sha[:12]}'
         error = _pin(git, ref, sha)
         if error:
-            raise RuntimeError(f'no backup ref for reflog commit {sha[:12]} of {item.path}: {error}')
+            return refs, f'no backup ref for reflog commit {sha[:12]} of {item.path}: {error}'
         refs.append(ref)
-    return refs
+    return refs, None
 
 
 def remove(git: Git, item: Item) -> tuple[str, str | None, int, int]:
@@ -617,11 +640,10 @@ def _apply(git: Git, chosen: list[Item], receipt: Path) -> bool:
                 print(f'skipped: {item.path} ({item.reason})')
                 continue
             if item.kind == 'worktree':
-                try:
-                    refs = backup_refs(git, item)
-                    base.update(backup_ref=refs[0], reflog_backups=len(refs) - 1, reflog_refs=refs[1:])
-                except RuntimeError as error:
-                    note({**base, 'result': 'failed', 'error': str(error)})
+                refs, error = backup_refs(git, item)
+                base.update(backup_ref=refs[0] if refs else None, reflog_backups=len(refs[1:]), reflog_refs=refs[1:])
+                if error:
+                    note({**base, 'result': 'failed', 'error': error})
                     print(f'failed: {item.path} ({error})')
                     ok = False
                     continue

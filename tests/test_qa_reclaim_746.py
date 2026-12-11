@@ -22,11 +22,14 @@ STATES = {633: 'CLOSED', 568: 'CLOSED', 569: 'CLOSED', 570: 'OPEN', 378: 'CLOSED
 GITIGNORE = '.env\n__pycache__/\n*.py[cod]\n*.pid\nnode_modules/\ntools/.vendor/\ndata/\ntmp/\n'
 # Worktree name -> commit it checks out, detached: a removed detached tree leaves nothing but the backup refs.
 # 'nested' (inside a QA tmp/) is also the tree with a tracked edit.
-WORKTREES = {'merged': 'ff', 'secrets': 'ff', 'untracked': 'ff~1', 'fresh': 'main', 'nested': 'ff~1', 'flagged': 'ff'}
-# 'merged' leaves a commit that only its reflog holds; 'flagged' hides its edits from git status.
+WORKTREES = {'merged': 'ff', 'secrets': 'ff', 'untracked': 'ff~1', 'fresh': 'main', 'nested': 'ff~1', 'flagged': 'ff',
+             'marked': 'ff'}
+# 'merged' leaves a commit that only its reflog holds; 'flagged' hides its edits from git status;
+# 'marked' has refs of its own, as a bisect left half done does.
 AFTER_ADD = {
     'merged': [('commit', '-q', '--allow-empty', '-m', 'precious'), ('checkout', '-q', '--detach', 'ff')],
     'flagged': [('update-index', '--skip-worktree', 'ff.txt', '--no-skip-worktree', '--assume-unchanged', 'base.txt')],
+    'marked': [('update-ref', 'refs/worktree/keep', 'HEAD'), ('update-ref', 'refs/bisect/bad', 'HEAD')],
 }
 EVIDENCE = ['shot.png', 'frame.JPG', 'thumb.webp', 'result.json', 'events.jsonl', 'pytest.log', 'DELIVERY-DRAFT.md',
             'REVIEW.md', 'RULING-r2.md', 'video.webm', 'trace.zip', 'report.txt', 'NOTES.md', 'junit.xml', 'samples.csv',
@@ -243,7 +246,7 @@ def test_evidence_names_are_protected():
     for name in ('DELIVERY.md', 'delivery-draft.md', 'gate.log', 'a.PNG', 'b.jpg', 'c.jpeg', 'd.webp', 'e.gif',
                  'result.json', 'events.jsonl', 'REVIEW.md', 'RULING.txt', 'review-notes.md', 'notes.md',
                  'video.webm', 'clip.mp4', 'trace.zip', 'export.zip', 'report.txt', 'junit.xml', 'samples.csv',
-                 'fix.patch', 'a.diff', 'report.html', 'net.har', 'progress.out'):
+                 'fix.patch', 'a.diff', 'report.html', 'net.har', 'progress.out', 'all.bundle'):
         assert qa_reclaim.protected(name), name
     for name in ('blob.bin', 'pinned-source.tar', 'app.py', 'python.exe', 'cache.db'):
         assert not qa_reclaim.protected(name), name
@@ -276,7 +279,7 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     clone_work = write(clones_tmp / 'clone' / 'work.py')
     write(clones_tmp / 'clone' / '.git' / 'HEAD', 'ref: refs/heads/main\n')
     source = write(qa / 'ui-568' / 'run1' / 'source' / 'app.py').parent
-    write(source / '.git' / 'HEAD', 'ref: refs/heads/main\n')
+    write(source / '.GIT' / 'HEAD', 'ref: refs/heads/main\n')
     mirror_tmp = write(qa / 'a633-video' / 'mirror' / 'tmp' / 'blob.bin').parent
     run_git(mirror_tmp, 'init', '-q', '--bare', 'backup.git')
     plain_tmp = write(qa / 'review-569' / 'tmp' / 'blob.bin').parent
@@ -288,6 +291,7 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     expected = {
         trees['merged']: ('RECLAIM', 'origin/main); clean; 1 commit(s) only in its reflog, backed up'),
         trees['flagged']: ('KEEP', '2 file(s) marked skip-worktree or assume-unchanged: base.txt, ff.txt'),
+        trees['marked']: ('KEEP', '2 per-worktree ref(s): refs/bisect/bad, refs/worktree/keep'),
         trees['secrets']: ('KEEP', '4 ignored path(s) not known to be rebuildable: .env, API/.env, data/ …'),
         trees['untracked']: ('KEEP', '1 uncommitted change(s)'),
         trees['nested']: ('KEEP', '1 uncommitted change(s)'),
@@ -300,6 +304,18 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
         recent_tmp: ('KEEP', 'last hour'),
     }
     before = file_snapshot(tmp_path)
+    # --apply below works from this listing's plan, kept here.
+    plans = {}
+
+    def keep_plan(name, real):
+        def planned(*args):
+            if name not in plans:
+                plans[name] = real(*args)
+            return plans[name]
+        return planned
+
+    for name in ('worktree_items', 'qa_items'):
+        monkeypatch.setattr(qa_reclaim, name, keep_plan(name, getattr(qa_reclaim, name)))
 
     rc, out, _ = reclaim(capsys, '--repo', str(trees['repo']), '--qa-root', str(qa))
 
@@ -310,22 +326,8 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
              if not (lines[path].startswith(verdict) and why in lines[path])]
 
     # The plan goes stale between listing and removing: --apply has to judge each item again.
-    real_worktrees, real_qa = qa_reclaim.worktree_items, qa_reclaim.qa_items
-
-    def stale_worktrees(*args):
-        items = real_worktrees(*args)
-        for item in items:
-            item.reclaim = item.reclaim or item.path == trees['fresh']
-        return items
-
-    def stale_qa(*args):
-        items, unrecognized = real_qa(*args)
-        for item in items:
-            item.reclaim = item.reclaim or item.path == recent_tmp
-        return items, unrecognized
-
-    monkeypatch.setattr(qa_reclaim, 'worktree_items', stale_worktrees)
-    monkeypatch.setattr(qa_reclaim, 'qa_items', stale_qa)
+    for item in [*plans['worktree_items'], *plans['qa_items'][0]]:
+        item.reclaim = item.reclaim or item.path in (trees['marked'], recent_tmp)
     rc, out, _ = reclaim(capsys, '--repo', str(trees['repo']), '--qa-root', str(qa), '--apply', '--receipt', str(receipt))
 
     assert rc == 0, out
@@ -333,7 +335,7 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     survivors = [trees[name] / file for name, file in (('secrets', '.env'), ('secrets', 'API/.env'),
                  ('secrets', 'data/projects.json'), ('untracked', 'notes.txt'),
                  ('nested', 'base.txt'), ('fresh', 'base.txt'), ('flagged', 'ff.txt'), ('flagged', 'base.txt'))]
-    survivors += [clone_work, clones_tmp / 'clone' / '.git' / 'HEAD', source / 'app.py', source / '.git' / 'HEAD',
+    survivors += [clone_work, clones_tmp / 'clone' / '.git' / 'HEAD', source / 'app.py', source / '.GIT' / 'HEAD',
                   mirror_tmp / 'backup.git' / 'HEAD', recent_tmp / 'new.bin']
     wrong += [f'deleted {path}' for path in survivors if not path.is_file()]
     wrong += [f'unregistered {trees[name]}' for name in WORKTREES
@@ -343,13 +345,15 @@ def test_reclaim_lists_then_removes_only_what_cannot_be_lost(origin_repo, tmp_pa
     for record in records:
         results.setdefault(record['path'], []).append(record.get('result'))
     if results != {str(trees['merged']): ['started', 'removed'], str(plain_tmp): ['started', 'removed'],
-                   str(trees['fresh']): ['skipped'], str(recent_tmp): ['skipped']}:
+                   str(trees['marked']): ['skipped'], str(recent_tmp): ['skipped']}:
         wrong.append('receipt ' + '; '.join(f'{path} {steps}' for path, steps in results.items()))
     wrong += [f'receipt reason {record["reason"]}' for record in records
               if record['path'] in (str(plain_tmp), str(recent_tmp)) and not record['reason'].startswith('#569 closed')]
-    reflog_ref = f'refs/qa-reclaimed/wt-merged-reflog/{precious[:12]}'
+    wrong += [f'receipt reason {record["reason"]}' for record in records
+              if record['path'] == str(trees['marked']) and 'per-worktree ref' not in record['reason']]
+    reflog_ref = f'refs/qa-reclaimed-reflog/wt-merged/{precious[:12]}'
     backups = dict(row.split() for row in run_git(trees['repo'], 'for-each-ref', '--format=%(refname) %(objectname)',
-                                                  'refs/qa-reclaimed/').splitlines())
+                                                  'refs/qa-reclaimed/', 'refs/qa-reclaimed-reflog/').splitlines())
     if backups != {'refs/qa-reclaimed/wt-merged': ff, reflog_ref: precious}:
         wrong.append(f'backup refs {backups}')
     assert not wrong, '\n'.join(wrong).replace(str(tmp_path), '<tmp>')
@@ -380,6 +384,54 @@ def test_interrupted_removal_is_visible_in_the_receipt(origin_repo, tmp_path, mo
 
     assert [(record['path'], record['result']) for record in receipt_records(receipt)] == [(str(blob.parent), 'started')]
     assert blob.is_file()
+
+
+class FakeGit:
+    """Answers each git command by the first matching argument prefix; anything else is a test error."""
+
+    def __init__(self, answers: dict[tuple[str, ...], tuple[int, str]]):
+        self.answers, self.calls = answers, []
+
+    def run(self, *args, cwd=None, env=None, stdin=None) -> subprocess.CompletedProcess:
+        self.calls.append(args)
+        for prefix, (rc, out) in self.answers.items():
+            if args[:len(prefix)] == prefix:
+                return subprocess.CompletedProcess(args, rc, out, 'fake failure' if rc else '')
+        raise AssertionError(f'unexpected git {args}')
+
+    def out(self, *args, cwd=None) -> str:
+        return qa_reclaim.Git.out(self, *args, cwd=cwd)
+
+
+def test_a_failed_backup_keeps_the_tree_and_names_the_refs_already_made(tmp_path):
+    head, pinned, unpinned = 'a' * 40, 'b' * 40, 'c' * 40
+    git = FakeGit({('update-ref', f'refs/qa-reclaimed-reflog/wt/{unpinned[:12]}'): (1, ''), ('update-ref',): (0, ''),
+                   ('rev-parse',): (1, ''), ('worktree', 'remove'): (0, '')})
+    item = qa_reclaim.Item('worktree', tmp_path / 'wt', 'merged; clean', True, 1, head=head, reflog=(pinned, unpinned))
+    receipt = tmp_path / 'receipt.jsonl'
+
+    assert not qa_reclaim._apply(git, [item], receipt)
+
+    assert not [call for call in git.calls if call[:2] == ('worktree', 'remove')]
+    [record] = receipt_records(receipt)
+    assert (record['result'], record['backup_ref'], record['reflog_refs'], record['reflog_backups']) == (
+        'failed', 'refs/qa-reclaimed/wt', [f'refs/qa-reclaimed-reflog/wt/{pinned[:12]}'], 1)
+    assert 'fake failure' in record['error']
+
+
+def test_a_tree_whose_reflog_cannot_be_read_is_kept(tmp_path):
+    head = 'a' * 40
+    git = FakeGit({('status',): (0, ''), ('ls-files',): (0, ''), ('for-each-ref',): (0, ''),
+                   ('log', '-g'): (0, f'{head}\n{"b" * 40}\n'), ('rev-list',): (1, '')})
+    line = types.SimpleNamespace(name='origin/main', merged_reason=lambda sha: 'merging it into origin/main changes nothing')
+    tree = tmp_path / 'wt'
+    tree.mkdir()
+
+    # Judged two days on: the tree was only made now.
+    item = qa_reclaim.worktree_verdict(git, line, tmp_path / 'elsewhere', {'path': tree, 'HEAD': head},
+                                       time.time() + 2 * qa_reclaim.WORKTREE_IDLE)
+
+    assert not item.reclaim and 'its reflog could not be read: git rev-list: fake failure' in item.reason
 
 
 def test_list_only_leaves_qa_dirs_alone_and_sizes_each_candidate(origin_repo, shared_qa, capsys):
