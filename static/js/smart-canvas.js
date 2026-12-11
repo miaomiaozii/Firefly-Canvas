@@ -19091,19 +19091,20 @@ shell.addEventListener('wheel', e => {
     applyViewport();
 }, {passive:false});
 shell.ondragover = e => setSmartDropCopyEffect(e, true);
-// #675：引用条只能横向滚，而普通鼠标只有竖向滚轮；滚动条藏掉后这是够到后面引用的唯一办法。
-function promptFlowContextWheel(event){
+// #675：引用条和节点悬浮菜单只能横向滚，而普通鼠标只有竖向滚轮；滚动条藏掉后这是够到后面内容的唯一办法。
+// 放不下时滚到头也不放给画布：同一串滚轮不能突然变成缩放。
+// 用名单而不是按 overflowX 找：Agent 回复里的宽表格也能横向滚，但竖滚轮在那里要继续翻消息；历史条另有自己的滚轮处理。
+function horizontalStripWheel(event){
     if(event.ctrlKey) return;
-    const list = event.target.closest?.('.prompt-flow-context-list');
-    if(!list || list.scrollWidth <= list.clientWidth || getComputedStyle(list).overflowX === 'hidden') return;
-    const before = list.scrollLeft;
-    list.scrollLeft += Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-    if(Math.abs(list.scrollLeft - before) > 0.5){
-        event.preventDefault();
-        event.stopPropagation();
-    }
+    const strip = event.target.closest?.('.prompt-flow-context-list, .smart-node-floating-menu');
+    if(!strip || strip.scrollWidth <= strip.clientWidth || !/auto|scroll/.test(getComputedStyle(strip).overflowX)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    strip.scrollLeft += Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
 }
-promptFlowContext?.addEventListener('wheel', promptFlowContextWheel, {passive:false});
+promptFlowContext?.addEventListener('wheel', horizontalStripWheel, {passive:false});
+// 悬浮菜单随节点重绘，所以委托在 world 上；它在画布容器里层，能赶在缩放监听之前拦下。
+world.addEventListener('wheel', horizontalStripWheel, {passive:false});
 shell.ondrop = async e => {
     e.preventDefault();
     if(e.target.closest('.history-drawer')) return;

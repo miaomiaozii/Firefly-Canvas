@@ -95,24 +95,42 @@ test('675 Ctrl+滚轮和触控板捏合在框上仍缩放画布', () => {
     assert.deepEqual(wheel(box({overflowY: 'auto', scrollHeight: 400}), {ctrlKey: true}), {zoomed: true, prevented: true});
 });
 
-function contextWheel({overflowX = 'auto', scrollWidth = 900, scrollLeft = 0, ...event} = {}) {
-    const start = script.indexOf('function promptFlowContextWheel(');
-    assert.ok(start >= 0, 'promptFlowContextWheel 存在');
+function stripWheel({selector = '.prompt-flow-context-list', overflowX = 'auto', scrollWidth = 900, scrollLeft = 0, ...event} = {}) {
+    const start = script.indexOf('function horizontalStripWheel(');
+    assert.ok(start >= 0, 'horizontalStripWheel 存在');
     const source = script.slice(start, script.indexOf('\n}', start) + 2);
     const context = vm.createContext({getComputedStyle: () => ({overflowX})});
     vm.runInContext(source, context);
-    let position = scrollLeft, prevented = false;
-    const list = {clientWidth: 300, scrollWidth, get scrollLeft() { return position; }, set scrollLeft(value) { position = Math.max(0, Math.min(scrollWidth - 300, value)); }};
-    context.promptFlowContextWheel({target: {closest: selector => selector === '.prompt-flow-context-list' ? list : null},
-        deltaX: 0, deltaY: 0, preventDefault: () => { prevented = true; }, stopPropagation: () => {}, ...event});
-    return {scrollLeft: position, prevented};
+    let position = scrollLeft, prevented = false, stopped = false;
+    const strip = {clientWidth: 300, scrollWidth, get scrollLeft() { return position; }, set scrollLeft(value) { position = Math.max(0, Math.min(scrollWidth - 300, value)); }};
+    context.horizontalStripWheel({target: {closest: list => list.split(',').map(item => item.trim()).includes(selector) ? strip : null},
+        deltaX: 0, deltaY: 0, preventDefault: () => { prevented = true; }, stopPropagation: () => { stopped = true; }, ...event});
+    return {scrollLeft: position, prevented, stopped};
 }
+const taken = scrollLeft => ({scrollLeft, prevented: true, stopped: true});
+const passed = {scrollLeft: 0, prevented: false, stopped: false};
 
 test('675 引用条：竖向滚轮转成横向滚动', () => {
-    assert.deepEqual(contextWheel({deltaY: 100}), {scrollLeft: 100, prevented: true});
-    assert.deepEqual(contextWheel({deltaX: 80, deltaY: 5}), {scrollLeft: 80, prevented: true});
-    assert.deepEqual(contextWheel({deltaY: 100, ctrlKey: true}), {scrollLeft: 0, prevented: false});
-    assert.deepEqual(contextWheel({deltaY: 100, overflowX: 'hidden'}), {scrollLeft: 0, prevented: false}, '最近引用那一组按尺寸适配，不滚');
-    assert.deepEqual(contextWheel({deltaY: 100, scrollWidth: 300}), {scrollLeft: 0, prevented: false});
-    assert.match(script, /promptFlowContext\?\.addEventListener\('wheel', promptFlowContextWheel, \{passive:false\}\);/);
+    assert.deepEqual(stripWheel({deltaY: 100}), taken(100));
+    assert.deepEqual(stripWheel({deltaX: 80, deltaY: 5}), taken(80));
+    assert.deepEqual(stripWheel({deltaY: 100, ctrlKey: true}), passed);
+    assert.deepEqual(stripWheel({deltaY: 100, overflowX: 'hidden'}), passed, '最近引用那一组按尺寸适配，不滚');
+    assert.deepEqual(stripWheel({deltaY: 100, scrollWidth: 300}), passed);
+    assert.match(script, /promptFlowContext\?\.addEventListener\('wheel', horizontalStripWheel, \{passive:false\}\);/);
+});
+
+test('675 悬浮菜单：放不下时竖向滚轮转成横向滚动，滚到头也不交给画布', () => {
+    const menu = {selector: '.smart-node-floating-menu'};
+    assert.deepEqual(stripWheel({...menu, deltaY: 100}), taken(100));
+    assert.deepEqual(stripWheel({...menu, deltaX: -50, scrollLeft: 80}), taken(30));
+    assert.deepEqual(stripWheel({...menu, deltaY: 100, scrollLeft: 600}), taken(600));
+    assert.deepEqual(stripWheel({...menu, deltaY: -100}), taken(0));
+    assert.deepEqual(stripWheel({...menu, deltaY: 100, scrollWidth: 300}), passed, '放得下就照旧缩放画布');
+    assert.deepEqual(stripWheel({...menu, deltaY: 100, overflowX: 'visible'}), passed, '宽屏下菜单不是滚动框');
+    assert.match(script, /world\.addEventListener\('wheel', horizontalStripWheel, \{passive:false\}\);/);
+});
+
+test('675 悬浮菜单上 Ctrl+滚轮仍缩放画布', () => {
+    assert.deepEqual(stripWheel({selector: '.smart-node-floating-menu', deltaY: 100, ctrlKey: true}), passed);
+    assert.deepEqual(wheelRoute()(box(), {ctrlKey: true}), {zoomed: true, prevented: true});
 });
