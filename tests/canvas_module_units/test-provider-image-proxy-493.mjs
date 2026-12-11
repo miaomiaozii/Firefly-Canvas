@@ -201,9 +201,13 @@ async function boot(language = 'zh', receipts = {}) {
                 if (receipts.openFolderError) return {ok: false, status: 403, json: async () => ({detail: 'fake open failure'})};
                 data = {ok: true};
             } else if (url === '/api/global-settings') {
-                data = {providers: structuredClone(providers), cli: receipts.cli, photoshop: receipts.photoshop,
+                data = {providers: structuredClone(providers), photoshop: receipts.photoshop,
                     preferences: preferenceReceipt(), project_library: structuredClone(library)};
                 if (receipts.recovery) data = {storage_recovery: {message: receipts.recovery}};
+            } else if (url === '/api/codex/status' && (options.method ?? 'GET') === 'GET') {
+                data = structuredClone(receipts.codexStatus ?? {probe_status: 'checked'});
+            } else if (url === '/api/gemini-cli/status' && (options.method ?? 'GET') === 'GET') {
+                data = structuredClone(receipts.geminiStatus ?? {probe_status: 'checked'});
             } else if (url === '/api/config/data-diagnostics') data = {items: []};
             else if (url.startsWith('/api/global-tasks?')) data = {tasks: structuredClone(receipts.tasks || []), projects: []};
             else if (url === '/api/project-library/p/image-generation-tasks/t/cancel' && options.method === 'POST') data = {ok: true};
@@ -488,8 +492,8 @@ test('#504: grouped navigation shows exactly one panel and keeps drafts across s
 
 test('#504: aggregate CTA and status dots distinguish known issues, unknown CLI, and task activity', async () => {
     const receipts = {
-        cli: {codex: {installed: true, logged_in: false, raw: {login_status_checked: false}},
-            gemini: {installed: false, logged_in: false, message: 'Antigravity 状态读取失败：probe failure'}},
+        codexStatus: {probe_status: 'checked', installed: true, logged_in: false, raw: {login_status_checked: false}},
+        geminiStatus: {probe_status: 'error', message: 'Antigravity 状态读取失败：probe failure'},
         tasks: [{task_id: 't', project_id: 'p', status: 'running', cancellable: true}],
     };
     const {elements, document, nav, card, calls} = await boot('zh', receipts);
@@ -502,8 +506,9 @@ test('#504: aggregate CTA and status dots distinguish known issues, unknown CLI,
     assert.equal(elements.photoshopStatus.textContent, '状态未知');
     assert.equal(calls.some(call => call.url === '/api/providers/test-connection'), false);
     receipts.photoshop = {connected: false};
-    receipts.cli.codex.raw.login_status_checked = true;
+    receipts.codexStatus.raw.login_status_checked = true;
     await elements.refreshAll.fire('click');
+    await settle();
     assert.deepEqual(issuePanels(), ['cliPanel', 'photoshopPanel']);
     assert.equal(dot('cliPanel').dataset.tone, 'warning');
     assert.equal(dot('photoshopPanel').dataset.tone, 'problem');
@@ -524,8 +529,9 @@ test('#504: aggregate CTA and status dots distinguish known issues, unknown CLI,
     await key.fire('input');
     assert.equal(dot('providersPanel').hidden, true);
     receipts.photoshop.connected = true;
-    receipts.cli.codex.logged_in = true;
+    receipts.codexStatus.logged_in = true;
     await elements.refreshAll.fire('click');
+    await settle();
     assert.equal(elements.settingsIssues.hidden, true);
 });
 

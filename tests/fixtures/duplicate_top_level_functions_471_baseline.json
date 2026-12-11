@@ -2821,7 +2821,7 @@
         {
           "module": "tests/project_entry_server.py",
           "ordinal": 1,
-          "ast_sha256": "5801636c04a539f88c9cedac0429d4a9203223774ecf7a0f6ccf9496b832fbe7"
+          "ast_sha256": "6951dcff5065a6552cb450282506ad38630c655584530b0334ab1071d1500aac"
         },
         {
           "module": "tests/test_agent_generation_settings_396.py",

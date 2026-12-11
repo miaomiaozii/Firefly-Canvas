@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 import main
 from app.routers import api_codex, api_gemini_cli
@@ -127,3 +128,36 @@ def test_cli_status_696_expired_success_is_labelled_last_value_after_timeout(mon
         assert probes.await_count == 3
 
     asyncio.run(check())
+
+
+def test_project_entry_disabled_cli_status_never_invokes_real_cores_696(tmp_path, monkeypatch):
+    from tests import project_entry_server
+
+    origin = 'http://127.0.0.1'
+    app = FastAPI()
+    app.include_router(api_codex.router)
+    app.include_router(api_gemini_cli.router)
+    real_probe = AsyncMock(return_value={'installed': True, 'logged_in': True})
+    for name in ('codex_status', 'gemini_cli_status', 'codex_status_core', 'gemini_cli_status_core',
+                 'app', 'FIREFLY_PROJECT_STORE'):
+        monkeypatch.setattr(main, name, getattr(main, name))
+    monkeypatch.setattr(main, 'app', app)
+    monkeypatch.setattr(main, 'codex_status_core', real_probe)
+    monkeypatch.setattr(main, 'gemini_cli_status_core', real_probe)
+    monkeypatch.setattr(project_entry_server, 'ProjectStore', Mock())
+    monkeypatch.setenv('FIREFLY_TEST_PROJECT_ROOT', str(tmp_path))
+    monkeypatch.setenv('FIREFLY_TEST_DISABLE_CLI_PROBES', '1')
+    payloads = []
+
+    def request_instead_of_listening(server_app, **kwargs):
+        with TestClient(server_app, base_url=origin, headers={'Origin': origin}) as client:
+            for endpoint in ('/api/codex/status', '/api/gemini-cli/status'):
+                response = client.get(endpoint)
+                assert response.status_code == 200
+                payloads.append(response.json())
+
+    monkeypatch.setattr(project_entry_server.uvicorn, 'run', request_instead_of_listening)
+    project_entry_server.run()
+    real_probe.assert_not_awaited()
+    assert [payload['installed'] for payload in payloads] == [False, False]
+    assert all(payload['message'] == '隔离测试未启用 CLI 探测' for payload in payloads)

@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 from time import monotonic
 
 from app.core import BASE_DIR
 
+from .owned_process_tree import kill_owned_process_tree
+
+logger = logging.getLogger(__name__)
+
 CLI_STATUS_TTL_SECONDS = 5.0
+CLI_STATUS_REAP_SECONDS = 1.0
 
 
 class CliStatusCheck:
@@ -29,6 +35,7 @@ class CliStatusCheck:
         try:
             result = await probe()
         except Exception:
+            logger.warning('CLI status probe failed')
             result = {'probe_status': 'error', 'message': 'CLI 状态检查失败。'}
         if result.get('probe_status') in ('timeout', 'error'):
             return {**result, 'last_checked': self._last_checked}
@@ -54,9 +61,8 @@ async def run_cli_status_command(exe, *args, timeout):
         return proc.returncode, stdout, stderr
     except (TimeoutError, asyncio.CancelledError):
         if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            # A descendant can retain inherited pipes even after the probe child exits.
+            # Give the shared tree killer its own deadline before the original pipe/reap wait.
+            await kill_owned_process_tree(proc, is_running=lambda: proc.returncode is None)
             with suppress(TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=1)
+                await asyncio.wait_for(proc.wait(), timeout=CLI_STATUS_REAP_SECONDS)
         raise

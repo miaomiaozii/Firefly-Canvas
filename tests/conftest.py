@@ -128,6 +128,19 @@ def main_globals_are_restored():
 
 
 @pytest.fixture(autouse=True)
+def cli_status_cache_isolated_between_tests():
+    # TestClient can reuse main.app on a new event loop; neither the snapshot nor its task belongs to that loop.
+    def clear():
+        app = getattr(sys.modules.get('main'), 'app', None)
+        if app is not None and hasattr(app.state, 'cli_status_checks'):
+            del app.state.cli_status_checks
+
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture(autouse=True)
 def generation_shutdown_flag_is_restored():
     # #663：main.shutdown_event() 第一行把这个标志置真，走到最后一行才复位。标志留在真时，同一进程里
     # 后面的视频任务和走执行器的图片任务一进来就返回，红的是别的文件里看不出原因的超时，而且只在

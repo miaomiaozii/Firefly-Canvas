@@ -384,6 +384,40 @@ test('#696 timeout, failed checks and last checked values are distinct, with ind
     assert.equal(cliRetry(gemini).hidden, false);
 });
 
+test('#696 failed CLI checks show the reason as plain text without extra diagnostics', async t => {
+    const message = 'fixture CLI check reason <b>as text</b>';
+    const extra = { path: 'fake-private-path', version: 'fake-private-version', raw: { stderr: 'fake-private-stderr' } };
+    const cases = [
+        ['timeout receipt', '检查超时', observer => observer.complete('codex', 0, {
+            ...extra, probe_status: 'timeout', message, last_checked: checkedCli(true, 'cached version'),
+        })],
+        ['error receipt', '检查失败', observer => observer.complete('codex', 0, {
+            ...extra, probe_status: 'error', message,
+        })],
+        ['HTTP error', '检查失败', observer => observer.complete('codex', 0, { ...extra, detail: message }, 503)],
+        ['fetch rejection', '检查失败', async observer => {
+            observer.requests.codex[0].reject(Object.assign(new Error(message), extra));
+            await turn();
+        }],
+    ];
+    for (const [name, pill, complete] of cases) {
+        await t.test(name, async () => {
+            const observer = cliObserver();
+            const page = await observer.setup();
+            openCliPanel(page);
+            const card = observer.card(page, 'codex');
+            await complete(observer);
+            assert.equal(cliPill(card).textContent, pill);
+            const detail = card.querySelector('[data-cli-detail]');
+            assert.equal(detail.textContent, message);
+            assert.equal(detail.hidden, false);
+            assert.equal(detail.children.length, 0);
+            assert.doesNotMatch(card.textContent, /fake-private/);
+            if (name === 'timeout receipt') assert.match(card.textContent, /上次检查.*已登录.*cached version/);
+        });
+    }
+});
+
 test('#696 English status copy handles timeout and a genuine missing CLI', async () => {
     const observer = cliObserver({ language: 'en' });
     const page = await observer.setup();

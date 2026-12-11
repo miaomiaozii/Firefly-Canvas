@@ -33,6 +33,7 @@ from firefly_usage import collect_pi_turn_usage, usage_has_data
 
 from .agent_codex_usage import CodexUsageBaseline, CodexUsageObservation
 from .agent_event_retention import HISTORY_PRUNED, compact_event_lines, is_disposable_event_record
+from .owned_process_tree import kill_owned_process_tree
 
 logger = logging.getLogger(__name__)
 
@@ -2607,51 +2608,12 @@ class AgentHostManager:
         return expected is not None and matched
 
     async def _kill_process_tree(self, session: AgentSession, reason: str = "", *, process=None) -> None:
-        """#239: 必杀 sidecar 及其整棵任务进程树，并等待退出（killer 与被杀者都 await）。
-
-        Windows 用 ``taskkill /PID <pid> /T /F`` 杀整棵进程树（pi 是 .cmd 包装器，
-        下挂 node 及子孙进程，只杀最顶层 Popen 会泄漏整棵树；与 #230 进程树归属门
-        及 tools/quality_gate.py stop_process_tree 同一口径）；POSIX 优先 psutil
-        （如已安装）杀树，回退直杀顶层。
-        """
+        """#239: Reap the sidecar and its tree before releasing the session's process."""
         process = session.process if process is None else process
         if process is None or process.poll() is not None:
             return
-        # fake 测试进程可能没有真实 pid——此时回退直杀顶层（kill()）
         pid = getattr(process, "pid", None)
-        try:
-            if os.name == "nt" and pid is not None:
-                # killer 进程（taskkill）本身需要 await——不等待就无法保证树已死
-                await asyncio.to_thread(
-                    subprocess.run,
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=KILL_WAIT_SECONDS,
-                    check=False,
-                )
-            else:
-                try:
-                    import psutil  # type: ignore
-                    parent = psutil.Process(pid)
-                    for child in parent.children(recursive=True):
-                        try:
-                            child.kill()
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-                try:
-                    process.kill()
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.warning(f"Failed to kill process tree for agent {session.node_id} (pid={pid}): {e}")
-            try:
-                process.kill()
-            except Exception:
-                pass
-        # 等待顶层进程退出，落定 returncode（收尸，防僵尸）
+        await kill_owned_process_tree(process, is_running=lambda: process.poll() is None)
         try:
             await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=KILL_WAIT_SECONDS)
         except Exception:

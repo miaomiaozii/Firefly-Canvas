@@ -28,8 +28,8 @@ def run() -> None:
     if os.environ.get("FIREFLY_TEST_DISABLE_CLI_PROBES") == "1":
         async def unavailable_cli():
             return {"installed": False, "logged_in": False, "message": "隔离测试未启用 CLI 探测"}
-        main.codex_status = unavailable_cli
-        main.gemini_cli_status = unavailable_cli
+        main.codex_status_core = unavailable_cli
+        main.gemini_cli_status_core = unavailable_cli
     # Product startup also performs legacy asset migrations. They are unrelated
     # to this browser seam and must never run in an isolated project-entry test.
     main.app.router.on_startup.clear()

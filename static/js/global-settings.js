@@ -649,6 +649,7 @@
   function renderCliCheck(check, phase, result){
     const {card, title, pill, detail, last, retry, label} = check;
     const checked = phase === 'checked' ? describeCli(result, label) : null;
+    const message = typeof result?.message === 'string' ? result.message : '';
     const previous = result?.last_checked ? describeCli(result.last_checked, label) : null;
     card.dataset.probeStatus = phase;
     pill.textContent = checked?.text ?? tr(`globalSettings.${{
@@ -656,8 +657,8 @@
     }[phase]}`);
     if(checked?.tone) pill.dataset.tone = checked.tone;
     else delete pill.dataset.tone;
-    detail.textContent = checked?.detail ?? '';
-    detail.hidden = !checked;
+    detail.textContent = checked?.detail ?? message;
+    detail.hidden = !detail.textContent;
     last.textContent = previous ? `${tr('globalSettings.cliLastChecked')} · ${previous.text} · ${previous.detail}` : '';
     last.hidden = !previous;
     check.needsAttention = checked?.tone === 'warning';
@@ -679,8 +680,8 @@
     try {
       result = await requestJson(check.url, {mode:'same-origin', credentials:'same-origin', referrerPolicy:'same-origin', cache:'no-store'});
       if(!['checked', 'timeout', 'error'].includes(result?.probe_status)) result = {probe_status:'error'};
-    } catch {
-      result = {probe_status:'error'};
+    } catch(error) {
+      result = {probe_status:'error', message:error?.message};
     }
     if(check.request !== request) return;
     check.request = null;
