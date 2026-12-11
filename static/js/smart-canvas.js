@@ -6219,7 +6219,9 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     settleSmartCanvasPendingView();
     // #568: replayed flags own star UI; the asset index is not part of the receipt.
     if(isProjectCanvasData(serverCanvas)) syncProjectMarkedMediaView();
+    const restoreTextFocus = captureSmartCanvasNodeTextFocus();
     render();
+    restoreTextFocus?.();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
     if(recoveredLoopOutputs || createdRemoteTaskCards || (recovery && state.journal.hasPending())) scheduleSave();
     // #192: no-op 合并不替换 rail 的 DOM；回退快照虽更旧，仍可能撤掉历史行。
@@ -10689,7 +10691,7 @@ function conversationNodeBodyHtml(node){
             const statusLabel = status === 'pending' ? tr('smart.processing') : status === 'failed' ? tr('smart.failed') : '';
             return `<article class="conversation-node-message" data-role="${role}" data-status="${escapeHtml(status)}" data-message-id="${escapeHtml(messageId)}">
                 <div class="conversation-node-message-role">${role === 'assistant' ? tr('smart.assistant') : tr('smart.you')}</div>
-                <div class="conversation-node-message-text" data-message-id="${escapeHtml(messageId)}" tabindex="0" aria-haspopup="menu" aria-label="${escapeHtml(tr('smart.conversationMessageAria'))}">${escapeHtml(message.text || message.content || '')}</div>
+                <div class="conversation-node-message-text" data-message-id="${escapeHtml(messageId)}" tabindex="0" aria-haspopup="menu" aria-label="${escapeHtml(tr('smart.conversationMessageAria'))}"${message.id ? ` data-stable-message-id="${escapeHtml(messageId)}"` : ''}>${escapeHtml(message.text || message.content || '')}</div>
                 ${statusLabel ? `<div class="conversation-node-message-status" data-status="${escapeHtml(status)}" role="status">${escapeHtml(statusLabel)}</div>` : ''}
             </article>`;
         }).join('')
@@ -12074,6 +12076,56 @@ function latestGenerationByNode(history){
     }
     return latest;
 }
+function captureSmartCanvasNodeTextFocus(){
+    const active = document.activeElement;
+    if(!active || !world.contains(active)) return null;
+    const owner = active.closest?.('.image-node');
+    if(!owner?.dataset.id) return null;
+    const message = active.matches('.conversation-node-message-text');
+    const stableMessageId = active.dataset.stableMessageId;
+    const loopIndex = active.dataset.loopPromptIndex;
+    // Positional fallback message IDs cannot prove that an old selection belongs to a new message.
+    const selector = message ? stableMessageId && `.conversation-node-message-text[data-stable-message-id="${CSS.escape(stableMessageId)}"]`
+        : loopIndex !== undefined ? `.loop-smart-text[data-loop-prompt-index="${CSS.escape(loopIndex)}"]`
+        : ['.prompt-node-text', '.prompt-llm-instruction', '.prompt-llm-system', '.prompt-node-separator',
+            '[data-local-edit-role="prompt"]'].find(field => active.matches(field));
+    if(!selector) return null;
+    const fieldSelection = typeof active.selectionStart === 'number';
+    const contents = el => fieldSelection ? el.value : message ? el.textContent : el.innerHTML;
+    const originalText = contents(active);
+    const scroll = [active.scrollLeft, active.scrollTop];
+    const fieldRange = [active.selectionStart, active.selectionEnd, active.selectionDirection];
+    const selection = !fieldSelection && window.getSelection?.();
+    const selectionPath = target => {
+        const path = [];
+        if(!target || !active.contains(target)) return null;
+        for(let part = target; part !== active; part = part.parentNode){
+            path.unshift(Array.prototype.indexOf.call(part.parentNode.childNodes, part));
+        }
+        return path;
+    };
+    const anchor = selectionPath(selection?.anchorNode), focus = selectionPath(selection?.focusNode);
+    const anchorOffset = selection?.anchorOffset, focusOffset = selection?.focusOffset;
+    return () => {
+        // The render may retain an editor or deliberately move focus elsewhere.
+        if(active.isConnected || document.activeElement !== document.body) return;
+        const current = world.querySelector(`.image-node[data-id="${CSS.escape(owner.dataset.id)}"]`);
+        if(!current || current.dataset.nodeCreatedAt !== owner.dataset.nodeCreatedAt) return;
+        const replacement = current.querySelector(selector);
+        if(!replacement || replacement.closest?.('[hidden]') || replacement.disabled
+            || active.readOnly !== replacement.readOnly || contents(replacement) !== originalText) return;
+        replacement.focus({preventScroll:true});
+        if(fieldSelection) replacement.setSelectionRange(...fieldRange);
+        else if(anchor && focus){
+            const at = path => path.reduce((el, index) => el?.childNodes[index], replacement);
+            const a = at(anchor), f = at(focus);
+            const fits = (node, offset) => node && offset <= (node.nodeType === 3 ? node.nodeValue.length : node.childNodes.length);
+            if(fits(a, anchorOffset) && fits(f, focusOffset)) selection.setBaseAndExtent(a, anchorOffset, f, focusOffset);
+        }
+        replacement.scrollLeft = scroll[0];
+        replacement.scrollTop = scroll[1];
+    };
+}
 function render(){
     window.dispatchEvent(new CustomEvent('studio-canvas-selection-sync', {detail:{locate:focusRevealNode}}));
     window.canvasResultRetrieval?.sync();
@@ -12208,7 +12260,10 @@ function render(){
     const renderedNodeEls = new Map();
     nodeHtmlEntries.forEach(entry => {
         const fresh = tpl.content.querySelector(`.image-node[data-id="${CSS.escape(entry.node.id)}"]`);
-        if(fresh) renderedNodeEls.set(entry.node.id, fresh);
+        if(fresh){
+            fresh.dataset.nodeCreatedAt = String(entry.node.created_at ?? '');
+            renderedNodeEls.set(entry.node.id, fresh);
+        }
     });
     const keepEls = new Set();
     reusableNodes.forEach(el => keepEls.add(el));

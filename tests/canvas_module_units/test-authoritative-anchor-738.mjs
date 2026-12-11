@@ -25,9 +25,10 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const response = (status, data) => ({ok:status < 300, status, json:async () => structuredClone(data)});
 const nodeIn = (canvas, id) => canvas.nodes.find(node => node.id === id);
 const outputIds = node => node?.images && Array.from(node.images, output => output.output_id);
+const pendingIds = node => Array.from(node?.pendingTasks || [], task => task.taskId);
 const position = node => [node?.x, node?.y];
 
-function fixture(mode) {
+function fixture(mode, pending = []) {
     const historyRetry = mode === 'history';
     const registeredTask = historyRetry ? 'project_img_retry_738' : 'project_img_original_738';
     const key = historyRetry ? `retry:${failedTask}` : submissionKey;
@@ -48,6 +49,8 @@ function fixture(mode) {
         nodes:[
             {id:'N', type:'smart-image', title:'Peer output', x:originalPosition[0], y:originalPosition[1], images:[olderOutput]},
             {id:'R', type:'smart-image', title:'Registration target', x:700, y:400, images:[],
+                ...(pending.length && {pendingTasks:pending.map(taskId=>({taskId, kind:'image', count:1,
+                    idempotencyKey:`key:${taskId}`, createdAt:now - 1000}))}),
                 ...(!historyRetry && {generationSubmissions:[marker]})},
         ],
         history:historyRetry ? [failedLog] : [],
@@ -104,17 +107,20 @@ function fixture(mode) {
         assert.equal(heldReads.length, 1, 'the production notification started a GET which has not yet returned');
         return structuredClone(server);
     }
-    function settleR(){
+    function settleR(taskId = registeredTask, {deliver = true} = {}) {
         const r = nodeIn(server, 'R');
-        const output = {asset_id:'asset-r-738', output_id:'terminal-r-738', kind:'image', name:'r.png'};
-        r.images = [output];
-        const record = {id:'terminal-r', type:'online-image', kind:'image', status:'succeeded',
-            task_id:registeredTask, result_node_id:'R', created_at:now + 2, outputs:[output]};
+        const output = {asset_id:`asset-${taskId}`, output_id:`terminal-${taskId}`, kind:'image', name:'r.png'};
+        r.images.push(output);
+        if (r.pendingTasks) r.pendingTasks = r.pendingTasks.filter(task=>task.taskId !== taskId);
+        const record = {id:`terminal-${taskId}`, type:'online-image', kind:'image', status:'succeeded',
+            task_id:taskId, result_node_id:'R', created_at:now + 2, outputs:[output]};
         server.history.push(record);
         nextRevision();
-        ctx.absorbProjectGenerationResult({history_recorded:true, history_record:record, result_node_id:r.id,
-            project_revision:server.revision, registered_revision:server.revision - 1, final_node:r}, registeredTask);
-        return {record, output};
+        const result = {history_recorded:true, history_record:record, result_node_id:r.id,
+            project_revision:server.revision, registered_revision:server.revision - 1, final_node:structuredClone(r)};
+        const deliverReceipt = () => ctx.absorbProjectGenerationResult(result, taskId);
+        if (deliver) deliverReceipt();
+        return {output, deliverReceipt};
     }
     function fireTimer(delay) {
         const timer = harness.timers.findLast(item => item.ms === delay && !item.cancelled && !item.fired);
@@ -129,7 +135,7 @@ function fixture(mode) {
     }
     function releaseReads() {
         readsReleased = true;
-        for (const release of heldReads.splice(0)) release(fullRead());
+        for (const release of heldReads.splice(0)) release();
     }
     ctx.fetch = async (url, options = {}) => {
         const method = options.method || 'GET';
@@ -140,7 +146,7 @@ function fixture(mode) {
                 return new Promise(resolve => heldReads.push(() => resolve(beforeRestart)));
             }
             if (!deliveredRevisions.length || readsReleased) return fullRead();
-            return new Promise(resolve => heldReads.push(resolve));
+            return new Promise(resolve => heldReads.push(() => resolve(fullRead())));
         }
         if (method === 'POST' && url === `${submitUrl}/${failedTask}/retry` && historyRetry) {
             posts.push({url, body:options.body});
@@ -200,7 +206,7 @@ function fixture(mode) {
             return response(404, {});
         }
         if (method === 'GET' && url.startsWith(`${submitUrl}/by-idempotency?`)) return response(404, {});
-        if (method === 'GET' && [failedTask, paidTask, registeredTask].some(id => url === `${submitUrl}/${id}?recover=0` || url === `${submitUrl}/${id}?recover=1` || url === `${submitUrl}/${id}`)) {
+        if (method === 'GET' && [failedTask, paidTask, registeredTask, ...pending].some(id => url === `${submitUrl}/${id}?recover=0` || url === `${submitUrl}/${id}?recover=1` || url === `${submitUrl}/${id}`)) {
             // Settlement is deliberately held out of the admission/save race.
             return new Promise(() => {});
         }
@@ -288,8 +294,10 @@ function fixture(mode) {
         live(id).title = title;
         ctx.markContentDirty();
     }
+    const taskStatuses = ids => fromContext(evaluate(ctx, 'canvas.history'))
+        .filter(row=>ids.includes(row.task_id ?? row.request?.task_id)).map(row=>[row.task_id ?? row.request.task_id, row.status]).sort();
     return {ctx, load, archiveFromPeer, clickHistoryRetry, fireTimer, assertSaved, live, posts, confirmations,
-        authority, settleR, releaseReads, drag, rename, patches, deliveredRevisions, list, harness,
+        authority, settleR, releaseReads, drag, rename, patches, deliveredRevisions, list, harness, taskStatuses,
         skipDiskWrites:() => { writesReachDisk = false; },
         deferNextRead:() => { deferRead = true; },
         restartFrom:(snapshot=diskSnapshot) => { server = structuredClone(snapshot); writesReachDisk = true; },
@@ -326,24 +334,79 @@ test('#738 same-key replay receipt cannot authorize a stale N position PATCH', a
     assert.equal(f.confirmations.length, 0);
 });
 
-test('#738 an intervening complete GET advances only its own anchor without erasing a newer terminal receipt', async () => {
-    const f = fixture('history');
+test('#738 a contiguous terminal receipt updates the view before the complete GET advances CAS', async () => {
+    const task = 'project_img_contiguous_738';
+    const f = fixture('history', [task]);
     await f.load();
-    const earlier = f.archiveFromPeer();
-    const {record, output} = f.settleR();
-    assert.equal(f.authority().server.revision, oldRevision);
-    assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
-    assert.equal(f.ctx.applyMergedServerCanvas(earlier), true);
-    const anchor = f.authority();
-    assert.equal(anchor.server.revision, earlier.revision);
-    assert.deepEqual(outputIds(JSON.parse(anchor.baseline.nodes.R)), []);
-    assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
-    assert.ok(evaluate(f.ctx, `canvas.history.some(row => row.id === '${record.id}')`));
+    assert.deepEqual(f.taskStatuses([task]), [[task, 'pending']]);
+    f.harness.element('smartHistoryModal').classList.add('open');
+    f.ctx.renderSmartHistoryWindow(true);
+    const cancel = `[data-history-cancel-task="${task}"]`;
+    assert.ok(f.list.querySelector(cancel));
+    const initialAuthority = f.authority();
+    const {output} = f.settleR(task);
+    f.harness.flushRafs();
+    assert.equal(f.list.querySelector(cancel), null);
+    assert.ok(f.list.querySelector(`[data-output-id="${output.output_id}"]`));
+    const expected = [output.output_id];
+    assert.deepEqual(outputIds(f.live('R')), expected);
+    assert.deepEqual(pendingIds(f.live('R')), []);
+    assert.deepEqual(f.taskStatuses([task]), [[task, 'succeeded']]);
+    assert.deepEqual(f.authority(), initialAuthority, 'even the N+1 receipt is only a projection');
+
+    f.fireTimer(200);
+    await tick();
+    assert.deepEqual(f.authority(), initialAuthority, 'starting the GET must not advance CAS');
     f.releaseReads();
     await tick();
-    assert.equal(f.authority().server.revision, receiptRevision);
-    assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
-    assert.equal(evaluate(f.ctx, `canvas.history.filter(row => row.id === '${record.id}').length`), 1);
+    const anchor = f.authority();
+    assert.deepEqual(f.deliveredRevisions, [oldRevision, oldRevision + 1]);
+    assert.equal(anchor.server.revision, oldRevision + 1);
+    assert.deepEqual(outputIds(nodeIn(anchor.server, 'R')), expected);
+    assert.deepEqual(outputIds(JSON.parse(anchor.baseline.nodes.R)), expected);
+    assert.deepEqual(f.taskStatuses([task]), [[task, 'succeeded']]);
+});
+
+test('#738 independent terminal receipts survive an earlier complete GET while their sibling stays pending', async () => {
+    const tasks = ['project_img_parallel_a_738', 'project_img_parallel_b_738', 'project_img_parallel_c_738'];
+    const [a, b, c] = tasks;
+    const f = fixture('history', tasks);
+    await f.load();
+    assert.deepEqual(f.taskStatuses(tasks), tasks.map(id=>[id, 'pending']));
+    f.deferNextRead();
+    const earlier = f.archiveFromPeer();
+    const first = f.settleR(a, {deliver:false});
+    const second = f.settleR(b);
+    first.deliverReceipt();
+    const outputs = [first.output.output_id, second.output.output_id];
+    const expectProjection = () => {
+        assert.deepEqual(outputIds(f.live('R')), outputs);
+        assert.deepEqual(pendingIds(f.live('R')), [c]);
+        assert.deepEqual(f.taskStatuses(tasks), [[a, 'succeeded'], [b, 'succeeded'], [c, 'pending']]);
+    };
+    assert.equal(f.authority().server.revision, oldRevision);
+    expectProjection();
+
+    f.releaseReads();
+    await tick();
+    const anchor = f.authority();
+    assert.equal(anchor.server.revision, earlier.revision);
+    assert.deepEqual(pendingIds(nodeIn(anchor.server, 'R')), tasks);
+    assert.deepEqual(outputIds(JSON.parse(anchor.baseline.nodes.R)), []);
+    expectProjection();
+
+    f.fireTimer(200);
+    await tick();
+    assert.equal(f.authority().server.revision, earlier.revision + 2);
+    expectProjection();
+    const sibling = f.settleR(c);
+    assert.deepEqual(pendingIds(f.live('R')), []);
+    assert.deepEqual(f.taskStatuses(tasks), tasks.map(id=>[id, 'succeeded']));
+    assert.deepEqual(outputIds(f.live('R')), [...outputs, sibling.output.output_id]);
+    f.fireTimer(200);
+    await tick();
+    assert.deepEqual(f.deliveredRevisions, [oldRevision, earlier.revision, earlier.revision + 2, earlier.revision + 3]);
+    assert.deepEqual(f.taskStatuses(tasks), tasks.map(id=>[id, 'succeeded']));
 });
 
 test('#738 after a restart below an unpersisted ACK, autosave resends both local edits', async () => {
@@ -452,6 +515,58 @@ test('#738 an own autosave does not replace the open History rail on the complet
     assert.equal(f.authority().server.revision, oldRevision + 1);
     f.harness.flushRafs();
     assert.equal(f.list.querySelector('.log-empty') === mounted, true, 'own save must not replace the open rail node');
+});
+
+test('#738 an authoritative redraw keeps the focused text only for the surviving control', async () => {
+    const f = fixture('autosave');
+    await f.load();
+    const {ctx, harness} = f;
+    const world = harness.element('world');
+    const doc = ctx.document;
+    let selection;
+    ctx.getSelection = () => selection;
+    const shell = (id = 'conversation-node') => ({dataset:{id, nodeCreatedAt:'1'}});
+    const makeControl = ({owner = shell(), messageId = 'm1', text = 'an answer', editor = false} = {}) => {
+        const child = {nodeType:3, nodeValue:text};
+        const control = {
+            dataset:editor ? {} : {stableMessageId:messageId}, childNodes:[child], textContent:text, value:text,
+            ...(editor && {selectionStart:1, selectionEnd:6, selectionDirection:'backward'}), isConnected:true,
+            matches:selector => editor ? selector === '.prompt-node-text' : selector === '.conversation-node-message-text'
+                || selector === `.conversation-node-message-text[data-stable-message-id="${messageId}"]`,
+            closest:selector => selector === '.image-node' ? owner : null,
+            contains:target => target === control || target === child,
+            focus:opts => { assert.equal(opts.preventScroll, true); doc.activeElement = control; },
+            setSelectionRange:(start, end, direction) => { control.restored = [start, end, direction]; },
+        };
+        child.parentNode = control;
+        return control;
+    };
+    const redraw = ({before = makeControl(), after = makeControl(), otherFocus = false} = {}) => {
+        const anchor = before.childNodes[0];
+        selection = {anchorNode:anchor, anchorOffset:6, focusNode:anchor, focusOffset:1,
+            setBaseAndExtent:(...next) => { selection.restored = next; }};
+        world.contains = el => el === before;
+        world.querySelector = () => ({dataset:{nodeCreatedAt:'1'}, querySelector:selector => after?.matches(selector) ? after : null});
+        const other = harness.element('smartTitleInput');
+        doc.activeElement = otherFocus ? other : before;
+        ctx.render = () => { before.isConnected = false; if (!otherFocus) doc.activeElement = doc.body; };
+        const newer = f.authority().server;
+        newer.revision++;
+        assert.equal(ctx.applyMergedServerCanvas(newer), true);
+        return {active:doc.activeElement, other};
+    };
+    const sameMessage = makeControl();
+    assert.equal(redraw({after:sameMessage}).active, sameMessage, 'keyboard focus follows identical message identity');
+    assert.deepEqual(selection.restored, [sameMessage.childNodes[0], 6, sameMessage.childNodes[0], 1]);
+    assert.equal(redraw({after:makeControl({text:'replacement'})}).active, doc.body);
+    assert.equal(redraw({after:makeControl({messageId:'m2'})}).active, doc.body);
+    assert.equal(redraw({after:null}).active, doc.body);
+    const {active, other} = redraw({otherFocus:true});
+    assert.equal(active, other);
+    const editor = makeControl({editor:true});
+    assert.equal(redraw({before:makeControl({editor:true}), after:editor}).active, editor);
+    assert.deepEqual(editor.restored, [1, 6, 'backward']);
+    assert.equal(redraw({before:makeControl({editor:true}), after:makeControl({editor:true, text:'remote edit'})}).active, doc.body);
 });
 
 test('#738 a stale GET started before the ACK cannot trigger recovery', async () => {

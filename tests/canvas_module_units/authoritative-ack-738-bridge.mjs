@@ -1,121 +1,10 @@
 // #738: the metadata-only canvas PATCH ACK cannot attest Store-generated output identities.
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
-import {mkdtempSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {createInterface} from 'node:readline';
-import {fileURLToPath} from 'node:url';
-import test from 'node:test';
 import {evaluate, fromContext, loadModules} from './harness.mjs';
 import {editor} from './smart-human-handlers-harness-392.mjs';
 
-const repo = fileURLToPath(new URL('../../', import.meta.url));
-const bridge = String.raw`
-import io
-import json
-from pathlib import Path
-import sys
-
-from PIL import Image
-from firefly_projects import ProjectStore, RevisionConflict
-
-root = Path(sys.argv[1]) / 'projects'
-store = ProjectStore(root, snapshot_delay=0)
-
-def dispatch(action, pid, body):
-    def read():
-        return store.open_project(pid)['canvas']
-
-    if action == 'seed':
-        pid = store.create_project('ACK identity fixture')['id']
-        assets = []
-        for index, color in enumerate(('red', 'blue')):
-            png = io.BytesIO()
-            Image.new('RGB', (8, 8), color).save(png, format='PNG')
-            media = store.import_media(pid, png.getvalue(), f'fixture-{index}.png', 'image/png', {'type': 'upload'})
-            assets.append(media['asset_id'])
-        store.apply_mutations(pid, [{'op': 'upsert_node', 'node': {
-            'id': 'result', 'type': 'smart-image', 'images': [], 'pending': 1,
-        }}], base_revision=read()['revision'])
-        store.flush(pid)
-        return {'canvas': read(), 'assets': assets}
-    if action == 'patch':
-        try:
-            receipt = store.apply_mutations(pid, body['mutations'], base_revision=body['base_revision'],
-                                            force_empty=bool(body['force_empty']))
-        except RevisionConflict as exc:
-            return {'status': 409, 'body': {'detail': {'message': str(exc), 'canvas': exc.canvas}}}
-        store.flush(pid)
-        # Observe the write before open_project/save_status can independently normalize it.
-        written = json.loads((root / pid / 'canvas.json').read_text(encoding='utf-8'))
-        status = store.save_status(pid)
-        receipt.update({key: status[key] for key in ('saved', 'saved_revision', 'save_state')})
-        return {'status': 200, 'body': receipt, 'written': written}
-    if action == 'remote-title':
-        store.apply_mutations(pid, [{'op': 'set_canvas_meta', 'title': body['title']}], base_revision=read()['revision'])
-        store.flush(pid)
-        return read()
-    if action == 'get':
-        if body.get('reopen'):
-            # Final-state checks must exercise the persisted canvas and history.
-            reader = ProjectStore(root, snapshot_delay=0)
-            return {'canvas': reader.open_project(pid)['canvas']}
-        return {'canvas': read()}
-    raise ValueError(action)
-
-for line in sys.stdin.buffer:
-    request = json.loads(line)
-    result = dispatch(request['action'], request['project_id'], request['body'])
-    print(json.dumps(result), flush=True)
-`;
-
-async function projectStore(t){
-    const temp = mkdtempSync(join(tmpdir(), 'firefly-ack-738-'));
-    const child = spawn('python', ['-B', '-c', bridge, temp], {cwd:repo});
-    const lines = createInterface({input:child.stdout, crlfDelay:Infinity});
-    let pending;
-    let failure;
-    let stderr = '';
-    function fail(error){
-        failure ??= error;
-        pending?.reject(failure);
-    }
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-    child.on('error', fail);
-    child.stdin.on('error', fail);
-    lines.on('error', fail);
-    lines.on('line', line => pending?.resolve(line));
-    const closed = new Promise(resolve => child.once('close', (code, signal) => {
-        fail(new Error(`ProjectStore bridge exited (${code ?? signal}): ${stderr}`));
-        resolve();
-    }));
-    t.after(async () => {
-        child.kill();
-        await closed;
-        rmSync(temp, {force:true, recursive:true});
-    });
-
-    async function call(action, payload={}, projectId=''){
-        if(failure) throw failure;
-        assert.equal(pending, undefined, 'ProjectStore bridge expects one outstanding operation');
-        let timer;
-        try {
-            const line = await new Promise((resolve, reject) => {
-                pending = {resolve, reject};
-                timer = setTimeout(() => {
-                    fail(new Error(`ProjectStore bridge timed out during ${action}: ${stderr}`));
-                    child.kill();
-                }, 15000);
-                child.stdin.write(`${JSON.stringify({action, project_id:projectId, body:payload})}\n`);
-            });
-            return JSON.parse(line);
-        } finally {
-            clearTimeout(timer);
-            pending = undefined;
-        }
-    }
-    const {canvas, assets} = await call('seed');
+function projectStore({canvas, assets}, call){
     const projectId = canvas.project_id;
     const requests = [];
     const unexpected = [];
@@ -180,8 +69,8 @@ async function runAckTimers({ctx, harness}){
     assert.fail('ACK-side timers did not settle');
 }
 
-test('#738: canonical output IDs from PATCH must survive a later canvas-only delete and real CAS retry', async t => {
-    const store = await projectStore(t);
+async function verifyAuthoritativeAck(initial, call){
+    const store = projectStore(initial, call);
     const e = openEditor(store);
     const {ctx, harness} = e;
     const urls = store.assets.map(ctx.projectMediaUrl);
@@ -231,9 +120,6 @@ test('#738: canonical output IDs from PATCH must survive a later canvas-only del
     assert.deepEqual(store.unexpected, []);
     assert.deepEqual(harness.toasts, [], 'distinct output occurrences are not a user conflict');
     const final = await store.readPersisted();
-    t.diagnostic(`PATCH status/base: ${patches.map(request => `${request.status}/${request.payload.base_revision}`).join(', ')}; `
-        + `ACK revision/disk: ${first.body.revision}/${first.body.saved_revision}; full GETs before delete: ${getsBeforeDelete}; `
-        + `node images after retry: ${resultImages(final).length}`);
     assert.equal(final.title, remote.title);
     assert.equal(final.history.length, 1, 'save does not duplicate the generation record');
     assert.deepEqual(idsOf(final.history[0].outputs), ids, 'canvas-only delete leaves the original history intact');
@@ -247,4 +133,36 @@ test('#738: canonical output IDs from PATCH must survive a later canvas-only del
     assert.equal(firstAnchor.revision, canonicalRead.body.canvas.revision);
     assert.deepEqual(idsOf(resultImages(firstAnchor)), ids, 'full GET, not the metadata ACK, advances the anchor');
     assert.deepEqual(idsOf(firstBaseline.images), ids, 'baseline and authoritative shadow agree');
-});
+    return `PATCH status/base: ${patches.map(request => `${request.status}/${request.payload.base_revision}`).join(', ')}; `
+        + `ACK revision/disk: ${first.body.revision}/${first.body.saved_revision}; full GETs before delete: ${getsBeforeDelete}; `
+        + `node images after retry: ${resultImages(final).length}`;
+}
+
+// Run via CanvasModuleUnitsTests::test_units_authoritative_ack_738, which owns the Store.
+const input = createInterface({input:process.stdin, crlfDelay:Infinity});
+const replies = input[Symbol.asyncIterator]();
+const send = message => process.stdout.write(`${JSON.stringify(message)}\n`);
+async function receive(action){
+    const reply = await replies.next();
+    assert.ok(!reply.done, `ProjectStore bridge closed during ${action}`);
+    return JSON.parse(reply.value);
+}
+
+let pending = false;
+async function call(action, payload={}, projectId=''){
+    assert.ok(!pending, 'ProjectStore bridge expects one outstanding operation');
+    pending = true;
+    try {
+        send({action, project_id:projectId, body:payload});
+        return await receive(action);
+    } finally {
+        pending = false;
+    }
+}
+
+try {
+    const diagnostic = await verifyAuthoritativeAck(await receive('seed'), call);
+    send({done:true, diagnostic});
+} finally {
+    input.close();
+}

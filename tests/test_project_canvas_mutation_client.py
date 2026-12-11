@@ -235,8 +235,8 @@ for (const lateEdit of [false, true]) {
       annotations:[], projectMediaLibrary:{items:[]}},
     canvasId:initial.id, sourceProjectId:initial.project_id, canvasUsesConnections:true,
     canvasLoadReady:true, smartClientId:'compat-conflict', contentDirty:false,
-    debouncedSaveTimer:null, canvasSyncInFlight:false, canvasProjectGone:false,
-    pendingRemoteUpdatedAt:0, pendingAgentMergeFingerprint:'', pendingAgentMergeUndo:false,
+    debouncedSaveTimer:null, canvasSyncTimer:null, canvasSyncInFlight:false, canvasProjectGone:false,
+    dragState:null, selectionState:null, pendingRemoteUpdatedAt:0, pendingAgentMergeFingerprint:'', pendingAgentMergeUndo:false,
     // Only function declarations are loaded above; module state they read must be seeded here.
     savedImageSubmissionScope:null, smartProjectImageFailureScopes:new Map(),
     conversationCanvasLastAcceptedRevision:0, smartGenerationNodeRevisions:new Map(),
@@ -266,10 +266,18 @@ for (const lateEdit of [false, true]) {
   clearEditTimer();
   const journal = ctx.smartCanvasPendingState().journal;
   let expectedEntries = fromContext(journal.entries());
-  const sent = [];
+  const sent = [], reads = [];
   let retry = false;
   ctx.fetch = async (url, options) => {
-    if (options?.method !== 'PATCH') throw new Error(`Unexpected request: ${url}`);
+    const method = options?.method || 'GET';
+    if (method === 'GET' && url === `/api/canvases/${initial.id}`) {
+      reads.push(url);
+      // Keep the authority GET in flight so it cannot mask a premature ACK-driven advance.
+      return new Promise(() => {});
+    }
+    if (method !== 'PATCH' || url !== `/api/project-library/${initial.id}/canvas`) {
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    }
     const request = JSON.parse(options.body);
     sent.push(request);
     if (retry) return {ok:true, status:200,
@@ -296,8 +304,6 @@ for (const lateEdit of [false, true]) {
     timerMatches:activeTimers.length === 1 && activeTimers[0].id === ctx.debouncedSaveTimer,
     sent:JSON.parse(JSON.stringify(sent))
   };
-  // Fire the actual scheduled callback: it must persist every retained intent
-  // and only then acknowledge the journal and clear the dirty state.
   retry = true;
   if (activeTimers.length === 1) {
     activeTimers[0].fired = true;
@@ -306,9 +312,18 @@ for (const lateEdit of [false, true]) {
       await new Promise(resolve => setImmediate(resolve));
     }
   }
-  results.push({lateEdit, afterFailure, sent, pendingAfterRetry:journal.hasPending(),
+  const readTimer = harness.timers.find(timer => timer.id === ctx.canvasSyncTimer && !timer.cancelled && !timer.fired);
+  if (readTimer) {
+    readTimer.fired = true;
+    readTimer.fn(...readTimer.args);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  results.push({lateEdit, afterFailure, sent, reads, pendingAfterRetry:journal.hasPending(),
     dirtyAfterRetry:ctx.contentDirty, savingAfterRetry:ctx.canvasSyncInFlight,
-    entriesAfterRetry:fromContext(journal.entries())});
+    entriesAfterRetry:fromContext(journal.entries()),
+    anchorAfterAck:ctx.smartCanvasPendingState().server.revision,
+    revisionAfterAck:evaluate(ctx, 'canvas.revision'),
+    baselineAfterAck:JSON.parse(ctx.persistedCoreSnapshot.nodes.prompt)});
 }
 console.log(JSON.stringify(results));
 })().catch(error => {console.error(error); process.exit(1);});
@@ -350,6 +365,10 @@ console.log(JSON.stringify(results));
                 self.assertEqual(case["entriesAfterRetry"], [])
                 self.assertFalse(case["dirtyAfterRetry"])
                 self.assertFalse(case["savingAfterRetry"])
+                self.assertEqual(case["reads"], ["/api/canvases/compat-conflict"])
+                self.assertEqual(case["anchorAfterAck"], 7)
+                self.assertEqual(case["revisionAfterAck"], 7)
+                self.assertEqual(case["baselineAfterAck"], failed["baselineNode"])
 
     def test_durable_snapshot_ignores_runtime_node_status_but_keeps_content_edits(self):
         script = f"""

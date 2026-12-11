@@ -43,11 +43,7 @@ def _node_executable() -> str:
 
 
 def _node_test_files() -> list[Path]:
-    """动态发现：tests/canvas_module_units/test-*.mjs 每个文件 = 一个 Python 测试。
-
-    新增模块测试只加 .mjs 文件，不用改本 runner（新文件立刻进入
-    `python -m unittest tests.test_canvas_module_units` 的覆盖面）。
-    """
+    """动态发现可独立运行的 Node 测试，每个文件对应一个 Python 测试。"""
     return sorted(UNIT_DIR.glob("test-*.mjs"))
 
 
@@ -97,6 +93,12 @@ class CanvasModuleUnitsTests(unittest.TestCase):
         # 与 test_canvas_frontend_sources 同口径：node 不可用时必须显式红，不能假绿。
         node = _node_executable()
         self.assertTrue(Path(node).is_file(), f"node 不可用（{node}）：JS 单测必须真跑")
+
+    def test_units_authoritative_ack_738(self):
+        from tests.authoritative_ack_738_fixture import run_authoritative_ack_738
+
+        bridge = UNIT_DIR / 'authoritative-ack-738-bridge.mjs'
+        print(run_authoritative_ack_738([_node_executable(), _node_module_argument(bridge)], cwd=ROOT))
 
 
 def _node_module_argument(path: Path) -> str:

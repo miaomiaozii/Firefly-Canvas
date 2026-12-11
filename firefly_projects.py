@@ -3702,25 +3702,43 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         return boundary
 
     @staticmethod
-    def _image_replacement_boundary(tasks: List[Dict[str, Any]]) -> List[str] | None:
-        return next((value for task in tasks if isinstance(task, dict)
-                     and isinstance(value := task.get("imageReplacementBoundary"), list)), None)
+    def _image_replacement_carrier(tasks: List[Dict[str, Any]]) -> Dict[str, Any] | None:
+        return next((task for task in tasks if isinstance(task, dict)
+                     and isinstance(task.get("imageReplacementBoundary"), list)), None)
+
+    @staticmethod
+    def _inherit_image_replacement(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+        for key in ("imageReplacementBoundary", "imageReplacementRecoveryTasks"):
+            if key in source:
+                target[key] = source[key]
+
+    @staticmethod
+    def _image_replacement_recovery_tasks(history: List[Dict[str, Any]], node_id: str) -> Dict[str, str]:
+        # #543: only a bound Browser receipt already terminal at admission is part of the old batch.
+        return {record["id"]: record["task_id"] for record in history
+                if isinstance(record, dict) and isinstance(record.get("id"), str) and record["id"]
+                and record.get("type") == "online-image" and record.get("result_node_id") == node_id
+                and isinstance(record.get("task_id"), str) and record["task_id"].startswith("project_img_")
+                and str(record.get("status") or "") in {"failed", "timeout", "cancelled", "partial_failed"}
+                and isinstance(record.get("image_poll"), dict)}
 
     def _remaining_media_tasks(self, tasks: List[Dict[str, Any]], task_id: str) -> List[Dict[str, Any]]:
         remaining = [task for task in tasks if str(task.get("taskId") or "") != task_id]
-        boundary = self._image_replacement_boundary(tasks)
-        if remaining and boundary is not None and self._image_replacement_boundary(remaining) is None:
+        source = self._image_replacement_carrier(tasks)
+        if remaining and source is not None and self._image_replacement_carrier(remaining) is None:
             # Video/local-edit cleanup must not detach the proof from an active image peer.
             carrier = next((task for task in remaining if task.get("kind") in (None, "image")), remaining[0])
-            carrier["imageReplacementBoundary"] = boundary
+            self._inherit_image_replacement(carrier, source)
         return remaining
 
-    def _replace_image_batch_priors(self, node: Dict[str, Any], boundary: List[str]) -> None:
+    def _replace_image_batch_priors(self, node: Dict[str, Any], carrier: Dict[str, Any]) -> None:
+        boundary = carrier["imageReplacementBoundary"]
         if boundary:
             prior_ids = set(boundary)
             node["images"] = [item for item in node.get("images") or [] if not isinstance(item, dict)
                               or self._valid_output_id(item.get("output_id")) not in prior_ids]
             boundary.clear()
+        carrier.pop("imageReplacementRecoveryTasks", None)
 
     def begin_media_generation(
         self,
@@ -3750,21 +3768,29 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             existing_tasks = list(node.get("pendingTasks") or [])
             retry = str(task.get("idempotencyKey") or "").startswith("retry:")
             task.pop("imageReplacementBoundary", None)
+            task.pop("imageReplacementRecoveryTasks", None)
             task["kind"] = media_kind
-            boundary = self._image_replacement_boundary(existing_tasks)
+            source = self._image_replacement_carrier(existing_tasks)
             tasks = self._remaining_media_tasks(existing_tasks, task_id)
+            carrier = self._image_replacement_carrier(tasks)
+            if carrier is None:
+                carrier = task
+                if source is not None:
+                    self._inherit_image_replacement(carrier, source)
             if media_kind == "image":
                 node.pop("_generationBatchApplied", None)
-                if boundary is None:
+                if "imageReplacementBoundary" not in carrier:
                     # A live legacy group cannot prove which images predate its admission.
-                    boundary = [] if existing_tasks else self._capture_image_replacement_boundary(node)
+                    carrier["imageReplacementBoundary"] = [] if existing_tasks else self._capture_image_replacement_boundary(node)
+                    if not existing_tasks and not retry and task_id.startswith("project_img_"):
+                        if recoveries := self._image_replacement_recovery_tasks(opened.get("history") or [], node_id):
+                            carrier["imageReplacementRecoveryTasks"] = recoveries
                 if retry and node.get("images"):
                     # #441: an explicit retry only fills missing outputs.
-                    boundary.clear()
+                    carrier["imageReplacementBoundary"].clear()
+                    carrier.pop("imageReplacementRecoveryTasks", None)
             elif not existing_tasks:
                 node["_generationBatchApplied"] = False
-            if boundary is not None and self._image_replacement_boundary(tasks) is None:
-                task["imageReplacementBoundary"] = boundary
             tasks.append(task)
             node["pendingTasks"] = tasks
             if media_kind == "image" and (key := str(task.get("idempotencyKey") or "").strip()):
@@ -4846,13 +4872,18 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                           and str(task.get("taskId") or "") == completed_task_id), None)
             if require_pending and owner is None:
                 raise InvalidMutation("生成任务已结束，无法写入结果")
-            boundary = self._image_replacement_boundary(pending_tasks)
-            image_group = boundary is not None or any(
+            carrier = self._image_replacement_carrier(pending_tasks)
+            image_group = carrier is not None or any(
                 task.get("kind") != "video" for task in pending_tasks if isinstance(task, dict)
             )
-            if (boundary is not None and owner is not None and not partial and not append_recovered and clean_media
+            if (carrier is not None and owner is not None and not partial and not append_recovered and clean_media
                     and not _image_retry_preserves_recovered_outputs(node, opened.get("history") or [], completed_task_id)):
-                self._replace_image_batch_priors(node, boundary)
+                self._replace_image_batch_priors(node, carrier)
+            recovery_tasks = (carrier or {}).get("imageReplacementRecoveryTasks")
+            recovered_prior = (append_recovered and media_kind == "image" and isinstance(recovery_tasks, dict)
+                               and completed_task_id and recovery_tasks.get(history_id) == completed_task_id
+                               and prior_record.get("task_id") == completed_task_id
+                               and prior_record.get("result_node_id") == node_id)
             browser_owner = owner if (media_kind == "image" and not append_recovered
                                       and completed_task_id.startswith("project_img_")) else None
             merge_ledger = set(self._generation_written_assets.get(history_id, ())) if history_id and browser_owner is None else None
@@ -4887,6 +4918,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         if merge_ledger is not None and key[1] and key in merge_ledger:
                             continue
                         merged_media.append(copy.deepcopy(item))
+                        if recovered_prior and output_id:
+                            # The original remains in history; only this newly attached occurrence can be replaced.
+                            carrier["imageReplacementBoundary"].append(output_id)
                         remember_output(item)
                     node["images"] = merged_media
                 else:

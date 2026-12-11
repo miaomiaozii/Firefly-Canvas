@@ -81,7 +81,7 @@
     function nextFrame(){
         return new Promise(resolve => requestAnimationFrame(() => resolve()));
     }
-    async function selectPromptFragment(element){
+    function setPromptFragmentSelection(element){
         const textNode = element.firstChild;
         const offset = textNode?.textContent.indexOf(expected.selectedText) ?? -1;
         if(textNode?.nodeType !== Node.TEXT_NODE || !expected.selectedText || offset < 0){
@@ -93,8 +93,19 @@
         range.setEnd(textNode, offset + expected.selectedText.length);
         selection.removeAllRanges();
         selection.addRange(range);
+    }
+    async function selectPromptFragment(element){
+        setPromptFragmentSelection(element);
         await nextFrame();
-        return selection.toString();
+        return window.getSelection().toString();
+    }
+    function readMessageSelection(message){
+        const selection = window.getSelection();
+        return {
+            text:selection?.toString(),
+            inMessage:Boolean(message?.isConnected && selection?.rangeCount === 1 && !selection.isCollapsed
+                && message.contains(selection.anchorNode) && message.contains(selection.focusNode))
+        };
     }
     function visibleMessages(conversation){
         return [...conversation.querySelectorAll('.conversation-node-message')].map(message => [
@@ -224,7 +235,7 @@
         await assertDirectMedia(currentCanvas);
 
         await waitFor(() => document.querySelector('#projectSaveState')?.dataset.state === 'saved', 5000);
-        const sourceMessageElement = () => document.querySelector('.conversation-node-message-text[data-message-id="message-assistant-1"]');
+        const sourceMessageElement = () => document.querySelector('.conversation-smart-node[data-id="conversation-1"] .conversation-node-message-text[data-message-id="message-assistant-1"]');
         let sourceMessage = sourceMessageElement();
         assertion('assistant message exposes a selectable source message', Boolean(sourceMessage), document.querySelectorAll('.conversation-node-message-text').length);
         if(!sourceMessage) return;
@@ -241,13 +252,38 @@
         await sleep(120);
         assertion('right click without a selection does not open extraction', !extractionMenu()?.classList.contains('open'), extractionMenu()?.className || 'closed');
         assertion('no-selection activation never creates a prompt', document.querySelectorAll('.prompt-smart-node').length === promptCountBeforeExtraction, document.querySelectorAll('.prompt-smart-node').length);
-        await selectPromptFragment(sourceMessage);
+        // Earlier saves may replace the card; start a fresh gesture on the live message.
+        sourceMessage = sourceMessageElement();
         sourceMessage.focus();
-        sourceMessage.dispatchEvent(new KeyboardEvent('keydown', {key:'F10', shiftKey:true, bubbles:true, cancelable:true}));
-        const keyboardMenuOpen = await waitFor(() => extractionMenu()?.classList.contains('open'), 1500);
+        setPromptFragmentSelection(sourceMessage);
+        const beforeSelection = readMessageSelection(sourceMessage);
+        const beforeFocus = document.activeElement === sourceMessage;
+        const beforeRefresh = visibleMessages(sourceMessage.closest('.conversation-smart-node'));
+        assertion('authority refresh starts with the assistant message focused and the exact fragment selected',
+            beforeFocus && beforeSelection.inMessage && beforeSelection.text === expected.selectedText,
+            {focused:beforeFocus, ...beforeSelection});
+
+        // Own the real GET/merge between selection and keydown instead of racing a scheduled post-ACK read.
+        const refreshed = await window.waitForCanvasRefresh(expected.projectId);
+        const refreshedMessage = sourceMessageElement();
+        const afterRefresh = refreshedMessage ? visibleMessages(refreshedMessage.closest('.conversation-smart-node')) : null;
+        assertion('owned authoritative canvas GET merges with unchanged conversation history',
+            refreshed === true && JSON.stringify(afterRefresh) === JSON.stringify(beforeRefresh), {refreshed, afterRefresh});
+        const keyboardTarget = document.activeElement;
+        assertion('authoritative merge retains focus on the same conversation and assistant message',
+            Boolean(refreshedMessage?.isConnected && keyboardTarget === refreshedMessage), {
+                nodeId:keyboardTarget?.closest('.conversation-smart-node')?.dataset.id,
+                messageId:keyboardTarget?.dataset.messageId, tag:keyboardTarget?.tagName,
+            });
+        const afterSelection = readMessageSelection(refreshedMessage);
+        assertion('authoritative merge retains the exact live selection inside the assistant message',
+            afterSelection.inMessage && afterSelection.text === expected.selectedText, afterSelection);
+        keyboardTarget.dispatchEvent(new KeyboardEvent('keydown', {key:'F10', shiftKey:true, bubbles:true, cancelable:true}));
+        const keyboardAction = () => extractionMenu()?.querySelector('[data-extract-prompt-action]');
+        const keyboardMenuOpen = await waitFor(() => extractionMenu()?.classList.contains('open') && keyboardAction() === document.activeElement, 1500);
         assertion('Shift+F10 opens prompt extraction without a pointer', keyboardMenuOpen, extractionMenu()?.className || 'closed');
-        extractionMenu()?.querySelector('[data-extract-prompt-action]')?.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
-        assertion('Escape closes the keyboard-opened extraction menu', !extractionMenu()?.classList.contains('open'), extractionMenu()?.className || 'closed');
+        keyboardAction()?.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
+        assertion('Escape closes the keyboard-opened extraction menu', keyboardMenuOpen && !extractionMenu()?.classList.contains('open'), extractionMenu()?.className || 'closed');
         sourceMessage = sourceMessageElement();
         const selected = await selectPromptFragment(sourceMessage);
         const menuOpen = await openExtractionMenu(sourceMessage);

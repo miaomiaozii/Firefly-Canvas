@@ -126,18 +126,18 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("if(failures.length){", self.source)
         self.assertNotIn("if(failures.length && !(node.images || []).length){", self.source)
 
-    def test_project_completion_applies_server_node_and_only_advances_contiguous_revision(self):
-        self.assertIn("result.project_node_applied = true", self.source)
-        self.assertIn("revision === registeredRevision + 1", self.source)
-        self.assertIn("Number(canvas.revision || 0) === registeredRevision", self.source)
-        self.assertIn("const smartGenerationNodeRevisions = new Map();", self.source)
-        self.assertIn("smartGenerationNodeRevisions.get(resultNodeId)", self.source)
-        self.assertIn("smartGenerationNodeRevisions.set(nodeId, Math.max(serverRevision", self.source)
-        self.assertIn("const nodeSnapshotCurrent = revision <= 0 || revision >= appliedNodeRevision;", self.source)
-        self.assertIn("if(resultNode && result.final_node && nodeSnapshotCurrent)", self.source)
-        self.assertIn("&& nodeSnapshotCurrent", self.source)
-        self.assertIn("result?.project_node_applied", self.source)
-        self.assertIn("if(smartHistoryModal?.classList.contains('open')) scheduleSmartHistoryWindowRender(true);", self.source)
+    def _assert_anchor_behavior(self, pattern):
+        result = subprocess.run(
+            ["node", "--test", "--test-reporter=tap", "--test-name-pattern", pattern,
+             "tests/canvas_module_units/test-authoritative-anchor-738.mjs"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"(?m)^# pass 1$")
+        self.assertRegex(result.stdout, r"(?m)^# fail 0$")
+
+    def test_project_completion_projects_contiguous_receipt_until_complete_get_advances_cas(self):
+        self._assert_anchor_behavior("a contiguous terminal receipt")
 
     def test_project_submission_distinguishes_saved_intent_from_same_page_save_retry(self):
         self.assertIn("function upsertSmartGenerationSubmission(node, submission)", self.source)
@@ -274,22 +274,7 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         )
 
     def test_project_merge_preserves_independent_pending_task_identities(self):
-        self.assertIn("function mergeSmartPendingTaskLists(local, remote, terminalTaskIds=new Set())", self.source)
-        self.assertIn("terminalTaskIds.has(taskId)", self.source)
-        self.assertIn("const pendingTasks = mergeSmartPendingTaskLists(local, remote, terminalTaskIds);", self.source)
-        self.assertIn("const receiptKey = smartGenerationReceiptKey(log);", self.source)
-        self.assertIn("if(receiptKey) terminal.add(receiptKey);", self.source)
-        self.assertIn("pendingKeys.has(key) || terminalTaskIds.has(`key:${JSON.stringify([nodeId, key])}`)", self.source)
-        self.assertIn("const submissions = mergeSmartSubmissionLists(local, remote, terminalTaskIds);", self.source)
-        self.assertIn("merged.pendingTasks = pendingTasks", self.source)
-        self.assertIn("node.pendingTasks = mergeSmartPendingTaskLists(smartPendingTasks(node), registeredTasks);", self.source)
-        self.assertIn("currentNode.pendingTasks = smartPendingTasks(currentNode).filter", self.source)
-        self.assertIn("function mergeSmartHistoryRecordLists(localLogs, remoteLogs)", self.source)
-        self.assertIn("isProjectCanvasData(serverCanvas) ? [] : (canvas.history || []), serverCanvas.history || []", self.source)
-        self.assertIn("createdRemoteTaskCards = ensureSmartPendingHistoryLogs", self.source)
-        self.assertIn("smartHistoryTaskId(log) === taskId", self.source)
-        self.assertIn("canvas.history = mergeSmartHistoryRecordLists(canvas.history, []);", self.source)
-        self.assertIn("const taskLog = (canvas?.history || []).find(log => smartHistoryTaskId(log) === normalizedTaskId);", self.source)
+        self._assert_anchor_behavior("independent terminal receipts survive an earlier complete GET")
 
     def test_loop_archives_old_output_before_task_registration(self):
         pattern = re.compile(

@@ -220,14 +220,10 @@ def test_durable_pending_must_carry_exact_browser_image_identity(harness, invali
     store, _, _, _ = harness
     project_id = make_project(store)
     pending = pending_record()
-    if invalid == "video":
-        pending["kind"] = "video"
-    elif invalid == "agent":
+    if invalid == "agent":
         pending["taskId"] = "agent_img_" + uuid.uuid4().hex
     elif invalid == "agent-metadata":
         pending.update(source_node_id="agent-source", op_id="agent-op")
-    elif invalid == "local-edit":
-        pending["kind"] = "local-edit"
     elif invalid == "payload-key":
         pending["requestPayload"]["idempotency_key"] = "other-key"
     elif invalid == "payload-node":
@@ -235,10 +231,17 @@ def test_durable_pending_must_carry_exact_browser_image_identity(harness, invali
     elif invalid == "missing-payload":
         del pending["requestPayload"]
     add_pending(store, project_id, pending)
-    if invalid == "node-type":
+    if invalid in {"node-type", "video", "local-edit"}:
         path = store.root / project_id / "canvas.json"
         canvas = json.loads(path.read_text(encoding="utf-8"))
-        canvas["nodes"][0]["type"] = "smart-prompt"
+        if invalid == "node-type":
+            canvas["nodes"][0]["type"] = "smart-prompt"
+        else:
+            # Admission stamps the real writer kind; this control needs a wrong kind on disk.
+            node = next(node for node in canvas["nodes"] if node["id"] == NODE)
+            task = next(task for task in node["pendingTasks"] if task["taskId"] == pending["taskId"])
+            assert task["kind"] == "image"
+            task["kind"] = invalid
         path.write_text(json.dumps(canvas), encoding="utf-8")
     assert lookup(harness, project_id).status_code == 404
 

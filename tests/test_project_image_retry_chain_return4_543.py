@@ -196,7 +196,12 @@ def test_543_return4_image_retry_ancestry(retry_chain_return4_543, existing, mod
         assert h.get_task(chain[0], 1)['status'] == 'succeeded'
         assert [image['output_id'] for image in history[chain[0]]['outputs']] == recovered_outputs
         asset, = history[chain[0]]['outputs']
-        assert h.client.get(h.endpoint + '/media/' + asset['asset_id']).status_code == 200
+        response = h.client.get(h.endpoint + '/media/' + asset['asset_id'])
+        assert response.status_code == 200
+        if mode == 'fresh-while-recovering':
+            assert asset['output_id'] not in final_outputs
+            with Image.open(io.BytesIO(response.content)) as original:
+                assert original.getpixel((0, 0)) == (original_poll, 0, 0)
 
     submit_call = ('POST', '/v1/images/generations')
     tail_call = ('GET', f'/v1/images/tasks/lineage-{tail_poll}')
