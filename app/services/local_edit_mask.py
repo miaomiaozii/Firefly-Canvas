@@ -26,7 +26,9 @@ _USER_MASK_MAX_EDGE = 16384
 _USER_MASK_MAX_PIXELS = 150_000_000
 _USER_MASK_FORMATS = ('PNG', 'JPEG', 'WEBP')
 _BINARY_LUT = [0] * 128 + [255] * 128
-# RESEARCH-1211 §D1.2/§G(7): warn above 10% of A>127 pixels; an empirical, uncalibrated hint, not a validity check.
+# RESEARCH-1211 §D1.2/§G(7): an empirical, uncalibrated hint, not a validity check.
+# Keep in sync with LOCAL_EDIT_MASK_SATURATION_THRESHOLD and LOCAL_EDIT_MASK_SATURATED_FRACTION in canvas-core.js.
+_SATURATION_THRESHOLD = 0.50
 _SATURATED_FRACTION = 0.10
 
 
@@ -131,8 +133,9 @@ def _saturated_count(color, opaque):
     r, g, b = color.split()[:3]
     low = ImageChops.darker(ImageChops.darker(r, g), b)
     high = ImageChops.lighter(ImageChops.lighter(r, g), b)
-    # HSV S > 0.5 iff max(R,G,B) > 2*min(R,G,B).
-    excess = ImageChops.subtract(high, ImageChops.add(low, low))
+    # S > threshold iff high > low / (1 - threshold); use Pillow's channel math per tile.
+    threshold = ImageChops.add(low, low, scale=2 * (1 - _SATURATION_THRESHOLD))
+    excess = ImageChops.subtract(high, threshold)
     histogram = excess.histogram(mask=opaque)
     return sum(histogram[1:]), sum(histogram)
 

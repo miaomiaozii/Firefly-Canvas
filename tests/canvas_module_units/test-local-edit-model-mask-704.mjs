@@ -159,10 +159,7 @@ test('#717 up to one mask image is resolved without taking the first of an unsel
     assert.equal(e.ctx.localEditSelectionPayload(node).mask_source.asset_id, 'a');
 });
 
-test('#717 choosing a non-first mask thumbnail saves the binding as one deliberate edit', () => {
-    const e = editor({mode:'mask', selection:[]});
-    evaluate(e.ctx, `canvasState.nodes.push({id:'stencil',type:'smart-image',images:[{asset_id:'a'},{asset_id:'b'}]});
-        canvas.connections.push({id:'mask-edge',from:'stencil',to:'target',kind:'input',role:'mask'})`);
+function clickSecondMaskThumbnail(e){
     evaluate(e.ctx, declarations('canvas-agent-tui.js'));
     const thumb = e.harness.makeElement();
     thumb.dataset.imageIndex = '1';
@@ -171,18 +168,53 @@ test('#717 choosing a non-first mask thumbnail saves the binding as one delibera
     e.ctx.world.querySelectorAll = selector => selector === '.image-node' ? [source] : [];
     Object.assign(e.ctx, {imageClickTimer:null, suppressImageClickUntil:0, suppressNodeClickUntil:0,
         smartCascadeRuns:new Map(), syncSelectionUi(){}, scheduleComposerUpdate(){}});
-    const node = e.node('target');
-    assert.equal(e.ctx.localEditSubmissionState(node), 'maskUnready');
     e.ctx.bindNodeEvents();
     const click = {type:'click', detail:1, target:{closest:() => null}, preventDefault(){}, stopPropagation(){}, stopImmediatePropagation(){}};
     thumb.dispatchEvent(click);
     e.harness.advanceTimers();
+}
+
+function storedMaskAsset(e, edgeId){
+    const edge = e.ctx.canvasForStorage().connections.find(item => item.id === edgeId);
+    assert.ok(edge, `expected existing mask edge ${edgeId}`);
+    return edge.asset_id;
+}
+
+test('#717 choosing a non-first mask thumbnail saves the binding as one deliberate edit', async () => {
+    const e = editor({mode:'mask', selection:[]});
+    evaluate(e.ctx, `canvasState.nodes.push({id:'stencil',type:'smart-image',images:[{asset_id:'a'},{asset_id:'b'}]});
+        canvas.connections.push({id:'mask-edge',from:'stencil',to:'target',kind:'input',role:'mask'})`);
+    const node = e.node('target');
+    const before = storedMaskAsset(e, 'mask-edge');
+    assert.equal(e.ctx.localEditSubmissionState(node), 'maskUnready');
+    clickSecondMaskThumbnail(e);
     evaluate(e.ctx, `canvasState.selectedImage={nodeId:'',index:-1}`);
-    const stored = e.ctx.canvasForStorage();
-    assert.equal(stored.connections.find(edge => edge.id === 'mask-edge').asset_id, 'b');
+    assert.equal(storedMaskAsset(e, 'mask-edge'), 'b');
     assert.equal(e.ctx.localEditSubmissionState(node), 'ready');
     assert.equal(node.userTouchedAt, 1234);
     assert.equal(e.ctx.contentDirty, true);
+    await e.ctx.performUndo();
+    assert.equal(storedMaskAsset(e, 'mask-edge'), before);
+    assert.equal(e.ctx.localEditSubmissionState(e.node('target')), 'maskUnready');
+});
+
+test('#717 one source choice pins all waiting mask targets in a single undo step', async () => {
+    const e = editor({mode:'mask', selection:[]});
+    evaluate(e.ctx, `canvasState.nodes.push({id:'stencil',type:'smart-image',images:[{asset_id:'a'},{asset_id:'b'}]});
+        const target = canvasState.nodes.find(node => node.id === 'target');
+        canvasState.nodes.push({...target,id:'second'}, {...target,id:'pinned'});
+        canvas.connections.push({id:'first-mask',from:'stencil',to:'target',kind:'input',role:'mask'},
+            {id:'second-mask',from:'stencil',to:'second',kind:'input',role:'mask'},
+            {id:'pinned-mask',from:'stencil',to:'pinned',kind:'input',role:'mask',asset_id:'a'})`);
+    const edgeIds = ['first-mask', 'second-mask', 'pinned-mask'];
+    const assets = () => edgeIds.map(id => storedMaskAsset(e, id));
+    const undoDepth = evaluate(e.ctx, 'undoStack.length');
+    assert.deepEqual(assets(), [undefined, undefined, 'a']);
+    clickSecondMaskThumbnail(e);
+    assert.deepEqual(assets(), ['b', 'b', 'a']);
+    assert.equal(evaluate(e.ctx, 'undoStack.length'), undoDepth + 1);
+    await e.ctx.performUndo();
+    assert.deepEqual(assets(), [undefined, undefined, 'a']);
 });
 
 for(const [error, approximate, disabled, message] of [
