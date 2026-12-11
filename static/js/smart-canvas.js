@@ -219,6 +219,7 @@ let portDragState = null;
 const DEBOUNCED_SAVE_MS = 3000;
 let debouncedSaveTimer = null;
 let contentDirty = false;
+let persistedCoreSnapshot = null;
 let persistedDurableSnapshot = null;
 // Empty-canvas guard (H39 incident): true only after loadCanvas has successfully
 // populated the canvas from the server. Until then an empty local node set is
@@ -6090,6 +6091,9 @@ let pendingAgentMergeUndo = false;
 let pendingAgentMergeFingerprint = '';
 function applyMergedServerCanvas(serverCanvas, options={}){
     if(!serverCanvas || !canvas || smartCanvasResponseIsStale(serverCanvas)) return false;
+    const state = smartCanvasPendingState();
+    // The accepted edit is no longer in the journal; an older read cannot replace it.
+    if(state.saveAcknowledgedRevision > Number(serverCanvas.revision || 0)) return false;
     if(canvas.versionRestoreRequiresReload || (serverCanvas.version_restore_revision && requireCanvasVersionReload(serverCanvas.version_restore_revision))) return false;
     if(options.historyAvailabilityAuthoritative !== false) updateProjectHistoryAvailability(serverCanvas);
     const previousTitle = canvas.title;
@@ -6122,8 +6126,15 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     }
     // Persisted history is authoritative; pending local edits are replayed below.
     // Unioning the old list resurrects records removed by a server mutation.
+    const projectedHistory = [];
+    for(const [id, receipt] of state.taskHistoryReceipts || []){
+        if(serverRevision >= receipt.revision) state.taskHistoryReceipts.delete(id);
+        else projectedHistory.push(hydrateProjectMediaReferences(receipt.record));
+    }
+    const projectedIds = new Set(projectedHistory.map(record => record.id));
     canvas.history = mergeSmartHistoryRecordLists(
-        isProjectCanvasData(serverCanvas) ? [] : (canvas.history || []), serverCanvas.history || []
+        isProjectCanvasData(serverCanvas) ? projectedHistory : (canvas.history || []),
+        (serverCanvas.history || []).filter(record => !projectedIds.has(record.id))
     );
     const terminalTaskIds = terminalSmartGenerationTaskIds(canvas.history || []);
     const locals = new Map(smartNodesWithoutDragPreview(canvasState.nodes).map(node => [String(node.id), node]));
@@ -6131,7 +6142,16 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     // the journal; a historical union must not resurrect deleted entities.
     const mergedNodes = remoteNodes.map(remote => {
         const local = locals.get(String(remote.id));
-        return local ? mergeSmartNode(local, remote, terminalTaskIds, {authoritativeMedia:true}) : remote;
+        if(!local) return remote;
+        const merged = mergeSmartNode(local, remote, terminalTaskIds, {authoritativeMedia:true});
+        if(serverRevision < Number(smartGenerationNodeRevisions.get(String(remote.id)) || 0)){
+            // This complete read can advance the anchor without rolling back a newer task projection.
+            for(const key of ['images', 'pendingTasks', 'pending', 'running', 'queued', 'outputKind', '_generationBatchApplied']){
+                if(Object.hasOwn(local, key)) merged[key] = smartCanvasDataClone(local[key]);
+                else delete merged[key];
+            }
+        }
+        return merged;
     });
     const nodeIds = new Set(mergedNodes.map(n => n.id));
     canvasState.nodes = mergedNodes;
@@ -6164,8 +6184,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     // 重建，会把用户正要点击的元素换掉（原生点击守卫会报 owner 被替换）。
     const remoteStateNewer = Number(serverCanvas.updated_at || 0) > Number(canvas.updated_at || 0);
     canvas.updated_at = Number(serverCanvas.updated_at || canvas.updated_at || 0);
-    const serverRev = Number(serverCanvas.revision || 0);
-    if(serverRev > 0) canvas.revision = Math.max(serverRev, Number(canvas.revision || 0));
+    advanceSmartCanvasShadow(serverCanvas);
     if(canvas.title !== previousTitle) setSmartTitleText(canvas.title);
     reapplySmartNodeDragPreview();
     settleSmartCanvasPendingView();
@@ -6177,7 +6196,6 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     // #192: 只有合并真正带来了更新的状态才强制历史 rail 重建；no-op 合并不替换 rail 的 DOM。
     if(remoteStateNewer && smartHistoryModal?.classList.contains('open')) scheduleSmartHistoryWindowRender(true);
     resumeSmartPendingTasks();
-    advanceSmartCanvasShadow(serverCanvas);
     settleSmartCanvasPendingView();
     finalizePendingCanvasUndo({afterRemote:true});
     if(wantsAgentUndo && preMergeSnapshot){
@@ -6204,6 +6222,8 @@ function applyMergedServerCanvas(serverCanvas, options={}){
             scheduleSave();
         }
     }
+    if(state.releaseSavedActions && !contentDirty && !canvasSyncInFlight && !projectCanvasDiskPending(state)
+        && !state.journal.hasPending()) releaseSmartCanvasSavedActions(state);
     return true;
 }
 async function mergeReloadCanvasNow(expectedProjectId=canvasId, isCurrent=null){
@@ -6214,7 +6234,7 @@ async function mergeReloadCanvasNow(expectedProjectId=canvasId, isCurrent=null){
         return false;
     }
     try {
-        const res = await fetch(`/api/canvases/${encodeURIComponent(projectId)}`);
+        const res = await fetch(`/api/canvases/${encodeURIComponent(projectId)}`, {cache:'no-store'});
         if(!res.ok) return false;
         const data = await res.json();
         // A delayed refresh must not install another project's canvas (#413) or settle a closed Undo view (#594).
@@ -6301,9 +6321,42 @@ function scheduleCanvasMergeReload(delay=200, minUpdatedAt=0){
         // 拉取合并；等定时器的 fire 时刻，响应可能已被 adopt、本地已追上。fire 时复核：
         // 本地不再旧于触发本次合并的更新就不必再拉——no-op 合并除了多一次 fetch，还会
         // 触发整体重绘与强制历史 rail 重建，替换用户正要点击的元素。
-        if(minUpdatedAt && Number(canvas?.updated_at || 0) >= minUpdatedAt) return;
-        mergeReloadCanvasNow();
+        if(minUpdatedAt && Number(canvas?.updated_at || 0) >= minUpdatedAt
+            && !smartCanvasPendingState().authorityNeededRevision) return;
+        const state = canvas && smartCanvasPendingState();
+        if(state?.authorityNeededRevision) void refreshSmartCanvasAuthority(state);
+        else void mergeReloadCanvasNow();
     }, delay);
+}
+function refreshSmartCanvasAuthority(state){
+    if(!state.authorityNeededRevision) return Promise.resolve(true);
+    if(!state.authorityRead){
+        const requestedRevision = state.authorityNeededRevision;
+        state.authorityRead = mergeReloadCanvasNow(canvasId, () => projectCanvasSaveIsCurrent(state)).then(() =>
+            projectCanvasSaveIsCurrent(state) && !state.authorityNeededRevision
+        ).finally(() => {
+            delete state.authorityRead;
+            if(projectCanvasSaveIsCurrent(state) && state.authorityNeededRevision > requestedRevision) scheduleCanvasMergeReload();
+        });
+    }
+    return state.authorityRead;
+}
+function requireSmartCanvasAuthority(revision, historyRecord){
+    if(!isProjectCanvasData(canvas) || !Number.isSafeInteger(revision)) return;
+    const state = smartCanvasPendingState();
+    if(revision <= Number(state.server?.revision || 0)) return;
+    if(historyRecord?.id){
+        observeSmartCanvasPending();
+        const receipts = state.taskHistoryReceipts ??= new Map();
+        if(revision >= (receipts.get(historyRecord.id)?.revision || 0)){
+            receipts.set(historyRecord.id, {revision, record:smartCanvasDataClone(historyRecord)});
+        }
+    }
+    if(revision > (state.authorityNeededRevision || 0)){
+        state.authorityNeededRevision = revision;
+        scheduleCanvasMergeReload();
+    }
+    if(historyRecord?.id) return settleSmartCanvasPendingView;
 }
 function smartCanvasAgentActivityBridge(){
     window.canvasResultRetrieval?.configure({
@@ -7968,9 +8021,10 @@ function refreshPersistedDurableSnapshot(sourceCanvas=canvas){
 }
 function hasDurableCanvasChanges(){
     if(canvas?.format !== 'firefly-canvas-v1') return true;
-    if(!persistedDurableSnapshot) return true;
+    const baseline = smartCanvasPendingState().acknowledgedView || persistedDurableSnapshot;
+    if(!baseline) return true;
     const current = durableSnapshotForCanvas(canvasForStorage());
-    return JSON.stringify(current) !== JSON.stringify(persistedDurableSnapshot);
+    return JSON.stringify(current) !== JSON.stringify(baseline);
 }
 function scheduleStateSave(){
     // 运行/排队/轮询等临时状态只在确实伴随持久内容变化时加入自动保存，
@@ -7983,19 +8037,21 @@ function markAutosaveSaved(){
     debouncedSaveTimer = null;
     if(canvas?.format === 'firefly-canvas-v1' && !persistedDurableSnapshot) refreshPersistedDurableSnapshot(canvasForStorage());
     setProjectSaveState('saved', tr('smart.projectSaved'));
-    // #189: a settled canvas save is the moment a pending generation request may be replayed.
-    // Only requests whose pre-generation flush failed (keys in smartPendingPersistenceKeys)
-    // are replayed; the normal path self-registers, so this is a no-op there. The
-    // server-side idempotency key keeps any race with the normal path single-task.
-    if(canvas?.format === 'firefly-canvas-v1') resumeSmartPersistencePendingTasks(canvasState.nodes);
-    // Replay saved action gates too. Conversation's original outbox survives POST
-    // until server registration; other kinds retain their clear-on-send protocol.
-    // The dispatcher claims before awaiting, including normal conversation sends.
-    if(canvas?.format === 'firefly-canvas-v1') void resumeSmartPendingActionResumes(canvasState.nodes);
+    if(canvas?.format === 'firefly-canvas-v1') releaseSmartCanvasSavedActions(smartCanvasPendingState());
     // #217: 孤儿媒体归档的唯一触发点——删除已随保存持久落盘，服务端 canvas 不再
     // 引用被删资产，此刻归档不会 409（旧实现是独立的 2.5s 计时器，早于 3s 保存
     // 防抖触发 → 409 被吞 → 回收区无条目）。
     flushPendingMediaArchives();
+}
+function releaseSmartCanvasSavedActions(state){
+    // Saved outboxes can issue POSTs needing the current canvas, not just a disk watermark.
+    if(state.authorityNeededRevision){
+        state.releaseSavedActions = true;
+        return;
+    }
+    delete state.releaseSavedActions;
+    resumeSmartPersistencePendingTasks(canvasState.nodes);
+    void resumeSmartPendingActionResumes(canvasState.nodes);
 }
 // Pending-action wiring through registered hooks (no new tasks-module dependency
 // on smart-canvas.js). Conversation verifies its original durable outbox; the
@@ -8424,7 +8480,7 @@ async function saveProjectCanvasUntilSettled({maxAttempts=4, retryMedia=false, a
 // differences from the server shadow: undo-to-null/false during a save is a
 // new compensating intent even if it equals the previous server value.
 function smartCanvasResponseIsStale(server){
-    if(isProjectCanvasData(canvas)) return Number(server?.revision || 0) < Number(canvas?.revision || 0);
+    if(isProjectCanvasData(canvas)) return Number(server?.revision || 0) < Number(smartCanvasPendingState().server?.revision || 0);
     return Number(server?.updated_at || 0) < Number(canvas?.updated_at || 0);
 }
 function smartCanvasPendingData(source){
@@ -8587,11 +8643,20 @@ function projectCanvasServerShadow(serverCanvas){
 }
 function advanceSmartCanvasShadow(serverCanvas){
     const server = projectCanvasServerShadow(serverCanvas);
-    smartCanvasPendingState().server = smartCanvasDataClone(server);
-    smartCanvasServerShadow = smartCanvasPendingState().server;
+    const state = smartCanvasPendingState();
+    state.server = smartCanvasDataClone(server);
+    smartCanvasServerShadow = state.server;
     if(isProjectCanvasData(server)){
         persistedCoreSnapshot = projectCanvasSnapshot(server);
         persistedDurableSnapshot = durableSnapshotForCanvas(server);
+        const revision = Number(server.revision || 0);
+        canvas.revision = revision;
+        if(revision >= state.authorityNeededRevision) delete state.authorityNeededRevision;
+        if(revision >= state.saveAcknowledgedRevision){
+            delete state.saveAcknowledgedRevision;
+            delete state.acknowledgedView;
+            delete state.acknowledgedProjection;
+        }
     }
 }
 function projectCanvasMutationClient(){
@@ -8605,7 +8670,7 @@ function projectCanvasSnapshot(storageCanvas){
 function buildCoreMutations(storageCanvas, previousSnapshot=persistedCoreSnapshot){
     return projectCanvasMutationClient().mutationsFromCanvas(storageCanvas, previousSnapshot);
 }
-function freezeSmartCanvasSave(storageCanvas){
+function freezeSmartCanvasSave(){
     finalizePendingCanvasUndo();
     observeSmartCanvasPending();
     const state = smartCanvasPendingState();
@@ -8615,22 +8680,30 @@ function freezeSmartCanvasSave(storageCanvas){
         error.path = state.conflicts[0].path;
         throw error;
     }
-    return {state, checkpoint:state.journal.checkpoint(), baseline:smartCanvasDataClone(persistedCoreSnapshot),
-        server:smartCanvasDataClone(state.server), revision:Number(storageCanvas.revision || 0)};
+    const server = smartCanvasDataClone(state.server);
+    return {state, checkpoint:state.journal.checkpoint(), baseline:isProjectCanvasData(server) ? projectCanvasSnapshot(server) : null,
+        server, revision:Number(server?.revision || 0)};
 }
-function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false){
+function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false, acknowledgedRevision=0){
     observeSmartCanvasPending();
     const hasLateChanges = batch.state.journal.entries().some(entry => entry.seq > batch.checkpoint.seq);
     // Keep unsubmitted media and edits made after the frozen batch in the journal.
     batch.state.journal.acknowledge(batch.checkpoint, deferred);
     batch.state.excelMediaDeferredSeq = excelMediaOnly ? batch.checkpoint.seq : null;
-    // A newer response may already have arrived while this request was in
-    // flight. Remove the acknowledged overlay against that pure shadow, not
-    // against a stale ack which the revision guard would simply ignore.
-    applyMergedServerCanvas(smartCanvasResponseIsStale(serverCanvas) ? batch.state.server : serverCanvas, {
-        // A save acknowledgement does not report whether history.json was readable.
-        historyAvailabilityAuthoritative:false,
-    });
+    if(acknowledgedRevision > Number(batch.state.server?.revision || 0)){
+        canvas.history = sortSmartHistoryLogs(canvas.history || []);
+        settleSmartCanvasPendingView();
+        batch.state.saveAcknowledgedRevision = acknowledgedRevision;
+        // This view can settle dirty UI, but the ACK does not grant a new PATCH base.
+        batch.state.acknowledgedView = !hasLateChanges && !deferred?.changes.length
+            ? durableSnapshotForCanvas(canvasForStorage()) : null;
+        requireSmartCanvasAuthority(acknowledgedRevision);
+    } else if(!batch.state.saveAcknowledgedRevision){
+        // No-write confirmation or a complete snapshot already won the race with the ACK.
+        applyMergedServerCanvas(smartCanvasResponseIsStale(serverCanvas) ? batch.state.server : serverCanvas, {
+            historyAvailabilityAuthoritative:false,
+        });
+    }
     return hasLateChanges || (!deferred?.changes.length && batch.state.journal.hasPending());
 }
 function reconcileSmartCanvasSaveMedia(batch, frozen, imported){
@@ -8785,7 +8858,10 @@ function scheduleProjectMediaRetry(state){
 }
 async function saveCoreCanvasIncrementally(storageCanvas){
     // Freeze intent, server shadow and journal seq before the first await: archival can overlap edits and server updates.
-    const batch = freezeSmartCanvasSave(storageCanvas);
+    const batch = freezeSmartCanvasSave();
+    if(batch.state.saveAcknowledgedRevision && !batch.state.journal.hasPending() && !hasDurableCanvasChanges()){
+        return {accepted:true, saved:!projectCanvasDiskPending(batch.state), partial:Boolean(batch.state.mediaFailures?.size), hasLateChanges:false};
+    }
     const {safe:projectStorageCanvas, desired, deferred, excelMediaOnly} = await projectMediaSaveProjection(storageCanvas, batch.state, batch.server);
     if(!projectCanvasSaveIsCurrent(batch.state)) return {saved:false, hasLateChanges:false};
     const partial = deferred.changes.length > 0 || batch.state.mediaFailures.size > 0;
@@ -8796,7 +8872,16 @@ async function saveCoreCanvasIncrementally(storageCanvas){
             if(mutation.op === 'set_canvas_meta') delete mutation.history;
         }
     }
-    if(!changeSet.mutations.length){
+    // Equality with a known accepted projection can avoid repeating that write;
+    // it never supplies the revision or baseline for sending a different edit.
+    const projection = JSON.stringify(changeSet.next);
+    if(batch.state.saveAcknowledgedRevision && projection !== batch.state.acknowledgedProjection){
+        // Undo can match the old anchor while still reversing an accepted write.
+        // Only the complete read can distinguish that intent from a no-op.
+        if(!await refreshSmartCanvasAuthority(batch.state)) return {saved:false, hasLateChanges:true};
+        return saveCoreCanvasIncrementally(canvasForStorage());
+    }
+    if(!changeSet.mutations.length || projection === batch.state.acknowledgedProjection){
         observeSmartCanvasPending();
         reconcileSmartCanvasSaveMedia(batch, storageCanvas, desired);
         // A server response during import invalidates a no-write confirmation.
@@ -8807,13 +8892,18 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     setProjectSaveState('saving', tr('smart.projectSaving'));
     const mutationClient = window.FireflyProjectCanvasMutations;
     if(!mutationClient?.flushProjectCanvasMutations) throw new Error(tr('smart.incrementalModuleMissing'));
+    let conflictCanvas;
     const flushResult = await mutationClient.flushProjectCanvasMutations({
         canvas:{...projectStorageCanvas, revision:batch.revision},
         baseline:batch.baseline,
         mutations:changeSet.mutations,
         maxConflictRetries:2,
-        shouldRebase: latest => projectCanvasSaveIsCurrent(batch.state)
-            && !(latest.version_restore_revision && requireCanvasVersionReload(latest.version_restore_revision)),
+        shouldRebase: latest => {
+            if(!projectCanvasSaveIsCurrent(batch.state)
+                || (latest.version_restore_revision && requireCanvasVersionReload(latest.version_restore_revision))) return false;
+            conflictCanvas = latest;
+            return true;
+        },
         send:async (baseRevision, mutations) => {
             if(!projectCanvasSaveIsCurrent(batch.state)) return {status:409};
             // Empty-canvas guard (H39 incident): declare force_empty only when the
@@ -8908,7 +8998,11 @@ async function saveCoreCanvasIncrementally(storageCanvas){
     }
     observeSmartCanvasPending();
     reconcileSmartCanvasSaveMedia(batch, storageCanvas, desired);
-    const hasLateChanges = acceptSmartCanvasSave(batch, flushResult.canvas, deferred, excelMediaOnly);
+    // Repaint from the last real conflict snapshot while the accepted edit can still replay.
+    if(conflictCanvas) applyMergedServerCanvas(conflictCanvas);
+    const acknowledgedRevision = flushResult.confirmedWithoutWrite ? 0 : Number(flushResult.response.revision || 0);
+    const hasLateChanges = acceptSmartCanvasSave(batch, conflictCanvas || batch.state.server, deferred, excelMediaOnly, acknowledgedRevision);
+    if(batch.state.saveAcknowledgedRevision === acknowledgedRevision) batch.state.acknowledgedProjection = projection;
     // A matching CAS snapshot can also prove workspace acceptance, but not disk durability.
     requireProjectCanvasDiskRevision(batch.state, flushResult.canvas.revision);
     if(!flushResult.confirmedWithoutWrite) observeProjectCanvasDiskReceipt(batch.state, flushResult.response);
@@ -8979,7 +9073,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
         }
         return result.saved === true && (allowPartial || !result.partial);
     }
-    const batch = freezeSmartCanvasSave(storageCanvas);
+    const batch = freezeSmartCanvasSave();
     canvasSyncInFlight = true;
     try {
         const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}`, {
@@ -9903,6 +9997,8 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
             await saveCanvas();
         }
         if(!isCurrent()) return;
+        if(projectHistory && !await refreshSmartCanvasAuthority(view)) throw new Error(tr('smart.projectSaveFailed'));
+        if(!isCurrent()) return;
         const endpoint = projectHistory
             ? `/api/project-library/${encodeURIComponent(projectId)}/history/delete${deleteMedia ? '-with-media' : ''}`
             : `/api/canvases/${encodeURIComponent(viewId)}/history/delete`;
@@ -9975,7 +10071,9 @@ async function settleProjectCanvasBeforeOriginalMutation(){
     clearTimeout(debouncedSaveTimer);
     debouncedSaveTimer = null;
     while(canvasSyncInFlight) await new Promise(resolve => setTimeout(resolve, 50));
-    return await saveProjectCanvasUntilSettled();
+    const state = smartCanvasPendingState();
+    if(!await saveProjectCanvasUntilSettled()) return false;
+    return projectCanvasSaveIsCurrent(state) && await refreshSmartCanvasAuthority(state);
 }
 async function deleteSmartProjectOriginal(historyId, outputIndex, options = {}){
     if(!canvas || canvas.format !== 'firefly-canvas-v1') return;
@@ -10241,6 +10339,7 @@ async function controlProjectImageTask(historyId, taskId, action, button=null, c
         if(cancellation){
             if(data.task_id !== taskId) throw new Error(tr('smart.cancelTaskFailed'));
             if(data.result) absorbProjectGenerationResult(data.result, taskId);
+            requireSmartCanvasAuthority(Number(data.project_revision || 0));
             // Video can report an existing terminal result or a recoverable provider receipt instead of cancellation.
             if(data.status === 'cancelled') toast(tr('smart.taskCancelled'));
             else if(['succeeded','completed'].includes(data.status)) toast(tr('smart.cancelTaskAlreadyFinished'));
@@ -16357,6 +16456,7 @@ async function flushProjectCanvasBeforeGeneration(){
     const state = smartCanvasPendingState();
     const saved = await saveProjectCanvasUntilSettled();
     if(!projectCanvasSaveIsCurrent(state)) return false;
+    if(saved && state.authorityNeededRevision && !await refreshSmartCanvasAuthority(state)) return false;
     if(saved !== true && !state.mediaFailures?.size && !projectCanvasDiskPending(state)) setProjectSaveState('error', tr('smart.projectSaveFailed'));
     return saved;
 }
@@ -16370,11 +16470,15 @@ function flushImportantProjectMutation(){
 async function acceptProjectGenerationRegistration(taskResult){
     const revision = Number(taskResult?.projectRevision || 0);
     if(canvas?.format !== 'firefly-canvas-v1' || !revision) return false;
-    canvas.revision = Math.max(Number(canvas.revision || 0), revision);
+    // A replay returns today's revision with just one node, not the intervening writes or history.
+    requireSmartCanvasAuthority(revision);
     const registeredNode = taskResult.registeredNode;
-    if(!registeredNode?.id || !persistedCoreSnapshot?.nodes) return false;
+    if(!registeredNode?.id) return false;
     const currentNode = canvasState.nodes.find(item => item.id === registeredNode.id);
-    if(currentNode){
+    const observedRevision = Math.max(Number(smartCanvasPendingState().server?.revision || 0),
+        Number(smartGenerationNodeRevisions.get(String(registeredNode.id)) || 0));
+    if(currentNode && revision >= observedRevision){
+        observeSmartCanvasPending();
         const localTasks = smartPendingTasks(currentNode);
         const currentTaskIds = new Set((taskResult.taskIds || []).filter(Boolean));
         const pendingHistoryId = String(taskResult.pendingHistoryId || '');
@@ -16399,9 +16503,9 @@ async function acceptProjectGenerationRegistration(taskResult){
         if(preserved.pendingHistoryId) currentNode._pendingHistoryId = preserved.pendingHistoryId;
         if(preserved.generationBatchApplied !== undefined) currentNode._generationBatchApplied = preserved.generationBatchApplied;
         if(preserved.runStartedAt) currentNode.runStartedAt = preserved.runStartedAt;
+        smartGenerationNodeRevisions.set(String(registeredNode.id), revision);
+        settleSmartCanvasPendingView();
     }
-    persistedCoreSnapshot.nodes[String(registeredNode.id)] = projectCanvasSnapshot({nodes:[registeredNode]}).nodes[String(registeredNode.id)];
-    setProjectSaveState('saved', tr('smart.projectSaved'));
     return true;
 }
 async function pollGenerationTaskResultForNode(node, taskResult, taskKind='image'){

@@ -752,3 +752,5 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 #717 以 `600804b4` 为基线，正向仍为 **636（258 自由 + 378 接口）**，反向 **295 / 1098 / 196 / 901 → 298 / 1102 / 195 / 892**。端口落点和实际写边由连线模块共用 `localEditConnectionRole`、`localEditConnectionImage`（`hub`，核心／所有者 **1/1、1/2**），避免预览或重连解析出与提交不同的素材。保存回放复用 `isLocalEditMaskConnection`（`hub`，**1/4**），不为已保存的蒙版绑定补媒体 URL，避免画布持续误判为未保存。明确选图也要经过相同的边识别、局部编辑节点筛选和撤销入口：焦点可以丢，已选的蒙版绑定不能丢。为此 `isLocalEditMaskConnection` 变为 **2/4**，`NODE_TYPE_LOCAL_EDIT` 和 `pushUndo` 各加一处反向引用，反向最终 **298 / 1105 / 195 / 894**，自由全局、接口和新增名字均不增加。预览复用项目媒体取图（`projectMediaUrl` **8→9**）；连线模块的 `isManagedAgentReference` 自引用 **8→11**，排除托管引用后计算蒙版边与输入节点。
 
 #727 正向不变，反向 **298 / 1105 / 195 / 894 → 298 / 1107 / 195 / 895**。核心布局复用 `smartPendingTasks`（核心／所有者 **36/24**）读活动批次的候选总数，复用 `smartHistoryTaskId`（**2/7**）确认终态批次的输出归属；不从旧的占位数猜任务身份。
+
+#738 将 `persistedCoreSnapshot` 收回保存所有者，反向 **298 / 1107 / 195 / 895 → 297 / 1105 / 196 / 899**。终态模块只经 `canvasCore.requireSmartCanvasAuthority` 请求整份快照，不能再改保存基线；正向 **636 → 637（258 自由 + 379 接口）**。两类快照的区分见 [ADR 0031](0031-canvas-authoritative-revision.md)。

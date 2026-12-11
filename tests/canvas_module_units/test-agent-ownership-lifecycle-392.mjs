@@ -36,7 +36,7 @@ function editor(initial=seed()){
         canvasState:{nodes:[],selectedId:'prompt',selectedIds:[],selectedImage:{},annotations:[],projectMediaLibrary:{items:[]}},
         canvasId:initial.id,sourceProjectId:initial.project_id,canvasUsesConnections:true,canvasLoadReady:true,
         persistedCoreSnapshot:null,persistedDurableSnapshot:null,smartClientId:'lifecycle-test',
-        contentDirty:false,debouncedSaveTimer:null,canvasSyncInFlight:false,canvasProjectGone:false,
+        contentDirty:false,debouncedSaveTimer:null,canvasSyncTimer:null,canvasSyncInFlight:false,canvasProjectGone:false,dragState:null,selectionState:null,
         pendingRemoteUpdatedAt:0,pendingAgentMergeFingerprint:'',pendingAgentMergeUndo:false,
         conversationCanvasLastAcceptedRevision:0,smartGenerationNodeRevisions:new Map(),smartNodeRunTokens:new Map(),smartRunTokens:new Map(),
         projectMediaImportCache:new Map(),activeProjectMediaImports:0,projectMediaImportWaiters:[],
@@ -79,7 +79,7 @@ function diskReply(payload, status=200){
     return {ok:status === 200, status, json:async () => status === 503 ? {detail:payload} : payload};
 }
 function nextDiskPoll(e){
-    const timer = e.timers.find(t => !t.cancelled && !t.fired && t.id !== e.ctx.debouncedSaveTimer);
+    const timer = e.timers.find(t => !t.cancelled && !t.fired && t.ms >= 1000 && t.id !== e.ctx.debouncedSaveTimer);
     assert.ok(timer, 'unconfirmed writes are polled');
     timer.fired = true;
     timer.fn();
@@ -93,6 +93,11 @@ test('#650: accepted failure leaves no local replay; retry flushes only and wait
     e.ctx.resumeSmartPersistencePendingTasks = () => { resumes += 1; };
     let retry = 0;
     e.ctx.fetch = async (url, init) => {
+        if(url === '/api/canvases/e2e-tabbit-a2'){
+            const canvas = {...seed(), revision:5, updated_at:500};
+            canvas.nodes[0].text = 'accepted, not on disk';
+            return diskReply({canvas});
+        }
         requests.push([url.split('/').at(-1), init?.method]);
         if(init?.method === 'PATCH') return diskReply(diskReceipt(5, 4, 'failed'));
         if(init?.method === 'POST'){
@@ -108,11 +113,14 @@ test('#650: accepted failure leaves no local replay; retry flushes only and wait
     assert.deepEqual(requests, [['canvas', 'PATCH']]);
     assert.equal(e.call('smartCanvasPendingState').journal.hasPending(), false);
     assert.equal(e.ctx.contentDirty, false);
-    assert.equal(e.state().revision, 5);
+    assert.equal(e.state().revision, 4, 'metadata ACK cannot advance the canvas anchor');
+    assert.equal(e.call('smartCanvasPendingState').disk.requiredRevision, 5);
     assert.equal(e.node().text, 'accepted, not on disk');
     assert.equal(e.message.textContent, '未保存到磁盘');
     assert.match(e.hint.textContent, /空间.*占用.*权限/);
     assert.equal(e.button.hidden, false);
+    assert.equal(await e.call('refreshSmartCanvasAuthority', e.call('smartCanvasPendingState')), true);
+    assert.equal(resumes, 0, 'a full read does not prove disk durability');
     assert.equal(await e.call('retryProjectCanvasDiskSave'), false);
     assert.equal(await e.call('retryProjectCanvasDiskSave'), false);
     assert.equal(e.message.textContent, '未保存到磁盘');
@@ -132,6 +140,11 @@ test('#650: saving, failed and saved use GET polling; an old reply cannot cover 
     let oldStatus;
     let releaseFirstPatch;
     e.ctx.fetch = async (url, init) => {
+        if(url === '/api/canvases/e2e-tabbit-a2'){
+            const canvas = {...seed(), revision:5, updated_at:500};
+            canvas.nodes[0].text = 'first edit';
+            return diskReply({canvas});
+        }
         requests.push([url.split('/').at(-1), init?.method]);
         if(init?.method === 'PATCH'){
             patch += 1;
@@ -159,6 +172,7 @@ test('#650: saving, failed and saved use GET polling; an old reply cannot cover 
     const pending = e.call('smartCanvasPendingState').journal.entries();
     assert.equal(pending.length, 1);
     await nextDiskPoll(e);
+    assert.equal(await e.call('refreshSmartCanvasAuthority', e.call('smartCanvasPendingState')), true);
     assert.equal(await e.call('saveCanvas'), false);
     assert.equal(e.message.textContent, '未保存到磁盘');
     oldStatus(diskReply(diskReceipt(5, 5, 'saved')));
@@ -208,7 +222,13 @@ test('#650: a disk retry does not submit newer local intent or release generatio
     const methods = [];
     const resumed = [];
     e.ctx.resumeSmartPersistencePendingTasks = () => resumed.push('generation');
-    e.ctx.fetch = async (_url, init) => {
+    e.ctx.fetch = async (url, init) => {
+        if(url === '/api/canvases/e2e-tabbit-a2'){
+            const revision = methods.filter(method => method === 'PATCH').length + 4;
+            const canvas = {...seed(), revision, updated_at:revision * 100};
+            canvas.nodes[0].text = revision === 5 ? 'first edit' : 'still local';
+            return diskReply({canvas});
+        }
         methods.push(init.method);
         if(init.method === 'POST') return diskReply(diskReceipt(5, 5, 'saved'));
         return methods.length === 1 ? diskReply(diskReceipt(5, 4, 'failed')) : diskReply(diskReceipt(6, 6, 'saved'));
@@ -427,13 +447,13 @@ test('#413 accepted ops undo uses real authority receiver and preserves unrelate
     const calls=[];
     e.ctx.fetch=async(url,options)=>{
         calls.push({url,options});
-        if(options){op.undone=true;return {ok:true,json:async()=>({status:'reverted',reverted:['create'],already_reverted:[],conflicts:[],irreversible_effects:[],error:null})};}
+        if(options?.method === 'POST'){op.undone=true;return {ok:true,json:async()=>({status:'reverted',reverted:['create'],already_reverted:[],conflicts:[],irreversible_effects:[],error:null})};}
         return {ok:true,json:async()=>url.includes('/ops?')?{operations:[copy(op)]}:{canvas:remote}};
     };
     api.complete('agent',state,{type:'agent_end',host:'pi',turn_id:'logical'});
     for(let i=0;i<8;i++) await Promise.resolve();
     await api.undo('agent',state,state.messages[0].completion,null);
-    assert.deepEqual(calls.map(c=>c.options?'POST':c.url.includes('/ops?')?'ops':'canvas'),['ops','POST','canvas','ops']);
+    assert.deepEqual(calls.map(c=>c.options?.method === 'POST'?'POST':c.url.includes('/ops?')?'ops':'canvas'),['ops','POST','canvas','ops']);
     assert.equal(e.live().nodes.some(n=>n.id==='agent-result'),false);
     assert.equal(e.node().text,'unrelated human edit');
     assert.equal(e.node().userTouchedAt,1234);assert.equal(e.node().promptEditedByUser,true);
@@ -802,6 +822,11 @@ test('R4d: media import changes reference identity without losing a later rename
     let release;const sent=[];
     e.ctx.fetch=async(url,options)=>{
         if(url.endsWith('/media/import')){await new Promise(resolve=>{release=resolve;});return {ok:true,status:200,json:async()=>({media:{asset_id:'imported',kind:'image',name:'before import'}})};}
+        if(url === '/api/canvases/e2e-tabbit-a2'){
+            const canvas = {...copy(base), revision:4 + sent.length, updated_at:400 + 100 * sent.length};
+            canvas.nodes = [sent.at(-1).mutations.find(change => change.op === 'upsert_node').node];
+            return diskReply({canvas});
+        }
         sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:4+sent.length, saved_revision:4+sent.length,updated_at:400+100*sent.length})};
     };
     const saving=e.call('saveCanvas');await new Promise(resolve=>setImmediate(resolve));assert.equal(typeof release,'function');
@@ -827,6 +852,13 @@ test('#550: a partial acknowledgement preserves the failed image and later edits
     const sent = [];
     let release;
     e.ctx.fetch = async (url, options) => {
+        if(url === '/api/canvases/e2e-tabbit-a2'){
+            const canvas = {...copy(remote), revision:6, updated_at:600};
+            const changes = sent[1].mutations;
+            canvas.nodes[0] = changes.find(change => change.op === 'upsert_node').node;
+            canvas.connections.push(changes.find(change => change.op === 'upsert_edge').edge);
+            return diskReply({canvas});
+        }
         if(url.endsWith('/media/import')) return {ok:false, status:500, json:async()=>({detail:'Temporary archive error'})};
         assert.equal(options.method, 'PATCH');
         sent.push(JSON.parse(options.body));
@@ -849,6 +881,8 @@ test('#550: a partial acknowledgement preserves the failed image and later edits
         assert.ok(batch.mutations.some(change => change.edge?.id === 'safe-edge'));
         assert.doesNotMatch(JSON.stringify(batch), /broken\.png|pending-edge|pending-output/);
     }
+    assert.equal(e.ctx.persistedCoreSnapshot.edges['safe-edge'], undefined, 'metadata ACK is not a full read');
+    assert.equal(await e.call('refreshSmartCanvasAuthority', e.call('smartCanvasPendingState')), true);
     assert.equal(e.ctx.persistedCoreSnapshot.nodes.pending, undefined);
     assert.equal(e.ctx.persistedCoreSnapshot.edges['pending-edge'], undefined);
     assert.ok(e.ctx.persistedCoreSnapshot.edges['safe-edge']);
@@ -1017,6 +1051,16 @@ for(const statusPolling of [false,true]) test(`#550: ${statusPolling ? 'unchange
                 ? {status:'completed', media:{asset_id:'imported', kind:'image'}} : {status:'running'}})};
         }
         const receipt = () => ({saved:true, revision:initial.revision + sent.length, saved_revision:initial.revision + sent.length, updated_at:400 + sent.length * 100});
+        if(url === '/api/canvases/e2e-tabbit-a2'){
+            const {revision, updated_at} = receipt();
+            const canvas = {...copy(initial), revision, updated_at};
+            for(const rows of sent) for(const {op, node} of rows) if(op === 'upsert_node'){
+                const index = canvas.nodes.findIndex(existing => existing.id === node.id);
+                if(index < 0) canvas.nodes.push(copy(node));
+                else canvas.nodes[index] = copy(node);
+            }
+            return diskReply({canvas});
+        }
         if(url.endsWith('/flush')) return {ok:true, status:200, json:async()=>receipt()};
         assert.equal(options.method, 'PATCH');
         sent.push(JSON.parse(options.body).mutations);

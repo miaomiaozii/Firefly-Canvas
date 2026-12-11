@@ -38,7 +38,8 @@ function editor(nodes){
     Object.assign(ctx, {
         canvasId:initial.id, sourceProjectId:initial.id, canvasUsesConnections:true, canvasLoadReady:true,
         persistedCoreSnapshot:null, persistedDurableSnapshot:null, smartClientId:'frame-dock-test',
-        contentDirty:false, debouncedSaveTimer:null, canvasSyncInFlight:false, canvasProjectGone:false,
+        contentDirty:false, debouncedSaveTimer:null, canvasSyncTimer:null, canvasSyncInFlight:false, canvasProjectGone:false,
+        dragState:null, selectionState:null,
         pendingRemoteUpdatedAt:0, pendingAgentMergeFingerprint:'', pendingAgentMergeUndo:false,
         conversationCanvasLastAcceptedRevision:0, smartGenerationNodeRevisions:new Map(), smartNodeRunTokens:new Map(), smartRunTokens:new Map(),
         projectMediaImportCache:new Map(), activeProjectMediaImports:0, projectMediaImportWaiters:[],
@@ -287,25 +288,45 @@ test('dock normalization, sync and collapse remain automatic or memory-only, nev
 
 test('an in-flight dock save followed by undo retains compensating dock and T through the old ACK', async()=>{
     const e = editor([agent('A', {dock:null})]);
+    const server = e.stored();
     e.head('A', 'agentDockSet', 'left');
     let release, started;
-    const ready = new Promise(resolve => {started = resolve;}), wait = new Promise(resolve => {release = resolve;}), sent = [];
+    const ready = new Promise(resolve => {started = resolve;}), wait = new Promise(resolve => {release = resolve;}), written = [];
+    const response = (body, status=200) => ({ok:status===200, status, json:async()=>body});
     e.ctx.fetch = async(url, options) => {
+        if(url === '/api/canvases/fixture-392'){
+            assert.equal(options.method ?? 'GET', 'GET');
+            assert.equal(options.cache, 'no-store');
+            return response({canvas:fromContext(server)});
+        }
         assert.equal(options.method, 'PATCH', 'no Agent host/session RPC');
-        assert.equal(url.endsWith('/canvas'), true);
-        sent.push(JSON.parse(options.body));
-        if(sent.length === 1) {started(); await wait;}
-        return {ok:true, status:200, json:async()=>({saved:true, revision:4+sent.length, saved_revision:4+sent.length, updated_at:400+100*sent.length})};
+        assert.equal(url, '/api/project-library/fixture-392/canvas');
+        const patch = JSON.parse(options.body);
+        if(patch.base_revision !== server.revision) return response({detail:{canvas:fromContext(server)}}, 409);
+        for(const mutation of patch.mutations){
+            assert.equal(mutation.op, 'upsert_node');
+            assert.equal(mutation.node.id, 'A');
+            server.nodes[0] = mutation.node;
+        }
+        server.revision++; server.updated_at += 100;
+        written.push(patch);
+        const ack = {saved:true, revision:server.revision, saved_revision:server.revision, updated_at:server.updated_at};
+        if(written.length === 1) {started(); await wait;}
+        return response(ack);
     };
     const saving = e.ctx.saveCanvas();
     await Promise.race([ready, saving.then(() => assert.fail('save ended before sending: '+JSON.stringify(e.harness.toasts)))]);
-    assert.deepEqual([sent[0].mutations.find(item => item.node?.id === 'A').node.dock, sent[0].mutations.find(item => item.node?.id === 'A').node.userTouchedAt], ['left', 900]);
+    const first = written[0].mutations.find(item => item.node?.id === 'A').node;
+    assert.deepEqual([first.dock, first.userTouchedAt], ['left', 900]);
     await e.ctx.performUndo();
     assert.deepEqual([e.node('A').dock, e.node('A').userTouchedAt], [null, 7]);
     release(); assert.equal(await saving, true, JSON.stringify(e.harness.toasts));
     assert.deepEqual([e.node('A').dock, e.node('A').userTouchedAt], [null, 7]); assert.equal(e.pending(), true);
     assert.equal(await e.ctx.saveCanvas(), true, JSON.stringify(e.harness.toasts));
-    const compensation = sent[1].mutations.find(item => item.node?.id === 'A').node;
+    assert.deepEqual([server.nodes[0].dock, server.nodes[0].userTouchedAt, server.nodes[0].promptEditedByUser], [null, 7, false],
+        'save must persist the compensating undo even though it matches the pre-ACK baseline');
+    assert.equal(written.length, 2);
+    const compensation = written[1].mutations.find(item => item.node?.id === 'A').node;
     assert.deepEqual([compensation.dock, compensation.userTouchedAt, compensation.promptEditedByUser], [null, 7, false]);
     assert.equal(e.pending(), false);
     await e.ctx.performRedo();

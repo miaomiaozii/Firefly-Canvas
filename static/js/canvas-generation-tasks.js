@@ -1406,7 +1406,8 @@ async function pollSmartCanvasTask(taskId, {nodeId, isCurrent} = {}){
 function absorbProjectGenerationResult(result, taskId=''){
     if(!result?.history_recorded || !canvas) return result;
     const revision = Number(result.project_revision || 0);
-    const registeredRevision = Number(result.registered_revision || 0);
+    // A terminal result represents one node and row, not the complete history or peer writes.
+    const settleProjection = canvasCore.requireSmartCanvasAuthority?.(revision, result.history_record);
     if(result.history_record?.id){
         canvas.history = Array.isArray(canvas.history) ? canvas.history : [];
         let pendingProgress = null;
@@ -1464,19 +1465,8 @@ function absorbProjectGenerationResult(result, taskId=''){
         finalizeSmartPendingTask(resultNode, taskId, [], 'image', Number(pendingTask?.count || 1));
         result.project_node_applied = true;
     }
-    if(
-        revision > 0
-        && registeredRevision > 0
-        && revision === registeredRevision + 1
-        && Number(canvas.revision || 0) === registeredRevision
-        && nodeSnapshotCurrent
-    ){
-        canvas.revision = revision;
-        if(result.final_node?.id && persistedCoreSnapshot?.nodes){
-            persistedCoreSnapshot.nodes[String(result.final_node.id)] = JSON.stringify(window.FireflyProjectCanvasMutations.nodeForPersistence(result.final_node));
-        }
-    }
     if(resultNode && ['succeeded', 'partial_failed'].includes(result.history_record?.status)) resultNode._serverGenerationHistoryRecorded = true;
+    settleProjection?.();
     return result;
 }
 
@@ -2402,7 +2392,7 @@ if(typeof window !== 'undefined'){
 
 // 这些名字本来属于本模块，#200 从 smart-canvas.js 搬回（核心不引用它们，纯搬家）。
 const SMART_REFERENCE_IMAGE_MAX = 20;
-let persistedCoreSnapshot = null;
+
 function promptNodeLLMInputText(node, ctx=canvasCore.smartLoopContext){
     const upstream = promptNodeUpstreamPromptText(node, ctx).trim();
     const instruction = String(node?.llmInstruction || '').trim() || promptNodePromptItems(node).join('\n\n').trim();

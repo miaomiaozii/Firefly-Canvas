@@ -1,0 +1,318 @@
+// #738: a task's partial receipt is not authority to replace an unrelated node.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import {isDeepStrictEqual} from 'node:util';
+import {createCanvasContext, evaluate, fromContext, HTML_SCRIPT_ORDER, loadModules, ROOT} from './harness.mjs';
+import {Element} from './history-dom-493.mjs';
+
+const project = 'anchor-738';
+const readUrl = `/api/canvases/${project}`;
+const projectUrl = `/api/project-library/${project}`;
+const submitUrl = `${projectUrl}/image-generation-tasks`;
+const oldRevision = 40;
+const receiptRevision = 42;
+const failedTask = 'project_img_failed_738';
+const paidTask = 'project_img_paid_738';
+const paidOutput = {asset_id:'asset-paid-738', output_id:'output-paid-738', kind:'image', name:'paid.png'};
+const olderOutput = {asset_id:'asset-older-738', output_id:'output-older-738', kind:'image', name:'older.png'};
+const submissionKey = 'browser:anchor-738:original-r';
+const originalPosition = [180, 220];
+const movedPosition = [256, 267];
+const now = 1700000000000;
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const response = (status, data) => ({ok:status < 300, status, json:async () => structuredClone(data)});
+const nodeIn = (canvas, id) => canvas.nodes.find(node => node.id === id);
+const outputIds = node => node?.images && Array.from(node.images, output => output.output_id);
+const position = node => [node?.x, node?.y];
+
+function fixture(mode) {
+    const historyRetry = mode === 'history';
+    const registeredTask = historyRetry ? 'project_img_retry_738' : 'project_img_original_738';
+    const key = historyRetry ? `retry:${failedTask}` : submissionKey;
+    const failedLog = {
+        id:'failed-r', type:'online-image', kind:'image', task_id:failedTask, result_node_id:'R',
+        status:'failed', submission_unknown:false, can_recover:false, outputs:[], prompt:'Retry R',
+        created_at:now - 5000,
+    };
+    const request = {
+        prompt:'Generate R', result_node_id:'R', media_type:'image', size:'1024x1024', n:1,
+        reference_asset_ids:[], run_id:'r-run', idempotency_key:key, base_revision:oldRevision,
+    };
+    const marker = {idempotencyKey:key, requestPayload:request, pendingHistoryId:'pending-r',
+        count:1, prompt:request.prompt, createdAt:now - 1000};
+    let server = {
+        id:project, project_id:project, format:'firefly-canvas-v1', title:'Authoritative anchor',
+        icon:'sparkles', revision:oldRevision, updated_at:now, connections:[],
+        nodes:[
+            {id:'N', type:'smart-image', title:'Peer output', x:originalPosition[0], y:originalPosition[1], images:[olderOutput]},
+            {id:'R', type:'smart-image', title:'Registration target', x:700, y:400, images:[],
+                ...(!historyRetry && {generationSubmissions:[marker]})},
+        ],
+        history:historyRetry ? [failedLog] : [],
+    };
+    const initial = structuredClone(server);
+    const patches = [], posts = [], unexpected = [], confirmations = [];
+    const heldReads = [], deliveredRevisions = [];
+    let registrations = 0, readsReleased = false;
+
+    const {ctx, harness} = createCanvasContext({locationSearch:`?id=${project}`});
+    const html = readFileSync(path.join(ROOT, 'static/smart-canvas.html'), 'utf8');
+    for (const [, tag, id] of html.matchAll(/<(\w+)[^>]*?\bid="([\w-]+)"/g)) harness.element(id, tag);
+    Object.assign(harness.element('shell'), {clientWidth:1200, clientHeight:800});
+    const list = new Element();
+    harness.elementsById.set('smartHistoryList', list);
+    Object.assign(ctx, {
+        top:ctx, parent:ctx, CSS:{escape:String, supports:() => false}, AbortSignal:{timeout:() => undefined},
+        getComputedStyle:el => el.style, ffDialog:{ask:async details => { confirmations.push(details); return true; }},
+    });
+    ctx.document.elementFromPoint = () => null;
+    evaluate(ctx, `Date.now = () => ${now}; Math.random = () => 0.12345;`);
+    loadModules(ctx, HTML_SCRIPT_ORDER);
+    // The VM has no canvas layout or media elements. History markup and its event bindings stay real.
+    ctx.render = () => {};
+    const live = id => evaluate(ctx, `canvasState.nodes.find(node => node.id === ${JSON.stringify(id)})`);
+    const authority = () => fromContext(evaluate(ctx, `({
+        server:smartCanvasPendingState().server, baseline:persistedCoreSnapshot
+    })`));
+    const nextRevision = () => { server.revision++; server.updated_at++; };
+    function register() {
+        registrations++;
+        const target = nodeIn(server, 'R');
+        delete target.generationSubmissions;
+        target.pendingTasks = [{taskId:registeredTask, kind:'image', count:1, idempotencyKey:key, createdAt:now}];
+        nextRevision();
+    }
+    const receipt = () => response(202, {
+        task_id:registeredTask, status:'queued', idempotency_key:key,
+        project_revision:server.revision, registered_node:nodeIn(server, 'R'), route:{},
+        ...(historyRetry && {retry_of_task_id:failedTask}),
+    });
+    function archiveFromPeer() {
+        nodeIn(server, 'N').images.push(paidOutput);
+        server.history.push({
+            id:'paid-n', type:'online-image', kind:'image', status:'succeeded', result_node_id:'N', task_id:paidTask,
+            created_at:now + 1, outputs:[paidOutput],
+        });
+        nextRevision();
+        ctx.handleCanvasUpdatedMessage({type:'canvas_updated', canvas_id:project, updated_at:server.updated_at});
+        fireTimer(200);
+        assert.equal(heldReads.length, 1, 'the production notification started a GET which has not yet returned');
+        return structuredClone(server);
+    }
+    function settleR(){
+        const r = nodeIn(server, 'R');
+        const output = {asset_id:'asset-r-738', output_id:'terminal-r-738', kind:'image', name:'r.png'};
+        r.images = [output];
+        const record = {id:'terminal-r', type:'online-image', kind:'image', status:'succeeded',
+            task_id:registeredTask, result_node_id:'R', created_at:now + 2, outputs:[output]};
+        server.history.push(record);
+        nextRevision();
+        ctx.absorbProjectGenerationResult({history_recorded:true, history_record:record, result_node_id:r.id,
+            project_revision:server.revision, registered_revision:server.revision - 1, final_node:r}, registeredTask);
+        return {record, output};
+    }
+    function fireTimer(delay) {
+        const timer = harness.timers.findLast(item => item.ms === delay && !item.cancelled && !item.fired);
+        assert.ok(timer, `missing production timer: ${delay} ms`);
+        timer.fired = true;
+        timer.fn(...timer.args);
+    }
+    function fullRead() {
+        deliveredRevisions.push(server.revision);
+        return response(200, {canvas:structuredClone(server)});
+    }
+    function releaseReads() {
+        readsReleased = true;
+        for (const release of heldReads.splice(0)) release(fullRead());
+    }
+    ctx.fetch = async (url, options = {}) => {
+        const method = options.method || 'GET';
+        if (method === 'GET' && (url === readUrl || url === projectUrl)) {
+            if (!deliveredRevisions.length || readsReleased) return fullRead();
+            return new Promise(resolve => heldReads.push(resolve));
+        }
+        if (method === 'POST' && url === `${submitUrl}/${failedTask}/retry` && historyRetry) {
+            posts.push({url, body:options.body});
+            assert.equal(server.revision, oldRevision + 1);
+            register();
+            return receipt();
+        }
+        if (method === 'POST' && url === submitUrl && !historyRetry) {
+            posts.push({url, body:JSON.parse(options.body)});
+            if (posts.length === 1) {
+                register();
+                throw new Error('registration committed but its response was lost');
+            }
+            assert.equal(posts.length, 2);
+            assert.equal(server.revision, receiptRevision);
+            assert.deepEqual(posts[1].body, posts[0].body, 'same-key replay must not submit a different intent');
+            return receipt();
+        }
+        if (method === 'PATCH' && url === `${projectUrl}/canvas`) {
+            const body = JSON.parse(options.body);
+            const anchor = authority();
+            const snapshotN = anchor.baseline?.nodes.N;
+            const entry = {body, anchor:anchor.server.revision, anchorOutputs:outputIds(nodeIn(anchor.server, 'N')),
+                baselineOutputs:outputIds(snapshotN && JSON.parse(snapshotN)),
+                baselineMatchesAnchor:isDeepStrictEqual(anchor.baseline, fromContext(ctx.projectCanvasSnapshot(anchor.server))),
+                fullRead:deliveredRevisions.includes(receiptRevision),
+                status:body.base_revision === server.revision ? 200 : 409};
+            patches.push(entry);
+            if (entry.status === 409) return response(409, {detail:{canvas:structuredClone(server)}});
+            // CAS accepts whole-node replacement. Only the production client performs a three-way replay.
+            for (const mutation of body.mutations) {
+                if (mutation.op === 'upsert_node') {
+                    const index = server.nodes.findIndex(node => node.id === mutation.node.id);
+                    assert.notEqual(index, -1);
+                    server.nodes[index] = mutation.node;
+                } else if (mutation.op === 'set_canvas_meta') {
+                    for (const field of ['title', 'icon', 'history']) {
+                        if (Object.hasOwn(mutation, field)) server[field] = mutation[field];
+                    }
+                } else {
+                    assert.fail(`unexpected ${mutation.op}`);
+                }
+            }
+            nextRevision();
+            return response(200, {revision:server.revision, updated_at:server.updated_at, saved:true, saved_revision:server.revision});
+        }
+        if (method === 'GET' && url === `${projectUrl}/save-status`) {
+            return response(200, {project_id:project, revision:server.revision, saved_revision:server.revision});
+        }
+        if (method === 'GET' && url === `${projectUrl}/image-result-downloads`) return response(200, {groups:[]});
+        if (method === 'GET' && (url === `${projectUrl}/undo-stack` || url === `${projectUrl}/annotations`)) {
+            return response(404, {});
+        }
+        if (method === 'GET' && url.startsWith(`${submitUrl}/by-idempotency?`)) return response(404, {});
+        if (method === 'GET' && [failedTask, paidTask, registeredTask].some(id => url === `${submitUrl}/${id}?recover=0` || url === `${submitUrl}/${id}?recover=1` || url === `${submitUrl}/${id}`)) {
+            // Settlement is deliberately held out of the admission/save race.
+            return new Promise(() => {});
+        }
+        unexpected.push(`${method} ${url}`);
+        throw new Error(`unexpected offline request: ${method} ${url}`);
+    };
+
+    async function load() {
+        assert.equal(await ctx.loadCanvas(), true, harness.element('toast').textContent);
+        assert.equal(authority().server.revision, oldRevision);
+        assert.deepEqual(position(live('N')), originalPosition);
+        assert.deepEqual(outputIds(live('N')), [olderOutput.output_id]);
+    }
+    function clickHistoryRetry() {
+        const failure = evaluate(ctx, "canvas.history.find(log => log.id === 'failed-r')");
+        list.innerHTML = ctx.smartHistoryLogCardHtml(failure, 0);
+        ctx.bindSmartHistoryWindow();
+        const button = list.querySelector(`[data-history-retry-task="${failedTask}"]`);
+        assert.equal(typeof button?.onclick, 'function', 'a rendered History retry button is wired');
+        Object.defineProperties(button, {isConnected:{value:true}, disabled:{value:false, writable:true}});
+        button.onclick({preventDefault(){}, stopPropagation(){}});
+    }
+    async function assertSaved() {
+        await tick();
+        const taskInstalled = () => Array.from(ctx.smartPendingTasks(live('R')), task => task.taskId).includes(registeredTask);
+        if (!taskInstalled()) releaseReads(); // A client may await full authority before proceeding.
+        await tick();
+        assert.equal(taskInstalled(), true, `receipt did not install R: ${harness.element('toast').textContent}`);
+        assert.equal(registrations, 1);
+        assert.equal(server.revision, receiptRevision);
+        assert.equal(patches.length, 0);
+        ctx.startSmartNodeDrag(live('N'), 180, 220);
+        const pointer = {clientX:256, clientY:267, preventDefault(){}, stopPropagation(){}};
+        ctx.onmousemove(pointer);
+        ctx.onmouseup(pointer);
+        assert.deepEqual(position(live('N')), movedPosition);
+        const saving = ctx.saveCanvas();
+        await tick();
+        if (!patches.length) releaseReads(); // Also allow a save which waits for the complete GET.
+        await tick();
+        assert.ok(patches.length, `save did not send a PATCH: ${harness.element('toast').textContent}`);
+        const saved = await saving;
+        assert.deepEqual(unexpected, []);
+        const found = patch => patch.body.mutations.find(entry => entry.op === 'upsert_node' && entry.node.id === 'N')?.node;
+        const hasPaid = [olderOutput.output_id, paidOutput.output_id];
+        const oldOnly = [olderOutput.output_id];
+        const summary = patches.map(patch => ({base:patch.body.base_revision, status:patch.status,
+            anchor:patch.anchor, anchorOutputs:patch.anchorOutputs, baselineOutputs:patch.baselineOutputs,
+            baselineMatchesAnchor:patch.baselineMatchesAnchor, fullRead:patch.fullRead,
+            position:position(found(patch)), outputs:outputIds(found(patch))}));
+        const first = summary[0];
+        const replay = {base:receiptRevision, status:200, position:movedPosition, outputs:hasPaid};
+        if (first.base === oldRevision) {
+            assert.deepEqual(first, {base:oldRevision, status:409, anchor:oldRevision,
+                anchorOutputs:oldOnly, baselineOutputs:oldOnly, baselineMatchesAnchor:true, fullRead:false,
+                position:movedPosition, outputs:oldOnly});
+            assert.equal(summary.length, 2, `409 save did not retry: ${harness.element('toast').textContent}`);
+            const {base, status, position:xy, outputs} = summary[1];
+            assert.deepEqual({base, status, position:xy, outputs}, replay, '409 must replay onto the authoritative N');
+        } else {
+            assert.deepEqual(summary, [{...replay, anchor:receiptRevision, anchorOutputs:hasPaid, baselineOutputs:hasPaid,
+                baselineMatchesAnchor:true, fullRead:true}],
+                'first PATCH must use the old anchor and rebase a 409, or first adopt the complete authoritative snapshot');
+        }
+        assert.equal(saved, true, harness.element('toast').textContent);
+        for (const n of [nodeIn(server, 'N'), live('N')]) {
+            assert.deepEqual(position(n), movedPosition);
+            assert.deepEqual(outputIds(n), hasPaid);
+        }
+        assert.deepEqual(server.history.find(log => log.task_id === paidTask)?.outputs, [paidOutput]);
+        releaseReads();
+        await tick();
+        assert.deepEqual(position(live('N')), movedPosition);
+        assert.deepEqual(outputIds(live('N')), hasPaid);
+        assert.deepEqual(unexpected, []);
+    }
+    return {ctx, load, archiveFromPeer, clickHistoryRetry, fireTimer, assertSaved, live, posts, confirmations,
+        authority, settleR, releaseReads};
+}
+
+test('#738 History retry receipt cannot authorize a stale N position PATCH', async () => {
+    const f = fixture('history');
+    await f.load();
+    f.archiveFromPeer();
+    f.clickHistoryRetry();
+    await tick();
+    assert.deepEqual(f.posts, [{url:`${submitUrl}/${failedTask}/retry`, body:undefined}]);
+    assert.equal(f.confirmations.length, 1);
+    await f.assertSaved();
+    assert.equal(f.posts.length, 1, 'saving N must not submit another generation');
+});
+
+test('#738 same-key replay receipt cannot authorize a stale N position PATCH', async () => {
+    const f = fixture('replay');
+    await f.load();
+    const r = f.live('R');
+    void f.ctx.resumeSmartGenerationSubmission(r, f.ctx.smartGenerationSubmissions(r)[0]);
+    await tick();
+    assert.equal(f.posts.length, 1);
+    f.archiveFromPeer();
+    f.fireTimer(250);
+    await tick();
+    assert.equal(f.posts.length, 2);
+    assert.deepEqual(f.posts.map(post => post.body.idempotency_key), [submissionKey, submissionKey]);
+    assert.deepEqual(f.posts.map(post => post.body.base_revision), [oldRevision, oldRevision]);
+    await f.assertSaved();
+    assert.equal(f.posts.length, 2, 'saving N must not submit another generation');
+    assert.equal(f.confirmations.length, 0);
+});
+
+test('#738 an intervening complete GET advances only its own anchor without erasing a newer terminal receipt', async () => {
+    const f = fixture('history');
+    await f.load();
+    const earlier = f.archiveFromPeer();
+    const {record, output} = f.settleR();
+    assert.equal(f.authority().server.revision, oldRevision);
+    assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
+    assert.equal(f.ctx.applyMergedServerCanvas(earlier), true);
+    const anchor = f.authority();
+    assert.equal(anchor.server.revision, earlier.revision);
+    assert.deepEqual(outputIds(JSON.parse(anchor.baseline.nodes.R)), []);
+    assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
+    assert.ok(evaluate(f.ctx, `canvas.history.some(row => row.id === '${record.id}')`));
+    f.releaseReads();
+    await tick();
+    assert.equal(f.authority().server.revision, receiptRevision);
+    assert.deepEqual(outputIds(f.live('R')), [output.output_id]);
+    assert.equal(evaluate(f.ctx, `canvas.history.filter(row => row.id === '${record.id}').length`), 1);
+});

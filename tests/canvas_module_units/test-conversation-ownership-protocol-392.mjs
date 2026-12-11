@@ -43,7 +43,7 @@ function editor(initial=seed()){
     Object.assign(ctx,{
         AbortController,canvasId:initial.id,sourceProjectId:initial.project_id,canvasUsesConnections:true,canvasLoadReady:true,
         persistedCoreSnapshot:null,persistedDurableSnapshot:null,smartCanvasServerShadow:null,smartClientId:'conversation-unit',contentDirty:false,
-        debouncedSaveTimer:null,canvasSyncInFlight:false,canvasProjectGone:false,pendingRemoteUpdatedAt:0,
+        debouncedSaveTimer:null,canvasSyncTimer:null,canvasSyncInFlight:false,canvasProjectGone:false,pendingRemoteUpdatedAt:0,
         pendingAgentMergeFingerprint:'',pendingAgentMergeUndo:false,conversationCanvasLastAcceptedRevision:0,
         conversationTaskPolls:new Map(),CONVERSATION_MAX_NOT_FOUND_POLLS:30,smartGenerationNodeRevisions:new Map(),
         smartNodeRunTokens:new Map(),smartRunTokens:new Map(),projectMediaImportCache:new Map(),activeProjectMediaImports:0,
@@ -82,6 +82,7 @@ function editor(initial=seed()){
         requests.push({url,method,options,body});
         if(method==='GET') return e.onGet ? e.onGet(url) : get(url);
         if(method==='PATCH'&&url===`${projectUrl}/canvas`){
+            if(body.base_revision!==server.revision) return response({detail:{canvas:server}},409);
             for(const mutation of body.mutations){
                 if(mutation.op==='set_canvas_meta'){
                     const {op,...meta}=mutation;
@@ -93,7 +94,7 @@ function editor(initial=seed()){
                 if(index<0) server.nodes.push(copy(mutation.node));else server.nodes[index]=copy(mutation.node);
             }
             server.revision++;server.updated_at++;
-            return response({saved:true,canvas:server,revision:server.revision, saved_revision:server.revision,updated_at:server.updated_at});
+            return response({saved:true,revision:server.revision,saved_revision:server.revision,updated_at:server.updated_at});
         }
         throw new Error(`Unexpected ${method} ${url}`);
     };
@@ -207,6 +208,7 @@ test('a stale formal GET confirms only its original intent and does not roll bac
     assert.deepEqual(fromContext(e.node().messages),[formal()]);
     assert.equal(await e.ctx.saveCanvas(),true,JSON.stringify(e.harness.toasts));
     assert.deepEqual(e.requests.map(r=>[r.method,r.url]),[['GET',taskUrl()],['PATCH',`${projectUrl}/canvas`]]);
+    assert.equal(e.requests[1].body.base_revision,9,'the stale receipt cannot become the PATCH base');
     const saved=e.server();assert.equal(saved.nodes[0].title,'unsaved conversation title');
     assert.equal(saved.nodes.find(n=>n.id==='other').text,'unsaved sibling');
     assert.deepEqual(saved.nodes[0].pendingActionResumes,[],'later autosave cannot revive the consumed intent');

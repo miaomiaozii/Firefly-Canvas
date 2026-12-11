@@ -160,6 +160,7 @@ CATEGORY_BY_NAME = {
     "reconcileCanvasDeltaMediaReferences": "util",
     "refreshProjectMediaLibraryItems": "hub",
     "applyMergedServerCanvas": "hub",
+    "requireSmartCanvasAuthority": "hub",
     "canvasSyncInFlight": "state",
     "filterDanglingProjectMediaImages": "hub",
     "receiveAgentSettingsCanvas": "hub",

@@ -934,6 +934,7 @@ test('original restore uses the unified receiver and preserves post-request loca
     e.ctx.persistedDurableSnapshot=e.ctx.FireflyProjectCanvasMutations.durableSnapshotFromCanvas(e.ctx.canvasForStorage());
     let resolveRestore,server=fromContext(e.ctx.canvasForStorage());
     e.ctx.fetch=async(url,options={})=>{
+        if(url === '/api/canvases/unit-392') return {ok:true,status:200,json:async()=>({canvas:structuredClone(server)})};
         if(url.endsWith('/original/restore'))return new Promise(resolve=>{resolveRestore=resolve;});
         if(options.method==='PATCH'){
             for(const mutation of JSON.parse(options.body).mutations){
@@ -953,6 +954,7 @@ test('original restore uses the unified receiver and preserves post-request loca
     e.node('original').text='late local';e.ctx.scheduleSave();
     resolveRestore({ok:true,json:async()=>({canvas:restored})});
     await restoring;
+    assert.ok(await e.ctx.refreshSmartCanvasAuthority(e.ctx.smartCanvasPendingState()));
     assert.ok(e.node('remote'));
     assert.equal(e.node('original').text,'late local');
     assert.equal(e.node('photo').userTouchedAt,null);
@@ -966,6 +968,7 @@ test('delete original scopes T to the exact output owner and restores its previo
     e.ctx.applyMergedServerCanvas(server);
     const response=data=>({ok:true,status:200,json:async()=>structuredClone(data)});
     e.ctx.fetch=async(url,options={})=>{
+        if(url === '/api/canvases/unit-392') return response({canvas:server});
         if(url.endsWith('/original/delete')){
             server.nodes[0].images=[];server.history[0].outputs=[];server.revision++;
             server.nodes.push({...original(),id:'remote'});
@@ -1066,6 +1069,7 @@ test('canvas plus original deletion is one undo step restoring both its image an
     e.ctx.applyMergedServerCanvas(server);
     const response=data=>({ok:true,status:200,json:async()=>structuredClone(data)});
     e.ctx.fetch=async(url,options={})=>{
+        if(url === '/api/canvases/unit-392') return response({canvas:server});
         if(url.endsWith('/original/delete')){server.history[0].outputs=[sibling];server.revision++;return response({canvas:server,deleted:{deletion_id:'d',result_node_id:'photo',output_id:'out-a'}});}
         if(url.endsWith('/original/restore')){server.history[0].outputs=[image,sibling];server.revision++;return response({canvas:server});}
         if(options.method==='PATCH'){

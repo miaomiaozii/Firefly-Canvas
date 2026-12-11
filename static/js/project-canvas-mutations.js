@@ -353,7 +353,13 @@
                 if(base !== undefined && remote === undefined) continue;
                 let node;
                 try {
-                    node = mergeThreeWay(base, mutation.node, remote);
+                    const local = clone(mutation.node);
+                    if(remote?.type === types.NODE_TYPE_IMAGE || remote?.type === 'image'){
+                        // Registered tasks belong to Store. UI-local decorations are not concurrent edits.
+                        if(base && Object.hasOwn(base, 'pendingTasks')) local.pendingTasks = base.pendingTasks;
+                        else delete local.pendingTasks;
+                    }
+                    node = mergeThreeWay(base, local, remote);
                 } catch(error){
                     if(error?.name === 'CanvasCollectionConflict' && error.field) error.nodeId = id;
                     throw error;

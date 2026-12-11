@@ -7,6 +7,23 @@ import {editor, declarations} from './smart-human-handlers-harness-392.mjs';
 import {evaluate, fromContext, loadModules} from './harness.mjs';
 
 const copy = value => structuredClone(value);
+const response=(data,ok=true)=>{
+    const body=copy(data);
+    return {ok,status:ok?200:500,json:async()=>body};
+};
+const isCanvasGet=(url,{method='GET'},canvasId)=>method==='GET' && url===`/api/canvases/${encodeURIComponent(canvasId)}`;
+const saveAck=canvas=>response({saved:true,revision:canvas.revision,saved_revision:canvas.revision});
+function saveNodeMutations(server,options){
+    const {base_revision,mutations}=JSON.parse(options.body);
+    assert.equal(base_revision,server.revision);
+    for(const mutation of mutations){
+        assert.equal(mutation.op,'upsert_node');
+        const index=server.nodes.findIndex(n=>n.id===mutation.node.id);
+        if(index<0) server.nodes.push(mutation.node); else server.nodes[index]=mutation.node;
+    }
+    server.revision++;
+    return saveAck(server);
+}
 const image = (id, output) => ({asset_id:id, output_id:output, kind:'image', url:`/media/${id}.png`});
 const a=image('asset-a','output-a'), b=image('asset-b','output-b'), c=image('asset-c','output-c');
 const record=(id, outputs) => ({id, status:'succeeded', result_node_id:id+'-node', outputs, prompt:id});
@@ -25,7 +42,7 @@ function fixture(){
     let fail=false;
     const before=copy(server);
     e.ctx.fetch=async(url, options={})=>{
-        const response=(data,ok=true)=>({ok,status:ok?200:500,json:async()=>copy(data)});
+        if(isCanvasGet(url,options,e.ctx.canvasId)) return response({canvas:server});
         if(url.endsWith('/history/delete')){
             if(fail) return response({detail:'delete failed visibly'},false);
             const {history_id}=JSON.parse(options.body);
@@ -98,14 +115,19 @@ test('real store responses refresh a mounted list across broadcast-before-respon
         return fresh.harness.element('smartHistoryList').innerHTML;
     };
     assert.match(html(),/data-canvas-history-id="one"/);
-    let stage=0;
-    e.ctx.fetch=async(url)=>{
-        if(url.endsWith('/canvas')) return {ok:true,status:200,json:async()=>({saved:true,revision:data.occurrence.canvas.revision, saved_revision:data.occurrence.canvas.revision})};
-        const body=[data.occurrence,data.restored,data.wide,data.wide_restored,data.history_deleted][stage++];
-        assert.match(url, [/original\/delete$/, /original\/restore$/, /original\/delete-project-wide$/, /original\/restore-project-wide$/, /history\/delete$/][stage-1]);
-        e.ctx.applyMergedServerCanvas(body.canvas);
+    let stage=0, server=copy(data.before);
+    e.ctx.fetch=async(url,options={})=>{
+        if(isCanvasGet(url,options,e.ctx.canvasId)) return response({canvas:server});
+        if(options.method==='PATCH' && url.endsWith('/canvas')) return saveNodeMutations(server,options);
+        assert.match(url, [/original\/delete$/, /original\/restore$/, /original\/delete-project-wide$/, /original\/restore-project-wide$/, /history\/delete$/][stage]);
+        assert.equal(JSON.parse(options.body).base_revision,server.revision);
+        const body=copy([data.occurrence,data.restored,data.wide,data.wide_restored,data.history_deleted][stage++]);
+        // The scripted Store snapshots omit the editor's intervening PATCHes.
+        body.canvas.revision=server.revision+1;
+        server=body.canvas;
+        e.ctx.applyMergedServerCanvas(server);
         e.harness.flushRafs();
-        return {ok:true,status:200,json:async()=>copy(body)};
+        return response(body);
     };
     await e.ctx.deleteSmartProjectOriginal('one',0);
     assert.equal(stage,1,JSON.stringify(e.harness.toasts));
@@ -126,7 +148,7 @@ test('real store responses refresh a mounted list across broadcast-before-respon
     assert.equal(activeCount(),1);
     assert.doesNotMatch(coldHtml(data.wide.canvas), /data-canvas-history-id="one"/);
     assert.match(coldHtml(data.wide.canvas), /data-canvas-history-id="multi"/);
-    e.ctx.applyMergedServerCanvas(data.wide.canvas);
+    e.ctx.applyMergedServerCanvas(server);
     e.ctx.renderSmartCanvasHistory();
     assert.doesNotMatch(html(), /data-canvas-history-id="one"/);
     await e.ctx.performUndo();
@@ -134,6 +156,9 @@ test('real store responses refresh a mounted list across broadcast-before-respon
     assert.match(html(), /data-canvas-history-id="one"/);
     assert.equal(activeCount(),1);
     assert.match(coldHtml(data.wide_restored.canvas), /data-canvas-history-id="one"/);
+    // Deletion itself must re-read authority after flushing the pending edit.
+    e.node('other-node').x=321;
+    e.ctx.scheduleSave();
     await e.ctx.deleteCanvasLogEntry('one');
     assert.equal(stage,5,JSON.stringify(e.harness.toasts));
     assert.ok(!html().includes('data-canvas-history-id="one"'),JSON.stringify(e.harness.toasts));
@@ -185,19 +210,13 @@ test('project-wide delete settles a pending copied asset before server deletion'
     e.ctx.observeSmartCanvasPending();
     assert.equal(evaluate(e.ctx,'smartCanvasPendingState().journal.hasPending()'),true);
     e.ctx.fetch=async(url,options={})=>{
-        const response=data=>({ok:true,status:200,json:async()=>copy(data)});
-        if(url.endsWith('/canvas')){
+        if(options.method==='PATCH' && url.endsWith('/canvas')){
             calls.push('save');
-            const body=JSON.parse(options.body);
-            assert.equal(body.base_revision,server.revision);
-            for(const mutation of body.mutations){
-                if(mutation.op==='upsert_node'){
-                    const index=server.nodes.findIndex(n=>n.id===mutation.node.id);
-                    if(index<0) server.nodes.push(copy(mutation.node)); else server.nodes[index]=copy(mutation.node);
-                }
-            }
-            server.revision++;
-            return response({saved:true,revision:server.revision, saved_revision:server.revision});
+            return saveNodeMutations(server,options);
+        }
+        if(isCanvasGet(url,options,e.ctx.canvasId)){
+            calls.push('get');
+            return response({canvas:server});
         }
         if(url.endsWith('/flush')){calls.push('flush');return response({saved:true,revision:server.revision});}
         assert.match(url,/original\/delete-project-wide$/);
@@ -210,7 +229,7 @@ test('project-wide delete settles a pending copied asset before server deletion'
     };
     await e.ctx.deleteProjectOriginalWide('asset-a');
     assert.equal(e.node('other-node').images.some(item=>item.asset_id==='asset-a'),false,'local copy must not survive the server deletion');
-    assert.deepEqual(calls,['save','delete'],JSON.stringify(e.harness.toasts));
+    assert.deepEqual(calls,['save','get','delete'],JSON.stringify(e.harness.toasts));
     assert.equal(server.nodes.find(n=>n.id==='other-node').images.some(item=>item.asset_id==='asset-a'),false);
     assert.equal(evaluate(e.ctx,'smartCanvasPendingState().journal.hasPending()'),false);
 });
@@ -230,23 +249,30 @@ test('pending copied asset is saved and removed using real project-store delete 
     e.ctx.observeSmartCanvasPending();
     assert.equal(evaluate(e.ctx,'smartCanvasPendingState().journal.hasPending()'),true);
     const calls=[];
+    let server=data.before;
     e.ctx.fetch=async(url,options={})=>{
-        if(url.endsWith('/canvas')){
+        if(options.method==='PATCH' && url.endsWith('/canvas')){
             calls.push('save');
             const body=JSON.parse(options.body);
             assert.equal(body.base_revision,data.before.revision);
             const savedNode=body.mutations.find(m=>m.op==='upsert_node'&&m.node.id==='other-node').node;
             assert.deepEqual(savedNode.images.map(item=>item.asset_id),data.after_save.nodes.find(n=>n.id==='other-node').images.map(item=>item.asset_id));
-            return {ok:true,status:200,json:async()=>({saved:true,revision:data.after_save.revision, saved_revision:data.after_save.revision})};
+            server=data.after_save;
+            return saveAck(server);
+        }
+        if(isCanvasGet(url,options,e.ctx.canvasId)){
+            calls.push('get');
+            return response({canvas:server});
         }
         assert.match(url,/original\/delete-project-wide$/);
         calls.push('delete');
         assert.equal(JSON.parse(options.body).base_revision,data.after_save.revision);
-        return {ok:true,status:200,json:async()=>copy(data.deleted)};
+        server=data.deleted.canvas;
+        return response(data.deleted);
     };
     await e.ctx.deleteProjectOriginalWide(data.asset);
     assert.equal(e.node('other-node').images.some(item=>item.asset_id===data.asset),false,JSON.stringify(e.harness.toasts));
-    assert.deepEqual(calls,['save','delete']);
+    assert.deepEqual(calls,['save','get','delete']);
     assert.equal(data.deleted.canvas.nodes.find(n=>n.id==='other-node').images.some(item=>item.asset_id===data.asset),false);
     assert.equal(evaluate(e.ctx,'smartCanvasPendingState().journal.hasPending()'),false);
 });

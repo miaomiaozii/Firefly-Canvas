@@ -227,10 +227,11 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #639: adopt retired image receipts through the task owner and share one render projection.
         # #717: let explicit mask selection share the connection and undo boundaries (ADR 0020).
         # #727: reuse both owners to size active and settled batches without inferring task identity.
-        self.assertEqual(rev["reverse_names"], 298)
-        self.assertEqual(rev["reverse_core_refs"], 1107)
-        self.assertEqual(rev["core_dominant_names"], 195)
-        self.assertEqual(rev["core_dominant_core_refs"], 895)
+        # #738: the save owner keeps its baseline; task receipts no longer mutate it.
+        self.assertEqual(rev["reverse_names"], 297)
+        self.assertEqual(rev["reverse_core_refs"], 1105)
+        self.assertEqual(rev["core_dominant_names"], 196)
+        self.assertEqual(rev["core_dominant_core_refs"], 899)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):

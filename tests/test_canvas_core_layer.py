@@ -113,7 +113,6 @@ MODULE_OWNED = {
     # #200 从 smart-canvas.js 搬回（只被本模块引用、核心不调用）：
     "canvas-generation-tasks.js": (
         "SMART_REFERENCE_IMAGE_MAX",
-        "persistedCoreSnapshot",
         "promptNodeLLMInputText",
         "videoProviderPlatform",
         "rhMediaForRun",
@@ -179,7 +178,7 @@ REVERSE_REFERENCE_CEILINGS = {
     # cascade 里即梦相关发图路径引用，净 -1 核心引用（2026-10-29 实测，棘轮随之收紧）。
     # #465：API 复用走模型策略接口，其他引擎刷新输入面板，不从历史模块读取选择器内部状态。
     "canvas-media-history.js": 102,  # #638: history opens independently of the asset panel.
-    "canvas-generation-tasks.js": 108,  # #641: repaint partial results and retry controls through the existing interface.
+    "canvas-generation-tasks.js": 109,  # #738: terminal receipts request complete canvas authority through the save owner.
     # jimeng 发图/发视频/轮询/取回整块（-15 核心引用，2026-10-29 实测），棘轮随之收紧。
     # 101 -> 103：#237 stop≠error 中性终态在本模块新增 scheduleStateSave/scheduleSave/
     # render/trf 引用 +17，#236 合入后净 -15，结算 103（origin/main 实测 2026-10-29，

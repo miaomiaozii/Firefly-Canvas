@@ -22,7 +22,7 @@ function setup(nodes = seed()) {
     const m = editor(copy(nodes));
     const { ctx, harness } = m;
     loadModules(ctx, ['canvas-agent-navigation.js', 'canvas-agent-tui.js']);
-    evaluate(ctx, 'canvas.revision=4; canvas.updated_at=400;');
+    evaluate(ctx, 'canvas.revision=4; canvas.updated_at=400; advanceSmartCanvasShadow(canvas);');
     const state = ctx.getAgentTuiState('agent');
     state.historyLoaded = true;
     state.socket = { readyState: 1, close() {} };
@@ -125,6 +125,7 @@ for (const dock of [null, 'left', 'right']) {
 for (const mode of ['network', 'http', 'non-json', 'no-canvas', 'wrong-project', 'wrong-canvas', 'older-revision']) {
     test(`bound autonomy choice cannot persist or select an unsuccessful receipt: ${mode}`, async () => {
         const m = setup(), before = m.stored();
+        assert.equal(evaluate(m.ctx, 'smartCanvasServerShadow.revision'), 4);
         m.click('autonomous');
         const call = m.calls[0];
         assertRequest(call, 'autonomous');
