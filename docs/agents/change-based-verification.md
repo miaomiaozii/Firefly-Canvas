@@ -73,6 +73,13 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 - 图的提交落后超过 50 个提交，或距上次整图重建（L2 或回退全量）超过 50 个提交，即视为过期，L0/L1 都退回全量。增量并图不重置后一个期限，所以 L2 停摆时提交仍会变慢。
 - 成本档：`python -B tools/tia/cost_tiers.py` 打印每个测试文件的快/中/慢档，数据来自 `tools/fullpytest_durations.json`。刷新：用 L2 输出目录里的 `seed/durations.json` 替换后提交。改这张表不回退全量，会选 `tests/test_fullpytest_durations_694.py`（用 `fullpytest_par` 和 `cost_tiers` 各读一遍并校验）和图里读它的测试；改 `tools/fullpytest_par.py` 仍回退。
 
+## 不进门禁的测试代码
+
+L0–L2 都不跑的测试代码只有下面两类，都靠手动跑（#716 盘点后登记）。新写的测试脚本要么进门禁（被 pytest 收集、列进 `tests/test_browser_runner_journeys.py` 的 `CASES` 或 `tests/browser_manifest_journeys.py` 的 `MANIFEST_CASES`、或者由收集到的测试拉起），要么登记到这里并写明理由，否则删掉。
+
+- `tools/e2e/*.sh`、`tools/e2e/scenario_preamble.js`、`tools/e2e_qa.sh`、`tools/e2e_shot_diff.py`：#360 的真浏览器验收，起隔离的 31xx 实例，用 Tabbit 发真实指针事件。只在 L3 或改到对应交互时手动跑：`python tests/tabbit_e2e_evidence.py --suite tools/e2e_qa.sh`（场景脚本同理），截图对比用 `python tools/e2e_shot_diff.py`。驱动 `tests/tabbit_e2e_evidence.py` 和夹具 `tools/e2e/e2e_harness.py` 本身由 `tests/test_tabbit_e2e_runner.py` 覆盖。
+- `tests/eval/agent_plan/tool_cases.py`：真实附件 → 对话 → REST/MCP 工具评测，要库外夹具，文件名不带 `test_`，默认不收集。用法见 `tests/eval/agent_plan/README.md`。
+
 ## 常见坑
 
 - 新加的测试 helper、夹具文件、浏览器旅程，在下一次 L2 之前图里没有记录。改到的测试文件会被直接选中，但「被新文件读的旧文件」要等 L2 后才有边。
