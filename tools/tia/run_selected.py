@@ -60,6 +60,19 @@ def common_dir() -> Path:
     return (path if path.is_absolute() else st.ROOT / path).resolve() / "tia"
 
 
+# Tabbit 任务脚本（tests/tabbit_quiet_exit.js）由 Tabbit 当异步函数体执行，顶层 await 和 return 都合法，
+# node --check 按脚本或模块解析都会报错（b08b8668 上 292 个 js 只有它一个）。AsyncFunction 构造器只编译不执行，
+# 真的语法错照样报。static/ 下的由浏览器载入，不放宽。
+ASYNC_BODY_CHECK = ("const body = require('fs').readFileSync(process.argv[1], 'utf8');"
+                    "new (Object.getPrototypeOf(async function () {}).constructor)(body);")
+
+
+def _parses_as_async_body(node: str, path: Path, tree: Path) -> bool:
+    done = subprocess.run([node, "-e", ASYNC_BODY_CHECK, str(path)], cwd=tree, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=60)
+    return done.returncode == 0
+
+
 def run_checks(checks: list[dict], tree: Path, env: dict[str, str]) -> list[dict]:
     """L0 的逐文件检查。读工作树里的文件：pre-commit 传入的 head 是工作树（含未暂存改动）写出的树。"""
     node = fpp.gate.trusted_node_executable() if checks else ""
@@ -72,8 +85,11 @@ def run_checks(checks: list[dict], tree: Path, env: dict[str, str]) -> list[dict
             for path in files:
                 done = subprocess.run([node, "--check", str(path)], cwd=tree, capture_output=True, text=True,
                                       encoding="utf-8", errors="replace", timeout=60)
+                relative = path.relative_to(tree).as_posix()
+                if done.returncode and not relative.startswith("static/") and _parses_as_async_body(node, path, tree):
+                    continue
                 if done.returncode:
-                    problems.append(f"{path.relative_to(tree).as_posix()}: {done.stderr.strip()[:300]}")
+                    problems.append(f"{relative}: {done.stderr.strip()[:300]}")
         elif check["id"] == "py-compile":
             for path in files:
                 try:
@@ -87,13 +103,14 @@ def run_checks(checks: list[dict], tree: Path, env: dict[str, str]) -> list[dict
                 except (ValueError, UnicodeError) as error:
                     problems.append(f"{path.relative_to(tree).as_posix()}: {error}")
         elif check["id"] == "utf8-lf":
+            kept = set(check.get("crlf_kept", ()))
             for path in files:
                 data = path.read_bytes()
                 try:
                     data.decode("utf-8")
                 except UnicodeError as error:
                     problems.append(f"{path.relative_to(tree).as_posix()}: 不是 UTF-8（{error}）")
-                if b"\r\n" in data:
+                if b"\r\n" in data and path.relative_to(tree).as_posix() not in kept:
                     problems.append(f"{path.relative_to(tree).as_posix()}: CRLF 换行")
         elif check["id"] == "i18n-validate":
             done = subprocess.run([node, "static/js/i18n/validate-i18n.js"], cwd=tree, capture_output=True,
@@ -118,16 +135,29 @@ SPLIT_PER_CASE = ("tests/test_browser_runner_journeys.py",)
 FRESH_PROCESS_SECONDS = 1.5
 
 
+def _entry_seconds(entry: str, seconds: dict[str, float], by_file: dict[str, list[tuple[str, float]]]) -> float | None:
+    if entry in seconds:
+        return seconds[entry]
+    cases = [value for nodeid, value in by_file.get(entry.split("::", 1)[0], ())
+             if "::" not in entry or nodeid.startswith((entry + "::", entry + "["))]
+    return sum(cases) if cases else None
+
+
 def _packed_keys(nodeids: list[str], seconds: dict[str, float], workers: int,
                  isolate: set[str]) -> tuple[list[list[str]], dict[str, list[str]]]:
     by_key: dict[str, list[str]] = {}
     for nodeid in nodeids:
         file = nodeid.split("::", 1)[0]
         by_key.setdefault(nodeid if file in SPLIT_PER_CASE else file, []).append(nodeid)
+    # 整文件条目（整仓扫描守卫）按图里该文件各用例之和算：b08b8668 的 L0 把三个守卫当慢档，两槽 3.7 s 对 16.8 s。
     # 图里没有秒数的（新测试文件、图之后新增的用例）按慢档排，免得和旅程一类的大文件装进同一个箱子。
-    weight = {key: sum(seconds[nodeid] for nodeid in members if nodeid in seconds)
-              if any(nodeid in seconds for nodeid in members) else cost_tiers.UNKNOWN_FILE_SECONDS
-              for key, members in by_key.items()}
+    by_file: dict[str, list[tuple[str, float]]] = {}
+    for nodeid, value in seconds.items():
+        by_file.setdefault(nodeid.split("::", 1)[0], []).append((nodeid, value))
+    weight = {}
+    for key, members in by_key.items():
+        known = [cost for cost in (_entry_seconds(member, seconds, by_file) for member in members) if cost is not None]
+        weight[key] = sum(known) if known else cost_tiers.UNKNOWN_FILE_SECONDS
     for key in weight:
         if key.split("::", 1)[0] in isolate:
             weight[key] += FRESH_PROCESS_SECONDS
@@ -331,7 +361,7 @@ def scan_then_fall_back(summary: dict, scans: list[str], tree: Path, out: Path |
 def checks_only(graph: st.Graph, base: str | None, head: str, tree: Path, budget: float) -> tuple[int, dict, list]:
     rows = st.changed_files(base or graph.commit, head)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    checks = run_checks(planner.per_file_checks(rows, head), tree, env)
+    checks = run_checks(planner.per_file_checks(rows, base or graph.commit), tree, env)
     summary = {"level": None, "full": [f"依赖图规划超过 L0 预算 {budget:g} s：只做了逐文件检查，测试交给 fast 档"],
                "alarms": [], "docs_only": False, "forced_suites": [], "checks": checks}
     scans = planner.repo_scan_tests(planner.load_rules(), changed_paths(rows))["L0"]

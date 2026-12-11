@@ -736,6 +736,87 @@ class UnknownCostTierTests(unittest.TestCase):
         groups = RS.groups_for([self.NEW, *quick], {nodeid: 1.0 for nodeid in quick}, 2)
         self.assertIn([self.NEW], groups)
 
+    def test_whole_file_entry_is_packed_by_its_cases_in_the_graph(self):
+        # b08b8668 的 L0：三个整仓守卫以整文件写进选择文件，按慢档装箱，两槽实测 3.1 s 对 16.1 s。
+        # 文件名和秒数照搬那次：同为慢档时装箱按名字排，换名字就复现不了。
+        scope, hygiene = "tests/test_browser_runner_scope_guard.py", "tests/test_repo_hygiene.py"
+        dup = "tests/test_duplicate_top_level_functions.py"
+        seconds = {f"{scope}::T::test_a": 3.0, f"{scope}::T::test_b": 0.05, f"{hygiene}::test_a": 0.8,
+                   f"{dup}::test_inventory": 7.0, f"{dup}::test_baseline": 1.17,
+                   "tests/test_browser_process.py::T::test_launch": 6.97,
+                   "tests/test_generation_dependency_582.py::test_specs": 0.1,
+                   "tests/test_terminology_guard.py::T::test_terms": 3.17}
+        whole = [scope, hygiene, dup]
+        cases = ["tests/test_browser_process.py::T::test_launch", "tests/test_generation_dependency_582.py::test_specs",
+                 "tests/test_terminology_guard.py::T::test_terms"]
+
+        def cost(entry):
+            if "::" in entry:
+                return seconds[entry]
+            return sum(value for nodeid, value in seconds.items() if nodeid.split("::", 1)[0] == entry)
+
+        groups = RS.groups_for(whole + cases, seconds, 2)
+        self.assertEqual(sorted(entry for group in groups for entry in group), sorted(whole + cases))
+        self.assertLessEqual(max(sum(cost(entry) for entry in group) for group in groups), 12.0)
+
+
+class PerFileCheckTests(unittest.TestCase):
+    """L0 逐文件检查只拦这次带进来的问题。
+
+    6ba24d15 的 L0 测试全绿：node-check 对 Tabbit 任务脚本是假红；utf8-lf 是真红（这次把
+    tests/tabbit_e2e_evidence.py 从 LF 改成了 CRLF），但之后再改这个文件的提交不该为它判红。
+    """
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="tia694-")
+        self.addCleanup(temp.cleanup)
+        self.tree = Path(temp.name)
+
+    def write(self, path: str, data: bytes) -> str:
+        target = self.tree / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return path
+
+    def check(self, rows, base_blobs: dict[str, str]) -> dict[str, list[str]]:
+        def show(commit, path):
+            return base_blobs.get(path)
+        with mock.patch.object(RS.planner.st, "show", side_effect=show):
+            checks = RS.planner.per_file_checks(rows, "base694")
+        # i18n-validate 是整仓扫描，临时目录里没有它的脚本。
+        checks = [item for item in checks if item["id"] in ("node-check", "utf8-lf")]
+        return {item["id"]: item["problems"] for item in RS.run_checks(checks, self.tree, {})}
+
+    def test_tabbit_task_script_is_checked_as_an_async_function_body(self):
+        # tests/tabbit_quiet_exit.js 由 Tabbit 当异步函数体执行：顶层 await 和 return 都合法。
+        script = self.write("tests/tabbit_quiet_694.js",
+                            b"const report = [];\nfor (const p of pages()) { await p.title(); }\nreturn report;\n")
+        broken = self.write("tests/tabbit_broken_694.js", b"const report = ;\nawait pages();\n")
+        problems = self.check([("A", None, script), ("A", None, broken)], {})
+        self.assertEqual([problem.split(":", 1)[0] for problem in problems["node-check"]], [broken])
+
+    def test_static_script_shaped_like_a_task_body_stays_red(self):
+        # static/ 下的由浏览器载入，顶层 return 是真错误。单独的顶层 await 不算：Node 24 会按 ES 模块重新解析。
+        page = self.write("static/js/page_694.js", b"await fetch('/x');\nreturn 1;\n")
+        problems = self.check([("A", None, page)], {})
+        self.assertEqual(len(problems["node-check"]), 1, problems)
+
+    def test_file_stored_with_crlf_is_not_red_for_keeping_it(self):
+        # b08b8668 上 tests/tabbit_e2e_evidence.py 已是 CRLF（292/292 行）。
+        kept = self.write("tests/evidence_694.py", b"a = 1\r\nb = 2\r\nc = 3\r\n")
+        problems = self.check([("M", kept, kept)], {kept: "a = 1\r\nb = 2\r\n"})
+        self.assertEqual(problems["utf8-lf"], [])
+
+    def test_newly_introduced_crlf_is_red(self):
+        # turned 就是 6ba24d15 那一下：base 是 LF，提交后整文件 CRLF。
+        turned = self.write("tests/turned_694.py", b"a = 1\r\nb = 2\r\n")
+        added = self.write("tests/added_694.py", b"a = 1\r\n")
+        moved = self.write("tests/moved_694.py", b"a = 1\r\n")
+        problems = self.check([("M", turned, turned), ("A", None, added), ("R", "tests/old_694.py", moved)],
+                              {turned: "a = 1\nb = 2\n", "tests/old_694.py": "a = 1\n"})
+        self.assertEqual(sorted(problem.split(":", 1)[0] for problem in problems["utf8-lf"]),
+                         sorted([turned, added, moved]))
+
 
 if __name__ == "__main__":
     unittest.main()

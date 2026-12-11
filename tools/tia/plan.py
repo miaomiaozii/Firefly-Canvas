@@ -139,7 +139,7 @@ def comment_only(base: str, head: str, old_path: str | None, new_path: str | Non
         return False
 
 
-def per_file_checks(rows, head: str) -> list[dict]:
+def per_file_checks(rows, base: str) -> list[dict]:
     checks = []
     paths = [new for status, _, new in rows if new]
     js = [path for path in paths if PurePosixPath(path).suffix in (".js", ".mjs", ".cjs")]
@@ -153,7 +153,10 @@ def per_file_checks(rows, head: str) -> list[dict]:
     if data:
         checks.append({"id": "json-parse", "files": data, "why": "格式"})
     if text:
-        checks.append({"id": "utf8-lf", "files": text, "why": "编码 UTF-8、换行 LF"})
+        # 只拦这次带进来的 CRLF。base 上已是 CRLF 的（b08b8668 的 tests/tabbit_e2e_evidence.py，6ba24d15 把它从 LF
+        # 改成了 CRLF）再改一行不判红，否则每个碰它的提交都得顺手整文件换行；同 l2_full.tree_problems。
+        kept = [new for _, old, new in rows if new in text and old and "\r\n" in (st.show(base, old) or "")]
+        checks.append({"id": "utf8-lf", "files": text, "crlf_kept": kept, "why": "编码 UTF-8、换行 LF"})
     if any(path.startswith("static/") and PurePosixPath(path).suffix in (".js", ".html") for path in paths):
         checks.append({"id": "i18n-validate", "files": [], "why": "fast:i18n-validate（全局扫描，约 1-2 s）"})
     if any(fnmatch.fnmatch(path, pattern) for path in paths for pattern in DOC_PATTERNS):
@@ -292,7 +295,7 @@ def plan(graph: st.Graph, base: str, head: str, raise_to: str | None = None, rep
     return {
         "base": base, "head": head, "level": levels[level_index], "files": files, "alarms": alarms,
         "docs_only": docs_only, "full": full, "forced_suites": forced_suites, "notes": selected["notes"],
-        "L0": {"checks": per_file_checks(rows, head), "tests": l0, "commands": l0_commands,
+        "L0": {"checks": per_file_checks(rows, base), "tests": l0, "commands": l0_commands,
                "fast_selected": len(fast),
                "sandbox_sentinels": sentinels, "exclude": l2_only,
                "repo_scan": [nodeid for nodeid in scans["L0"] if nodeid not in l2_only],
