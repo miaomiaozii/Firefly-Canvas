@@ -187,10 +187,10 @@ def test_704_soon_multipart_edit_rejects_mask_instead_of_uploading_it(monkeypatc
 
 
 class MaskEditHarness:
-    def __init__(self, path, monkeypatch, base_size=(1024, 1024), providers=None):
+    def __init__(self, path, monkeypatch, base_size=(1024, 1024), providers=None, base_image=None):
         self.store = ProjectStore(path / 'store', snapshot_delay=0)
         self.project = self.store.create_project('Local edit mask offline')['id']
-        self.base = Image.new('RGB', base_size, _BASE_RGB)
+        self.base = base_image if base_image is not None else Image.new('RGB', base_size, _BASE_RGB)
         self.original = self.store.import_media(self.project, _png_704(self.base), 'original.png', 'image/png')['asset_id']
         reference = self.store.import_media(self.project, _png_704(Image.new('RGB', (8, 8), 'blue')), 'ref.png', 'image/png')
         self.reference = reference['asset_id']
@@ -289,6 +289,27 @@ def test_704_mask_mode_settles_new_output_preserving_outside_and_upstream(mask_e
     replay = h.submit()
     assert replay.status_code == 200 and replay.json()['replayed'] is True, replay.text
     assert len(h.runware.submits) == 1
+
+
+def test_715_transparent_original_keeps_its_bytes_and_submits_only_the_binary_mask(tmp_path, monkeypatch):
+    original = Image.new('RGBA', (1024, 1024), (*_BASE_RGB, 0))
+    ImageDraw.Draw(original).rectangle((256, 256, 767, 767), fill=(*_BASE_RGB, 255))
+    original_png = _png_704(original)
+    mask = _mask()
+    h = MaskEditHarness(tmp_path, monkeypatch, base_image=original)
+    try:
+        response = h.client.post(h.endpoint + '/local-edit', json=h.body(mask=mask))
+        assert response.status_code == 200, response.text
+        [task] = h.runware.submits
+        wire_mask = task['inputs']['maskImage']
+        assert wire_mask == _data_url_704(_png_704(mask))
+        [wire_original] = task['inputs']['referenceImages']
+        assert _decode_704(wire_original).getchannel('A').tobytes() == original.getchannel('A').tobytes()
+        stored = h.client.get(f'{h.endpoint}/media/{h.original}')
+        assert stored.status_code == 200 and stored.content == original_png
+    finally:
+        h.client.close()
+        h.store.close()
 
 
 def test_704_preserve_off_keeps_the_model_result(mask_edit_704):

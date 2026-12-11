@@ -8,6 +8,7 @@ import {editor as baseEditor} from './smart-human-handlers-harness-392.mjs';
 // #704 R1 实测 1K 单张上游成本 0.047013 USD；提示按美元写（积分随 soon 汇率变化，#703 统一），不能低于它。
 const MEASURED_1K = 0.047013;
 const i18n = readFileSync(path.join(JS_DIR, 'i18n', 'smart-canvas.js'), 'utf8');
+const css = readFileSync(path.join(JS_DIR, '..', 'css', 'smart-canvas.css'), 'utf8');
 
 function editor(node){
     const e = baseEditor([
@@ -96,6 +97,19 @@ test('#704 model-mask mode sits beside the other modes with a price hint that is
     assert.equal(priceFrom('smart.localModelMask', 'zh'), '模型重绘（蒙版）');
 });
 
+for(const mode of ['modify', 'mask']){
+    test(`#715 ${mode} shows #703’s checkerboard behind the original, not on the drawing canvas`, () => {
+        const e = editor({mode});
+        const html = e.ctx.localEditBodyHtml(e.node('target'));
+        assert.match(html, /<img data-local-edit-preview src="[^"]+\/media\/picked"[^>]*><canvas data-local-edit-selection-canvas/);
+        const checkerboard = css.match(/^(:root [^{}]+)\{\s*background:repeating-conic-gradient\(var\(--raised\) 0 25%, var\(--soft\) 0 50%\)/m)?.[1];
+        const selectors = checkerboard?.trim().split(/,\s*/) || [];
+        assert.ok(selectors.includes(':root img[data-alpha]'), 'keep the shared #703 rule');
+        assert.ok(selectors.includes(':root img[data-local-edit-preview]'), `${mode} original lacks the #703 checkerboard`);
+        assert.ok(selectors.every(selector => !selector.includes('canvas')), 'the drawing surface stays clear');
+    });
+}
+
 test('#704 a mask counts only when strokes were drawn on a known original size', () => {
     const e = editor({mode:'mask', selection:[]});
     const target = e.node('target');
@@ -115,6 +129,7 @@ test('#704 submit rasterizes strokes at original size through the image-editor m
     assert.equal(await e.ctx.submitLocalEditRequest(e.node('target')), true);
     const body = JSON.parse(requests[0]);
     assert.equal(body.mode, 'mask');
+    assert.equal(body.original_asset_id, 'picked', 'submit the original media, not the decorated preview');
     assert.deepEqual(body.selection, {type:'mask', mask:'data:image/png;base64,MASK1', preserve_outside:true});
     assert.doesNotMatch(requests[0], /points/);
 
