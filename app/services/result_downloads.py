@@ -985,21 +985,23 @@ class ResultDownloads:
                     finally:
                         _PRIVATE_DOWNLOAD.reset(token)
                     from app.core import generated_image_filename, generated_image_has_alpha, validate_generated_image
+                    from app.services.agent_ops_async import run_blocking_to_completion
+                    # #722：校验和透明检测都要解码整张图（4K 约 130-165 ms），哈希要读整个文件，都不能占着事件循环。
+                    # 取消时要等线程放开文件再退出：一退出就释放结果槽锁，下一次取回会删这个文件，Windows 删不掉打开着的文件。
                     try:
                         started = time.perf_counter()
                         try:
-                            width, height, mime = validate_generated_image(path)
+                            width, height, mime = await run_blocking_to_completion(validate_generated_image, path)
                         finally:
                             record_image_decode(response, 'image', (time.perf_counter() - started) * 1000, path.stat().st_size)
-                        digest = self._digest(path)
+                        digest = await run_blocking_to_completion(self._digest, path)
                         if item.get('sha256') and digest != item['sha256']:
                             raise ProjectStoreError('结果 SHA256 校验失败')
                     except ProjectStoreError:
                         _clear_segments(path, item)
                         _clear_result_prefix(path, item, save)
                         raise
-                    # #722：透明检测要解码整张图（4K RGBA 约 130 ms），不能占着事件循环。
-                    alpha = {'has_alpha': True} if await asyncio.to_thread(generated_image_has_alpha, path) else {}
+                    alpha = {'has_alpha': True} if await run_blocking_to_completion(generated_image_has_alpha, path) else {}
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
                         generated_image_filename(item.get('index', queue['items'].index(item)), mime), mime, digest, **scope)

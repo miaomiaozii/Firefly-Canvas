@@ -3676,7 +3676,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
         value = str(image_data.get('value') or '').strip()
         local_path = _svc._main('output_file_from_url')(value)
         if local_path:
-            width, height, mime_type = validate_generated_image(local_path)
+            width, height, mime_type = await asyncio.to_thread(validate_generated_image, local_path)
             has_alpha = await asyncio.to_thread(generated_image_has_alpha, local_path)
             filename = generated_image_filename(index, mime_type)
             record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, mime_type, {**source_info, 'name': filename, 'locator': value})
@@ -3700,8 +3700,9 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
                             raise
                         log_net_error(f'在线生图结果下载失败，重试 attempt={attempt + 1}', sys.exc_info()[1])
                         await asyncio.sleep(min(8.0, 1.5 * (attempt + 1)))
-                width, height, mime_type = validate_generated_image(temporary_path)
-                has_alpha = await asyncio.to_thread(generated_image_has_alpha, temporary_path)
+                # #722：finally 会删这个临时文件。取消时要等线程放开文件再走到那里，Windows 删不掉打开着的文件。
+                width, height, mime_type = await run_blocking_to_completion(validate_generated_image, temporary_path)
+                has_alpha = await run_blocking_to_completion(generated_image_has_alpha, temporary_path)
                 filename = generated_image_filename(index, mime_type)
                 record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, temporary_path, filename, mime_type, {**source_info, 'name': filename, 'locator': value})
             finally:
