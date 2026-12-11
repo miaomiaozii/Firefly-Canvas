@@ -998,7 +998,8 @@ class ResultDownloads:
                         _clear_segments(path, item)
                         _clear_result_prefix(path, item, save)
                         raise
-                    alpha = {'has_alpha': True} if generated_image_has_alpha(path) else {}
+                    # #722：透明检测要解码整张图（4K RGBA 约 130 ms），不能占着事件循环。
+                    alpha = {'has_alpha': True} if await asyncio.to_thread(generated_image_has_alpha, path) else {}
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
                         generated_image_filename(item.get('index', queue['items'].index(item)), mime), mime, digest, **scope)
