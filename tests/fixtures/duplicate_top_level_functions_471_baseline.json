@@ -1666,7 +1666,7 @@
     },
     "main": {
       "category": "逻辑已经分叉",
-      "basis": "存在 83 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 82 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": ".qa/351-gate-limit-probe.py",
@@ -2067,11 +2067,6 @@
           "module": "tools/run_agent_eval.py",
           "ordinal": 1,
           "ast_sha256": "1ea47d82aa7615857d791ae40a41f2075ff4ead0ca632f406035aa3c8197a99f"
-        },
-        {
-          "module": "tools/test_model_specs_service.py",
-          "ordinal": 1,
-          "ast_sha256": "b8f84112b97e9dc825971b6ce93017b505b8b0f5debcd855fd4c0dda18bacd97"
         },
         {
           "module": "tools/validate_model_specs.py",

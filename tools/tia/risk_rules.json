@@ -31,7 +31,7 @@
              "app/routers/api_cloud_video.py", "app/routers/api_image_params.py", "app/routers/api_image_task_query.py",
              "app/routers/api_models.py", "app/routers/api_providers.py", "app/routers/api_online_image.py",
              "app/routers/api_runninghub.py", "app/routers/api_project_usage.py",
-             "tools/validate_model_specs.py", "tools/test_model_specs_service.py"],
+             "tools/validate_model_specs.py"],
    "suites": ["billing"]
   },
   {

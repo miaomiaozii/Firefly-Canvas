@@ -99,12 +99,12 @@ python tools/generate_model_docs.py
 python tools/validate_model_specs.py
 ```
 
-### 5. 测试工具：`tools/test_model_specs_service.py`
-**用途**: 测试 model_specs 服务模块的所有功能
+### 5. 测试：`tests/test_model_specs_service.py`
+**用途**: 测试 model_specs 服务模块的所有功能（#716 从 tools/ 迁进 pytest）
 
 **使用**:
 ```bash
-python tools/test_model_specs_service.py
+python -m pytest tests/test_model_specs_service.py
 ```
 
 ## 代码集成
@@ -171,7 +171,7 @@ OK: App integrity verified
 3. **验证一致性**:
    ```bash
    python tools/validate_model_specs.py
-   python tools/test_model_specs_service.py
+   python -m pytest tests/test_model_specs_service.py
    ```
 
 4. **测试新功能**（可选）:
@@ -191,7 +191,7 @@ OK: App integrity verified
 | `docs/MODEL_PARAMETERS.md` | 自动生成的参考文档 | ✅ 新增 |
 | `tools/generate_model_docs.py` | 文档生成脚本 | ✅ 新增 |
 | `tools/validate_model_specs.py` | 验证脚本 | ✅ 新增 |
-| `tools/test_model_specs_service.py` | 测试脚本 | ✅ 新增 |
+| `tests/test_model_specs_service.py` | 测试 | ✅ 新增 |
 | `app/core.py` | 核心代码（修改 vision 检测） | ✅ 修改 |
 
 ## 总结
