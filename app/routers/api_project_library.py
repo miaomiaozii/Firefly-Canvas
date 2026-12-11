@@ -1003,7 +1003,7 @@ async def cancel_bound_h3_image_requests(project_id, provider_id, receipt) -> bo
 
 
 async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt, *, manual=False, before_poll=None,
-                             saved_h3_urls=None):
+                             saved_h3_urls=None, log_task_id=''):
     model = receipt['model']
     task_id = receipt['task_id']
     if not manual and receipt['deadline'] <= time.time():
@@ -1015,7 +1015,8 @@ async def _reopen_image_poll(project_id, provider_id, history_id, index, receipt
         return await soon_runware.runware_nb3_reopen(provider, task_id, headers, manual=manual)
     if receipt.get('soon_native'):
         return await soon_native_recovery.soon_native_reopen(provider, task_id, headers, manual=manual,
-                                                             deadline=receipt['deadline'], origin=(history_id, index))
+                                                             deadline=receipt['deadline'],
+                                                             origin=(history_id, index, log_task_id))
     h3_channel = receipt.get('channel', 'fal') if receipt.get('soon_h3') else None
     if h3_channel:
         from app.services import soon_h3_fal as h3
@@ -2720,7 +2721,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                 try:
                     async with asyncio.timeout(min(10, _app_main.AI_REQUEST_TIMEOUT)):
                         outcome, raw = await _reopen_image_poll(
-                            project_id, task['provider_id'], history_id, index, slot, manual=True)
+                            project_id, task['provider_id'], history_id, index, slot, manual=True,
+                            log_task_id=task_id)
                         if outcome == 'failed':
                             queued = slot.get('soon_h3') or slot.get('soon_runware') or slot.get('soon_native')
                             slots[index] = {'failure': ((raw or {}).get('error') if queued else '')
@@ -2899,7 +2901,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
             try:
                 outcome, raw = await _reopen_image_poll(
                     project_id, snapshot.get('provider_id') or (snapshot.get('route') or {}).get('provider_id'),
-                    receipt['history_id'], index, slot, manual=True)
+                    receipt['history_id'], index, slot, manual=True, log_task_id=task_id)
                 if outcome not in {'completed', 'failed'}:
                     diagnostics.setdefault(outcome, (raw or {}).get('error')
                                            or ('服务商仍在生成。' if outcome == 'running' else _IMAGE_UNKNOWN))

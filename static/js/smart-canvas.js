@@ -10383,11 +10383,14 @@ async function controlProjectImageTask(historyId, taskId, action, button=null, c
         }
         if(action === 'retry' && String(taskId).startsWith('project_img_')){
             if(sourceLog?.submission_unknown === true || (sourceLog?.outputs || []).length) return;
+            const possiblyCharged = imageFailurePossiblyCharged(sourceLog?.failure);
             const confirmed = await window.ffDialog?.ask({
                 activation:'background', danger:true,
                 title:tr('smart.retryUnknownTitle'),
-                message:tr(imageFailurePossiblyCharged(sourceLog?.failure) ? 'smart.retryPossiblyCharged' : 'smart.retryConfirmedImageCharge'),
-                confirmText:tr('smart.retryUnknownConfirm'), cancelText:tr('common.cancel'),
+                message:tr(possiblyCharged ? 'smart.retryPossiblyCharged' : 'smart.retryConfirmedImageCharge'),
+                // #752：S2 的按钮要和正文同一个说法；#607 通用确认保持原按钮。
+                confirmText:tr(possiblyCharged ? 'smart.retryPossiblyChargedConfirm' : 'smart.retryUnknownConfirm'),
+                cancelText:tr('common.cancel'),
             });
             const currentLog = readSourceLog();
             if(confirmed !== true || !current()

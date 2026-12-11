@@ -27,7 +27,7 @@ from tests.test_result_download_proxy_682 import _restart, _wait
 from tests.test_soon_async_edits_590 import _KEY, _PROMPT, _PROVIDER, soon_edits_590  # noqa: F401
 from tests.quiet_server import QuietThreadingTCPServer
 from tests.test_soon_native_retrieve_720 import (  # noqa: F401
-    _CLIENT_ID, _GATEWAY_HTML, _MODEL, _RETRY_WORDING, _assert_layers, _client_task_id, _gateway_timeout,
+    _CLIENT_ID, _GATEWAY_HTML, _MODEL, _RETRY_WORDING, _TASKS, _assert_layers, _client_task_id, _gateway_timeout,
     _inline_response, _start, nb3_720,
 )
 
@@ -404,9 +404,36 @@ def test_726_manual_retrieval_logs_its_outcome(nb3_720, monkeypatch, caplog):
     assert response.status_code == 200, response.text
     _assert_layers(h, _wait(h), recovered=True)
     lines = _reopen_lines(caplog)
-    assert any(' candidate 0: ' in line and 'manual' in line and task_id in line and line.endswith(': completed')
-               and not line.startswith('[soon-native]') for line in lines), caplog.text
+    # #752：任务外的手动取回也要带 project_img 任务号，和提交、断开时的日志用同一个 grep 串起来。
+    assert any(line.startswith(f'[gen-task {h.task_id}] candidate 0 ') and 'manual' in line and task_id in line
+               and line.endswith(': completed') for line in lines), caplog.text
     assert _KEY not in caplog.text and _PROMPT not in caplog.text
+
+
+def test_752_manual_retrieval_logs_a_failed_query(nb3_720, monkeypatch, caplog):
+    h = nb3_720
+    h.post_reply = _gateway_timeout
+    h.tasks = ['running']
+    monkeypatch.setattr(snr, 'candidate_deadline', lambda: asyncio.get_running_loop().time() + 0.2)
+    _submit_698(h)
+    task_id = _client_task_id(h)
+    answer = h.receive
+
+    def broken_query(request):
+        if request.method == 'GET' and request.url.path.startswith(_TASKS):
+            raise OSError('synthetic local socket failure')
+        return answer(request)
+
+    h.receive = broken_query
+    caplog.set_level(logging.WARNING, logger=snr.logger.name)
+    caplog.clear()
+    response = h.client.get(f'/api/project-library/{h.pid}/image-generation-tasks/{h.task_id}?recover=1')
+    assert response.status_code == 200, response.text
+    lines = _reopen_lines(caplog)
+    assert any(line.startswith(f'[gen-task {h.task_id}] candidate 0 ') and task_id in line
+               and line.endswith(' raised OSError') for line in lines), caplog.text
+    assert 'synthetic local socket failure' not in caplog.text and _KEY not in caplog.text
+    assert len(h.posts) == 1
 
 
 # ---- 不能更糟：卡住的那格不再拖垮已经出图的兄弟格 ----

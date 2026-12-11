@@ -1812,7 +1812,8 @@ async function retryFailedGenerationInner(node, expectedTaskId){
             message: tr(unknownRetry
                 ? (unknownRetry.canRecover ? 'smart.retryUnknownChargeRecover' : 'smart.retryUnknownCharge')
                 : retry.possiblyCharged ? 'smart.retryPossiblyCharged' : 'smart.retryConfirmedImageCharge'),
-            confirmText: tr('smart.retryUnknownConfirm'),
+            // #752：S2 的按钮要和正文同一个说法（会再扣一次）；#607 通用确认保持原按钮。
+            confirmText: tr(!unknownRetry && retry.possiblyCharged ? 'smart.retryPossiblyChargedConfirm' : 'smart.retryUnknownConfirm'),
             cancelText: tr('common.cancel'),
             danger: true,
         });

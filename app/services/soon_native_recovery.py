@@ -465,12 +465,15 @@ class NativeSubmit:
 
 
 def _log_prefix(origin=None):
-    """任务里用 (gen-task 号, 格序号)；任务外的手动取回只有历史记录号和格序号，靠客户端任务号和原任务对上。"""
+    """标签与 apl 逐格日志同形（`[gen-task 号] candidate 格`），一次 grep 就能串起提交、断开和事后取回（#752）。"""
     scope = LOG_SCOPE.get()
     if scope:
         return f'[gen-task {scope[0]}] candidate {scope[1]}'
     if origin:
-        return f'[history {origin[0]}] candidate {origin[1]}'
+        history_id, index, *rest = origin
+        if rest and rest[0]:
+            return f'[gen-task {rest[0]}] candidate {index} (history {history_id})'
+        return f'[history {history_id}] candidate {index}'
     return '[soon-native]'
 
 
@@ -478,11 +481,18 @@ async def soon_native_reopen(provider, task_id, headers, *, manual=False, deadli
     """服务重启后的续查与手动「重新取回」。返回形状与 `runware_nb3_reopen` 一致，但保留全部候选图。
 
     `deadline` 是回执里的墙钟时间；续查只查到这里，之后保留回执，等用户手动取回。
-    `origin` 是 (历史记录号, 格序号)，只用于日志。
+    `origin` 是 (历史记录号, 格序号[, 项目生图任务号])，只用于日志。
     """
     if manual:
-        async with query_client(provider) as client:
-            outcome, value = await query(client, task_id, headers)
+        try:
+            async with query_client(provider) as client:
+                outcome, value = await query(client, task_id, headers)
+        except (Exception, asyncio.CancelledError) as exc:
+            # 只记异常类型：异常文本可能带服务商原话或地址，脱敏由上层的失败文案负责。
+            # 取消也要记：Agent 槽位取回套着 10 s 超时，超时在这里表现为取消。
+            logger.warning('%s: manual retrieval of client task %s raised %s',
+                           _log_prefix(origin), task_id, type(exc).__name__)
+            raise
         logger.warning('%s: manual retrieval of client task %s: %s', _log_prefix(origin), task_id, outcome)
         if outcome == 'failed':
             return outcome, {'error': failed_message(task_id, value), 'provider_confirmed_failure': True,

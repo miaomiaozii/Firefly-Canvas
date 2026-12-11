@@ -3294,13 +3294,13 @@ test('#607: known failure retries only the selected original after confirmation'
     assert.deepEqual(harness.fetchLog.filter(entry => entry.options?.method === 'POST').map(entry => entry.url), [`${url}/retry`]);
 });
 
-// #720 S2（用户裁定）：已扣费取不回、用量没显示退回的两种卡片，确认框要说清「会再扣一次」；
-// 其余失败沿用 #607 的通用确认。取消零提交，确定后只提交一次原快照。
-for(const [code, message] of [
-    ['CHARGE_UNCERTAIN', 'smart.retryPossiblyCharged'],
-    ['RESULT_EXPIRED', 'smart.retryPossiblyCharged'],
-    ['UNKNOWN', 'smart.retryConfirmedImageCharge'],
-    ['', 'smart.retryConfirmedImageCharge'],
+// #720 S2（用户裁定）：已扣费取不回、用量没显示退回的两种卡片，确认框要说清「会再扣一次」，按钮同一说法（#752）；
+// 其余失败沿用 #607 的通用确认和原按钮。取消零提交，确定后只提交一次原快照。
+for(const [code, message, button] of [
+    ['CHARGE_UNCERTAIN', 'smart.retryPossiblyCharged', 'smart.retryPossiblyChargedConfirm'],
+    ['RESULT_EXPIRED', 'smart.retryPossiblyCharged', 'smart.retryPossiblyChargedConfirm'],
+    ['UNKNOWN', 'smart.retryConfirmedImageCharge', 'smart.retryUnknownConfirm'],
+    ['', 'smart.retryConfirmedImageCharge', 'smart.retryUnknownConfirm'],
 ]) test(`#720 S2: card retry of a ${code || 'plain'} failure asks ${message} before one POST`, async () => {
     const taskId = 'project_img_s2';
     const node = {id:'img', type:'smart-image', images:[], failedGenerationTasks:[{taskId, error:'failed'}]};
@@ -3311,6 +3311,7 @@ for(const [code, message] of [
     let consent = false;
     ctx.ffDialog = {ask: async options => {
         asked.push(options.message);
+        assert.equal(options.confirmText, button);
         return consent;
     }};
     harness.fetchResponder = (requestUrl, options) => {

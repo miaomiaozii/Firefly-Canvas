@@ -1445,6 +1445,7 @@
         "smart.retryUnknownConfirm": { zh: "重新生成，可能再次扣费", en: "Generate again (may charge again)" },
         "smart.retryConfirmedImageCharge": { zh: "上一笔生成已失败。继续会重新提交请求，可能产生费用。", en: "The previous generation failed. Continuing sends a new request and may incur a charge." },
         "smart.retryPossiblyCharged": { zh: "这张可能已经扣费，重新生成会再扣一次，确定吗？", en: "This image may already have been charged. Generating again will charge a second time. Continue?" },
+        "smart.retryPossiblyChargedConfirm": { zh: "重新生成，会再扣一次", en: "Generate again (charges a second time)" },
         "smart.retryUnknownCharge": { zh: "上一笔生成结果未知，可能已扣费。请先核对服务商任务；继续会重新提交，可能再次扣费。", en: "The previous generation may already have been charged. Check the provider first. Continuing submits a new request and may charge you again." },
         "smart.retryUnknownChargeRecover": { zh: "上一笔生成结果未知，可能已扣费。可先取消并点击「取回」查询原结果，不会重新计费。继续会重新提交，可能再次扣费。", en: "The previous generation may already have been charged. You can cancel and click Retrieve to check for the original result at no charge. Continuing submits a new request and may charge you again." },
         "smart.recoverSubmitFailed": { zh: "恢复生图提交失败", en: "Failed to recover the image generation submit" },

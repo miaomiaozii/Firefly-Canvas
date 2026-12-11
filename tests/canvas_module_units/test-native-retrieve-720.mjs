@@ -59,11 +59,12 @@ test('a failure without a refund reads as a possible charge, never as "no result
     assert.equal(ctx.shouldShowImageFailureConfirmation(failure), false);
 });
 
-// S2（用户裁定）：可能已扣费的失败从生成记录抽屉重试，同样先用「会再扣一次」确认；取消零请求。
-for(const [code, message] of [
-    ['CHARGE_UNCERTAIN', 'smart.retryPossiblyCharged'],
-    ['RESULT_EXPIRED', 'smart.retryPossiblyCharged'],
-    ['UNKNOWN', 'smart.retryConfirmedImageCharge'],
+// S2（用户裁定）：可能已扣费的失败从生成记录抽屉重试，同样先用「会再扣一次」确认，按钮同一说法（#752）；
+// 其余失败保持 #607 的原按钮。取消零请求。
+for(const [code, message, button] of [
+    ['CHARGE_UNCERTAIN', 'smart.retryPossiblyCharged', 'smart.retryPossiblyChargedConfirm'],
+    ['RESULT_EXPIRED', 'smart.retryPossiblyCharged', 'smart.retryPossiblyChargedConfirm'],
+    ['UNKNOWN', 'smart.retryConfirmedImageCharge', 'smart.retryUnknownConfirm'],
 ]) test(`history drawer retry of a ${code} failure asks ${message} before one POST`, async () => {
     const {ctx} = editor([{id:'result', images:[]}]);
     const log = {id:'log-s2', type:'online-image', task_id:'project_img_s2', result_node_id:'result',
@@ -76,6 +77,7 @@ for(const [code, message] of [
     let consent = false;
     ctx.window.ffDialog = {ask: async options => {
         asked.push(options.message);
+        assert.equal(options.confirmText, button);
         return consent;
     }};
     ctx.fetch = async (url, options) => {
@@ -99,4 +101,10 @@ test('the second-charge warning is translated in both languages', () => {
     assert.ok(line, 'smart.retryPossiblyCharged is missing');
     assert.match(line, /zh: "这张可能已经扣费，重新生成会再扣一次，确定吗？"/);
     assert.match(line, /en: "[^"]*charge[^"]*"/i);
+    // #752：按钮和正文同一说法，不能再说「可能」。
+    const button = i18n.split(/\r?\n/).find(text => text.includes('"smart.retryPossiblyChargedConfirm"'));
+    assert.ok(button, 'smart.retryPossiblyChargedConfirm is missing');
+    assert.match(button, /zh: "[^"]*再扣一次[^"]*"/);
+    assert.doesNotMatch(button, /zh: "[^"]*可能[^"]*"/);
+    assert.match(button, /en: "[^"]*charges? a second time[^"]*"/i);
 });

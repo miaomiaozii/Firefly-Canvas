@@ -298,7 +298,7 @@ def test_720_retrieval_wording_does_not_assume_a_gateway_timeout():
     for message in (snr.RETRIEVING_LABEL, snr.MISSING_MESSAGE, snr.expired_message('ff-' + '0' * 32),
                     apl.PROJECT_IMAGE_PROGRESS_PHASES['retrieving'][1]):
         assert '网关' not in message, message
-    # 节点里一行只放得下十来个字，「不重发、不再扣费」必须在省略号之前，不能靠悬停（review r10 S3）。
+    # 节点里一行只放得下十来个字，「不重发、不再扣费」必须在省略号之前，不能靠悬停（#720）。
     assert snr.RETRIEVING_LABEL == '按任务号取回中（不重发、不再扣费）'
     i18n = (Path(__file__).parents[1] / 'static/js/i18n/smart-canvas.js').read_text(encoding='utf-8')
     assert f'"smart.phaseRetrieving": {{ zh: "{snr.RETRIEVING_LABEL}"' in i18n
@@ -515,7 +515,7 @@ def test_720_task_failure_is_retryable_only_after_a_refund(nb3_720, refunded):
 @pytest.mark.parametrize('reason', ['Model overloaded, please try again later.', '上游繁忙，请重试。'],
                          ids=['en', 'zh'])
 def test_720_provider_reason_is_quoted_and_cannot_flip_the_conclusion(nb3_720, reason):
-    # 服务商原文里的「请重试」只能作为引文出现；我们自己的话里只有「可能仍会扣费」这一个结论（review r10 S4）。
+    # 服务商原文里的「请重试」只能作为引文出现；我们自己的话里只有「可能仍会扣费」这一个结论（#720）。
     h = nb3_720
     h.post_reply = _gateway_timeout
     h.tasks = ['failure']
