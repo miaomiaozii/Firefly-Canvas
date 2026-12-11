@@ -1711,8 +1711,15 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .local-edit-mode button.active { background:var(--card); color:var(--text); box-shadow:0 1px 3px color-mix(in srgb, var(--shadow-color) 18%, var(--transparent)); }
 .local-edit-mode button:not(.active):hover { color:var(--text); }
 .local-edit-mask-price { flex:0 0 auto; margin-top:-3px; text-align:right; color:var(--muted); font-size:var(--font-micro, 10px); font-weight:700; }
-/* 角色行：单行 3 芯片（图标+角色名+状态），取代原先 3 行标签+全宽芯片 */
+/* #717: Keep role targets on one row; truncate connection names before role names. */
 .local-edit-roles { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; }
+.local-edit-roles.has-mask-role { grid-template-columns:repeat(4, minmax(0, 1fr)); }
+.local-edit-roles.has-mask-role .local-edit-role-chip { padding-inline:5px; gap:3px; }
+.local-edit-mask-options { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:6px; }
+.local-edit-mask-options label { display:flex; flex-direction:column; gap:3px; min-width:0; color:var(--muted); font-size:var(--font-caption); font-weight:650; }
+.local-edit-mask-options label.local-edit-check { flex-direction:row; align-items:center; gap:5px; cursor:pointer; }
+.local-edit-mask-options p { grid-column:1 / -1; margin:0; overflow-wrap:anywhere; color:var(--muted); font-size:var(--font-caption); }
+.local-edit-mask-options p:empty { display:none; }
 .local-edit-role-chip { min-width:0; display:flex; align-items:center; gap:5px; height:28px; padding:0 8px; border:1px dashed var(--line-2); border-radius:8px; background:transparent; color:var(--muted); font-size:var(--font-caption); font-weight:650; text-align:left; cursor:pointer; transition:border-color .15s ease, background .15s ease, color .15s ease; }
 .local-edit-role-chip svg { width:12px; height:12px; flex:0 0 auto; opacity:.85; }
 .local-edit-role-chip .local-edit-role-name { flex:0 0 auto; }
@@ -1743,6 +1750,8 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .local-edit-params label.local-edit-check { flex-direction:row; align-items:center; gap:5px; cursor:pointer; }
 .local-edit-card input[type="checkbox"] { flex:0 0 auto; width:14px; height:14px; padding:0; accent-color:var(--strong); }
 .local-edit-result { border:1px solid var(--line); border-radius:var(--radius-card, 8px); background:var(--card); overflow:hidden; }
+/* #717: Connected-mask controls add rows; scroll to the result instead of clipping it inside its card. */
+.local-edit-mask-options ~ .local-edit-result { flex-shrink:0; }
 .local-edit-result img { display:block; width:100%; height:auto; max-height:180px; object-fit:contain; background:var(--card); }
 .local-edit-footer { flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .local-edit-status { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--faint); font-size:var(--font-micro, 10px); font-weight:700; }

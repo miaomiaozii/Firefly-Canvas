@@ -225,12 +225,16 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #616: Resolve the canvas selection, then hand focus off to the Agent panel owner (ADR 0020).
         # #637 / #641: share batch geometry; project partial slots and settle pending tasks (ADR 0020).
         # #639: adopt retired image receipts through the task owner and share one render projection.
-        self.assertEqual(rev["reverse_names"], 295)
-        # #710: cell deletion reuses the partial-batch owner rather than shrinking retry geometry.
-        self.assertEqual(rev["reverse_core_refs"], 1098)
-        self.assertEqual(rev["core_dominant_names"], 196)
-        self.assertEqual(rev["core_dominant_core_refs"], 901)
+        # #717: let the connection owner resolve mask bindings before drop and replay.
+        self.assertEqual(rev["reverse_names"], 298)
+        self.assertEqual(rev["reverse_core_refs"], 1102)
+        self.assertEqual(rev["core_dominant_names"], 195)
+        self.assertEqual(rev["core_dominant_core_refs"], 892)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
+        for name, owner_refs in (("localEditConnectionRole", 1), ("localEditConnectionImage", 2),
+                                 ("isLocalEditMaskConnection", 4)):
+            row = rows[("canvas-connections.js", name)]
+            self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (1, owner_refs, "hub"))
         warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]
         self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (5, 1, "hub"))
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)

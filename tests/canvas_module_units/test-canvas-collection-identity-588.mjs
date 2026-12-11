@@ -163,6 +163,22 @@ test('#588: the actual save surface names unresolved duplicate submission keys',
     assert.deepEqual(harness.toasts, ['Synthetic subject: generation submission records needs review']);
 });
 
+test('#717: replay preserves the saved mask binding without leaving the canvas dirty', () => {
+    const {ctx} = editor([
+        {id:'mask-card', type:'smart-image', images:[{asset_id:'mask-asset', kind:'image'}]},
+        {id:'local', type:'local-edit'},
+    ]);
+    const binding = {id:'mask-edge', from:'mask-card', to:'local', kind:'input', role:'mask', asset_id:'mask-asset'};
+    ctx.binding = binding;
+    evaluate(ctx, 'canvas.connections = [binding]; refreshPersistedDurableSnapshot(canvas)');
+    assert.equal(ctx.hasDurableCanvasChanges(), false);
+    const {conflicts} = ctx.replaySmartCanvasPending();
+    assert.equal(conflicts.length, 0);
+    assert.equal(ctx.hasDurableCanvasChanges(), false, 'a saved binding is not a dirty media item');
+    assert.deepEqual(plain(ctx.canvasForStorage().connections), [binding]);
+    assert.match(evaluate(ctx, 'canvas.nodes[0].images[0].url'), /\/media\/mask-asset$/);
+});
+
 test('#588: a real mutation-client 409 retry retains both failed task entries', async () => {
     const left = { taskId:'left', error:'A' };
     const right = { taskId:'right', error:'B' };

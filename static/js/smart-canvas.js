@@ -8024,7 +8024,8 @@ registerSmartPendingActionPersister(async (entry) => {
 registerSmartPendingActionRebuilder('conversation', () => () => {});
 registerSmartPendingActionRebuilder('photoshop', (entry, live) => (target) => psSendRoundTrip(target, (entry.payload || {}).assetId, (entry.payload || {}).projectId));
 registerSmartPendingActionRebuilder('local-edit', entry => target => submitLocalEditRequest(target, entry.payload?.originalAssetId, {
-    projectId:entry.payload?.projectId, idempotencyKey:entry.payload?.idempotencyKey, replay:true
+    projectId:entry.payload?.projectId, idempotencyKey:entry.payload?.idempotencyKey,
+    maskIntent:entry.payload?.maskIntent ?? '', replay:true
 }));
 function applyApiVideoGenerationResult(node, videoResult, prompt, pendingHistoryId=''){
     const taskIds = (Array.isArray(videoResult?.taskIds) ? videoResult.taskIds : []).filter(Boolean);
@@ -8541,11 +8542,11 @@ function replaySmartCanvasPending(){
     const state = smartCanvasPendingState();
     const result = state.journal.replay(canvas);
     state.conflicts = result.conflicts;
-    // Deltas use storage-form asset references. Hydrate only the replayed UI
-    // view, never the authoritative server anchor or the next storage payload.
-    // An edge's asset_id is a selection, not a media item to hydrate.
+    // Managed references and mask edges bind a selected asset; adding media URLs to
+    // either would turn a saved edge into a permanent dirty delta (#717).
     const {connections, ...content} = result.canvas;
-    canvas = {...hydrateProjectMediaReferences(content), connections:(connections || []).map(edge => isManagedAgentReference(edge) ? edge : hydrateProjectMediaReferences(edge))};
+    canvas = {...hydrateProjectMediaReferences(content), connections:(connections || []).map(edge =>
+        isManagedAgentReference(edge) || isLocalEditMaskConnection(edge) ? edge : hydrateProjectMediaReferences(edge))};
     canvasState.nodes = canvas.nodes;
     if(result.conflicts.length) toast(smartCanvasSaveConflictMessage(result.conflicts[0]));
     return result;
@@ -10748,12 +10749,34 @@ function localEditOriginalItem(node){
 function localEditOriginalUnavailableText(node){
     return tr(Object.hasOwn(node, 'source_media_id') ? 'smart.localEditPinnedOriginalUnavailable' : 'smart.localEditNeedOriginal');
 }
+function localEditMaskInput(node){
+    const edges = (canvas?.connections || []).filter(edge => edge?.to === node.id && edge.kind === 'input' && edge.role === 'mask');
+    const edge = edges.length === 1 ? edges[0] : null;
+    const source = edge && canvasState.nodes.find(item => item.id === edge.from);
+    const images = source?.images || [];
+    const eligible = item => item && isLocalEditOriginalItem({...item, role:''});
+    const byAsset = new Map(images.filter(eligible).map(image => [image.asset_id, image]));
+    const selected = canvasState.selectedImage;
+    const item = edge?.asset_id ? byAsset.get(edge.asset_id)
+        : source && selected?.nodeId === source.id && selected.index >= 0 ? images[selected.index]
+        : byAsset.size === 1 ? byAsset.values().next().value : null;
+    return {connected:edges.length > 0, asset:eligible(item) ? item : null,
+        ambiguous:!edge?.asset_id && byAsset.size > 1 && !eligible(item)};
+}
+function localEditMaskOptions(node){
+    const options = node.localEditMaskOptions || {};
+    return {channel:['luma','alpha'].includes(options.channel) ? options.channel : 'auto',
+        invert:options.invert === true, fit:['stretch','contain','cover'].includes(options.fit) ? options.fit : 'reject',
+        connected_only:options.connected_only === true};
+}
 function syncLocalEditInputRoles(node){
     const map = {originalNode:'', referenceNodes:[], promptNode:'', promptNodes:[]};
     if(!node || node.type !== NODE_TYPE_LOCAL_EDIT) return node?.localEditInputRoles || map;
-    const edges = (canvas?.connections || []).filter(edge => edge?.to === node.id && edge?.kind === 'input' && ['original','references','prompt'].includes(edge?.role));
+    const edges = (canvas?.connections || []).filter(edge => edge?.to === node.id && edge?.kind === 'input' && ['original','references','prompt','mask'].includes(edge?.role));
     const originalEdges = edges.filter(edge => edge.role === 'original');
     if(originalEdges.length === 1) map.originalNode = originalEdges[0].from;
+    const maskEdges = edges.filter(edge => edge.role === 'mask');
+    if(maskEdges.length === 1) map.maskNode = maskEdges[0].from;
     edges.forEach(edge => {
         if(edge.role === 'references' && !map.referenceNodes.includes(edge.from)) map.referenceNodes.push(edge.from);
         else if(edge.role === 'prompt' && !map.promptNodes.includes(edge.from)) map.promptNodes.push(edge.from);
@@ -10807,13 +10830,22 @@ function localEditMaskPriceText(node){
     return trf(String(node.generation_resolution || '1k') === '1k' ? 'smart.localEditMaskPrice' : 'smart.localEditMaskPriceUnmeasured',
                {creditNote:tr('smart.priceCreditNote')});
 }
+function localEditHasMaskBrush(node){
+    return Boolean(localEditMaskSourceSize(node)) && localEditMaskStrokes(node).length > 0;
+}
 function localEditSelectionPayload(node){
     if(node.mode === 'modify') return node.selection;
-    if(node.mode === 'mask') return {type:'mask', mask:localEditMaskDataUrl(node), preserve_outside:node.maskPreserveOutside !== false};
+    if(node.mode === 'mask'){
+        const {asset} = localEditMaskInput(node);
+        const options = localEditMaskOptions(node);
+        const mask = !(asset && options.connected_only) && localEditHasMaskBrush(node) ? localEditMaskDataUrl(node) : null;
+        return {type:'mask', mask, preserve_outside:node.maskPreserveOutside !== false,
+            ...(asset ? {mask_source:{asset_id:asset.asset_id, ...options}} : {})};
+    }
     return {type:node.selectionType || 'freehand', points:node.selection};
 }
 function localEditHasSelection(node){
-    if(node.mode === 'mask') return Boolean(localEditMaskSourceSize(node)) && localEditMaskStrokes(node).length > 0;
+    if(node.mode === 'mask') return Boolean(localEditMaskInput(node).asset) || localEditHasMaskBrush(node);
     return node.mode === 'modify'
         ? (Array.isArray(node.selection) && node.selection.length === 4 && node.selection[2] > node.selection[0] && node.selection[3] > node.selection[1])
         : (Array.isArray(node.selection) && node.selection.length >= (node.selectionType === 'polygon' ? 3 : 2));
@@ -10828,15 +10860,9 @@ function localEditBodyHtml(node){
         .map(item => String(item?.text || item?.prompt || '').trim()).filter(Boolean).join('\n\n');
     const promptValue = promptConnected ? connectedPrompt : (node.prompt || '');
     const selState = localEditSubmissionState(node);
-    const selStateText = {
-        needOriginal: localEditOriginalUnavailableText(node),
-        maskReference: tr('smart.localEditMaskNoReference'),
-        needSelection: tr(node.mode === 'mask' ? 'smart.localEditNeedMask' : 'smart.localEditNeedSelection'),
-        needPrompt: tr('smart.localEditNeedPrompt'),
-        busy: tr('smart.localEditGenerating'),
-        done: tr('smart.localEditResultReady'),
-        ready: tr('smart.localEditReady')
-    }[selState];
+    const selStateText = localEditSubmissionText(node, selState);
+    const maskInput = node.mode === 'mask' ? localEditMaskInput(node) : null;
+    const maskOptions = maskInput?.asset ? localEditMaskOptions(node) : null;
     const roleChip = (role, icon, label, filled, statusText) =>
         `<button type="button" class="local-edit-role-chip${node.localEditActiveRole === role ? ' active' : ''}${filled ? ' filled' : ''}" data-local-edit-connect-role="${role}" title="${escapeAttr(tr('smart.localEditRoleHint') + ' ' + statusText)}">${ico(icon)}<span class="local-edit-role-name">${escapeHtml(label)}</span><span class="local-edit-role-status">${escapeHtml(statusText)}</span></button>`;
     const notConnectedText = tr('smart.localEditRoleNotConnected');
@@ -10855,6 +10881,13 @@ function localEditBodyHtml(node){
         : tr('smart.localEditHintFreehand');
     const maskPrice = node.mode !== 'mask' ? ''
         : `<div class="local-edit-mask-price" data-local-edit-mask-price>${escapeHtml(localEditMaskPriceText(node))}</div>`;
+    const maskOptionsHtml = maskOptions ? `<div class="local-edit-mask-options" data-local-edit-mask-options>
+        <label>${escapeHtml(tr('smart.localEditMaskChannel'))}<select data-local-edit-mask-channel>${['auto','luma','alpha'].map(value => `<option value="${value}"${value === maskOptions.channel ? ' selected' : ''}>${escapeHtml(tr(`smart.localEditMaskChannel_${value}`))}</option>`).join('')}</select></label>
+        <label data-local-edit-mask-fit-label hidden>${escapeHtml(tr('smart.localEditMaskFit'))}<select data-local-edit-mask-fit>${['reject','stretch','contain','cover'].map(value => `<option value="${value}"${value === maskOptions.fit ? ' selected' : ''}>${escapeHtml(tr(`smart.localEditMaskFit_${value}`))}</option>`).join('')}</select></label>
+        <label class="local-edit-check"><input type="checkbox" data-local-edit-mask-invert${maskOptions.invert ? ' checked' : ''}>${escapeHtml(tr('smart.localEditMaskInvert'))}</label>
+        <label class="local-edit-check"><input type="checkbox" data-local-edit-mask-only${maskOptions.connected_only ? ' checked' : ''}>${escapeHtml(tr('smart.localEditMaskOnly'))}</label>
+        <p data-local-edit-mask-summary></p><p data-local-edit-mask-notice role="status"></p>
+    </div>` : '';
     const resultHtml = node.images?.[0]?.asset_id
         ? '<div class="local-edit-result" data-local-edit-result><img src="' + escapeAttr(projectMediaUrl(node.images[0].asset_id)) + '" alt="' + escapeHtml(tr('smart.localEditResultTitle')) + '"></div>'
         : '';
@@ -10869,11 +10902,13 @@ function localEditBodyHtml(node){
         </div>
         ${maskPrice}
         <div class="local-edit-scroll">
-            <div class="local-edit-roles">
+            <div class="local-edit-roles${maskInput ? ' has-mask-role' : ''}">
                 ${roleChip('original', 'node-image', tr('smart.originalImage'), Boolean(originalNode), originalStatus)}
                 ${roleChip('references', 'node-image', tr('smart.referenceLabel'), referenceCount > 0, referenceStatus)}
                 ${roleChip('prompt', 'scan-line', tr('smart.promptLabel'), promptConnected, promptStatus)}
+                ${maskInput ? roleChip('mask', 'inpaint', tr('smart.localEditMaskRole'), Boolean(maskInput.asset), maskInput.asset?.name || (maskInput.connected ? localEditSubmissionText(node, 'maskUnready') : notConnectedText)) : ''}
             </div>
+            ${maskOptionsHtml}
             <div class="local-edit-stage-wrap">
                 ${stage}
                 <div class="local-edit-stage-bar">
@@ -10898,8 +10933,8 @@ function localEditBodyHtml(node){
             ${node.mode === 'mask' ? `<label class="local-edit-check"><input type="checkbox" data-local-edit-preserve-outside${node.maskPreserveOutside !== false ? ' checked' : ''}>${escapeHtml(tr('smart.localEditPreserveOutside'))}</label>` : ''}
         </div>
         <div class="local-edit-footer">
-            <span class="local-edit-status ${['needOriginal', 'maskReference', 'needSelection', 'needPrompt'].includes(selState) ? 'is-blocked' : ''}" data-local-edit-status role="status">${escapeHtml(selStateText)}</span>
-            <button type="button" class="local-edit-submit${selState === 'busy' ? ' is-busy' : ''}" data-local-edit-submit="${escapeAttr(node.id)}" ${selState === 'done' || selState === 'ready' ? '' : 'disabled'}>${escapeHtml(tr('smart.submitLocalEdit'))}</button>
+            <span class="local-edit-status ${!['busy','ready','done'].includes(selState) ? 'is-blocked' : ''}" data-local-edit-status role="status">${escapeHtml(selStateText)}</span>
+            <button type="button" class="local-edit-submit${selState === 'busy' ? ' is-busy' : ''}" data-local-edit-submit="${escapeAttr(node.id)}" ${(selState === 'done' || selState === 'ready') && !maskInput?.asset ? '' : 'disabled'}>${escapeHtml(tr('smart.submitLocalEdit'))}</button>
         </div>
     </div>`;
 }
@@ -12607,21 +12642,24 @@ function handlePortDrop(drag, e){
         const toId = drag.fromPort === 'out' ? targetId : drag.fromId;
         const toNode = canvasState.nodes.find(n => n.id === toId);
         const fromNode = canvasState.nodes.find(n => n.id === fromId);
-        const rewiresOriginal = isLocalEditOriginalPort(toNode);
         const imageIndex = canvasState.selectedImage?.nodeId === fromId && canvasState.selectedImage.index >= 0 ? canvasState.selectedImage.index : null;
-        const pin = rewiresOriginal && fromNode ? localEditOriginalRewirePin(fromNode, toNode, imageIndex) : undefined;
         const localEdit = toNode?.type === NODE_TYPE_LOCAL_EDIT;
-        const role = localEdit ? toNode.localEditActiveRole : '';
-        // An existing edge can still select a different original asset on that same source (#612).
+        const role = localEdit ? localEditConnectionRole(fromNode, toNode, {imageIndex}) : '';
+        const rewiresOriginal = role === 'original';
+        const pin = rewiresOriginal && fromNode ? localEditOriginalRewirePin(fromNode, toNode, imageIndex) : undefined;
+        const maskPin = role === 'mask' ? localEditConnectionImage(fromNode, {imageIndex})?.asset_id : undefined;
+        // The same source can carry different original/stencil occurrences (#612/#717).
         const duplicate = (pin === undefined || (typeof pin === 'string' && pin === toNode?.source_media_id))
-            && (!localEdit || role) && (canvas?.connections || []).some(conn =>
-                !isManagedAgentReference(conn) && conn.kind === 'input' && conn.from === fromId && conn.to === toId && (conn.role || '') === role);
+            && (!localEdit || role) && (role !== 'mask' || toNode.mode === 'mask') && (canvas?.connections || []).some(conn =>
+                !isManagedAgentReference(conn) && conn.kind === 'input' && conn.from === fromId && conn.to === toId && (conn.role || '') === role
+                    && (role !== 'mask' || !maskPin || conn.asset_id === maskPin));
         if(duplicate){
             toast(tr('smart.connectAlreadyExists'));
             discardPendingUndo(); render(); return;
         }
-        const action = beginSmartNodeInputEdit([toNode], rewiresOriginal ? ['source_media_id','original_asset_id','selection','_leSelectionAsset'] : []);
-        if(pin !== false && connectInputNode(fromId, toId)){
+        const action = beginSmartNodeInputEdit([toNode], rewiresOriginal ? ['source_media_id','original_asset_id','selection','_leSelectionAsset']
+            : role === 'mask' ? ['mode','selection','_leSelectionAsset','localEditActiveRole'] : []);
+        if(pin !== false && connectInputNode(fromId, toId, {imageIndex})){
             if(rewiresOriginal) applyLocalEditOriginalRewirePin(toNode, pin);
             finishSmartNodeHumanEdit(action);
             commitPendingUndo();
@@ -13134,17 +13172,20 @@ async function assertSavedLocalEditMedia(node){
     const projectId = canvas?.project_id || canvas?.project || canvasId;
     const current = () => !canvasProjectDeleted() && !canvas?.versionRestoreRequiresReload && (canvas?.project_id || canvas?.project || canvasId) === projectId
         && canvasState.nodes.find(item => item.id === node.id);
-    const input = live => ({refs:selectedLocalEditMedia(live), prompt:live.prompt, displayPrompt:JSON.stringify([
-        live.localEditInputRoles, live.mode, live.aspect_ratio, live.generation_size, live.generation_resolution,
-        live.selectionType, live.selection, live.feather_radius
-    ])});
+    const input = live => {
+        const refs = selectedLocalEditMedia(live);
+        const mask = live.mode === 'mask' ? localEditMaskInput(live).asset : null;
+        return {refs:mask ? [...refs, {asset_id:mask.asset_id, name:mask.name}] : refs, referenceCount:refs.length - 1,
+            prompt:live.prompt, displayPrompt:JSON.stringify([live.localEditInputRoles, live.mode, live.aspect_ratio,
+                live.generation_size, live.generation_resolution, live.selectionType, live.selection, live.feather_radius, localEditMaskIntent(live)])};
+    };
     const initial = input(node);
     const receipts = new Map();
-    const [, ...referenceIds] = await assertSavedGenerationMedia(initial.refs, {receipts, isCurrent:current});
+    const savedIds = await assertSavedGenerationMedia(initial.refs, {receipts, isCurrent:current});
     if(!current() || generationRequestFingerprint(input(current()), {receipts}) !== generationRequestFingerprint(initial, {receipts})){
         throw new Error(tr('smart.generationInputChanged'));
     }
-    return [...new Set(referenceIds)];
+    return [...new Set(savedIds.slice(1, 1 + initial.referenceCount))];
 }
 function localEditProjectId(){
     return canvas?.project_id || canvas?.project || canvasId;
@@ -13171,10 +13212,31 @@ function localEditSubmissionBusy(node, {replay=false}={}){
         || (!replay && (node.pendingActionResumes?.some(entry => entry?.kind === 'local-edit')
             || hasSmartPendingActionResume('local-edit', node.id, localEditProjectId()))));
 }
-function localEditSubmissionState(node, previewFailed=false){
+function localEditMaskIntent(node){
+    const input = localEditMaskInput(node);
+    return input.connected ? JSON.stringify([node.mode, input.asset?.asset_id || '', localEditMaskOptions(node)]) : '';
+}
+function localEditMaskBlock(node){
+    const input = localEditMaskInput(node);
+    if(!input.connected) return '';
+    if(node.mode !== 'mask') return 'maskMode';
+    return input.asset ? '' : 'maskUnready';
+}
+function localEditSubmissionText(node, state){
+    if(state === 'needOriginal') return localEditOriginalUnavailableText(node);
+    if(state === 'needSelection') return tr(node.mode === 'mask' ? 'smart.localEditNeedMask' : 'smart.localEditNeedSelection');
+    if(state === 'maskUnready') return tr(localEditMaskInput(node).ambiguous ? 'smart.localEditMaskPickImage' : 'smart.localEditMaskUnavailable');
+    return tr({maskReference:'smart.localEditMaskNoReference', maskMode:'smart.localEditMaskNeedsMode',
+        maskPreview:'smart.localEditMaskChecking', maskInvalid:'smart.localEditMaskInvalid', needPrompt:'smart.localEditNeedPrompt',
+        busy:'smart.localEditGenerating', done:'smart.localEditResultReady', ready:'smart.localEditReady'}[state]);
+}
+function localEditSubmissionState(node, previewFailed=false, maskState=''){
     if(localEditSubmissionBusy(node)) return 'busy';
     if(!node.original_asset_id || previewFailed) return 'needOriginal';
+    const maskBlock = localEditMaskBlock(node);
+    if(maskBlock) return maskBlock;
     if(localEditMaskHasReferences(node)) return 'maskReference';
+    if(maskState) return maskState;
     if(!localEditHasSelection(node)) return 'needSelection';
     if(!String(node.prompt || '').trim()) return 'needPrompt';
     return node.output_asset_id ? 'done' : 'ready';
@@ -13191,11 +13253,15 @@ async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_
     let awaitingResponse = false;
     try {
         const idempotencyKey = options.idempotencyKey || `browser-local-edit:${globalThis.crypto?.randomUUID?.() || uid('local-edit')}`;
+        const maskIntent = options.maskIntent ?? localEditMaskIntent(live);
         options.onLock?.();
         const validate = node => {
             syncLocalEditInputRoles(node);
             if(!node.original_asset_id) throw new Error(localEditOriginalUnavailableText(node));
             if(localEditMaskHasReferences(node)) throw new Error(tr('smart.localEditMaskNoReference'));
+            const maskBlock = localEditMaskBlock(node);
+            if(maskBlock) throw new Error(localEditSubmissionText(node, maskBlock));
+            if(localEditMaskIntent(node) !== maskIntent) throw new Error(tr('smart.generationInputChanged'));
             if(expectedAssetId && expectedAssetId !== node.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
             if(!localEditHasSelection(node)) throw new Error(tr(node.mode === 'mask' ? 'smart.localEditNeedMask' : 'smart.localEditNeedSelection'));
             if(!String(node.prompt || '').trim()) throw new Error(tr('smart.localEditNeedPrompt'));
@@ -13204,10 +13270,11 @@ async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_
         // #550: don't queue a paid intent whose selected media has not been verified.
         if(options.flush) await assertSavedLocalEditMedia(live);
         if(!current() || localEditServerPending(nodeId)) return false;
-        // #197: a save-gated replay stays pinned to the original image and intent key.
+        // #197/#717: a save-gated replay cannot substitute another original or stencil.
         if(options.flush && !await flushProjectCanvasBeforeGeneration()){
             if(!current()) return false;
-            queueSmartPendingActionResume('local-edit', nodeId, null, {projectId, originalAssetId:expectedAssetId, idempotencyKey});
+            queueSmartPendingActionResume('local-edit', nodeId, null, {projectId, originalAssetId:expectedAssetId, idempotencyKey,
+                ...(maskIntent ? {maskIntent} : {})});
             toast(tr('smart.canvasLocalEditPendingAfterSave'));
             return false;
         }
@@ -13270,8 +13337,9 @@ function bindLocalEditNodeControls(el, node){
             const nextMode = ['retain', 'mask'].includes(btn.dataset.localEditMode) ? btn.dataset.localEditMode : 'modify';
             if(nextMode === node.mode) return;
             const size = sourceImageSize();
-            const action = beginSmartNodeHumanEdit([node], ['mode', 'selection', '_leSelectionAsset']);
+            const action = beginSmartNodeHumanEdit([node], ['mode', 'selection', '_leSelectionAsset', 'localEditActiveRole']);
             node.mode = nextMode;
+            if(nextMode !== 'mask' && node.localEditActiveRole === 'mask') node.localEditActiveRole = 'original';
             if(nextMode === 'modify'){
                 if(!localEditHasSelection(node)){
                     node.selection = size ? (localEditFullImageRect(size.width, size.height, selectionAspect()) || []) : [];
@@ -13296,11 +13364,21 @@ function bindLocalEditNodeControls(el, node){
     const feather = el.querySelector('[data-local-edit-feather]');
     const brush = el.querySelector('[data-local-edit-brush]');
     const preserveOutside = el.querySelector('[data-local-edit-preserve-outside]');
+    const maskChannel = el.querySelector('[data-local-edit-mask-channel]');
+    const maskFit = el.querySelector('[data-local-edit-mask-fit]');
+    const maskInvert = el.querySelector('[data-local-edit-mask-invert]');
+    const maskOnly = el.querySelector('[data-local-edit-mask-only]');
+    const maskNotice = el.querySelector('[data-local-edit-mask-notice]');
+    const maskSummary = el.querySelector('[data-local-edit-mask-summary]');
     const selectionCanvas = el.querySelector('[data-local-edit-selection-canvas]');
     const selectionPreview = el.querySelector('[data-local-edit-preview]');
     const previewAssetId = node.original_asset_id;
     let selectionDrag = null;
     let previewFailed = false;
+    let maskPreview = null;
+    let maskPreviewKey = '';
+    let maskBlobAsset = '';
+    let maskBlobPromise = null;
     const sourceImageSize = () => {
         // Draw in the served original's pixel space, not thumbnail dimensions or stale DOM.
         if(!previewAssetId || previewAssetId !== localEditOriginalItem(node)?.asset_id || !selectionPreview?.naturalWidth || !selectionPreview.naturalHeight) return null;
@@ -13375,14 +13453,27 @@ function bindLocalEditNodeControls(el, node){
         ctx.strokeStyle = selectionStyles.getPropertyValue('--accent').trim();
         ctx.lineWidth = 2;
         if(node.mode === 'mask'){
-            const strokes = localEditMaskStrokes(node);
-            if(draft?.points?.length) strokes.push({w:localEditMaskBrushSize(node), points:draft.points.map(point => sourcePoint(point, size))});
-            if(!strokes.length) return;
-            const layer = paintLocalEditMask(strokes, selectionCanvas.width, selectionCanvas.height,
-                {scaleX:selectionCanvas.width / size.width, scaleY:selectionCanvas.height / size.height});
+            const overlay = maskPreview?.overlay;
+            const strokes = maskOnly?.checked ? [] : localEditMaskStrokes(node);
+            if(draft?.points?.length && !maskOnly?.checked) strokes.push({w:localEditMaskBrushSize(node), points:draft.points.map(point => sourcePoint(point, size))});
+            if(!strokes.length && !overlay) return;
+            const w = selectionCanvas.width, h = selectionCanvas.height;
+            const layer = strokes.length ? paintLocalEditMask(strokes, w, h, {scaleX:w / size.width, scaleY:h / size.height}) : null;
             ctx.save();
             ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.drawImage(layer, 0, 0);
+            if(overlay) ctx.drawImage(overlay, 0, 0, w, h);
+            if(layer && overlay){
+                // The browser and compositor both use a max union; intersecting stencils must not deepen the tint.
+                const combined = ctx.getImageData(0, 0, w, h);
+                const brushPixels = layer.getContext('2d').getImageData(0, 0, w, h).data;
+                for(let i = 3; i < brushPixels.length; i += 4){
+                    if(brushPixels[i] <= combined.data[i]) continue;
+                    combined.data[i - 3] = 255;
+                    combined.data[i - 2] = combined.data[i - 1] = 0;
+                    combined.data[i] = brushPixels[i];
+                }
+                ctx.putImageData(combined, 0, 0);
+            } else if(layer) ctx.drawImage(layer, 0, 0);
             ctx.restore();
             return;
         }
@@ -13469,6 +13560,7 @@ function bindLocalEditNodeControls(el, node){
     const beginSelectionPointer = event => {
         if(event.button !== 0 || !selectionCanvas || !sourceImageSize()) return;
         event.preventDefault(); event.stopPropagation();
+        if(node.mode === 'mask' && maskOnly?.checked) return;
         try { selectionCanvas.setPointerCapture?.(event.pointerId); } catch (_) { /* #348: 防御性——setPointerCapture 失败不影响选择框绘制 */ }
         const point = displayPoint(event);
         if(node.mode === 'modify'){
@@ -13555,6 +13647,7 @@ function bindLocalEditNodeControls(el, node){
             node._leSelectionAsset = previewAssetId;
             sync();
         } else {
+            refreshMaskPreview();
             updateSubmitState();
             drawSelection();
         }
@@ -13587,25 +13680,76 @@ function bindLocalEditNodeControls(el, node){
         drawSelection();
         scheduleSave();
     };
+    const maskPreviewState = () => {
+        if(node.mode !== 'mask' || !localEditMaskInput(node).asset) return '';
+        if(!maskPreview) return 'maskPreview';
+        const mayHaveWhite = maskPreview.error === 'empty' && (maskPreview.approximate || (!maskOnly?.checked && localEditHasMaskBrush(node)));
+        if(maskPreview.error && !mayHaveWhite) return 'maskInvalid';
+        return '';
+    };
     const updateSubmitState = () => {
-        const state = localEditSubmissionState(node, previewFailed);
-        const texts = {
-            needOriginal: localEditOriginalUnavailableText(node),
-            maskReference: tr('smart.localEditMaskNoReference'),
-            needSelection: tr(node.mode === 'mask' ? 'smart.localEditNeedMask' : 'smart.localEditNeedSelection'),
-            needPrompt: tr('smart.localEditNeedPrompt'),
-            busy: tr('smart.localEditGenerating'),
-            done: tr('smart.localEditResultReady'),
-            ready: tr('smart.localEditReady')
-        };
+        const maskState = maskPreviewState();
+        const state = localEditSubmissionState(node, previewFailed, maskState);
         const status = el.querySelector('[data-local-edit-status]');
         const submit = el.querySelector('[data-local-edit-submit]');
-        if(status){ status.textContent = texts[state]; status.classList.toggle('is-blocked', ['needOriginal','maskReference','needSelection','needPrompt'].includes(state)); }
+        if(status){ status.textContent = localEditSubmissionText(node, state); status.classList.toggle('is-blocked', !['busy','ready','done'].includes(state)); }
         const busy = state === 'busy';
         if(submit){ submit.disabled = state !== 'done' && state !== 'ready'; submit.classList.toggle('is-busy', busy); }
-        for(const input of [prompt, ratio, shape, generationSize, generationResolution, feather, brush, preserveOutside]){
-            if(input) input.disabled = busy;
+        for(const input of [prompt, ratio, shape, generationSize, generationResolution, feather, brush, preserveOutside, maskChannel, maskFit, maskInvert, maskOnly]){
+            if(input) input.disabled = busy || (input === brush && Boolean(maskOnly?.checked)) || (input === feather && Boolean(maskPreview?.softEdge));
         }
+        if(!maskNotice) return;
+        const fitLabel = maskFit?.closest('[data-local-edit-mask-fit-label]');
+        if(fitLabel) fitLabel.hidden = !maskPreview?.fitRequired;
+        const size = sourceImageSize();
+        const percent = maskPreview ? Math.round(maskPreview.whiteRatio * 100) : 0;
+        if(maskSummary) maskSummary.textContent = maskPreview?.overlay && maskPreview.width && size ? trf('smart.localEditMaskSummary', {
+            w1:maskPreview.width, h1:maskPreview.height, w2:size.width, h2:size.height,
+            fit:tr(maskPreview.fitRequired ? `smart.localEditMaskFit_${maskFit?.value || 'reject'}` : 'smart.localEditMaskSameRatio'), p:percent,
+        }) : '';
+        const warnings = [];
+        if(!maskPreview) warnings.push(tr('smart.localEditMaskChecking'));
+        else {
+            const errors = {format:'smart.localEditMaskBadFormat', alpha:'smart.localEditMaskNoAlpha',
+                empty:maskPreview.approximate ? 'smart.localEditMaskPreviewApproximate' : 'smart.localEditMaskEmpty', load:'smart.localEditMaskUnavailable'};
+            if(maskPreview.error === 'aspect' && size) warnings.push(trf('smart.localEditMaskAspect', {
+                w1:maskPreview.width, h1:maskPreview.height, w2:size.width, h2:size.height,
+                r1:(maskPreview.width / maskPreview.height).toFixed(3), r2:(size.width / size.height).toFixed(3),
+            }));
+            else if(maskPreview.error === 'tooLarge') warnings.push(trf('smart.localEditMaskTooLarge', {w:maskPreview.width,h:maskPreview.height}));
+            else if(maskPreview.error) warnings.push(tr(errors[maskPreview.error] || 'smart.localEditMaskInvalid'));
+            if(maskPreview.saturated) warnings.push(tr('smart.localEditMaskSaturated'));
+            if(maskPreview.animated) warnings.push(tr('smart.localEditMaskFirstFrame'));
+            if(maskPreview.softEdge) warnings.push(tr('smart.localEditMaskSoft'));
+            if(maskPreview.whiteRatio > .7 || maskPreview.touchesAllEdges) warnings.push(trf('smart.localEditMaskMightInvert', {p:percent}));
+            if(maskPreview.whiteRatio === 1) warnings.push(tr('smart.localEditMaskFull'));
+        }
+        maskNotice.textContent = warnings.join(' · ');
+    };
+    const refreshMaskPreview = () => {
+        const size = sourceImageSize();
+        const assetId = node.mode === 'mask' && localEditMaskInput(node).asset?.asset_id;
+        if(!assetId || !size) return;
+        const options = localEditMaskOptions(node);
+        const key = JSON.stringify([assetId, size, options.channel, options.invert, options.fit]);
+        if(maskPreviewKey === key) return;
+        maskPreviewKey = key;
+        maskPreview = null;
+        updateSubmitState();
+        if(maskBlobAsset !== assetId){
+            maskBlobAsset = assetId;
+            maskBlobPromise = fetch(projectMediaUrl(assetId)).then(response => {
+                if(!response.ok) throw new Error('mask media unavailable');
+                return response.blob();
+            });
+        }
+        maskBlobPromise.then(blob => previewConnectedLocalEditMask(blob, size.width, size.height, options))
+            .catch(() => ({error:'load'})).then(result => {
+                if(el.isConnected === false || maskPreviewKey !== key || localEditMaskInput(node).asset?.asset_id !== assetId) return;
+                maskPreview = result;
+                updateSubmitState();
+                drawSelection();
+            });
     };
     const syncHumanInput = (input, field) => {
         if(input.disabled || input.readOnly || localEditSubmissionBusy(node)) return;
@@ -13613,17 +13757,27 @@ function bindLocalEditNodeControls(el, node){
     };
     [[prompt, 'prompt'], [feather, 'feather_radius'], [brush, 'maskBrushSize']].forEach(([input, field]) => input?.addEventListener('input', () => syncHumanInput(input, field)));
     [[ratio, 'aspect_ratio'], [shape, 'selectionType'], [generationSize, 'generation_size'], [generationResolution, 'generation_resolution'], [preserveOutside, 'maskPreserveOutside']].forEach(([input, field]) => input?.addEventListener('change', () => syncHumanInput(input, field)));
-    const preserveOutsideLabel = el.querySelector('.local-edit-check');
+    [maskChannel, maskFit, maskInvert, maskOnly].forEach(input => input?.addEventListener('change', () => {
+        if(input.disabled || localEditSubmissionBusy(node)) return;
+        const action = beginSmartNodeHumanEdit([node], ['localEditMaskOptions']);
+        node.localEditMaskOptions = {channel:maskChannel.value, fit:maskFit.value, invert:maskInvert.checked, connected_only:maskOnly.checked};
+        finishSmartNodeHumanEdit(action);
+        refreshMaskPreview();
+        updateSubmitState();
+        drawSelection();
+        scheduleSave();
+    }));
     // #724: let the browser activate the checkbox before node selection can replace the label.
-    preserveOutsideLabel?.addEventListener('mousedown', e => {
-        if(e.button === 0) e.stopPropagation();
+    el.querySelectorAll('.local-edit-check').forEach(label => {
+        label.addEventListener('mousedown', e => { if(e.button === 0) e.stopPropagation(); });
+        label.addEventListener('click', e => e.stopPropagation());
     });
-    preserveOutsideLabel?.addEventListener('click', e => e.stopPropagation());
     el.querySelector('[data-local-edit-submit]')?.addEventListener('click', async e => {
         e.preventDefault(); e.stopPropagation();
         if(canvasState.nodes.find(item => item.id === node.id) !== node || localEditSubmissionBusy(node)) return;
         sync();
         if(!sourceImageSize() || previewFailed){ toast(localEditOriginalUnavailableText(node)); return; }
+        if(maskPreviewState()) return;
         await submitLocalEditRequest(node, node.original_asset_id, {flush:true, onLock:updateSubmitState});
     });
     sync();

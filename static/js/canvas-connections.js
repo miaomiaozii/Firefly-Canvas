@@ -16,10 +16,15 @@ function managedAgentReferenceOrder(conn){
     return Number.isSafeInteger(conn.order) && conn.order > 0 ? conn.order : Infinity;
 }
 
+function isLocalEditMaskConnection(conn){
+    return conn?.kind === 'input' && conn.role === 'mask' && !isManagedAgentReference(conn);
+}
+
 function smartConnectionDedupeKey(conn){
-    return JSON.stringify(isManagedAgentReference(conn)
-        ? ['agentRef', conn.to, conn.asset_id || conn.id]
-        : [conn.from, conn.to, conn.kind || 'flow']);
+    if(isManagedAgentReference(conn)) return JSON.stringify(['agentRef', conn.to, conn.asset_id || conn.id]);
+    // An image card can supply both the original and a specific mask occurrence (#717).
+    if(isLocalEditMaskConnection(conn)) return JSON.stringify([conn.from, conn.to, 'input', 'mask']);
+    return JSON.stringify([conn.from, conn.to, conn.kind || 'flow']);
 }
 
 function rerouteSmartConnections(fromId, toId){
@@ -133,7 +138,7 @@ function renderConnections(){
     const buckets = new Map();
     const items = [];
     const managedPairs = new Map();
-    const ordinaryPairs = new Set();
+    const ordinaryPairs = new Map();
     const nodeById = new Map(canvasState.nodes.map(node => [node.id, node]));
     // #397: keep layout-frame ports even if the other end touches a legacy group.
     const layoutFrameEndpoints = new Set(canvasState.nodes.filter(isSmartLayoutFrame)
@@ -167,8 +172,9 @@ function renderConnections(){
             b.indices.push(conn.index);
             b.targets.push(conn.to);
         } else {
-            ordinaryPairs.add(JSON.stringify([conn.from, conn.to]));
-            items.push({merged:false, from:conn.from, toId:conn.to, kind, indices:[conn.index], targets:[conn.to]});
+            const pair = JSON.stringify([conn.from, conn.to]);
+            ordinaryPairs.set(pair, (ordinaryPairs.get(pair) || 0) + 1);
+            items.push({merged:false, from:conn.from, toId:conn.to, kind, indices:[conn.index], targets:[conn.to], mask:isLocalEditMaskConnection(conn)});
         }
     });
     const pathFor = item => {
@@ -195,11 +201,10 @@ function renderConnections(){
         const ty = isHistory ? tr.y : tr.y + tr.height / 2;
         const dx = Math.max(50, Math.abs(tx - fx) * 0.45);
         const dy = Math.max(36, Math.abs(ty - fy) * 0.45);
-        let lane = item.managed ? item.peers.indexOf(item) - (item.peers.length - 1) / 2 : 0;
-        // Reserve the center lane for a visible ordinary edge between the same cards.
-        if(item.managed && ordinaryPairs.has(JSON.stringify([item.from, item.toId]))){
-            lane += lane < 0 ? -1 : 1;
-        }
+        const pairCount = ordinaryPairs.get(JSON.stringify([item.from, item.toId])) || 0;
+        // Keep the mask independently cuttable even when it shares both ports with the original.
+        let lane = item.managed ? item.peers.indexOf(item) - (item.peers.length - 1) / 2 : item.mask && pairCount > 1 ? 1 : 0;
+        if(item.managed && pairCount) lane += lane < 0 ? -1 : 1;
         const offset = lane * 32;
         const curve = isHistory
             ? `M${fx} ${fy} C ${fx} ${fy+dy}, ${tx} ${ty-dy}, ${tx} ${ty}`
@@ -313,7 +318,7 @@ function canAutoConnectDraggedNode(sourceNode, targetNode){
 function beginConnectionRemovalHumanEdit(removed){
     const targetIds = new Set(removed.map(conn => conn.to));
     return canvasCore.beginSmartHumanEdit(canvasState.nodes.filter(node => targetIds.has(node.id)), {
-        fields:['inputNodeIds', 'localEditInputRoles', 'original_asset_id', 'reference_asset_ids',
+        fields:['inputNodeIds', 'localEditInputRoles', 'original_asset_id', 'reference_asset_ids', 'selection', '_leSelectionAsset',
             'runInputRefs', 'runPromptRefs', 'sourceNodeId', 'historyFor', 'isHistoryGroup', 'title', 'titleTouched', 'connections'],
         project:node => {
             const stored = canvasCore.canvasForStorage({source:{...canvas, nodes:[node], history:[]}});
@@ -327,7 +332,9 @@ function applyRemovedConnections(removed){
         const toNode = canvasState.nodes.find(n => n.id === conn.to);
         // Managed edges never own node-level input IDs or local-edit roles.
         if(!isManagedAgentReference(conn)){
-            if(toNode && Array.isArray(toNode.inputNodeIds)){
+            const stillFeedsLocalEdit = toNode?.type === NODE_TYPE_LOCAL_EDIT && canvas.connections.some(edge =>
+                edge.from === conn.from && edge.to === conn.to && edge.kind === 'input' && !isManagedAgentReference(edge));
+            if(Array.isArray(toNode?.inputNodeIds) && !stillFeedsLocalEdit){
                 toNode.inputNodeIds = toNode.inputNodeIds.filter(id => id !== conn.from);
             }
             if(toNode?.type === NODE_TYPE_LOCAL_EDIT) syncLocalEditInputRoles(toNode);
@@ -470,7 +477,7 @@ function insertionConnectionForNode(node){
     let best = null;
     (canvas.connections || []).forEach((conn, index) => {
         const kind = conn.kind || 'flow';
-        if(isManagedAgentReference(conn) || !['input','flow'].includes(kind)) return;
+        if(isManagedAgentReference(conn) || isLocalEditMaskConnection(conn) || !['input','flow'].includes(kind)) return;
         if(conn.from === node.id || conn.to === node.id) return;
         const fromNode = canvasState.nodes.find(n => n.id === conn.from);
         const toNode = canvasState.nodes.find(n => n.id === conn.to);
@@ -492,7 +499,70 @@ function addConnection(fromId, toId, kind='flow'){
     canvas.connections.push({from:fromId, to:toId, kind});
 }
 
-function connectInputNode(fromId, toId){
+function localEditConnectionImageItem(item){
+    // A mask and an original use the same media validation, but the mask role is allowed here.
+    return !!item && isLocalEditOriginalItem(item.role === 'mask' ? {...item, role:''} : item);
+}
+
+function localEditConnectionImageIndex(from, imageIndex){
+    if(imageIndex !== undefined) return imageIndex;
+    const selected = canvasState.selectedImage;
+    return from && selected?.nodeId === from.id && Number.isInteger(selected.index) && selected.index >= 0 ? selected.index : null;
+}
+
+function localEditConnectionImage(from, {imageIndex}={}){
+    const images = from?.images || [];
+    const index = localEditConnectionImageIndex(from, imageIndex);
+    if(index != null) return localEditConnectionImageItem(images[index]) ? images[index] : undefined;
+    const candidates = images.filter(localEditConnectionImageItem);
+    return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+function localEditConnectionRole(from, to, options={}){
+    if(to?.type !== NODE_TYPE_LOCAL_EDIT) return '';
+    const role = to.localEditActiveRole;
+    if(!['original','references','prompt','mask'].includes(role)) return '';
+    if(role !== 'references') return role;
+    const image = localEditConnectionImage(from, options);
+    return String(image?.role || '').trim().toLowerCase() === 'mask' ? 'mask' : role;
+}
+
+function connectLocalEditMask(from, to, imageIndex){
+    const images = from.images || [];
+    const item = localEditConnectionImage(from, {imageIndex});
+    const index = localEditConnectionImageIndex(from, imageIndex);
+    if(!item && (index != null || !(images.length ? images.some(localEditConnectionImageItem) : isSmartImageNode(from)))) return false;
+    const redirected = to.localEditActiveRole === 'references';
+    const changedMode = to.mode !== 'mask';
+    if(changedMode){
+        to.mode = 'mask';
+        // A rectangle or point list cannot be reused as brush strokes after the mode changes.
+        if(!Array.isArray(to.selection) || !to.selection.length || to.selection.some(stroke => !Array.isArray(stroke?.points))){
+            to.selection = [];
+            delete to._leSelectionAsset;
+        }
+    }
+    to.localEditInputRoles = {...(to.localEditInputRoles || {originalNode:'', referenceNodes:[], promptNode:'', promptNodes:[]}), maskNode:from.id};
+    if(canvas){
+        const connections = canvas.connections || [];
+        const isTargetMask = edge => edge.to === to.id && isLocalEditMaskConnection(edge);
+        const prior = connections.find(edge => edge.from === from.id && isTargetMask(edge));
+        const assetId = item?.asset_id || prior?.asset_id;
+        const edge = {...prior, id:prior?.id || uid('edge'), from:from.id, to:to.id, kind:'input', role:'mask'};
+        if(assetId) edge.asset_id = assetId;
+        canvas.connections = connections.filter(other => !isTargetMask(other));
+        canvas.connections.push(edge);
+        to.inputNodeIds = [...new Set(canvas.connections.filter(other => other.to === to.id && other.kind === 'input'
+            && !isManagedAgentReference(other) && ['original','references','prompt','mask'].includes(other.role)).map(other => other.from).filter(Boolean))];
+    } else {
+        to.inputNodeIds = [...new Set([...(to.inputNodeIds || []), from.id])];
+    }
+    if(redirected) toast(tr('smart.localEditMaskRedirected'));
+    else if(changedMode) toast(tr('smart.localEditMaskModeAutoSwitch'));
+    return true;
+}
+
+function connectInputNode(fromId, toId, {imageIndex}={}){
     const from = canvasState.nodes.find(n => n.id === fromId);
     const to = canvasState.nodes.find(n => n.id === toId);
     if(!from || !to || from.id === to.id || isSmartLayoutFrame(from) || isSmartLayoutFrame(to)) return false;
@@ -507,8 +577,9 @@ function connectInputNode(fromId, toId){
         return false;
     }
     if(to.type === NODE_TYPE_LOCAL_EDIT){
-        const role = ['original','references','prompt'].includes(to.localEditActiveRole) ? to.localEditActiveRole : '';
-        if(!role) return false; // role must be explicitly selected before connecting
+        const role = localEditConnectionRole(from, to, {imageIndex});
+        if(!role) return false;
+        if(role === 'mask') return connectLocalEditMask(from, to, imageIndex);
         to.localEditInputRoles = to.localEditInputRoles || {originalNode:'', referenceNodes:[], promptNode:'', promptNodes:[]};
         to.localEditInputRoles.promptNodes = Array.from(new Set([...(to.localEditInputRoles.promptNodes || []), to.localEditInputRoles.promptNode].filter(Boolean)));
         if(role === 'original') to.localEditInputRoles.originalNode = from.id;

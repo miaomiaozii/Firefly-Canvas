@@ -263,6 +263,7 @@ def test_local_edit_mask_on_reference_socket_fails_before_post(h, mode):
     rejected = h.local_edit(original, [reference, mask], idempotency_key='reject-mask')
     assert h.posts == [], [(method, path, len(images)) for method, path, images, _ in h.posts]
     assert rejected.status_code == 400, rejected.text
+    assert '这是蒙版，请连到「蒙版」输入口' in rejected.text
 
 
 @pytest.mark.parametrize('mode', MODES)

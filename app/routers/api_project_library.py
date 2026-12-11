@@ -6676,12 +6676,40 @@ def _local_edit_source_binding(canvas, target_id):
     role_edges = {
         role: [edge for edge in canvas.get('connections') or []
                if str(edge.get('to')) == target_id and edge.get('kind', 'flow') == 'input' and edge.get('role') == role]
-        for role in ('original', 'references', 'prompt')
+        for role in ('original', 'references', 'prompt', 'mask')
     }
     if len(role_edges['original']) != 1:
         raise ProjectStoreError('局部编辑必须连接恰好一个原图输入')
+    if len(role_edges['mask']) > 1:
+        raise ProjectStoreError(f'「蒙版」输入口只能连一张图片；当前连了 {len(role_edges["mask"])} 张')
     source_id = str(role_edges['original'][0].get('from'))
     return nodes, role_edges, source_id
+
+
+def _local_edit_mask_binding(store, project_id, nodes, edges, mode, selection):
+    mask_source = selection.get('mask_source') if isinstance(selection, dict) else None
+    if not edges and mask_source is None:
+        return None
+    if mode != 'mask':
+        raise ProjectStoreError('连入蒙版时必须使用「模型重绘（蒙版）」模式')
+    if not edges or not isinstance(mask_source, dict):
+        raise ProjectStoreError('蒙版资源必须来自「蒙版」输入口，请先连接并选择一张图片')
+    asset_id = mask_source.get('asset_id')
+    edge = edges[0]
+    if edge.get('asset_id') and edge['asset_id'] != asset_id:
+        raise ProjectStoreError('连线选中的蒙版已更换，请确认新蒙版后再提交')
+    source = nodes.get(str(edge.get('from'))) or {}
+    if not isinstance(asset_id, str) or not any(
+        isinstance(item, dict) and item.get('asset_id') == asset_id for item in source.get('images') or []
+    ):
+        raise ProjectStoreError('选定的蒙版不在「蒙版」输入口连接的图片节点上')
+    try:
+        record = store.media_record(project_id, asset_id)
+    except ProjectNotFound as exc:
+        raise ProjectStoreError('连入的蒙版无法读取，请重新选择本项目中的图片') from exc
+    if record.get('kind') != 'image':
+        raise ProjectStoreError('连入的蒙版不是图片，请换成 PNG、JPEG 或 WebP 图片')
+    return Path(record['path'])
 
 
 def _local_edit_prepare(store, project_id, payload, canvas, mode):
@@ -6692,6 +6720,7 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
     if not target or target.get('type') != NODE_TYPE_LOCAL_EDIT:
         raise ProjectStoreError('局部编辑结果节点必须先存在于当前项目')
     original = _resolve_local_edit_original(store, project_id, target, nodes.get(source_id) or {}, payload.original_asset_id)
+    connected_mask = _local_edit_mask_binding(store, project_id, nodes, role_edges['mask'], mode, payload.selection)
     connected_reference_assets, connected_masks = set(), set()
     for edge in role_edges['references']:
         node = nodes.get(str(edge.get('from'))) or {}
@@ -6700,8 +6729,8 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
                 assets = connected_masks if _is_local_edit_mask_occurrence(node, image) else connected_reference_assets
                 assets.add(str(image['asset_id']))
     missing_references = set(payload.reference_asset_ids) - connected_reference_assets
-    if missing_references & connected_masks:
-        raise ProjectStoreError('局部编辑遮罩不能作为参考图')
+    if missing_references & connected_masks or (mode == 'mask' and connected_masks):
+        raise ProjectStoreError('这是蒙版，请连到「蒙版」输入口')
     if missing_references:
         raise ProjectStoreError('参考资源必须来自局部编辑的参考角色连线')
     if mode == 'mask' and role_edges['references']:
@@ -6722,6 +6751,7 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
     except (OSError, Image.DecompressionBombError) as exc:
         raise ProjectStoreError('局部编辑原图无法读取') from exc
     selection = payload.selection
+    soft_mask = None
     if mode == 'modify':
         raw_rect = selection.get('rect') if isinstance(selection, dict) and selection.get('rect') is not None else selection
         region = validate_rect(raw_rect, source_image.size, payload.aspect_ratio or None)
@@ -6731,14 +6761,22 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
     elif mode == 'mask':
         from app.services.local_edit_mask import prepare_mask_edit
 
-        region, model_input, selection_bytes, selection = prepare_mask_edit(source_image, selection, payload.prompt)
+        if connected_mask is None:
+            region, model_input, selection_bytes, selection = prepare_mask_edit(source_image, selection, payload.prompt)
+        else:
+            try:
+                raw_mask = connected_mask.read_bytes()
+            except OSError as exc:
+                raise ProjectStoreError('连入的蒙版无法读取，请换成 PNG、JPEG 或 WebP 图片') from exc
+            region, model_input, selection_bytes, selection, soft_mask = prepare_mask_edit(
+                source_image, selection, payload.prompt, user_mask=raw_mask)
     else:
         region = rasterize_preserve_mask(selection, source_image.size, 0)
         if region.getbbox() is None:
             raise ValueError('局部保留选区不能为空')
         model_input = encode_png(source_image)
         selection_bytes = encode_png(region)
-    return original, source_id, source_image, references, selection, region, model_input, selection_bytes
+    return original, source_id, source_image, references, selection, region, model_input, selection_bytes, soft_mask
 
 
 def _local_edit_save_inputs(store, project_id, mode, original, model_input, selection_bytes):
@@ -6813,7 +6851,7 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
                 return await asyncio.to_thread(_local_edit_public_response, store, project_id, receipt, replayed=True)
             raise RevisionConflict(canvas)
         (original, source_id, source_image, references, selection, region,
-         model_input, selection_bytes) = await asyncio.to_thread(_local_edit_prepare, store, project_id, payload, canvas, mode)
+         model_input, selection_bytes, soft_mask) = await asyncio.to_thread(_local_edit_prepare, store, project_id, payload, canvas, mode)
         mask_provider = None
         if mode == 'mask':
             from app.services.local_edit_mask import mask_channel
@@ -6829,6 +6867,8 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
         }
         if mask_provider is not None:
             history.update(model=SOON_RUNWARE_NB3_MODEL, provider_id=mask_provider['id'])
+            if selection.get('mask_source'):
+                history['user_mask_asset_id'] = selection['mask_source']['asset_id']
         admission = await asyncio.to_thread(_local_edit_begin, store, project_id, key, digest, payload, history)
         if not admission['admitted']:
             return await asyncio.to_thread(_local_edit_public_response, store, project_id, admission['receipt'], replayed=True)
@@ -6898,7 +6938,7 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
                 if mode == 'modify':
                     result_image = composite_rect(source_image, model_image, region, payload.feather_radius)
                 elif mode == 'mask':
-                    result_image = (composite_model_mask(source_image, model_image, region, payload.feather_radius)
+                    result_image = (composite_model_mask(source_image, model_image, region, payload.feather_radius, soft_mask=soft_mask)
                                     if selection['preserve_outside'] else resize_rgba(model_image, source_image.size))
                 else:
                     result_image = composite_preserve(source_image, model_image, region, payload.feather_radius)
@@ -6941,10 +6981,11 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
 
     def compatible(latest, node):
         try:
-            nodes, _, current_source = _local_edit_source_binding(latest, payload.result_node_id)
+            nodes, role_edges, current_source = _local_edit_source_binding(latest, payload.result_node_id)
             if source_id != current_source:
                 return False
             _resolve_local_edit_original(store, project_id, node, nodes.get(current_source) or {}, payload.original_asset_id)
+            _local_edit_mask_binding(store, project_id, nodes, role_edges['mask'], mode, payload.selection)
         except (ProjectStoreError, OSError, ValueError, TypeError):
             return False
         return True

@@ -124,6 +124,41 @@ for(const [mode, fields] of [
     });
 }
 
+test('#717 connected mask alone is ready, sends selection by asset, and leaves brush data alone', () => {
+    const e = editor({mode:'mask', selection:[], localEditMaskOptions:{channel:'alpha', invert:true, fit:'contain', connected_only:true}});
+    evaluate(e.ctx, `canvasState.nodes.push({id:'stencil',type:'smart-image',images:[{asset_id:'mask-png',role:'mask'}]});
+        canvas.connections.push({from:'stencil',to:'target',kind:'input',role:'mask',asset_id:'mask-png'})`);
+    const node = e.node('target');
+    assert.match(e.ctx.localEditBodyHtml(node), /data-local-edit-connect-role="mask"/);
+    assert.equal(e.ctx.localEditHasSelection(node), true);
+    assert.deepEqual(JSON.parse(JSON.stringify(e.ctx.localEditSelectionPayload(node))), {
+        type:'mask', mask:null, preserve_outside:true,
+        mask_source:{asset_id:'mask-png',channel:'alpha',invert:true,fit:'contain',connected_only:true},
+    });
+    node.selection = [{w:64,points:[[6,6]]}];
+    assert.equal(e.ctx.localEditSelectionPayload(node).mask, null);
+    assert.equal(node.selection.length, 1);
+    node.mode = 'modify';
+    assert.doesNotMatch(e.ctx.localEditBodyHtml(node), /data-local-edit-connect-role="mask"/);
+    assert.equal(e.ctx.localEditSubmissionState(node), 'maskMode');
+});
+
+test('#717 up to one mask image is resolved without taking the first of an unselected batch', () => {
+    const e = editor({mode:'mask', selection:[{w:64,points:[[6,6]]}], maskSourceSize:[8,8]});
+    fakeCanvases(e, [[9, 115]]);
+    evaluate(e.ctx, `canvasState.nodes.push({id:'stencil',type:'smart-image',images:[{asset_id:'a'},{asset_id:'b'}]});
+        canvas.connections.push({from:'stencil',to:'target',kind:'input',role:'mask'})`);
+    const node = e.node('target');
+    assert.match(e.ctx.localEditBodyHtml(node), /smart\.localEditMaskPickImage/);
+    assert.equal(e.ctx.localEditSubmissionState(node), 'maskUnready');
+    evaluate(e.ctx, `canvasState.selectedImage={nodeId:'stencil',index:1}`);
+    const union = e.ctx.localEditSelectionPayload(node);
+    assert.equal(union.mask_source.asset_id, 'b');
+    assert.match(union.mask, /^data:image\/png;base64,/);
+    evaluate(e.ctx, `canvas.connections.at(-1).asset_id='a'`);
+    assert.equal(e.ctx.localEditSelectionPayload(node).mask_source.asset_id, 'a');
+});
+
 test('#704 a mask counts only when strokes were drawn on a known original size', () => {
     const e = editor({mode:'mask', selection:[]});
     const target = e.node('target');

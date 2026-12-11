@@ -293,6 +293,310 @@ function paintLocalEditMask(strokes, width, height, {scaleX=1, scaleY=1, binary=
     return layer;
 }
 
+const LOCAL_EDIT_MASK_MAX_EDGE = 16384;
+const LOCAL_EDIT_MASK_MAX_PIXELS = 150_000_000;
+const LOCAL_EDIT_MASK_ANALYSIS_PIXELS = 4_194_304;
+const LOCAL_EDIT_MASK_OVERLAY_EDGE = 1024;
+
+function localEditMaskTooLarge(width, height){
+    return Math.max(width, height) > LOCAL_EDIT_MASK_MAX_EDGE || width * height > LOCAL_EDIT_MASK_MAX_PIXELS;
+}
+
+async function localEditMaskHeader(blob){
+    // Skip compressed chunks by offset; reading the entire blob defeats the pre-decode guard (#717).
+    let start = -1, cache;
+    async function at(offset, length){
+        if(offset + length > blob.size) throw new Error('Truncated image header');
+        if(offset < start || !cache || offset + length > start + cache.byteLength){
+            cache = await blob.slice(offset, offset + Math.max(length, 65536)).arrayBuffer();
+            start = offset;
+        }
+        return new DataView(cache, offset - start, length);
+    }
+    async function orientation(start, end){
+        if(end - start < 8) return 1;
+        const tiff = await at(start, 8);
+        const order = tiff.getUint16(0), le = order === 0x4949;
+        if(!(le || order === 0x4d4d) || tiff.getUint16(2, le) !== 42) return 1;
+        const ifd = start + tiff.getUint32(4, le);
+        if(ifd + 2 > end) return 1;
+        const count = (await at(ifd, 2)).getUint16(0, le);
+        if(ifd + 2 + count * 12 > end) return 1;
+        for(let i = 0; i < count; i++){
+            const entry = await at(ifd + 2 + i * 12, 12);
+            if(entry.getUint16(0, le) === 0x0112 && entry.getUint16(2, le) === 3 && entry.getUint32(4, le) === 1){
+                const value = entry.getUint16(8, le);
+                return value >= 1 && value <= 8 ? value : 1;
+            }
+        }
+        return 1;
+    }
+    const head = await at(0, 12);
+    let width = 0, height = 0, alpha = false, animated = false, precision = 8, orient = 1;
+    if(head.getUint32(0) === 0x89504e47 && head.getUint32(4) === 0x0d0a1a0a){ // PNG
+        const ihdr = await at(8, 25);
+        if(ihdr.getUint32(0) !== 13 || ihdr.getUint32(4) !== 0x49484452) return null;
+        width = ihdr.getUint32(8);
+        height = ihdr.getUint32(12);
+        precision = ihdr.getUint8(16);
+        const color = ihdr.getUint8(17);
+        alpha = color === 4 || color === 6;
+        if(localEditMaskTooLarge(width, height)) return {width, height};
+        for(let offset = 33; offset + 12 <= blob.size;){
+            const chunk = await at(offset, 8);
+            const size = chunk.getUint32(0), kind = chunk.getUint32(4), data = offset + 8;
+            if(data + size + 4 > blob.size) return null;
+            if(kind === 0x74524e53 && ((color === 0 && size === 2) || (color === 2 && size === 6) ||
+                (color === 3 && size > 0 && size <= 256))) alpha = true; // tRNS
+            if(kind === 0x6163544c && size === 8) animated = (await at(data, 4)).getUint32(0) > 1; // acTL
+            if(kind === 0x65584966) orient = await orientation(data, data + size); // eXIf
+            if(kind === 0x49454e44) break; // IEND
+            offset = data + size + 4;
+        }
+    } else if(head.getUint16(0) === 0xffd8){ // JPEG
+        for(let offset = 2; offset < blob.size;){
+            if((await at(offset++, 1)).getUint8(0) !== 0xff) return null;
+            let marker;
+            do { marker = (await at(offset++, 1)).getUint8(0); } while(marker === 0xff);
+            if(marker === 0xda || marker === 0xd9) break;
+            if(marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+            const size = (await at(offset, 2)).getUint16(0);
+            if(size < 2 || offset + size > blob.size) return null;
+            const data = offset + 2;
+            if(marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker) && size >= 8){
+                const sof = await at(data, 5);
+                height = sof.getUint16(1);
+                width = sof.getUint16(3);
+                if(localEditMaskTooLarge(width, height)) return {width, height};
+            } else if(marker === 0xe1 && size >= 8){
+                const app1 = await at(data, 6);
+                if(app1.getUint32(0) === 0x45786966 && app1.getUint16(4) === 0){
+                    orient = await orientation(data + 6, offset + size);
+                }
+            }
+            offset += size;
+        }
+    } else if(head.getUint32(0) === 0x52494646 && head.getUint32(8) === 0x57454250){ // RIFF / WEBP
+        const end = head.getUint32(4, true) + 8;
+        if(end > blob.size) return null;
+        for(let offset = 12; offset + 8 <= end;){
+            const chunk = await at(offset, 8);
+            const kind = chunk.getUint32(0), size = chunk.getUint32(4, true), data = offset + 8;
+            if(data + size > end) return null;
+            if(kind === 0x56503858 && size === 10){ // VP8X
+                const ext = await at(data, 10);
+                const flags = ext.getUint8(0);
+                alpha = !!(flags & 0x10);
+                animated = !!(flags & 0x02);
+                const u24 = index => ext.getUint16(index, true) + (ext.getUint8(index + 2) << 16);
+                width = u24(4) + 1;
+                height = u24(7) + 1;
+            } else if(!width && kind === 0x5650384c && size >= 5){ // VP8L
+                const frame = await at(data, 5);
+                if(frame.getUint8(0) !== 0x2f) return null;
+                const bits = frame.getUint32(1, true);
+                width = (bits & 0x3fff) + 1;
+                height = ((bits >>> 14) & 0x3fff) + 1;
+                alpha = !!(bits & 0x10000000);
+            } else if(!width && kind === 0x56503820 && size >= 10){ // VP8
+                const frame = await at(data, 10);
+                if(frame.getUint16(3) !== 0x9d01 || frame.getUint8(5) !== 0x2a) return null;
+                width = frame.getUint16(6, true) & 0x3fff;
+                height = frame.getUint16(8, true) & 0x3fff;
+            } else if(kind === 0x414c5048){ // ALPH
+                alpha = true;
+            } else if(kind === 0x45584946 && size >= 6){ // EXIF
+                const exif = await at(data, 6);
+                const prefix = exif.getUint32(0) === 0x45786966 && exif.getUint16(4) === 0 ? 6 : 0;
+                orient = await orientation(data + prefix, data + size);
+            }
+            if(localEditMaskTooLarge(width, height)) return {width, height};
+            offset = data + size + (size & 1);
+        }
+    }
+    if(!width || !height) return null;
+    if(orient >= 5) [width, height] = [height, width];
+    return {width, height, alpha, animated, precision};
+}
+
+function localEditMaskGrayscale(rgba, channel, alpha, invert){
+    let minAlpha = 255, opaque = 0, vivid = 0;
+    const sum = [0, 0, 0], squares = [0, 0, 0];
+    for(let i = 0; i < rgba.length; i += 4){
+        const a = rgba[i + 3];
+        if(a < minAlpha) minAlpha = a;
+        if(a <= 127) continue;
+        opaque++;
+        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+        const max = Math.max(r, g, b), min = Math.min(r, g, b);
+        if((max - min) * 2 > max) vivid++;
+        if(channel === 'auto' && alpha){
+            sum[0] += r; sum[1] += g; sum[2] += b;
+            squares[0] += r * r; squares[1] += g * g; squares[2] += b * b;
+        }
+    }
+    const useAlpha = channel === 'alpha' || (channel === 'auto' && alpha && minAlpha < 250 &&
+        (!opaque || sum.every((value, c) => squares[c] / opaque - (value / opaque) ** 2 < 12 ** 2)));
+    const gray = new Uint8Array(rgba.length / 4);
+    for(let i = 0, p = 0; i < rgba.length; i += 4, p++){
+        const a = rgba[i + 3];
+        let level = a;
+        if(!useAlpha){
+            const r = Math.round(rgba[i] * a / 255), g = Math.round(rgba[i + 1] * a / 255);
+            const b = Math.round(rgba[i + 2] * a / 255);
+            level = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+        }
+        gray[p] = invert ? 255 - level : level;
+    }
+    return {gray, saturated:!useAlpha && vivid > opaque * .1};
+}
+
+function localEditMaskResampleAxis(input, width, height, size, first, extent, horizontal){
+    const length = horizontal ? width : height;
+    if(length === size && first === 0 && extent === length) return input;
+    const lines = horizontal ? height : width;
+    const output = new Uint8Array(size * lines);
+    const oldStep = horizontal ? 1 : width, newStep = horizontal ? 1 : width;
+    const oldLine = horizontal ? width : 1, newLine = horizontal ? size : 1;
+    const scale = extent / size;
+    // Pillow BILINEAR widens the triangle when shrinking; a four-tap point sampler drops small marks.
+    const support = Math.max(1, scale);
+    const weights = new Float64Array(Math.min(length, Math.ceil(support * 2) + 1));
+    for(let i = 0; i < size; i++){
+        const center = first + (i + .5) * scale;
+        const left = Math.max(0, Math.floor(center - support + .5));
+        const right = Math.min(length, Math.floor(center + support + .5));
+        let total = 0;
+        for(let tap = left; tap < right; tap++){
+            const weight = Math.max(0, 1 - Math.abs(tap + .5 - center) / support);
+            total += weight;
+            weights[tap - left] = weight;
+        }
+        // Use the same fixed-point rounding as Pillow at the ≥128 threshold.
+        for(let tap = 0; tap < right - left; tap++) weights[tap] = Math.round(weights[tap] / total * (1 << 22));
+        for(let line = 0; line < lines; line++){
+            let value = 1 << 21, read = line * oldLine + left * oldStep;
+            for(let tap = 0; tap < right - left; tap++, read += oldStep) value += input[read] * weights[tap];
+            output[line * newLine + i * newStep] = Math.min(255, value >> 22);
+        }
+    }
+    return output;
+}
+
+function localEditMaskResize(gray, width, height, w, h, x=0, y=0, cropW=width, cropH=height){
+    // Keep Pillow's horizontal-first rounding unless a tall-to-wide edit needs the smaller intermediate.
+    if(w * height <= LOCAL_EDIT_MASK_ANALYSIS_PIXELS){
+        const rows = localEditMaskResampleAxis(gray, width, height, w, x, cropW, true);
+        return localEditMaskResampleAxis(rows, w, height, h, y, cropH, false);
+    }
+    const columns = localEditMaskResampleAxis(gray, width, height, h, y, cropH, false);
+    return localEditMaskResampleAxis(columns, width, h, w, x, cropW, true);
+}
+
+function localEditMaskAlign(gray, width, height, w, h, fit, sourceRatio, targetRatio){
+    if(fit === 'contain'){
+        // Match the server's half-even rounding before assigning the black padding.
+        const rounded = value => {
+            const low = Math.floor(value);
+            return Math.max(1, value - low === .5 ? low + low % 2 : Math.round(value));
+        };
+        const innerW = sourceRatio > targetRatio ? w : rounded(h * sourceRatio);
+        const innerH = sourceRatio > targetRatio ? rounded(w / sourceRatio) : h;
+        const inner = localEditMaskResize(gray, width, height, innerW, innerH);
+        const padded = new Uint8Array(w * h);
+        const left = Math.floor((w - innerW) / 2), top = Math.floor((h - innerH) / 2);
+        for(let y = 0; y < innerH; y++) padded.set(inner.subarray(y * innerW, (y + 1) * innerW), (top + y) * w + left);
+        return padded;
+    }
+    if(fit === 'cover'){
+        const cropW = width * Math.min(1, targetRatio / sourceRatio);
+        const cropH = height * Math.min(1, sourceRatio / targetRatio);
+        return localEditMaskResize(gray, width, height, w, h, (width - cropW) / 2, (height - cropH) / 2, cropW, cropH);
+    }
+    return localEditMaskResize(gray, width, height, w, h);
+}
+
+function localEditMaskBoundSize(width, height, maxPixels, maxEdge){
+    const scale = Math.min(1, Math.sqrt(maxPixels / width / height), maxEdge / Math.max(width, height));
+    return [Math.max(1, Math.floor(width * scale)), Math.max(1, Math.floor(height * scale))];
+}
+
+async function previewConnectedLocalEditMask(blob, width, height, {channel='auto', invert=false, fit='reject'} = {}){
+    const result = {overlay:null, width:0, height:0, fitRequired:false, error:null, softEdge:false,
+        whiteRatio:0, touchesAllEdges:false, saturated:false, animated:false, approximate:false};
+    try {
+        const info = await localEditMaskHeader(blob);
+        if(!info) return {...result, error:'format'};
+        result.width = info.width;
+        result.height = info.height;
+        if(localEditMaskTooLarge(info.width, info.height)) return {...result, error:'tooLarge'};
+        if(!(Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0)){
+            return {...result, error:'format'};
+        }
+        result.animated = info.animated;
+        const sourceRatio = info.width / info.height, targetRatio = width / height;
+        const sourceCross = info.width * height, targetCross = width * info.height;
+        result.fitRequired = Math.abs(sourceCross - targetCross) * 100 > targetCross;
+        if(channel === 'alpha' && !info.alpha) return {...result, error:'alpha'};
+        if(result.fitRequired && !['stretch', 'contain', 'cover'].includes(fit)) return {...result, error:'aspect'};
+        if(!result.fitRequired) fit = 'stretch';
+        const [sw, sh] = localEditMaskBoundSize(info.width, info.height, LOCAL_EDIT_MASK_ANALYSIS_PIXELS, LOCAL_EDIT_MASK_MAX_EDGE);
+        const [w, h] = localEditMaskBoundSize(width, height, LOCAL_EDIT_MASK_ANALYSIS_PIXELS, LOCAL_EDIT_MASK_MAX_EDGE);
+        const reduced = sw !== info.width || sh !== info.height;
+        result.approximate = reduced || w !== width || h !== height || w * sh > LOCAL_EDIT_MASK_ANALYSIS_PIXELS || info.precision > 8;
+        // Browser first/default frame, EXIF and 8-bit Canvas readback are display-only. A resized decode
+        // bounds our bitmap and JS buffers, not the decoder's internal full-resolution working memory.
+        const bitmap = await createImageBitmap(blob, {imageOrientation:'from-image', colorSpaceConversion:'none',
+            premultiplyAlpha:'none', ...(reduced ? {resizeWidth:sw, resizeHeight:sh, resizeQuality:'high'} : {})});
+        const layer = document.createElement('canvas');
+        layer.width = sw;
+        layer.height = sh;
+        const ctx = layer.getContext('2d', {willReadFrequently:true});
+        try {
+            ctx.drawImage(bitmap, 0, 0, sw, sh);
+        } finally {
+            bitmap.close();
+        }
+        const {gray, saturated} = localEditMaskGrayscale(ctx.getImageData(0, 0, sw, sh).data, channel, info.alpha, invert);
+        layer.width = layer.height = 0;
+        const aligned = localEditMaskAlign(gray, sw, sh, w, h, fit, sourceRatio, targetRatio);
+        let white = 0, soft = 0, edges = 0;
+        for(let y = 0, p = 0; y < h; y++){
+            for(let x = 0; x < w; x++, p++){
+                const level = aligned[p];
+                if(level > 0 && level < 255) soft++;
+                if(level < 128) continue;
+                white++;
+                if(x === 0) edges |= 1;
+                if(x === w - 1) edges |= 2;
+                if(y === 0) edges |= 4;
+                if(y === h - 1) edges |= 8;
+            }
+        }
+        result.whiteRatio = white / aligned.length;
+        result.softEdge = soft * 100 > aligned.length * 2;
+        result.touchesAllEdges = edges === 15;
+        result.saturated = saturated;
+        result.error = white ? null : 'empty';
+        const [ow, oh] = localEditMaskBoundSize(width, height, Infinity, LOCAL_EDIT_MASK_OVERLAY_EDGE);
+        const display = localEditMaskResize(aligned, w, h, ow, oh);
+        const overlay = document.createElement('canvas');
+        overlay.width = ow;
+        overlay.height = oh;
+        const overlayCtx = overlay.getContext('2d');
+        const pixels = overlayCtx.createImageData(ow, oh);
+        for(let i = 0, p = 0; i < display.length; i++, p += 4){
+            pixels.data[p] = 255;
+            pixels.data[p + 3] = Math.round(display[i] * MASK_BRUSH_ALPHA / 255);
+        }
+        overlayCtx.putImageData(pixels, 0, 0);
+        result.overlay = overlay;
+        return result;
+    } catch {
+        return {...result, error:'format'};
+    }
+}
+
 // #197: pending-action persistence support (used by canvas-generation-tasks.js).
 // A persisted mark survives the page reload, but its live `replay` closure does not:
 // each gate's own module registers a rebuild closure (kind -> (entry, liveNode) => replayFn)

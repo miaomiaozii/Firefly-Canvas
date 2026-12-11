@@ -748,3 +748,5 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 #704 以 `fb763a9d` 为基线，正向仍为 **636（258 自由 + 378 接口）**，反向仍为 **295 / 1097 / 196 / 900**。局部编辑节点的蒙版模式要复用编辑器的遮罩笔刷和二值导出；`MASK_BRUSH_ALPHA`、`clampMaskBrushAlpha`、`maskCanvasFromDrawCanvas` 与 `paintLocalEditMask` 不读编辑器状态，下沉到 `canvas-core.js` 供两边调用，而不是让核心反向引用编辑器。带颜色字面量的 `MASK_BRUSH_COLOR` 留在编辑器，色彩预算（#378/#417）不变。
 
 #710 正向不变，反向 **295 / 1097 / 196 / 900 → 295 / 1098 / 196 / 901**。删格时复用 `smartPartialBatch`（`hub`，核心／所有者 **3/1**）判断是否受补生成布局约束，避免把真实的未完成候选与主动删除的输出混为一谈。
+
+#717 以 `600804b4` 为基线，正向仍为 **636（258 自由 + 378 接口）**，反向 **295 / 1098 / 196 / 901 → 298 / 1102 / 195 / 892**。端口落点和实际写边由连线模块共用 `localEditConnectionRole`、`localEditConnectionImage`（`hub`，核心／所有者 **1/1、1/2**），避免预览或重连解析出与提交不同的素材。保存回放复用 `isLocalEditMaskConnection`（`hub`，**1/4**），不为已保存的蒙版绑定补媒体 URL，避免画布持续误判为未保存。预览复用项目媒体取图（`projectMediaUrl` **8→9**）；连线模块的 `isManagedAgentReference` 自引用 **8→11**，排除托管引用后计算蒙版边与输入节点。

@@ -248,6 +248,24 @@ class MaskEditHarness:
         return Image.open(self.store.media_record(self.project, asset_id)['path']).convert('RGB')
 
 
+def _connection_mask_request(h, image, *, link=True, source_asset=True, **options):
+    asset = h.store.import_media(h.project, _png_704(image), 'local-edit-mask.png', 'image/png',
+                                 {'type': 'local_edit_mask', 'mode': 'mask'})['asset_id']
+    ops = [{'op': 'upsert_node', 'node': {'id': 'mask-source', 'type': 'smart-image',
+                                          'images': [{'asset_id': asset if source_asset else h.reference}]}}]
+    if link:
+        ops.append({'op': 'upsert_edge', 'edge': {'id': 'mask-edge-717', 'from': 'mask-source', 'to': 'local',
+                                                   'kind': 'input', 'role': 'mask'}})
+    revision = h.canvas()['revision']
+    h.store.apply_mutations(h.project, ops, base_revision=revision)
+    h.store.flush(h.project)
+    return asset, {'base_revision': h.canvas()['revision'], 'selection': {
+        'type': 'mask', 'mask': None, 'preserve_outside': True,
+        'mask_source': {'asset_id': asset, 'channel': 'auto', 'invert': False, 'fit': 'reject',
+                        'connected_only': False, **options},
+    }}
+
+
 @pytest.fixture
 def mask_edit_704(tmp_path, monkeypatch):
     harness = MaskEditHarness(tmp_path, monkeypatch)
@@ -257,6 +275,69 @@ def mask_edit_704(tmp_path, monkeypatch):
         harness.runware.release.set()
         harness.client.close()
         harness.store.close()
+
+
+def test_717_connected_archived_mask_is_binary_on_wire_and_soft_in_composite(mask_edit_704):
+    h = mask_edit_704
+    gray = _mask()
+    ImageDraw.Draw(gray).rectangle((410, 410, 610, 610), fill=160)
+    asset, body = _connection_mask_request(h, gray, connected_only=True)
+    brush = _mask(box=(40, 40, 80, 80))
+    body['selection']['mask'] = _data_url_704(_png_704(brush))
+    reply = h.submit(**body)
+
+    assert reply.status_code == 200, reply.text
+    [task] = h.runware.submits
+    assert len(task['inputs']['referenceImages']) == 1
+    assert _decode_704(task['inputs']['maskImage']).convert('L').tobytes() == _mask().tobytes()
+    [record] = h.history()
+    assert record['user_mask_asset_id'] == asset and record['mask_asset_id'] != asset
+    assert record['selection']['mask_source']['asset_id'] == asset
+    output = h.image(record['output_asset_id'])
+    assert output.getpixel((55, 55)) == h.base.getpixel((55, 55))
+    assert output.getpixel((512, 512)) != _MODEL_RGB
+    assert output.getpixel((512, 512)) != h.base.getpixel((512, 512))
+    assert h.node(h.canvas(), 'local')['selection'] == _STROKES
+    assert 'data:image' not in json.dumps(h.canvas())
+    replay = h.submit(**body)
+    assert replay.status_code == 200 and replay.json()['replayed'] and len(h.runware.submits) == 1
+    body['selection']['mask_source']['invert'] = True
+    conflict = h.submit(**body)
+    assert conflict.status_code == 409 and len(h.runware.submits) == 1
+
+
+@pytest.mark.parametrize('case,message', [
+    ('unbound', '蒙版'),
+    ('different-image', '蒙版'),
+    ('changed-pin', '已更换'),
+    ('no-alpha', 'Alpha'),
+    ('missing-source', '蒙版'),
+    ('two-edges', '只能连一张'),
+    ('wrong-mode', '蒙版'),
+])
+def test_717_rejects_unowned_or_unready_mask_before_provider_or_receipt(mask_edit_704, case, message):
+    h = mask_edit_704
+    _, body = _connection_mask_request(h, _mask(), link=case != 'unbound', source_asset=case != 'different-image',
+                                       channel='alpha' if case == 'no-alpha' else 'auto')
+    # A valid brush cannot make an explicitly invalid connection safe for paid generation.
+    body['selection']['mask'] = _data_url_704(_png_704(_mask()))
+    if case == 'missing-source':
+        del body['selection']['mask_source']
+    elif case == 'wrong-mode':
+        body.update(mode='modify', selection=[200, 200, 300, 300])
+    elif case == 'changed-pin':
+        edge = next(e for e in h.canvas()['connections'] if e.get('role') == 'mask')
+        h.store.apply_mutations(h.project, [{'op': 'upsert_edge', 'edge': {**edge, 'asset_id': h.reference}}],
+                                base_revision=body['base_revision'])
+        body['base_revision'] = h.canvas()['revision']
+    elif case == 'two-edges':
+        h.store.apply_mutations(h.project, [{'op': 'upsert_edge', 'edge': {
+            'id': 'second-mask-717', 'from': 'source', 'to': 'local', 'kind': 'input', 'role': 'mask',
+        }}], base_revision=body['base_revision'])
+        body['base_revision'] = h.canvas()['revision']
+    response = h.submit(**body)
+    assert response.status_code == 400 and message in response.text, response.text
+    assert h.history() == [] and h.runware.submits == [] and h.downloads == []
 
 
 def test_704_mask_mode_settles_new_output_preserving_outside_and_upstream(mask_edit_704):

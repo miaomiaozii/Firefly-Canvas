@@ -941,6 +941,137 @@ test('connectInputNode: local-edit routes into original/prompt/reference roles w
     assert.deepEqual(fromContext(evaluate(ctx, 'canvasState.nodes.find(n => n.id === "LE3").localEditInputRoles.referenceNodes')), ['F2'], 'referenceNodes 去重追加');
 });
 
+test('#717: mask is a single input and switching mode clears incompatible selection once', () => {
+    const target = {
+        id: 'LE', type: 'local-edit', localEditActiveRole: 'mask', mode: 'modify',
+        selection: [0, 0, 128, 128], _leSelectionAsset: 'base', inputNodeIds: ['A', 'P'],
+    };
+    const nodes = [
+        { id: 'A', images: [{ asset_id: 'base', kind: 'image' }] },
+        { id: 'B', images: [{ asset_id: 'first-mask', kind: 'image' }] },
+        { id: 'C', images: [{ asset_id: 'other-mask', kind: 'image' }] },
+        { id: 'P', type: 'smart-prompt' }, target,
+    ];
+    const base = { from: 'A', to: 'LE', kind: 'input', role: 'original' };
+    const prompt = { from: 'P', to: 'LE', kind: 'input', role: 'prompt' };
+    const { ctx, harness } = loadConnectionsModule({ nodes, connections: [base, prompt] });
+    const connect = globalFunction(ctx, 'connectInputNode');
+    const toastEl = harness.element('toast');
+
+    assert.equal(connect('B', 'LE'), true);
+    assert.equal(target.mode, 'mask');
+    assert.deepEqual(fromContext(target.selection), []);
+    assert.equal(target._leSelectionAsset, undefined);
+    assert.equal(target.localEditInputRoles.maskNode, 'B');
+    assert.equal(toastEl.textContent, 'smart.localEditMaskModeAutoSwitch');
+
+    const strokes = [{ w: 8, points: [[6, 6]] }];
+    target.selection = strokes;
+    toastEl.textContent = '';
+    assert.equal(connect('C', 'LE'), true);
+    assert.equal(connect('C', 'LE'), true);
+    assert.equal(target.selection, strokes);
+    assert.equal(target.localEditInputRoles.maskNode, 'C');
+    assert.deepEqual(nodesInputIds(ctx, 'LE'), ['A', 'P', 'C']);
+    const edges = fromContext(evaluate(ctx, 'canvas.connections'));
+    assert.deepEqual(edges.slice(0, 2), [base, prompt]);
+    assert.equal(edges.length, 3);
+    const [{ id, ...edge }] = edges.slice(2);
+    assert.ok(id, 'mask edge has its own incremental storage identity');
+    assert.deepEqual(edge, { from: 'C', to: 'LE', kind: 'input', role: 'mask', asset_id: 'other-mask' });
+    assert.equal(toastEl.textContent, '', 'already in mask mode; do not show the switch notice again');
+});
+
+test('#717: reference redirect requires an actual resolved explicit mask image', () => {
+    const image = { asset_id: 'base', kind: 'image', name: 'some_mask.png' };
+    const mask = { asset_id: 'mask', kind: 'image', role: 'mask', source_media_id: 'base' };
+    const nodes = [
+        { id: 'merged', images: [image, mask] },
+        { id: 'explicit', images: [{ ...mask, role: ' MASK ' }] },
+        { id: 'ordinary', images: [image] },
+        { id: 'video', images: [{ asset_id: 'clip', kind: 'video', role: 'mask' }] },
+        ...['picked-mask', 'picked-base', 'ambiguous', 'unique', 'not-marked', 'not-image'].map(id => ({
+            id, type: 'local-edit', localEditActiveRole: 'references', mode: 'retain', selection: [[0, 0], [1, 1]],
+        })),
+    ];
+    const { ctx, harness } = loadConnectionsModule({ nodes });
+    const connect = globalFunction(ctx, 'connectInputNode');
+    const toastEl = harness.element('toast');
+    let toastText = '';
+    const notices = [];
+    Object.defineProperty(toastEl, 'textContent', {
+        get: () => toastText,
+        set: (value) => { toastText = value; notices.push(value); },
+    });
+
+    ctx.canvasState.selectedImage = { nodeId: 'merged', index: 1 };
+    assert.equal(connect('merged', 'picked-mask'), true);
+    assert.deepEqual(notices, ['smart.localEditMaskRedirected'], 'a redirect with mode switch emits just one notice');
+    assert.equal(nodes.find(n => n.id === 'picked-mask').mode, 'mask');
+    assert.deepEqual(fromContext(nodes.find(n => n.id === 'picked-mask').selection), []);
+
+    assert.equal(connect('merged', 'picked-base', { imageIndex: 0 }), true, 'explicit drop index overrides selection');
+    assert.equal(connect('merged', 'ambiguous', { imageIndex: null }), true, 'no guessed mask for a multi-image node');
+    assert.equal(connect('explicit', 'unique', { imageIndex: null }), true);
+    assert.equal(connect('ordinary', 'not-marked'), true, 'asset name is not a mask marker');
+    assert.equal(connect('video', 'not-image'), true, 'this does not broaden existing reference input rules');
+    assert.deepEqual(fromContext(evaluate(ctx, 'canvas.connections.map(c => [c.to, c.role])')), [
+        ['picked-mask', 'mask'], ['picked-base', 'references'], ['ambiguous', 'references'],
+        ['unique', 'mask'], ['not-marked', 'references'], ['not-image', 'references'],
+    ]);
+    assert.deepEqual(notices, ['smart.localEditMaskRedirected', 'smart.localEditMaskRedirected']);
+});
+
+test('#717: role edges from the same source survive graph merge and reroute', () => {
+    const base = { from: 'A', to: 'LE', kind: 'input', role: 'original' };
+    const mask = { from: 'A', to: 'LE', kind: 'input', role: 'mask' };
+    const { ctx } = loadConnectionsModule({ nodes: [{ id: 'A' }, { id: 'B' }, { id: 'LE' }], connections: [base, mask] });
+
+    const merge = globalFunction(ctx, 'mergeSmartConnections');
+    const reroute = globalFunction(ctx, 'rerouteSmartConnections');
+    assert.deepEqual(fromContext(merge([base, mask], [mask], new Set(['A', 'LE']))), [base, mask]);
+    reroute('A', 'B');
+    assert.deepEqual(fromContext(evaluate(ctx, 'canvas.connections')), [{ ...base, from: 'B' }, { ...mask, from: 'B' }]);
+});
+
+test('#717: mask pin is explicit or unique, and coexists with an original through saving and disconnect', () => {
+    const image = { asset_id: 'base', kind: 'image' };
+    const mask = { asset_id: 'mask', kind: 'image', role: 'mask' };
+    const target = { id: 'LE', type: 'local-edit', mode: 'mask', localEditActiveRole: 'mask', inputNodeIds: ['A'] };
+    const base = { from: 'A', to: 'LE', kind: 'input', role: 'original' };
+    const { ctx } = loadConnectionsModule({ nodes: [
+        { id: 'A', images: [image, mask] }, { id: 'P', type: 'smart-prompt' }, target,
+    ], connections: [base] });
+    const connect = globalFunction(ctx, 'connectInputNode');
+    const maskEdge = () => fromContext(evaluate(ctx, "canvas.connections.find(c => c.role === 'mask')"));
+
+    assert.equal(connect('P', 'LE'), false, 'a prompt node is not a mask source');
+    assert.equal(connect('A', 'LE'), true, 'allow an unresolved edge for the not-ready case');
+    const unresolved = maskEdge();
+    assert.ok(unresolved.id);
+    assert.equal(unresolved.asset_id, undefined, 'never pin the first thumbnail');
+    assert.equal(connect('A', 'LE', { imageIndex: 1 }), true);
+    assert.equal(maskEdge().asset_id, 'mask');
+    assert.equal(maskEdge().id, unresolved.id, 'repicking on the same node updates the edge instead of replacing its identity');
+    assert.equal(evaluate(ctx, 'Object.keys(projectCanvasMutationClient().snapshotFromCanvas(canvas).edges).length'), 2);
+    const svg = globalFunction(ctx, 'renderConnections')();
+    assert.match(svg, /conn-cut" data-conn-index="0" transform="translate\(90 55\)"/);
+    assert.match(svg, /conn-cut" data-conn-index="1" transform="translate\(90 (?!55\))/);
+
+    globalFunction(ctx, 'disconnectConnections')([1]);
+    assert.deepEqual(nodesInputIds(ctx, 'LE'), ['A'], 'the original still uses this source');
+    assert.deepEqual(fromContext(evaluate(ctx, 'canvas.connections')), [base]);
+    assert.equal(typeof target.userTouchedAt, 'number', 'disconnect is attributed as a human edit');
+});
+
+test('#717: a loop cannot replace the source of the mask edge', () => {
+    const { ctx } = loadConnectionsModule({
+        nodes: [{ id: 'L', type: 'smart-loop' }, { id: 'A' }, { id: 'LE', type: 'local-edit', x: 160 }],
+        connections: [{ from: 'A', to: 'LE', kind: 'input', role: 'mask' }],
+    });
+    assert.equal(globalFunction(ctx, 'insertionConnectionForNode')(ctx.canvasState.nodes[0]), null);
+});
+
 test('connectInputNode: plain target adds an input connection; loop derives imageInput/showPrompt from the source', () => {
     const nodes = [
         { id: 'F', type: 'smart-image' },

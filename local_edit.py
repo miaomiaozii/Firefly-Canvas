@@ -201,9 +201,17 @@ def composite_preserve(original: Image.Image | bytes, model_result: Image.Image 
     return Image.composite(source, result, preserve)
 
 
-def composite_model_mask(original: Image.Image | bytes, model_result: Image.Image | bytes, change_mask: Image.Image, feather_radius: float = 0) -> Image.Image:
-    """255 in change_mask means the model may repaint; every pixel outside it stays original."""
+def composite_model_mask(
+    original: Image.Image | bytes, model_result: Image.Image | bytes, change_mask: Image.Image,
+    feather_radius: float = 0, *, soft_mask: Image.Image | None = None,
+) -> Image.Image:
+    """Use the connected mask's alpha when present, otherwise feather inward from the hard mask."""
     source = as_rgba(original)
+    if soft_mask is not None:
+        if soft_mask.size != source.size:
+            raise ValueError("soft mask must be in source-image coordinates")
+        # Blend channels independently so zero coverage keeps even invisible source RGB byte-identical (ADR 0007).
+        return Image.composite(resize_rgba(model_result, source.size), source, soft_mask.convert("L"))
     change = change_mask.convert("L")
     if change.size != source.size:
         change = change.resize(source.size, Image.Resampling.NEAREST)
