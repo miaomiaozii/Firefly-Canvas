@@ -306,17 +306,22 @@ def test_registered_image_writers_share_replacement_boundary(tmp_path, monkeypat
         live = run.canvas()
         assert _ids(run.node(live)['images']) == expected
 
-        c_id = run.start_browser(NEXT, 1, 'offline:738:standalone', base_revision=live['revision'])
-        run.terminal(f'{run.browser_url}/{c_id}?recover=0')
-        live, disk, history = run.canvas(), run.disk(), run.disk('history.json')
-        c_ids = _ids(run.archived(c_id, 'succeeded', ['yellow'], live=live, history=history))
-        assert c_ids[0] not in expected
-        for snapshot in (live, disk):
-            assert _ids(run.node(snapshot)['images']) == c_ids, 'the next independent batch must replace prior images'
-            assert _writer_pending_738(run.node(snapshot)) == set()
+        expected_calls = [AGENT, BROWSER, BROWSER]
+        if first == 'agent':
+            # All variants already prove no pending peer remains; one real follow-up covers independent admission.
+            c_id = run.start_browser(NEXT, 1, 'offline:738:standalone', base_revision=live['revision'])
+            run.terminal(f'{run.browser_url}/{c_id}?recover=0')
+            live, disk = run.canvas(), run.disk()
+            c_ids = _ids(run.archived(c_id, 'succeeded', ['yellow'], live=live))
+            assert c_ids[0] not in expected
+            for snapshot in (live, disk):
+                assert _ids(run.node(snapshot)['images']) == c_ids, 'the next independent batch must replace prior images'
+                assert _writer_pending_738(run.node(snapshot)) == set()
+            expected_calls.append(NEXT)
+        history = run.disk('history.json')
         assert _ids(run.archived(b_id, browser_status, browser_colors, live=live, history=history)) == browser_ids
         assert _ids(run.archived(run.agent_id, 'succeeded', [agent_color], live=live, history=history)) == [a_output]
-        assert calls == [AGENT, BROWSER, BROWSER, NEXT]
+        assert calls == expected_calls
 
 
 def test_browser_partial_before_agent_flush_is_not_agent_delta(tmp_path, monkeypatch):

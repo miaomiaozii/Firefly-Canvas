@@ -600,11 +600,15 @@ test('real authoritative reload uses existing merge receiver, reports rejection 
     evaluate(ctx, source.slice(start,end));
     ctx.canvasId = 'p'; ctx.canvas = {id:'p', format:'firefly-canvas-v1'};
     ctx.dragState = null; ctx.selectionState = null; ctx.pendingAgentMergeUndo = false;
+    const pendingState = {authorityEpoch:0, saveAcknowledgedChange:{checkpoint:{seq:3}}};
+    ctx.isProjectCanvasData = canvas => canvas?.format === 'firefly-canvas-v1';
+    ctx.smartCanvasPendingState = () => pendingState;
     const merged = [], scheduled = [];
     ctx.applyMergedServerCanvas = (...args) => { merged.push(args); return true; };
     ctx.scheduleCanvasMergeReload = delay => scheduled.push(delay);
     ctx.fetch = async () => response({canvas:{id:'p',nodes:[{id:'server'}]}});
     assert.equal(await ctx.mergeReloadCanvasNow('p'),true); assert.equal(merged.length,1);
+    assert.equal(merged[0][1].acknowledgement, pendingState.saveAcknowledgedChange);
     assert.equal(await ctx.mergeReloadCanvasNow('wrong'),false); assert.equal(merged.length,1);
     const pending = deferred(); ctx.fetch = () => pending.promise;
     const reload = ctx.mergeReloadCanvasNow('p'); ctx.canvasId = 'q'; pending.resolve(response({canvas:{id:'p'}}));
