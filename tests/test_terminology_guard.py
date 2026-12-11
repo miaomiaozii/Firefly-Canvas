@@ -646,15 +646,19 @@ class TerminologyGuardTests(unittest.TestCase):
             ("app/backend_source.py", LOGS_PATTERN, '_SKIP_DIRS = {"__pycache__", "node_modules", "data", "assets", "output", "logs", "tmp", "runtime", "projects", "venv", "browser-profiles"}', 'history = data["logs"]'),
             ("tools/qa_reclaim.py", LOGS_PATTERN, "for name in ('HEAD', 'index', 'logs/HEAD'):", 'history = data["logs"]'),
         ]
+        # #745：同一份内容放在白名单路径和别的路径下，缓存键不同；首次扫描和命中缓存都要与直扫一致。
+        cache, used = {}, set()
         with tempfile.TemporaryDirectory() as tmpdir:
             test_file = Path(tmpdir) / "source.txt"
             for path, term, allowed, forbidden in cases:
                 with self.subTest(path=path, term=term):
                     test_file.write_text(f"{allowed}\n{forbidden}\n{allowed} # {forbidden}\n", encoding="utf-8")
-                    hits = scan_file(test_file, Path(path))
-                    self.assertEqual([(line, name) for _, line, name, _ in hits], [(2, term), (3, term)])
-                    other_hits = scan_file(test_file, Path(f"other/{path}"))
-                    self.assertEqual([(line, name) for _, line, name, _ in other_hits], [(1, term), (2, term), (3, term)])
+                    for rel, expected in ((Path(path), [(2, term), (3, term)]),
+                                          (Path(f"other/{path}"), [(1, term), (2, term), (3, term)])):
+                        hits = scan_file(test_file, rel)
+                        self.assertEqual([(line, name) for _, line, name, _ in hits], expected)
+                        self.assertEqual(scan_file_cached(test_file, rel, cache, used), hits)
+                        self.assertEqual(scan_file_cached(test_file, rel, cache, used), hits)
 
     def test_protocol_option_does_not_hide_other_settings_copy(self):
         option = '<option value="comfyui">ComfyUI（本地）</option>'
