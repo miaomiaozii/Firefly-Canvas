@@ -88,6 +88,9 @@ AGENT_ERROR_CODES = (
     "VIDEO_PREFLIGHT_BUSY",
     "VIDEO_QUOTA_EXHAUSTED",
     "VIDEO_QUOTA_UNAVAILABLE",
+    # #723: the model a run would land on (auto route, retry with model, batch fallback, preflight) cannot keep the
+    # node's saved transparent background
+    "BACKGROUND_UNSUPPORTED",
     # 兜底翻译器专用（status→通用码，见 translate_detail）
     "NOT_FOUND",
     "CONFLICT",

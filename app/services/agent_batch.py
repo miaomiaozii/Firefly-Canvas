@@ -19,7 +19,7 @@ from fastapi import HTTPException
 from app.constants import NODE_TYPE_AGENT, NODE_TYPE_GROUP, NODE_TYPE_IMAGE, NODE_TYPE_PROMPT
 from app.services import agent_refs, agent_image_settings
 from app.services.agent_errors import agent_error
-from app.services.agent_image_spec_validation import validate_spec_patch
+from app.services.agent_image_spec_validation import require_edited_background_format, validate_spec_patch
 from app.services.agent_image_specs import agent_image_preflight_spec
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.agent_ops_context import agent_ops_scope, current_agent_ops_context
@@ -451,6 +451,9 @@ def _read_preview(caller, args, loop, *, original=None, overrides=None, survivor
         selection = (graph.resolve(node, track_saved_mentions=True, batch_body_override=override.get('prompt'))
                      if source is not None else None)
         settings = override.get('runSettings', {})
+        if selection is not None:
+            # #723: same final-settings rule as node writes, so the edit is refused rather than left as a blocker.
+            require_edited_background_format(source, canvas, providers, settings)
         if selection is not None and agent_image_settings.SPEC_FIELDS & settings.keys():
             # A later route edit must preserve earlier explicit overrides as well.
             validate_spec_patch(source, canvas, providers, settings,
@@ -1477,9 +1480,14 @@ async def _run_item_with_upload_budget(batch, row, item, actor, providers, pools
                     break
             else:
                 if refusals:
-                    # #712 Q2: say why no fallback ran, so the user sees the transparent background was kept on purpose.
+                    # #712 Q2 / #723: a separate code tells the Agent and the logs that the transparent background
+                    # was kept on purpose; last_failure keeps the upstream MODEL_UNAVAILABLE, whose meaning is unchanged.
+                    refusal = refusals[0]
+                    _LOG.info('Agent batch %s item %s: BACKGROUND_UNSUPPORTED, no approved fallback keeps %s',
+                              batch.id, item.id, refusal['details']['field'])
                     with _LOCK:
-                        row['failure'] = {**failure, 'hint': refusals[0]['hint']}
+                        row.update(failure={**failure, 'code': 'BACKGROUND_UNSUPPORTED', 'hint': refusal['hint'],
+                                            'details': refusal['details']}, last_failure=failure)
                         batch.signal()
                 return
         elif code == 'TRANSIENT':

@@ -188,6 +188,9 @@ def allowed_aspect_ratios(provider, model, model_spec_for):
 
 BACKGROUND_SETTING = "runSettings.imageBackground"
 _BACKGROUND_WIRE_SETTINGS = {"background": BACKGROUND_SETTING, "output_format": "runSettings.outputFormat"}
+# #723: an edit touching any of these is judged on the settings it leaves behind. Other edits are not, so an older
+# conflict never blocks an unrelated change such as a prompt.
+BACKGROUND_EDIT_FIELDS = frozenset({"provider_id", "model", "outputFormat", "imageBackground"})
 
 
 def _saved_background(settings, capabilities, model_spec_for):
@@ -224,12 +227,13 @@ def require_background_format(payload):
 
 def require_background_route(payload, provider, model):
     """#712 Q2 / ADR 0006: automatic routing, a fallback or a retry may only land where the transparent background
-    still applies; stop and name the setting rather than generate an opaque image."""
+    still applies; stop and name the setting rather than generate an opaque image. #723: one code for this cause on
+    every path; an invalid parameter value stays INVALID_ARGUMENT."""
     from app.services import soon_runware
 
     if payload.background != "transparent" or (provider and soon_runware.runware_nb3_matches(provider, model)):
         return
-    raise agent_error(400, "INVALID_ARGUMENT", f"{BACKGROUND_SETTING}=transparent is not supported by model {model}",
+    raise agent_error(400, "BACKGROUND_UNSUPPORTED", f"{BACKGROUND_SETTING}=transparent is not supported by model {model}",
                       f"透明背景（{BACKGROUND_SETTING}）只支持 Runware 通道的 Nano Banana 3，{model} 不支持；"
                       "不会去掉透明再生成。请换回该模型，或在画布里把背景改回默认。",
                       details={"field": BACKGROUND_SETTING, "value": "transparent", "model": model})

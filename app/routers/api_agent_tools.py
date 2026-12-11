@@ -1281,7 +1281,8 @@ def _plan_created_nodes(project_id, canvas, owner, batch, rows, cards):
             changed[target] = nodes[target] = {**nodes[target], "reference_asset_ids": [edge["asset_id"] for edge in after if edge["enabled"]]}
             edge_mutations.extend(agent_refs.edge_changes([], after))
 
-    if any(agent_image_settings.SPEC_FIELDS & (card.get('runSettings') or {}).keys() for card in cards):
+    checked = agent_image_settings.SPEC_FIELDS | agent_image_settings.BACKGROUND_EDIT_FIELDS
+    if any(checked & (card.get('runSettings') or {}).keys() for card in cards):
         projected = {**canvas, 'nodes': list(nodes.values()),
                      'edges': [*canvas.get('edges', []), *(entry['edge'] for entry in edge_mutations)]}
         agent_node_create.validate_created_image_specs(cards, projected, batch=batch)

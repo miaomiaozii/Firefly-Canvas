@@ -5,7 +5,9 @@ from fastapi import HTTPException
 
 from app import core
 from app.services.agent_errors import agent_error
-from app.services.agent_image_settings import SPEC_FIELDS, SPEC_UI_VALUES, image_settings
+from app.services.agent_image_settings import (
+    BACKGROUND_EDIT_FIELDS, SPEC_FIELDS, SPEC_UI_VALUES, image_settings, require_background_format,
+)
 from app.services.agent_image_specs import agent_image_wire_fields
 from app.services.agent_model_catalog import image_spec_candidate_options
 from app.services.agent_refs import IMAGE_TYPES
@@ -37,6 +39,25 @@ def _spec_error(field, value, options, *, provider=None, model=None, auto=False,
     problem = reason or "该服务商通道不会发送此参数的所选值，或无法证明会发送"
     return agent_error(400, "INVALID_ARGUMENT", f"{route}：{problem}（{field}={value}）；可选值：{available}。",
                        hint, details=details)
+
+
+def require_edited_background_format(node, canvas, providers, patch):
+    """#723: refuse a write that leaves a background-capable model with a saved transparent background and JPEG.
+
+    `node` is the node as written. The check follows the final settings rather than the edited key, so a model
+    switch that wakes a dormant transparency is caught at the write, not later as a run blocker. The canvas only
+    marks the pair as a conflict and never writes through here.
+    """
+    if not BACKGROUND_EDIT_FIELDS & patch.keys():
+        return
+    try:
+        written = core.ProjectImageGenerationRequest(
+            **image_settings(node, canvas, providers, core.model_spec_for),
+            prompt="image specification", result_node_id="spec-validation", base_revision=0,
+        )
+    except (HTTPException, ValueError):
+        return  # Route and spec checks report a node that cannot form a request.
+    require_background_format(written)
 
 
 def _saved_reference_ids(node, canvas):

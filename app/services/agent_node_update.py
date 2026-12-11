@@ -58,12 +58,16 @@ def materialize_update_patch(before, updates, run_patch, *, canvas=None):
             raise agent_image_settings.invalid("Saved runSettings is not an object")
         validate_agent_image_model_selection(run_patch, saved=stored)
         merged, prev["runSettings"] = agent_image_settings.merge_patch(stored or {}, run_patch)
-        if agent_image_settings.SPEC_FIELDS & run_patch.keys():
-            from app.services.agent_image_spec_validation import load_spec_providers, validate_spec_patch
+        if (agent_image_settings.SPEC_FIELDS | agent_image_settings.BACKGROUND_EDIT_FIELDS) & run_patch.keys():
+            from app.services.agent_image_spec_validation import (
+                load_spec_providers, require_edited_background_format, validate_spec_patch,
+            )
 
             if canvas is None:
                 raise agent_image_settings.invalid("Image spec writes require the effective canvas snapshot")
-            validate_spec_patch({**before, **fields, "runSettings": merged}, canvas, load_spec_providers(), run_patch)
+            written, providers = {**before, **fields, "runSettings": merged}, load_spec_providers()
+            require_edited_background_format(written, canvas, providers, run_patch)
+            validate_spec_patch(written, canvas, providers, run_patch)
         if not _equal(stored or {}, merged):
             fields["runSettings"] = merged
     return {key: value for key, value in fields.items()

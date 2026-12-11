@@ -116,14 +116,17 @@ def parse_node_creation(args):
 
 def validate_created_image_specs(cards, canvas, *, batch=False):
     """Validate after placement and references are present in the projected canvas."""
-    explicit = [(i, card) for i, card in enumerate(cards)
-                if agent_image_settings.SPEC_FIELDS & (card.get("runSettings") or {}).keys()]
+    checked = agent_image_settings.SPEC_FIELDS | agent_image_settings.BACKGROUND_EDIT_FIELDS
+    explicit = [(i, card) for i, card in enumerate(cards) if checked & (card.get("runSettings") or {}).keys()]
     if not explicit:
         return
-    from app.services.agent_image_spec_validation import load_spec_providers, validate_spec_patch
+    from app.services.agent_image_spec_validation import (
+        load_spec_providers, require_edited_background_format, validate_spec_patch,
+    )
 
     providers = load_spec_providers()
     planned = {node["id"]: node for node in canvas["nodes"]}
     for i, card in explicit:
         with at_node_creation_item(i if batch else None, "runSettings"):
+            require_edited_background_format(planned[card["id"]], canvas, providers, card["runSettings"])
             validate_spec_patch(planned[card["id"]], canvas, providers, card["runSettings"])

@@ -93,7 +93,8 @@ def test_712_agent_refuses_transparent_jpeg_naming_both_settings(nb3_680):
 
 
 def _background_refusal_712(detail, model):
-    assert detail['code'] == 'INVALID_ARGUMENT', detail
+    # #723: every refusal because the landing model cannot keep the saved transparency shares one code.
+    assert detail['code'] == 'BACKGROUND_UNSUPPORTED', detail
     assert detail['details']['field'] == 'runSettings.imageBackground', detail
     reported = json.dumps(detail, ensure_ascii=False)
     assert model in reported and 'Agent 暂不支持' not in reported, reported
@@ -126,6 +127,9 @@ def test_712_auto_route_to_a_model_without_background_is_refused(nb3_680):
         asyncio.run(api_agent_tools.prepare_generation(h.pid, 'result'))
     assert caught.value.status_code == 400
     _background_refusal_712(caught.value.detail, _MODEL)
+    status, preflight = rest(h, 'preflight', {'node_ids': ['result']})
+    assert status == 200 and preflight['items'] == [], preflight
+    assert preflight['blockers'] == [{'node_id': 'result', 'code': 'BACKGROUND_UNSUPPORTED'}]
     assert h.posts == [] and h.calls == []
 
 
@@ -153,8 +157,11 @@ def test_712_retry_planning_never_drops_transparency(nb3_680):
     row, = final['items']
     # The only approved fallback cannot keep the transparent background, so the batch stops and names it.
     assert row['status'] == 'failed' and row['attempts'] == 1, row
-    assert row['failure']['code'] == 'MODEL_UNAVAILABLE', row
+    # #723: its own code, so the Agent can tell this stop from an ordinary MODEL_UNAVAILABLE pause.
+    assert row['failure']['code'] == 'BACKGROUND_UNSUPPORTED', row
+    assert row['failure']['details']['field'] == 'runSettings.imageBackground', row
     assert 'runSettings.imageBackground' in row['failure']['hint'], row
+    assert row['last_failure']['code'] == 'MODEL_UNAVAILABLE', row
     assert calls == [_NB3]
 
     status, body = rest(h, 'retry', {'task_id': row['task_id'], 'model': _MODEL})
