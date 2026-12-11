@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import {evaluate, JS_DIR, loadModules} from './harness.mjs';
+import {editor as baseEditor} from './smart-human-handlers-harness-392.mjs';
+
+// 实测 1K 单张扣费 0.3244 积分（#704 R1：0.047013 USD × 6.9）；提示值不能低于它。
+const MEASURED_1K = 0.3244;
+const i18n = readFileSync(path.join(JS_DIR, 'i18n', 'smart-canvas.js'), 'utf8');
+
+function editor(node){
+    const e = baseEditor([
+        {id:'source', type:'smart-image', images:[{asset_id:'picked'}]},
+        {id:'target', type:'local-edit', source_media_id:'picked', original_asset_id:'picked', prompt:'paint a cat', ...node},
+    ]);
+    e.ctx.CSS = {escape:value => value};
+    loadModules(e.ctx, ['canvas-node-ops.js']);
+    evaluate(e.ctx, "canvas.connections=[{from:'source',to:'target',kind:'input',role:'original'}]");
+    return e;
+}
+
+function fakeCanvases(e, painted){
+    const made = [];
+    const original = e.ctx.document.createElement;
+    e.ctx.document.createElement = tag => {
+        if(String(tag).toLowerCase() !== 'canvas') return original(tag);
+        const ops = [];
+        const el = {width:0, height:0, ops, put:null, toDataURL:type => `data:${type};base64,MASK${made.indexOf(el)}`};
+        const ctx = new Proxy({ops}, {
+            get(target, key){
+                if(key === 'getImageData') return (x, y, w, h) => {
+                    const data = new Uint8ClampedArray(w * h * 4);
+                    painted.forEach(([index, alpha]) => { data[index * 4] = 255; data[index * 4 + 3] = alpha; });
+                    return {data};
+                };
+                if(key === 'createImageData') return (w, h) => ({data:new Uint8ClampedArray(w * h * 4)});
+                if(key === 'putImageData') return image => { el.put = Array.from(image.data); };
+                if(key in target) return target[key];
+                return (...args) => ops.push([key, ...args]);
+            },
+            set(target, key, value){ ops.push([key, value]); target[key] = value; return true; },
+        });
+        el.getContext = () => ctx;
+        made.push(el);
+        return el;
+    };
+    return made;
+}
+
+function captureRequests(e){
+    const requests = [];
+    e.ctx.fetch = async(url, opts) => {
+        if(url.endsWith('/media')) return {ok:true, json:async() => ({items:[{asset_id:'picked'}]})};
+        assert.ok(url.endsWith('/local-edit'));
+        requests.push(opts.body);
+        return {ok:true, json:async() => ({assets:{}})};
+    };
+    return requests;
+}
+
+function priceFrom(key, lang){
+    const row = i18n.match(new RegExp(`"${key}": \\{ zh: "([^"]+)", en: "([^"]+)" \\}`));
+    assert.ok(row, `${key} must be translated`);
+    return lang === 'zh' ? row[1] : row[2];
+}
+
+test('#704 model-mask mode sits beside the other modes with a price hint that is never below the measured charge', () => {
+    const e = editor({mode:'mask', selection:[], generation_resolution:'1k'});
+    const html = e.ctx.localEditBodyHtml(e.node('target'));
+    assert.match(html, /data-local-edit-mode="modify" class=""/);
+    assert.match(html, /data-local-edit-mode="retain" class=""/);
+    assert.match(html, /data-local-edit-mode="mask" class="active">smart\.localModelMask</);
+    assert.match(html, /data-local-edit-mask-price[^>]*>smart\.localEditMaskPrice</);
+    assert.match(html, /data-local-edit-preserve-outside[^>]* checked/);
+    assert.match(html, /data-local-edit-brush/);
+    assert.match(html, /data-local-edit-resolution/);
+    assert.match(html, /smart\.localEditHintMask/);
+    assert.doesNotMatch(html, /data-local-edit-size|data-local-edit-shape|data-local-edit-ratio/,
+        'the Runware size follows the original ratio, so a free size picker would be ignored');
+
+    e.node('target').generation_resolution = '2k';
+    assert.match(e.ctx.localEditBodyHtml(e.node('target')), /data-local-edit-mask-price[^>]*>smart\.localEditMaskPriceUnmeasured</);
+    e.node('target').mode = 'modify';
+    assert.doesNotMatch(e.ctx.localEditBodyHtml(e.node('target')), /data-local-edit-mask-price/);
+
+    for(const lang of ['zh', 'en']){
+        const text = priceFrom('smart.localEditMaskPrice', lang);
+        const amount = Number(text.match(/(\d+\.\d+)/)[1]);
+        assert.ok(amount >= MEASURED_1K, `${lang} hint ${amount} is below the measured ${MEASURED_1K}`);
+        assert.match(text, lang === 'zh' ? /估算.*非账单/ : /estimate.*not a bill/i);
+        assert.match(priceFrom('smart.localEditMaskPriceUnmeasured', lang), lang === 'zh' ? /非账单/ : /not a bill/i);
+    }
+    assert.equal(priceFrom('smart.localModelMask', 'zh'), '模型重绘（蒙版）');
+});
+
+test('#704 a mask counts only when strokes were drawn on a known original size', () => {
+    const e = editor({mode:'mask', selection:[]});
+    const target = e.node('target');
+    assert.equal(e.ctx.localEditHasSelection(target), false);
+    target.selection = [{w:64, points:[[10, 10], [20, 20]]}];
+    assert.equal(e.ctx.localEditHasSelection(target), false, 'strokes without the original size cannot be rasterized');
+    target.maskSourceSize = [1024, 1024];
+    assert.equal(e.ctx.localEditHasSelection(target), true);
+    target.selection = [[10, 10], [20, 20]];
+    assert.equal(e.ctx.localEditHasSelection(target), false, 'retain points are not mask strokes');
+});
+
+test('#704 submit rasterizes strokes at original size through the image-editor mask export and never posts strokes', async() => {
+    const e = editor({mode:'mask', maskSourceSize:[8, 4], selection:[{w:3, points:[[1, 1], [6, 2]]}, {w:2, points:[[4, 3]]}]});
+    const canvases = fakeCanvases(e, [[0, 255], [9, 9], [10, 8]]);
+    const requests = captureRequests(e);
+    assert.equal(await e.ctx.submitLocalEditRequest(e.node('target')), true);
+    const body = JSON.parse(requests[0]);
+    assert.equal(body.mode, 'mask');
+    assert.deepEqual(body.selection, {type:'mask', mask:'data:image/png;base64,MASK1', preserve_outside:true});
+    assert.doesNotMatch(requests[0], /points/);
+
+    const [draw, mask] = canvases;
+    assert.deepEqual([draw.width, draw.height, mask.width, mask.height], [8, 4, 8, 4]);
+    const widths = draw.ops.filter(op => op[0] === 'lineWidth').map(op => op[1]);
+    assert.deepEqual(widths, [3, 2]);
+    assert.deepEqual(draw.ops.filter(op => op[0] === 'moveTo').map(op => op.slice(1)), [[1, 1], [4, 3]]);
+    assert.ok(draw.ops.some(op => op[0] === 'lineCap' && op[1] === 'round'));
+    // 透明度合成与颜色无关：节点笔画的 alpha 与编辑器笔刷色的 alpha 相同，二值化结果就相同。
+    const alpha = evaluate(e.ctx, 'MASK_BRUSH_ALPHA / 255');
+    assert.ok(draw.ops.some(op => op[0] === 'globalAlpha' && op[1] === alpha),
+        'the node mask strokes at the image-editor brush alpha');
+    assert.equal(evaluate(e.ctx, 'MASK_BRUSH_COLOR'), `rgba(255,255,255,${alpha})`,
+        'the image-editor brush color carries the same shared alpha');
+    const levels = Array.from({length:32}, (_, index) => mask.put.slice(index * 4, index * 4 + 4));
+    assert.deepEqual(levels[0], [255, 255, 255, 255]);
+    assert.deepEqual(levels[9], [255, 255, 255, 255]);
+    assert.deepEqual(levels[10], [0, 0, 0, 255], 'alpha 8 is below the image-editor threshold');
+    assert.deepEqual(levels[1], [0, 0, 0, 255]);
+
+    e.node('target').maskPreserveOutside = false;
+    e.node('target').output_asset_id = '';
+    assert.equal(await e.ctx.submitLocalEditRequest(e.node('target')), true);
+    assert.equal(JSON.parse(requests[1]).selection.preserve_outside, false);
+});
+
+test('#704 the node overlay keeps overlapping strokes at the image-editor mask alpha', () => {
+    const e = editor({mode:'mask'});
+    const canvases = fakeCanvases(e, [[0, 255], [1, 100]]);
+    e.ctx.paintLocalEditMask([{w:4, points:[[1, 1]]}], 2, 1, {scaleX:2, scaleY:2});
+    const [layer] = canvases;
+    assert.equal(canvases.length, 1, 'the overlay is not binarized');
+    assert.deepEqual(layer.ops.filter(op => op[0] === 'lineWidth').map(op => op[1]), [8]);
+    assert.deepEqual(layer.ops.filter(op => op[0] === 'moveTo').map(op => op.slice(1)), [[2, 2]]);
+    const alpha = evaluate(e.ctx, 'MASK_BRUSH_ALPHA');
+    assert.deepEqual([layer.put[3], layer.put[7]], [alpha, 100]);
+    assert.deepEqual(layer.put.slice(0, 3), [255, 255, 255]);
+});
+
+test('#704 a connected reference blocks mask submit with an explicit reason instead of being dropped', async() => {
+    const e = editor({mode:'mask', maskSourceSize:[8, 4], selection:[{w:2, points:[[4, 3]]}]});
+    evaluate(e.ctx, "canvas.nodes.push({id:'ref',type:'smart-image',images:[{asset_id:'ref-asset'}]})");
+    evaluate(e.ctx, "canvas.connections.push({from:'ref',to:'target',kind:'input',role:'references'})");
+    const requests = captureRequests(e);
+    const html = e.ctx.localEditBodyHtml(e.node('target'));
+    assert.match(html, /local-edit-status is-blocked" data-local-edit-status role="status">smart\.localEditMaskNoReference</);
+    assert.match(html, /data-local-edit-submit="target" disabled/);
+    assert.equal(await e.ctx.submitLocalEditRequest(e.node('target')), false);
+    assert.equal(requests.length, 0);
+    assert.equal(e.harness.toasts.at(-1), 'smart.localEditMaskNoReference');
+
+    e.node('target').mode = 'retain';
+    e.node('target').selection = [[1, 1], [2, 2]];
+    assert.doesNotMatch(e.ctx.localEditBodyHtml(e.node('target')), /localEditMaskNoReference/, 'other modes keep using references');
+    // 底栏状态单行省略：说明要短到能完整显示。
+    const reason = priceFrom('smart.localEditMaskNoReference', 'zh');
+    assert.match(reason, /不用参考图.*断开参考连线/);
+    assert.ok(reason.length <= 18, reason);
+});
+
+test('#704 a mask without strokes is not submitted', async() => {
+    const e = editor({mode:'mask', maskSourceSize:[8, 4], selection:[]});
+    const requests = captureRequests(e);
+    assert.equal(await e.ctx.submitLocalEditRequest(e.node('target')), false);
+    assert.equal(requests.length, 0);
+    assert.equal(e.harness.toasts.at(-1), 'smart.localEditNeedMask');
+});

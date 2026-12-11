@@ -744,3 +744,5 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 #639 以 `d9bce610` 为基线，正向仍为 **636（258 自由 + 378 接口）**，反向 **292 / 1097 / 194 / 901 → 294 / 1092 / 195 / 895**。核心合入服务端画布前由生成任务模块的 `reconcileSmartImageHistory`（`hub`，核心／所有者 **1/0**）作废旧收据；模块保有失效与迟到响应的所有权。渲染与重试共用 `latestSmartImageFailure`（`hub`，**1/1**）判断失败来源，渲染共用一份状态投影，减少了重复查询 `smartPendingTasks`、`smartFailedGenerationTasks` 与 `canvasResultRetrieval`。
 
 #705 正向仍为 **636（258 自由 + 378 接口）**，反向 **294 / 1092 / 195 / 895 → 295 / 1097 / 196 / 900**。画布生成中、取回及完成结果调用媒体历史模块的 `imageFormatWarningHtml`（`hub`，核心／所有者 **5/1**），复用按已核验原图格式显示提示的规则，不用请求参数或扩展名猜测。
+
+#704 以 `fb763a9d` 为基线，正向仍为 **636（258 自由 + 378 接口）**，反向仍为 **295 / 1097 / 196 / 900**。局部编辑节点的蒙版模式要复用编辑器的遮罩笔刷和二值导出；`MASK_BRUSH_ALPHA`、`clampMaskBrushAlpha`、`maskCanvasFromDrawCanvas` 与 `paintLocalEditMask` 不读编辑器状态，下沉到 `canvas-core.js` 供两边调用，而不是让核心反向引用编辑器。带颜色字面量的 `MASK_BRUSH_COLOR` 留在编辑器，色彩预算（#378/#417）不变。

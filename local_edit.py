@@ -1,7 +1,8 @@
 """Deterministic RGBA compositing for the project local-edit node.
 
 The module deliberately keeps the online adapter boundary small: adapters receive
-only the image payload required by the selected mode and never receive a mask.
+only the image payload required by the selected mode. Only the model-mask mode
+(#704, ADR 0007) sends a mask, and only to the Runware channel.
 Selections are persisted in source-image pixel coordinates by the caller.
 """
 from __future__ import annotations
@@ -10,7 +11,7 @@ import io
 import json
 from typing import Any, Mapping, Sequence
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
 
 def as_rgba(value: Image.Image | bytes | bytearray) -> Image.Image:
@@ -198,6 +199,17 @@ def composite_preserve(original: Image.Image | bytes, model_result: Image.Image 
     preserve = _blurred_mask(preserve, feather_radius)
     # 255 means original, 0 means model.
     return Image.composite(source, result, preserve)
+
+
+def composite_model_mask(original: Image.Image | bytes, model_result: Image.Image | bytes, change_mask: Image.Image, feather_radius: float = 0) -> Image.Image:
+    """255 in change_mask means the model may repaint; every pixel outside it stays original."""
+    source = as_rgba(original)
+    change = change_mask.convert("L")
+    if change.size != source.size:
+        change = change.resize(source.size, Image.Resampling.NEAREST)
+    preserve = ImageOps.invert(change)
+    # Feather inward only: clamping by the hard preserve mask keeps outside pixels byte-identical.
+    return composite_preserve(source, model_result, ImageChops.lighter(_blurred_mask(preserve, feather_radius), preserve), 0)
 
 
 def selection_json(selection: Any) -> bytes:

@@ -322,6 +322,38 @@ def _nb3_reference_data_url(ref):
     return f'data:image/webp;base64,{base64.b64encode(encoded.getvalue()).decode("ascii")}'
 
 
+def _nb3_mask_data_url(ref, base_value):
+    """#704：Google 要求蒙版是 PNG、与底图同尺寸、至少一个白色像素；白色表示要重绘的区域。"""
+    if not base_value.startswith('data:image/'):
+        # URL 底图由上游读取，本地无法确认尺寸，蒙版对不齐也会被计费。
+        raise HTTPException(status_code=400, detail='Nano Banana 3 蒙版重绘的底图须为项目内图片。')
+    with Image.open(io.BytesIO(base64.b64decode(base_value.split(';base64,', 1)[1]))) as base:
+        size = base.size
+    limits = _nb3_spec()['limits']
+    if not limits['min_pixels'] <= size[0] * size[1] <= limits['max_pixels']:
+        raise HTTPException(status_code=400, detail=(
+            f'Nano Banana 3 蒙版重绘的底图像素数须在 {limits["min_pixels"]}–{limits["max_pixels"]} 之间'
+            f'（当前 {size[0]}×{size[1]}）。'))
+    try:
+        raw, mime, _ = generation_reference_bytes(ref)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail='Nano Banana 3 的蒙版必须是 PNG 图片。') from exc
+    if mime != 'image/png':
+        raise HTTPException(status_code=400, detail='Nano Banana 3 的蒙版必须是 PNG 图片。')
+    with Image.open(io.BytesIO(raw)) as image:
+        rgba = image.convert('RGBA')
+    # 透明处按黑色处理；尺寸不同时用最近邻，避免插值出灰边。
+    mask = Image.alpha_composite(Image.new('RGBA', rgba.size, (0, 0, 0, 255)), rgba).convert('L')
+    if mask.size != size:
+        mask = mask.resize(size, Image.Resampling.NEAREST)
+    mask = mask.point(lambda value: 255 if value >= 128 else 0)
+    if mask.getextrema()[1] != 255:
+        raise HTTPException(status_code=400, detail='Nano Banana 3 的蒙版至少要有一个白色像素（白色表示要重绘的区域）。')
+    encoded = io.BytesIO()
+    mask.save(encoded, 'PNG')
+    return f'data:image/png;base64,{base64.b64encode(encoded.getvalue()).decode("ascii")}'
+
+
 async def runware_nb3_generate(prompt, size, model, references, provider, parameters, progress):
     checkpoint = generation.IMAGE_POLL_RECEIPT.get()
     if checkpoint is None:
@@ -330,8 +362,8 @@ async def runware_nb3_generate(prompt, size, model, references, provider, parame
     if not 3 <= len(str(prompt or '')) <= 45000:
         raise HTTPException(status_code=400, detail='Nano Banana 3 的提示词长度须为 3–45000 个字符。')
     images, masks = generation._split_image_reference_roles(references)
-    if masks:
-        raise HTTPException(status_code=400, detail='Nano Banana 3 暂不支持蒙版参考图。')
+    if masks and (len(images), len(masks)) != (1, 1):
+        raise HTTPException(status_code=400, detail='Nano Banana 3 蒙版重绘需要正好一张底图和一张蒙版。')
     generation._require_image_reference_limit(images, _nb3_spec()['limits']['max_reference_images'])
     wire = runware_nb3_wire_fields(size, parameters or {})
     width, height = parse_size_pair(wire['size'])
@@ -348,8 +380,11 @@ async def runware_nb3_generate(prompt, size, model, references, provider, parame
         values.append(value)
     if values:
         task['inputs'] = {'referenceImages': values}
+    if masks:
+        task['inputs']['maskImage'] = await asyncio.to_thread(_nb3_mask_data_url, masks[0], values[0])
     headers = generation._svc._main('api_headers')(provider=provider, model=model)
-    sensitive = (prompt, *headers.values(), strip_auth_scheme(headers.get('Authorization')), *values)
+    sensitive = (prompt, *headers.values(), strip_auth_scheme(headers.get('Authorization')), *values,
+                 *([task['inputs']['maskImage']] if masks else []))
     async with _nb3_client(provider, 'generate') as client:
         # #493：复用 Soon 的保守本地预算，按实际发送的 JSON 字节数计量；Runware 不重提。
         request = client.build_request('POST', f'{ORIGIN}/runware/v1', json=[task],

@@ -44,6 +44,8 @@ _REFERENCE_PREPARATION = ContextVar('reference_preparation', default=None)
 from app.services.video_batch_receipts import VIDEO_BATCH_RECEIPT_REQUIRED
 
 IMAGE_POLL_RECEIPT = ContextVar('image_poll_receipt', default=None)
+# #704 / ADR 0006：这些接口没有蒙版字段，发出去会被当成普通参考图或被丢弃，只能明确拒绝。
+MASK_NEEDS_RUNWARE = '当前接口不支持蒙版重绘，请求未发出；请改用 soon 的 Runware 通道（Nano Banana 3）或局部编辑的「模型重绘（蒙版）」模式。'
 
 
 def clear_reference_preparation():
@@ -1917,6 +1919,8 @@ def _with_soon_reference_nb3_format(image, model, image_parameters, soon_referen
 
 
 async def generate_gemini_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None):
+    if any(is_explicit_image_mask(ref) for ref in reference_images or []):
+        raise HTTPException(status_code=400, detail=MASK_NEEDS_RUNWARE)
     model_name = gemini_model_name(soon_gemini_native_model(provider, model))
     endpoint = _svc.gemini_endpoint_url(provider, model_name)
     if (spec_limit := _spec_reference_limit(model)) is not None:
@@ -3099,6 +3103,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     if (not soon_reference_edit and is_gemini_nb3_native_route(provider, model)
             and _native_nb3_requested_format(image_parameters) != 'jpeg'):
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters)
+    if soon_reference_edit and any(is_explicit_image_mask(ref) for ref in reference_images or []):
+        raise HTTPException(status_code=400, detail=MASK_NEEDS_RUNWARE)
     runtime_provider = edit_provider if soon_reference_edit else _soon_url_auto_provider(provider, model)
     if runtime_provider is not provider:
         provider = runtime_provider

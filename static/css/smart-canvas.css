@@ -1766,6 +1766,7 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .local-edit-mode button { height:22px; border:none; border-radius:7px; padding:0 10px; background:transparent; color:var(--muted); font-size:var(--font-caption); font-weight:700; white-space:nowrap; cursor:pointer; transition:background .15s ease, color .15s ease; }
 .local-edit-mode button.active { background:var(--card); color:var(--text); box-shadow:0 1px 3px color-mix(in srgb, var(--shadow-color) 18%, var(--transparent)); }
 .local-edit-mode button:not(.active):hover { color:var(--text); }
+.local-edit-mask-price { flex:0 0 auto; margin-top:-3px; text-align:right; color:var(--muted); font-size:var(--font-micro, 10px); font-weight:700; }
 /* 角色行：单行 3 芯片（图标+角色名+状态），取代原先 3 行标签+全宽芯片 */
 .local-edit-roles { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; }
 .local-edit-role-chip { min-width:0; display:flex; align-items:center; gap:5px; height:28px; padding:0 8px; border:1px dashed var(--line-2); border-radius:8px; background:transparent; color:var(--muted); font-size:var(--font-caption); font-weight:650; text-align:left; cursor:pointer; transition:border-color .15s ease, background .15s ease, color .15s ease; }
@@ -1795,6 +1796,8 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 /* 参数行：4 列单行（比例/尺寸/分辨率/羽化），尺寸列加宽容「1024x1024」 */
 .local-edit-params { display:grid; grid-template-columns:1fr 1.35fr 1fr 1fr; gap:6px; }
 .local-edit-params label { display:flex; flex-direction:column; gap:3px; min-width:0; font-size:var(--font-caption); font-weight:650; color:var(--muted); }
+.local-edit-params label.local-edit-check { flex-direction:row; align-items:center; gap:5px; cursor:pointer; }
+.local-edit-card input[type="checkbox"] { flex:0 0 auto; width:14px; height:14px; padding:0; accent-color:var(--strong); }
 .local-edit-result { border:1px solid var(--line); border-radius:var(--radius-card, 8px); background:var(--card); overflow:hidden; }
 .local-edit-result img { display:block; width:100%; height:auto; max-height:180px; object-fit:contain; background:var(--card); }
 .local-edit-footer { flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px; }

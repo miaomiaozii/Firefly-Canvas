@@ -24,7 +24,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field, ValidationError
 from python_multipart.exceptions import MultipartParseError
 from starlette.concurrency import run_in_threadpool
-from local_edit import FLIP_DIRECTIONS
+from local_edit import FLIP_DIRECTIONS, composite_model_mask, resize_rgba
+from io import BytesIO
 from app.core import (AIReference, Any, BackgroundTask, BaseModel, CANVAS_TASKS, CANVAS_TASK_LOCK, CanvasMutationBatch, CanvasVideoRequest, Dict, FLY_IMPORT_UPLOAD_LOCK, Field, FileResponse, FireflyProjectCreateRequest, Future, GLOBAL_LOOP, HTTPException, Image, ImageGenerationRequest, InvalidMutation, JSONResponse, LLM_MESSAGE_MAX_LENGTH, LimitedFlyMultipartParser, List, Lock, Mapping, ModelRoutingError, MultiPartException, MultiPartParser, NODE_TYPE_CONVERSATION, NODE_TYPE_IMAGE, NODE_TYPE_LOCAL_EDIT, NODE_TYPE_PROMPT, NODE_TYPE_TASK, ONLINE_IMAGE_PROMPT_MAX_LENGTH, ONLINE_IMAGE_REFERENCE_MAX, ONLINE_VIDEO_REFERENCE_MAX, Optional, PHOTOSHOP_ROUND_TRIP_LOCK, PHOTOSHOP_ROUND_TRIP_MAX_MEDIA_BYTES, PHOTOSHOP_ROUND_TRIP_MAX_REQUESTS, PHOTOSHOP_ROUND_TRIP_REQUESTS, PHOTOSHOP_ROUND_TRIP_RETENTION_MS, PROJECT_AGENT_ADMISSION_LOCK, PROJECT_AGENT_EXECUTION_LOCKS, PROJECT_AGENT_EXECUTION_LOCKS_GUARD, PROJECT_AGENT_FUTURES, PROJECT_AGENT_MAX_PER_PROJECT, PROJECT_AGENT_RUNNING_IDS, PROJECT_AGENT_TASKS, PROJECT_AGENT_TASKS_LOCK, PROJECT_CONVERSATION_TASKS, PROJECT_CONVERSATION_TASKS_LOCK, PROJECT_IMAGE_GENERATION_FUTURES, PROJECT_IMAGE_GENERATION_MAX_PENDING, PROJECT_IMAGE_GENERATION_MAX_PER_PROJECT, PROJECT_IMAGE_GENERATION_ORPHANS, PROJECT_LIBRARY_SWITCH_LOCK, PROJECT_MEDIA_ADAPTER_PROJECT, PROJECT_MEDIA_IMPORT_FUTURES, PROJECT_MEDIA_IMPORT_MAX_PENDING, PROJECT_MEDIA_IMPORT_TASKS, PROJECT_MEDIA_IMPORT_TASKS_LOCK, PROJECT_VIDEO_CANDIDATE_INCOMPATIBLE_KEY, PROJECT_VIDEO_GENERATION_FUTURES, PROJECT_VIDEO_GENERATION_ORPHANS, Path, PhotoshopRoundTripCreateRequest, PhotoshopRoundTripReturnRequest, ProjectHistoryDeleteRequest, ProjectImageGenerationRequest, ProjectLocalEditRequest, ProjectMediaImportActive, ProjectMediaImportRequest, ProjectNotFound, ProjectOriginalDeleteRequest, ProjectStore, ProjectStoreError, ProjectVideoGenerationRequest, Request, RevisionConflict, StarletteUploadFile, Tuple, VIDEO_PROMPT_MAX_LENGTH, VideoGenerationRequest, _AGENT_FORBIDDEN_VALUE_TOKENS, _AGENT_IMAGE_PARAM_SCHEMA, _AGENT_PROMPT_PARAM_SCHEMA, _AGENT_TASK_INPUT_KEYS, _AGENT_VIDEO_PARAM_SCHEMA, _agent_clean_params, _agent_execution_tasks_from_plan, _agent_find_task_node, _agent_forbidden_value, _agent_memory_task_active, _agent_nodes_by_id, _agent_normalize_task, _agent_plan_from_node, _agent_plan_hash, _agent_plan_response, _agent_public_task, _agent_recovery_payload, _agent_task_canonical, _agent_task_layout, _agent_task_specs, _ensure_photoshop_loopback, _local_upload_kind_ext, _os, _photoshop_protocol_error, _photoshop_public_request, _photoshop_reset_processing, _photoshop_validate_display_name, _photoshop_validate_media_type, _sys, acquire_fly_import_slot, apply_angle_preset, as_rgba, asyncio, base64, canvas_has_pending_conversation, composite_preserve, composite_rect, content_type_for_path, conversation_node_by_id, conversation_task_response, conversation_task_snapshot, copy, encode_png, ensure_project_image_generation_executor, ensure_project_media_import_executor, ensure_same_origin_request, extract_images, extract_task_id_from_text, forget_project_conversation_ready_result, forget_project_conversation_task, functools, hashlib, httpx, inspect, is_agnes_provider, is_apimart_provider, is_runninghub_provider, is_volcengine_provider, is_yuli_provider, json, mimetypes, nullcontext, os, parse_size_pair, project_agent_execution_lock, project_agent_node, project_canvas_video_payload, project_has_active_image_generation, project_has_active_media_import, project_has_active_video_generation, project_has_recoverable_conversation_sidecars, project_lifecycle_lock, project_media_adapter_reference, project_video_candidate_preflight_incompatible_parameters, project_video_mark_candidate_incompatible, public_project_media_import_task, rasterize_preserve_mask, re, require_project_media_adapter_scope, reserve_project_image_task, reserve_project_video_task, runninghub_configured_video_model_definition, runninghub_is_image_to_video, runninghub_video_incompatible_parameters, selection_json, shutil, tempfile, time, urllib, uuid, validate_generated_image, validate_generated_video, validate_project_media_source)
 from app.core import _AGENT_FORBIDDEN_VALUE_TOKENS, _AGENT_IMAGE_PARAM_SCHEMA, _AGENT_PROMPT_PARAM_SCHEMA, _AGENT_TASK_INPUT_KEYS, _AGENT_VIDEO_PARAM_SCHEMA, _agent_clean_params, _agent_execution_tasks_from_plan, _agent_find_task_node, _agent_forbidden_value, _agent_memory_task_active, _agent_nodes_by_id, _agent_normalize_task, _agent_plan_from_node, _agent_plan_hash, _agent_plan_response, _agent_public_task, _agent_recovery_payload, _agent_task_canonical, _agent_task_layout, _agent_task_specs, _ensure_photoshop_loopback, _local_upload_kind_ext, _photoshop_protocol_error, _photoshop_public_request, _photoshop_reset_processing, _photoshop_validate_display_name, _photoshop_validate_media_type, image_generation_task_timeout_seconds, ProjectOriginalProjectWideRequest, ProjectOriginalRestoreRequest
 from app.media_responses import SafeMediaFileResponse, media_response_headers
@@ -6659,6 +6660,9 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
         raise ProjectStoreError('局部编辑遮罩不能作为参考图')
     if missing_references:
         raise ProjectStoreError('参考资源必须来自局部编辑的参考角色连线')
+    if mode == 'mask' and role_edges['references']:
+        # Runware 蒙版重绘只接受一张底图加一张蒙版；连着参考图却不发会变成静默丢弃（ADR 0006）。
+        raise ProjectStoreError('模型重绘（蒙版）只发送原图和蒙版，不接收参考图；请先断开参考图连线')
     prompt_sources = [nodes.get(str(edge.get('from'))) for edge in role_edges['prompt']]
     texts = [str(item.get('text') or item.get('prompt') or '').strip() for item in prompt_sources if item is not None]
     composed_prompt = '\n\n'.join(text for text in texts if text)
@@ -6680,6 +6684,10 @@ def _local_edit_prepare(store, project_id, payload, canvas, mode):
         selection = list(region)
         model_input = encode_png(crop_rect(source_image, region))
         selection_bytes = selection_json({'type': 'rect', 'rect': selection, 'aspect_ratio': payload.aspect_ratio})
+    elif mode == 'mask':
+        from app.services.local_edit_mask import prepare_mask_edit
+
+        region, model_input, selection_bytes, selection = prepare_mask_edit(source_image, selection, payload.prompt)
     else:
         region = rasterize_preserve_mask(selection, source_image.size, 0)
         if region.getbbox() is None:
@@ -6695,6 +6703,14 @@ def _local_edit_save_inputs(store, project_id, mode, original, model_input, sele
                                          {'type': 'local_edit_model_input', 'mode': mode})
         selection_asset = store.import_media(project_id, selection_bytes, 'selection.json', 'application/json',
                                              {'type': 'local_edit_selection', 'mode': mode})
+    elif mode == 'mask':
+        # 底图超过 Runware 发送上限时才另存缩小后的副本；蒙版存实际发给模型的那一张。
+        with Image.open(Path(original['path'])) as source, Image.open(BytesIO(model_input)) as sent:
+            resized = source.size != sent.size
+        model_asset = store.import_media(project_id, model_input, 'local-edit-input.png', 'image/png',
+                                         {'type': 'local_edit_model_input', 'mode': mode}) if resized else original
+        selection_asset = store.import_media(project_id, selection_bytes, 'local-edit-mask.png', 'image/png',
+                                             {'type': 'local_edit_mask', 'mode': mode})
     else:
         model_asset = original
         selection_asset = store.import_media(project_id, selection_bytes, 'preserve-mask.png', 'image/png',
@@ -6732,9 +6748,9 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
     from app.services.local_edit_provider import local_edit_error, local_edit_failure
 
     mode = str(payload.mode or '').strip().lower()
-    if mode not in {'modify', 'retain', '局部修改', '局部保留'}:
-        raise HTTPException(status_code=400, detail='局部编辑模式必须是 modify 或 retain')
-    mode = 'modify' if mode in {'modify', '局部修改'} else 'retain'
+    if mode not in {'modify', 'retain', 'mask', '局部修改', '局部保留'}:
+        raise HTTPException(status_code=400, detail='局部编辑模式必须是 modify、retain 或 mask')
+    mode = {'局部修改': 'modify', '局部保留': 'retain'}.get(mode, mode)
     task_id = f'local-edit-{uuid.uuid4().hex}'
     key = payload.idempotency_key or task_id
     started_at = _app_main.now_ms()
@@ -6754,6 +6770,11 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
             raise RevisionConflict(canvas)
         (original, source_id, source_image, references, selection, region,
          model_input, selection_bytes) = await asyncio.to_thread(_local_edit_prepare, store, project_id, payload, canvas, mode)
+        mask_provider = None
+        if mode == 'mask':
+            from app.services.local_edit_mask import mask_channel
+
+            mask_provider = mask_channel(_app_main.load_api_providers())
         history = {
             'id': task_id, 'type': NODE_TYPE_LOCAL_EDIT, 'status': 'running', 'mode': mode,
             'prompt': payload.prompt, 'selection': selection, 'aspect_ratio': payload.aspect_ratio,
@@ -6762,6 +6783,8 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
             'platform': 'Local Edit', 'model': mode, 'original_asset_id': payload.original_asset_id,
             'reference_asset_ids': list(payload.reference_asset_ids), 'result_node_id': payload.result_node_id,
         }
+        if mask_provider is not None:
+            history.update(model=SOON_RUNWARE_NB3_MODEL, provider_id=mask_provider['id'])
         admission = await asyncio.to_thread(_local_edit_begin, store, project_id, key, digest, payload, history)
         if not admission['admitted']:
             return await asyncio.to_thread(_local_edit_public_response, store, project_id, admission['receipt'], replayed=True)
@@ -6781,12 +6804,13 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
 
     failure = None
     node_fields = assets = None
+    upstream = {}
     try:
         model_input_asset, selection_asset = await asyncio.to_thread(
             _local_edit_save_inputs, store, project_id, mode, original, model_input, selection_bytes)
         history.update(model_input_asset_id=model_input_asset['asset_id'],
                        selection_asset_id=selection_asset['asset_id'] if mode == 'modify' else '',
-                       mask_asset_id=selection_asset['asset_id'] if mode == 'retain' else '')
+                       mask_asset_id=selection_asset['asset_id'] if mode != 'modify' else '')
     except (ProjectStoreError, OSError, ValueError, TypeError):
         failure = {'http_status': 503, 'detail': {'code': 'local_edit_input_unavailable',
                    'message': '局部编辑输入无法存档，未提交模型', 'submission_unknown': False}}
@@ -6799,8 +6823,24 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
             'selection': selection, 'aspect_ratio': payload.aspect_ratio, 'size': payload.size,
             'resolution': payload.resolution, 'source_size': list(source_image.size),
         }
+        adapter = _app_main.local_edit_adapter
+        if mode == 'mask':
+            async def record_upstream(task_uuid, *_args, **_kwargs):
+                # 落盘失败直接抛出，Runware 适配器不会发 POST。
+                await asyncio.to_thread(store.note_local_edit_upstream, project_id, key, task_uuid)
+                upstream['task_id'] = task_uuid
+
+                async def retract():
+                    upstream.pop('task_id', None)
+                    try:
+                        await asyncio.to_thread(store.note_local_edit_upstream, project_id, key, None)
+                    except (ProjectStoreError, OSError):
+                        logger.warning('Cannot withdraw rejected Runware task for local edit %s', task_id)
+                return retract
+
+            request_data.update(mask=selection_bytes, provider=mask_provider, upstream_checkpoint=record_upstream)
+            adapter = _app_main.local_edit_mask_adapter
         try:
-            adapter = _app_main.local_edit_adapter
             raw = adapter(request_data) if inspect.iscoroutinefunction(adapter) else await asyncio.to_thread(adapter, request_data)
             if inspect.isawaitable(raw):
                 raw = await raw
@@ -6811,8 +6851,13 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
         else:
             try:
                 model_image = as_rgba(raw)
-                result_image = (composite_rect(source_image, model_image, region, payload.feather_radius)
-                                if mode == 'modify' else composite_preserve(source_image, model_image, region, payload.feather_radius))
+                if mode == 'modify':
+                    result_image = composite_rect(source_image, model_image, region, payload.feather_radius)
+                elif mode == 'mask':
+                    result_image = (composite_model_mask(source_image, model_image, region, payload.feather_radius)
+                                    if selection['preserve_outside'] else resize_rgba(model_image, source_image.size))
+                else:
+                    result_image = composite_preserve(source_image, model_image, region, payload.feather_radius)
             except (OSError, ValueError, TypeError, Image.DecompressionBombError):
                 error = local_edit_error('DAMAGED_IMAGE')
                 failure = {'http_status': error.status, 'detail': {'code': error.code, 'message': error.message,
@@ -6841,8 +6886,14 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
                             'original_asset_id', 'reference_asset_ids', 'model_input_asset_id', 'model_result_asset_id',
                             'selection_asset_id', 'mask_asset_id', 'output_asset_id')},
                     }
+                    if mode == 'mask':
+                        # 节点上的是浏览器笔画，留着才能改了再提交；实际发出的蒙版已存为 mask_asset_id。
+                        del node_fields['selection']
                     assets = {'original': payload.original_asset_id, 'model_input': model_input_asset, 'model_result': model_asset,
                               'selection': selection_asset, 'output': output_asset}
+
+    if upstream.get('task_id'):
+        history['upstream_task_id'] = upstream['task_id']
 
     def compatible(latest, node):
         try:

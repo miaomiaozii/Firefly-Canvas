@@ -219,6 +219,72 @@ function toast(text, duration=1800){
     toast._timer = setTimeout(() => el.classList.remove('show'), duration);
 }
 
+// #704：图片编辑器（canvas-image-editor.js）和局部编辑蒙版节点（smart-canvas.js）共用同一套蒙版
+// 透明度上限、重叠不加深的预览和二值化，导出口径不会分叉。放在这一层是因为核心调用模块
+// 声明的名字会抬高 ADR 0020 的反向实测，而这几项都是无状态工具。
+// 笔刷色 MASK_BRUSH_COLOR 留在编辑器：它是颜色字面量，预算记在编辑器文件上（#378/#417）。
+const MASK_BRUSH_ALPHA = 115;
+
+function clampMaskBrushAlpha(canvasEl){
+    const ctx = canvasEl.getContext('2d');
+    const imageData = ctx.getImageData(0, 0, canvasEl.width, canvasEl.height);
+    const data = imageData.data;
+    let changed = false;
+    for(let i = 0; i < data.length; i += 4){
+        if(data[i + 3] <= 0) continue;
+        data[i] = 255;
+        data[i + 1] = 255;
+        data[i + 2] = 255;
+        if(data[i + 3] > MASK_BRUSH_ALPHA) data[i + 3] = MASK_BRUSH_ALPHA;
+        changed = true;
+    }
+    if(changed) ctx.putImageData(imageData, 0, 0);
+}
+
+function maskCanvasFromDrawCanvas(src){
+    const mask = document.createElement('canvas');
+    mask.width = src.width;
+    mask.height = src.height;
+    const srcCtx = src.getContext('2d');
+    const srcData = srcCtx.getImageData(0, 0, src.width, src.height);
+    const ctx = mask.getContext('2d');
+    const out = ctx.createImageData(mask.width, mask.height);
+    for(let i = 0; i < srcData.data.length; i += 4){
+        const painted = srcData.data[i + 3] > 8;
+        const v = painted ? 255 : 0;
+        out.data[i] = v;
+        out.data[i + 1] = v;
+        out.data[i + 2] = v;
+        out.data[i + 3] = 255;
+    }
+    ctx.putImageData(out, 0, 0);
+    return mask;
+}
+
+// 局部编辑的笔画按原图像素存在节点上，预览和提交都在这里栅格化。
+// 用 globalAlpha 而不是笔刷色：source-over 的透明度合成与颜色无关，得到的 alpha 通道与编辑器
+// 用 MASK_BRUSH_COLOR 画出的一致；预览再由 clampMaskBrushAlpha 统一成白色。
+function paintLocalEditMask(strokes, width, height, {scaleX=1, scaleY=1, binary=false} = {}){
+    const layer = document.createElement('canvas');
+    layer.width = width;
+    layer.height = height;
+    const ctx = layer.getContext('2d');
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.globalAlpha = MASK_BRUSH_ALPHA / 255;
+    for(const stroke of strokes){
+        const points = stroke.points.map(point => [Number(point?.[0] || 0) * scaleX, Number(point?.[1] || 0) * scaleY]);
+        ctx.lineWidth = Math.max(1, Number(stroke.w) * scaleX);
+        ctx.beginPath();
+        ctx.moveTo(points[0][0], points[0][1]);
+        // 单击只有一个点：零长度线段靠圆头落成圆点。
+        (points.length > 1 ? points.slice(1) : points).forEach(([x, y]) => ctx.lineTo(x, y));
+        ctx.stroke();
+    }
+    if(binary) return maskCanvasFromDrawCanvas(layer);
+    clampMaskBrushAlpha(layer);
+    return layer;
+}
+
 // #197: pending-action persistence support (used by canvas-generation-tasks.js).
 // A persisted mark survives the page reload, but its live `replay` closure does not:
 // each gate's own module registers a rebuild closure (kind -> (entry, liveNode) => replayFn)

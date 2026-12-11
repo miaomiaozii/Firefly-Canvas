@@ -1318,6 +1318,9 @@ agent_video_adapter = None
 
 local_edit_adapter = project_local_edit_online_adapter
 
+# #704：蒙版模式固定 Runware，不受 wire_local_edit_adapter 替换影响。
+from app.services.local_edit_mask import runware_mask_local_edit as local_edit_mask_adapter  # noqa: E402
+
 FLY_MAX_PACKAGE_BYTES = 20 * 1024 * 1024 * 1024
 
 FLY_MAX_REQUEST_BYTES = FLY_MAX_PACKAGE_BYTES + 1024 * 1024

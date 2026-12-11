@@ -16,7 +16,7 @@
     ok('independent local-edit node renders',await wait(()=>getLive()?.querySelector('[data-local-edit-mode]'))&&!!getLive(),document.querySelectorAll('.local-edit-card').length);
     node=getLive();
     ok('node shell has themed panel background',!!node&&getComputedStyle(node).backgroundColor!=='rgba(0, 0, 0, 0)',getComputedStyle(node||document.body).backgroundColor);
-    ok('card has themed heading and mode switch',!!node&&!!node.querySelector('.local-edit-heading')&&node.querySelectorAll('[data-local-edit-mode]').length===2,node?.querySelector('.local-edit-heading')?.textContent||'');
+    ok('card has themed heading and mode switch',!!node&&!!node.querySelector('.local-edit-heading')&&node.querySelectorAll('[data-local-edit-mode]').length===3,node?.querySelector('.local-edit-heading')?.textContent||'');
     ok('three explicit role controls render',!!node&&node.querySelectorAll('[data-local-edit-connect-role]').length===3,node?.textContent?.slice(0,120)||'');
     const roleNode=typeof nodes!=='undefined' ? nodes().find(item=>item.id==='local-1') : null;
     const promptEdgeIndex=typeof canvas!=='undefined'&&Array.isArray(canvas?.connections) ? canvas.connections.findIndex(edge=>edge.to==='local-1'&&edge.role==='prompt') : -1;
@@ -130,6 +130,24 @@
     }
     const curveDone=await wait(()=>{const sel=(typeof nodes!=='undefined'&&(nodes().find(n=>n.id==='local-1')||{})).selection||[];return Array.isArray(sel)&&sel.length>=2&&Array.isArray(sel[0]);});
     ok('curve clicks + double-click commit curve points',curveDone,(typeof nodes!=='undefined'&&(nodes().find(n=>n.id==='local-1')||{})).selection);
+    // #704：模型重绘（蒙版）按住拖动记成原图像素笔画，模式旁有价格提示
+    node=getLive();
+    node.querySelector('[data-local-edit-mode="mask"]')?.click();
+    const maskMode=await wait(()=>getLive()?.querySelector('[data-local-edit-mode="mask"].active'));
+    node=getLive();
+    ok('mask mode shows price hint, brush and keep-outside switch',maskMode&&!!node?.querySelector('[data-local-edit-mask-price]')?.textContent.trim()&&!!node?.querySelector('[data-local-edit-brush]')&&!!node?.querySelector('[data-local-edit-preserve-outside]')?.checked,node?.querySelector('[data-local-edit-mask-price]')?.textContent||'');
+    const maskCanvas=node?.querySelector('[data-local-edit-selection-canvas]');
+    if(maskCanvas){
+      const b=maskCanvas.getBoundingClientRect(), x=b.left+b.width*.3, y=b.top+b.height*.3;
+      ptr(maskCanvas,'pointerdown',x,y,{id:17});
+      ptr(maskCanvas,'pointermove',x+b.width*.2,y+b.height*.2,{id:17});
+      ptr(maskCanvas,'pointerup',x+b.width*.2,y+b.height*.2,{id:17});
+    }
+    const maskDone=await wait(()=>{const n=nodes().find(n=>n.id==='local-1')||{};return Array.isArray(n.selection)&&n.selection.length===1&&Array.isArray(n.selection[0]?.points)&&String(n.maskSourceSize)==='12,8';});
+    ok('mask drag stores one stroke in original pixels',maskDone,{selection:(nodes().find(n=>n.id==='local-1')||{}).selection,size:(nodes().find(n=>n.id==='local-1')||{}).maskSourceSize});
+    // 种子里连着参考图：蒙版模式要明确说明并禁用提交，不能静默丢掉参考图
+    const maskRefBlocked=await wait(()=>{const s=getLive()?.querySelector('[data-local-edit-status]');return s?.classList.contains('is-blocked')&&s.textContent===tr('smart.localEditMaskNoReference')&&getLive()?.querySelector('[data-local-edit-submit]')?.disabled;});
+    ok('mask mode with a connected reference explains the block and disables submit',!!maskRefBlocked,getLive()?.querySelector('[data-local-edit-status]')?.textContent||'');
     // 切回 modify（点列选区自动重置为全图矩形），随后提交
     node=getLive();
     node.querySelector('[data-local-edit-mode="modify"]')?.click();

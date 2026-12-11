@@ -10730,7 +10730,36 @@ function localEditFullImageRect(imageW, imageH, ratio){
     const left = Math.round((imageW - w) / 2), top = Math.round((imageH - h) / 2);
     return [left, top, Math.min(imageW, Math.round(left + w)), Math.min(imageH, Math.round(top + h))];
 }
+function localEditMaskStrokes(node){
+    return Array.isArray(node.selection) ? node.selection.filter(stroke => stroke && !Array.isArray(stroke)
+        && Number(stroke.w) > 0 && Array.isArray(stroke.points) && stroke.points.length) : [];
+}
+function localEditMaskSourceSize(node){
+    const size = node.maskSourceSize;
+    return Array.isArray(size) && size.length === 2 && size.every(value => Number.isInteger(value) && value > 0) ? size : null;
+}
+function localEditMaskBrushSize(node){
+    return Math.max(1, Math.min(1024, Math.round(Number(node.maskBrushSize) || 64)));
+}
+function localEditMaskHasReferences(node){
+    // 服务端会拒绝；这里提前挡住并说明原因，不静默丢掉参考图。
+    return node.mode === 'mask' && (node.localEditInputRoles?.referenceNodes || []).length > 0;
+}
+function localEditMaskDataUrl(node){
+    const [width, height] = localEditMaskSourceSize(node);
+    return paintLocalEditMask(localEditMaskStrokes(node), width, height, {binary:true}).toDataURL('image/png');
+}
+function localEditMaskPriceText(node){
+    // 只有 1K 有实测扣费；2K/4K 不给数字，避免低报。
+    return tr(String(node.generation_resolution || '1k') === '1k' ? 'smart.localEditMaskPrice' : 'smart.localEditMaskPriceUnmeasured');
+}
+function localEditSelectionPayload(node){
+    if(node.mode === 'modify') return node.selection;
+    if(node.mode === 'mask') return {type:'mask', mask:localEditMaskDataUrl(node), preserve_outside:node.maskPreserveOutside !== false};
+    return {type:node.selectionType || 'freehand', points:node.selection};
+}
 function localEditHasSelection(node){
+    if(node.mode === 'mask') return Boolean(localEditMaskSourceSize(node)) && localEditMaskStrokes(node).length > 0;
     return node.mode === 'modify'
         ? (Array.isArray(node.selection) && node.selection.length === 4 && node.selection[2] > node.selection[0] && node.selection[3] > node.selection[1])
         : (Array.isArray(node.selection) && node.selection.length >= (node.selectionType === 'polygon' ? 3 : 2));
@@ -10747,7 +10776,8 @@ function localEditBodyHtml(node){
     const selState = localEditSubmissionState(node);
     const selStateText = {
         needOriginal: localEditOriginalUnavailableText(node),
-        needSelection: tr('smart.localEditNeedSelection'),
+        maskReference: tr('smart.localEditMaskNoReference'),
+        needSelection: tr(node.mode === 'mask' ? 'smart.localEditNeedMask' : 'smart.localEditNeedSelection'),
         needPrompt: tr('smart.localEditNeedPrompt'),
         busy: tr('smart.localEditGenerating'),
         done: tr('smart.localEditResultReady'),
@@ -10765,9 +10795,12 @@ function localEditBodyHtml(node){
         : '<div class="local-edit-selection-empty">' + escapeHtml(Object.hasOwn(node, 'source_media_id') ? localEditOriginalUnavailableText(node) : tr('smart.localEditConnectHint')) + '</div>';
     const stageHint = !originalPreviewUrl ? ''
         : node.mode === 'modify' ? tr('smart.localEditHintModify')
+        : node.mode === 'mask' ? tr('smart.localEditHintMask')
         : node.selectionType === 'polygon' ? tr('smart.localEditHintPolygon')
         : node.selectionType === 'curve' ? tr('smart.localEditHintCurve')
         : tr('smart.localEditHintFreehand');
+    const maskPrice = node.mode !== 'mask' ? ''
+        : `<div class="local-edit-mask-price" data-local-edit-mask-price>${escapeHtml(localEditMaskPriceText(node))}</div>`;
     const resultHtml = node.images?.[0]?.asset_id
         ? '<div class="local-edit-result" data-local-edit-result><img src="' + escapeAttr(projectMediaUrl(node.images[0].asset_id)) + '" alt="' + escapeHtml(tr('smart.localEditResultTitle')) + '"></div>'
         : '';
@@ -10777,8 +10810,10 @@ function localEditBodyHtml(node){
             <div class="local-edit-mode" role="group" aria-label="${escapeHtml(tr('smart.localEditMode'))}">
                 <button type="button" data-local-edit-mode="modify" class="${node.mode === 'modify' ? 'active' : ''}">${escapeHtml(tr('smart.localModify'))}</button>
                 <button type="button" data-local-edit-mode="retain" class="${node.mode === 'retain' ? 'active' : ''}">${escapeHtml(tr('smart.localRetain'))}</button>
+                <button type="button" data-local-edit-mode="mask" class="${node.mode === 'mask' ? 'active' : ''}">${escapeHtml(tr('smart.localModelMask'))}</button>
             </div>
         </div>
+        ${maskPrice}
         <div class="local-edit-scroll">
             <div class="local-edit-roles">
                 ${roleChip('original', 'node-image', tr('smart.originalImage'), Boolean(originalNode), originalStatus)}
@@ -10797,17 +10832,19 @@ function localEditBodyHtml(node){
                 <textarea data-local-edit-role="prompt" ${promptConnected ? 'readonly' : ''} placeholder="${escapeHtml(tr('smart.promptPlaceholderLocal'))}">${escapeHtml(promptValue)}</textarea>
             </div>
             <div class="local-edit-params">
-                ${node.mode === 'modify'
+                ${node.mode === 'mask' ? `<label>${escapeHtml(tr('smart.localEditBrush'))}<input type="number" min="1" max="1024" step="1" data-local-edit-brush value="${localEditMaskBrushSize(node)}"></label>`
+                    : node.mode === 'modify'
                     ? `<label>${escapeHtml(tr('smart.fixedRatio'))}<select data-local-edit-ratio><option value="1:1" ${node.aspect_ratio === '1:1' ? 'selected' : ''}>1:1</option><option value="4:3" ${node.aspect_ratio === '4:3' ? 'selected' : ''}>4:3</option><option value="16:9" ${node.aspect_ratio === '16:9' ? 'selected' : ''}>16:9</option><option value="3:4" ${node.aspect_ratio === '3:4' ? 'selected' : ''}>3:4</option></select></label>`
                     : `<label>${escapeHtml(tr('smart.freeShape'))}<select data-local-edit-shape><option value="freehand" ${node.selectionType === 'freehand' ? 'selected' : ''}>${escapeHtml(tr('smart.freehand'))}</option><option value="polygon" ${node.selectionType === 'polygon' ? 'selected' : ''}>${escapeHtml(tr('smart.polygon'))}</option><option value="curve" ${node.selectionType === 'curve' ? 'selected' : ''}>${escapeHtml(tr('smart.curve'))}</option></select></label>`}
-                <label>${escapeHtml(tr('smart.generationSize'))}<select data-local-edit-size>${['1024x1024','2048x2048','4096x4096'].map(value => `<option value="${value}" ${String(node.generation_size || '1024x1024') === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
+                ${node.mode === 'mask' ? '' : `<label>${escapeHtml(tr('smart.generationSize'))}<select data-local-edit-size>${['1024x1024','2048x2048','4096x4096'].map(value => `<option value="${value}" ${String(node.generation_size || '1024x1024') === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>`}
                 <label>${escapeHtml(tr('smart.resolution'))}<select data-local-edit-resolution>${['1k','2k','4k'].map(value => `<option value="${value}" ${String(node.generation_resolution || '1k') === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
                 <label>${escapeHtml(tr('smart.feather'))}<input type="number" min="0" max="256" step="1" data-local-edit-feather value="${Number(node.feather_radius || 0)}"></label>
+                ${node.mode === 'mask' ? `<label class="local-edit-check"><input type="checkbox" data-local-edit-preserve-outside${node.maskPreserveOutside !== false ? ' checked' : ''}>${escapeHtml(tr('smart.localEditPreserveOutside'))}</label>` : ''}
             </div>
             ${resultHtml}
         </div>
         <div class="local-edit-footer">
-            <span class="local-edit-status ${selState === 'needOriginal' || selState === 'needSelection' || selState === 'needPrompt' ? 'is-blocked' : ''}" data-local-edit-status role="status">${escapeHtml(selStateText)}</span>
+            <span class="local-edit-status ${['needOriginal', 'maskReference', 'needSelection', 'needPrompt'].includes(selState) ? 'is-blocked' : ''}" data-local-edit-status role="status">${escapeHtml(selStateText)}</span>
             <button type="button" class="local-edit-submit${selState === 'busy' ? ' is-busy' : ''}" data-local-edit-submit="${escapeAttr(node.id)}" ${selState === 'done' || selState === 'ready' ? '' : 'disabled'}>${escapeHtml(tr('smart.submitLocalEdit'))}</button>
         </div>
     </div>`;
@@ -13083,6 +13120,7 @@ function localEditSubmissionBusy(node, {replay=false}={}){
 function localEditSubmissionState(node, previewFailed=false){
     if(localEditSubmissionBusy(node)) return 'busy';
     if(!node.original_asset_id || previewFailed) return 'needOriginal';
+    if(localEditMaskHasReferences(node)) return 'maskReference';
     if(!localEditHasSelection(node)) return 'needSelection';
     if(!String(node.prompt || '').trim()) return 'needPrompt';
     return node.output_asset_id ? 'done' : 'ready';
@@ -13103,8 +13141,9 @@ async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_
         const validate = node => {
             syncLocalEditInputRoles(node);
             if(!node.original_asset_id) throw new Error(localEditOriginalUnavailableText(node));
+            if(localEditMaskHasReferences(node)) throw new Error(tr('smart.localEditMaskNoReference'));
             if(expectedAssetId && expectedAssetId !== node.original_asset_id) throw new Error(tr('smart.localEditOriginalChanged'));
-            if(!localEditHasSelection(node)) throw new Error(tr('smart.localEditNeedSelection'));
+            if(!localEditHasSelection(node)) throw new Error(tr(node.mode === 'mask' ? 'smart.localEditNeedMask' : 'smart.localEditNeedSelection'));
             if(!String(node.prompt || '').trim()) throw new Error(tr('smart.localEditNeedPrompt'));
         };
         validate(live);
@@ -13125,10 +13164,11 @@ async function submitLocalEditRequest(live, expectedAssetId=live.original_asset_
         live = current();
         if(!live || localEditServerPending(nodeId)) return false;
         validate(live);
+        const selection = localEditSelectionPayload(live);
         awaitingResponse = true;
         const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/local-edit`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
             original_asset_id:live.original_asset_id, reference_asset_ids:references, prompt:live.prompt,
-            mode:live.mode, aspect_ratio:live.aspect_ratio || '', size:live.generation_size || '1024x1024', resolution:live.generation_resolution || '1k', selection:live.mode === 'modify' ? live.selection : {type:live.selectionType || 'freehand', points:live.selection}, feather_radius:live.feather_radius, result_node_id:nodeId, base_revision:Number(canvas?.revision || 0), idempotency_key:idempotencyKey
+            mode:live.mode, aspect_ratio:live.aspect_ratio || '', size:live.generation_size || '1024x1024', resolution:live.generation_resolution || '1k', selection, feather_radius:live.feather_radius, result_node_id:nodeId, base_revision:Number(canvas?.revision || 0), idempotency_key:idempotencyKey
         })});
         awaitingResponse = false;
         if(!response.ok){
@@ -13173,7 +13213,7 @@ function bindLocalEditNodeControls(el, node){
         btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
         btn.addEventListener('click', e => {
             e.preventDefault(); e.stopPropagation();
-            const nextMode = btn.dataset.localEditMode === 'retain' ? 'retain' : 'modify';
+            const nextMode = ['retain', 'mask'].includes(btn.dataset.localEditMode) ? btn.dataset.localEditMode : 'modify';
             if(nextMode === node.mode) return;
             const size = sourceImageSize();
             const action = beginSmartNodeHumanEdit([node], ['mode', 'selection', '_leSelectionAsset']);
@@ -13183,6 +13223,9 @@ function bindLocalEditNodeControls(el, node){
                     node.selection = size ? (localEditFullImageRect(size.width, size.height, selectionAspect()) || []) : [];
                     if(node.selection.length) node._leSelectionAsset = previewAssetId;
                 }
+            } else if(nextMode === 'mask'){
+                // 矩形和点列都不是笔画：清空，等用户重新涂抹。
+                if(!localEditMaskStrokes(node).length) node.selection = [];
             } else if(Array.isArray(node.selection) && node.selection.length && !Array.isArray(node.selection[0])){
                 // 矩形选区无法直接转点列：清空，等用户按新形状重画。
                 node.selection = [];
@@ -13197,6 +13240,8 @@ function bindLocalEditNodeControls(el, node){
     const generationSize = el.querySelector('[data-local-edit-size]');
     const generationResolution = el.querySelector('[data-local-edit-resolution]');
     const feather = el.querySelector('[data-local-edit-feather]');
+    const brush = el.querySelector('[data-local-edit-brush]');
+    const preserveOutside = el.querySelector('[data-local-edit-preserve-outside]');
     const selectionCanvas = el.querySelector('[data-local-edit-selection-canvas]');
     const selectionPreview = el.querySelector('[data-local-edit-preview]');
     const previewAssetId = node.original_asset_id;
@@ -13275,6 +13320,18 @@ function bindLocalEditNodeControls(el, node){
         ctx.fillStyle = selectionStyles.getPropertyValue('--accent-soft').trim();
         ctx.strokeStyle = selectionStyles.getPropertyValue('--accent').trim();
         ctx.lineWidth = 2;
+        if(node.mode === 'mask'){
+            const strokes = localEditMaskStrokes(node);
+            if(draft?.points?.length) strokes.push({w:localEditMaskBrushSize(node), points:draft.points.map(point => sourcePoint(point, size))});
+            if(!strokes.length) return;
+            const layer = paintLocalEditMask(strokes, selectionCanvas.width, selectionCanvas.height,
+                {scaleX:selectionCanvas.width / size.width, scaleY:selectionCanvas.height / size.height});
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.drawImage(layer, 0, 0);
+            ctx.restore();
+            return;
+        }
         if(node.mode === 'modify'){
             const dragRect = displayRectFromDrag(draft);
             if(dragRect){
@@ -13324,8 +13381,14 @@ function bindLocalEditNodeControls(el, node){
     const commitSelection = displayPoints => {
         const size = sourceImageSize();
         if(!selectionCanvas || !size) return;
-        const action = beginSmartNodeHumanEdit([node], ['selection', '_leSelectionAsset']);
-        if(node.mode === 'modify'){
+        const action = beginSmartNodeHumanEdit([node], ['selection', '_leSelectionAsset', 'maskSourceSize']);
+        if(node.mode === 'mask'){
+            const points = (displayPoints || []).map(point => sourcePoint(point, size));
+            if(!points.length) return;
+            const sameSize = localEditMaskSourceSize(node)?.join('x') === `${size.width}x${size.height}`;
+            node.selection = [...(sameSize ? localEditMaskStrokes(node) : []), {w:localEditMaskBrushSize(node), points}];
+            node.maskSourceSize = [size.width, size.height];
+        } else if(node.mode === 'modify'){
             const displayRect = displayRectFromDrag(selectionDrag);
             if(!displayRect || displayRect.w < 2 || displayRect.h < 2) return;
             const bounds = selectionCanvas.getBoundingClientRect();
@@ -13359,7 +13422,7 @@ function bindLocalEditNodeControls(el, node){
             drawSelection(selectionDrag);
             return;
         }
-        if(!selectionDrag || node.selectionType === 'freehand'){
+        if(!selectionDrag || node.mode === 'mask' || node.selectionType === 'freehand'){
             selectionDrag = {points:[point]};
             drawSelection(selectionDrag);
             return;
@@ -13379,7 +13442,7 @@ function bindLocalEditNodeControls(el, node){
         const point = displayPoint(event);
         if(node.mode === 'modify'){
             selectionDrag.current = point;
-        } else if(node.selectionType === 'freehand'){
+        } else if(node.mode === 'mask' || node.selectionType === 'freehand'){
             if(!selectionDrag.points.length || Math.hypot(point.x - selectionDrag.points[selectionDrag.points.length - 1].x, point.y - selectionDrag.points[selectionDrag.points.length - 1].y) >= 2) selectionDrag.points.push(point);
         } else {
             selectionDrag.rubber = point;
@@ -13390,7 +13453,7 @@ function bindLocalEditNodeControls(el, node){
         if(!selectionDrag) return;
         event.preventDefault(); event.stopPropagation();
         try { selectionCanvas?.releasePointerCapture?.(event.pointerId); } catch (_) { /* #348: 防御性——指针可能已释放，选择提交继续 */ }
-        if(node.mode === 'modify' || node.selectionType === 'freehand'){
+        if(node.mode === 'modify' || node.mode === 'mask' || node.selectionType === 'freehand'){
             commitSelection(node.mode === 'modify' ? null : selectionDrag.points);
             selectionDrag = null;
         }
@@ -13461,6 +13524,10 @@ function bindLocalEditNodeControls(el, node){
         node.generation_size = String(generationSize?.value || node.generation_size || '1024x1024');
         node.generation_resolution = String(generationResolution?.value || node.generation_resolution || '1k');
         node.selectionType = String(shape?.value || node.selectionType || 'polygon');
+        if(brush) node.maskBrushSize = localEditMaskBrushSize({maskBrushSize:brush.value});
+        if(preserveOutside) node.maskPreserveOutside = preserveOutside.checked;
+        const maskPrice = el.querySelector('[data-local-edit-mask-price]');
+        if(maskPrice) maskPrice.textContent = localEditMaskPriceText(node);
         if(action) finishSmartNodeHumanEdit(action);
         updateSubmitState();
         drawSelection();
@@ -13470,7 +13537,8 @@ function bindLocalEditNodeControls(el, node){
         const state = localEditSubmissionState(node, previewFailed);
         const texts = {
             needOriginal: localEditOriginalUnavailableText(node),
-            needSelection: tr('smart.localEditNeedSelection'),
+            maskReference: tr('smart.localEditMaskNoReference'),
+            needSelection: tr(node.mode === 'mask' ? 'smart.localEditNeedMask' : 'smart.localEditNeedSelection'),
             needPrompt: tr('smart.localEditNeedPrompt'),
             busy: tr('smart.localEditGenerating'),
             done: tr('smart.localEditResultReady'),
@@ -13478,10 +13546,10 @@ function bindLocalEditNodeControls(el, node){
         };
         const status = el.querySelector('[data-local-edit-status]');
         const submit = el.querySelector('[data-local-edit-submit]');
-        if(status){ status.textContent = texts[state]; status.classList.toggle('is-blocked', ['needOriginal','needSelection','needPrompt'].includes(state)); }
+        if(status){ status.textContent = texts[state]; status.classList.toggle('is-blocked', ['needOriginal','maskReference','needSelection','needPrompt'].includes(state)); }
         const busy = state === 'busy';
         if(submit){ submit.disabled = state !== 'done' && state !== 'ready'; submit.classList.toggle('is-busy', busy); }
-        for(const input of [prompt, ratio, shape, generationSize, generationResolution, feather]){
+        for(const input of [prompt, ratio, shape, generationSize, generationResolution, feather, brush, preserveOutside]){
             if(input) input.disabled = busy;
         }
     };
@@ -13489,8 +13557,8 @@ function bindLocalEditNodeControls(el, node){
         if(input.disabled || input.readOnly || localEditSubmissionBusy(node)) return;
         sync([field]);
     };
-    [[prompt, 'prompt'], [feather, 'feather_radius']].forEach(([input, field]) => input?.addEventListener('input', () => syncHumanInput(input, field)));
-    [[ratio, 'aspect_ratio'], [shape, 'selectionType'], [generationSize, 'generation_size'], [generationResolution, 'generation_resolution']].forEach(([input, field]) => input?.addEventListener('change', () => syncHumanInput(input, field)));
+    [[prompt, 'prompt'], [feather, 'feather_radius'], [brush, 'maskBrushSize']].forEach(([input, field]) => input?.addEventListener('input', () => syncHumanInput(input, field)));
+    [[ratio, 'aspect_ratio'], [shape, 'selectionType'], [generationSize, 'generation_size'], [generationResolution, 'generation_resolution'], [preserveOutside, 'maskPreserveOutside']].forEach(([input, field]) => input?.addEventListener('change', () => syncHumanInput(input, field)));
     el.querySelector('[data-local-edit-submit]')?.addEventListener('click', async e => {
         e.preventDefault(); e.stopPropagation();
         if(canvasState.nodes.find(item => item.id === node.id) !== node || localEditSubmissionBusy(node)) return;

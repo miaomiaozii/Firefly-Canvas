@@ -3435,6 +3435,25 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise
             return {"admitted": True, "receipt": copy.deepcopy(receipt)}
 
+    def note_local_edit_upstream(self, project_id: str, key: str, upstream_task_id: str | None) -> None:
+        """#704：服务商任务号在付费 POST 之前落盘，重启后的「结果不明」记录才能拿去核对；None 表示撤回。
+
+        只记录，不改变 #545 的重启语义：运行中的回执重启后仍记为结果不明，不自动查询。
+        """
+        with self._lock:
+            path, receipts = self._local_edit_receipts(project_id)
+            record = receipts.get(key)
+            if record is None or record["state"] != "running":
+                if upstream_task_id is None:
+                    return
+                raise InvalidMutation("局部编辑任务未在运行，未提交模型")
+            history = record["receipt"]["history"]
+            if upstream_task_id is None:
+                history.pop("upstream_task_id", None)
+            else:
+                history["upstream_task_id"] = str(upstream_task_id)
+            _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
+
     def _local_edit_canvas_digest(self, canvas: Dict[str, Any]) -> str:
         data = json.dumps(self._project_canvas_for_persistence(canvas), sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(data.encode("utf-8")).hexdigest()
