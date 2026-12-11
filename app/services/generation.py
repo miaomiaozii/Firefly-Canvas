@@ -1812,13 +1812,23 @@ async def save_ai_image_to_output(image_data, prefix='online_', category='output
             filename = filename[:-4] + '.webp'
             path = _svc.output_path_for(filename, category)
         started = time.perf_counter()
-        content = base64.b64decode(image_data['value'])
+        content = await asyncio.to_thread(base64.b64decode, image_data['value'])
         _record_current_image_decode('base64', (time.perf_counter() - started) * 1000, len(content))
         started = time.perf_counter()
         await asyncio.to_thread(validate_generated_image, BytesIO(content))
         _record_current_image_decode('image', (time.perf_counter() - started) * 1000, len(content))
-        with open(path, 'wb') as f:
-            f.write(content)
+
+        def write():
+            with open(path, 'wb') as f:
+                f.write(content)
+
+        try:
+            # #735：写失败或被取消，这个文件都还没交给调用方，要删掉。取消时得等线程写完再删：
+            # 不等的话可能删在建文件之前，留下没人引用的文件；Windows 上也删不掉线程还开着的文件。
+            await run_blocking_to_completion(write)
+        except BaseException:
+            Path(path).unlink(missing_ok=True)
+            raise
         return _svc.output_url_for(filename, category)
     value = image_data['value']
     if value.startswith('/output/') or value.startswith('/assets/'):

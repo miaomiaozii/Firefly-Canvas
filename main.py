@@ -213,7 +213,8 @@ async def project_local_edit_online_adapter(request: Dict[str, Any]) -> bytes:
         try:
             path = output_file_from_url(value)
             if path and Path(path).is_file():
-                return Path(path).read_bytes()
+                # #735：读的是已归档的输出文件，取消后没人删它，所以不用等线程读完。
+                return await asyncio.to_thread(Path(path).read_bytes)
         except (OSError, HTTPException, ValueError):
             raise local_edit_error("DAMAGED_IMAGE") from None
         if value.lower().startswith(("http://", "https://")):

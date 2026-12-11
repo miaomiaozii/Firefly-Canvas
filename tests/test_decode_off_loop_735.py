@@ -1,14 +1,17 @@
-"""#735: the last two coroutines that validated a downloaded image on the event loop thread.
+"""#735: coroutines that decoded, validated, read or wrote a whole image file on the event loop thread.
 
 Same evidence as #722: the thread that ran each step, not loop latency.
 """
 import asyncio
 import base64
+import errno
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import main
 from app import core
 from app.services import generation
 from app.services.local_edit_provider import download_local_edit_result
@@ -55,6 +58,122 @@ def test_735_cancelled_save_deletes_its_temp_file_after_the_worker_exits(upstrea
     assert not finished_early, f'cancellation finished while a worker still held the temp file: {outcome!r}'
     assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
     assert paths and list(upstream_result.iterdir()) == []
+
+
+_B64_RESULT = {'type': 'b64', 'value': base64.b64encode(_rgba_png()).decode()}
+
+
+@pytest.fixture
+def output_writes(monkeypatch):
+    """Wraps every file generation opens for writing; `wrap(handle)` may replace the handle."""
+    seen = {'threads': [], 'wrap': lambda handle: handle}
+
+    def watched_open(path, mode='r', *args, **kwargs):
+        handle = open(path, mode, *args, **kwargs)
+        if 'w' not in mode:
+            return handle
+        seen['threads'].append(threading.get_ident())
+        return seen['wrap'](handle)
+
+    monkeypatch.setattr(generation, 'open', watched_open, raising=False)
+    return seen
+
+
+def test_735_base64_output_is_decoded_validated_and_written_off_the_loop_thread(
+        step_threads, upstream_result, output_writes, monkeypatch):
+    decodes = []
+    real_decode = base64.b64decode
+
+    def decode(*args, **kwargs):
+        decodes.append(threading.get_ident())
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(base64, 'b64decode', decode)
+
+    loop_thread, url = asyncio.run(_on_loop(generation.save_ai_image_to_output(dict(_B64_RESULT))))
+
+    seen = {**step_threads, 'decode': decodes, 'write': output_writes['threads']}
+    assert _placement(seen, loop_thread) == {'validate': ['worker'], 'decode': ['worker'], 'write': ['worker']}
+    saved, = upstream_result.iterdir()
+    assert saved.read_bytes() == _rgba_png() and url.endswith(saved.name)
+
+
+class _DiskFullAfterHalf:
+    def __init__(self, handle):
+        self.handle = handle
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.handle.close()
+
+    def write(self, data):
+        self.handle.write(data[:len(data) // 2])
+        self.handle.flush()
+        raise OSError(errno.ENOSPC, 'No space left on device')
+
+
+def test_735_base64_save_that_fails_mid_write_leaves_no_file(upstream_result, output_writes):
+    output_writes['wrap'] = _DiskFullAfterHalf
+
+    with pytest.raises(OSError) as failure:
+        asyncio.run(generation.save_ai_image_to_output(dict(_B64_RESULT)))
+
+    assert failure.value.errno == errno.ENOSPC
+    assert output_writes['threads'] and list(upstream_result.iterdir()) == []
+
+
+def test_735_cancelled_base64_save_deletes_its_file_after_the_worker_exits(upstream_result, output_writes):
+    held, release = threading.Event(), threading.Event()
+
+    def hold(handle):
+        held.set()
+        if not release.wait(10):
+            handle.close()
+            raise AssertionError('the test never released the worker')
+        return handle
+
+    output_writes['wrap'] = hold
+
+    async def run_case():
+        task = asyncio.create_task(generation.save_ai_image_to_output(dict(_B64_RESULT)))
+        return await _cancel_while_held(task, held, release)
+
+    finished_early, outcome = asyncio.run(run_case())
+
+    assert not finished_early, f'cancellation finished while a worker still held the output file: {outcome!r}'
+    assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
+    assert output_writes['threads'] and list(upstream_result.iterdir()) == []
+
+
+def test_735_local_edit_reads_an_archived_result_off_the_loop_thread(tmp_path, monkeypatch):
+    archived = tmp_path / 'archived-735.png'
+    archived.write_bytes(_rgba_png())
+    reads = []
+    real_read = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == archived.name:
+            reads.append(threading.get_ident())
+        return real_read(self)
+
+    async def agent(_request):
+        return {'images': [{'type': 'url', 'value': '/output/archived-735.png'}]}
+
+    monkeypatch.setattr(Path, 'read_bytes', read_bytes)
+    monkeypatch.setattr(main, 'output_file_from_url',
+                        lambda value: str(archived) if value == '/output/archived-735.png' else None)
+    monkeypatch.setattr(main, 'route_image_generation',
+                        lambda *_args, **_kwargs: SimpleNamespace(provider_id='custom-api', model='image-model'))
+    monkeypatch.setattr(main, 'load_api_providers', lambda: [])
+    monkeypatch.setattr(main, 'project_agent_default_image_adapter', agent)
+
+    loop_thread, content = asyncio.run(_on_loop(main.project_local_edit_online_adapter(
+        {'project_id': 'project-735', 'input_asset_id': 'asset-735', 'prompt': 'offline'})))
+
+    assert _placement({'read': reads}, loop_thread) == {'read': ['worker']}
+    assert content == _rgba_png()
 
 
 def test_735_local_edit_result_is_validated_and_read_off_the_loop_thread(step_threads, upstream_result, monkeypatch):
