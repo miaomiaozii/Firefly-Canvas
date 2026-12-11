@@ -344,7 +344,8 @@ class TestSpawnReadyTimeout(AgentHostKillBase):
 class TestUtf8StdoutDecoding(AgentHostKillBase):
     """#292 回归：pi stdout 含中文 UTF-8 不得炸 reader（Windows GBK 默认解码误杀活 agent）。"""
 
-    fake_env = {"FAKE_PI_UTF8": "1", "FAKE_PI_ECHO_STATE": "1"}
+    # DELAY_S：让中文事件晚于 _spawn() 返回才到，复现负载下的晚到（#740）。
+    fake_env = {"FAKE_PI_UTF8": "1", "FAKE_PI_ECHO_STATE": "1", "FAKE_PI_UTF8_DELAY_S": "1.0"}
 
     def test_chinese_utf8_event_does_not_kill_agent(self):
         session = self._session()
@@ -353,13 +354,12 @@ class TestUtf8StdoutDecoding(AgentHostKillBase):
         self.assertTrue(self._spawn(session))
         # 给 reader 跨过中文事件的时间窗；若解码配置回退 GBK，reader 会异常退出
         # → finally 误杀活进程 → 会话落 crashed。
-        deadline = time.time() + 5.0
-        while time.time() < deadline and not any(
-            e.get("type") == "notice" and "免费额度" in str(e.get("message", "")) for e in received
-        ):
-            time.sleep(0.2)
+        # 必须用会泵 loop 的 wait_until：同步 sleep 期间 reader 任务得不到运行，晚到的事件永远送不到（#740）。
         self.assertTrue(
-            any(e.get("type") == "notice" and "免费额度" in str(e.get("message", "")) for e in received),
+            wait_until(
+                lambda: any(e.get("type") == "notice" and "免费额度" in str(e.get("message", "")) for e in received),
+                timeout=5.0,
+            ),
             f"中文 UTF-8 事件未被 reader 正常送达：{received}",
         )
         self.assertTrue(session.is_running, "reader 误杀：会话不再存活")
