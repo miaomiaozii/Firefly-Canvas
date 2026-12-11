@@ -226,9 +226,10 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #637 / #641: share batch geometry; project partial slots and settle pending tasks (ADR 0020).
         # #639: adopt retired image receipts through the task owner and share one render projection.
         self.assertEqual(rev["reverse_names"], 295)
-        self.assertEqual(rev["reverse_core_refs"], 1097)
+        # #710: cell deletion reuses the partial-batch owner rather than shrinking retry geometry.
+        self.assertEqual(rev["reverse_core_refs"], 1098)
         self.assertEqual(rev["core_dominant_names"], 196)
-        self.assertEqual(rev["core_dominant_core_refs"], 900)
+        self.assertEqual(rev["core_dominant_core_refs"], 901)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]
         self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (5, 1, "hub"))
@@ -245,7 +246,7 @@ class CanvasCouplingReportTests(unittest.TestCase):
                                            ("savedImageSubmissionReview", 2, 0),
                                            ("resolveSavedImageSubmission", 1, 0),
                                            ("rememberRemovedImageSubmissions", 1, 0),
-                                           ("smartPartialBatch", 2, 1),
+                                           ("smartPartialBatch", 3, 1),
                                            ("actOnSmartPartialBatch", 1, 0),
                                            ("reconcileSmartImageHistory", 1, 0),
                                            ("latestSmartImageFailure", 1, 1)):

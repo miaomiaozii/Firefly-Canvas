@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import {evaluate, fromContext, JS_DIR, loadModules} from './harness.mjs';
+import {evaluate, fromContext, JS_DIR, loadModules, ROOT} from './harness.mjs';
 import {editor} from './smart-human-handlers-harness-392.mjs';
 
 const source = readFileSync(path.join(JS_DIR, 'smart-canvas.js'), 'utf8');
@@ -15,6 +16,35 @@ function fixture(nodes = []) {
     return e;
 }
 const dimensions = [[2,2,1,436],[4,2,2,436],[6,3,2,640],[8,4,2,844]];
+
+test('#710 original deletion compacts the canvas body and bounds, including after reload and undo', () => {
+    const run = spawnSync('python', ['-B', 'tests/history_delete_431_fixture.py', '--batch-delete'], {cwd:ROOT, encoding:'utf8'});
+    assert.equal(run.status, 0, run.stderr);
+    const snapshots = JSON.parse(run.stdout);
+    const view = (data, id) => {
+        const e = fixture();
+        Object.assign(e.ctx,{smartNodeRunTokens:new Map(),smartRunTokens:new Map(),smartGenerationNodeRevisions:new Map(),smartHistoryModal:null,smartTitleText:null,resumeSmartPendingTasks(){}});
+        e.ctx.applyMergedServerCanvas(data);
+        const node = e.node(id), layout = e.ctx.imageLayout(node.images, 1, node);
+        const html = e.ctx.nodeBodyHtml(node, layout);
+        return {ids:fromContext(node.images.map(img => img.output_id)),
+            cells:(html.match(/class="(?:thumb-item|thumb-empty-slot|image-wrap)\b/g)||[]).length,
+            bounds:[layout.width,layout.height], origin:[node.x,node.y]};
+    };
+    for(const count of [2, 5]) {
+        const {before, deleted, cold, restored} = snapshots[count];
+        const full = view(before, 'batch'), trimmed = view(deleted, 'batch');
+        assert.equal(full.cells, count);
+        assert.deepEqual(trimmed.ids, full.ids.slice(1), 'read the actual surviving occurrences');
+        assert.deepEqual(deleted.history[0].outputs.map(img => img.output_id), trimmed.ids);
+        assert.equal(trimmed.cells, count - 1, `canvas should contain exactly ${count - 1} output cells`);
+        assert.deepEqual(trimmed.origin, full.origin);
+        if(count === 2) assert.deepEqual(trimmed.bounds, view(before, 'single').bounds);
+        else assert.ok(trimmed.bounds[0] < full.bounds[0], 'five-to-four should lose one column');
+        assert.deepEqual(view(cold, 'batch'), trimmed);
+        assert.deepEqual(view(restored, 'batch'), full);
+    }
+});
 function oldApi() {
     const root = process.env.FIREFLY_495_EVIDENCE;
     const ctx = vm.createContext({});

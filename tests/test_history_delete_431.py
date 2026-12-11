@@ -42,6 +42,27 @@ class OriginalHistory431(unittest.TestCase):
         self.assertEqual({r['id']: r for r in restored['canvas']['history']}['one']['outputs'][0]['output_id'], self.a1['output_id'])
         self.assertEqual(self.canvas()['history'], restored['canvas']['history'])
 
+    def test_batch_undo_does_not_overwrite_intervening_resize(self):
+        before = self.canvas()
+        batch = next(node for node in before['nodes'] if node['id'] == 'multi-node')
+        batch.update(w=436, h=272, scale=0.8, _batchTotal=2, _generationAspect={'w': 3, 'h': 2})
+        saved = self.store.apply_mutations(self.pid, [{'op': 'upsert_node', 'node': batch}],
+                                          base_revision=before['revision'])
+        deleted = self.store.delete_generated_original(self.pid, self.a, base_revision=saved['revision'],
+            history_id='multi', output_id=self.a2['output_id'], output_index=0)
+        remaining = next(node for node in deleted['canvas']['nodes'] if node['id'] == 'multi-node')
+        self.assertEqual(remaining['_batchTotal'], 1)
+        self.assertTrue(all(field not in remaining for field in ('w', 'h', 'scale')))
+        remaining.update(w=310, h=190, _userSized=True)
+        updated = self.store.apply_mutations(self.pid, [{'op': 'upsert_node', 'node': remaining}],
+                                            base_revision=deleted['canvas']['revision'])
+        restored = self.store.restore_deleted_original(self.pid, self.a, base_revision=updated['revision'],
+            deletion_id=deleted['deleted']['deletion_id'])['canvas']
+        node = next(node for node in restored['nodes'] if node['id'] == 'multi-node')
+        self.assertEqual([image['output_id'] for image in node['images']], [self.a2['output_id'], self.bi['output_id']])
+        self.assertEqual((node['_batchTotal'], node['w'], node['h'], node['_userSized']), (2, 310, 190, True))
+        self.assertNotIn('scale', node)
+
     def test_project_wide_restore_keeps_order_and_intervening_history_changes(self):
         before = self.canvas()
         deleted = self.store.delete_generated_original_project_wide(self.pid, self.a, base_revision=before['revision'])

@@ -14230,18 +14230,19 @@ async function deleteImage(id, imageIndex){
     }
     const localBefore = alsoDeleteOriginal ? canvasForStorage({source:{...canvas,nodes:[node],history:[]}}).nodes[0] : null;
     if(alsoDeleteOriginal) finalizePendingCanvasUndo(); else pushUndo();
-    const action = beginSmartNodeHumanEdit([node], ['images','title','_batchTotal','_generationAspect']);
-    const removedImage = (node.images || [])[imageIndex] || null;
-    node.images = (node.images || []).filter((_, index) => index !== imageIndex);
-    const batchTotal = Number(node?._batchTotal) || 0;
-    if(batchTotal > 0 && Number(node?.pending || 0) === 0){
-        // 用户手动删图：任务规模随之下调，外框/网格按剩余图片自适应（不留虚线空位）。
-        // 生成中（pending）不动——写回仍在飞，保留 _batchTotal 稳住网格几何。
-        if(node.images.length === 0){
-            node._batchTotal = 0;
-            delete node._generationAspect;
-        }else{
-            node._batchTotal = node.images.length;
+    const action = beginSmartNodeHumanEdit([node], ['images','title','_batchTotal','_generationAspect','w','h','scale']);
+    const removedImage = node.images[imageIndex];
+    const batchTotal = Number(node._batchTotal) || 0;
+    const compactBatch = batchTotal > 1 && !smartPartialBatch(node);
+    node.images = node.images.filter((_, index) => index !== imageIndex);
+    if(batchTotal > 0 && Number(node.pending || 0) === 0){
+        node._batchTotal = node.images.length;
+        if(!node.images.length) delete node._generationAspect;
+        // A settled automatic batch box belongs to the old grid, not the survivor.
+        if(compactBatch && node.images.length && node._userSized !== true && !smartGroupContainingNode(node.id)){
+            delete node.w;
+            delete node.h;
+            if(node.images.length === 1 && [MEDIA_GROUP_DEFAULT_SCALE, MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE].includes(Number(node.scale))) delete node.scale;
         }
     }
     if(node.images.length <= 1) node.title = tr('smart.nodeTitleImage');

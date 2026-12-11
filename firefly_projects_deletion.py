@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
+from app.constants import NODE_TYPE_GROUP, NODE_TYPE_IMAGE
 from firefly_diagnostics import emit as _diag_emit
 
 import firefly_projects as _store
@@ -296,6 +297,27 @@ class ProjectDeletionMixin:
         ))
         values[:] = [value for _index, value in decorated]
 
+    @staticmethod
+    def _compact_deleted_batch_layout(node: Dict[str, Any], nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+        remaining = node.get("images") or []
+        total = node.get("_batchTotal")
+        if (node.get("type") not in {NODE_TYPE_IMAGE, "image"} or not remaining
+                or not isinstance(total, int) or total <= 1 or len(remaining) >= total
+                or any(node.get(key) for key in ("pending", "pendingTasks", "running", "queued"))):
+            return {}
+        # A deliberate deletion is not a missing provider result. Keep the
+        # aspect for surviving grids, but retire the old slot reservation.
+        keys = ["_batchTotal"]
+        group_member = any(group.get("type") == NODE_TYPE_GROUP and isinstance(group.get("items"), list)
+                           and node.get("id") in group["items"] for group in nodes if isinstance(group, dict))
+        if not group_member and node.get("_userSized") is not True:
+            keys.extend(("w", "h"))
+            if len(remaining) == 1 and node.get("scale") in (0.8, 1.6):
+                keys.append("scale")
+        previous = {key: node.pop(key) for key in keys if key in node}
+        node["_batchTotal"] = len(remaining)
+        return {"before": previous, "remaining": [image.get("output_id") for image in remaining if isinstance(image, dict)]}
+
     def _delete_generated_output_occurrence(
         self,
         project_id: str,
@@ -415,7 +437,10 @@ class ProjectDeletionMixin:
                 else:
                     target_record["status"] = "original_deleted"
                     target_record["originalDeleted"] = True
+                batch_layout = {}
                 if target_node is not None:
+                    if selected_image is not None and target_record.get("status") == "succeeded":
+                        batch_layout = self._compact_deleted_batch_layout(target_node, nodes)
                     self._append_output_occurrence_tombstone(
                         target_node,
                         asset_id=asset_id,
@@ -531,6 +556,7 @@ class ProjectDeletionMixin:
                     "history_owner_state": history_owner_state,
                     "node_owner_state": node_owner_state,
                     "node_owner_state_after_delete": node_owner_state_after_delete,
+                    "batch_layout": batch_layout,
                 }
 
                 before_canvas = copy.deepcopy(opened["canvas"])
@@ -1178,6 +1204,7 @@ class ProjectDeletionMixin:
                     if len(node_tombstones) != 1:
                         raise _store.InvalidMutation("生成结果节点撤销状态已变化")
                     node_image = snapshot.get("node_image")
+                    live_order = [image.get("output_id") for image in target_node.get("images") or [] if isinstance(image, dict)]
                     if isinstance(node_image, dict):
                         self._insert_output_occurrence(
                             target_node,
@@ -1222,6 +1249,20 @@ class ProjectDeletionMixin:
                             # Older snapshots cannot support a three-way merge. Preserve
                             # all owner state after any intervening project mutation.
                             keys_to_restore = ()
+
+                        layout = snapshot.get("batch_layout") or {}
+                        before_layout = layout.get("before") or {}
+                        # Only restore the exact old reservation for the same siblings.
+                        # Out-of-order undo keeps the layout sized to today's images.
+                        if (before_layout and target_node.get("_batchTotal") == len(live_order)
+                                and all(key in keys_to_restore for key in task_state_keys)):
+                            same_siblings = layout.get("remaining") == live_order
+                            target_node["_batchTotal"] = before_layout["_batchTotal"] if same_siblings else len(live_order) + 1
+                            if (same_siblings and target_node.get("_userSized") is not True
+                                    and not any(key in target_node for key in ("w", "h"))):
+                                for key in ("w", "h", "scale"):
+                                    if key in before_layout and key not in target_node:
+                                        target_node[key] = before_layout[key]
 
                         for key in keys_to_restore:
                             if key in node_owner_state:

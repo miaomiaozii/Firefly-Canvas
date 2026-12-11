@@ -815,6 +815,28 @@ test('single image delete pairs media and T in undo; absent image is not an acti
     assert.deepEqual(e.stored(),before);
 });
 
+test('#710 canvas-only deletion persists single layout inputs and undoes the entire batch edit',async()=>{
+    for(const owner of ['automatic','manual','frame']){
+        const images=[{url:'/a.png',output_id:'out-a'},{url:'/b.png',output_id:'out-b'}];
+        const photo={id:'photo',type:'smart-image',...identity,x:18,y:23,w:436,h:272,scale:0.8,_batchTotal:2,
+            _generationAspect:{w:3,h:2},images,...(owner==='manual' ? {_userSized:true} : {})};
+        const frame={id:'frame',type:'smart-group',layoutFrame:true,items:['photo'],w:600,h:500};
+        const e=editor(owner==='frame' ? [photo,frame] : [photo]);
+        evaluate(e.ctx,"canvas.history=[{id:'history',outputs:[{url:'/a.png',output_id:'out-a'}]}]");
+        const before=e.stored();
+        const deleting=e.ctx.deleteImage('photo',0);
+        e.ctx.document.body.children.find(el=>el.id==='smartImageDeleteScopeBackdrop').dispatchEvent(event({closest:()=>({dataset:{scope:'canvas'}})},{type:'click'}));
+        await deleting;
+        const stored=e.stored().find(node=>node.id==='photo');
+        assert.deepEqual(stored.images.map(image=>image.output_id),['out-b']);
+        assert.deepEqual([stored.x,stored.y,stored._batchTotal],[18,23,1]);
+        assert.deepEqual([stored.w,stored.h,stored.scale],owner==='automatic' ? [undefined,undefined,undefined] : [436,272,0.8]);
+        assert.equal(evaluate(e.ctx,'canvas.history[0].outputs[0].output_id'),'out-a');
+        await e.ctx.performUndo();
+        assert.deepEqual(e.stored(),before);
+    }
+});
+
 test('delete confirmation revalidates the same output and project without overwriting concurrent media',async()=>{
     for(const interleave of ['remote','removed','missing-images','project']){
         const e=editor([{id:'photo',type:'smart-image',...identity,images:[{url:'/a.png',asset_id:'a',output_id:'out-a'},{url:'/b.png',output_id:'out-b'}]}]);
@@ -1012,13 +1034,14 @@ test('group and ungroup attribute rerouted or removed incoming edges even withou
 
 test('canvas plus original deletion is one undo step restoring both its image and prior T',async()=>{
     const image={asset_id:'a',output_id:'out-a'};
-    const e=editor([{id:'photo',type:'smart-image',...identity,images:[image]}]);
-    let server=fromContext(e.ctx.canvasForStorage());server.revision=1;server.history=[{id:'history',result_node_id:'photo',outputs:[image]}];
+    const sibling={asset_id:'b',output_id:'out-b'};
+    const e=editor([{id:'photo',type:'smart-image',...identity,images:[image,sibling],w:436,h:272,scale:0.8,_batchTotal:2}]);
+    let server=fromContext(e.ctx.canvasForStorage());server.revision=1;server.history=[{id:'history',result_node_id:'photo',outputs:[image,sibling]}];
     e.ctx.applyMergedServerCanvas(server);
     const response=data=>({ok:true,status:200,json:async()=>structuredClone(data)});
     e.ctx.fetch=async(url,options={})=>{
-        if(url.endsWith('/original/delete')){server.nodes[0].images=[];server.history[0].outputs=[];server.revision++;return response({canvas:server,deleted:{deletion_id:'d',result_node_id:'photo',output_id:'out-a'}});}
-        if(url.endsWith('/original/restore')){server.nodes[0].images=[image];server.history[0].outputs=[image];server.revision++;return response({canvas:server});}
+        if(url.endsWith('/original/delete')){server.history[0].outputs=[sibling];server.revision++;return response({canvas:server,deleted:{deletion_id:'d',result_node_id:'photo',output_id:'out-a'}});}
+        if(url.endsWith('/original/restore')){server.history[0].outputs=[image,sibling];server.revision++;return response({canvas:server});}
         if(options.method==='PATCH'){
             for(const mutation of JSON.parse(options.body).mutations)if(mutation.op==='upsert_node')server.nodes[0]=mutation.node;
             server.revision++;return response({canvas:server,saved:true,revision:server.revision, saved_revision:server.revision});
@@ -1030,9 +1053,12 @@ test('canvas plus original deletion is one undo step restoring both its image an
     await deleting;
     for(let i=0;i<20;i++)await new Promise(resolve=>setImmediate(resolve));
     assert.equal(evaluate(e.ctx,'undoStack.length'),1);
+    assert.deepEqual(server.nodes[0].images.map(item=>item.output_id),['out-b']);
+    assert.deepEqual([server.nodes[0].w,server.nodes[0].h,server.nodes[0].scale,server.nodes[0]._batchTotal],[undefined,undefined,undefined,1]);
     await e.ctx.performUndo();
     assert.equal(e.node().userTouchedAt,null);
-    assert.equal(e.node().images[0].output_id,'out-a');
+    assert.deepEqual(fromContext(e.node().images).map(item=>item.output_id),['out-a','out-b']);
+    assert.deepEqual([e.node().w,e.node().h,e.node().scale,e.node()._batchTotal],[436,272,0.8,2]);
 });
 
 test('Alt-dragging a group keeps copied container new but touches actually moved existing members',()=>{
