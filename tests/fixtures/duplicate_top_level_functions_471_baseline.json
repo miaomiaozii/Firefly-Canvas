@@ -526,22 +526,6 @@
         }
       ]
     },
-    "approve": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": ".qa/351-gate-limit-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "ac7a56032e72f9ffedc466c8830f0b595e649ae6fb5ad25375144d160f1eb63e"
-        },
-        {
-          "module": "tests/test_agent_generation_settings_396.py",
-          "ordinal": 1,
-          "ast_sha256": "e11651cb8f017af9a3c441189c8cc18a12946bca7b4f37b3337b48fbe1a111ec"
-        }
-      ]
-    },
     "assert_shape": {
       "category": "逻辑已经分叉",
       "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
@@ -730,22 +714,6 @@
           "module": "app/services/misc.py",
           "ordinal": 1,
           "ast_sha256": "99489a5048e424715cfaf1c7c939c22a643ea24d9db3b92c86e6befe3a979b0f"
-        }
-      ]
-    },
-    "confirm_approve": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": ".qa/351-quota-consistency-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "0f804de4314768f1f9dc8e1c6e980109293d2ec8885ddf0b8658a320f2a15816"
-        },
-        {
-          "module": ".qa/351-reset-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "cfccbaff509c4b9cb1bf8939420f52c6a1c81d914e024bdf937de7b27d169a31"
         }
       ]
     },
@@ -1666,43 +1634,8 @@
     },
     "main": {
       "category": "逻辑已经分叉",
-      "basis": "存在 82 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 75 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
-        {
-          "module": ".qa/351-gate-limit-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "e41f5c7fc5f7cad299f270917cdc953149f841b46c4a8f78be95357b8b41455a"
-        },
-        {
-          "module": ".qa/351-quota-consistency-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "8b826397b0a4388f13288f7a3f5cb09bcb3bf100283eb9e916eb36d091718808"
-        },
-        {
-          "module": ".qa/351-reset-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "73dd08361ed722b4b417218dbd9e74d74f55a270c8e10c877c3963cd2535a962"
-        },
-        {
-          "module": ".qa/357-gate-loop-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "dd1ecd56d874138e32cc3c53b3f1f431d424f3333471bbba782bddbb96252b09"
-        },
-        {
-          "module": ".qa/387-live-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "ae0a69e5e0c7d2ee0955af6429adab0a9b372b3eb417ce5712fb5245983492e6"
-        },
-        {
-          "module": ".qa/389-confirm-replay-probe.py",
-          "ordinal": 1,
-          "ast_sha256": "ab1aaa76c4d07b280e7ed91432cb8677dd404cc5270ecdcd2cb63cad7b799612"
-        },
-        {
-          "module": ".qa/probe_hidden_346.py",
-          "ordinal": 1,
-          "ast_sha256": "69c8513b04cf3c59a3e09a0cb5592ffc8b1375ec19a5dfb03ef92545279f3899"
-        },
         {
           "module": "tests/agent_fork_browser.py",
           "ordinal": 1,
