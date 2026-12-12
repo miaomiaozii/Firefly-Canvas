@@ -83,3 +83,11 @@ def test_the_manifest_dead_proxy_skips_a_restricted_port(first_bind_zero_is_rest
         held = held_for_chrome(dead)
 
     assert held == {"chrome_safe": True, "exclusive": 1, "listening": 0, "port": held["port"]}, held
+
+
+def test_workers_start_their_port_search_at_different_points():
+    # #770: a shared 49152 start let one worker re-bind the port another case had just released.
+    starts = {next(native_browser.browser_port_candidates(pid)) for pid in range(1000, 1100)}
+    assert len(starts) == 100
+    candidates = list(native_browser.browser_port_candidates(4242))
+    assert sorted(candidates) == list(native_browser.BROWSER_PORT_RANGE)

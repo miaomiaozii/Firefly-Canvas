@@ -65,12 +65,20 @@ def browser_process_environment() -> dict[str, str]:
     return environment
 
 
+def browser_port_candidates(pid: int | None = None):
+    # #770：各 worker 原来都从 49152 往上找，一个用例刚释放的端口马上被别的 worker 拿去监听，
+    # 前一个用例的清场检查就误报端口泄漏。现在按进程号错开起点，跑满整段后回绕。
+    span = len(BROWSER_PORT_RANGE)
+    start = ((os.getpid() if pid is None else pid) * 7919) % span
+    return (BROWSER_PORT_RANGE[(start + offset) % span] for offset in range(span))
+
+
 def bind_browser_loopback_socket(*, exclusive: bool = False, listen: bool = True) -> socket.socket:
     # 浏览器要连的端口都从这里取：Chrome 受限端口最高到 10080，49152 以上一个都没有。
     # 不能用 bind 0，本机动态端口从 1024 起，会分到 6669 这类受限端口，Chrome 报 ERR_UNSAFE_PORT（#767）。
     # exclusive：Windows 上不让带 SO_REUSEADDR 的别的 socket 共用这个端口。
     # listen=False：只占住端口不接受连接，比如连不上的代理。
-    for port in BROWSER_PORT_RANGE:
+    for port in browser_port_candidates():
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             if exclusive:
