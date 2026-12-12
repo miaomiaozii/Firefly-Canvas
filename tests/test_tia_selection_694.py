@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -673,6 +673,48 @@ class ChatDockSuiteTests(unittest.TestCase):
         ran = RS.execute_layer("L0", result, mock.Mock(tests={}, not_passed={}), ROOT, out, 1, out / "pycache")
         self.assertEqual([item["rc"] for item in ran["commands"]], [0])
         self.assertTrue(ran["ok"])
+
+
+class CanvasLayoutBrowserSuiteTests(unittest.TestCase):
+    """#716：#638/#641 的 Playwright 几何脚本只能按路径选进 L1；规则里的路径要真被脚本读到。"""
+
+    SCRIPTS = ("tests/canvas_floating_panels_browser_638.cjs", "tests/history_partial_browser_641.mjs")
+    RULES = ("canvas-layout-browser-style", "canvas-layout-browser")
+
+    def plan_for(self, path):
+        selected = {"full": [], "alarms": [], "notes": [], "nodeids": [], "new_test_files": [], "node_mjs": [],
+                    "selected": 0}
+        with mock.patch.object(RS.st, "select_for_diff", return_value=selected), \
+                mock.patch.object(RS.st, "changed_files", return_value=[("M", path, path)]), \
+                mock.patch.object(RS.planner, "comment_only", return_value=False):
+            return RS.planner.plan(mock.Mock(tests={}, commit="0" * 40), "HEAD", "HEAD", durations={})
+
+    def test_rule_paths_exist_and_are_read_by_the_scripts(self):
+        rules = {rule["id"]: rule for rule in RS.planner.load_rules()["rules"]}
+        sources = "".join((ROOT / script).read_text(encoding="utf-8") for script in self.SCRIPTS)
+        for path in (path for rule in self.RULES for path in rules[rule]["paths"]):
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                self.assertIn(RS.planner.classify(path, {"rules": list(rules.values())})[0], self.RULES)
+                if path not in self.SCRIPTS:
+                    stem = PurePosixPath(path).stem if path.startswith("static/css/") else PurePosixPath(path).name
+                    self.assertIn(stem, sources)
+
+    def test_style_changes_stay_low_and_add_the_browser_suite_to_l1_only(self):
+        result = self.plan_for("static/css/canvas-result-retrieval.css")
+        self.assertEqual(result["level"], "low")
+        self.assertEqual({"screenshot", "canvas-layout-browser"} - set(result["forced_suites"]), set())
+        l0 = [part for command in result["L0"]["commands"] for part in command]
+        l1 = [part for command in result["L1"]["commands"] for part in command]
+        self.assertEqual([part for part in l1 if part in self.SCRIPTS], list(self.SCRIPTS))
+        self.assertEqual([part for part in l0 if part in self.SCRIPTS], [])
+
+    def test_editing_a_script_runs_it(self):
+        for script in self.SCRIPTS:
+            with self.subTest(script=script):
+                result = self.plan_for(script)
+                self.assertEqual(result["files"][script]["rule"], "canvas-layout-browser")
+                self.assertIn("canvas-layout-browser", result["forced_suites"])
 
 
 class FaultMatrixSuiteTests(unittest.TestCase):

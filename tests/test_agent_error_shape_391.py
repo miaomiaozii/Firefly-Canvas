@@ -4,7 +4,7 @@
 review 条件（2026-11-16 23:59）：
 1. 不做中文关键词猜码（translate_detail 只按状态码映射）——本文件钉住映射表；
 2. 状态码不变——每类错误断言与改前一致（下方 STATUS 对照表按改前 grep 原样登记）；
-3. 无 [object Object]——callApi 行为在 mjs 侧钉（test-agent-canvas-tools.mjs）。
+3. 无 [object Object]——callApi 行为在 mjs 侧钉（canvas_module_units/test-agent-canvas-tools-callapi-391.mjs）。
 """
 import json
 import sys

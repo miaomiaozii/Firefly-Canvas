@@ -1,18 +1,13 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
-import {once} from 'node:events';
 import {readFileSync} from 'node:fs';
-import {createServer} from 'node:http';
+import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
 import test from 'node:test';
 import {createCanvasContext, evaluate} from './canvas_module_units/harness.mjs';
 
-const cli = process.platform === 'win32'
-    ? path.join(process.env.LOCALAPPDATA || '', 'Tabbit', 'LocalAgent', 'bin', 'tabbit-cli.exe')
-    : path.join(process.env.HOME || '', '.local', 'bin', 'tabbit-cli');
+const {chromium} = createRequire(import.meta.url)(process.env.FIREFLY_PLAYWRIGHT || 'playwright');
 const source = process.env.FIREFLY_HISTORY_LAYOUT_SOURCE || fileURLToPath(new URL('..', import.meta.url));
 const read = file => readFileSync(path.join(source, 'static', file), 'utf8');
 const css = ['studio-foundation.css', 'smart-canvas.css', 'canvas-result-retrieval.css'].map(file => read(`css/${file}`)).join('\n');
@@ -79,90 +74,55 @@ function measure(){
     });
 }
 
-async function call(args, script){
-    const proc = spawn(cli, args, {stdio:['pipe', 'pipe', 'pipe'], windowsHide:true, timeout:75000});
-    let stdout = '', stderr = '';
-    proc.stdout.setEncoding('utf8').on('data', chunk => {stdout += chunk;});
-    proc.stderr.setEncoding('utf8').on('data', chunk => {stderr += chunk;});
-    proc.stdin.on('error', () => {});
-    proc.stdin.end(script);
-    const [code] = await once(proc, 'close');
-    assert.equal(code, 0, stderr.slice(-1000) || `Tabbit exited with ${code}`);
-    return JSON.parse(stdout);
-}
-
-async function listen(server){
-    for(let port = 3250; port < 3260; port++){
-        try {
-            server.listen({host:'127.0.0.1', port, exclusive:true});
-            await once(server, 'listening');
-            return `http://127.0.0.1:${port}`;
-        } catch(error){
-            if(error.code !== 'EADDRINUSE') throw error;
-        }
-    }
-    throw Error('No private Tabbit fixture port available');
-}
-
 for(const theme of ['dark', 'light']){
-    test(`#641 Tabbit history: no clipped text in ${theme}`, async () => {
-        const token = randomUUID();
-        const task = `FF #641 geometry ${theme} ${token}`;
+    test(`#641 history partial cards: no clipped text in ${theme}`, async () => {
         const cases = [];
         const pages = new Map();
         for(const lang of ['zh', 'en']) for(const repaired of [false, true]){
-            const fixture = `/${token}/${lang}/${repaired ? 'repaired' : 'partial'}`;
+            const fixture = `http://history-641.test/${lang}/${repaired ? 'repaired' : 'partial'}`;
             const classes = theme === 'dark' ? 'theme-dark studio-theme-dark' : '';
             pages.set(fixture, `<!doctype html><html lang="${lang}" class="${classes}"><meta charset="utf-8"><style>${css}</style><body><div id="shell"><section class="log-modal open"><div class="log-panel"><div class="log-list">${cards(repaired, lang)}</div></div></section></div></body></html>`);
             cases.push({lang, repaired, fixture});
         }
-        const server = createServer((req, res) => {
-            if(req.method !== 'GET' || !pages.has(req.url)) {res.writeHead(404).end(); return;}
-            res.writeHead(200, {'Content-Type':'text/html; charset=utf-8',
-                'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'"}).end(pages.get(req.url));
-        });
-        const base = await listen(server);
+        const browser = await chromium.launch({channel:'chromium', headless:true,
+            args:['--disable-background-networking', '--proxy-server=http://blocked.invalid:9',
+                '--host-resolver-rules=MAP * ~NOTFOUND']});
+        const scenes = [];
         try {
-            let result;
-            try {
-                result = await call(['nodejs', '--task', task, '--request-id', token, '--group', '--timeout-ms', '60000'], `
-                    const results = [];
-                    for(const scene of ${JSON.stringify(cases)}) {
-                        const url = ${JSON.stringify(base)} + scene.fixture;
-                        const response = await page.goto(url, {waitUntil:'load'});
-                        if(!response.ok() || page.url() !== url) throw Error('Fixture navigation did not complete');
-                        const viewports = [];
-                        for(const [width, height] of [[1440, 900], [960, 600]]) {
-                            await page.setViewportSize({width, height});
-                            await page.waitForFunction(({width, height}) => innerWidth === width && innerHeight === height, {width, height}, {timeout:5000});
-                            viewports.push(await page.evaluate(${measure.toString()}));
-                        }
-                        results.push(viewports);
-                    }
-                    return results;
-                `);
-            } finally {
-                const cleanup = await call(['finish', '--task', task, '--discard']);
-                assert.equal(cleanup.finished, true, 'Tabbit did not confirm task cleanup');
-                assert.ok(!cleanup.forcedCleanup, 'Tabbit cleanup was forced');
-            }
-            assert.equal(result.status, 'succeeded', JSON.stringify(result.error || result.status));
-            const scenes = result.result.value;
-            assert.equal(scenes.length, cases.length);
-            const failures = [];
-            for(const [i, viewports] of scenes.entries()){
-                const {lang, repaired} = cases[i];
-                assert.equal(viewports.length, 2);
-                for(const [size, results] of viewports.entries()){
-                    assert.equal(results.length, records.length);
-                    assert.deepEqual(results.map(r => r.badge.trim().split(' ').at(-1)), [repaired ? '2/2' : '1/2', '1/3', '1/5']);
-                    const mode = `${lang} / ${repaired ? 'repaired' : 'partial'} / ${size ? 'compact' : 'wide'}`;
-                    failures.push(...results.flatMap(r => r.clipping.map(entry => `${mode}: ${entry}`)));
+            const context = await browser.newContext({serviceWorkers:'block'});
+            // Pages come only from the fixture table; the CSP keeps the packaged CSS from fetching anything else.
+            await context.route('**/*', route => {
+                const body = pages.get(route.request().url());
+                return body === undefined ? route.abort() : route.fulfill({status:200, body,
+                    contentType:'text/html; charset=utf-8',
+                    headers:{'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'"}});
+            });
+            const page = await context.newPage();
+            for(const {fixture} of cases){
+                const response = await page.goto(fixture, {waitUntil:'load'});
+                assert.ok(response.ok() && page.url() === fixture, 'Fixture navigation did not complete');
+                const viewports = [];
+                for(const [width, height] of [[1440, 900], [960, 600]]){
+                    await page.setViewportSize({width, height});
+                    viewports.push(await page.evaluate(measure));
                 }
+                scenes.push(viewports);
             }
-            assert.deepEqual(failures, []);
         } finally {
-            await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+            await browser.close();
         }
+        assert.equal(scenes.length, cases.length);
+        const failures = [];
+        for(const [i, viewports] of scenes.entries()){
+            const {lang, repaired} = cases[i];
+            assert.equal(viewports.length, 2);
+            for(const [size, results] of viewports.entries()){
+                assert.equal(results.length, records.length);
+                assert.deepEqual(results.map(r => r.badge.trim().split(' ').at(-1)), [repaired ? '2/2' : '1/2', '1/3', '1/5']);
+                const mode = `${lang} / ${repaired ? 'repaired' : 'partial'} / ${size ? 'compact' : 'wide'}`;
+                failures.push(...results.flatMap(r => r.clipping.map(entry => `${mode}: ${entry}`)));
+            }
+        }
+        assert.deepEqual(failures, []);
     });
 }

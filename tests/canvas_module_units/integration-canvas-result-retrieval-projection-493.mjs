@@ -44,7 +44,9 @@ test('retrieval polling uses the real canonical merge without clobbering unsaved
 
 test('actual mergeReloadCanvasNow has a strict boolean result and does not replace another project',async()=>{
     const {ctx}=createCanvasContext();const start=source.indexOf('async function mergeReloadCanvasNow('),end=source.indexOf('\nwindow.refreshSmartCanvas',start);
-    evaluate(ctx,source.slice(start,end));Object.assign(ctx,{canvasId:'p',dragState:null,selectionState:null,pendingAgentMergeUndo:false});
+    const guard=source.indexOf('function isProjectCanvasData('),guardEnd=source.indexOf('\nfunction ',guard+1);
+    evaluate(ctx,source.slice(guard,guardEnd));evaluate(ctx,source.slice(start,end));
+    Object.assign(ctx,{canvasId:'p',canvas:{id:'p'},params:new URLSearchParams(),dragState:null,selectionState:null,pendingAgentMergeUndo:false});
     const calls=[];ctx.applyMergedServerCanvas=canvas=>{calls.push(canvas);return true;};
     ctx.fetch=async()=>({ok:true,json:async()=>({canvas:{id:'p'}})});
     assert.equal(await ctx.mergeReloadCanvasNow('p'),true);assert.equal(await ctx.mergeReloadCanvasNow('q'),false);

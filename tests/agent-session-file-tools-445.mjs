@@ -1,5 +1,6 @@
-// Standalone SDK conformance, separate from pytest. Run only through run_445.py:
-// python D:/ff-qa/a-445-443-464/run_445.py --label <unique> --root <isolated-worktree> --timeout 120 -- node tests/agent-session-file-tools-445.mjs --sdk-entry <SDK>/dist/index.js
+// SDK conformance against the installed pi SDK; tests/test_agent_session_file_tools_sdk_445.py runs it in pytest.
+// Manual run: node tests/agent-session-file-tools-445.mjs --sdk-entry <SDK>/dist/index.js, without the host's PI_*
+// variables (PI_PACKAGE_DIR changes the SDK's VERSION) and with a long-name TEMP (8.3 names contain ~, which is denied).
 // Uses the installed SDK's real extension loader, no CLI/session/model/auth discovery.
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
@@ -12,8 +13,10 @@ import { spawnSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 const option = name => args[args.indexOf(name) + 1];
-assert.ok(args.includes('--sdk-entry'), 'Provide an explicit installed SDK dist/index.js fixture');
-const sdkEntry = path.resolve(option('--sdk-entry'));
+// The quality gate lets Node take only one tests/ script argument, so pytest passes the SDK by env.
+const sdkOption = args.includes('--sdk-entry') ? option('--sdk-entry') : process.env.FIREFLY_PI_SDK_ENTRY;
+assert.ok(sdkOption, 'Provide an explicit installed SDK dist/index.js (--sdk-entry or FIREFLY_PI_SDK_ENTRY)');
+const sdkEntry = path.resolve(sdkOption);
 const sdk = await import(pathToFileURL(sdkEntry).href);
 const extensionPath = fileURLToPath(new URL('../app/agent_extensions/canvas-tools.ts', import.meta.url));
 const selected = args.includes('--case') ? option('--case') : undefined;
@@ -176,13 +179,16 @@ test('fixed-root-normal-io', async f => {
 
 test('fixed-root-case-sibling-boundary', async f => {
     // fsutil requires an empty directory; only this test's fresh QA tree may change its flag.
-    const agentNodes = path.join(f.temp, 'case-project', 'agent_nodes');
-    await fs.mkdir(agentNodes, { recursive: true });
+    // The quality gate denies Node child processes, so the pytest launcher enables the flag beforehand.
+    const preset = process.env.FIREFLY_445_CASE_SENSITIVE_DIR;
+    const agentNodes = preset ? path.resolve(preset) : path.join(f.temp, 'case-project', 'agent_nodes');
+    if (preset) assert.deepEqual(await fs.readdir(agentNodes), [], 'The preset case-sensitive directory must start empty');
+    else await fs.mkdir(agentNodes, { recursive: true });
     const root = path.join(agentNodes, 'node-a', 'sessions');
     const siblingNode = path.join(agentNodes, 'NODE-A');
     const siblingRoot = path.join(siblingNode, 'sessions');
-    const capability = { platform: process.platform, commands: [] };
-    if (process.platform === 'win32') {
+    const capability = { platform: process.platform, commands: [], preset: Boolean(preset) };
+    if (process.platform === 'win32' && !preset) {
         for (const operation of [['setCaseSensitiveInfo', agentNodes, 'enable'], ['queryCaseSensitiveInfo', agentNodes]]) {
             const args = ['file', ...operation];
             const result = spawnSync('fsutil.exe', args, { windowsHide: true, timeout: 10000 });
@@ -201,6 +207,7 @@ test('fixed-root-case-sibling-boundary', async f => {
     } catch (error) {
         assert.equal(error.code, 'EEXIST', 'Only case-insensitive alias collision is an expected capability limit');
     }
+    assert.ok(distinctSibling || !preset, 'The launcher must hand over a case-sensitive directory');
     const sentinel = 'EXTERNAL SENTINEL\r\n';
     await fs.writeFile(path.join(root, 'sentinel.txt'), distinctSibling ? 'INTERNAL SENTINEL\r\n' : sentinel);
     if (distinctSibling) {

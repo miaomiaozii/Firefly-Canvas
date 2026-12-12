@@ -59,6 +59,26 @@
    "suites": ["chat-dock"]
   },
   {
+   "id": "canvas-layout-browser-style",
+   "level": "low",
+   "why": "#716：#638 浮层和 #641 历史卡片的几何检查是 Playwright 脚本，pytest 全量跑不了（node 守卫不让起浏览器），依赖图里没有边。这里列的是它们读的样式和文案，排在 low-style-copy 前，等级不变，只多一个套件。",
+   "paths": ["static/css/studio-foundation.css", "static/css/smart-canvas.css", "static/css/canvas-search.css",
+             "static/css/canvas-result-retrieval.css", "static/css/canvas-image-color.css",
+             "static/js/i18n/smart-canvas.js"],
+   "suites": ["screenshot", "canvas-layout-browser"]
+  },
+  {
+   "id": "canvas-layout-browser",
+   "level": "medium",
+   "why": "同上一条：两个脚本读的页面结构、历史栏的渲染和折叠脚本、两个 body 浮层（Agent 阅读面板、调色面板）、共用的 vm 夹具，以及脚本本身。",
+   "paths": ["static/smart-canvas.html", "static/js/canvas-node-types.js", "static/js/canvas-core.js",
+             "static/js/canvas-state.js", "static/js/canvas-media-history.js",
+             "static/js/canvas-agent-chat.js", "static/js/canvas-image-color.js",
+             "tests/canvas_module_units/harness.mjs", "tests/canvas_floating_panels_browser_638.cjs",
+             "tests/history_partial_browser_641.mjs"],
+   "suites": ["canvas-layout-browser"]
+  },
+  {
    "id": "low-style-copy",
    "level": "low",
    "why": "纯样式、文案、i18n、文档。依赖图照样选（#685/#676 都是 CSS 改动弄红了源码契约测试），再加页面截图冒烟兜住渲染。",
@@ -121,6 +141,11 @@
                  "extensions/chat-dock/tests/dock-shell-browser.test.cjs",
                  "extensions/chat-dock/tests/dock-canvas-ws-browser.test.cjs",
                  "extensions/chat-dock/tests/framing-browser.test.cjs"]]
+  },
+  "canvas-layout-browser": {
+   "why": "要起浏览器，只进 L1。第一条在工作树没有 node_modules 时从 packages/npm 解出锁定的 Playwright，已有就跳过。",
+   "commands": [["python", "-c", "from tests.test_javascript_types import _ensure_typescript; _ensure_typescript()"],
+                ["node", "--test", "tests/canvas_floating_panels_browser_638.cjs", "tests/history_partial_browser_641.mjs"]]
   },
   "screenshot": {
    "why": "受影响页面的浏览器截图冒烟：CSS 渲染结果没有任何断言读得到，只能看图",
