@@ -28,7 +28,7 @@ const outputIds = node => node?.images && Array.from(node.images, output => outp
 const pendingIds = node => Array.from(node?.pendingTasks || [], task => task.taskId);
 const position = node => [node?.x, node?.y];
 
-function fixture(mode, pending = []) {
+function fixture(mode, pending = [], extraNodes = []) {
     const historyRetry = mode === 'history';
     const registeredTask = historyRetry ? 'project_img_retry_738' : 'project_img_original_738';
     const key = historyRetry ? `retry:${failedTask}` : submissionKey;
@@ -52,6 +52,7 @@ function fixture(mode, pending = []) {
                 ...(pending.length && {pendingTasks:pending.map(taskId=>({taskId, kind:'image', count:1,
                     idempotencyKey:`key:${taskId}`, createdAt:now - 1000}))}),
                 ...(!historyRetry && {generationSubmissions:[marker]})},
+            ...extraNodes,
         ],
         history:historyRetry ? [failedLog] : [],
     };
@@ -60,7 +61,7 @@ function fixture(mode, pending = []) {
     const heldReads = [], deliveredRevisions = [];
     let registrations = 0, readsReleased = false, savedRevision = oldRevision;
     let writesReachDisk = true, clock = now;
-    let diskSnapshot = initial, deferRead = false;
+    let diskSnapshot = initial, deferRead = false, releasePatchResponse;
 
     const {ctx, harness} = createCanvasContext({locationSearch:`?id=${project}`});
     const html = readFileSync(path.join(ROOT, 'static/smart-canvas.html'), 'utf8');
@@ -195,8 +196,10 @@ function fixture(mode, pending = []) {
                 diskSnapshot = structuredClone(server);
                 savedRevision = server.revision;
             }
-            return response(200, {revision:server.revision, updated_at:server.updated_at,
+            const ack = response(200, {revision:server.revision, updated_at:server.updated_at,
                 saved:writesReachDisk, saved_revision:savedRevision, save_state:writesReachDisk ? 'saved' : 'saving'});
+            if (releasePatchResponse) await releasePatchResponse;
+            return ack;
         }
         if (method === 'GET' && url === `${projectUrl}/save-status`) {
             return response(200, {project_id:project, revision:server.revision, saved_revision:savedRevision});
@@ -300,6 +303,11 @@ function fixture(mode, pending = []) {
         authority, settleR, releaseReads, drag, rename, patches, deliveredRevisions, list, harness, taskStatuses,
         skipDiskWrites:() => { writesReachDisk = false; },
         deferNextRead:() => { deferRead = true; },
+        holdPatchResponse:() => {
+            let release;
+            releasePatchResponse = new Promise(resolve => { release = resolve; });
+            return () => { releasePatchResponse = null; release(); };
+        },
         restartFrom:(snapshot=diskSnapshot) => { server = structuredClone(snapshot); writesReachDisk = true; },
         persisted:() => structuredClone(diskSnapshot), initial};
 }
@@ -570,13 +578,13 @@ test('#738 an authoritative redraw keeps the focused text only for the surviving
 });
 
 async function mountComposingPrompt(){
-    const f = fixture('autosave');
+    const prompt = {id:'P', type:'smart-prompt', text:'开头', x:100, y:100, created_at:now};
+    const f = fixture('autosave', [], [prompt]);
     await f.load();
     f.releaseReads();
     const {ctx, harness} = f;
     const doc = ctx.document, world = harness.element('world');
     ctx.scheduleConnectionLayerRefresh = () => {};
-    const prompt = {id:'P', type:'smart-prompt', text:'开头', x:100, y:100, created_at:now};
     let editor, renders = 0;
     function show(node){
         const shell = harness.makeElement('div');
@@ -613,7 +621,7 @@ async function mountComposingPrompt(){
         change?.(full);
         assert.equal(ctx.applyMergedServerCanvas(full), true);
     }
-    publish(full => full.nodes.push(prompt));
+    show(f.live('P'));
     editor.focus();
     renders = 0;
     const field = editor;
@@ -623,29 +631,69 @@ async function mountComposingPrompt(){
         if(type === 'input') field.oninput(event);
         else field.dispatchEvent(event);
     }
-    return {f, ctx, doc, field, publish, compose, detach, flush:() => harness.flushRafs(),
+    function input(value){
+        field.value = value;
+        field.oninput({target:field, isComposing:false});
+    }
+    return {f, ctx, doc, field, publish, compose, input, detach, flush:() => harness.flushRafs(),
         renderCount:() => renders, editor:() => editor};
 }
 
 test('#760 authority reads coalesce while composing and render once after the committed text', async () => {
     const p = await mountComposingPrompt();
+    p.input('开头ab');
+    assert.equal(await p.ctx.saveCanvas(), true);
     p.compose('compositionstart');
-    p.compose('input', '开头ni');
-    p.publish();
+    p.compose('input', '开头abni');
+    p.f.fireTimer(200);
+    await tick();
+    assert.equal(p.f.authority().server.revision, oldRevision + 1);
+    assert.equal(nodeIn(p.f.authority().server, 'P').text, '开头ab');
     p.publish();
     assert.equal(p.renderCount(), 0, 'authority must not replace a native composing editor');
     assert.equal(p.doc.activeElement, p.field);
-    assert.equal(p.f.live('P').text, '开头', 'preedit is not a user write');
-    p.field.setSelectionRange(2, 4, 'backward');
-    p.compose('compositionend', '开头你好');
-    p.field.oninput({target:p.field, isComposing:false});
+    assert.equal(p.f.live('P').text, '开头ab', 'preedit is not a user write');
+    p.field.setSelectionRange(4, 6, 'backward');
+    p.compose('compositionend', '开头ab你好');
+    p.input('开头ab你好');
     p.flush();
     assert.equal(p.renderCount(), 1, 'the latest authority needs exactly one redraw');
     assert.notEqual(p.editor(), p.field);
     assert.equal(p.doc.activeElement, p.editor());
-    assert.equal(p.editor().value, '开头你好');
-    assert.deepEqual([p.editor().selectionStart, p.editor().selectionEnd, p.editor().selectionDirection], [2, 4, 'backward']);
-    assert.equal(p.f.live('P').text, '开头你好');
+    assert.equal(p.editor().value, '开头ab你好');
+    assert.deepEqual([p.editor().selectionStart, p.editor().selectionEnd, p.editor().selectionDirection], [4, 6, 'backward']);
+    assert.equal(p.f.live('P').text, '开头ab你好');
+});
+
+test('#760 an older own ACK does not abandon the next composition', async () => {
+    const p = await mountComposingPrompt();
+    p.input('开头ab');
+    const release = p.f.holdPatchResponse();
+    const saving = p.ctx.saveCanvas();
+    await tick();
+    assert.equal(nodeIn(p.f.persisted(), 'P').text, '开头ab', 'the first PATCH committed while its reply is in flight');
+    p.compose('compositionstart');
+    p.compose('input', '开头abni');
+    p.compose('compositionend', '开头ab你好');
+    p.input('开头ab你好');
+    p.compose('compositionstart');
+    p.compose('input', '开头ab你好ma');
+
+    release();
+    await saving;
+    p.f.fireTimer(200);
+    await tick();
+    assert.equal(p.f.authority().server.revision, oldRevision + 1);
+    assert.equal(nodeIn(p.f.authority().server, 'P').text, '开头ab');
+    assert.equal(p.f.live('P').text, '开头ab你好', 'newer local write still wins after the merge');
+    assert.equal(p.renderCount(), 0);
+    p.compose('compositionend', '开头ab你好吗');
+    p.input('开头ab你好吗');
+    p.flush();
+    assert.equal(p.f.live('P').text, '开头ab你好吗', 'committed IME text must not be dropped');
+    assert.equal(p.doc.activeElement, p.editor());
+    assert.equal(await p.ctx.saveCanvas(), true);
+    assert.equal(nodeIn(p.f.persisted(), 'P').text, '开头ab你好吗');
 });
 
 test('#760 normal reads render immediately and abandoned editors cannot hold later renders', async () => {

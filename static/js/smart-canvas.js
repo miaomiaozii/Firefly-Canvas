@@ -12138,11 +12138,10 @@ function renderMergedSmartCanvas(remoteNodes, previousServer){
         if(remoteNodes){
             const remote = remoteNodes.find(node => node.id === active.nodeId);
             const previous = previousServer?.nodes?.find(node => node.id === active.nodeId);
-            // An ACK for already visible text is not a competing edit. Neither
-            // a new remote body nor a deleted/replaced node owns this preedit.
+            // Judge text after replaying local edits: our own ACK can be older
+            // than a word committed while its PATCH was in flight.
             active.obsolete ||= active.liveNode()?.text !== active.text || (!remote && Boolean(previous))
-                || Boolean(remote && (remote.created_at !== active.createdAt || remote.type !== active.nodeType
-                    || (remote.text !== previous?.text && remote.text !== active.text)));
+                || Boolean(remote && (remote.created_at !== active.createdAt || remote.type !== active.nodeType));
         }
         promptNodeFlowView.deferredRender = true;
         return;
