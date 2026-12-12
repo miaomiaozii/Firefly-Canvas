@@ -8588,6 +8588,11 @@ function observeProjectCanvasDiskReceipt(state, receipt, {projectStatus=false, f
             state.unpersistedAcknowledgements = state.unpersistedAcknowledgements.filter(write => write.revision > disk.savedRevision);
         }
     }
+    // A lower status revision is only a hint. Let a fresh full GET confirm rollback before replaying any ACK.
+    if(projectStatus && Number.isSafeInteger(receipt.revision) && receipt.revision >= 0
+        && state.unpersistedAcknowledgements?.some(write => write.revision > receipt.revision)){
+        scheduleCanvasMergeReload();
+    }
     if(!projectCanvasDiskPending(state)) disk.failed = false;
     else if((failed || receipt.save_state === 'failed') && receipt.revision >= disk.requiredRevision) disk.failed = true;
 }
@@ -21089,11 +21094,13 @@ shell?.addEventListener('pointerdown', () => {
 }, true);
 window.addEventListener('beforeunload', event => {
     if(!event || canvas?.format !== 'firefly-canvas-v1' || !canvasLoadReady || canvasProjectGone) return;
-    const {journal, conflicts} = smartCanvasPendingState();
-    // A normalized view can differ from disk indefinitely. Only local intent
-    // needs protection, including deferred media and edits after a save checkpoint.
-    if(!journal.hasPending() && !conflicts?.length) return;
-    if(matchesSmartChatDockExitConsent(smartChatDockExitConsent)) return;
+    const {journal, conflicts, unpersistedAcknowledgements} = smartCanvasPendingState();
+    // Only local intent needs protection, not a normalized view or another writer's pending save.
+    // Consent to discard deferred media does not cover acknowledged edits still awaiting disk.
+    if(!unpersistedAcknowledgements?.length){
+        if(!journal.hasPending() && !conflicts?.length) return;
+        if(matchesSmartChatDockExitConsent(smartChatDockExitConsent)) return;
+    }
     // Unload cannot wait for import, an authoritative PATCH acknowledgement or a conflict merge.
     event.preventDefault();
     event.returnValue = true;

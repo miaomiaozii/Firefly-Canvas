@@ -442,6 +442,38 @@ test('#738 after a restart below an unpersisted ACK, autosave resends both local
     assert.deepEqual(position(nodeIn(f.persisted(), 'R')), [744, 458]);
 });
 
+test('#753 idle disk polling recovers an acknowledged edit after restart and protects unload until saved', async () => {
+    const f = fixture('autosave');
+    await f.load();
+    f.releaseReads();
+    f.skipDiskWrites();
+    f.rename('N', 'Edited by user');
+    assert.equal(await f.ctx.saveCanvas(), false);
+    f.fireTimer(200);
+    await tick();
+    assert.equal(f.authority().server.revision, oldRevision + 1);
+    assert.equal(f.persisted().revision, oldRevision);
+
+    function unloadBlocked() {
+        const event = {defaultPrevented:false, preventDefault() { this.defaultPrevented = true; }};
+        for (const fn of f.harness.windowListeners.get('beforeunload') || []) fn(event);
+        return event.defaultPrevented;
+    }
+    const before = unloadBlocked();
+    f.restartFrom();
+    // No new edit, broadcast or explicit refresh may drive the replay.
+    for (let round = 0; round < 12; round++) {
+        const pending = f.harness.timers.filter(t => !t.cancelled && !t.fired);
+        for (const ms of new Set(pending.map(t => t.ms))) {
+            if (pending.some(t => t.ms === ms && !t.cancelled && !t.fired)) f.fireTimer(ms);
+        }
+        await tick();
+    }
+    assert.deepEqual({before, after:unloadBlocked(), disk:nodeIn(f.persisted(), 'N').title, view:f.live('N').title},
+        {before:true, after:false, disk:'Edited by user', view:'Edited by user'});
+    assert.deepEqual(f.patches.map(p => [p.body.base_revision, p.status]), [[oldRevision, 200], [oldRevision, 200]]);
+});
+
 test('#738 two unpersisted ACKs survive a rollback after both authority reads', async () => {
     const f = fixture('autosave');
     await f.load();
