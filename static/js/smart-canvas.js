@@ -204,7 +204,8 @@ const promptNodeFlowView = {
     trigger:null,
     scrollTop:0,
     selection:null,
-    compositionActive:false
+    compositionActive:null,
+    deferredRender:false
 };
 const longContentSession = {
     mode:'idle',
@@ -6219,10 +6220,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     settleSmartCanvasPendingView();
     // #568: replayed flags own star UI; the asset index is not part of the receipt.
     if(isProjectCanvasData(serverCanvas)) syncProjectMarkedMediaView();
-    const restoreTextFocus = captureSmartCanvasNodeTextFocus();
-    render();
-    restoreTextFocus?.();
-    if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
+    renderMergedSmartCanvas(remoteNodes, previousServer);
     if(recoveredLoopOutputs || createdRemoteTaskCards || (recovery && state.journal.hasPending())) scheduleSave();
     // #192: no-op 合并不替换 rail 的 DOM；回退快照虽更旧，仍可能撤掉历史行。
     if((recovery || remoteStateNewer) && smartHistoryModal?.classList.contains('open')) scheduleSmartHistoryWindowRender(true);
@@ -12126,8 +12124,50 @@ function captureSmartCanvasNodeTextFocus(){
         replacement.scrollTop = scroll[1];
     };
 }
+function activePromptNodeComposition(){
+    const active = promptNodeFlowView.compositionActive;
+    if(active && (!active.editor.isConnected || document.activeElement !== active.editor || !world.contains(active.editor))){
+        promptNodeFlowView.compositionActive = null;
+        return null;
+    }
+    return active;
+}
+function renderMergedSmartCanvas(remoteNodes, previousServer){
+    const active = activePromptNodeComposition();
+    if(active){
+        if(remoteNodes){
+            const remote = remoteNodes.find(node => node.id === active.nodeId);
+            const previous = previousServer?.nodes?.find(node => node.id === active.nodeId);
+            // An ACK for already visible text is not a competing edit. Neither
+            // a new remote body nor a deleted/replaced node owns this preedit.
+            active.obsolete ||= active.liveNode()?.text !== active.text || (!remote && Boolean(previous))
+                || Boolean(remote && (remote.created_at !== active.createdAt || remote.type !== active.nodeType
+                    || (remote.text !== previous?.text && remote.text !== active.text)));
+        }
+        promptNodeFlowView.deferredRender = true;
+        return;
+    }
+    promptNodeFlowView.deferredRender = false;
+    const restoreTextFocus = captureSmartCanvasNodeTextFocus();
+    render();
+    restoreTextFocus?.();
+    if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
+}
+function finishPromptNodeComposition(composition){
+    if(promptNodeFlowView.compositionActive === composition) promptNodeFlowView.compositionActive = null;
+    if(composition?.obsolete && promptNodeFlowView.textarea === composition.editor) exitPromptNodeFlow({restoreFocus:false});
+    if(!promptNodeFlowView.deferredRender) return;
+    // Let the native final input land before replacing the textarea. This also
+    // avoids stealing focus from a new control while handling blur.
+    requestAnimationFrame(() => {
+        if(promptNodeFlowView.deferredRender) renderMergedSmartCanvas();
+    });
+}
 function render(){
     window.dispatchEvent(new CustomEvent('studio-canvas-selection-sync', {detail:{locate:focusRevealNode}}));
+    // Async task updates may also redraw after an authority read deferred its DOM commit.
+    if(promptNodeFlowView.deferredRender && activePromptNodeComposition()) return;
+    promptNodeFlowView.deferredRender = false;
     window.canvasResultRetrieval?.sync();
     normalizeAgentDockNodes(canvasState.nodes); // #407：旧多 dock 必须在 world 过滤前取回其它节点
     syncCanvasEmptyState();
@@ -12274,6 +12314,7 @@ function render(){
     [...world.childNodes].forEach(child => {
         if(!keepEls.has(child)) child.remove();
     });
+    activePromptNodeComposition();
     // 用户正在提示词框输入时不要移动 composer:移动 DOM 会打断输入法合成、中断输入。
     // composer 已在 keepEls 中(未被移除),不重排也不影响显示(z-index 固定)。
     if(composerEl && !promptHadFocus) world.appendChild(composerEl);
@@ -12468,23 +12509,27 @@ function bindPromptNodeControls(el, node){
             clearTimeout(textTimer);
             textTimer = setTimeout(finishTextEdit, 1000);
         };
-        let textComposing = false, textBlurred = false;
+        let composition = null, textComposing = false, textBlurred = false;
         textEl.addEventListener('blur', () => {
-            if(textComposing) textBlurred = true;
-            else finishTextEdit();
+            if(textComposing){
+                textBlurred = true;
+                finishPromptNodeComposition(composition);
+            }else finishTextEdit();
         });
         textEl.addEventListener('compositionstart', () => {
             textComposing = true;
             textBlurred = false;
-            promptNodeFlowView.compositionActive = true;
+            composition = {editor:textEl, nodeId:node.id, nodeType:node.type, createdAt:textCreatedAt, liveNode:liveTextNode,
+                text:liveTextNode()?.text, obsolete:composition?.obsolete === true};
+            promptNodeFlowView.compositionActive = composition;
             clearTimeout(textTimer);
         });
         textEl.addEventListener('compositionend', event => {
             textComposing = false;
-            promptNodeFlowView.compositionActive = false;
             textEl.oninput(event);
             if(textBlurred) finishTextEdit();
             else if(textBefore !== null) waitForTextPause();
+            finishPromptNodeComposition(composition);
         });
         textEl.addEventListener('keydown', event => {
             if(event.key === 'Escape' && promptNodeFlowView.mode === 'flow' && promptNodeFlowView.nodeId === node.id){
@@ -12495,7 +12540,8 @@ function bindPromptNodeControls(el, node){
         });
         textEl.oninput = e => {
             const live = liveTextNode();
-            if(!live || textComposing || e.isComposing || e.target.value === live.text) return;
+            if(!live || textComposing || e.isComposing || composition?.obsolete
+                || textEl.isConnected === false || e.target.value === live.text) return;
             if(textBefore === null) textBefore = textSnapshot(live);
             const action = beginSmartNodeHumanEdit([live], ['text'], true);
             live.text = e.target.value;
@@ -15335,7 +15381,7 @@ function enterPromptNodeFlow(nodeId, trigger=null){
     requestAnimationFrame(() => { textarea.scrollTop = promptNodeFlowView.scrollTop; });
     return true;
 }
-function exitPromptNodeFlow(){
+function exitPromptNodeFlow({restoreFocus=true}={}){
     if(promptNodeFlowView.mode !== 'flow') return false;
     const element = promptNodeFlowView.element;
     const textarea = promptNodeFlowView.textarea;
@@ -15349,7 +15395,7 @@ function exitPromptNodeFlow(){
     document.body.classList.remove('prompt-node-flow-active');
     syncPromptNodeFlowControl(element, false);
     requestAnimationFrame(() => {
-        if(textarea?.isConnected){
+        if(restoreFocus && textarea?.isConnected){
             textarea.focus({preventScroll:true});
             restorePromptNodeFlowSelection(textarea, selection);
             textarea.scrollTop = Math.min(scrollTop, Math.max(0, textarea.scrollHeight - textarea.clientHeight));

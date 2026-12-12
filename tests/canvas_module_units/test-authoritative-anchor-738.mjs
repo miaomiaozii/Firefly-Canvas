@@ -569,6 +569,131 @@ test('#738 an authoritative redraw keeps the focused text only for the surviving
     assert.equal(redraw({before:makeControl({editor:true}), after:makeControl({editor:true, text:'remote edit'})}).active, doc.body);
 });
 
+async function mountComposingPrompt(){
+    const f = fixture('autosave');
+    await f.load();
+    f.releaseReads();
+    const {ctx, harness} = f;
+    const doc = ctx.document, world = harness.element('world');
+    ctx.scheduleConnectionLayerRefresh = () => {};
+    const prompt = {id:'P', type:'smart-prompt', text:'开头', x:100, y:100, created_at:now};
+    let editor, renders = 0;
+    function show(node){
+        const shell = harness.makeElement('div');
+        shell.dataset = {id:'P', nodeCreatedAt:String(now)};
+        const field = harness.makeElement('textarea');
+        field.classList.add('prompt-node-text');
+        Object.assign(field, {value:node.text, isConnected:true, selectionStart:2, selectionEnd:2,
+            selectionDirection:'none', closest:selector => selector === '.image-node' ? shell : null,
+            focus:() => { doc.activeElement = field; }, setSelectionRange:(start, end, direction) => {
+                Object.assign(field, {selectionStart:start, selectionEnd:end, selectionDirection:direction});
+            }});
+        shell.querySelector = selector => field.matches(selector) ? field : null;
+        shell.appendChild(field);
+        world.appendChild(shell);
+        editor = field;
+        ctx.bindPromptNodeControls(shell, node);
+    }
+    world.querySelector = () => editor?.closest('.image-node') || null;
+    function detach(){
+        if(!editor) return;
+        editor.isConnected = false;
+        world.removeChild(editor.closest('.image-node'));
+        if(doc.activeElement === editor) doc.activeElement = doc.body;
+        editor = null;
+    }
+    ctx.render = () => {
+        renders++;
+        detach();
+        if(f.live('P')) show(f.live('P'));
+    };
+    function publish(change){
+        const full = f.authority().server;
+        full.revision++;
+        change?.(full);
+        assert.equal(ctx.applyMergedServerCanvas(full), true);
+    }
+    publish(full => full.nodes.push(prompt));
+    editor.focus();
+    renders = 0;
+    const field = editor;
+    function compose(type, value=field.value){
+        field.value = value;
+        const event = {type, target:field, isComposing:type !== 'compositionend'};
+        if(type === 'input') field.oninput(event);
+        else field.dispatchEvent(event);
+    }
+    return {f, ctx, doc, field, publish, compose, detach, flush:() => harness.flushRafs(),
+        renderCount:() => renders, editor:() => editor};
+}
+
+test('#760 authority reads coalesce while composing and render once after the committed text', async () => {
+    const p = await mountComposingPrompt();
+    p.compose('compositionstart');
+    p.compose('input', '开头ni');
+    p.publish();
+    p.publish();
+    assert.equal(p.renderCount(), 0, 'authority must not replace a native composing editor');
+    assert.equal(p.doc.activeElement, p.field);
+    assert.equal(p.f.live('P').text, '开头', 'preedit is not a user write');
+    p.field.setSelectionRange(2, 4, 'backward');
+    p.compose('compositionend', '开头你好');
+    p.field.oninput({target:p.field, isComposing:false});
+    p.flush();
+    assert.equal(p.renderCount(), 1, 'the latest authority needs exactly one redraw');
+    assert.notEqual(p.editor(), p.field);
+    assert.equal(p.doc.activeElement, p.editor());
+    assert.equal(p.editor().value, '开头你好');
+    assert.deepEqual([p.editor().selectionStart, p.editor().selectionEnd, p.editor().selectionDirection], [2, 4, 'backward']);
+    assert.equal(p.f.live('P').text, '开头你好');
+});
+
+test('#760 normal reads render immediately and abandoned editors cannot hold later renders', async () => {
+    const plain = await mountComposingPrompt();
+    plain.publish();
+    assert.equal(plain.renderCount(), 1);
+
+    const blurred = await mountComposingPrompt();
+    blurred.compose('compositionstart');
+    blurred.publish();
+    assert.equal(blurred.renderCount(), 0, 'defer only while the editor is active');
+    blurred.doc.activeElement = blurred.doc.body;
+    blurred.field.dispatchEvent({type:'blur', target:blurred.field});
+    blurred.flush();
+    assert.equal(blurred.renderCount(), 1);
+    assert.equal(blurred.doc.activeElement, blurred.doc.body);
+    blurred.publish();
+    assert.equal(blurred.renderCount(), 2);
+
+    const removed = await mountComposingPrompt();
+    removed.compose('compositionstart');
+    removed.publish();
+    removed.detach();
+    removed.publish();
+    removed.flush();
+    assert.equal(removed.renderCount(), 1);
+});
+
+test('#760 a server text change or deletion wins over a stale composition', async () => {
+    for(const deleted of [false, true]){
+        const p = await mountComposingPrompt();
+        p.compose('compositionstart');
+        p.compose('input', '开头ni');
+        p.publish(full => {
+            if(deleted) full.nodes = full.nodes.filter(node => node.id !== 'P');
+            else nodeIn(full, 'P').text = '另一个标签页改过';
+        });
+        assert.equal(p.editor(), p.field, 'keep the native editor alive until compositionend');
+        p.compose('compositionend', '开头你好');
+        p.field.oninput({target:p.field, isComposing:false});
+        p.flush();
+        assert.equal(p.renderCount(), 1);
+        assert.equal(p.f.live('P')?.text, deleted ? undefined : '另一个标签页改过');
+        assert.equal(p.editor()?.value, deleted ? undefined : '另一个标签页改过');
+        assert.equal(p.doc.activeElement, p.doc.body);
+    }
+});
+
 test('#738 a stale GET started before the ACK cannot trigger recovery', async () => {
     const f = fixture('autosave');
     await f.load();

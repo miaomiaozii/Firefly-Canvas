@@ -6,6 +6,7 @@
         projectId: query.get('conversationProject') || '',
         selectedText: query.get('selectedText') || ''
     };
+    const projectUrl = `/api/project-library/${encodeURIComponent(expected.projectId)}`;
     const reloadKey = 'issue13-conversation-browser-reload-v1';
     let reloadState = null;
     let reloadRequested = false;
@@ -67,7 +68,7 @@
         const deadline = performance.now() + timeout;
         while(performance.now() < deadline){
             try {
-                const response = await fetch(`/api/project-library/${encodeURIComponent(expected.projectId)}`);
+                const response = await fetch(projectUrl);
                 if(response.ok){
                     const data = await response.json();
                     const node = (data.canvas?.nodes || []).find(item => item.id === nodeId);
@@ -77,6 +78,52 @@
             await sleep(80);
         }
         return {data:null, node:null};
+    }
+    async function waitForDiskRevision(revision){
+        if(!Number.isInteger(revision)) return null;
+        const deadline = performance.now() + 1500;
+        while(performance.now() < deadline){
+            try {
+                const response = await fetch(`${projectUrl}/save-status`, {cache:'no-store'});
+                if(response.ok){
+                    const {saved_revision} = await response.json();
+                    if(saved_revision >= revision) return saved_revision;
+                }
+            } catch(_) {}
+            await sleep(80);
+        }
+        return null;
+    }
+    function persistentPromptTextarea(){
+        return document.querySelector('.prompt-smart-node[data-id="prompt-existing"] textarea.prompt-node-text');
+    }
+    async function editPersistentPromptAfterAuthorityRefresh(){
+        const original = persistentPromptTextarea();
+        if(!original) throw new Error('seeded prompt textarea is missing');
+        const [start, end, direction] = [2, 5, 'backward'];
+        original.focus();
+        original.setSelectionRange(start, end, direction);
+        const before = original.value;
+        const refreshed = await window.waitForCanvasRefresh(expected.projectId);
+        const replacement = persistentPromptTextarea();
+        const detached = !original.isConnected;
+        assertion('authoritative canvas GET replaces the persistent prompt textarea without changing its value',
+            refreshed === true && detached && replacement?.isConnected && replacement.value === before,
+            {refreshed, detached, value:replacement?.value});
+        const focused = document.activeElement === replacement;
+        const range = [replacement?.selectionStart, replacement?.selectionEnd, replacement?.selectionDirection];
+        assertion('replacement textarea retains focus and the exact backward selection',
+            focused && range[0] === start && range[1] === end && range[2] === direction, {focused, range});
+
+        // Native editing must target the restored focus; neither refocusing nor dispatching input can prove that.
+        let trusted = false;
+        replacement?.addEventListener('input', event => { trusted = event.isTrusted; }, {once:true});
+        const insert = '·QA·';
+        const edited = before.slice(0, start) + insert + before.slice(end);
+        const inserted = document.execCommand('insertText', false, insert);
+        assertion('native input replaces the retained textarea selection without refocusing',
+            inserted && trusted && replacement?.value === edited, {inserted, trusted, value:replacement?.value});
+        return edited;
     }
     function nextFrame(){
         return new Promise(resolve => requestAnimationFrame(() => resolve()));
@@ -323,6 +370,8 @@
         assertion('extracted prompt does not include the rest of either turn', !promptText.includes('请先分析') && !promptText.includes('参考素材已收到') && !promptText.includes('原文'), promptText);
         assertion('selection was read from the rendered message rather than a global session list', selected === expected.selectedText && !document.querySelector('.conversation-global-list'), {selected, globalList:Boolean(document.querySelector('.conversation-global-list'))});
 
+        // Reuse the collapse autosave window so the native edit needs no separate save cycle.
+        const editedPromptText = await editPersistentPromptAfterAuthorityRefresh();
         const collapseButton = document.querySelector('.conversation-smart-node [data-conversation-collapse]');
         assertion('conversation exposes an accessible independent collapse button', Boolean(collapseButton) && collapseButton.getAttribute('aria-expanded') === 'true', collapseButton?.outerHTML || '');
         collapseButton?.click();
@@ -332,13 +381,20 @@
         const savedConversation = await waitForSavedCanvasNode('conversation-1', 5000, node => node.conversation_collapsed === true);
         assertion('conversation collapsed state persists in canvas', savedConversation.node?.conversation_collapsed === true, savedConversation.node || null);
         assertion('conversation transient sending guard is not persisted', !Object.prototype.hasOwnProperty.call(savedConversation.node || {}, 'conversationSending'), savedConversation.node || null);
+        const savedCanvas = savedConversation.data?.canvas;
+        const savedPromptText = savedCanvas?.nodes.find(node => node.id === 'prompt-existing')?.text;
+        const diskRevision = await waitForDiskRevision(savedCanvas?.revision);
+        assertion('native textarea edit persists in a disk-confirmed canvas revision',
+            savedPromptText === editedPromptText && diskRevision !== null,
+            {text:savedPromptText, revision:savedCanvas?.revision, diskRevision});
 
         try {
             sessionStorage.setItem(reloadKey, JSON.stringify({
                 phase:'after-reload',
                 assertions:result.assertions,
                 errors:result.errors,
-                promptId:extractedNode.dataset.id
+                promptId:extractedNode.dataset.id,
+                editedPromptText
             }));
             reloadRequested = true;
             location.reload();
@@ -349,6 +405,9 @@
     async function runAfterReload(){
         const loaded = await waitFor(() => document.querySelector('#smartTitle')?.textContent.includes('Issue 13 对话画布'), 15000);
         assertion('reopened project retains its product title after reload', loaded, document.querySelector('#smartTitle')?.textContent || '');
+        const reopenedPromptText = persistentPromptTextarea()?.value;
+        assertion('reopened persistent textarea contains the native edit',
+            reopenedPromptText !== undefined && reopenedPromptText === reloadState?.editedPromptText, reopenedPromptText);
         const conversation = document.querySelector('.conversation-smart-node');
         assertion('reopened DOM contains the same independent conversation node', conversation?.dataset.id === 'conversation-1', conversation?.dataset.id);
         const reopenedCollapse = conversation?.querySelector('[data-conversation-collapse]');
