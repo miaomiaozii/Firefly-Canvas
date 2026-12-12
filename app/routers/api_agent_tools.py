@@ -4115,6 +4115,24 @@ async def erase_node_image_core(project_id: str, node_id, rect, prompt) -> dict:
     return result
 
 
+def _local_edit_model_error(exc, kind, prompt, adapter):
+    """#273 review：服务商的拒绝原因要进错误和日志，否则用户和排查都只看到「调用失败」。"""
+    from app.core import BAILIAN_PROVIDER_ID, _bailian_local_edit_adapter, logger
+    from app.services.generation_failures import redact_failure_detail, sensitive_provider_values
+    from app.services.providers import get_api_provider_exact
+
+    sensitive = [prompt]
+    if adapter is _bailian_local_edit_adapter:
+        sensitive.extend(sensitive_provider_values(get_api_provider_exact(BAILIAN_PROVIDER_ID)))
+    quote = redact_failure_detail(exc, sensitive=sensitive).replace('「', '“').replace('」', '”')
+    logger.warning('local edit %s model call failed: %s: %s', kind, type(exc).__name__, quote)
+    message = '局部编辑模型调用失败。'
+    # 路由错误是本地选模型的结论，不是服务商原话。
+    if quote and not isinstance(exc, ModelRoutingError):
+        message += f'服务商原话：「{quote}」。'
+    return message
+
+
 async def _paid_node_image_edit(project_id, node, picked, source, prepared, prompt, composite, *,
                                 selection=None, outpaint_size=None):
     import inspect
@@ -4168,7 +4186,7 @@ async def _paid_node_image_edit(project_id, node, picked, source, prepared, prom
                 if inspect.isawaitable(adapter_result):
                     adapter_result = await adapter_result
         except (OSError, RuntimeError, ModelRoutingError) as exc:
-            raise agent_error(502, "UPSTREAM_MODEL_ERROR", "局部编辑模型调用失败。",
+            raise agent_error(502, "UPSTREAM_MODEL_ERROR", _local_edit_model_error(exc, kind, prompt, adapter),
                               "请先核对服务商用量、模型和凭据（如 bailian），避免重复扣费。", retryable=False) from exc
         result_image = await asyncio.to_thread(lambda: composite(as_rgba(adapter_result)))
         filename = f"edit-{kind}-{int(time.time() * 1000)}.png"

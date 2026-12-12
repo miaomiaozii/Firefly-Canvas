@@ -430,6 +430,28 @@ class EditEraseGateTests(McpTestBase):
         self.assertIn("bailian", str(outcome))  # 下一步建议：检查凭据/网络
         self.assertEqual(self._node()["images"][0]["asset_id"], original)
 
+    def test_adapter_failure_quotes_the_redacted_provider_text_and_logs_it(self):
+        # #273 review：原来只回「局部编辑模型调用失败」，服务商的拒绝原因既没进错误也没进日志。
+        key = "sk-" + "7f3a9c" * 6
+        raw = (f'qwen-image-edit 调用失败（HTTP 400）：{{"code":"InvalidParameter",'
+               f'"message":"「输入」不合规 erase the secret cup","auth":"Bearer {key}"}}')
+        with self.assertLogs("app.core", level="WARNING") as logs:
+            outcome, _confirms, _adapter_requests, original = self._run_gated_erase(
+                True, {"node_id": "img-1",
+                       "rect": {"x": 4, "y": 4, "width": 8, "height": 8}, "prompt": "erase the secret cup"},
+                adapter_error=RuntimeError(raw))
+        self.assertIsInstance(outcome, (api_mcp.McpToolError, ValueError, HTTPException))
+        message = str(outcome)
+        self.assertIn("局部编辑模型调用失败。服务商原话：「qwen-image-edit 调用失败（HTTP 400）", message)
+        self.assertIn('"code":"InvalidParameter"', message)
+        self.assertIn("“输入”不合规", message)  # 原文直角引号换掉，引文边界不被截断
+        line, = [entry for entry in logs.output if "InvalidParameter" in entry]
+        self.assertIn("RuntimeError", line)
+        for text in (message, line):
+            self.assertNotIn(key, text)
+            self.assertNotIn("erase the secret cup", text)
+        self.assertEqual(self._node()["images"][0]["asset_id"], original)
+
 
 if __name__ == "__main__":
     unittest.main()

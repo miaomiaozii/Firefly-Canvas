@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import logging
 import re
 import uuid
 from contextlib import asynccontextmanager
@@ -195,6 +196,43 @@ def _nb3_submit_rejection(response, sensitive):
     reason = _nb3_reason(items, sensitive) or '服务商拒绝了提交。'
     return SoonRunwareSubmitRejected(f'{title}（HTTP {status}）：{reason}', status=status,
                                      balance_rejection=balance, sensitive=sensitive)
+
+
+_LOG_CODE = re.compile(r'[A-Za-z][A-Za-z_.]{0,63}')
+
+
+def _nb3_log_submit(task_uuid, outcome, sensitive):
+    """#681：POST 只发一次，事后分清「上游没建任务」和「建了查不到」只能靠这一行。
+
+    只记 taskUUID 前 8 位、状态码或异常类型、错误码；回包和提示词可能回显参考图、签名地址或密钥。
+    """
+    codes = []
+    if isinstance(outcome, httpx.Response):
+        status = outcome.status_code
+        kind = f'{status // 100}xx'
+        for item in _nb3_error_items(_nb3_json(outcome))[:4]:
+            code = next((item[key].strip() for key in ('code', 'type')
+                         if isinstance(item.get(key), str) and item[key].strip()), '')
+            # 通用脱敏会抹掉 20 位以上的串，invalidPositivePromptLength 这类错误码也在其中；
+            # 纯字母的错误码不像凭据，原样保留，其余照常脱敏。
+            if code and not (_LOG_CODE.fullmatch(code)
+                             and not any(isinstance(s, str) and s and s in code for s in sensitive)):
+                code = redact_failure_detail(code, sensitive=sensitive)[:64]
+            if code:
+                codes.append(code)
+    else:
+        status = type(outcome).__name__
+        if isinstance(outcome, ImageSubmitNotSent):
+            kind, status = 'not_sent', type(outcome.__context__ or outcome).__name__
+        elif isinstance(outcome, asyncio.CancelledError):
+            kind = 'cancelled'
+        elif isinstance(outcome, httpx.TimeoutException):
+            kind = 'timeout'
+        else:
+            kind = 'transport'
+    level = logging.INFO if kind == '2xx' and not codes else logging.WARNING
+    generation.logger.log(level, 'Runware NB3 submit task=%s %s status=%s codes=%s',
+                          task_uuid[:8], kind, status, ','.join(codes) or '-')
 
 
 def _nb3_classify(body, task_uuid, *, sensitive=(), submitted=False):
@@ -432,17 +470,22 @@ async def runware_nb3_generate(prompt, size, model, references, provider, parame
         try:
             with openai_image_submit_boundary(prompt, provider):
                 response = await client.send(request, follow_redirects=False)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            _nb3_log_submit(task_uuid, exc, sensitive)
             # 回执不等于提交，但取消正在发送的请求无法证明未扣费。
             if submit_observer is not None:
                 submit_observer(task_uuid, True)
             raise
-        except ImageSubmitNotSent:
+        except ImageSubmitNotSent as exc:
+            _nb3_log_submit(task_uuid, exc, sensitive)
             await retract()
             raise
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            _nb3_log_submit(task_uuid, exc, sensitive)
             # 超时或断连：上游可能已经受理。
             response = None
+        else:
+            _nb3_log_submit(task_uuid, response, sensitive)
         rejection = _nb3_submit_rejection(response, sensitive) if response is not None else None
         if rejection:
             await retract()

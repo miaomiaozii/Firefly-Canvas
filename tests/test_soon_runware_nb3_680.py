@@ -254,6 +254,53 @@ def test_684_submit_transport_failure_polls_without_replay(monkeypatch, error):
     assert attempts == queries == journal == [result['request_id']]
 
 
+@pytest.mark.parametrize(('reply', 'fields'), [
+    pytest.param(_ACK, '2xx status=200 codes=-', id='accepted'),
+    pytest.param(_http(200, lambda t: {'errors': _errors(t)}), '2xx status=200 codes=contentModeration',
+                 id='errors-in-2xx'),
+    pytest.param(_http(400, lambda t: {'errors': [{'code': 'invalidPositivePromptLength', 'taskUUID': t,
+                                                   'message': f'{_PROMPT} Bearer {_KEY}'}]}),
+                 '4xx status=400 codes=invalidPositivePromptLength', id='rejected-4xx'),
+    pytest.param(_http(503, {'error': {'code': f'upstream_{_KEY}', 'message': _PROMPT}}),
+                 '5xx status=503 codes=upstream_[redacted]', id='ambiguous-5xx'),
+    pytest.param(_raise(httpx.ReadTimeout), 'timeout status=ReadTimeout codes=-', id='timeout'),
+    pytest.param(_raise(httpx.RemoteProtocolError), 'transport status=RemoteProtocolError codes=-',
+                 id='disconnected'),
+])
+def test_681_submit_response_is_logged_without_body_or_prompt(monkeypatch, caplog, reply, fields):
+    # #681 冒烟 A：没有提交响应的记录，事后分不清「上游没建任务」和「建了但查不到」。
+    sent = []
+
+    def answer(request):
+        sent.append(json.loads(request.content)[0]['taskUUID'])
+        return reply(sent[0])
+
+    async def checkpoint(*_args, **_kwargs):
+        async def retract():
+            pass
+        return retract
+
+    async def poll(_client, task_uuid, _headers, **_kwargs):
+        return {'images': [{'url': _RESULT_URL}], 'request_id': task_uuid}
+
+    monkeypatch.setattr(main, 'provider_env_key_value', lambda _: _KEY)
+    monkeypatch.setattr(soon_runware, '_nb3_client', lambda *_: httpx.AsyncClient(
+        transport=httpx.MockTransport(answer), trust_env=False))
+    monkeypatch.setattr(soon_runware, 'runware_nb3_poll', poll)
+    token = generation.IMAGE_POLL_RECEIPT.set(checkpoint)
+    caplog.set_level('INFO', logger=generation.logger.name)
+    try:
+        asyncio.run(soon_runware.runware_nb3_generate(_PROMPT, '1024x1024', _NB3, [], _official(), {}, None))
+    except HTTPException:
+        pass
+    finally:
+        generation.IMAGE_POLL_RECEIPT.reset(token)
+
+    line, = [record.getMessage() for record in caplog.records if 'Runware NB3 submit' in record.getMessage()]
+    assert line.endswith(f'task={sent[0][:8]} {fields}'), line
+    assert sent[0] not in line and _PROMPT not in line and _KEY not in line and 'blocked' not in line
+
+
 def test_680_unresolved_submit_stays_recoverable_and_manual_recovery_never_reposts(nb3_680):
     h = nb3_680
     h.post_reply = _raise(httpx.ReadTimeout)
