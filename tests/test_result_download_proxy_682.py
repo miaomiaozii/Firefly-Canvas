@@ -40,7 +40,7 @@ class _Trickle(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             for offset in range(0, len(_PAYLOAD), 512):
-                if self.server.stop.is_set():
+                if self.server.halted.is_set():
                     return
                 self.wfile.write(_PAYLOAD[offset:offset + 512])
                 self.wfile.flush()
@@ -69,7 +69,7 @@ class _ProxyStub(BaseHTTPRequestHandler):
 
 def _serve(handler):
     server = QuietThreadingHTTPServer(('127.0.0.1', 0), handler)
-    server.hits, server.stop = [], threading.Event()
+    server.hits, server.halted = [], threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -96,9 +96,8 @@ def r682_proxy_wire(monkeypatch):
         yield wire
     finally:
         for server in (origin, proxy):
-            server.stop.set()
-            server.shutdown()
-            server.server_close()
+            server.halted.set()
+            server.stop()
 
 
 def _use_proxy(monkeypatch, wire):
