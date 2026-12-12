@@ -6669,6 +6669,8 @@ function assetCategoryForMention(){
 }
 function assetMediaKind(item){
     if(!item) return 'image';
+    // #681：项目按内容判型，下载附件不能再由后缀或图片兜底重新分类。
+    if(isFileMediaItem(item)) return 'file';
     if(item.kind === 'video' || item.type === 'video') return 'video';
     if(item.kind === 'audio' || item.type === 'audio') return 'audio';
     const url = String(item.url || item.thumbnail || '').toLowerCase().split('?')[0];
@@ -6693,6 +6695,7 @@ function assetThumbHtml(item){
     const url = escapeAttr(item.url || '');
     const thumb = item.thumbnail || item.thumb || item.preview || item.url || '';
     const kind = assetMediaKind(item);
+    if(kind === 'file') return `<div class="asset-thumb-wrap media-thumb file-thumb asset-thumb">${ico('file')}<span>${escapeHtml(item.name || 'File')}</span></div>`;
     if(kind === 'video'){
         return `<div class="asset-thumb-wrap">${smartVideoPreviewHtml(item, 256, 'class="asset-thumb" loading="lazy" decoding="async" alt=""')}<span class="asset-video-badge"><svg class="ico" aria-hidden="true"><use href="#i-film"/></svg>VIDEO</span></div>`;
     }
@@ -6807,7 +6810,7 @@ function positionAssetHoverPreview(event){
     assetHoverPreview.style.top = `${top}px`;
 }
 function showAssetHoverPreview(event, item){
-    if(!assetHoverPreview || !item?.url) return;
+    if(!assetHoverPreview || !item?.url || isFileMediaItem(item)) return;
     let media = assetHoverPreview.querySelector('img,video');
     const name = assetHoverPreview.querySelector('.asset-hover-name');
     const kind = assetMediaKind(item);
@@ -17829,7 +17832,7 @@ function assetMentionCandidateImages(categoryId=''){
     const items = (cat.items || []).map(item => ({...item, categoryName:cat.name || '', categoryId:cat.id}));
     const seen = new Set();
     return items.filter(item => {
-        if(!item?.url || seen.has(item.url)) return false;
+        if(!item?.url || isFileMediaItem(item) || seen.has(item.url)) return false;
         seen.add(item.url);
         return true;
     }).map((item, index) => ({

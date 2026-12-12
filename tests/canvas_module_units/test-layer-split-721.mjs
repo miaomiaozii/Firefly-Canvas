@@ -483,6 +483,30 @@ test('#681 archived PNG and history retain the download-only attachment after re
     assert.deepEqual({...preview.svg_attachment},svg);
     assert.equal(preview.url, '/api/project-library/unit-392/media/preview');
     assert.doesNotMatch(ctx.nodeBodyHtml(node(), {}), new RegExp(svg.asset_id));
+    ctx.PROJECT_ASSET_LIBRARY_ID = ctx.activeAssetLibraryId = '__project_media__';
+    const files = [svg, {asset_id:'manual',name:'manual.pdf'}];
+    ctx.canvasState.projectMediaLibrary.items = [
+        {...image, original_url:preview.url, preview_url:preview.url + '/preview'},
+        ...files.map(item => ({...item, kind:'file', original_url:ctx.projectMediaUrl(item.asset_id)}))
+    ];
+    const {categories} = ctx.projectMediaSourceLibrary();
+    const items = id => categories.find(cat => cat.id === id).items;
+    const all = items('project-all');
+    assert.deepEqual(Array.from(all, item => item.id), ['preview',svg.asset_id,'manual']);
+    requests.length = 0;
+    const grid = new Element();
+    grid.innerHTML = all.map(ctx.assetThumbHtml).join('');
+    const imageGets = grid.querySelectorAll('img').map(img => img.getAttribute('src'));
+    assert.deepEqual(imageGets, [preview.url + '/preview?w=256']);
+    assert.equal(grid.querySelectorAll('.file-thumb').length, 2);
+    assert.deepEqual(Array.from(items('project-images'), item => item.id), ['preview']);
+    assert.deepEqual(Array.from(ctx.assetMentionCandidateImages('project-all'), item => item.asset_id), ['preview']);
+    const hover = new Element();
+    hover.innerHTML = '<img><span class="asset-hover-name"></span>';
+    ctx.assetHoverPreview = hover;
+    for(const file of all.filter(item => item.kind === 'file')) ctx.showAssetHoverPreview({}, file);
+    assert.equal(hover.querySelector('img').src, undefined);
+    assert.deepEqual(requests, []);
     const file = {asset_id:'edited',name:'crop.png',url:'/api/project-library/unit-392/media/edited'};
     assert.equal(ctx.imageToolReplacement(ctx.imageToolScope(),node().images[0],file).svg_attachment,undefined);
     assert.ok(ctx.replaceEditedImage(ctx.imageEditTarget(node(),0),file));
