@@ -589,6 +589,28 @@ class DirectFileIsolationTests(unittest.TestCase):
         self.assertEqual(sorted(nodeid for ids in listed.values() for nodeid in ids), nodeids)
         self.assertIn(["tests/test_b.py::t1", "tests/test_b.py::t2"], list(listed.values()))
 
+    def test_selected_workers_keep_basetemp_outside_users_and_git_trees(self):
+        plan = {layer: {"checks": [], "tests": ["tests/test_a.py::t"]} for layer in ("L0", "L1")}
+        job = mock.MagicMock()
+        spawn = job.return_value.__enter__.return_value.spawn
+        spawn.return_value.poll.return_value = 0
+        worker = {"rc": 0, "failed": [], "counts": {"passed": 1}}
+        for layer in plan:
+            for suffix in ("UsErS/temp", "repo/results", "results"):
+                out = self.dir / suffix / layer
+                with self.subTest(layer=layer, out=out), mock.patch.object(RS.fpp, "ProcessJob", job), \
+                        mock.patch.object(RS.fpp.gate, "BrowserDenyProxy"), \
+                        mock.patch.object(RS.fpp, "worker_result", return_value=worker):
+                    RS.execute_layer(layer, plan, self.graph, self.dir / "repo", out, 1, self.dir / "cache",
+                                     instrument=layer == "L1")
+                    command = spawn.call_args.args[0]
+                    [base] = [Path(arg.split("=", 1)[1]) for arg in command if arg.startswith("--basetemp=")]
+                    self.assertNotIn("users", [part.lower() for part in base.parts])
+                    self.assertFalse(base.is_relative_to((self.dir / "repo").resolve()))
+                    if suffix == "results" and "users" not in [part.lower() for part in out.parts]:
+                        self.assertTrue(base.is_relative_to(out.resolve()))
+                    self.assertFalse(base.parent.exists())
+
     def test_only_l1_isolates(self):
         result = {"L0": {"checks": [], "tests": ["tests/test_a.py::t"], "commands": []},
                   "L1": {"tests": ["tests/test_a.py::t"], "commands": [], "isolate": ["tests/test_a.py"]}}

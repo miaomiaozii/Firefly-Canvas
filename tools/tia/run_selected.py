@@ -249,6 +249,18 @@ def _under(nodeid: str, prefixes: list[str]) -> bool:
     return any(nodeid == prefix or nodeid.startswith((prefix + "::", prefix + "[")) for prefix in prefixes)
 
 
+def _worker_parent(tree: Path, out: Path) -> Path:
+    # #769：fullpytest 从 scratch 派生 --basetemp 和 TEMP。轨迹评测拒绝 Users 和仓库内的路径，
+    # 但日志、选单、并图记录必须留在调用方指定的 --out。
+    tree = tree.resolve()
+    for parent in (out.resolve(), Path(tempfile.gettempdir()).resolve(), tree.parent, st.ROOT.parent):
+        if any(part.lower() == "users" for part in parent.parts) or parent.is_relative_to(tree):
+            continue
+        if not any((path / ".git").exists() for path in (parent, *parent.parents)):
+            return parent
+    raise ValueError("请用 --out 指定仓库外且不含 Users 的目录")
+
+
 def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, float], workers: int,
                bytecode: Path, limit: float, instrument_run: bool = False, isolate=frozenset(), exclude=()) -> dict:
     if not nodeids:
@@ -285,7 +297,8 @@ def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, flo
     solo: list[str] = []
     fpp.gate.isolated_environment = with_selector
     try:
-        with tempfile.TemporaryDirectory(prefix="work-", dir=out, ignore_cleanup_errors=True) as temporary:
+        parent = _worker_parent(tree, out)
+        with tempfile.TemporaryDirectory(prefix="work-", dir=parent, ignore_cleanup_errors=True) as temporary:
             scratch = Path(temporary).resolve()
             with fpp.gate.BrowserDenyProxy(scratch / "proxy-events.jsonl") as proxy:
                 if all(len(names) == 1 for names in slot_names):
@@ -539,7 +552,11 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
         return EXIT_FULL
     if args.layer == "L1" and result["L1"] is not None and result["L1"].get("sharded_full"):
         summary["sharded_full"] = result["L1"]["sharded_full"]
-        out = (args.out or Path(tempfile.mkdtemp(prefix="tia-run-"))).resolve()
+        if args.out:
+            out = args.out.resolve()
+        else:
+            parent = _worker_parent(tree, Path(tempfile.gettempdir()))
+            out = Path(tempfile.mkdtemp(prefix="tia-run-", dir=parent))
         summary["run"] = run_sharded_full(tree, out)
         rc = summary["run"]["rc"]
         if rc == EXIT_LOW_DISK:
