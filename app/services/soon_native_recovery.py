@@ -6,6 +6,7 @@ soon 前面的 Cloudflare 约 125 s 收不到响应头就回 524，但上游照�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -27,7 +28,7 @@ from .image_transport import shared_tls_context
 from .project_history_settlement import image_candidate_timeout
 
 logger = logging.getLogger(__name__)
-# (项目生图任务号, 格序号)。断开和取回的日志要能和 apl 的逐格日志、服务商用量对上；其他入口没有这两个号。
+# 前两项用于逐格日志和用量核对；项目 ID 只参与来源前缀摘要，不上送明文。
 LOG_SCOPE = ContextVar('soon_native_log_scope', default=None)
 
 ORIGIN = 'https://api.soonstudio.ai'
@@ -168,9 +169,17 @@ def record_archived_task_ids(item, ids, project_task, candidate):
                     project_task, candidate, item['asset_id'], ids['client_task_id'], ids.get('upstream_task_id', '-'))
 
 
+def billing_prefix(project_id):
+    # 只供核账时区分来源，不是回执。共用密钥时不能把机器名和项目 ID 明文交给服务商。
+    host = os.environ.get('COMPUTERNAME') or (os.uname().nodename if hasattr(os, 'uname') else '')
+    return 'ff-' + hashlib.sha256(f'{host}\0{project_id}'.encode()).hexdigest()[:10]
+
+
 def new_client_task_id():
-    # 任务号会出现在服务商用量里，只用随机串，不带项目、节点或用户信息；V2 实测 soon 接受这个 35 字符的形状。
-    # 失败文案脱敏会把 ≥20 字符的连续串当密钥抹掉，这个形状在 generation_failures._CLIENT_TASK_ID 里放行。
+    # 保持 soon 已验证且 generation_failures._CLIENT_TASK_ID 放行的 ff- + 32 hex 形状。
+    scope = LOG_SCOPE.get()
+    if scope and len(scope) > 2:
+        return billing_prefix(scope[2]) + secrets.token_hex(11)
     return 'ff-' + secrets.token_hex(16)
 
 

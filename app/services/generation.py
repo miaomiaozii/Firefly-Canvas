@@ -3732,7 +3732,7 @@ async def _parallel_range_download(client: httpx.AsyncClient, request_url: str, 
             raise ProjectStoreError('在线模型返回的图片下载不完整')
 
 
-async def archive_project_generated_image(project_id: str, image_data: Dict[str, Any], index: int) -> Dict[str, Any]:
+async def archive_project_generated_image(project_id: str, image_data: Dict[str, Any], index: int, *, bound_store=None) -> Dict[str, Any]:
     kind = str(image_data.get('type') or 'url')
     mime_type = str(image_data.get('mime_type') or 'image/png')
     filename = generated_image_filename(index, mime_type)
@@ -3756,7 +3756,7 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
         record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media', project_id, content, filename, mime_type, {**source_info, 'name': filename})
     else:
         value = str(image_data.get('value') or '').strip()
-        local_path = _svc._main('output_file_from_url')(value)
+        local_path = None if bound_store is not None else _svc._main('output_file_from_url')(value)
         if local_path:
             width, height, mime_type = await asyncio.to_thread(validate_generated_image, local_path)
             has_alpha = await asyncio.to_thread(generated_image_has_alpha, local_path)
@@ -3786,12 +3786,17 @@ async def archive_project_generated_image(project_id: str, image_data: Dict[str,
                 width, height, mime_type = await run_blocking_to_completion(validate_generated_image, temporary_path)
                 has_alpha = await run_blocking_to_completion(generated_image_has_alpha, temporary_path)
                 filename = generated_image_filename(index, mime_type)
-                record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, temporary_path, filename, mime_type, {**source_info, 'name': filename, 'locator': value})
+                if bound_store is not None:
+                    # A library switch during a signed download must not redirect the import or persist its URL.
+                    record = await run_blocking_to_completion(bound_store.import_media_file, project_id, temporary_path,
+                                                              filename, mime_type, {**source_info, 'name': filename})
+                else:
+                    record = await asyncio.to_thread(_svc._main('project_store_call'), 'import_media_file', project_id, temporary_path, filename, mime_type, {**source_info, 'name': filename, 'locator': value})
             finally:
                 temporary_path.unlink(missing_ok=True)
         else:
             raise ProjectStoreError('在线模型没有返回可归档的图片')
-    store = _svc._main('FIREFLY_PROJECT_STORE')
+    store = bound_store or _svc._main('FIREFLY_PROJECT_STORE')
     await asyncio.to_thread(store.prewarm_project_cover, project_id, record['asset_id'])
     output = {'asset_id': record['asset_id'], 'kind': 'image', 'name': record.get('name') or filename,
               'natural_w': width, 'natural_h': height,

@@ -363,6 +363,7 @@ _IMAGE_UNKNOWN = '无法确认服务商是否已完成生成，可能已扣费�
 _IMAGE_RETRIEVAL = '原图已生成，取回失败，可重新取回（不会重新生成、不扣费）'
 _IMAGE_RECEIPT_KIND = 'image-poll-v1'
 _MANUAL_IMAGE_POLLS = set()
+_LEGACY_IMAGE_POLLS = {}
 
 
 def _bound_image_receipt(task):
@@ -1370,7 +1371,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         return retract
 
                 receipt_token = IMAGE_POLL_RECEIPT.set(checkpoint if not restart and (not hooks or agent_poll) else None)
-                log_token = soon_native_recovery.LOG_SCOPE.set((task_id, candidate_index))
+                log_token = soon_native_recovery.LOG_SCOPE.set((task_id, candidate_index, project_id))
                 try:
                     if restart:
                         if slot.get('settled'):
@@ -2545,6 +2546,22 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
     upstream_task_id = str(task.get('upstream_task_id') or '').strip()
     if not upstream_task_id:
         return None
+    key = (project_id, task_id)
+    with CANVAS_TASK_LOCK:
+        if key in _MANUAL_IMAGE_POLLS:
+            return None
+        # #747 permits simultaneous click and polling retrievals. Reconciliation waits for both.
+        _LEGACY_IMAGE_POLLS[key] = _LEGACY_IMAGE_POLLS.get(key, 0) + 1
+    try:
+        return await _retrieve_legacy_image(project_id, task_id, task, upstream_task_id)
+    finally:
+        with CANVAS_TASK_LOCK:
+            _LEGACY_IMAGE_POLLS[key] -= 1
+            if not _LEGACY_IMAGE_POLLS[key]:
+                del _LEGACY_IMAGE_POLLS[key]
+
+
+async def _retrieve_legacy_image(project_id, task_id, task, upstream_task_id):
     provider_id = str(task.get('provider_id') or (task.get('route') or {}).get('provider_id') or '').strip()
     provider = None
     if provider_id:
@@ -3181,6 +3198,12 @@ async def _recover_project_image_result_link(queue, item):
         raise ResultRecoveryPending('原任务查询暂不可用，可重新取回') from None
     except (ValueError, IndexError, HTTPException, ProjectStoreError):
         raise ResultLinkExpired(EXPIRED) from None
+
+
+@router.get('/api/soon/reconciliation')
+async def list_soon_reconciliation(request: Request):
+    ensure_same_origin_request(request)
+    return await request.app.state.soon_reconciler.inbox()
 
 
 @router.get('/api/project-library/{project_id}/image-result-downloads')

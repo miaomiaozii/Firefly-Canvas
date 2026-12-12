@@ -2859,6 +2859,27 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 pending.add(task_id)
         return pending
 
+    def image_reconciliation_snapshot(self, project_id):
+        """Unopened projects must not be mounted or repaired by a periodic scan."""
+        with self._lock:
+            canvas = self._canvases.get(project_id)
+            if canvas is None:
+                directory = self._project_directory(project_id)
+                canvas = _read_project_document(self._safe_project_path(directory, "canvas.json"))
+            records = self._histories.get(project_id)
+            if records is None:
+                records = self._load_history(project_id, repair=False)
+            # Do not copy prompts, inline references or complete request snapshots under the generation lock.
+            pending = [{"taskId": task.get("taskId"), "provider_task": task.get("provider_task")}
+                       for node in canvas.get("nodes") or [] for task in node.get("pendingTasks") or []
+                       if isinstance(task, dict)]
+            fields = ("id", "task_id", "status", "upstream_task_id", "actual_provider_id", "image_poll",
+                      "outputs", "reconciled_task_ids", "reconciliation_tray")
+            rows = [{**{field: row[field] for field in fields if field in row},
+                     "actual_provider_id": row.get("actual_provider_id") or (row.get("route") or {}).get("provider_id")}
+                    for row in records if isinstance(row, dict) and row.get("type") == "online-image"]
+            return copy.deepcopy((pending, rows))
+
     def _read_result_download_pending_tasks(self, project_dir):
         canvas = _read_project_document(self._safe_project_path(project_dir, "canvas.json"))
         return self._result_download_pending_tasks(canvas)

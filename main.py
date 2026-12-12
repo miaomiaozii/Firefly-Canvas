@@ -408,6 +408,9 @@ async def startup_event():
     from app.routers.api_project_library import _recover_project_image_result_link
     app.state.result_download_startup = asyncio.create_task(
         downloads(sys.modules[__name__]).startup(refresh=_recover_project_image_result_link))
+    from app.services.soon_reconciliation import SoonReconciler
+    app.state.soon_reconciler = SoonReconciler(sys.modules[__name__])
+    await app.state.soon_reconciler.start()
     if PROJECT_CONVERSATION_RUNNER is not None:
         await PROJECT_CONVERSATION_RUNNER.stop()
     PROJECT_CONVERSATION_RUNNER = ProjectConversationTaskRunner()
@@ -487,6 +490,8 @@ async def _close_project_store_for_shutdown():
 async def shutdown_event():
     global GLOBAL_LOOP, PROJECT_MEDIA_IMPORT_EXECUTOR, PROJECT_MEDIA_IMPORT_ACCEPTING, PROJECT_MEDIA_IMPORT_SHUTTING_DOWN, PROJECT_CONVERSATION_RUNNER
     _r_api_project_library._begin_video_generation_shutdown()
+    if reconciler := getattr(app.state, 'soon_reconciler', None):
+        await reconciler.stop()
     download_startup = getattr(app.state, 'result_download_startup', None)
     if download_startup is not None and not download_startup.done():
         download_startup.cancel()
