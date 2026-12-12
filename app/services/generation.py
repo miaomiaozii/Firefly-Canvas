@@ -2809,7 +2809,7 @@ async def generate_fal_queue_image(client, base_url, provider, model, image_refs
 
 
 async def _generate_soon_h3_fal(prompt, size, model, references, provider, parameters, progress, *, channel):
-    from app.services import soon_h3_fal as h3
+    from app.services import soon_h3_fal as h3, soon_native_recovery
 
     checkpoint = IMAGE_POLL_RECEIPT.get()
     if checkpoint is None:
@@ -2840,9 +2840,13 @@ async def _generate_soon_h3_fal(prompt, size, model, references, provider, param
         timeout=AI_REQUEST_TIMEOUT, target_url=h3.ORIGIN, direct=load_upstream_direct(),
         verify=await shared_tls_context(),
     ) as client:
+        # H3 的查询和取消只能使用 ACK 绑定的私有地址，不能把提交号当作 fal request_id。
+        client_id = soon_native_recovery.new_client_task_id()
+        await checkpoint(client_id, provider, model, headers=headers, h3_channel=channel, h3_dispatch=True)
         try:
             with openai_image_submit_boundary(prompt, provider):
-                response = await client.post(submit_url, headers=headers, json=body, follow_redirects=False)
+                response = await client.post(submit_url, headers={**headers, soon_native_recovery.CLIENT_TASK_HEADER: client_id},
+                                             json=body, follow_redirects=False)
         except httpx.HTTPError as exc:
             raise _fal_unknown_outcome(h3_channel=channel) from exc
         if response.status_code >= 300:
@@ -3216,18 +3220,32 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     # #493：体积预算在各分支内按 client.build_request 的实际序列化结果判定，这里只限张数；按参考图字节求和会误拒。
     reference_limit = 6 if image_request_mode == 'openai-video-proxy' else wire.get('reference_limit', ONLINE_IMAGE_REFERENCE_MAX)
     _require_image_reference_limit(image_refs, min(ONLINE_IMAGE_REFERENCE_MAX, reference_limit))
-    # #249: Long-running image modes share the configured read timeout; other phases are engineering limits.
-    request_timeout = httpx.Timeout(connect=20.0, read=AI_REQUEST_TIMEOUT, write=120.0, pool=20.0) if is_gpt2 or is_apimart or image_request_mode in {'openai-json', 'openai-video-proxy', 'openai-responses', 'fal'} else AI_REQUEST_TIMEOUT
+    from app.services import soon_native_recovery
+    # #590/#729: Only Soon's verified endpoints support the early receipt contract.
+    soon_edit_url = soon_native_recovery.async_image_endpoint(edit_url, b'/v1/images/edits')
+    soon_json_url = soon_native_recovery.async_image_endpoint(gen_url, b'/v1/images/generations')
+    # #249/#729: generation time belongs to read, never connect, upload or pool checkout.
+    phased_timeout = is_gpt2 or is_apimart or image_refs or image_request_mode in {
+        'openai-json', 'openai-video-proxy', 'openai-responses', 'fal'}
+    request_timeout = (httpx.Timeout(connect=20.0, read=AI_REQUEST_TIMEOUT, write=120.0, pool=20.0)
+                       if phased_timeout else AI_REQUEST_TIMEOUT)
     from app.services.image_transport import shared_tls_context
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=request_timeout, target_url=(gen_url, edit_url, base_url), direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         response = None
         contradictory_edit = False
         prior_json_acceptance = False
+        submit = None
+
+        async def recover_soon_image(cause):
+            # 不回到预算循环：丢失的是响应，不是一次可以重发的拒绝。
+            raw = await submit.recover(cause, progress_callback)
+            image = _with_soon_reference_nb3_format(extract_image(raw), model, image_parameters, soon_reference_edit)
+            return {**image, 'recovered_via': soon_native_recovery.RECOVERED_VIA}, raw
 
         async def send_openai_image_json(request):
             nonlocal prior_json_acceptance
             with openai_image_submit_boundary(prompt, provider, prior_acceptance=prior_json_acceptance):
-                sent = await client.send(request)
+                sent = await (submit.send(request) if submit else client.send(request))
             if sent.status_code == 413 and not prior_json_acceptance:
                 try:
                     raw = sent.json()
@@ -3237,6 +3255,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                     # A later connect error cannot make an earlier receipt or result unissued.
                     prior_json_acceptance = (has_image_acceptance_evidence(raw)
                                              or isinstance(raw, dict) and bool(extract_task_id(raw)))
+                    if submit and prior_json_acceptance:
+                        raise response_failure(sent, uncertain=True)
             return sent
 
         async def post_openai_edits(edit_files):
@@ -3245,18 +3265,10 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 data['response_format'] = 'url'
             data.update(wire['fields'])
             headers = _svc._main('api_headers')(json_body=False, provider=provider, model=model)
-            submit_url = edit_url
-            try:
-                endpoint = httpx.URL(edit_url)
-            except httpx.InvalidURL:
-                endpoint = None  # Leave malformed targets to the ordinary request failure path.
-            # #590: Ask for an early receipt only on Soon's verified multipart endpoint.
-            if (endpoint is not None and endpoint.scheme == 'https' and endpoint.host == 'api.soonstudio.ai'
-                    and endpoint.port is None and endpoint.raw_path.partition(b'?')[0] == b'/v1/images/edits'
-                    and not (endpoint.userinfo or endpoint.fragment)):
-                submit_url = str(endpoint.copy_set_param('async', 'true'))
+            submit_url = soon_edit_url or edit_url
+            if soon_edit_url:
                 headers = {**headers, 'x-studio-channel-group': 'default', 'x-studio-request-model': model}
-            if not callable(progress_callback):
+            if not submit and not callable(progress_callback):
                 # HTTPX computes multipart length without reading the files. Its generated boundaries have fixed length.
                 length = httpx.Request('POST', submit_url, headers=headers, data=data, files=edit_files).headers['content-length']
                 with openai_image_submit_boundary(prompt, provider):
@@ -3266,7 +3278,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             if request_headers is None:
                 request_headers = httpx.Request('POST', submit_url, headers=headers, data=data, files=edit_files).headers
             with openai_image_submit_boundary(prompt, provider):
-                response = await client.send(request, stream=True)
+                response = await (submit.send(request) if submit else client.send(request, stream=True))
             total_header = str(response.headers.get('content-length') or '').strip()
             response_total = int(total_header) if total_header.isdigit() else 0
             report_progress('receiving', bytes_done=0, bytes_total=response_total)
@@ -3345,7 +3357,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             # `extra_body` is an OpenAI SDK client-side option that the SDK merges into the top level. Soon ignored a
             # literal `extra_body.image` over raw HTTP and generated as if no reference was sent, so Soon needs
             # top-level fields. Other openai-json providers (Agnes) keep their existing contract.
-            top_level_fields = urllib.parse.urlsplit(str(provider.get('base_url') or '')).netloc.lower() == 'api.soonstudio.ai'
+            top_level_fields = bool(soon_json_url) or urllib.parse.urlsplit(
+                str(provider.get('base_url') or '')).netloc.lower() == 'api.soonstudio.ai'
             extra_body = {'response_format': 'url'}
             body = {'model': model, 'prompt': prompt, **wire['size_fields']}
             if top_level_fields:
@@ -3360,7 +3373,9 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                 # Mirrors Soon's official Python example: async submit returns a task id immediately instead of
                 # holding one connection for the whole generation (observed 66s), which is easier to drop mid-way.
                 headers_json = {**headers_json, 'x-studio-channel-group': 'default', 'x-studio-request-model': model}
-                json_url = gen_url + ('&' if '?' in gen_url else '?') + 'async=true'
+                json_url = soon_json_url or gen_url + ('&' if '?' in gen_url else '?') + 'async=true'
+            if soon_json_url:
+                submit = soon_native_recovery.NativeSubmit(client, provider, model, progress_callback)
             prepared_refs = await _prepare_json_image_references(model, image_refs)
 
             def build_json_request(refs_list, _body=body, _extra=extra_body, _has_refs=bool(image_refs), _top=top_level_fields):
@@ -3376,8 +3391,15 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                     sent['extra_body'] = eb
                 return client.build_request('POST', json_url, headers=headers_json, json=sent)
 
-            response, _sent_request = await _budgeted_json_send(client, build_json_request, prepared_refs,
-                _lookup_known_body_limit(gen_url), send_request=send_openai_image_json)
+            try:
+                response, _sent_request = await _budgeted_json_send(client, build_json_request, prepared_refs,
+                    _lookup_known_body_limit(gen_url), send_request=send_openai_image_json)
+            except httpx.HTTPError as exc:
+                if submit and submit.retrievable(error=exc):
+                    return await recover_soon_image(type(exc).__name__)
+                raise
+            if submit and submit.retrievable(response=response):
+                return await recover_soon_image(f'HTTP {response.status_code}')
         elif is_apimart:
             fields = wire['fields']
             body = {'model': model, 'prompt': prompt, 'n': 1, 'size': fields['size'],
@@ -3396,11 +3418,10 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
 
             response, _sent_request = await _budgeted_json_send(client, build_apimart_request, prepared_refs,
                 _lookup_known_body_limit(gen_url), send_request=send_openai_image_json)
-        elif is_gpt2 and (not image_refs) and (not mask_refs):
-            body = {'model': model, 'prompt': prompt, **wire['fields']}
-            with openai_image_submit_boundary(prompt, provider):
-                response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
         elif image_refs:
+            if soon_edit_url:
+                submit = soon_native_recovery.NativeSubmit(client, provider, model, progress_callback,
+                                                          soon_reference_edit=soon_reference_edit)
             limit = _lookup_known_edit_file_limit(edit_url)
             max_reference_pixels = _seedream_reference_pixel_limit(model)
 
@@ -3453,6 +3474,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             edit_failed_text = ''
             try:
                 response, contradictory_edit = await budget.send(send_edit_files, record_reference_preparation)
+                if submit and submit.retrievable(response=response):
+                    return await recover_soon_image(f'HTTP {response.status_code}')
                 if response.status_code >= 400:
                     if AGENT_IMAGE_ATTEMPT.get() or response.status_code == 429:
                         error = response_failure(response, uncertain=contradictory_edit)
@@ -3463,6 +3486,8 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                     edit_failed_text = response.text[:500]
                     response = None
             except httpx.HTTPError as exc:
+                if submit and submit.retrievable(error=exc):
+                    return await recover_soon_image(type(exc).__name__)
                 if AGENT_IMAGE_ATTEMPT.get():
                     raise
                 edit_failed_status = -1
@@ -3475,11 +3500,27 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
                     error.submission_unknown = True
                 raise error
         else:
-            body = {'model': model, 'prompt': prompt, **wire['size_fields'], 'response_format': 'url', 'n': 1}
-            body.update(wire['params'])
-            body.update(wire['quality_fields'])
-            with openai_image_submit_boundary(prompt, provider):
-                response = await client.post(gen_url, headers=_svc._main('api_headers')(provider=provider, model=model), json=body)
+            if is_gpt2 and not mask_refs:
+                body = {'model': model, 'prompt': prompt, **wire['fields']}
+            else:
+                body = {'model': model, 'prompt': prompt, **wire['size_fields'], 'response_format': 'url', 'n': 1}
+                body.update(wire['params'])
+                body.update(wire['quality_fields'])
+            headers = _svc._main('api_headers')(provider=provider, model=model)
+            if soon_json_url:
+                # 同一 generations 路径也支持不带 async 参数的普通请求；保持原始 URL 和正文。
+                submit = soon_native_recovery.NativeSubmit(client, provider, model, progress_callback)
+                try:
+                    response = await send_openai_image_json(client.build_request('POST', gen_url, headers=headers, json=body))
+                except httpx.HTTPError as exc:
+                    if submit.retrievable(error=exc):
+                        return await recover_soon_image(type(exc).__name__)
+                    raise
+                if submit.retrievable(response=response):
+                    return await recover_soon_image(f'HTTP {response.status_code}')
+            else:
+                with openai_image_submit_boundary(prompt, provider):
+                    response = await client.post(gen_url, headers=headers, json=body)
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:

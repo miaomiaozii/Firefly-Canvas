@@ -7,6 +7,7 @@ from email.parser import BytesParser
 import io
 from pathlib import Path
 from queue import Queue
+import re
 import socket
 import time
 
@@ -207,8 +208,10 @@ class SoonEditsHarness590:
         assert post.url == httpx.URL(expected_url), 'multipart POST URL must opt in only on the exact Soon endpoint'
         assert post.headers['authorization'] == f'Bearer {_KEY}'
         assert post.headers['accept'] == 'application/json'
-        assert {name: value for name, value in post.headers.items() if name.startswith('x-studio-')} == (
-            _ROUTING_HEADERS if soon else {})
+        studio = {name: value for name, value in post.headers.items() if name.startswith('x-studio-')}
+        if soon:
+            assert re.fullmatch('ff-[0-9a-f]{32}', studio.pop('x-studio-task-id'))
+        assert studio == (_ROUTING_HEADERS if soon else {})
         return post
 
     def assert_receipt(self, entry):
@@ -317,9 +320,50 @@ def test_590_soon_edits_checkpoints_then_polls_without_resubmission(soon_edits_5
     assert h.calls == [('POST', post.url), poll, poll, ('GET', httpx.URL(f'https://{_ASSET_IP}{_ASSET_PATH}'))]
     h.assert_receipt(entry)
     h.assert_archived(task)
+    with h.reopen() as reader:
+        output, = h.history_entry(reader)['outputs']
+        assert output['upstream_task_id'] == _UPSTREAM_TASK
+        assert output['client_task_id'] == post.headers['x-studio-task-id']
     if entry == 'agent':
         assert h.batch['approved_count'] == h.batch['spent'] == 1
     h.assert_post(f'{base_url}/images/edits?async=true', soon=True)
+
+
+@pytest.mark.parametrize('mode,path', [('openai', 'edits'), ('openai-json', 'generations')])
+def test_729_lost_async_response_queries_durable_client_number(soon_edits_590, mode, path, caplog):
+    h = soon_edits_590
+    h.provider['image_request_mode'] = mode
+    from app.services import soon_native_recovery
+    h.monkeypatch.setattr(soon_native_recovery, 'POLL_INTERVAL_SECONDS', 0.01)
+    caplog.set_level('INFO', logger='app.services.soon_native_recovery')
+    before_send = []
+
+    def lost_ack(request):
+        h.calls.append((request.method, request.url))
+        if request.method == 'POST':
+            h.posts.append(request)
+            with h.reopen() as reader:
+                before_send.extend(item['provider_task']['slots']['0'] for node in reader.canvas(h.pid)['nodes']
+                                   for item in node.get('pendingTasks', []))
+            return httpx.Response(524, text='lost acknowledgement')
+        reply = {'status': 'SUCCESS', 'task_id': _UPSTREAM_TASK,
+                 'data': [{'b64_json': base64.b64encode(h.output).decode('ascii')}]}
+        return httpx.Response(200, json={'code': 'success', 'data': reply} if path == 'edits' else reply)
+
+    h.receive = lost_ack
+    task = h.run('browser')
+    post, = h.posts
+    assert post.url == httpx.URL(f'{_SOON}/images/{path}?async=true')
+    h.assert_archived(task)
+    client_id = post.headers['x-studio-task-id']
+    assert re.fullmatch('ff-[0-9a-f]{32}', client_id)
+    assert [slot['task_id'] for slot in before_send] == [client_id]
+    assert post.extensions['timeout'] == dict(connect=20, read=generation.AI_REQUEST_TIMEOUT, write=120, pool=20)
+    assert h.calls == [('POST', post.url), ('GET', httpx.URL(f'{_SOON}/images/tasks/{client_id}'))]
+    with h.reopen() as reader:
+        output, = h.history_entry(reader)['outputs']
+        assert (output['client_task_id'], output['upstream_task_id']) == (client_id, _UPSTREAM_TASK)
+    assert any(all(value in line for value in (client_id, _UPSTREAM_TASK, h.task_id)) for line in caplog.messages)
 
 
 def test_590_soon_edits_browser_restart_only_queries_the_accepted_task(soon_edits_590):

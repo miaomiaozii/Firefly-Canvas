@@ -565,6 +565,10 @@ def _history_output_entries(generated_items: Any, kind: str = '') -> List[Dict[s
             if item.get(key) is not None:
                 entry[key] = item[key]
         if entry['kind'] == 'image':
+            if item.get('client_task_id'):
+                for key in ('client_task_id', 'upstream_task_id'):
+                    if item.get(key):
+                        entry[key] = item[key]
             for key in ('natural_w', 'natural_h'):
                 if type(item.get(key)) is int and item[key] > 0:
                     entry[key] = item[key]
@@ -1214,14 +1218,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raise ProjectStoreError('生成任务已不存在')
                     await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
                     receipt.update(updated)
-                    if not observed and (flags.get('soon_runware') or flags.get('soon_native')):
+                    if not observed and (flags.get('soon_runware') or flags.get('client_task_id')):
                         publish_memory()
                     break
                 except (OSError, ProjectStoreError):
                     if not observed:
                         raise
                     if attempt:
-                        logger.warning('[gen-task %s] provider receipt persistence unavailable', task_id[:8])
+                        logger.warning('[gen-task %s] provider receipt persistence unavailable', task_id)
                         if agent_poll or flags.get('soon_reference_edit') or flags.get('soon_h3'):
                             raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
             raise_if_project_image_task_cancelled(task_id)
@@ -1309,17 +1313,21 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
 
                 async def checkpoint(upstream_id, provider, model, *, headers=None, fal=None,
                                      soon_reference_edit=False, soon_h3=False, soon_runware=False, h3_channel=None,
-                                     soon_native=False):
-                    # Persist before the first GET, including when it never returns.
-                    pre_submit = soon_runware or soon_native
+                                     soon_native=False, h3_dispatch=False):
+                    # Persist the ACK before the first GET, including when it never returns.
+                    pre_submit = soon_runware or soon_native or h3_dispatch
                     if fal is not None or pre_submit:
                         poll_timeout = _image_generation.RESPONSES_POLL_MAX_SECONDS
                     else:
                         poll_timeout = (_image_generation.APIMART_IMAGE_TASK_TIMEOUT if is_apimart_provider(provider)
                                         else _image_generation.IMAGE_TASK_TIMEOUT)
                     previous = receipt['slots'].get(str(candidate_index))
+                    # #729: ACK switches the GET key, not the client number used for billing.
+                    client_id = upstream_id if soon_native or h3_dispatch else (previous or {}).get('client_task_id')
                     checkpoint_slot = {
-                        'task_id': upstream_id, 'model': model,
+                        **({'dispatching': True, 'channel': h3_channel} if h3_dispatch else {'task_id': upstream_id}),
+                        'model': model,
+                        **({'client_task_id': client_id} if client_id else {}),
                         'identity': provider_identity(
                             provider, headers if headers is not None else _app_main.api_headers(provider=provider, model=model),
                             model=model,
@@ -1333,7 +1341,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         **({'soon_native': True} if soon_native else {}),
                         **({'fal': True} if fal is not None else
                            {'route_digest': _image_poll_route_digest(provider, upstream_id, model)}
-                           if agent_poll or soon_reference_edit else {}),
+                           if not h3_dispatch and (agent_poll or soon_reference_edit) else {}),
                     }
                     try:
                         await record_slot(candidate_index, checkpoint_slot, fal=fal, observed=not pre_submit)
@@ -1345,6 +1353,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             '本地任务回执保存失败', agent_replay_safe=False,
                             message='本地任务回执保存失败，请求未发出，不会扣费。请检查磁盘空间和写入权限后重试。',
                         ) from None
+                    if h3_dispatch:
+                        return
                     if soon_h3:
                         return lambda: raise_if_project_image_task_cancelled(task_id)
                     if pre_submit:
@@ -1392,8 +1402,6 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             image_data, slot['model'], image_parameters, slot.get('soon_reference_edit'))
                         if slot.get('soon_native'):
                             image_data = {**image_data, 'recovered_via': soon_native_recovery.RECOVERED_VIA}
-                        if isinstance(raw, dict):
-                            raw = {**raw, 'task_id': slot['task_id']}
                     else:
                         if not hooks:
                             # Crashing inside an adapter is not proof that its POST was never accepted.
@@ -1500,6 +1508,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     recovered_via = soon_native_recovery.RECOVERED_VIA
                 provider_elapsed = _app_main.now_ms() - candidate_start
                 poll_slot = receipt['slots'].get(str(candidate_index), {})
+                task_ids = soon_native_recovery.output_task_ids(poll_slot, raw)
+                if isinstance(raw, dict) and (restart or poll_slot.get('soon_native')):
+                    # 过期链接只用已绑定的查询号刷新，不信任响应里的对账号。
+                    raw = {**raw, 'task_id': poll_slot['task_id']}
                 observed_usage = (_h3_usage_observation(project_id, task_id, candidate_index, poll_slot, raw, payload.n)
                                   if h3_route else {})
                 if observed_usage:
@@ -1537,6 +1549,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         raw = {**raw, 'task_id': h3_request}
                     download_ids = await result_queue.checkpoint(project_id, checkpoint_history, candidates, raw,
                         provider, mutate=hooks.mutate if hooks else None,
+                        **({'soon_task_ids': task_ids} if task_ids else {}),
                         candidate_index=None if hooks and not classify and not h3_request else candidate_index,
                         **({'soon_reference_edit': True} if poll_slot.get('soon_reference_edit') else {}))
                 published = True
@@ -1569,7 +1582,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             item = await archive_project_generated_image(project_id, candidate, len(generated_items))
                     except BaseException as exc:
                         raise _CandidateWriteFailure(exc) from exc
-                    logger.info(f'[gen-task {task_id[:8]}] provider={provider_elapsed}ms archive={_app_main.now_ms() - archive_start}ms item={len(generated_items) + 1}/{payload.n}')
+                    logger.info(f'[gen-task {task_id}] provider={provider_elapsed}ms archive={_app_main.now_ms() - archive_start}ms item={len(generated_items) + 1}/{payload.n}')
+                    if not download_id:
+                        soon_native_recovery.record_archived_task_ids(item, task_ids, task_id, candidate_index)
                     _flag_missing_transparency(item, payload)
                     if image_data.get('recovered_via') == soon_native_recovery.RECOVERED_VIA:
                         # #720: 结果节点要标「超时后已取回」，让用户知道这张图来自网关超时后的取回。
@@ -1610,13 +1625,13 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         )
                     except Exception:
                         published = False  # Final completion may still publish this occurrence.
-                    logger.info(f'[gen-task {task_id[:8]}] partial complete={_app_main.now_ms() - partial_start}ms')
+                    logger.info(f'[gen-task {task_id}] partial complete={_app_main.now_ms() - partial_start}ms')
                     if partial_canvas is not None:
                         try:
                             flush_start = _app_main.now_ms()
                             await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
                             await manager.broadcast_canvas_updated(project_id, int(partial_canvas.get('updated_at') or partial_timestamp))
-                            logger.info(f'[gen-task {task_id[:8]}] flush+broadcast={_app_main.now_ms() - flush_start}ms')
+                            logger.info(f'[gen-task {task_id}] flush+broadcast={_app_main.now_ms() - flush_start}ms')
                         except Exception:
                             pass
                 if len(candidates) > 1 and download_ids:
@@ -1641,7 +1656,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     except (ProjectStoreError, OSError):
                         # The Store can commit outputs even when its follow-on snapshot fails.
                         # If interrupted before terminal publication, recovery reconciles the same output IDs.
-                        logger.warning('[gen-task %s] could not checkpoint settled slot', task_id[:8])
+                        logger.warning('[gen-task %s] could not checkpoint settled slot', task_id)
                 await set_candidate_phase(candidate_index, 'completed')
                 return len(candidates)
             retry_budget = _image_generation.Image429RetryBudget(timeout_seconds)
@@ -1844,7 +1859,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if queued_result and not archived_downloads and not (agent_poll and any(
                 slot.get('task_id') and _image_slot_unresolved(slot)
                 for slot in receipt['slots'].values())):
-            logger.warning('[gen-task %s] retrieval write failed (%s)', task_id[:8],
+            logger.warning('[gen-task %s] retrieval write failed (%s)', task_id,
                            type(exc.cause if isinstance(exc, _CandidateWriteFailure) else exc).__name__)
             generation_failure = None
             if provider_failure_with_downloads:
@@ -1888,7 +1903,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             upstream_status = getattr(getattr(exc, 'response', None), 'status_code', None)
             # The UI replaces an uncertain failure with the charge warning; keep the redacted provider reason
             # in the server log so a 5xx can still be diagnosed.
-            logger.warning('[gen-task %s] failed (%s)%s: %s', task_id[:8], type(exc).__name__,
+            logger.warning('[gen-task %s] failed (%s)%s: %s', task_id, type(exc).__name__,
                            f' HTTP {upstream_status}' if upstream_status else '', str(detail)[:300])
         # #234 手动取回：上游任务 id 随失败终态持久化（内存注册表 + canvas history），
         # 失败/重启后 GET 端点凭它主动重查上游成品。
@@ -2547,7 +2562,7 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
     try:
         upstream = await _api_image_task_query.query_upstream_image_task(provider, upstream_task_id, record_history=False)
     except Exception as exc:
-        logger.warning(f'[recover {task_id[:8]}] upstream query failed: {exc}')
+        logger.warning(f'[recover {task_id}] upstream query failed: {exc}')
         return {**task, 'recover': {'status': 'failed', 'error': str(exc)[:300]}}
     if not isinstance(upstream, dict) or upstream.get('status') != 'succeeded':
         return {
@@ -2568,7 +2583,7 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
                 project_id, {'type': 'url', 'value': image_url, 'mime_type': 'image/png'}, len(recovered_items)),
                 task.get('request_payload')))
     except Exception as exc:
-        logger.warning(f'[recover {task_id[:8]}] 成品归档失败: {exc}')
+        logger.warning(f'[recover {task_id}] 成品归档失败: {exc}')
         return {**task, 'recover': {'status': 'failed', 'error': f'成品归档失败：{str(exc)[:200]}'}}
     if not recovered_items:
         return {**task, 'recover': {'status': 'failed', 'error': '没有可归档的图片成品'}}
@@ -2617,7 +2632,7 @@ async def _maybe_recover_project_image_task(project_id: str, task_id: str, task:
             require_pending=False,
         )
     except Exception as exc:
-        logger.warning(f'[recover {task_id[:8]}] succeeded 终态写入失败: {exc}')
+        logger.warning(f'[recover {task_id}] succeeded 终态写入失败: {exc}')
         return {**task, 'recover': {'status': 'failed', 'error': f'落画布失败：{str(exc)[:200]}'}}
     base = f"/api/project-library/{urllib.parse.quote(project_id, safe='')}/media/"
     image_items = [{**item, 'url': base + urllib.parse.quote(str(item.get('asset_id') or ''), safe='')} for item in recovered_items]
@@ -2762,6 +2777,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                                 candidate = _image_generation._with_soon_reference_nb3_format(
                                     candidate, slot['model'], task['request_payload'], slot.get('soon_reference_edit'))
                                 archived = await archive_project_generated_image(project_id, candidate, ordinal)
+                                soon_native_recovery.record_archived_task_ids(
+                                    archived, soon_native_recovery.output_task_ids(slot, raw), task_id, index)
                                 if slot.get('soon_native'):
                                     archived['recovered_via'] = soon_native_recovery.RECOVERED_VIA
                                 recovered[ordinal] = {**archived, 'output_id': output_id,
@@ -2941,6 +2958,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
                             candidate, slot['model'], snapshot['request_payload'], slot.get('soon_reference_edit'))
                         item = _flag_missing_transparency(await archive_project_generated_image(project_id, candidate, ordinal),
                                                           snapshot['request_payload'])
+                        soon_native_recovery.record_archived_task_ids(
+                            item, soon_native_recovery.output_task_ids(slot, raw), task_id, index)
                         if slot.get('soon_native'):
                             item['recovered_via'] = soon_native_recovery.RECOVERED_VIA
                         identity = _image_slot_output_key(task_id, index, ordinal)
@@ -4025,7 +4044,7 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
                 base_revision=payload.base_revision, matches_loop_intent=intent_check,
             )
             await asyncio.to_thread(_app_main.project_store_call, 'flush', project_id)
-        logger.info(f'[gen-task {task_id[:8]}] register payload.size={payload.size!r} record_size={task_record.get("size")!r} rp_size={task_record.get("requestPayload", {}).get("size")!r}')
+        logger.info(f'[gen-task {task_id}] register payload.size={payload.size!r} record_size={task_record.get("size")!r} rp_size={task_record.get("requestPayload", {}).get("size")!r}')
     except (Exception, asyncio.CancelledError) as exc:
         if hooks:
             if not (isinstance(exc, asyncio.CancelledError) and hooks.registered is not None):

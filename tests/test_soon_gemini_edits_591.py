@@ -106,7 +106,9 @@ def _assert_soon_post_591(h, model, resolution, inputs, originals, entry):
     assert 'x-goog-api-key' not in post.headers
     assert {k: v for k, v in post.headers.items() if k.startswith('x-studio-')} == {
         'x-studio-channel-group': 'default', 'x-studio-request-model': model,
+        'x-studio-task-id': post.headers['x-studio-task-id'],
     }
+    assert re.fullmatch(r'ff-[0-9a-f]{32}', post.headers['x-studio-task-id'])
     fields, files = _multipart_590(post)
     assert fields == {
         'model': model, 'prompt': _prompt_591(entry, len(inputs)), 'aspect_ratio': '3:2',
@@ -248,6 +250,7 @@ def test_591_unchanged_cases_match_legacy_request_bytes(soon_edits_590, entry, m
                 'aspect_ratio': '3:2', 'image_size': '1K', 'resolution': '1k'}
         if with_ref:
             body['image'] = ['data:image/png;base64,' + encoded]
+        assert re.fullmatch(r'ff-[0-9a-f]{32}', studio_headers.pop('x-studio-task-id'))
         assert studio_headers == {'x-studio-channel-group': 'default', 'x-studio-request-model': model}
     else:
         expected_url = f'{_OTHER_591}/images/edits'

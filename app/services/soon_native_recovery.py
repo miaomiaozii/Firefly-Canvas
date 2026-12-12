@@ -1,4 +1,4 @@
-"""#720：soon 原生 generateContent 被网关截断后，按客户端任务号取回结果。
+"""#720/#729：soon 原生和异步图片请求被网关截断后，按客户端任务号取回结果。
 
 soon 前面的 Cloudflare 约 125 s 收不到响应头就回 524，但上游照样生成、照样扣费，结果只在 soon 保留几小时。
 所以提交时自己带上 `X-Studio-Task-Id`，回执先落盘；之后只发 GET 取回。重复 POST 会新建一次计费生成。
@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -16,10 +17,12 @@ from contextvars import ContextVar
 import httpx
 from fastapi import HTTPException
 
-from app.core import extract_images, strip_auth_scheme
+from app.core import extract_images, extract_task_id, image_task_status, strip_auth_scheme
 from app.services import generation
 
-from .generation_failures import ImageSubmitNotSent, UpstreamImageFailure, redact_failure_detail
+from .generation_failures import (
+    ImageSubmitNotSent, UpstreamImageFailure, has_image_acceptance_evidence, redact_failure_detail,
+)
 from .image_transport import shared_tls_context
 from .project_history_settlement import image_candidate_timeout
 
@@ -128,6 +131,41 @@ def is_soon_native_endpoint(url):
     except (httpx.InvalidURL, TypeError, ValueError):
         return False
     return target.scheme == 'https' and target.host == 'api.soonstudio.ai' and target.port is None
+
+
+def async_image_endpoint(url, path):
+    try:
+        target = httpx.URL(url)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return None
+    if (is_soon_native_endpoint(target) and not (target.userinfo or target.fragment)
+            and target.raw_path.partition(b'?')[0] == path):
+        return str(target.copy_set_param('async', 'true'))
+    return None
+
+
+def output_task_ids(slot, raw):
+    """对账只认本槽的预写号，不能把响应中的任意字段变成下一次取回的凭据。"""
+    if slot.get('soon_runware') and slot.get('task_id'):
+        # Runware 对账和查询使用同一个 taskUUID，不另造请求头。
+        return {'client_task_id': slot['task_id']}
+    client = slot.get('client_task_id') or (slot.get('task_id') if slot.get('soon_native') else None)
+    if not client:
+        return {}
+    upstream = slot.get('task_id')
+    if upstream == client and isinstance(raw, dict):
+        upstream = extract_task_id(raw)
+    ids = {'client_task_id': client}
+    if isinstance(upstream, str) and upstream != client and re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', upstream):
+        ids['upstream_task_id'] = upstream
+    return ids
+
+
+def record_archived_task_ids(item, ids, project_task, candidate):
+    if ids:
+        item.update(ids)
+        logger.info('[gen-task %s] candidate %s archived asset=%s client_task_id=%s upstream_task_id=%s',
+                    project_task, candidate, item['asset_id'], ids['client_task_id'], ids.get('upstream_task_id', '-'))
 
 
 def new_client_task_id():
@@ -242,7 +280,8 @@ async def query(client, task_id, headers):
     if status != 200:
         return ('denied', None) if status in (401, 403) else ('retry', None)
     body = _task_json(response)
-    state = str((body or {}).get('status') or '').strip().upper()
+    # #590 的异步回包也可能把状态和图片都包在 data 里。
+    state = image_task_status(body).strip() or str((body or {}).get('status') or '').strip().upper()
     if state == 'SUCCESS':
         try:
             extract_images(body)
@@ -330,12 +369,13 @@ def _query_reserve(remaining):
 
 
 class NativeSubmit:
-    """一次 generateContent 调用的发送器：每次 POST 用新的客户端任务号，回执落盘后才发。
+    """每次 POST 用新的客户端任务号，回执落盘后才发。
 
     413 降档重提也走这里，每次都换号，旧号随即被新回执覆盖。
     """
 
-    def __init__(self, client, provider, model, progress_callback=None):
+    def __init__(self, client, provider, model, progress_callback=None, *, soon_reference_edit=False):
+        self.soon_reference_edit = soon_reference_edit
         self.client = client
         self.provider = provider
         self.model = model
@@ -374,7 +414,8 @@ class NativeSubmit:
         self.body_sent = self.headers_received = self.traced = False
         if self.checkpoint is not None:
             # 回执写失败时抛 ImageSubmitNotSent，POST 不会发出。
-            self.retract = await self.checkpoint(self.task_id, self.provider, self.model, soon_native=True)
+            self.retract = await self.checkpoint(self.task_id, self.provider, self.model, soon_native=True,
+                                                 **({'soon_reference_edit': True} if self.soon_reference_edit else {}))
             if not callable(self.retract):
                 self.retract = None
         inner = request.extensions.get('trace')
@@ -436,7 +477,9 @@ class NativeSubmit:
                 await self.withdraw()
             raise
         if 400 <= response.status_code < 500:
-            # 显式拒绝不会生成；撤回任务号，免得被当成可取回的已受理任务。
+            # 显式拒绝要撤号以免误判为可取回；但有受理迹象时不能仅凭 413/429 撤掉唯一回执或重发。
+            if self.receipted and has_image_acceptance_evidence(_task_json(response)):
+                raise _unknown('', self.task_id)
             await self.withdraw()
         return response
 

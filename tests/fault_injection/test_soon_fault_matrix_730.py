@@ -57,20 +57,21 @@ _REAL_CONNECT_EX = socket.socket.connect_ex
 
 
 CHANNELS = ('C1', 'C2', 'C3', 'C4')
+CLIENT_RECEIPT_CHANNELS = ('C1', 'C3', 'C4')
 # 'deadline' names the channels where the task deadline decides the outcome, so the cell runs with TASK_TIMEOUT:
-# a provider that never answers, or any failed POST on C1, whose native retrieval runs until a reserve before the
-# deadline. That reserve ends such a run before SELF_ENDING_TIMEOUT, so ② would not catch a missing tag: with a
+# a provider that never answers, or a failed POST using #720/#729 client-ID retrieval. Retrieval runs until
+# a reserve before the deadline. It ends before SELF_ENDING_TIMEOUT, so ② would not catch a missing tag: with a
 # 3 s limit d03-C1 ended at 2.4 s instead of 0.9 s, still `failed`.
 FAULTS = {
     'd01-refused': {'refuse': 1},
-    'd02-rst-upload': {'posts': ['rst_upload'], 'big_reference': True, 'deadline': ('C1',)},
-    'd03-503-unbilled': {'posts': ['503_unbilled'], 'deadline': ('C1',)},
-    'd04-503-billed': {'posts': ['503_billed'], 'deadline': ('C1',)},
-    'd05-524-billed': {'posts': ['524_billed'], 'deadline': ('C1',)},
-    'd05-524-refunded': {'posts': ['524_refunded'], 'deadline': ('C1',)},
-    'd06-502': {'posts': ['502'], 'deadline': ('C1',)},
+    'd02-rst-upload': {'posts': ['rst_upload'], 'big_reference': True, 'deadline': CLIENT_RECEIPT_CHANNELS},
+    'd03-503-unbilled': {'posts': ['503_unbilled'], 'deadline': CLIENT_RECEIPT_CHANNELS},
+    'd04-503-billed': {'posts': ['503_billed'], 'deadline': CLIENT_RECEIPT_CHANNELS},
+    'd05-524-billed': {'posts': ['524_billed'], 'deadline': CLIENT_RECEIPT_CHANNELS},
+    'd05-524-refunded': {'posts': ['524_refunded'], 'deadline': CLIENT_RECEIPT_CHANNELS},
+    'd06-502': {'posts': ['502'], 'deadline': CLIENT_RECEIPT_CHANNELS},
     'd07-hang': {'posts': ['hang'], 'deadline': CHANNELS},
-    'd08-trickle-cut': {'posts': ['trickle_cut'], 'deadline': ('C1',)},
+    'd08-trickle-cut': {'posts': ['trickle_cut'], 'deadline': CLIENT_RECEIPT_CHANNELS},
     'd09-poll-5xx': {'polls': [502, 503, 'pending', 504, 'success'], 'async_only': True},
     'd10-poll-forever': {'polls': ['forever'], 'async_only': True, 'deadline': CHANNELS},
     'd11-download-stuck': {'downloads': ['hang'], 'async_only': True, 'deadline': CHANNELS},
@@ -87,31 +88,10 @@ AGENT_CELLS = [('d03-503-unbilled', 'C3', 'A1'), ('d04-503-billed', 'C3', 'A1'),
 
 # Invariant gaps main still has, keyed by cell id → {invariant: owning tickets}. Drop an entry when its ticket
 # lands; the strict xfail turns the first green run into a failure so the table cannot go stale.
-# ⑤ everywhere: product logs tag every task as "[gen-task project_]" (task_id[:8]) and no line names the task.
-GLOBAL_KNOWN = {'⑤': '#734'}
 KNOWN = {
-    # Edits / generations write the receipt only after the POST returns, so a charged job behind a lost
-    # response has no id to retrieve (#729); generations then also offers "可按相同参数重试" after a 503, 502 or cut
-    # (a 524 no longer does, #720).
-    'd04-503-billed-C3': {'①': '#729'},
-    'd04-503-billed-C4': {'①': '#729', '④': '#729'},
-    'd05-524-billed-C3': {'①': '#729'},
-    'd05-524-billed-C4': {'①': '#729'},
-    'd06-502-C3': {'①': '#729'},
-    'd06-502-C4': {'①': '#729', '④': '#729'},
-    'd07-hang-C3': {'①': '#729'},
-    'd07-hang-C4': {'①': '#729'},
-    'd08-trickle-cut-C3': {'①': '#729'},
-    'd08-trickle-cut-C4': {'①': '#729', '④': '#729'},
-    'd13-1-of-4-timeout-C3': {'①': '#729'},
-    'd13-1-of-4-timeout-C4': {'①': '#729'},
-    'd14-same-node-interleave-C3': {'①': '#729'},
-    'd14-same-node-interleave-C4': {'①': '#729'},
-    'd04-503-billed-C3-A1': {'①': '#729', '④': '#729'},
-    'd07-hang-C3-A1': {'①': '#729'},
     # The default Agent adapter keeps no receipt and reports its own timeout as "任务已安全失败" (#731).
-    'd04-503-billed-C3-A2': {'①': '#731'},
-    'd07-hang-C1-A2': {'①': '#731', '④': '#731'},
+    'd04-503-billed-C3-A2': {'①': '#731', '⑤': '#734'},
+    'd07-hang-C1-A2': {'①': '#731', '④': '#731', '⑤': '#734'},
 }
 
 
@@ -125,7 +105,7 @@ def _cells():
     params = []
     for fault, channel, entry in cells:
         cell_id = f'{fault}-{channel}' + ('' if entry == 'browser' else f'-{entry}')
-        known = {**GLOBAL_KNOWN, **KNOWN.get(cell_id, {})}
+        known = KNOWN.get(cell_id, {})
         marks = ()
         if known:
             tickets = ' '.join(sorted({ticket for value in known.values() for ticket in value.split()}))

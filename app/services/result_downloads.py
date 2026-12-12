@@ -815,15 +815,15 @@ class ResultDownloads:
         return any(i not in covered and not slots.get(str(i), {}).get('settled') for i in range(count))
 
     async def checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None,
-                         soon_reference_edit=False):
+                         soon_reference_edit=False, soon_task_ids=None):
         with self._worker():
             async with self._claim(self.history_writes, (project_id, history['id']), _AsyncClaim):
                 return await self._checkpoint(project_id, history, candidates, raw, provider,
                                               mutate=mutate, candidate_index=candidate_index,
-                                              soon_reference_edit=soon_reference_edit)
+                                              soon_reference_edit=soon_reference_edit, soon_task_ids=soon_task_ids)
 
     async def _checkpoint(self, project_id, history, candidates, raw, provider, *, mutate=None, candidate_index=None,
-                          soon_reference_edit=False):
+                          soon_reference_edit=False, soon_task_ids=None):
         remote = [item for item in candidates if item.get('type', 'url') == 'url'
                   and str(item.get('value', '')).startswith(('http://', 'https://'))]
         if not remote:
@@ -882,6 +882,9 @@ class ResultDownloads:
                         'upstream_output_index': output_index}
                 if candidate_index is not None:
                     item['candidate_index'] = candidate_index
+                if soon_task_ids:
+                    # 下载续传可能在原 worker 退出后完成；对账号独立于刷新链接用的查询号。
+                    item['soon_task_ids'] = soon_task_ids
                 if candidate in remote:
                     item.update(result_metadata(candidate, raw, now))
                     if (requested_format := candidate.get('requested_format')) in TRACKED_IMAGE_OUTPUT_FORMATS:
@@ -1010,6 +1013,9 @@ class ResultDownloads:
                                       'output_id': item.get('output_id', 'output-' + item_id),
                                       'output_order': item.get('index', queue['items'].index(item)),
                                       **validated_image_format_metadata(item.get('requested_format'), mime), **alpha}
+                    if ids := item.get('soon_task_ids'):
+                        from .soon_native_recovery import record_archived_task_ids
+                        record_archived_task_ids(item['output'], ids, queue['task_id'], item.get('candidate_index'))
                     item.update(actual_sha256=digest, status='succeeded', error='', downloaded_bytes=path.stat().st_size)
                     save()
                     path.unlink(missing_ok=True)

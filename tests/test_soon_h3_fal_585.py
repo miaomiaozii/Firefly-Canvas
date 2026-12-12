@@ -3,6 +3,7 @@ import asyncio
 import base64
 import io
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -97,6 +98,10 @@ def h3_fal_585(soon_edits_590, request):
             if url not in (httpx.URL(f'{h.h3_queue}/text-to-image'), httpx.URL(f'{h.h3_queue}/edit')):
                 # A valid legacy reply lets RED report the protocol mismatch rather than a stub failure.
                 return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(h.output).decode()}]})
+            if getattr(h, 'observe_submit', False):
+                with h.reopen() as reader:
+                    h.before_submit = [item['provider_task']['slots']['0'] for node in reader.canvas(h.pid)['nodes']
+                                       for item in node.get('pendingTasks', [])]
             if h.transport_failure == 'ambiguous':
                 raise httpx.ReadTimeout('no ACK after upload', request=request)
             if h.transport_failure == 'explicit':
@@ -240,6 +245,7 @@ def test_683_h3_selected_channel_wire_and_durable_receipt(h3_fal_585, endpoint):
             url = httpx.URL(h.fal_reply[key].replace('/requests/', f'/{endpoint}/requests/'))
             h.fal_reply[key] = str(url)
             setattr(h, f'h3_{action}', url.copy_with(scheme='https'))
+    h.observe_submit = True
     refs = [h.reference['asset_id']] if endpoint == 'edit' else []
     response = _submit_browser(h, refs=refs, model=h.h3_model)
     assert response.status_code == 202, response.text
@@ -265,6 +271,13 @@ def test_683_h3_selected_channel_wire_and_durable_receipt(h3_fal_585, endpoint):
     _assert_receipt(h)
     _, pending = h.first_poll_pending[0]
     assert pending['provider_task']['slots']['0']['channel'] == h.h3_channel
+    client_id = post.headers.get('x-studio-task-id', '')
+    assert re.fullmatch('ff-[0-9a-f]{32}', client_id)
+    pre, = h.before_submit
+    assert pre['client_task_id'] == client_id and pre['dispatching'] and not pre.get('task_id')
+    with h.reopen() as reader:
+        output, = h.history_entry(reader)['outputs']
+        assert (output['client_task_id'], output['upstream_task_id']) == (client_id, _REQUEST_ID)
     h.assert_archived(task)
     assert b':media' not in post.content
     assert all(':' not in url.path and '%3a' not in url.raw_path.decode().casefold() for _, url in h.calls)

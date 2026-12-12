@@ -373,7 +373,8 @@ def test_720_inline_layers_skip_the_thought_image(nb3_720):
     assert _persisted_response_index(h) == []
     with h.reopen() as reader:
         row = h.history_entry(reader)
-    # 200 已经拿到图，任务号只是请求头，不留作可取回的回执。
+    # 对账号不能重新激活已结算的回执。
+    assert {item['client_task_id'] for item in row['outputs']} == {_client_task_id(h)}
     assert not row.get('submission_unknown') and not row.get('bound_image_poll')
 
 
