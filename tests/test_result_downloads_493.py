@@ -15,7 +15,7 @@ import threading
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,6 +27,8 @@ from PIL import Image
 _REQUIRED_ROOTS = 'HOME USERPROFILE APPDATA LOCALAPPDATA TMP TEMP TMPDIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR CODEX_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME FIREFLY_RUNTIME_ROOT FIREFLY_PROJECTS_ROOT'.split()
 
 from firefly_projects import ProjectStore, InvalidMutation, ProjectStoreError
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 _REAL_CLIENT = httpx.AsyncClient
 PROVIDER = {'id': 'soon-fixture', 'name': 'Fixture', 'base_url': 'https://api.soonstudio.ai/v1', 'protocol': 'openai'}
@@ -784,7 +786,7 @@ def test_controlled_http_disconnect_then_verified_range(tmp_path, isolated_app):
             self.wfile.write(content[offset:] if offset else content[:131072])
             self.wfile.flush()
             self.close_connection = True
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server = QuietThreadingHTTPServer(('127.0.0.1', 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     path = tmp_path / 'controlled.part'
@@ -803,8 +805,7 @@ def test_controlled_http_disconnect_then_verified_range(tmp_path, isolated_app):
         assert seen[1]['Range'] == 'bytes=131072-'
         assert seen[1]['If-Range'] == '"fixture-v1"'
     finally:
-        server.shutdown()
-        server.server_close()
+        server.stop()
         worker.join(timeout=2)
 
 

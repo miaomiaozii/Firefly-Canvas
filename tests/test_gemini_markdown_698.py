@@ -1,7 +1,7 @@
 import asyncio
 import io
 import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 import threading
 
@@ -12,6 +12,8 @@ import pytest
 
 from app import core
 from app.services import download_route, generation
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 
 @pytest.fixture
@@ -69,7 +71,7 @@ def test_captured_a1_markdown_archives_png_from_loopback(a1_capture_698, a1_nati
             pass
 
     native, posts = a1_native_transport_698
-    with ThreadingHTTPServer(('127.0.0.1', 0), Origin) as origin:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), Origin) as origin:
         thread = threading.Thread(target=origin.serve_forever, kwargs={'poll_interval': 0.01})
         thread.start()
         try:

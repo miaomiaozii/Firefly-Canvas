@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from ctypes import wintypes
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +18,8 @@ from PIL import Image
 
 import main
 from firefly_projects import ProjectStore
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != 'win32', reason='requires Win32 file-sharing semantics'),
@@ -178,7 +180,7 @@ def _provider(kind, log, *, image_url=False):
         def log_message(self, *_args):
             pass
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         base_url = f'{ORIGIN}:{server.server_port}'
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

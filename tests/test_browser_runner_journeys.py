@@ -438,7 +438,7 @@ def _run_guarded(case, root):
             reports.append({"port": self.httpd.server_port, "assertions": assertion_count})
             return result
 
-    class PrivateHTTPServer(http.server.ThreadingHTTPServer):
+    class PrivateHTTPServer(harness.QuietThreadingHTTPServer):
         allow_reuse_address = False
 
         def server_bind(self):
@@ -454,7 +454,7 @@ def _run_guarded(case, root):
             with (root / "ports.log").open("a", encoding="ascii") as log:
                 print(port, file=log)
 
-    http.server.ThreadingHTTPServer = PrivateHTTPServer
+    http.server.ThreadingHTTPServer = harness.QuietThreadingHTTPServer = PrivateHTTPServer
     harness.ConversationBrowserServer = PrivateServer
     harness.browser_popen = browser_process.browser_popen = launch_owned_chrome
     # Excel imports the same harness by its legacy top-level name.

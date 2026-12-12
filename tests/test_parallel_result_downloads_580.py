@@ -8,13 +8,15 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 
 def _png_580(index=0, *, large=False, dimensions=None):
@@ -125,8 +127,7 @@ class _OriginHandler580(BaseHTTPRequestHandler):
                     origin.changed.notify_all()
 
 
-class _LoopbackOrigin580(ThreadingHTTPServer):
-    daemon_threads = True
+class _LoopbackOrigin580(QuietThreadingHTTPServer):
     faults = {'segment-200', 'bad-content-range', 'changed-etag', 'stall'}
     stall_bytes = 128 * 1024
 
@@ -191,8 +192,7 @@ def retrieval_580(tmp_path, monkeypatch):
                 gate.set()
         for gate in origin.range_gates.values():
             gate.set()
-        origin.shutdown()
-        origin.server_close()
+        origin.stop()
         thread.join(timeout=3)
         store.close()
 

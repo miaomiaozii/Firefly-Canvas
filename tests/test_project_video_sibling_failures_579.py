@@ -1,10 +1,11 @@
 import json
 import threading
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
+from tests.quiet_server import QuietThreadingHTTPServer
 from tests.test_project_video_sibling_recovery_579 import (
     SUBMIT,
     _assert_outputs,
@@ -84,7 +85,7 @@ def _failure_provider_579(*, posts=None, polls=None):
         def log_message(self, *_args):
             pass
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         base = f'http://127.0.0.1:{server.server_port}'
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

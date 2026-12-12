@@ -6,7 +6,7 @@ import os
 import socket
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import httpx
@@ -20,6 +20,7 @@ from app.services import result_downloads as rd
 from firefly_projects import ProjectStore, ProjectStoreError
 from tests.test_soon_async_edits_590 import _ASSET_IP, _ASSET_PATH, soon_edits_590  # noqa: F401
 from tests.test_soon_h3_fal_585 import _RESULT, _STATUS, _submit_browser, h3_fal_585  # noqa: F401
+from tests.quiet_server import QuietThreadingHTTPServer
 from tests.test_soon_runware_nb3_680 import _nb3_submit, _set_agent_nb3, nb3_680  # noqa: F401
 
 _PAYLOAD = os.urandom(96 * 1024)
@@ -67,8 +68,7 @@ class _ProxyStub(BaseHTTPRequestHandler):
 
 
 def _serve(handler):
-    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
-    server.daemon_threads = True
+    server = QuietThreadingHTTPServer(('127.0.0.1', 0), handler)
     server.hits, server.stop = [], threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server

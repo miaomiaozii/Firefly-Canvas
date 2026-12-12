@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from tools.browser_process import browser_run
+from tests.quiet_server import QuietThreadingHTTPServer
 CONNECTOR = ROOT / "tools" / "photoshop-asset-connector"
 
 
@@ -29,7 +30,7 @@ def find_browser() -> Path:
 def main() -> int:
     browser = find_browser()
     handler = lambda *args, **kwargs: http.server.SimpleHTTPRequestHandler(*args, directory=str(CONNECTOR), **kwargs)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     profile = Path(tempfile.mkdtemp(prefix="firefly-issue16-connector-browser-"))
@@ -46,7 +47,7 @@ def main() -> int:
         print({"browser": str(browser), "returncode": result.returncode, "required": required, "pass": passed})
         return 0 if passed else 1
     finally:
-        server.shutdown(); server.server_close()
+        server.stop()
         import shutil
         shutil.rmtree(profile, ignore_errors=True)
 

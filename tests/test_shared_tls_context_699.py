@@ -2,7 +2,7 @@
 import ast
 import asyncio
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -20,6 +20,8 @@ import firefly_generation
 from app import core
 from app.routers import api_image_task_query, api_project_library as api
 from app.services import download_route, generation, image_transport, media
+
+from tests.quiet_server import QuietThreadingHTTPServer, QuietThreadingTCPServer
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -56,7 +58,7 @@ class _Origin(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def origin():
-    with ThreadingHTTPServer(('127.0.0.1', 0), _Origin) as server:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), _Origin) as server:
         server.paths = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -217,8 +219,7 @@ class _Capture(socketserver.StreamRequestHandler):
 
 @contextmanager
 def _capture_server():
-    with socketserver.ThreadingTCPServer(('127.0.0.1', 0), _Capture) as server:
-        server.daemon_threads = True
+    with QuietThreadingTCPServer(('127.0.0.1', 0), _Capture) as server:
         server.requests = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

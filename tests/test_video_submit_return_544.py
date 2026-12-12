@@ -3,7 +3,7 @@ import asyncio
 import hashlib
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import httpx
 import pytest
@@ -11,6 +11,7 @@ import pytest
 import main
 from app.services import generation
 from firefly_projects import ProjectStore
+from tests.quiet_server import QuietThreadingHTTPServer
 from tests.test_project_video_generation import small_structural_mp4
 
 
@@ -154,7 +155,7 @@ def test_realtime_and_restart_use_the_same_encoded_target(
                 with main.CANVAS_TASK_LOCK:
                     main.CANVAS_TASKS.pop(task_id, None)
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         base = f'http://127.0.0.1:{server.server_port}'
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

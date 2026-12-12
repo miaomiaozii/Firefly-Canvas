@@ -1849,7 +1849,7 @@
         {
           "module": "tests/photoshop_connector_browser.py",
           "ordinal": 1,
-          "ast_sha256": "09a9baa7de5018d7310199bfdb3216054f80bbb71f626c15607d0d8b6161da7d"
+          "ast_sha256": "fa7075695cab6c9bb02731c90293ed62b232fad385e6bcb34906861f9aef08f5"
         },
         {
           "module": "tests/project_list_browser.py",

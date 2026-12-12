@@ -1,5 +1,5 @@
 """One credential-free Responses route for the explicitly commissioned evaluation."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 from threading import Lock, Thread
 
@@ -7,6 +7,7 @@ import httpx
 
 from tests.eval.trajectory.safety import digest
 from tests.eval.trajectory.stub import Journal
+from tests.quiet_server import QuietThreadingHTTPServer
 
 ENDPOINT = 'http://192.168.10.147:8080/v1'
 MODEL = 'flash-next-turbo-iq3s'
@@ -41,15 +42,14 @@ class ResponsesRelay:
             def do_POST(self):
                 relay.forward(self)
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = QuietThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.base_url = f'http://127.0.0.1:{self.server.server_port}/v1'
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         return self
 
     def __exit__(self, *_):
-        self.server.shutdown()
-        self.server.server_close()
+        self.server.stop()
         self.thread.join()
 
     def forward(self, handler):

@@ -7,7 +7,7 @@ import re
 import socket
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 
 import httpx
@@ -17,6 +17,8 @@ from PIL import Image
 from app.services import download_route
 from app.services import result_downloads as rd
 from firefly_projects import ProjectStoreError
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 _HOST = 'seg-692.test'
 # im.runware.ai sends no ETag and a Last-Modified about a week later than its Date header.
@@ -130,13 +132,14 @@ class _RangeHandler692(BaseHTTPRequestHandler):
                 now = time.monotonic()
                 due = max(now, origin.paced_until)
                 origin.paced_until = due + len(chunk) / origin.rate
-            time.sleep(due - now)
+            # 共用预算会把 due 推到好几百毫秒后；用 closing 等，收尾时不必等它睡完（#755）。
+            if origin.closing.wait(due - now):
+                return
             self.wfile.write(chunk)
             record.sent += len(chunk)
 
 
-class _Origin692(ThreadingHTTPServer):
-    daemon_threads = True
+class _Origin692(QuietThreadingHTTPServer):
 
     def __init__(self):
         super().__init__(('127.0.0.1', 0), _RangeHandler692)
@@ -192,8 +195,7 @@ def seg692(monkeypatch):
     finally:
         if origin.hold is not None:
             origin.hold.set()
-        origin.shutdown()
-        origin.server_close()
+        origin.stop()
         thread.join(timeout=3)
 
 

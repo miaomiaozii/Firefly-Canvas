@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 from firefly_projects import ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
 from tests.native_browser import NativeBrowser
+from tests.quiet_server import QuietThreadingHTTPServer
 
 CLIENT_SCRIPT = ROOT / "tests" / "single_image_pending_placeholder_browser_client.js"
 VIEWPORTS = [(1424, 805), (1008, 673)]
@@ -133,7 +134,7 @@ class SinglePendingPlaceholderServer:
                     return
                 self.api_error("not found", 404)
 
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="single-pending-placeholder-browser", daemon=True)
 
     @property
@@ -144,8 +145,7 @@ class SinglePendingPlaceholderServer:
         self.thread.start()
 
     def close(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        self.httpd.stop()
         self.thread.join(timeout=5)
 
     def wait_for_result(self, start_count: int, timeout: float = 60):

@@ -3,7 +3,7 @@ import copy
 import json
 import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import httpx
 import pytest
@@ -11,6 +11,8 @@ import pytest
 import main
 from app.services import generation
 from firefly_projects import ProjectStore
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 
 MODEL = 'veo3-receipt-test'
@@ -95,7 +97,7 @@ def video_stub(request):
     calls = []
     polling = threading.Event()
     release = threading.Event()
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         base = f'http://127.0.0.1:{server.server_port}'
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

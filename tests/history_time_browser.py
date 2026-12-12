@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from firefly_projects import ProjectNotFound, ProjectStore, RevisionConflict
+from tests.quiet_server import QuietThreadingHTTPServer
 
 CLIENT_SCRIPT = ROOT / "tests" / "history_time_browser_client.js"
 FIXED_CREATED_AT = 1785590605699
@@ -222,7 +223,7 @@ class HistoryTimeServer:
                 except ProjectNotFound as exc:
                     self.api_error(str(exc), 404)
 
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="history-time-browser", daemon=True)
 
     @property
@@ -233,8 +234,7 @@ class HistoryTimeServer:
         self.thread.start()
 
     def close(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        self.httpd.stop()
         self.thread.join(timeout=5)
 
     def wait_for_result(self, start_count: int, timeout: float = 60):

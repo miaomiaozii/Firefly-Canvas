@@ -6,10 +6,12 @@ import subprocess
 import sys
 import textwrap
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop launcher")
@@ -490,7 +492,7 @@ def test_tray_local_http_transport_does_not_redirect_and_times_out(tmp_path, mon
         def log_message(self, *_args):
             pass
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
         listener = threading.Thread(target=http.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
         listener.start()
         port = http.server_port

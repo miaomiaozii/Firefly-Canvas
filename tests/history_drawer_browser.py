@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from firefly_projects import ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
 from tests.native_browser import NativeBrowser
+from tests.quiet_server import QuietThreadingHTTPServer
 
 
 CLIENT_SCRIPT = ROOT / "tests" / "history_drawer_browser_client.js"
@@ -41,7 +42,7 @@ def _history_port_candidates_477() -> list[int]:
     return ports
 
 
-class ExclusiveHistoryHTTPServer(http.server.ThreadingHTTPServer):
+class ExclusiveHistoryHTTPServer(QuietThreadingHTTPServer):
     # SO_REUSEADDR on Windows can share a live listener; never route tests to one.
     allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
 
@@ -544,8 +545,7 @@ class HistoryBrowserServer:
         self.thread.start()
 
     def close(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        self.httpd.stop()
         self.thread.join(timeout=5)
 
 

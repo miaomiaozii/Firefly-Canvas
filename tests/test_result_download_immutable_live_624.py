@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -141,6 +141,9 @@ class _Live624Origin:
 
 @contextmanager
 def _live_624_origin(root, case, live_624_images):
+    # 本文件也作为 -I 子进程脚本运行，那时仓库根不在 sys.path 上，顶层 import tests.* 会失败（#755）。
+    from tests.quiet_server import QuietThreadingHTTPServer
+
     origin = _Live624Origin(root, case, live_624_images)
 
     class Handler(BaseHTTPRequestHandler):
@@ -152,7 +155,7 @@ def _live_624_origin(root, case, live_624_images):
         def log_message(self, *_args):
             pass
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with QuietThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         origin.url = f'http://127.0.0.1:{server.server_port}/synthetic.png'
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
         thread.start()

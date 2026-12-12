@@ -2,7 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import io
 import json
 from pathlib import Path
@@ -14,6 +14,8 @@ from fastapi.testclient import TestClient
 import httpcore
 from PIL import Image
 import pytest
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 
 ORIGIN = 'http://127.0.0.1'
@@ -108,7 +110,7 @@ def browser_batch(request, tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'GLOBAL_LOOP', None)
     monkeypatch.setattr(generation, 'load_upstream_direct', lambda: True)
     with (
-        ThreadingHTTPServer(('127.0.0.1', 0), ImageOriginHandler) as origin,
+        QuietThreadingHTTPServer(('127.0.0.1', 0), ImageOriginHandler) as origin,
         socket.socket() as refused,
         closing(ProjectStore(tmp_path / 'projects', snapshot_delay=0)) as store,
         closing(TestClient(main.app, base_url=ORIGIN, headers={'Origin': ORIGIN})) as client,

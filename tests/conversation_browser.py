@@ -39,6 +39,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from firefly_projects import ProjectStore
+from tests.quiet_server import QuietThreadingHTTPServer
 
 
 CLIENT_SCRIPT = ROOT / "tests" / "conversation_browser_client.js"
@@ -509,7 +510,7 @@ class ConversationBrowserServer:
             def do_DELETE(self):
                 self.forward_to_production()
 
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.httpd = QuietThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="issue-13-conversation-browser", daemon=True)
 
     async def run_lifespan(self):
@@ -563,8 +564,7 @@ class ConversationBrowserServer:
                 self.lifespan_shutdown.wait(30)
                 self.lifespan_future.result(timeout=30)
         finally:
-            self.httpd.shutdown()
-            self.httpd.server_close()
+            self.httpd.stop()
             self.thread.join(timeout=5)
             self.asgi_loop.call_soon_threadsafe(self.asgi_loop.stop)
             self.asgi_thread.join(timeout=5)

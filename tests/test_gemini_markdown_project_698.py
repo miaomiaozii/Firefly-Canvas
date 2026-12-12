@@ -4,7 +4,7 @@ import json
 import re
 import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import httpx
@@ -15,6 +15,7 @@ from app import core
 from app.services import image_transport
 from app.services import result_downloads as rd
 from tests.test_result_download_proxy_682 import _restart, _wait
+from tests.quiet_server import QuietThreadingHTTPServer
 from tests.test_soon_async_edits_590 import _KEY, _PROMPT, _PROVIDER, soon_edits_590  # noqa: F401
 
 
@@ -87,8 +88,7 @@ def native_markdown_project_698(soon_edits_590, monkeypatch):
     h.markdown = part['text']
     h.finish_reason = candidate['finishReason']
     h.rewrite = h.markdown.splitlines()[1].strip()
-    origin = ThreadingHTTPServer(('127.0.0.1', 0), _PngOrigin)
-    origin.daemon_threads = True
+    origin = QuietThreadingHTTPServer(('127.0.0.1', 0), _PngOrigin)
     assert origin.server_port != 3000
     h.origin = origin
     origin.images = {_FIRST_PATH: _png_698(_DIMENSIONS, 'orange'), _SECOND_PATH: _png_698((1024, 1024), 'navy')}
@@ -157,8 +157,7 @@ def native_markdown_project_698(soon_edits_590, monkeypatch):
     try:
         yield h
     finally:
-        origin.shutdown()
-        origin.server_close()
+        origin.stop()
         thread.join(timeout=3)
 
 

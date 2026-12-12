@@ -25,6 +25,7 @@ from tests.test_gemini_markdown_project_698 import (  # noqa: F401
 )
 from tests.test_result_download_proxy_682 import _restart, _wait
 from tests.test_soon_async_edits_590 import _KEY, _PROMPT, _PROVIDER, soon_edits_590  # noqa: F401
+from tests.quiet_server import QuietThreadingTCPServer
 from tests.test_soon_native_retrieve_720 import (  # noqa: F401
     _CLIENT_ID, _GATEWAY_HTML, _MODEL, _RETRY_WORDING, _assert_layers, _client_task_id, _gateway_timeout,
     _inline_response, _start, nb3_720,
@@ -155,8 +156,7 @@ def soon_726(nb3_720, monkeypatch):
     h = nb3_720
     # 事故现场的配置：NB3 显式走 gemini 协议，带参考图也发 generateContent，不转到 images/edits（#591）。
     h.provider.update(model_protocols={_MODEL: 'gemini'})
-    gateway = socketserver.ThreadingTCPServer(('127.0.0.1', 0), _Gateway)
-    gateway.daemon_threads = True
+    gateway = QuietThreadingTCPServer(('127.0.0.1', 0), _Gateway)
     gateway.lock = threading.Lock()
     gateway.posts, gateway.modes = [], ['hold']
     gateway.payload = json.dumps(_inline_response()).encode()
@@ -194,8 +194,7 @@ def soon_726(nb3_720, monkeypatch):
         yield h
     finally:
         gateway.stopping = True
-        gateway.shutdown()
-        gateway.server_close()
+        gateway.stop()
         thread.join(timeout=3)
 
 

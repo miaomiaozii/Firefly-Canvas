@@ -9,7 +9,7 @@ import time
 import unittest
 import wave
 import httpx
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -24,6 +24,8 @@ if str(ROOT) not in sys.path:
 
 import main
 from firefly_projects import ProjectStore
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 
 def box(kind, payload):
@@ -1280,7 +1282,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
             def log_message(self, *_args):
                 return
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         provider = {
@@ -1299,8 +1301,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
             ):
                 asyncio.run(main.execute_project_video_generation(project["id"], request, route, references))
         finally:
-            server.shutdown()
-            server.server_close()
+            server.stop()
             server_thread.join(timeout=2)
 
         self.assertEqual(len(captured), 1)
@@ -1345,8 +1346,8 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
             def log_message(self, *_args):
                 return
 
-        original_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        changed_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        original_server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        changed_server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         original_server.captured = []
         changed_server.captured = []
         threads = [
@@ -1409,8 +1410,7 @@ class ProjectVideoGenerationContractTests(unittest.TestCase):
                     self.assertEqual(task["result"]["history_record"]["actual_provider_id"], original["id"])
         finally:
             for server in (original_server, changed_server):
-                server.shutdown()
-                server.server_close()
+                server.stop()
             for thread in threads:
                 thread.join(timeout=2)
 

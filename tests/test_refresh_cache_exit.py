@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +13,8 @@ import pytest
 
 from app.static_pages import html_response
 from app.backend_source import source_digest
+
+from tests.quiet_server import QuietThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 POWERSHELL = shutil.which("powershell.exe")
@@ -52,7 +54,7 @@ def isolated_refresh(tmp_path, monkeypatch):
         def log_message(self, *_args):
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
     state["url"] = f"http://127.0.0.1:{server.server_port}"
     print(f"#488 owned fixture: pid={os.getpid()} url={state['url']} repo={repo}")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -60,8 +62,7 @@ def isolated_refresh(tmp_path, monkeypatch):
     try:
         yield repo, runtime, projects, state
     finally:
-        server.shutdown()
-        server.server_close()
+        server.stop()
         thread.join(timeout=5)
         assert not thread.is_alive()
         print(f"#488 owned fixture closed: {state['url']}")
