@@ -33,7 +33,10 @@ _IMAGE_OBSERVATION_RESPONSE = ContextVar('image_observation_response', default=N
 _IMAGE_UPLOAD_RETRY_BUDGET = ContextVar('image_upload_retry_budget', default=None)
 # 任务级上传进度回调 (bytes_done, bytes_total)：JSON 请求体是整块 ByteStream，不切片就永远只报 0 和 100%。
 _IMAGE_UPLOAD_PROGRESS = ContextVar('image_upload_progress', default=None)
+_IMAGE_UPLOAD_WATCH = ContextVar('image_upload_watch', default=None)
 _UPLOAD_PROGRESS_CHUNK = 256 * 1024
+# #744 上传看门狗的观测粒度：32 kbit/s 下一块约 16 s，远小于 60 s 停滞时限；按 256 KiB 观测要约 66 s，慢网会误断。
+_UPLOAD_WATCH_CHUNK = 64 * 1024
 
 
 @contextmanager
@@ -43,6 +46,15 @@ def image_upload_progress(callback):
         yield
     finally:
         _IMAGE_UPLOAD_PROGRESS.reset(token)
+
+
+@contextmanager
+def image_upload_watch(callback):
+    token = _IMAGE_UPLOAD_WATCH.set(callback)
+    try:
+        yield
+    finally:
+        _IMAGE_UPLOAD_WATCH.reset(token)
 
 
 @contextmanager
@@ -213,6 +225,11 @@ class _Record:
 
 class _UploadTap(httpx.AsyncByteStream):
     total = 0
+    # 写入观察 watch(written, handed, length)：只在可信传输上装，只有它保证对端收到的字节不超过 handed。
+    # httpcore 写完上一块才取下一块，所以 yield 返回即该块写完；末块写完前断开时 handed 已等于全长。
+    watch = None
+    length = None
+
     def __init__(self, stream, record):
         self.stream, self.record = stream, record
 
@@ -220,15 +237,27 @@ class _UploadTap(httpx.AsyncByteStream):
         data = self.record.data
         data["request_body_yielded_bytes"] = 0
         progress = _IMAGE_UPLOAD_PROGRESS.get()
-        total = self.total
+        total, watch, length = self.total, self.watch, self.length
+        # 按写入块切片，但界面进度仍只在 256 KiB 边界和每段末尾上报，上报频率不变。
+        size = _UPLOAD_WATCH_CHUNK if watch is not None else _UPLOAD_PROGRESS_CHUNK if progress is not None else None
+        if watch is not None:
+            watch(0, 0, length)
         async for chunk in self.stream:
-            pieces = [chunk] if progress is None else [chunk[i:i + _UPLOAD_PROGRESS_CHUNK] for i in range(0, len(chunk), _UPLOAD_PROGRESS_CHUNK)] or [chunk]
-            for piece in pieces:
+            step = size or len(chunk) or 1
+            for start in range(0, max(len(chunk), 1), step):
+                piece = chunk[start:start + step]
+                written = data["request_body_yielded_bytes"]
                 data["request_body_yielded_bytes"] += len(piece)
+                handed = data["request_body_yielded_bytes"]
+                if watch is not None and piece:
+                    watch(written, handed, length)
                 yield piece
-                if progress is not None:
+                if watch is not None and piece:
+                    watch(handed, handed, length)
+                end = start + len(piece)
+                if progress is not None and (end == len(chunk) or end % _UPLOAD_PROGRESS_CHUNK == 0):
                     try:
-                        progress(data["request_body_yielded_bytes"], total)
+                        progress(handed, total)
                     except Exception:
                         pass
 
@@ -439,6 +468,8 @@ class ImageTransportClient(_OriginalAsyncClient):
                 tap.total = 0
             request.stream = tap
             trusted = type(self._transport_for_url(request.url)) is _OriginalHTTPTransport
+            if trusted:
+                tap.watch, tap.length = _IMAGE_UPLOAD_WATCH.get(), _declared_length(request)
 
             trace_failed = False
 

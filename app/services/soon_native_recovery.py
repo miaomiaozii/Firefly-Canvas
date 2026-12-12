@@ -24,7 +24,7 @@ from app.services import generation
 from .generation_failures import (
     ImageSubmitNotSent, UpstreamImageFailure, has_image_acceptance_evidence, redact_failure_detail,
 )
-from .image_transport import shared_tls_context
+from .image_transport import image_upload_watch, shared_tls_context
 from .project_history_settlement import image_candidate_timeout
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,11 @@ FIRST_BYTE_SECONDS = 150.0
 IDLE_SECONDS = 120.0
 FIRST_BYTE_ENV = 'FIREFLY_SOON_NATIVE_FIRST_BYTE_SECONDS'
 IDLE_ENV = 'FIREFLY_SOON_NATIVE_IDLE_SECONDS'
+# #744：请求体连续这么久没有写出任何一块（≤ 64 KiB）才算上传卡死；按进展计时，大图慢传几分钟也不会误断。
+# 比 120 s 写超时短一半、比 30 s 更能容忍慢网；是初始建议值，不是实测分位数。
+UPLOAD_STALL_SECONDS = 60.0
+UPLOAD_STALL_ENV = 'FIREFLY_SOON_NATIVE_UPLOAD_STALL_SECONDS'
+_UPLOAD_STALLED = 'request body stalled'
 
 # 进入取回的原因还有看门狗断开、其他 5xx、连接重置和服务重启，文案不能一律说成网关超时。
 # 节点里一行只放得下十来个字，「不重发、不再扣费」不能落到省略号后面只靠悬停才看得到。
@@ -86,6 +91,10 @@ def failed_message(task_id, reason):
             '请先到服务商用量里核对。')
 
 
+def upload_stalled_not_sent(seconds):
+    return f'上传卡住：连续 {seconds:g} 秒没有写出数据，已主动断开。请求没有完整发出，未提交给服务商，可以重试。'
+
+
 def stalled_without_receipt(task_id):
     """看门狗断开时请求已送达，但这个入口没有落盘回执，不能按任务号取回；只能如实标成结果不明。
 
@@ -109,7 +118,10 @@ def watchdog_seconds(name, default):
 
 
 class SoonResponseStalled(httpx.ReadTimeout):
-    """请求体已送达，但响应迟迟不来或中途断流；连接已主动断开，结果只能按任务号取回。"""
+    """请求体已送达（或末块已交出、可能已送达），但写完、响应头或正文迟迟不来；连接已主动断开，结果只能按任务号取回。
+
+    延用 ReadTimeout 子类，让调用方按「可能已提交」取回或报结果不明，不会当成未发出。
+    """
 
 
 class _ObservedBody(httpx.AsyncByteStream):
@@ -463,16 +475,30 @@ class NativeSubmit:
         # 有回执才能取回，所以只有这时才提前到候选截止前断开，把最后一次查询的时间留出来。
         cut = self.deadline if self.receipted else None
         stall = ''
+        upload_stall = watchdog_seconds(UPLOAD_STALL_ENV, UPLOAD_STALL_SECONDS)
+        # 只有可信传输会报 (written, handed, length)；没报过就不起上传看门狗，照旧由写超时和任务时限收尾。
+        upload = None
+        # 传输层重传时每次从 0 报起；只要有一次把整包交了出去，之后卡住也不能说没发出。
+        handed_whole = False
 
-        def arm(seconds, reason):
+        def arm(seconds, reason, *, capped=True):
             nonlocal stall
             when, stall = loop.time() + seconds, reason
-            if cut is not None and cut < when:
+            if capped and cut is not None and cut < when:
                 when, stall = cut, 'task deadline'
             watchdog.reschedule(when)
 
         def idle():
             arm(watchdog_seconds(IDLE_ENV, IDLE_SECONDS), 'response body idle')
+
+        def watch(written, handed, length):
+            nonlocal upload, handed_whole
+            upload = written, handed, length
+            handed_whole |= length is None or handed >= length
+            # 交出一块不算进展，写完一块（written 追上 handed）才重新计时。不提前到任务截止：
+            # 上传阶段到了截止点仍由任务时限收尾，那时可能只是慢，不能按「写完后断开」去取回。
+            if written == handed and not self.body_sent:
+                arm(upload_stall, _UPLOAD_STALLED, capped=False)
 
         async def trace(name, info):
             self.traced = True
@@ -492,14 +518,28 @@ class NativeSubmit:
         try:
             try:
                 async with watchdog:
-                    response = await self.client.send(request, stream=True)
+                    with image_upload_watch(watch):
+                        response = await self.client.send(request, stream=True)
                     self.headers_received = True
                     await read_native_response(response, self.progress_callback if self.native_progress else None, idle=idle)
             except TimeoutError:
                 if not watchdog.expired():
                     raise
-                # 看门狗只在请求体写完或收到响应头后才起表，到这里请求一定已经送达。
-                raise SoonResponseStalled(stall, request=request) from None
+                if stall != _UPLOAD_STALLED:
+                    # 其余时限都在请求体写完或收到响应头后才起表，到这里请求一定已经送达。
+                    raise SoonResponseStalled(stall, request=request) from None
+                written, _handed, length = upload
+                if not handed_whole:
+                    # 交给传输层的字节上界不到 Content-Length，对端收不到完整请求，不会开始生成。
+                    # 只提示可以重试，Agent 也不自动重发。
+                    logger.warning('%s: request body stalled at %d/%d bytes; disconnected, client task %s withdrawn',
+                                   _log_prefix(), written, length, self.task_id)
+                    raise ImageSubmitNotSent(f'{_UPLOAD_STALLED} at {written}/{length} bytes', agent_replay_safe=False,
+                                             message=upload_stalled_not_sent(upload_stall)) from None
+                # 末块已交给传输层，只是没等到写完：发送缓冲区可能已把整包送达，按可能已提交保留回执。
+                error = SoonResponseStalled(stall, request=request)
+                error._image_submit_may_have_started = True
+                raise error from None
         except ImageSubmitNotSent:
             await self.withdraw()
             raise

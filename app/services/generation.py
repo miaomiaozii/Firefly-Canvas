@@ -2109,7 +2109,7 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
                 stalled = isinstance(exc, soon_native_recovery.SoonResponseStalled)
                 recover_after = f'{type(exc).__name__} ({exc})' if stalled else type(exc).__name__
             elif submit is not None and isinstance(exc, soon_native_recovery.SoonResponseStalled):
-                # 看门狗只在请求体写完后才会断开，上游可能已经在生成；没有回执取不回，不能说成可重试。
+                # 这个异常只在请求体可能已整包送达后才抛，上游可能已经在生成；没有回执取不回，不能说成可重试。
                 raise soon_native_recovery.stalled_without_receipt(submit.task_id) from exc
             elif AGENT_IMAGE_ATTEMPT.get():
                 raise UpstreamImageFailure('图片提交结果无法确认，请先核对服务商任务与用量', uncertain=True) from exc
