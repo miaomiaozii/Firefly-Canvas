@@ -19,6 +19,7 @@ DIR/graph.json.gz、DIR/seed/durations.json（本次分片实测耗时，供刷�
 旧图留作 graph.prev.json.gz。否则保留旧图，未归因清单写进 DIR/decision.json。
 fullpytest 判的 .loadonly 要再逐条在新进程里单独跑一次（结果在 DIR/alone.json）：
 仍红的算红、要归因；单独能过的才算 loadonly，只记进 decision.json，不挡换图。
+回到 xfail 标记预期失败（异常符合 raises）的 strict xfail 算能过：pytest 不把它记为失败，rc 是 0（#750）。
 已知红清单（tools/tia/known_red.json）里有效条目的红按条目的票号归因，转绿的列进 decision.json 要求删条目。
 risk_rules.json 里 l2_only 的用例红了，从旧图 meta.increments 列出选中过它却推迟的合入，供归因。
 退出码：0 已安装（--no-install 时为可安装）；1 保留旧图；2 前置条件不满足或用法错误；

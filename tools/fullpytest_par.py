@@ -7,8 +7,9 @@
 Each run owns a new <directory>/<label>/, with <label>-s<N>.log, an optional
 <label>-rerun.log, and <label>.{failed,new,loadonly,json,done}. The .failed
 list is the raw first-pass failure IDs; .new holds non-baseline failures not
-shown to pass on the diagnostic serial rerun (or all candidates with --no-rerun).
-.loadonly holds candidates that passed on rerun. An explicitly supplied
+shown to recover on the diagnostic serial rerun (or all candidates with --no-rerun).
+.loadonly holds candidates that passed on rerun, or failed there as their xfail
+mark declares (the exception matched its `raises`; #750). An explicitly supplied
 --baseline only affects classification, never the verdict. The default is empty.
 Exit and .done status: 0 clean, 1 failures or policy violations, 2 incomplete.
 No .done means no verdict. Treat test logs as private run evidence.
@@ -128,6 +129,7 @@ class PytestEvidence:
         self.phases: dict[str, dict[str, str]] = defaultdict(dict)
         self.failed: set[str] = set()
         self.not_passed: set[str] = set()
+        self.xfailed: set[str] = set()
         self.duplicate_phase = False
 
     def pytest_collection_finish(self, session) -> None:
@@ -177,6 +179,7 @@ class PytestEvidence:
             'deselected': self.deselected,
             'failed': sorted(self.failed),
             'passed': sorted(finished - self.not_passed - self.failed),
+            'xfailed': sorted((finished & self.xfailed) - self.failed),
         }
 
 
@@ -246,6 +249,22 @@ def _fullpytest_native_policy(pytest, scope, tree: Path, run_root: Path):
     return NativeChildren()
 
 
+def _fullpytest_expected_xfail(pytest, evidence: PytestEvidence):
+    class ExpectedXfail:
+        # Outermost wrapper: runs after pytest's skipping plugin has turned a matching exception into xfail.
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_makereport(self, item, call):
+            report = yield
+            # #750: only the mark's verdict says the declared gap is back. An imperative pytest.xfail()
+            # (or run=False) is reported the same way but proves no more than a skip.
+            if (report.skipped and hasattr(report, 'wasxfail') and call.excinfo is not None
+                    and not isinstance(call.excinfo.value, pytest.xfail.Exception)):
+                evidence.xfailed.add(report.nodeid)
+            return report
+
+    return ExpectedXfail()
+
+
 def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
     # sitecustomize import errors are ordinarily just warnings: refuse to start
     # pytest itself unless the expected bootstrap is already active.
@@ -266,7 +285,7 @@ def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
 
     evidence = PytestEvidence(receipt.with_name('failures.jsonl'))
     native_policy = _fullpytest_native_policy(pytest, scope, Path.cwd().resolve(), guard_root.parent)
-    plugins = [evidence, native_policy]
+    plugins = [evidence, native_policy, _fullpytest_expected_xfail(pytest, evidence)]
     listed = receipt.with_name('targets.txt')
     if listed.is_file():
         plugins.append(ShardFiles(Path.cwd(), listed.read_text(encoding='utf-8').splitlines()))
@@ -413,12 +432,13 @@ def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> di
     failed, valid_failure_log = failed_ids(root / 'failures.jsonl')
     reported_failures = node_ids(receipt.get('failed'))
     passed = node_ids(receipt.get('passed'))
+    xfailed = node_ids(receipt.get('xfailed'))
     collected = receipt.get('collected')
     finished = receipt.get('finished')
     complete = (receipt.get('complete') is True and receipt.get('rc') == execution['rc'] == int(bool(failed))
                 and type(collected) is int and collected > 0 and collected == finished
                 and receipt.get('deselected') == 0 and valid_failure_log
-                and failed == reported_failures and not failed & passed)
+                and failed == reported_failures and not failed & (passed | xfailed))
     incomplete = execution['incomplete'] or (None if complete else 'pytest did not attest complete execution')
     try:
         summary, counts = summary_counts(read_log(output / f'{name}.log'))
@@ -432,6 +452,7 @@ def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> di
         **execution, 'incomplete': incomplete, 'summary': summary, 'counts': counts,
         'collected': collected, 'finished': finished, 'deselected': receipt.get('deselected'),
         'failed': sorted(failed | reported_failures), 'passed': sorted(passed) if complete else [],
+        'xfailed': sorted(xfailed) if complete else [],
         'guard_events': gate.summarize_guard_events(events),
         'marked_children': [{key: event[key] for key in ('nodeid', 'executable', 'reason') if key in event}
                             for event in events if event.get('kind') == 'pytest-marked-child'],
@@ -446,12 +467,12 @@ def retry_target(nodeid: str) -> str:
     return nodeid.split('[', 1)[0] if nodeid.count('[') != nodeid.count(']') else nodeid
 
 
-def rerun_passed(nodeid: str, passed: set[str], failed: set[str]) -> bool:
+def rerun_recovered(nodeid: str, recovered: set[str], failed: set[str]) -> bool:
     target = retry_target(nodeid)
     if target == nodeid:
-        return nodeid in passed
+        return nodeid in recovered
     # Pytest cannot always address an unbalanced parameter ID directly.
-    return nodeid in passed and not any(item.split('[', 1)[0] == target for item in failed)
+    return nodeid in recovered and not any(item.split('[', 1)[0] == target for item in failed)
 
 
 def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[str],
@@ -478,6 +499,7 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
             failed.update(result['failed'])
             totals.update(result['counts'])
             result.pop('passed', None)
+            result.pop('xfailed', None)
             shards.append({'shard': index, 'paths': group, 'planned': planned[index], **result})
         broken = [shard['shard'] for shard in shards if shard['incomplete']]
         candidates = failed - baseline
@@ -497,10 +519,11 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
                 gate.blocking_guard_events(gate.read_guard_events(rerun_proxy_events, []))
             )
             proxy_blocked.update(rerun['blocking_proxy_events'])
-            passed = set(rerun.pop('passed'))
+            # #750: failing as its xfail mark declares is the test's expected state, as a pass is.
+            recovered = set(rerun.pop('passed')) | set(rerun['xfailed'])
             if not any(rerun[key] for key in ('incomplete', 'blocking_guard_events', 'blocking_proxy_events', 'retry_events')):
                 again = set(rerun['failed'])
-                loadonly = {nodeid for nodeid in candidates if rerun_passed(nodeid, passed, again)}
+                loadonly = {nodeid for nodeid in candidates if rerun_recovered(nodeid, recovered, again)}
     new = candidates - loadonly
     for name, rows in (('failed', failed), ('new', new), ('loadonly', loadonly)):
         (output / f'{label}.{name}').write_text(''.join(row + '\n' for row in sorted(rows)), encoding='utf-8', newline='\n')
