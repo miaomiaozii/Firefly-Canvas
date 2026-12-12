@@ -28,6 +28,7 @@ from app.services.generation_failures import (
 )
 from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
+from firefly_generation import requested_image_action
 from firefly_projects import ProjectStore
 
 BASE = Path(__file__).resolve().parents[1]
@@ -92,11 +93,13 @@ def auth(runtime, monkeypatch, tmp_path):
     modules = {}
     for name in ('app', 'app.services', 'app.core', 'firefly_generation', 'app.services.generation',
                  'app.services.providers', 'app.services.image_transport', 'app.services.result_downloads',
+                 'app.services.image_actions',
                  'app.services.agent_ops_async'):
         module = types.ModuleType(name)
         module.__path__ = []
         modules[name] = module
         monkeypatch.setitem(sys.modules, name, module)
+    bind_result_auth_ast('app/services/image_actions.py', {'grouped_image_action'}, modules['app.services.image_actions'].__dict__)
     modules['app.services'].soon_h3_fal = soon_h3_fal
     modules['app.services'].soon_runware = soon_runware
     modules['app.services'].soon_native_recovery = soon_native_recovery
@@ -109,6 +112,7 @@ def auth(runtime, monkeypatch, tmp_path):
     modules['app.services.agent_ops_async'].run_blocking_to_completion = _run_blocking_to_completion
     modules['app.core'].extract_task_id = lambda raw: raw.get('task_id')
     modules['firefly_generation'].is_soon_provider = ns['is_soon_provider']
+    modules['firefly_generation'].requested_image_action = requested_image_action
     modules['app.services.generation'].image_task_url_for_provider = ns['image_task_url_for_provider']
     modules['app.services.generation'].Image429RetryBudget = ns['Image429RetryBudget']
     ns['_image_generation'] = modules['app.services.generation']

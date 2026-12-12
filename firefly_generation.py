@@ -350,6 +350,13 @@ def soon_matting_mode(provider: Mapping[str, Any] | None, model: str) -> str:
     return ""
 
 
+def requested_image_action(parameters: Mapping[str, Any] | None) -> str:
+    # 路由和重试预算在正式校验前就要识别付费动作，空字典等非法参数也不能回落到普通生图。
+    if not isinstance(parameters, Mapping):
+        return ""
+    return next((key for key in ("layer_split", "matting", "upscale") if parameters.get(key) is not None), "")
+
+
 def is_soon_openrouter_video_model(provider: Mapping[str, Any] | None, model: str) -> bool:
     # soon 的 openrouter/* 视频模型只在 openrouter 渠道分组可用（默认分组回 model_group_unavailable），
     # 走 /openrouter/v1/videos，格式同 OpenRouter 视频 API。
@@ -577,6 +584,7 @@ def normalize_image_model_capabilities(
             normalized["sizes"].extend(GEMINI_NATIVE_NB3_8K_SIZES)
             if is_soon_native_layer_split_route(provider, model):
                 normalized["layer_split"] = True
+                normalized["upscale"] = ["2k", "4k", "8k"]
         elif "resolutions" in normalized:
             normalized["resolutions"] = [tier for tier in normalized["resolutions"] if tier.strip().casefold() != "8k"]
         normalized.setdefault("media_types", ["image"])

@@ -11843,7 +11843,11 @@ function smartImageExtractionRoutes(node){
     const caps = provider.image_model_capabilities;
     // 拆层要求显式选中模型；抠图按物体数选线路，只能在当前服务商已启用的模型中查找。
     const matting = kind => provider.image_models.find(model => caps?.[model]?.matting === kind);
-    return {providerId, providerName, single:matting('single'), multi:matting('multi'),
+    const tiers = caps?.[selectedModel]?.upscale;
+    const targets = Array.isArray(tiers) ? ['2k','4k','8k'].filter(tier => tiers.includes(tier)) : [];
+    const providerLabel = providerName === providerId ? providerId : `${providerName} (${providerId})`;
+    return {providerId, providerName, providerLabel, single:matting('single'), multi:matting('multi'),
+        targets, upscale:targets.length && !smartNodeInFlight(node) ? selectedModel : '',
         split:selectedModel && caps?.[selectedModel]?.layer_split === true ? selectedModel : ''};
 }
 function smartImageToolbarActions(node, media, multi){
@@ -11870,6 +11874,8 @@ function smartImageToolbarActions(node, media, multi){
         {key:'layer-split', icon:'layers', label:tr('smart.layerSplitAction'), enabled:Boolean(routes.split)},
         {key:'matting', icon:'focus', label:tr('smart.mattingAction'), enabled:matting,
             status:!matting && oneImage && projectImage && node.images?.length === 1 ? tr('smart.mattingUnavailable') : ''},
+        {key:'ai-upscale', icon:'maximize-2', label:tr('smart.upscaleAction'), enabled:Boolean(routes.upscale),
+            status:!routes.upscale && oneImage && projectImage && node.images?.length === 1 ? tr('smart.upscaleUnavailable') : ''},
         {key:'outpaint', icon:'expand', label:tr('smart.nodeToolbarOutpaint'), enabled:oneImage},
         {key:'brush', icon:'paintbrush', label:tr('smart.nodeToolbarBrush'), enabled:oneImage},
         {key:'grid', icon:'grid-3x3', label:tr(imageCount > 1 ? 'smart.nodeToolbarGridJoin' : 'smart.nodeToolbarGridSplit'), enabled:oneImage},
@@ -12083,7 +12089,7 @@ function runSmartNodeToolbarAction(nodeId, action){
         if(smartImageToolbarPsConnected === true) void sendSmartNodeImageToPhotoshop(node, index);
         return;
     }
-    if(action === 'layer-split' || action === 'matting') return openSmartImageExtraction(node, action);
+    if(['layer-split','matting','ai-upscale'].includes(action)) return openSmartImageExtraction(node, action);
     if(action === 'local-edit'){
         createLocalEditNodeFromImage(nodeId, index);
         return;
@@ -12127,7 +12133,6 @@ function prepareSmartMatting(dialog, routes, submit){
     const route = dialog.querySelector('[data-route]');
     const cost = dialog.querySelector('[data-cost]');
     const error = dialog.querySelector('[data-error]');
-    const provider = routes.providerName === routes.providerId ? routes.providerId : `${routes.providerName} (${routes.providerId})`;
     input.value = '';
     placement.value = 'original';
     let preview;
@@ -12141,7 +12146,7 @@ function prepareSmartMatting(dialog, routes, submit){
         error.textContent = !valid ? (input.value ? tr('smart.mattingInvalid') : '')
             : !model ? tr(single ? 'smart.mattingMissingSingle' : 'smart.mattingMissingMulti') : '';
         const description = trf(single ? 'smart.mattingSingle' : 'smart.mattingMulti', {n:objects.length});
-        route.textContent = submit.disabled ? '' : `${provider} · ${model}\n${description}`;
+        route.textContent = submit.disabled ? '' : `${routes.providerLabel} · ${model}\n${description}`;
         cost.textContent = submit.disabled ? '' : tr(single ? 'smart.mattingSingleCost' : 'smart.layerSplitCost');
         preview = submit.disabled ? null : {value:input.value, line, objects, placement:placement.value};
     };
@@ -12158,17 +12163,68 @@ function prepareSmartMatting(dialog, routes, submit){
         clear(){ input.oninput = placement.onchange = null; }
     };
 }
+async function smartUpscaleDimensions(assetId){
+    const size = await loadSmartOriginalImageDimensions(projectMediaUrl(assetId));
+    if(!Number.isInteger(size?.w) || !Number.isInteger(size?.h)) return null;
+    const {w,h} = size;
+    const valid = Math.min(w,h) >= 16 && Math.max(w,h) <= 16384 && w*h <= 8192**2 && Math.max(w,h) <= 8*Math.min(w,h);
+    // #681：8K 门槛按两个方向各自向上取整，不能用总像素数近似。
+    return {w,h,valid, direct8k:valid && (Math.ceil(w/32)*Math.ceil(h/32) > 2048 || Math.max(w,h) >= 4096)};
+}
+function prepareSmartUpscale(dialog, routes, submit, sourceId){
+    const target = dialog.querySelector('[data-target]');
+    const size = dialog.querySelector('[data-size]');
+    const error = dialog.querySelector('[data-error]');
+    const cost = dialog.querySelector('[data-cost]');
+    const warning = dialog.querySelector('[data-warning]');
+    dialog.querySelector('[data-route]').textContent = `${routes.providerLabel} · ${routes.upscale}`;
+    size.textContent = tr('smart.upscaleLoading');
+    target.value = routes.targets[0];
+    let dimensions, steps;
+    function preview(){
+        const staged = target.value === '8k' && !dimensions?.direct8k;
+        steps = staged ? ['2k','8k'] : [target.value];
+        const supported = steps.every(tier => routes.targets.includes(tier));
+        submit.disabled = !dimensions?.valid || !supported;
+        error.textContent = dimensions === undefined ? '' : !dimensions ? tr('smart.upscaleUnknown')
+            : !dimensions.valid ? tr('smart.upscaleLimits') : !supported ? tr('smart.upscaleUnavailable') : '';
+        cost.textContent = submit.disabled ? '' : staged ? tr('smart.upscaleTwoCharges')
+            : trf('smart.upscaleCost', {tier:target.value.toUpperCase()});
+        warning.textContent = !submit.disabled && staged ? tr('smart.upscaleTwoSteps') : '';
+    }
+    for(const option of target.options || []) option.disabled = !routes.targets.includes(option.value);
+    target.onchange = preview;
+    preview();
+    smartUpscaleDimensions(sourceId).then(result => {
+        if(!dialog.open || target.onchange !== preview) return;
+        dimensions = result;
+        size.textContent = result ? trf('smart.upscaleSize', result) : '';
+        preview();
+    });
+    return {
+        read(){
+            if(submit.disabled || steps.at(-1) !== target.value){
+                preview();
+                return null;
+            }
+            return {line:'upscale', steps};
+        },
+        clear(){ target.onchange = null; }
+    };
+}
 function openSmartImageExtraction(node, action){
     const routes = smartImageExtractionRoutes(node);
     const matting = action === 'matting';
-    if(matting ? !routes.single && !routes.multi : !routes.split) return;
-    const dialog = document.getElementById(matting ? 'smartMattingDialog' : 'smartLayerSplitDialog');
+    const upscale = action === 'ai-upscale';
+    if(upscale ? !routes.upscale : matting ? !routes.single && !routes.multi : !routes.split) return;
+    const dialog = document.getElementById(upscale ? 'smartUpscaleDialog' : matting ? 'smartMattingDialog' : 'smartLayerSplitDialog');
     if(!dialog || dialog.open) return;
     const scope = imageToolScope();
     const sourceId = node.images[0].asset_id;
     const cancel = dialog.querySelector('[data-cancel]');
     const submit = dialog.querySelector('[data-submit]');
-    const form = matting ? prepareSmartMatting(dialog, routes, submit) : prepareSmartLayerSplit(dialog);
+    const form = upscale ? prepareSmartUpscale(dialog, routes, submit, sourceId)
+        : matting ? prepareSmartMatting(dialog, routes, submit) : prepareSmartLayerSplit(dialog);
     dialog.querySelector('[data-group]').textContent = node.title || tr('smart.nodeTitleImage');
     dialog.onkeydown = event => event.stopPropagation();
     dialog.addEventListener('close', () => {
@@ -12182,33 +12238,84 @@ function openSmartImageExtraction(node, action){
         const options = form.read();
         if(!options) return;
         dialog.close();
-        const {line, image_parameters} = options;
-        const source = canvasState.nodes.find(item => item.id === node.id);
-        const current = smartImageExtractionRoutes(source);
-        const ids = selectedNodeIds();
-        if(!imageToolScopeIsCurrent(scope) || canvas.versionRestoreRequiresReload || ids.length !== 1 || ids[0] !== node.id
-            || source?.images?.[0]?.asset_id !== sourceId || current.providerId !== routes.providerId || current[line] !== routes[line]
-            || (matting && current.providerName !== routes.providerName)){
-            toast(tr(matting ? 'smart.mattingChanged' : 'smart.layerSplitChanged'));
-            return;
-        }
-        const boxes = canvasState.nodes.map(nodeRect);
-        const rect = boxes[canvasState.nodes.indexOf(source)];
-        const {boxW:w, boxH:h} = getSingleImageLayoutSize({w:1,h:1});
-        const spot = CanvasPlacement.findFreeSpot({x:rect.x + rect.width + 80, y:rect.y}, {w,h}, boxes);
-        const target = createNode(spot.x, spot.y, [], {select:false, deferCommit:true,
-            title:`${tr(matting ? 'smart.mattingTitle' : 'smart.layerSplitTitle')} · ${source.title || tr('smart.nodeTitleImage')}`});
-        // #703 的 background 是 Runware 协议枚举。原生通道由服务端指定透明，不透传该字段。
-        const runwareAlphaMode = 'transparent';
-        const requestPayload = {
-            prompt:matting ? '抠出物体' : '图层拆分', routing_mode:'manual', provider_id:routes.providerId, model:routes[line],
-            reference_asset_ids:[sourceId], n:1, aspect_ratio:'1:1', result_node_id:target.id, image_parameters,
-            ...(line === 'single' ? {size:'1024x1024', resolution:'1k', background:runwareAlphaMode, output_format:'png'}
-                : {size:'2048x2048', resolution:'2k'})
+        const changed = () => toast(tr(upscale ? 'smart.upscaleChanged' : matting ? 'smart.mattingChanged' : 'smart.layerSplitChanged'));
+        if(!imageToolScopeIsCurrent(scope)) return changed();
+        // 保存时正常合并也会替换 canvas 对象。跨步骤须核对项目保存会话和回滚代次。
+        const state = smartCanvasPendingState();
+        const epoch = state.authorityEpoch;
+        const currentSource = () => {
+            const source = canvasState.nodes.find(item => item.id === node.id);
+            const current = smartImageExtractionRoutes(source);
+            const ids = selectedNodeIds();
+            if(projectCanvasSaveIsCurrent(state) && state.authorityEpoch === epoch && ids.length === 1 && ids[0] === node.id
+                && source?.images?.[0]?.asset_id === sourceId && current.providerId === routes.providerId
+                && current[options.line] === routes[options.line] && current.providerName === routes.providerName
+                && (!upscale || options.steps.every(tier => current.targets.includes(tier)))) return source;
+            changed();
+            return null;
         };
-        return submitApprovedImageGeneration(target, {count:1, prompt:requestPayload.prompt, requestPayload});
+        return submitSmartImageExtraction(currentSource, routes, options);
     };
     dialog.showModal();
+}
+async function submitSmartImageExtraction(currentSource, routes, {line, image_parameters, steps}){
+    const upscale = line === 'upscale';
+    const matting = line === 'single' || line === 'multi';
+    let intermediate;
+    const currentInput = () => {
+        const source = currentSource();
+        if(!source || !intermediate) return source;
+        const input = canvasState.nodes.find(item => item.id === intermediate.nodeId);
+        const image = input?.images?.[0];
+        if(input?.images?.length === 1 && image?.asset_id === intermediate.assetId
+            && (!intermediate.outputId || image.output_id === intermediate.outputId)
+            && !smartNodeInFlight(input) && smartImageToolbarCanEdit(input, smartImageToolbarMedia(input))
+            && canvas.connections.some(edge => edge.kind === 'input' && edge.from === source.id && edge.to === input.id)) return input;
+        toast(tr('smart.upscaleChanged'));
+        return null;
+    };
+    for(const resolution of steps || [line === 'single' ? '1k' : '2k']){
+        const input = currentInput();
+        if(!input) return;
+        const boxes = canvasState.nodes.map(nodeRect);
+        const rect = boxes[canvasState.nodes.indexOf(input)];
+        const {boxW:w, boxH:h} = getSingleImageLayoutSize({w:1,h:1});
+        const spot = CanvasPlacement.findFreeSpot({x:rect.x + rect.width + 80, y:rect.y}, {w,h}, boxes);
+        const title = upscale ? `${tr('smart.upscaleTitle')} · ${resolution.toUpperCase()}`
+            : `${tr(matting ? 'smart.mattingTitle' : 'smart.layerSplitTitle')} · ${input.title || tr('smart.nodeTitleImage')}`;
+        const target = createNode(spot.x, spot.y, [], {select:false, deferCommit:true, title});
+        if(upscale && !connectInputNode(input.id, target.id)) return;
+        const side = parseInt(resolution, 10) * 1024;
+        // #703 的 background 是 Runware 协议枚举。原生通道由服务端决定是否透明。
+        const runwareAlphaMode = 'transparent';
+        const requestPayload = {
+            prompt:upscale ? `AI 放大 · ${resolution.toUpperCase()}` : matting ? '抠出物体' : '图层拆分',
+            routing_mode:'manual', provider_id:routes.providerId, model:routes[line],
+            reference_asset_ids:[input.images[0].asset_id], n:1, aspect_ratio:'1:1', result_node_id:target.id,
+            image_parameters:upscale ? {upscale:{target:resolution}} : image_parameters,
+            size:`${side}x${side}`, resolution,
+            ...(line === 'single' ? {background:runwareAlphaMode, output_format:'png'} : {})
+        };
+        const outcome = await submitApprovedImageGeneration(target, {count:1, prompt:requestPayload.prompt, requestPayload},
+            upscale ? latest => currentInput() && !latest.images?.length
+                && canvas.connections.some(edge => edge.kind === 'input' && edge.from === input.id && edge.to === latest.id) : null);
+        // 两步授权只在本次前台确认的闭包中有效。断线取回、刷新和手动重试都只能结算各自的单步。
+        if(steps?.length !== 2 || intermediate || !outcome?.succeeded) return;
+        const {taskId, result} = outcome.completed?.[0] || {};
+        const record = result?.history_record;
+        if(!taskId || record?.task_id !== taskId || record.idempotency_key !== outcome.idempotencyKey
+            || record.status !== 'succeeded' || result.result_node_id !== target.id
+            || record.result_node_id !== target.id || record.outputs?.length !== 1 || !record.outputs[0]?.asset_id){
+            toast(tr('smart.upscaleStopped'));
+            return;
+        }
+        intermediate = {nodeId:target.id, assetId:record.outputs[0].asset_id, outputId:record.outputs[0].output_id};
+        if(!currentInput()) return;
+        if(!(await smartUpscaleDimensions(intermediate.assetId))?.direct8k){
+            toast(tr('smart.upscaleStopped'));
+            return;
+        }
+    }
 }
 function smartGroupExportLayers(group, refs){
     const members = smartGroupMembers(group);

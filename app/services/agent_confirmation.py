@@ -361,7 +361,7 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
         state.origin = origin
     owned = _owned_entity(project, actor, tool, params, canvas, session._current_turn_id) if tool in (
         'canvas.delete_node', 'canvas.delete_edge', 'canvas.disconnect') else False
-    paid_edit = tool in ('canvas.edit_erase', 'canvas.edit_matting') or (
+    paid_edit = tool in ('canvas.edit_erase', 'canvas.edit_matting', 'canvas.edit_upscale') or (
         tool == 'canvas.edit_outpaint' and params.get('fill') is True)
     paid = paid_edit or tool in ('generate.trigger', 'generate.retry', 'canvas.batch_edit')
     if owned or (allow_automatic and not paid_edit and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):

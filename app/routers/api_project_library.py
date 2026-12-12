@@ -142,11 +142,17 @@ def project_image_request(payload: ProjectImageGenerationRequest) -> ImageGenera
         split = payload.image_parameters.layer_split
         matting = payload.image_parameters.matting
         single = matting and len(matting.objects) == 1
+        upscale = payload.image_parameters.upscale
         if (payload.n != 1 or len(payload.reference_asset_ids) != 1 or any(payload.reference_roles)
                 or payload.routing_mode != 'manual' or not payload.model or payload.angle_preset not in ('none', '')
                 or getattr(payload, 'loop_intent', None)):
             raise HTTPException(status_code=400, detail='图片操作只允许单张原图，不支持遮罩、附加参考图或其他生图选项')
-        if single:
+        if upscale:
+            side = int(upscale.target[0]) * 1024
+            if (payload.background or payload.output_format or payload.resolution != upscale.target
+                    or payload.size != f'{side}x{side}' or payload.aspect_ratio != '1:1' or payload.quality != 'auto'):
+                raise HTTPException(status_code=400, detail='AI 放大仅指定目标档位，不能修改画幅或输出格式。')
+        elif single:
             if (payload.background, payload.output_format, payload.resolution) != ('transparent', 'png', '1k'):
                 raise HTTPException(status_code=400, detail='单物体抠图需要 1K 透明 PNG')
         elif payload.background not in ('', 'default') or payload.output_format or (matting and payload.resolution != '2k'):
@@ -903,6 +909,8 @@ def _candidate_failure_http_status(exc):
 
 def project_image_executed_prompt(payload):
     if payload.image_parameters:
+        if payload.image_parameters.upscale:
+            return ''
         if payload.image_parameters.matting:
             return image_actions.matting_prompt(payload.image_parameters.matting)
         split = payload.image_parameters.layer_split
@@ -1138,9 +1146,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         queued_route = (h3_route or bool(selected and soon_runware.runware_nb3_matches(selected, route.model))
                         or any(slot.get('soon_runware') for slot in restored))
     action = payload.image_parameters
-    matting = action and action.matting
     layer_batch = bool(action and image_actions.grouped_image_action(action.model_dump()))
-    agent_poll = bool((batch_item or queued_route or matting) and metadata.get('op_id') and metadata.get('source_node_id'))
+    agent_poll = bool((batch_item or queued_route or action) and metadata.get('op_id') and metadata.get('source_node_id'))
     provider_errors = {}
     received_output = False
     retry_missing_count = 0
@@ -4098,7 +4105,9 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
     try:
         action = payload.image_parameters
         matting = action and action.matting
-        if action and (prepared or (hooks and not (matting and hooks.context.tool == 'canvas.edit_matting'))):
+        upscale = action and action.upscale
+        tool = 'canvas.edit_matting' if matting else 'canvas.edit_upscale' if upscale else None
+        if action and (prepared or (hooks and hooks.context.tool != tool)):
             raise HTTPException(status_code=400, detail='此图片操作不支持该提交方式')
         request_snapshot = prepared[0] if prepared else project_image_request(payload)
         planned = {image.asset_id for image in hooks.legacy_images} if hooks else set()
@@ -4106,11 +4115,16 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
             if asset_id not in planned:
                 record = await asyncio.to_thread(_app_main.project_store_call, 'media_record', project_id, asset_id)
                 require_project_image_reference(record, asset_id)
-                if action:
+                if upscale:
+                    steps = await asyncio.to_thread(image_actions.upscale_steps, record['path'], upscale.target)
+                    # 一次项目任务对应一笔计费；两步必须由确认过的前台或 Agent 分别提交。
+                    if len(steps) != 1:
+                        raise HTTPException(status_code=400, detail='原图不能直接放大到 8K，请先放大到 2K。')
+                elif action:
                     request_snapshot = await asyncio.to_thread(layer_split_results.split_snapshot, request_snapshot, record,
                                                                runware=bool(matting and len(matting.objects) == 1))
         providers = [] if prepared else _app_main.load_api_providers()
-        if matting and hooks:
+        if action and hooks:
             providers = [hooks.approved_provider]
         route = prepared[1] if prepared else route_canvas_image(
             request_snapshot, payload, providers, _app_main.route_image_generation,
@@ -4125,13 +4139,14 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
     _require_background_route(payload, route, hooks)
     if action:
         provider = hooks.approved_provider if hooks else get_api_provider(route.provider_id)
-        if matting:
+        if matting or upscale:
             try:
-                model = image_actions.matting_model(provider, len(matting.objects))
+                model = (image_actions.upscale_model(provider, upscale.target) if upscale
+                         else image_actions.matting_model(provider, len(matting.objects)))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if model != route.model:
-                raise HTTPException(status_code=400, detail='抠图通道与物体数量不匹配，请重新确认。')
+                raise HTTPException(status_code=400, detail='图片操作与选定通道不匹配，请重新确认。')
         elif not is_soon_native_layer_split_route(provider, route.model):
             raise HTTPException(status_code=400, detail='图层拆分只支持 soon 原生 Nano Banana 3。')
         # Agent 的空结果节点在 register 的受保护事务中创建。

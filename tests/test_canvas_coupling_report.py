@@ -230,10 +230,11 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #738: a proven rollback retires task projections along with the old save anchor.
         # #718: layer exports must share original media lookup, download verification and receipts.
         # #721: reuse project scope, placeholder geometry and the approved one-POST path.
+        # #681: each upscale step checks the original asset and links its own result.
         self.assertEqual(rev["reverse_names"], 300)
-        self.assertEqual(rev["reverse_core_refs"], 1116)
+        self.assertEqual(rev["reverse_core_refs"], 1118)
         self.assertEqual(rev["core_dominant_names"], 198)
-        self.assertEqual(rev["core_dominant_core_refs"], 908)
+        self.assertEqual(rev["core_dominant_core_refs"], 910)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):

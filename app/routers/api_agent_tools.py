@@ -25,7 +25,7 @@ from typing import Callable
 
 from app.services.agent_node_state import ownership_fields, project_nodes
 from app.services.agent_confirmation import (
-    generation_settlement, image_primary_routes_line, originating_turn, resumable, validate_pending,
+    Origin, generation_settlement, image_primary_routes_line, originating_turn, resumable, validate_pending,
 )
 
 import sys as _sys
@@ -2090,7 +2090,7 @@ def _validate_approved_generation(project_id, node_id, plan):
     return admit
 
 
-def _generation_result_builder(node_id, result_node_id, agent_node_id, prompt):
+def _generation_result_builder(node_id, result_node_id, agent_node_id, prompt, *, edge=None):
     creation = ownership_fields(agent_node_id)
     result_template = {
         "id": result_node_id,
@@ -2112,10 +2112,15 @@ def _generation_result_builder(node_id, result_node_id, agent_node_id, prompt):
         result_node = {**result_template, "w": w, "h": h}
         if frame is not None:
             result_node, frame = agent_frame.place_in_frame(frame, result_node, nodes)
-            return [{"op": "upsert_node", "node": result_node}, {"op": "upsert_node", "node": frame}]
-        memberships = {identity for group in groups for identity in group.get("items") or []}
-        result_node = agent_frame.next_to_source(source, result_node, nodes.values(), memberships)
-        return [{"op": "upsert_node", "node": result_node}]
+        else:
+            memberships = {identity for group in groups for identity in group.get("items") or []}
+            result_node = agent_frame.next_to_source(source, result_node, nodes.values(), memberships)
+        mutations = [{"op": "upsert_node", "node": result_node}]
+        if frame is not None:
+            mutations.append({"op": "upsert_node", "node": frame})
+        if edge is not None:
+            mutations.append({"op": "upsert_edge", "edge": edge})
+        return mutations
 
     return build_result
 
@@ -2680,7 +2685,8 @@ def recovered_generation_writer(project_id, durable):
             return None
         root = next((record for record in family if record['op_id'] == op_id and not record['undone']), None)
         if root is None or root['tool'] not in {
-                'generate.trigger', 'generate.retry', 'canvas.batch_edit', 'generate.request_batch', 'canvas.edit_matting'}:
+                'generate.trigger', 'generate.retry', 'canvas.batch_edit', 'generate.request_batch',
+                'canvas.edit_matting', 'canvas.edit_upscale'}:
             return None
         if not any(change['id'] == result_id and change['path'] == ['pendingTasks']
                    and any(item.get('taskId') == task_id
@@ -3741,6 +3747,13 @@ def legacy_batch_prompt_counts(plans, prompt):
     return len(changed), sum(changed)
 
 
+def _generation_batch(context, tasks):
+    # The scheduling token closes the gap between child tasks; each worker adds
+    # its own token before the scheduling token can be released.
+    return {"root": context.op_id, "root_exists": False, "ids": set(),
+             "tokens": {context.op_id}, "tasks": tasks, "unregistered": {}} if context else None
+
+
 async def batch_edit_core(project_id: str, node_ids, prompt, agent_node_id: str = "", *, plans=None) -> dict:
     _validate_project(project_id)
     prompt = _batch_prompt(node_ids, prompt)
@@ -3753,10 +3766,7 @@ async def batch_edit_core(project_id: str, node_ids, prompt, agent_node_id: str 
     tasks = []
     ownership_fields(agent_node_id)
     store = _app_main.FIREFLY_PROJECT_STORE
-    # The scheduling token closes the gap between child tasks; each worker adds
-    # its own token before the scheduling token can be released.
-    batch = {"root": context.op_id, "root_exists": False, "ids": set(),
-             "tokens": {context.op_id}, "tasks": tasks, "unregistered": {}} if context else None
+    batch = _generation_batch(context, tasks)
     token = _BATCH_GENERATION.set(batch)
     guarded = set()
 
@@ -4193,22 +4203,28 @@ class _ImageActionPlan:
     reference_files: tuple
     payload: ProjectImageGenerationRequest
     confirmation: str
+    two_steps: bool
+    original: '_ImageActionPlan | None' = None
+    origin: Origin | None = None
     # 图片动作只批准明确的通道和来源，最终尺寸交给项目路由按原图适配。
     wire_spec = None
 
 
-def prepare_matting(project_id, args):
-    from app.core import MattingOptions
-    from app.services.image_actions import matting_model
+def prepare_image_action(project_id, tool, args):
+    from app.core import MattingOptions, UpscaleOptions
+    from app.services import image_actions
 
-    tool = 'canvas.edit_matting'
-    agent_refs.require_object(args, tool, required=('node_id', 'provider_id', 'objects', 'placement'))
+    upscale = tool == 'canvas.edit_upscale'
+    fields = ('target',) if upscale else ('objects', 'placement')
+    agent_refs.require_object(args, tool, required=('node_id', 'provider_id', *fields))
     node_id = agent_refs.identifier(args['node_id'], 'node_id')
     provider_id = agent_refs.identifier(args['provider_id'], 'provider_id')
     try:
-        options = MattingOptions(objects=args['objects'], placement=args['placement'])
+        schema = UpscaleOptions if upscale else MattingOptions
+        options = schema(**{key: args[key] for key in fields})
     except ValueError as exc:
-        raise agent_refs.invalid('请填写 1 至 6 个物体名（每个最多 120 字），位置选择 original 或 center。') from exc
+        hint = 'AI 放大请选择 2k、4k 或 8k。' if upscale else '请填写 1 至 6 个物体名（每个最多 120 字），位置选择 original 或 center。'
+        raise agent_refs.invalid(hint) from exc
     store = _app_main.FIREFLY_PROJECT_STORE
     _validate_project(project_id)
     canvas = store.canvas(project_id)
@@ -4223,52 +4239,110 @@ def prepare_matting(project_id, args):
         raise agent_error(400, 'ASSET_NOT_FOUND', '无法读取已归档的原图。') from exc
     providers = _app_main.load_api_providers(read_only=True)
     provider = deepcopy(next((p for p in providers if p['id'] == provider_id), None))
+    steps = ()
+    extra = {}
     try:
-        model = matting_model(provider, len(options.objects))
+        if upscale:
+            steps = image_actions.upscale_steps(store.media_record(project_id, asset)['path'], options.target)
+            resolution = steps[0]
+            models = [image_actions.upscale_model(provider, step) for step in steps]
+            model = models[0]
+            title, prompt = 'AI 放大', f'AI 放大 · {resolution.upper()}'
+            parameters = {'upscale': UpscaleOptions(target=resolution)}
+            fee = '原生 2K 一次 + 8K 一次，合计两次计费' if len(steps) > 1 else f'原生 {resolution.upper()} 一次'
+            detail = '保留 2K 中间图。' if len(steps) > 1 else ''
+        else:
+            model = image_actions.matting_model(provider, len(options.objects))
+            single = len(options.objects) == 1
+            resolution = '1k' if single else '2k'
+            title = prompt = '抠出物体'
+            parameters = {'matting': options}
+            if single:
+                extra = {'background': 'transparent', 'output_format': 'png'}
+            fee = 'Runware 1K 计费一次' if single else '原生 2K 计费一次'
+            placement = '原位' if options.placement == 'original' else '居中'
+            detail = f'位置：{placement}，物体：{json.dumps(options.objects, ensure_ascii=False)}'
     except ValueError as exc:
         raise agent_refs.invalid(str(exc)) from exc
-    single = len(options.objects) == 1
+    side = int(resolution[0]) * 1024
     payload = ProjectImageGenerationRequest(
-        prompt='抠出物体', provider_id=provider_id, routing_mode='manual', model=model, n=1,
-        reference_asset_ids=[asset], image_parameters={'matting': options},
-        resolution='1k' if single else '2k', size='1024x1024' if single else '2048x2048',
+        prompt=prompt, provider_id=provider_id, routing_mode='manual', model=model, n=1,
+        reference_asset_ids=[asset], image_parameters=parameters, resolution=resolution, size=f'{side}x{side}',
         result_node_id=f'node-{uuid.uuid4().hex[:12]}', idempotency_key=f'agent_img_{uuid.uuid4().hex}',
-        base_revision=canvas['revision'], **({'background': 'transparent', 'output_format': 'png'} if single else {}))
-    channel = 'Runware 1K' if single else '原生 2K'
-    placement = '原位' if options.placement == 'original' else '居中'
-    objects = json.dumps(options.objects, ensure_ascii=False)
-    message = (f'付费抠出物体：节点 {node_id}，服务商 {provider.get("name") or provider_id}（{provider_id}），'
-               f'{channel} 计费一次，以服务商实际扣费为准。撤销只还原画布，不退款。位置：{placement}，物体：{objects}')
-    return _ImageActionPlan(tool, source, provider, files, payload, message)
+        base_revision=canvas['revision'], **extra)
+    message = (f'付费{title}：节点 {node_id}，服务商 {provider.get("name") or provider_id}（{provider_id}），'
+               f'{fee}，以服务商实际扣费为准。撤销只还原画布，不退款。{detail}')
+    return _ImageActionPlan(tool, source, provider, files, payload, message, len(steps) > 1)
 
 
 class _AgentImageAction(_AgentImageLifecycle):
     root_effects = ('付费图片操作可能产生服务商扣费；撤销只还原画布，不退款。',)
     conflict = False
 
+    input_edge = None
+    revision = None
+    intermediate_files = ()
+
     def _image_dispatch_inputs(self):
-        return _snapshot_node(self.store.canvas(self.project_id), self.metadata['source_node_id'])
+        canvas = self.store.canvas(self.project_id)
+        if self.input_edge:
+            expected = self.plan.payload.base_revision if self.revision is None else self.revision
+            if expected != canvas['revision'] or (self.plan.origin and not self.plan.origin.valid()):
+                raise ValueError('画布或会话已变化')
+            original = self.plan.original
+            if original:
+                files = self.store.check_image_reference_files(
+                    self.project_id, original.payload.reference_asset_ids, fingerprint=True)
+                if files != original.reference_files or _snapshot_node(canvas, original.source['id']) != original.source:
+                    raise ValueError('原图已变化')
+        return _snapshot_node(canvas, self.metadata['source_node_id'])
+
+    def validate_image_dispatch(self):
+        try:
+            super().validate_image_dispatch()
+        except HTTPException:
+            # 异步预检也要把确认失效作为冲突返回，不能误报成服务商失败。
+            self.conflict = True
+            raise
 
     def register_lineage(self, task_record):
         # 付费动作不能进入 generate.retry，也不能把普通生图的状态投影写回原图。
         self.dispatch_inputs = self.plan.source
         self.validate_image_dispatch()
 
+    def empty_result_cleanup(self, canvas, by_id):
+        if self.input_edge:
+            canvas = {**canvas, 'connections': [edge for edge in canvas['connections'] if edge != self.input_edge]}
+        return super().empty_result_cleanup(canvas, by_id)
+
     def write(self, method, *args, **kwargs):
-        if method not in ('complete_image_generation', 'fail_image_generation'):
+        settling = method in ('complete_image_generation', 'fail_image_generation')
+        if not settling and not self.input_edge:
             return super().write(method, *args, **kwargs)
         with self.store._lock:
-            nodes = _placement_nodes(self.store.canvas(self.project_id))
-            result = nodes.get(self.result_id, {})
-            task_fields = {'pendingTasks', 'pending', 'running', '_generationBatchApplied'}
-            if (nodes.get(self.metadata['source_node_id']) != self.plan.source
-                    or {k: v for k, v in result.items() if k not in task_fields} != self.result_at_start):
-                self.conflict = True
-                if method == 'complete_image_generation':
-                    raise InvalidMutation('等待期间原图或结果节点已变更')
-                # 失败仍要结清自己的 pending，不能借部分成功把图片写回已编辑的节点。
-                kwargs.pop('images', None)
-            return super().write(method, *args, **kwargs)
+            canvas = self.store.canvas(self.project_id)
+            # 第二笔扣费只允许跨过本任务自己的画布提交；旁路写入不阻止保留第一步的成果。
+            changed = self.revision is not None and self.revision != canvas['revision']
+            if settling:
+                nodes = _placement_nodes(canvas)
+                result = nodes.get(self.result_id, {})
+                task_fields = {'pendingTasks', 'pending', 'running', '_generationBatchApplied'}
+                if (nodes.get(self.metadata['source_node_id']) != self.plan.source
+                        or (self.plan.original and nodes.get(self.plan.original.source['id']) != self.plan.original.source)
+                        or (self.input_edge and self.input_edge not in canvas['connections'])
+                        or {k: v for k, v in result.items() if k not in task_fields} != self.result_at_start):
+                    self.conflict = True
+                    if method == 'complete_image_generation':
+                        raise InvalidMutation('等待期间原图或结果节点已变更')
+                    # 失败仍要结清自己的 pending，不能借部分成功把图片写回已编辑的节点。
+                    kwargs.pop('images', None)
+            saved = super().write(method, *args, **kwargs)
+            if self.input_edge and saved:
+                self.revision = -1 if changed else saved['revision']
+                if self.plan.two_steps and method == 'complete_image_generation':
+                    self.intermediate_files = self.store.check_image_reference_files(
+                        self.project_id, [item['asset_id'] for item in args[2]], fingerprint=True)
+            return saved
 
 
 def _image_action_failure(hooks, message):
@@ -4289,25 +4363,74 @@ def _image_action_failure(hooks, message):
     return message
 
 
+def _next_upscale(hooks):
+    # 只有在线等待的原调用持有第二步批准。GET 恢复不重建计划，也不启动新任务。
+    hooks.validate_image_dispatch()
+    plan = hooks.plan
+    args = {'node_id': hooks.result_id, 'provider_id': plan.provider['id'], 'target': '8k'}
+    step = prepare_image_action(hooks.project_id, plan.tool, args)
+    if (step.provider != plan.provider or step.reference_files != hooks.intermediate_files
+            or step.payload.base_revision != hooks.revision):
+        raise agent_error(409, 'CONFIRM_STALE', '画布、图片或服务商已变更，未继续到 8K。', retryable=False)
+    if step.two_steps:
+        raise agent_error(409, 'INVALID_ARGUMENT', '中间图尺寸不足，未继续到 8K。', retryable=False)
+    return replace(step, original=plan, origin=plan.origin)
+
+
 async def run_image_action(project_id, plan):
-    from app.routers.api_project_library import create_project_image_task_core
+    from app.services.agent_host import agent_host_manager
 
     context = _media_context(project_id)
     if not context or context.tool != plan.tool:
         raise agent_refs.invalid('请使用已绑定的 Agent 节点发起此操作。')
+    enforce_generation_limit(project_id, context.agent_node_id, count=2 if plan.two_steps else 1)
+    if not plan.two_steps:
+        result, _ = await _run_image_step(project_id, context, plan)
+        return result
+
+    session = agent_host_manager.conversation_session(project_id, context.agent_node_id)
+    if not session:
+        raise agent_error(409, 'CONFIRM_STALE', '发起放大的会话已失效。', retryable=False)
+    plan = replace(plan, origin=Origin.capture(session))
+    store = _app_main.FIREFLY_PROJECT_STORE
+    batch = _generation_batch(context, [])
+    token = _BATCH_GENERATION.set(batch)
+    try:
+        first, hooks = await _run_image_step(project_id, context, plan)
+        if first['status'] != 'succeeded':
+            return first
+        step = await asyncio.to_thread(_next_upscale, hooks)
+        final, _ = await _run_image_step(project_id, context, step)
+        return {**final, 'node_id': plan.source['id'], 'intermediate_node_id': hooks.result_id,
+                'intermediate_task_id': hooks.task_id, 'touched_node_ids': _operation_touched(store, project_id, batch['ids'])}
+    except HTTPException as exc:
+        if batch['root_exists'] and isinstance(exc.detail, dict):
+            exc.detail['retryable'] = False
+            exc.detail['details'] = {**exc.detail.get('details', {}), 'op_id': context.op_id, 'tasks': batch['tasks']}
+        raise
+    finally:
+        release_batch_journal(store, project_id, context.op_id, batch, batch['ids'])
+        _BATCH_GENERATION.reset(token)
+
+
+async def _run_image_step(project_id, context, plan):
+    from app.routers.api_project_library import create_project_image_task_core
+
     node_id, payload = plan.source['id'], plan.payload
     result_id, task_id = payload.result_node_id, payload.idempotency_key
-
-    build_result = _generation_result_builder(node_id, result_id, context.agent_node_id, payload.prompt)
+    edge = None
+    if plan.tool == 'canvas.edit_upscale':
+        edge = {'id': f'edge-{uuid.uuid4().hex[:12]}', 'from': node_id, 'to': result_id, 'kind': 'input'}
+    build_result = _generation_result_builder(node_id, result_id, context.agent_node_id, payload.prompt, edge=edge)
     hooks = _AgentImageAction(project_id, task_id, node_id, result_id, context, build_result,
                               plan=plan, approved_provider=plan.provider)
-    enforce_generation_limit(project_id, context.agent_node_id, count=payload.n)
+    hooks.input_edge = edge
     await create_project_image_task_core(project_id, payload, hooks=hooks)
     status = await wait_for_task_core(project_id, task_id, timeout=600)
     while 'last_status' in status:
         status = await wait_for_task_core(project_id, task_id, timeout=600)
     if hooks.conflict:
-        raise agent_error(409, 'CONFLICT', '等待期间原图或结果节点已变更，未覆写人工编辑。',
+        raise agent_error(409, 'CONFLICT', '等待期间画布、服务商或会话已变更，未覆写人工编辑。',
                           '请查看媒体库和服务商用量，勿重复提交。', retryable=False,
                           details={'op_id': context.op_id, 'task_id': task_id, 'status': 'conflict',
                                    'irreversible_effects': list(hooks.root_effects)})
@@ -4316,17 +4439,19 @@ async def run_image_action(project_id, plan):
         raise agent_error(502, 'UPSTREAM_MODEL_ERROR', message, '请先核对服务商用量，勿重复提交。',
                           retryable=False, details={'op_id': context.op_id, 'task_id': task_id})
     return {**status, 'node_id': node_id, 'result_node_id': result_id, 'op_id': context.op_id,
-            'touched_node_ids': _operation_touched(hooks.store, project_id, hooks.guarded)}
+            'touched_node_ids': _operation_touched(hooks.store, project_id, hooks.guarded)}, hooks
 
 
+@router.post('/edit_upscale', dependencies=_AGENT_WRITE)
 @router.post('/edit_matting', dependencies=_AGENT_WRITE)
 @resumable
-async def canvas_edit_matting(project_id: str, request: Request):
+async def canvas_image_action(project_id: str, request: Request):
     actor = _paid_rest_actor(request)
     if request.headers['X-Agent-Project'] != project_id:
         raise agent_error(403, 'PROJECT_MISMATCH', 'Agent context does not match the project')
     body = await request.json()
-    plan = await asyncio.to_thread(prepare_matting, project_id, body)
+    tool = 'canvas.' + request.url.path.rsplit('/', 1)[1]
+    plan = await asyncio.to_thread(prepare_image_action, project_id, tool, body)
     await _server_confirm_gate(request, project_id, plan.tool, body, plan.confirmation)
     return await _rest_agent_call(request, project_id, plan.tool, body, lambda: run_image_action(project_id, plan), actor)
 

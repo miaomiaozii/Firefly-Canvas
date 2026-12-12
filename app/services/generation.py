@@ -1945,70 +1945,109 @@ def _require_action_source(references, action):
         raise HTTPException(status_code=400, detail=f'{action}不能使用蒙版。')
 
 
-def _require_matting(parameters, references, provider, model, mode):
+def _require_image_action(action, parameters, references, provider, model, *, runware=False):
+    label = {'matting': '抠出物体', 'layer_split': '图层拆分', 'upscale': 'AI 放大'}[action]
     # 传输层拿到的是合并了尺寸和输出格式的字典，动作约束仍以项目入口的定义为准。
     try:
-        action = ProjectImageParameters.model_validate(
+        options = ProjectImageParameters.model_validate(
             {key: parameters[key] for key in ProjectImageParameters.model_fields if key in parameters}, strict=True)
     except ValueError:
-        raise HTTPException(status_code=400, detail='请检查抠出物体的参数，不能同时执行其他图片操作。') from None
-    expected = 'single' if len(action.matting.objects) == 1 else 'multi'
-    if expected != mode or soon_matting_mode(provider, model) != mode:
-        raise HTTPException(status_code=400, detail='抠出物体只支持 soon 的 Nano Banana 3，单个物体用 Runware，多个物体用原生接口。')
-    _require_action_source(references, '抠出物体')
-    if not callable(IMAGE_POLL_RECEIPT.get()):
-        raise HTTPException(status_code=400, detail='抠出物体需要使用支持回执恢复的项目生图入口。')
+        raise HTTPException(status_code=400, detail=f'请检查{label}的参数，不能同时执行其他图片操作。') from None
+    if action == 'matting':
+        mode = 'single' if len(options.matting.objects) == 1 else 'multi'
+        if (mode == 'single') != runware or soon_matting_mode(provider, model) != mode:
+            raise HTTPException(status_code=400, detail='抠出物体只支持 soon 的 Nano Banana 3，单个物体用 Runware，多个物体用原生接口。')
+    elif not is_soon_native_layer_split_route(provider, model):
+        raise HTTPException(status_code=400, detail=f'{label}只支持 soon 原生 Nano Banana 3。')
+    _require_action_source(references, label)
+    if action != 'layer_split' and not callable(IMAGE_POLL_RECEIPT.get()):
+        raise HTTPException(status_code=400, detail=f'{label}需要使用支持回执恢复的项目生图入口。')
+    return getattr(options, action)
 
 
-def _native_action_transport(provider, endpoint, action, *, verify, **options):
+_UPSCALE_OVER_LIMIT = 'AI 放大请求超过本地上传限制，请换用较小的原图。'
+
+
+def _upscale_source_part(reference, target, known_limit):
+    from app.services.image_actions import inspect_upscale_source
+    # #681：放大输入不是可压缩的参考图；以将发送的原始字节为准，不依赖扩展名和系统 MIME 表。
+    value = _generation_reference_value(reference)
+    path = _svc._main('local_media_adapter_path')(value, 'image')
+    # 单是 Base64 就会超限时不读完整文件、不解码大图；临界值仍由序列化后的请求判定。
+    max_raw = known_limit.local_bytes // 4 * 3 if known_limit else None
+    try:
+        if path:
+            with open(path, 'rb') as stream:
+                raw = stream.read(max_raw + 1 if max_raw is not None else -1)
+        elif value.startswith('data:image/') and ';base64,' in value:
+            raw = base64.b64decode(value.split(';base64,', 1)[1], validate=True)
+        else:
+            raise ValueError
+        if max_raw is not None and len(raw) > max_raw:
+            raise HTTPException(status_code=413, detail=_UPSCALE_OVER_LIMIT)
+        plan, mime = inspect_upscale_source(BytesIO(raw), target)
+        if plan != (target,):
+            raise HTTPException(status_code=400, detail='原图尺寸不足以直接放大到 8K，请先放大到 2K。')
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail='请检查 AI 放大原图尺寸并使用静态 PNG、JPEG 或 WebP 图片。') from exc
+    return {'inlineData': {'mimeType': mime, 'data': base64.b64encode(raw).decode('ascii')}}
+
+
+def _native_action_transport(provider, endpoint, *, verify, **options):
     from app.services import soon_native_recovery
     if not soon_native_recovery.is_soon_native_endpoint(endpoint):
-        raise HTTPException(status_code=400, detail=f'{action}只支持 soon 原生 Nano Banana 3。')
+        raise HTTPException(status_code=400, detail='该操作只支持 soon 原生 Nano Banana 3。')
     # #721 / #681：一次授权只允许一次 POST，哪怕传输层能证明请求体未写完也不能重发。
     return _create_image_transport_client(provider, target_url=endpoint, max_upload_retries=0, verify=verify, **options)
 
 
 async def generate_gemini_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None,
                                          progress_callback=None):
-    layer_split = isinstance(image_parameters, dict) and isinstance(image_parameters.get('layer_split'), dict)
-    matting = isinstance(image_parameters, dict) and image_parameters.get('matting') is not None
-    action = '抠出物体' if matting else '图层拆分' if layer_split else ''
-    if matting:
-        _require_matting(image_parameters, reference_images, provider, model, 'multi')
-    elif layer_split:
-        if not is_soon_native_layer_split_route(provider, model):
-            raise HTTPException(status_code=400, detail='图层拆分只支持 soon 原生 Nano Banana 3。')
-        _require_action_source(reference_images, action)
+    from firefly_generation import requested_image_action
+    action = requested_image_action(image_parameters)
+    if action:
+        action_options = _require_image_action(action, image_parameters, reference_images, provider, model)
     elif any(is_explicit_image_mask(ref) for ref in reference_images or []):
         raise HTTPException(status_code=400, detail=MASK_NEEDS_RUNWARE)
     model_name = gemini_model_name(soon_gemini_native_model(provider, model))
     endpoint = _svc.gemini_endpoint_url(provider, model_name)
     if (spec_limit := _spec_reference_limit(model)) is not None:
         _require_image_reference_limit(reference_images or [], spec_limit)
-    prepared_refs = _budgeted_prepared_references((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX])
-    image_config = gemini_image_config(size, image_parameters, model=model_name)
-    generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
+    known_limit = _lookup_known_body_limit(endpoint)
     requested_format = None
-    if action:
-        # #721 的首层是背景，#681 的首层也是物体；两者都不强制统一输出格式。
-        image_config['imageSize'] = '2K'
-        if matting:
-            image_config['background'] = 'TRANSPARENT'
-        generation_config['thinkingConfig'] = {'thinkingLevel': 'HIGH'}
-    elif model_name.casefold() == GEMINI_NATIVE_NB3_MODEL:
-        requested_format = _native_nb3_requested_format(image_parameters)
-        gemini_mime, vertex_mime = _NATIVE_NB3_OUTPUT_FORMATS[requested_format]
-        if vertex_mime:
-            generation_config['imageConfig'] = {**image_config, 'imageOutputOptions': {'mimeType': vertex_mime}}
-        if gemini_mime:
-            generation_config['responseFormat'] = {'image': {'mimeType': gemini_mime}}
+    if action == 'upscale':
+        target = action_options.target
+        # #681：提示词仅供本地展示，Google UPSCALE 不接受文字和比例，也不能套用普通生图的默认格式。
+        first_part = await run_blocking_to_completion(_upscale_source_part, reference_images[0], target, known_limit)
+        prepared_refs = []
+        image_config = {'task': 'UPSCALE', 'imageSize': target.upper()}
+        generation_config = {'responseModalities': ['IMAGE'], 'imageConfig': image_config}
+    else:
+        first_part = {'text': prompt.strip()}
+        prepared_refs = _budgeted_prepared_references((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX])
+        image_config = gemini_image_config(size, image_parameters, model=model_name)
+        generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
+        if action:
+            # #721 的首层是背景，#681 的首层也是物体；两者都不强制统一输出格式。
+            image_config['imageSize'] = '2K'
+            if action == 'matting':
+                image_config['background'] = 'TRANSPARENT'
+            generation_config['thinkingConfig'] = {'thinkingLevel': 'HIGH'}
+        elif model_name.casefold() == GEMINI_NATIVE_NB3_MODEL:
+            requested_format = _native_nb3_requested_format(image_parameters)
+            gemini_mime, vertex_mime = _NATIVE_NB3_OUTPUT_FORMATS[requested_format]
+            if vertex_mime:
+                generation_config['imageConfig'] = {**image_config, 'imageOutputOptions': {'mimeType': vertex_mime}}
+            if gemini_mime:
+                generation_config['responseFormat'] = {'image': {'mimeType': gemini_mime}}
 
     def build_gemini_request(refs_list):
-        parts = [{'text': prompt.strip()}]
-        for r in refs_list:
-            parts.append(_gemini_generation_reference_part(r))
+        parts = [first_part, *(_gemini_generation_reference_part(r) for r in refs_list)]
         body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': generation_config}
-        return client.build_request('POST', endpoint, headers=_svc._main('api_headers')(provider=provider), json=body)
+        request = client.build_request('POST', endpoint, headers=_svc._main('api_headers')(provider=provider), json=body)
+        if action == 'upscale' and known_limit and len(request.content) > known_limit.local_bytes:
+            raise HTTPException(status_code=413, detail=_UPSCALE_OVER_LIMIT)
+        return request
 
     from app.services.image_transport import shared_tls_context
     from app.services import soon_native_recovery
@@ -2018,7 +2057,7 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
                    timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0),
                    direct=load_upstream_direct())
     verify = await shared_tls_context()
-    transport = (_native_action_transport(provider, endpoint, action, verify=verify, **options) if action else
+    transport = (_native_action_transport(provider, endpoint, verify=verify, **options) if action else
                  _create_image_transport_client(provider, target_url=endpoint, max_upload_retries=2, verify=verify, **options))
     async with transport as client:
         # #720: soon 网关截断后只能凭客户端任务号取回；没有回执入口时只带头，不取回。
@@ -2046,7 +2085,7 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
 
         try:
             response, _sent_request = await _budgeted_json_send(
-                client, build_gemini_request, prepared_refs, _lookup_known_body_limit(endpoint),
+                client, build_gemini_request, prepared_refs, known_limit,
                 send_request=send_native, allow_resubmit=not action)
             if submit is not None and submit.retrievable(response=response):
                 recover_after = f'HTTP {response.status_code}'
@@ -2663,11 +2702,10 @@ async def run_provider_generation_with_backoff(provider_id: str, generate_callab
                                                retry_budget: Optional[Image429RetryBudget] = None, **kwargs):
     """Retry explicit 429 admission rejection, never ambiguous or accepted submission."""
     semaphore = _provider_generation_semaphore(str(provider_id or 'default'))
-    # Agent 自管预算；图层拆分、抠图与 MiniMax 即使在 429 下也不允许自动重发。
-    parameters = kwargs.get('image_parameters')
+    from firefly_generation import requested_image_action
+    # Agent 自管预算；按次确认的画布操作与 MiniMax 即使在 429 下也不允许自动重发。
     single = (AGENT_IMAGE_ATTEMPT.get() or kwargs.get('approved_provider') is not None
-              or (isinstance(parameters, dict) and (isinstance(parameters.get('layer_split'), dict)
-                                                   or parameters.get('matting') is not None))
+              or bool(requested_image_action(kwargs.get('image_parameters')))
               or _provider_generation_no_retry(str(provider_id or '')))
     max_attempts = 1 + Image429RetryBudget.MAX_RETRIES
     try:
@@ -3206,19 +3244,19 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
             pass
 
     require_project_media_values_scope([str((ref.get('url') if isinstance(ref, dict) else getattr(ref, 'url', '')) or '').strip() for ref in reference_images or [] if str((ref.get('url') if isinstance(ref, dict) else getattr(ref, 'url', '')) or '').strip()])
-    matting = isinstance(image_parameters, dict) and image_parameters.get('matting') is not None
-    layer_split = isinstance(image_parameters, dict) and isinstance(image_parameters.get('layer_split'), dict)
+    from firefly_generation import requested_image_action
+    action = requested_image_action(image_parameters)
     # #381: An unavailable selected provider must not silently route to another account.
     provider = approved_provider if approved_provider is not None else (
-        _svc._main('get_api_provider_exact')(provider_id) if preserve_model or matting else _svc._main('get_api_provider_required')(provider_id))
+        _svc._main('get_api_provider_exact')(provider_id) if preserve_model or action else _svc._main('get_api_provider_required')(provider_id))
     runware_model = str(model or '').strip().casefold() == SOON_RUNWARE_NB3_MODEL
-    if matting and runware_model:
-        _require_matting(image_parameters, reference_images, provider, model, 'single')
+    if action == 'matting' and runware_model:
+        _require_image_action(action, image_parameters, reference_images, provider, model, runware=True)
         image_parameters = {**image_parameters, 'resolution': '1k', 'background': 'transparent', 'output_format': 'png'}
-    elif layer_split or matting or image_requests_8k(size, image_parameters):
-        if not (layer_split or matting) and not is_gemini_nb3_native_route(provider, model):
+    elif action or image_requests_8k(size, image_parameters):
+        if not action and not is_gemini_nb3_native_route(provider, model):
             raise HTTPException(status_code=400, detail='只有原生 Nano Banana 3 支持 8K。')
-        # soon 的自动参考图 edits 路由无法传递原生透明背景或 thinkingConfig，也不支持 8K。
+        # soon 的自动参考图 edits 路由无法传递原生画布操作参数，也不支持 8K。
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters,
                                                     progress_callback=progress_callback)
     from app.services import soon_h3_fal as h3
@@ -3233,7 +3271,7 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
         if soon_runware.runware_nb3_matches(provider, model):
             return await soon_runware.runware_nb3_generate(prompt, size, model, reference_images, provider,
                                                            image_parameters, progress_callback)
-        if matting:
+        if action:
             raise HTTPException(status_code=400, detail='单个物体抠图只支持 soon 的 Runware 通道。')
     edit_provider = provider
     if any(not is_explicit_image_mask(ref) for ref in reference_images or []):

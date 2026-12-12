@@ -341,6 +341,8 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
         }));
     },
 
+    "canvas.edit_upscale": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/edit_upscale${gateQuery()}`, "POST", params), true),
     "canvas.edit_matting": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/edit_matting${gateQuery()}`, "POST", params), true),
 

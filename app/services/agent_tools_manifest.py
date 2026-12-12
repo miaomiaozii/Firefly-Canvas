@@ -346,6 +346,14 @@ TOOLS = [
             "provider_id": {"type": "string", "minLength": 1},
         },
     }},
+    {"name": "canvas.edit_upscale", "description": "AI 放大一张已归档图片，保留原图并连接新结果。经确认门付费：原生目标档一次；小图到 8K 需先到 2K，合计两次计费并保留中间图，以服务商实际扣费为准。撤销只还原画布，不退款。", "inputSchema": {
+        "type": "object", "additionalProperties": False, "required": ["node_id", "provider_id", "target"],
+        "properties": {
+            "node_id": {"type": "string", "minLength": 1},
+            "provider_id": {"type": "string", "minLength": 1},
+            "target": {"type": "string", "enum": ["2k", "4k", "8k"]},
+        },
+    }},
     {"name": "generate.trigger", "description": "按节点保存的 runSettings 和画布参考图生图，返回 task_id。参考图必须已归档到当前项目。按本次请求图片张数确认和计入会话额度（无需确认档自动放行）；结果写入项目历史", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     {"name": "generate.retry", "description": "在同一项目和 Agent 作用域内，按 task_id 或 node_id 重试失败且无产物的生图（恰传一个）；默认使用服务端快照。每次均须用户重新确认并计入生成额度，最多两次；可指定已经批准的 model。不支持重放已撤回或自动归档的历史参考图。", "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}, "node_id": {"type": "string"}, "model": {"type": "string"}, "use_snapshot": {"type": "boolean", "default": True}}, "required": [], "oneOf": [{"required": ["task_id"]}, {"required": ["node_id"]}], "additionalProperties": False}},
     {"name": "generate.preflight", "description": "只读预检生图：提供 node_ids 或 group_id（恰一），查看最终提示词、参考图、模型、张数与阻断原因，不归档参考图", "inputSchema": {"type": "object", "properties": {"node_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 200}, "group_id": {"type": "string"}}, "required": [], "additionalProperties": False}},
@@ -384,7 +392,7 @@ TOOL_NAMES = {t["name"] for t in TOOLS}
 WRITE_TOOLS = frozenset({
     *LAYOUT_TOOLS,
     "canvas.attach_refs", "canvas.batch_edit", "canvas.batch_prompt_edit", "canvas.connect", "canvas.create_node", "canvas.duplicate",
-    "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_erase", "canvas.edit_matting",
+    "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_erase", "canvas.edit_matting", "canvas.edit_upscale",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_rotate", "canvas.place_media",
     "canvas.set_ref_order", "canvas.update_node", "canvas.update_nodes",
     "generate.trigger", "generate.retry", "media.delete", "media.star", "media.export", "media.upload", "plan.apply",
@@ -398,7 +406,7 @@ _EXTERNAL_MCP_TURN_NOTE = (
 _CONFIRMATION_RECEIPT_TOOLS = frozenset({
     *LAYOUT_MEMBERSHIP_TOOLS,
     "canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
-    "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.edit_matting", "canvas.batch_edit",
+    "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.edit_matting", "canvas.edit_upscale", "canvas.batch_edit",
     "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "media.star", "media.export", "plan.apply",
 })
 _CONFIRMATION_RECEIPT_NOTE = (

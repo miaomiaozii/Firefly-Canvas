@@ -758,3 +758,5 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 #718 正向仍为 **637（258 自由 + 379 接口）**，反向 **297 / 1106 / 196 / 900 → 298 / 1111 / 197 / 905**。智能分组只决定层序和导出参数。PSD 附件由 `canvas-download.js` 的 `downloadCanvasLayerPsd`（核心／所有者 **1/0**）校验和落盘，避免绕开截断检查和下载记录。PNG 包复用 `downloadCanvasArchive`、`canvasDownloadSkipSummary`，原图地址复用 `projectMediaUrl`、`smartOriginalMediaUrl`，各增加一处核心引用，不导出缩略图。
 
 #721 正向仍为 **637（258 自由 + 379 接口）**，反向 **298 / 1111 / 197 / 905 → 300 / 1116 / 198 / 908**。拆分确认和已核对的重新提交共用 `canvas-generation-tasks.js` 的 `submitApprovedImageGeneration`（核心／所有者 **1/1**），以同一条路径保存占位、限制为一次提交、失联后只读查证。对话框跨越项目切换时不能沿用旧授权，因此调用 `canvas-image-editor.js` 的 `imageToolScopeIsCurrent`（**1/2**）。`imageToolScope`、`getSingleImageLayoutSize`、`createNode` 各增加一处引用，不复制项目范围和节点布局逻辑。
+
+#681 AI 放大以 `fdb3d9fe` 为基线，正向 **637 → 638（258 自由 + 380 接口）**。保存后发费前再核对确认的图片和请求，失效时由 `canvas-generation-tasks.js` 撤掉占位并经 `canvasCore.render` 刷新，不能让人误以为已提交。反向 **300 / 1116 / 198 / 908 → 300 / 1118 / 198 / 910**：`projectMediaUrl` **10→11** 取归档原图尺寸判断 8K 门槛，不能用缩略图；`connectInputNode` **6→7** 复用画布连线约束，每步保留从实际输入到新结果的边。

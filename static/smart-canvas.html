@@ -793,7 +793,7 @@
             <button class="asset-dialog-btn primary" type="button" data-submit data-i18n="smart.layerSplitSubmit">确认并拆分</button>
         </div>
     </dialog>
-    <dialog id="smartMattingDialog" class="asset-dialog layer-export matting-dialog" aria-labelledby="mattingTitle">
+    <dialog id="smartMattingDialog" class="asset-dialog layer-export paid-image-dialog" aria-labelledby="mattingTitle">
         <div class="asset-dialog-title">
             <svg class="ico" aria-hidden="true"><use href="#i-focus"/></svg>
             <span id="mattingTitle" data-i18n="smart.mattingTitle">抠出物体</span>
@@ -811,13 +811,39 @@
             </select>
         </label>
         <div id="mattingError" data-error role="status"></div>
-        <div id="mattingBilling" role="status" aria-atomic="true">
+        <div id="mattingBilling" class="image-billing" role="status" aria-atomic="true">
             <div data-route></div>
             <div data-cost></div>
         </div>
         <div class="asset-dialog-actions">
             <button class="asset-dialog-btn secondary" type="button" data-cancel data-i18n="common.cancel">取消</button>
             <button class="asset-dialog-btn primary" type="button" data-submit disabled aria-describedby="mattingBilling" data-i18n="smart.mattingSubmit">确认并付费抠图</button>
+        </div>
+    </dialog>
+    <dialog id="smartUpscaleDialog" class="asset-dialog layer-export paid-image-dialog" aria-labelledby="upscaleTitle">
+        <div class="asset-dialog-title">
+            <svg class="ico" aria-hidden="true"><use href="#i-maximize-2"/></svg>
+            <span id="upscaleTitle" data-i18n="smart.upscaleTitle">AI 放大</span>
+            <span data-group></span>
+        </div>
+        <div data-size role="status"></div>
+        <label class="layer-export-head">
+            <span data-i18n="smart.upscaleTarget">目标档位</span>
+            <select class="asset-dialog-input" data-target autofocus>
+                <option value="2k">2K</option>
+                <option value="4k">4K</option>
+                <option value="8k">8K</option>
+            </select>
+        </label>
+        <div data-error role="status"></div>
+        <div id="upscaleBilling" class="image-billing" role="status" aria-atomic="true">
+            <div data-route></div>
+            <div data-cost></div>
+            <div data-warning></div>
+        </div>
+        <div class="asset-dialog-actions">
+            <button class="asset-dialog-btn secondary" type="button" data-cancel data-i18n="common.cancel">取消</button>
+            <button class="asset-dialog-btn primary" type="button" data-submit disabled aria-describedby="upscaleBilling" data-i18n="smart.upscaleSubmit">确认并付费放大</button>
         </div>
     </dialog>
     <dialog id="smartLayerExportDialog" class="asset-dialog layer-export" aria-labelledby="layerExportTitle">

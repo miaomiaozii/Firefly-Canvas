@@ -1724,7 +1724,7 @@ async function resumeSmartPendingNode(node, logContext={}){
         recoverable:outcomes.some(outcome => outcome?.recoverable),
         succeeded:outcomes.some(outcome => outcome?.succeeded),
         ...(outcomes.some(outcome => outcome?.partial) ? {partial:true} : {}),
-        ...(logContext.resolveNode ? {completed:outcomes.flatMap(outcome => outcome?.completed || [])} : {})
+        ...(logContext.resolveNode || logContext.includeReceipts ? {completed:outcomes.flatMap(outcome => outcome?.completed || [])} : {})
     };
 }
 
@@ -2004,19 +2004,28 @@ async function resolveSavedImageSubmission(nodeId, key, action){
 }
 
 // #721：明确确认只授权一次 POST。未收到回执时，沿用已保存标记的只读核对流程。
-async function submitApprovedImageGeneration(node, intent){
+async function submitApprovedImageGeneration(node, intent, canSubmit){
     const scope = savedImageSubmissions();
     const nodeId = node.id;
     const freshKey = `browser:${scope.projectId}:${globalThis.crypto?.randomUUID?.() || uid('generation')}`;
     const newMarkerKey = savedImageSubmissionKey(nodeId, freshKey);
-    upsertSmartGenerationSubmission(node, {...intent, createdAt:nowMs(),
+    const marker = upsertSmartGenerationSubmission(node, {...intent, createdAt:nowMs(),
         idempotencyKey:freshKey, requestPayload:{...intent.requestPayload, idempotency_key:freshKey}});
+    const approvedPayload = canSubmit && smartCanvasDataClone(marker.requestPayload);
     scope.states.set(newMarkerKey, 'sending');
     canvasCore.render();
     try {
         if(!await flushProjectCanvasBeforeGeneration()) return;
         const latest = currentSavedImageSubmission(scope, nodeId, freshKey);
-        if(latest) await resumeSmartGenerationSubmission(latest.node, latest.marker, undefined, 1);
+        if(!latest) return;
+        // #681：保存可能合入远端改动，扣费前须再次核对本页确认的图片和线路。
+        if(canSubmit && (!canSubmit(latest.node) || !smartCanvasDataEqual(approvedPayload, latest.marker.requestPayload))){
+            retireSavedImageSubmission(latest.node, freshKey);
+            canvasCore.render();
+            return;
+        }
+        const outcome = await resumeSmartGenerationSubmission(latest.node, latest.marker, undefined, 1);
+        if(canSubmit && outcome) return {...outcome, idempotencyKey:freshKey};
     } catch {
         if(savedImageSubmissions() === scope) toast(tr('smart.projectSaveFailed'));
     } finally {
@@ -2096,7 +2105,7 @@ async function resumeSmartGenerationSubmission(node, submission, registeredRetry
         currentNode.running = false;
         canvasCore.render();
         canvasCore.scheduleSave();
-        await resumeSmartPendingNode(currentNode, {taskIds, isCurrent});
+        return await resumeSmartPendingNode(currentNode, {taskIds, isCurrent, includeReceipts:maxAttempts === 1});
     } catch(error) {
         if(!isCurrent()) return;
         if(!registeredRetry && !error?.smartSubmissionUnknown){

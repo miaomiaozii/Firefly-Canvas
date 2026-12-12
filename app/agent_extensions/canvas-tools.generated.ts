@@ -222,6 +222,11 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         parameters: Type.Object({ node_id: Type.String({minLength: 1}), objects: Type.Array(Type.String({minLength: 1, maxLength: 120}), {minItems: 1, maxItems: 6}), placement: Type.Union([Type.Literal("original"), Type.Literal("center")], {description: "original 原位，center 居中"}), provider_id: Type.String({minLength: 1}) }),
     },
     {
+        name: "canvas.edit_upscale",
+        description: "AI 放大一张已归档图片，保留原图并连接新结果。经确认门付费：原生目标档一次；小图到 8K 需先到 2K，合计两次计费并保留中间图，以服务商实际扣费为准。撤销只还原画布，不退款。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Object({ node_id: Type.String({minLength: 1}), provider_id: Type.String({minLength: 1}), target: Type.Union([Type.Literal("2k"), Type.Literal("4k"), Type.Literal("8k")]) }),
+    },
+    {
         name: "generate.trigger",
         description: "按节点保存的 runSettings 和画布参考图生图，返回 task_id。参考图必须已归档到当前项目。按本次请求图片张数确认和计入会话额度（无需确认档自动放行）；结果写入项目历史。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ node_id: Type.String() }),

@@ -21,13 +21,14 @@ function setup(action='layer-split'){
     const {ctx,harness,node} = e;
     prepareSync(ctx);
     loadModules(ctx, ['canvas-image-toolbar.js','canvas-node-ops.js','canvas-placement.js']);
-    const capability = {layer_split:true};
+    const capability = {layer_split:true, upscale:['2k','4k','8k']};
     const provider = {id:'fixture', name:'示例线路', image_models:[model,single,multi],
         image_model_capabilities:{[model]:capability,[single]:{matting:'single'},[multi]:{matting:'multi'}}};
     ctx.providers = [provider];
     ctx.smartImageToolbarPsConnected = null;
     evaluate(ctx, "apiProviders=providers; canvasState.selectedId='src'; canvasState.lastComposerNodeId='src:node'; settings={...settings,...canvas.nodes[0].runSettings}");
-    const dialog = harness.element(action === 'matting' ? 'smartMattingDialog' : 'smartLayerSplitDialog', 'dialog');
+    const dialogId = {matting:'smartMattingDialog','ai-upscale':'smartUpscaleDialog'}[action] || 'smartLayerSplitDialog';
+    const dialog = harness.element(dialogId, 'dialog');
     const controls = {};
     const names = Array.from({length:6}, () => harness.makeElement('input'));
     dialog.querySelector = key => controls[key] ??= harness.makeElement();
@@ -160,6 +161,11 @@ test('#721 and #681 confirm a tier and count, never an amount', () => {
     const html = readFileSync(new URL('../../static/smart-canvas.html', import.meta.url), 'utf8');
     assert.equal(zh['smart.layerSplitCost'], '按一次 2K 出图计费，以服务商实际扣费为准');
     assert.ok(html.includes(zh['smart.layerSplitCost']));
+    assert.match(en['smart.upscaleTwoCharges'], /2K.*8K.*two charges.*provider/i);
+    for(const key of ['smart.upscaleCost','smart.upscaleTwoCharges']){
+        assert.match(zh[key], /以服务商实际扣费为准/);
+        for(const copy of [zh[key],en[key]]) assert.doesNotMatch(copy, /积分|credits?|\$|\d+\.\d+/i);
+    }
     for(const [key,tier] of [['smart.layerSplitCost','2K'],['smart.mattingSingleCost','1K']]){
         assert.match(en[key], new RegExp('one ' + tier + '.*provider', 'i'));
         for(const copy of [zh[key],en[key]]) assert.doesNotMatch(copy, /积分|credits?|\$|\d+\.\d+/i);
@@ -276,6 +282,143 @@ for(const [line, objects, placement] of [[single,['狐狸'],'original'], [multi,
         assert.deepEqual({...rest,idempotency_key:key},payload);
     });
 }
+
+function upscale(){
+    const e = setup('ai-upscale');
+    const requests = [];
+    e.ctx.Image = class {
+        set src(url){ requests.push({url, image:this}); }
+    };
+    e.pendingMeasures = requests;
+    e.measure = async (w, h, asset='art') => {
+        const request = requests.shift();
+        assert.equal(request?.url, '/api/project-library/unit-392/media/'+asset);
+        const img = request.image;
+        if(w) Object.assign(img, {naturalWidth:w, naturalHeight:h}).onload();
+        else img.onerror();
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    e.choose = value => { e.part('target').value = value; e.part('target').onchange(); };
+    return e;
+}
+
+test('#681 upscale follows the manual model, waits for the original and ignores a cancelled read', async () => {
+    const e = upscale();
+    const button = multi => e.menu(multi).match(/data-image-toolbar-action="ai-upscale"[^>]*>/)?.[0];
+    assert.match(button(false), /AI 放大.*AI 收费/);
+    assert.match(button(true), / disabled/);
+    evaluate(e.ctx, "settings.model='fixture-alpha'");
+    assert.match(button(false), / disabled/);
+    evaluate(e.ctx, "settings.model='gemini-nano-banana-3'");
+    e.open();
+    assert.equal(e.part('submit').disabled, true);
+    e.part('cancel').onclick();
+    e.open();
+    await e.measure(2048,2048);
+    assert.equal(e.part('submit').disabled, true);
+    await e.measure(1024,1024);
+    assert.match(e.part('route').textContent, /示例线路.*gemini-nano-banana-3/);
+    e.part('target').value = '8k';
+    await e.part('submit').onclick();
+    assert.equal(e.dialog.open, true, 'a target change needs a new cost preview');
+    assert.equal(e.part('cost').textContent, '原生 2K 一次 + 8K 一次，合计两次计费，以服务商实际扣费为准');
+    e.capability.upscale = ['8k'];
+    await e.part('submit').onclick();
+    assert.equal(e.stored().length, 1);
+    assert.match(e.harness.toasts.at(-1), /重新确认/);
+});
+
+test('#681 original bounds and ceil-patch threshold, not layout or thumbnail size, control 8K billing', async () => {
+    const e = upscale();
+    for(const [w,h,count] of [[0,0],[15,16],[16385,2048],[8192,8193],[129,16],
+        [16,128,2],[1024,2048,2],[1025,2048,1],[4096,512,1],[16384,4096,1]]){
+        e.open();
+        e.choose('8k');
+        await e.measure(w,h);
+        assert.equal(e.part('submit').disabled, !count);
+        if(!count) assert.ok(e.part('error').textContent);
+        else assert.match(e.part('cost').textContent, count === 2 ? /两次计费/ : /8K 一次.*以服务商实际扣费为准/);
+        e.part('cancel').onclick();
+    }
+});
+
+test('#681 direct 4K and staged 8K persist only the confirmed step; lost POST is never replayed', async () => {
+    for(const [target,resolution] of [['4k','4k'],['8k','2k'],['8k','8k']]){
+        const e = upscale();
+        const calls = lostReply(e);
+        e.open();
+        if(resolution === '8k') await e.measure(4096,512);
+        else await e.measure(1024,1024);
+        e.choose(target);
+        const prompt = 'AI 放大 · '+resolution.toUpperCase();
+        const {target:node,key,payload} = await confirmOnce(e,calls,prompt);
+        assert.deepEqual(node.inputNodeIds, ['src']);
+        assert.deepEqual(payload, {prompt, routing_mode:'manual', provider_id:'fixture', model, reference_asset_ids:['art'],
+            result_node_id:node.id, idempotency_key:key, n:1, aspect_ratio:'1:1', resolution,
+            size:{'2k':'2048x2048','4k':'4096x4096','8k':'8192x8192'}[resolution], image_parameters:{upscale:{target:resolution}}});
+    }
+});
+
+test('#681 only a live, owned and large enough first result permits the second charge', async () => {
+    const terminal = ['failed','cancelled','recovery','unrelated','otherKey'];
+    for(const scenario of [...terminal,'ok','small','source','project','intermediate','route','marker']){
+        const e = upscale();
+        const posts = [], calls = [];
+        const timeout = e.ctx.setTimeout;
+        e.ctx.setTimeout = (fn,ms) => ms === 2000 ? queueMicrotask(fn) : timeout(fn,ms);
+        e.ctx.flushProjectCanvasBeforeGeneration = async () => {
+            if(scenario === 'route' && posts.length) e.provider.enabled = false;
+            if(scenario === 'marker' && posts.length){
+                evaluate(e.ctx, "canvasState.nodes.at(-1).generationSubmissions[0].requestPayload.provider_id = 'other'");
+            }
+            return true;
+        };
+        e.ctx.fetch = async (url, options={}) => {
+            calls.push(options.method || 'GET');
+            if(options.method === 'POST'){
+                posts.push(JSON.parse(options.body));
+                if(scenario === 'recovery') return {ok:false,status:503,json:async()=>({})};
+                return {ok:true,json:async()=>({task_id:'project_img_'+posts.length})};
+            }
+            const {result_node_id,idempotency_key} = posts.at(-1);
+            if(url.includes('/by-idempotency?')) return {ok:true,json:async()=>({task_id:'project_img_1',idempotency_key})};
+            const status = ['failed','cancelled'].includes(scenario) ? scenario : 'succeeded';
+            const outputs = status === 'succeeded' ? [{asset_id:'out'+posts.length,kind:'image'}] : [];
+            const task_id = scenario === 'unrelated' ? 'other' : url.split('/').at(-1);
+            const history_record = {id:'h'+posts.length,type:'online-image',status,task_id,result_node_id,idempotency_key,outputs};
+            if(scenario === 'otherKey') history_record.idempotency_key = 'other';
+            return {ok:true,json:async()=>({status,cancelled_by_user:true,result:{history_recorded:true,history_record,
+                result_node_id,final_node:{id:result_node_id,images:outputs}}})};
+        };
+        e.open();
+        await e.measure(1024,1024);
+        e.choose('8k');
+        const click = e.part('submit').onclick;
+        const done = Promise.all([click(),click()]);
+        await new Promise(resolve => setImmediate(resolve));
+        const firstCalls = scenario === 'recovery' ? ['POST','GET','GET'] : ['POST','GET'];
+        assert.deepEqual(calls,firstCalls, scenario);
+        if(terminal.includes(scenario)) assert.equal(e.pendingMeasures.length,0,scenario);
+        else {
+            if(scenario === 'source') e.node().images[0].asset_id = 'changed';
+            if(scenario === 'project') e.ctx.canvasId = 'changed';
+            if(scenario === 'intermediate') e.node(posts[0].result_node_id).images[0].asset_id = 'changed';
+            await e.measure(scenario === 'small' ? 512 : 2048,2048,'out1');
+        }
+        await done;
+        assert.deepEqual(calls,scenario === 'ok' ? ['POST','GET','POST','GET'] : firstCalls, scenario);
+        if(scenario === 'small') assert.match(e.harness.toasts.at(-1), /8K/);
+        if(scenario !== 'ok') continue;
+        const [first,last] = posts;
+        assert.notEqual(first.idempotency_key,last.idempotency_key);
+        assert.deepEqual(last.reference_asset_ids,['out1']);
+        assert.deepEqual(last.image_parameters,{upscale:{target:'8k'}});
+        assert.equal(last.size,'8192x8192');
+        assert.deepEqual(e.stored().map(n=>n.images[0].asset_id), ['art','out1','out2']);
+        assert.deepEqual(e.ctx.canvasForStorage().connections.map(({from,to})=>[from,to]).join(),
+            ['src',first.result_node_id,first.result_node_id,last.result_node_id].join());
+    }
+});
 
 test('terminal receipt loads the complete group from the authoritative canvas without replacing local edits', async () => {
     const taskId = 'project_img_721';

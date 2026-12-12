@@ -1501,16 +1501,16 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .layer-export [data-error] { color:var(--danger); }
 .layer-export .asset-dialog-actions { margin-top:16px; }
 .layer-split label { display:flex; align-items:center; gap:8px; }
-.layer-split select, .matting-dialog select { width:auto; padding:0 8px; }
+.layer-split select, .paid-image-dialog select { width:auto; padding:0 8px; }
 .layer-split-names { display:grid; gap:6px; }
 .layer-split-names input { padding:4px 10px; }
 .layer-split-repair { margin:14px 0; accent-color:var(--accent); }
-.matting-dialog { line-height:1.6; overflow:auto; overscroll-behavior:contain; }
-.matting-dialog [data-objects] { margin:6px 0; padding:4px 10px; }
+.paid-image-dialog { line-height:1.6; overflow:auto; overscroll-behavior:contain; }
+.paid-image-dialog [data-objects] { margin:6px 0; padding:4px 10px; }
 #mattingHint { color:var(--muted); }
-#mattingBilling { overflow-wrap:anywhere; white-space:pre-line; }
-#mattingBilling [data-cost]:not(:empty) { margin-top:6px; }
-#layerSplitCost, .matting-dialog [data-cost], .matting-dialog label { font-weight:700; }
+.image-billing { overflow-wrap:anywhere; white-space:pre-line; }
+.image-billing [data-cost]:not(:empty) { margin-top:6px; }
+#layerSplitCost, .paid-image-dialog [data-cost], .paid-image-dialog label { font-weight:700; }
 #layerSplitTime { margin-top:6px; color:var(--muted); line-height:1.6; }
 .smart-batch-rename-field { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:10px; font-size:12px; font-weight:600; color:var(--muted); }
 .smart-batch-rename-field span { flex:0 0 auto; }

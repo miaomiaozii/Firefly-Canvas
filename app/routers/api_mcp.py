@@ -64,7 +64,7 @@ from app.routers.api_agent_tools import (
     outpaint_confirmation,
     outpaint_node_image_core,
     erase_node_image_core,
-    prepare_matting, run_image_action,
+    prepare_image_action, run_image_action,
     batch_edit_core,
     create_edge_core,
     delete_edge_core,
@@ -115,7 +115,7 @@ CONFIRM_TIMEOUT_SECONDS = 90.0
 PERSIST_INTERVAL_S = 3.0
 
 #: Destructive MCP tools that must pass the materialized confirmation gate.
-CONFIRMATION_GATED_TOOLS = frozenset({"canvas.delete_node", "canvas.disconnect", "media.delete", "canvas.edit_crop", "canvas.edit_rotate", "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.edit_matting"})
+CONFIRMATION_GATED_TOOLS = frozenset({"canvas.delete_node", "canvas.disconnect", "media.delete", "canvas.edit_crop", "canvas.edit_rotate", "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.edit_matting", "canvas.edit_upscale"})
 
 #: #266 慢操作独立超时契约（ComfyArt SLOW_S=90s 模式）：慢视图工具与
 #: generate.wait 的 600s 契约分开，单独 90s 超时；超时返回 isError 带下一步建议。
@@ -635,10 +635,12 @@ async def _impl_edit_outpaint(project_id, agent_node_id, args):
         raise  # #391：交给 tool/call 统一形状出口，不再 str() 压平
 
 
-async def _impl_edit_matting(project_id, agent_node_id, args):
-    plan = await asyncio.to_thread(prepare_matting, project_id, args)
-    await _confirm_gate(project_id, agent_node_id, "canvas.edit_matting", args, plan.confirmation)
-    return await run_image_action(project_id, plan)
+def _image_action_tool(tool):
+    async def execute(project_id, agent_node_id, args):
+        plan = await asyncio.to_thread(prepare_image_action, project_id, tool, args)
+        await _confirm_gate(project_id, agent_node_id, plan.tool, args, plan.confirmation)
+        return await run_image_action(project_id, plan)
+    return execute
 
 
 async def _impl_edit_erase(project_id, agent_node_id, args):
@@ -727,7 +729,8 @@ TOOL_IMPLS = {
     "canvas.edit_flip": _impl_edit_flip,
     "canvas.edit_outpaint": _impl_edit_outpaint,
     "canvas.edit_erase": _impl_edit_erase,
-    "canvas.edit_matting": _impl_edit_matting,
+    "canvas.edit_matting": _image_action_tool("canvas.edit_matting"),
+    "canvas.edit_upscale": _image_action_tool("canvas.edit_upscale"),
     "canvas.batch_prompt_edit": _impl_batch_prompt_edit,
     "canvas.batch_edit": _impl_batch_edit,
 }
@@ -737,7 +740,7 @@ from app.services.agent_confirmation import confirmation_transport, resumable
 for _name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.duplicate', 'canvas.delete_node', 'canvas.disconnect',
               'media.star', 'media.export', 'media.delete', 'generate.trigger', 'generate.retry',
               'canvas.edit_crop', 'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
-              'canvas.edit_erase', 'canvas.edit_matting', 'canvas.batch_edit', 'canvas.batch_prompt_edit', *LAYOUT_TOOLS):
+              'canvas.edit_erase', 'canvas.edit_matting', 'canvas.edit_upscale', 'canvas.batch_edit', 'canvas.batch_prompt_edit', *LAYOUT_TOOLS):
     TOOL_IMPLS[_name] = resumable(TOOL_IMPLS[_name])
 
 TOOL_IMPLS.update({name: partial(plan_core, tool=name) for name in PLAN_TOOLS})
@@ -918,7 +921,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         # #350: explicit node binds attribution; reads must not materialize external nodes.
         if node_param:
             node_id = node_param
-        elif name in LAYOUT_MEMBERSHIP_TOOLS | {"canvas.update_nodes", "canvas.duplicate", "media.star", "media.export", "canvas.edit_matting"} or (
+        elif name in LAYOUT_MEMBERSHIP_TOOLS | {"canvas.update_nodes", "canvas.duplicate", "media.star", "media.export", "canvas.edit_matting", "canvas.edit_upscale"} or (
                 name == "canvas.create_node" and NODE_CREATE_EXTRAS.intersection(_mcp_create_node_arguments(args))):
             # Batches have a single-CAS contract, including rejection. Never create or rebind a carrier first.
             canvas = await asyncio.to_thread(_app_main.FIREFLY_PROJECT_STORE.canvas, project_id)
