@@ -2122,7 +2122,7 @@
         {
           "module": "app/services/agent_confirmation.py",
           "ordinal": 1,
-          "ast_sha256": "9c76ad4d597844f6051505ec5b3c27db250d8c5feea0ed8831a059c02508f0db"
+          "ast_sha256": "ba55b9c884ddbc0e7eb20bc5860c49ed229aa050e36339675f18abe749216759"
         },
         {
           "module": "tests/tabbit_e2e_evidence.py",

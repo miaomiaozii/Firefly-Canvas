@@ -104,10 +104,10 @@ def flip_image(image: Image.Image | bytes, direction: str, *, preserve_mode: boo
 OUTPAINT_FILL = (255, 0, 68, 255)
 
 
-def outpaint_rgba(image: Image.Image | bytes, width: int, height: int, offset: Sequence[int]) -> Image.Image:
+def outpaint_rgba(image: Image.Image | bytes, width: int, height: int, offset: Sequence[int], *, fill=OUTPAINT_FILL) -> Image.Image:
     """#289 canvas.edit_outpaint：复刻前端 applyImageOutpaint 的 pad+paste 合成语义。
 
-    新 width×height 画布用高饱和红 OUTPAINT_FILL 填充，原图按 offset（原图左上角在
+    新 width×height 画布默认用高饱和红 OUTPAINT_FILL 填充（#305 显式指定品红），原图按 offset（原图左上角在
     新画布中的位置）以 source-over 语义贴上（与 canvas drawImage 一致，半透明像素与
     红底混合）。模型侧靠红底 keying + 提示词，绝不在本地合成外发 mask（ADR 0007）。
     校验：画布必须按轴完整含住原图（宽/高 >= 原图，offset 在界内）——与前端
@@ -123,7 +123,7 @@ def outpaint_rgba(image: Image.Image | bytes, width: int, height: int, offset: S
     ox, oy = int(round(float(offset[0]))), int(round(float(offset[1])))
     if not (0 <= ox <= w - src_w and 0 <= oy <= h - src_h):
         raise ValueError(f"offset ({ox}, {oy}) must keep the source {src_w}x{src_h} inside the {w}x{h} canvas")
-    base = Image.new("RGBA", (w, h), OUTPAINT_FILL)
+    base = Image.new("RGBA", (w, h), fill)
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     layer.paste(source, (ox, oy))
     # source-over 混合（canvas drawImage 语义），而非简单覆写：半透明像素与红底混合

@@ -165,7 +165,7 @@ post('canvas.batch_edit', '/canvas/batch_edit', { node_ids: [NODE, PEER], prompt
 post('canvas.edit_rotate', '/canvas/edit_rotate', { node_id: NODE, angle: 90 });
 post('canvas.edit_flip', '/canvas/edit_flip', { node_id: NODE, direction: 'vertical' });
 post('canvas.edit_outpaint', '/canvas/edit_outpaint', {
-    node_id: NODE, outpaint_size: { width: 800, height: 600 }, offset: { x: 0, y: 100 },
+    node_id: NODE, outpaint_size: { width: 800, height: 600 }, offset: { x: 0, y: 100 }, fill: true,
 });
 post('canvas.edit_erase', '/canvas/edit_erase', { node_id: NODE, rect: RECT, prompt: 'Remove spot' });
 

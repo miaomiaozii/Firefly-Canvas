@@ -361,7 +361,9 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
         state.origin = origin
     owned = _owned_entity(project, actor, tool, params, canvas, session._current_turn_id) if tool in (
         'canvas.delete_node', 'canvas.delete_edge', 'canvas.disconnect') else False
-    if owned or (allow_automatic and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):
+    paid_edit = tool == 'canvas.edit_erase' or (tool == 'canvas.edit_outpaint' and params.get('fill') is True)
+    paid = paid_edit or tool in ('generate.trigger', 'generate.retry', 'canvas.batch_edit')
+    if owned or (allow_automatic and not paid_edit and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):
         return {'approved': True}
     if tool == 'canvas.delete_node':
         from app.services.agent_node_state import count_projected_group_images, project_group_member_ids
@@ -379,7 +381,7 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
     if state:
         state.layout_approval = layout_approval
         state.snapshot = deepcopy(canvas)
-        if tool in ('generate.trigger', 'generate.retry', 'canvas.edit_erase', 'canvas.batch_edit'):
+        if paid:
             state.providers = deepcopy(_api()._app_main.load_api_providers(read_only=True))
     prefix = LAYOUT_CONFIRM_PREFIX if layout_approval is not None else 'confirm-'
     confirm_id = confirm_id or prefix + uuid4().hex[:12]
@@ -585,7 +587,6 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
             detach()
             raise
     waiter = _api()._track_lifetime_task(asyncio.create_task(wait()))
-    paid = tool in ('generate.trigger', 'generate.retry', 'canvas.edit_erase', 'canvas.batch_edit')
     duration = 0 if state and paid else timeout
     if duration is None:
         return await waiter

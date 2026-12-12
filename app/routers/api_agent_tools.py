@@ -1046,13 +1046,12 @@ async def canvas_edit_flip(project_id: str, request: Request, agent_node_id: str
 @router.post("/edit_outpaint", dependencies=_AGENT_WRITE)
 @resumable
 async def canvas_edit_outpaint(project_id: str, request: Request, agent_node_id: str = Query(default=""), x_agent_project: str = Header(default="")):
-    """#289 canvas.edit_outpaint: 服务端复刻站内红底扩图链（PIL 填 #ff0044 + 贴原图）覆写节点图。
-    #357：agent 调用经服务端确认门。"""
+    """#357：服务端确认门必须区分免费预扩边和显式付费填充。"""
     body = await request.json()
-    await _server_confirm_gate(request, project_id, "canvas.edit_outpaint", body,
-                               f"红底扩图节点 {body.get('node_id')}：扩大画布（#ff0044 填充外区）并覆写节点图（原资源保留在资源库）")
+    await _server_confirm_gate(request, project_id, "canvas.edit_outpaint", body, outpaint_confirmation(body))
     return await _rest_agent_call(request, project_id, "canvas.edit_outpaint", body,
-                                  lambda: outpaint_node_image_core(project_id, body.get("node_id"), body.get("outpaint_size"), body.get("offset")), agent_node_id)
+                                  lambda: outpaint_node_image_core(project_id, body.get("node_id"), body.get("outpaint_size"),
+                                                                   body.get("offset"), fill=body.get("fill", False)), agent_node_id)
 
 
 # =============================================================================
@@ -3528,7 +3527,9 @@ async def _replace_node_image_impl(project_id: str, node: dict, node_id: str, pi
     transforms = {"canvas.edit_crop", "canvas.edit_rotate", "canvas.edit_flip", "canvas.edit_outpaint"}
     if context and context.tool not in transforms | {"canvas.edit_erase"}:
         _require_media_journal_support()
-    transform = bool(context and context.tool in transforms)
+    # 付费扩图和擦除一样，已有不可撤回的模型调用根记录；只有免费变换在写回时建根。
+    transform = bool(context and context.tool in transforms
+                     and not (context.tool == "canvas.edit_outpaint" and context.args.get("fill") is True))
     store = _app_main.FIREFLY_PROJECT_STORE
     guarded = set()
     from app.services.agent_ops_async import run_blocking_to_completion
@@ -3971,19 +3972,21 @@ async def flip_node_image_core(project_id: str, node_id, direction) -> dict:
     return result
 
 
-async def outpaint_node_image_core(project_id: str, node_id, outpaint_size, offset) -> dict:
-    """#289 canvas.edit_outpaint：服务端复刻站内红底扩图链（applyImageOutpaint 语义，ADR 0022 双面对齐）。
+def outpaint_confirmation(args):
+    node_id = args.get("node_id")
+    if not isinstance(args.get("fill", False), bool):
+        raise agent_error(400, "INVALID_ARGUMENT", "fill 必须是布尔值。",
+                          "免费红底扩图请省略 fill；需要付费填充才传 true。")
+    if args.get("fill") is True:
+        return f"扩图节点 {node_id}：付费调用一次局部编辑填充外区，贴回原图后覆写节点图（原资源保留在资源库）"
+    return f"红底扩图节点 {node_id}：扩大画布（#ff0044 填充外区）并覆写节点图（原资源保留在资源库）"
 
-    站内手工扩图 = 扩大画布 + canvas 填高饱和红 #ff0044 + 原图按 (offsetX, offsetY) 贴回
-    （static/js/canvas-image-editor.js:1944-1987）；本 core 用 PIL 同语义复刻：
-    #ff0044 新画布 + 原图 source-over 贴放（半透明像素与红底混合，与 canvas drawImage 一致），
-    结果作为节点图内容覆写（原资源保留可恢复），写 node.outpaintSize（含前端同语义的约分比例，
-    canvasCore.reducedAspectRatio，smart-canvas.js:898）。红底是下游 generate.trigger 外区重绘的
-    keying 底色——**绝不在服务端/模型侧发送 mask**（ADR 0007）。
 
-    写操作：MCP 面施加 #242 确认门（CONFIRMATION_GATED_TOOLS）；错误文案带下一步建议（票面规范）。
+async def outpaint_node_image_core(project_id: str, node_id, outpaint_size, offset, *, fill=False) -> dict:
+    """#289 免费红底与站内 applyImageOutpaint 对齐，保留 source-over、约分比例与原资源。
+    #305 付费分支只发预扩边图，不发 mask（ADR 0007）。两种写入均须先过 #242 确认门。
     """
-    from local_edit import OUTPAINT_FILL, outpaint_rgba, reduced_aspect_ratio
+    from local_edit import OUTPAINT_FILL, outpaint_rgba, reduced_aspect_ratio, resize_rgba
 
     node_id = str(node_id or "")
     node = _find_node_for_view(project_id, node_id)
@@ -4003,7 +4006,11 @@ async def outpaint_node_image_core(project_id: str, node_id, outpaint_size, offs
                           "先调用 canvas.get_node 查看节点媒体尺寸后重试。")
     source = await _load_node_image(project_id, node_id, picked)
     try:
-        outpainted = await asyncio.to_thread(outpaint_rgba, source, target_width, target_height, (off_x, off_y))
+        if fill is True and source.size == (target_width, target_height):
+            raise agent_error(400, "INVALID_ARGUMENT", "没有需要填充的外区，不发起付费生成。",
+                              "至少扩大画布的一条边后再试。")
+        color = (255, 0, 255, 255) if fill is True else OUTPAINT_FILL
+        outpainted = await asyncio.to_thread(outpaint_rgba, source, target_width, target_height, (off_x, off_y), fill=color)
     except ValueError as exc:
         detail = str(exc)
         if "offset" in detail:
@@ -4018,6 +4025,19 @@ async def outpaint_node_image_core(project_id: str, node_id, outpaint_size, offs
         "height": target_height,
         "aspectRatio": reduced_aspect_ratio(target_width, target_height),
     }
+    if fill is True:
+        def paste_original(generated):
+            # #305 实测模型会重绘中央区域。无蒙版覆盖才能逐通道保住半透明像素。
+            result = resize_rgba(generated, outpainted.size)
+            result.paste(source, (off_x, off_y))
+            return result
+
+        result = await _paid_node_image_edit(
+            project_id, node, picked, source, outpainted, "仅将品红色区域替换为与原图边缘自然衔接的延续内容，中央原图区域保持不变",
+            paste_original, outpaint_size=outpaint_size)
+        result.update(outpaint_size=outpaint_size, fill="#ff00ff", filled=True,
+                      next_step="外区已生成，原图已按原坐标贴回。调用 canvas.view 查看结果，无需再次生成。")
+        return result
     filename = f"edit-outpaint-{int(time.time() * 1000)}.png"
     result = await _replace_node_image(project_id, node, node_id, picked, outpainted, filename,
                                        extra_node_fields={"outpaintSize": outpaint_size})
@@ -4030,19 +4050,10 @@ async def outpaint_node_image_core(project_id: str, node_id, outpaint_size, offs
 
 
 async def erase_node_image_core(project_id: str, node_id, rect, prompt) -> dict:
-    """#290 canvas.edit_erase core：节点图选区裁剪 → 生产 local-edit adapter → 合成回节点图。
-
-    与站内局部编辑同一模型链（create_project_local_edit 的 modify 分支，
-    app/routers/api_project_library.py:3546）：validate_rect → crop_rect → 裁剪区 PNG 作为
-    request['image'] 交给 _app_main.local_edit_adapter（#290 起默认接
-    _bailian_local_edit_adapter，qwen-image-edit-max-2026-01-16）→ 模型只收到裁剪图 + prompt，
-    绝不发送 mask（ADR 0007）→ composite_rect 把模型结果贴回原图像素坐标 → 覆写节点图。
-
-    写操作：MCP 面施加 #242 确认门（CONFIRMATION_GATED_TOOLS）；错误文案带下一步建议（票面规范）。
+    """#290：只发送裁剪图和提示词，掩码与原图像素合成留在本地（ADR 0007）。
+    #242：REST 与 MCP 均须先确认才可调用付费适配器。
     """
-    import inspect
-
-    from local_edit import as_rgba, composite_rect, crop_rect, encode_png, validate_rect
+    from local_edit import composite_rect, crop_rect, validate_rect
 
     prompt = str(prompt or "").strip()
     if not prompt:
@@ -4075,22 +4086,36 @@ async def erase_node_image_core(project_id: str, node_id, rect, prompt) -> dict:
         raise agent_error(400, "INVALID_ARGUMENT",
                           f"选区越界（图像 {source.width}x{source.height}，选区 ({x},{y}) {w}x{h}）",
                           "先调用 canvas.get_node 查看节点媒体尺寸，再检查 rect 后重试。") from None
-    model_input = await asyncio.to_thread(encode_png, crop_rect(source, crop_box))
+    model_input = await asyncio.to_thread(crop_rect, source, crop_box)
+    result = await _paid_node_image_edit(
+        project_id, node, picked, source, model_input, prompt,
+        lambda generated: composite_rect(source, generated, crop_box, 0), selection=list(crop_box))
+    result["rect"] = [x, y, w, h]
+    result["selection"] = list(crop_box)
+    result["next_step"] = "选区已重绘并贴回节点图（原资源保留在资源库）。调用 canvas.view 查看擦除结果。"
+    return result
+
+
+async def _paid_node_image_edit(project_id, node, picked, source, prepared, prompt, composite, *,
+                                selection=None, outpaint_size=None):
+    import inspect
+
+    from app.core import _bailian_local_edit_adapter
+    from app.services.agent_ops_async import run_blocking_to_completion
+    from local_edit import as_rgba, encode_png
+
+    node_id = node["id"]
+    kind = "outpaint" if outpaint_size else "erase"
+    effect = f"external {kind} provider call attempted; charges or other irreversible effects may occur"
     adapter = _app_main.local_edit_adapter
     if adapter is None:
         raise agent_error(500, "SERVER_NOT_READY", "local_edit_adapter 未初始化",
                           "请检查服务启动配置后重试。")
+    model_input = await asyncio.to_thread(encode_png, prepared)
     request_data = {
-        'project_id': project_id,
-        'mode': 'modify',
-        'image': model_input,
-        'references': [],
-        'prompt': prompt,
-        'selection': list(crop_box),
-        'aspect_ratio': None,
-        'size': f'{int(crop_box[2] - crop_box[0])}x{int(crop_box[3] - crop_box[1])}',
-        'resolution': None,
-        'source_size': [source.width, source.height],
+        'project_id': project_id, 'mode': 'modify', 'prompt': prompt, 'image': model_input,
+        'references': [], 'selection': selection, 'source_size': list(source.size),
+        'size': f'{prepared.width}x{prepared.height}', 'aspect_ratio': None, 'resolution': None,
     }
     store = _app_main.FIREFLY_PROJECT_STORE
     context = _media_context(project_id)
@@ -4098,38 +4123,48 @@ async def erase_node_image_core(project_id: str, node_id, rect, prompt) -> dict:
     lifecycle = None
     try:
         if context:
-            _media_root(store, project_id, context,
-                        "external erase provider call attempted; charges or other irreversible effects may occur", guarded)
+            _media_root(store, project_id, context, effect, guarded)
             lifecycle = await _media_start(project_id, context, [node_id])
+        # #545 只引用已归档的输入图；百炼也据此禁止从 generations 再发 edits。
+        asset = await run_blocking_to_completion(
+            store.import_media, project_id, model_input, 'local-edit-input.png', 'image/png',
+            {'type': 'local_edit_model_input', 'mode': 'modify'})
+        request_data.update(input_asset_id=asset['asset_id'], reference_asset_ids=[asset['asset_id']],
+                            task_id=context.op_id if context else f"local-edit-{uuid.uuid4().hex}")
+        if adapter is _app_main.project_local_edit_online_adapter:
+            # 裁剪像素不是生成档位：任意小选区也要通过能力校验，贴回时再还原精确大小。
+            request_data.update(size='1024x1024', aspect_ratio='1:1', resolution='1k')
+        elif adapter is _bailian_local_edit_adapter:
+            # #305：旧默认模型已退役，2.1 Pro 支持面积 512² 到 2560² 的自由尺寸。
+            request_data['model'] = 'qwen-image-2.1-pro'
+            area = prepared.width * prepared.height
+            if not 512**2 <= area <= 2560**2:
+                scale = 1024 / math.sqrt(area)
+                request_data['size'] = f'{max(1, round(prepared.width * scale))}x{max(1, round(prepared.height * scale))}'
         try:
             if inspect.iscoroutinefunction(adapter):
                 adapter_result = await adapter(request_data)
             else:
-                from app.services.agent_ops_async import run_blocking_to_completion
                 adapter_result = await run_blocking_to_completion(adapter, request_data)
                 if inspect.isawaitable(adapter_result):
                     adapter_result = await adapter_result
         except (OSError, RuntimeError, ModelRoutingError) as exc:
-            raise agent_error(502, "UPSTREAM_MODEL_ERROR", f"局部编辑模型调用失败：{exc}",
-                              "请检查 bailian 凭据/网络后重试（原图未改动）。") from exc
-        model_image = await asyncio.to_thread(as_rgba, adapter_result)
-        result_image = await asyncio.to_thread(composite_rect, source, model_image, crop_box, 0)
-        filename = f"edit-erase-{int(time.time() * 1000)}.png"
-        result = await _replace_node_image(project_id, node, node_id, picked, result_image, filename)
-        result["rect"] = [x, y, w, h]
-        result["selection"] = list(crop_box)
-        result["next_step"] = ("选区已按 prompt 重绘并贴回节点图（原资源保留在资源库，可恢复）；"
-                               "调用 canvas.view 查看擦除结果，不满意可调整 prompt 或重新选区再调用 canvas.edit_erase。")
+            raise agent_error(502, "UPSTREAM_MODEL_ERROR", "局部编辑模型调用失败。",
+                              "请先核对服务商用量、模型和凭据（如 bailian），避免重复扣费。", retryable=False) from exc
+        result_image = await asyncio.to_thread(lambda: composite(as_rgba(adapter_result)))
+        filename = f"edit-{kind}-{int(time.time() * 1000)}.png"
+        extra = {"outpaintSize": outpaint_size} if outpaint_size else None
+        result = await _replace_node_image(project_id, node, node_id, picked, result_image, filename, extra)
         if context:
             result["op_id"] = context.op_id
         return result
     except (Exception, asyncio.CancelledError) as exc:
         if guarded:
             if isinstance(exc, HTTPException) and exc.status_code == 409:
-                raise agent_error(409, "CONFLICT", "Node image changed during erase; the external provider call cannot be undone",
-                                  "画布未被本次擦除覆写；检查操作日志及媒体资源后再决定是否重试。",
+                raise agent_error(409, "CONFLICT", f"Node image changed during {kind}; the external provider call cannot be undone",
+                                  "画布未被本次编辑覆写；检查操作日志及媒体资源后再决定是否重试。",
                                   retryable=False, details={"op_id": context.op_id, "status": "conflict",
-                                  "irreversible_effects": ["external erase provider call attempted; charges or other irreversible effects may occur"]}) from exc
+                                  "irreversible_effects": [effect]}) from exc
             raise _media_partial(context, exc) from exc
         raise
     finally:
@@ -4144,11 +4179,10 @@ async def erase_node_image_core(project_id: str, node_id, rect, prompt) -> dict:
 @router.post("/edit_erase", dependencies=_AGENT_WRITE)
 @resumable
 async def canvas_edit_erase(project_id: str, request: Request, agent_node_id: str = Query(default=""), x_agent_project: str = Header(default="")):
-    """#290 canvas.edit_erase: 按 prompt 擦除节点图选区内容。
-    #357：agent 调用经服务端确认门。"""
+    """#357：付费擦除必须先过服务端确认门。"""
     body = await request.json()
     await _server_confirm_gate(request, project_id, "canvas.edit_erase", body,
-                               f"擦除节点 {body.get('node_id')} 选区图像并覆写节点图（原资源保留在资源库）")
+                               f"擦除节点 {body.get('node_id')} 的选区并覆写节点图（付费调用一次局部编辑，保留原资源）")
     return await _rest_agent_call(request, project_id, "canvas.edit_erase", body,
                                   lambda: erase_node_image_core(project_id, body.get("node_id"), body.get("rect"), body.get("prompt")), agent_node_id)
 

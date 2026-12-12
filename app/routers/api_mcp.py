@@ -61,6 +61,7 @@ from app.routers.api_agent_tools import (
     crop_node_image_core,
     rotate_node_image_core,
     flip_node_image_core,
+    outpaint_confirmation,
     outpaint_node_image_core,
     erase_node_image_core,
     batch_edit_core,
@@ -625,9 +626,10 @@ async def _impl_edit_flip(project_id, agent_node_id, args):
 async def _impl_edit_outpaint(project_id, agent_node_id, args):
     # #289：#242 确认门语义：写操作（覆写节点图）必须过画布确认门（gate 先行，同 _impl_edit_crop 顺序）
     node_id = str(args.get("node_id") or "")
-    await _confirm_gate(project_id, agent_node_id, "canvas.edit_outpaint", args, f"红底扩图节点 {node_id}：扩大画布（#ff0044 填充外区）并覆写节点图（原资源保留在资源库）")
+    await _confirm_gate(project_id, agent_node_id, "canvas.edit_outpaint", args, outpaint_confirmation(args))
     try:
-        return await outpaint_node_image_core(project_id, node_id, args.get("outpaint_size"), args.get("offset"))
+        return await outpaint_node_image_core(project_id, node_id, args.get("outpaint_size"), args.get("offset"),
+                                              fill=args.get("fill", False))
     except HTTPException:
         raise  # #391：交给 tool/call 统一形状出口，不再 str() 压平
 
@@ -635,7 +637,7 @@ async def _impl_edit_outpaint(project_id, agent_node_id, args):
 async def _impl_edit_erase(project_id, agent_node_id, args):
     # #290: #242 确认门语义：写操作（覆写节点图）必须过画布确认门（gate 先行，同 _impl_edit_crop 顺序）
     node_id = str(args.get("node_id") or "")
-    await _confirm_gate(project_id, agent_node_id, "canvas.edit_erase", args, f"擦除节点 {node_id} 选区图像并覆写节点图（原资源保留在资源库）")
+    await _confirm_gate(project_id, agent_node_id, "canvas.edit_erase", args, f"擦除节点 {node_id} 的选区并覆写节点图（付费调用一次局部编辑，保留原资源）")
     try:
         return await erase_node_image_core(project_id, node_id, args.get("rect"), args.get("prompt"))
     except HTTPException:

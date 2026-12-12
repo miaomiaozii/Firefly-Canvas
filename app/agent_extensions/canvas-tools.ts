@@ -329,6 +329,7 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
             node_id: params.node_id,
             outpaint_size: params.outpaint_size,
             offset: params.offset,
+            fill: params.fill,
         }));
     },
 
