@@ -1,4 +1,4 @@
-"""#750: a strict xfail that fails as its mark declares on the rerun is loadonly, not new."""
+"""#750: a test that fails on the rerun as its xfail mark declares is loadonly, not new."""
 from __future__ import annotations
 
 import argparse
@@ -63,6 +63,32 @@ def test_imperative_xfail_on_rerun():
 
 def test_passes_on_rerun():
     assert RERUN, 'red only under load'
+
+
+@declared
+def test_skipped_on_rerun():
+    if RERUN:
+        pytest.skip('resource busy on rerun')
+    raise AssertionError('red only under load')
+
+
+@pytest.fixture
+def teardown_breaks():
+    yield
+    if RERUN:
+        raise RuntimeError('teardown broke after the declared gap')
+
+
+@declared
+def test_gap_then_teardown_error(teardown_breaks):
+    raise KnownGap('declared') if RERUN else AssertionError('red only under load')
+
+
+@declared
+def test_marked_but_xfailed_in_the_body():
+    if RERUN:
+        pytest.xfail('declared in the body of a marked test')
+    raise AssertionError('red only under load')
 '''
 VERDICTS = {
     'test_back_to_declared_gap': 'loadonly',
@@ -71,6 +97,9 @@ VERDICTS = {
     'test_other_exception_on_rerun': 'new',
     'test_still_failing': 'new',
     'test_imperative_xfail_on_rerun': 'new',
+    'test_skipped_on_rerun': 'new',
+    'test_gap_then_teardown_error': 'new',
+    'test_marked_but_xfailed_in_the_body': 'new',
 }
 GAP = f'{CELLS}::test_back_to_declared_gap'
 
@@ -127,6 +156,27 @@ def test_rerun_back_to_the_declared_xfail_is_loadonly(tmp_path, monkeypatch):
     assert verdicts == VERDICTS, logs
     assert report['rerun']['xfailed'] == [GAP]
     assert (output / 'cells.loadonly').read_text(encoding='utf-8').splitlines() == report['loadonly']
+
+
+def test_only_the_marks_verdict_records_the_declared_gap(tmp_path, monkeypatch):
+    # In-process, so the hook is exercised inside the gates too, where the real workers above are skipped.
+    cells = tmp_path / 'test_cells_750.py'
+    cells.write_text(CELL_SOURCE, encoding='utf-8')
+    (tmp_path / 'pytest.ini').write_text('[pytest]\n', encoding='utf-8')
+    monkeypatch.setenv(PHASE, 'rerun')
+    evidence = fp.PytestEvidence(tmp_path / 'failures.jsonl')
+    rc = pytest.main([str(cells), '-q', '-p', 'no:cacheprovider', '--import-mode=importlib', f'--rootdir={tmp_path}',
+                      '-c', str(tmp_path / 'pytest.ini'), f'--basetemp={tmp_path / "basetemp"}'],
+                     plugins=[evidence, fp._fullpytest_expected_xfail(pytest, evidence)])
+    result = evidence.result(int(rc))
+    ended = {kind: sorted(nodeid.split('::')[1] for nodeid in result[kind]) for kind in ('xfailed', 'passed', 'failed')}
+    assert ended == {
+        'xfailed': ['test_back_to_declared_gap'],
+        'passed': ['test_passes_on_rerun'],
+        'failed': ['test_gap_then_teardown_error', 'test_other_exception_on_rerun', 'test_still_failing',
+                   'test_xpass_on_rerun'],
+    }, result
+    assert result['complete'] and result['finished'] == len(VERDICTS), result
 
 
 def write_receipt(output: Path, scratch: Path, name: str, receipt: dict, summary: str) -> dict:

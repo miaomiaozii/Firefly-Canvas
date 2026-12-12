@@ -9,8 +9,9 @@ Each run owns a new <directory>/<label>/, with <label>-s<N>.log, an optional
 list is the raw first-pass failure IDs; .new holds non-baseline failures not
 shown to recover on the diagnostic serial rerun (or all candidates with --no-rerun).
 .loadonly holds candidates that passed on rerun, or failed there as their xfail
-mark declares (the exception matched its `raises`; #750). An explicitly supplied
---baseline only affects classification, never the verdict. The default is empty.
+mark judges it (any `raises` it names matched; strict is not required; #750).
+An explicitly supplied --baseline only affects classification, never the
+verdict. The default is empty.
 Exit and .done status: 0 clean, 1 failures or policy violations, 2 incomplete.
 No .done means no verdict. Treat test logs as private run evidence.
 
