@@ -31,9 +31,9 @@ Static half of the contract, asserted on the CSS text:
 2. the generation group frame keeps its bottom-backboard layer;
 3. one single z-index ladder, independent of the drawer state.
 
-The behavioral half (real headless-Chrome hit-testing of the overlap, in all
-three drawer states) lives in tests/layering_contract_browser.py, and the
-real-drag screenshot acceptance in tests/layering_drag_browser.py.
+Only the static half is gated. The headless-Chrome hit-testing and real-drag runners were
+dropped in #716; retrieve them with `git show 85b9af51:tests/layering_contract_browser.py`
+(and layering_drag_browser.py).
 """
 from __future__ import annotations
 

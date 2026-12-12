@@ -162,22 +162,22 @@
 | `canvas-state.js` | 跨模块可变状态容器（`window.canvasState`） | `tests/test_project_canvas_mutation_client.py` |
 | `project-canvas-mutations.js` | 项目画布 mutation 客户端封装 | `tests/test_project_canvas_mutation_client.py` |
 | `canvas-layout-utils.js` | 布局计算纯函数 | `tests/canvas_boundaries_browser.py` |
-| `canvas-connections.js` | 连线创建、兼容校验与渲染 | `tests/edge_compatibility_browser.py`、`tests/canvas_interactions_browser.py` |
+| `canvas-connections.js` | 连线创建、兼容校验与渲染 | `tests/edge_compatibility_browser.py`、`tests/canvas_module_units/test-canvas-connections.mjs` |
 | `canvas-download.js` | 下载层：接收响应 blob、与 Content-Length 对账、落盘与按体积给撤销窗口（#223 不再静默产出 0 字节包；#225 回执回传） | `tests/canvas_module_units/test-canvas-download.mjs` |
 | `canvas-media-history.js` | 项目媒体与历史抽屉 | `tests/history_drawer_browser.py`、`tests/test_creative_history_experience.py` |
-| `canvas-undo.js` | 撤销/重做 | `tests/undo_redo_browser.py` |
+| `canvas-undo.js` | 撤销/重做 | `tests/canvas_module_units/test-canvas-undo.mjs`、`tests/test_project_undo_stack.py` |
 | `canvas-annotations.js` | 画布批注层（issue #272；#259 产品决策：批注=可持久画布对象）：图片节点批注钉/气泡/编辑器，锚定 node_id + 节点内归一化坐标 x/y∈[0,1]（随画板走）；持久化走 ops.db anno_* 租户（刷新恢复、可撤销——annotations 进 undo 快照）；孤儿批注（节点已删）隐藏不删库 | `tests/canvas_module_units/test-canvas-annotations.mjs` |
-| `canvas-node-ops.js` | 节点增删、替换、分组等单节点操作 | `tests/node_replace_browser.py`、`tests/canvas_interactions_browser.py` |
+| `canvas-node-ops.js` | 节点增删、替换、分组等单节点操作 | `tests/canvas_module_units/test-canvas-node-ops.mjs` |
 | `canvas-geometry.js` | 分数坐标（0..1 公共坐标）骨架：像素↔分数互转、矩形归一化、even-odd 点-多边形命中（自研；#255 票面所引 ComfyArt `utils.ts` 在参考仓库中不存在） | `tests/canvas_module_units/test-canvas-geometry.mjs` |
 | `canvas-placement.js` | #246 freeSpot 落点扫描纯函数：从锚点向右扫描首个无碰撞空位（碰撞 → x = 碰撞盒 maxX + GAP(40)，200 步上限）+ 批量行排 `rowSpots`（ComfyArt `src/jobs.ts:231-243/:115-119` 算法移植）；createNodeFromMenu/候选池/素材粘贴的落点接线 | `tests/canvas_module_units/test-canvas-placement.mjs` |
 | `canvas-vector-path.js` | ComfyArt `vectorPath.ts` MIT 移植：`scalePath`（归一化路径→像素）与 `nodesToPath`（贝塞尔节点→0..1 路径） | `tests/canvas_module_units/test-canvas-vector-path.mjs` |
 | `canvas-image-toolbar.js` | 图片工具槽、常驻和键盘导航 | `tests/canvas_module_units/test-canvas-image-toolbar-514.mjs` |
 | `canvas-image-color.js` | 浏览器调色 LUT、采样和非破坏性预览 | `tests/canvas_module_units/test-canvas-image-color-514.mjs` |
-| `canvas-image-editor.js` | 图片编辑器：裁剪、旋转、预览导航与对比 | `tests/canvas_module_units/test-canvas-image-editor.mjs`、`tests/image_editor_func_browser.py` |
+| `canvas-image-editor.js` | 图片编辑器：裁剪、旋转、预览导航与对比 | `tests/canvas_module_units/test-canvas-image-editor.mjs` |
 | `canvas-layers.js` | 图像分层 + 图层面板：ComfyArt `layers.ts` 纯函数 MIT 移植（measure/overlap/crop/分区/掩膜合成）、图层 store、离屏 canvas 按层序合成导出 PNG | `tests/canvas_module_units/test-canvas-layers.mjs` |
 | `canvas-snap.js` | 拖拽对齐吸附纯函数（`computeSnap` center/edge 阈值吸附 + 参考线坐标）与参考线 overlay（`FireflySnapUI`，调用方传容器，随视口变换） | `tests/canvas_module_units/test-canvas-snap.mjs` |
 | `canvas-quick-edit.js` | 节点就地快速重命名（`openQuickEdit` 回调式 DOM 层）+ 右键操作卡可见性纯函数（`operationCardVisibility`/`quickEditRenameTarget`） | `tests/canvas_module_units/test-canvas-quick-edit.mjs` |
-| `canvas-generation-cascade.js` | 级联与循环生成调度（生成输出项、下游目标、并行上限与停止） | `tests/node_flow_browser.py`、`tests/generation_failure_browser.py`、`tests/video_failure_browser.py` |
+| `canvas-generation-cascade.js` | 级联与循环生成调度（生成输出项、下游目标、并行上限与停止） | `tests/node_flow_browser.py`、`tests/video_failure_browser.py` |
 | `canvas-generation-tasks.js` | 生成任务提交、待恢复状态查询与失败重试；重开时旧生图意图只读查找 | `tests/generation_lifecycle_browser.py`、`tests/test_project_image_generation_ui.py`、`tests/test_project_video_generation_ui.py`（ADR-0017） |
 | `canvas-agent-navigation.js` | #421 用户消息刻度：注入式导航、压缩命中、阅读段定位、键盘与摘要浮卡；`createAgentMessageNavigation` 提供 refresh/update/destroy | `tests/canvas_module_units/test-agent-navigation-421.mjs` |
 | `canvas-agent-activity.js` | #410 临时节点活动描边、确认目标和默认关闭的跟随视角；`window.canvasAgentActivity` 注入依赖，不保存节点字段。D7 调 `setDiffMarks(projectId, [{node_id, kind:'added'或'modified', op_id, turn_id?}])` 替换权威差异标记（空列表清除，同节点最后一项生效）；仅点击标记派发 `studio-canvas-agent-diff-reveal`，detail 为 `{project_id, ...mark}`，不推断轮次或操作成功 | `tests/canvas_module_units/test-canvas-agent-activity-410.mjs` |
@@ -185,7 +185,7 @@
 | `canvas-agent-chat.js` | #415 本画布会话列表与消息搜索、独立只读正文定位；`window.canvasAgentChat` 由核心注入项目、TUI 注入节点/宿主生命周期。显式 node+host GET（含已删除 Agent），以真实 message_id/seq/turn_id 核验目标，只滚动阅读器；分页、扫描截断、旧轮未知和目标不可用均显式提示，不改活跃宿主、草稿、画布或视口。body portal 跨 TUI 重建保留搜索输入；close/forget/dispose 中止旧请求及监听 | `tests/canvas_module_units/test-canvas-agent-chat-415.mjs` |
 | `canvas-result-retrieval.js` | #493 按权威项目/历史/单项身份取回已有结果；顶栏按次汇总、节点/历史逐格及全部取回、Agent 已有原结果卡。宿主能力显式注入，不发生成请求，不读核心私有全局；跨入口、项目切换及已保存资产身份由同一投影维护 | `tests/canvas_module_units/test-canvas-result-retrieval.mjs`、`tests/canvas_module_units/test-canvas-result-retrieval-ui4-493.mjs` |
 | `canvas-agent-viewport.js` | #485 显式 viewport RPC：按实际 WS/项目/代次隔离；加载恢复后 ready，focus/zoom 绘制回执与新鲜 state，不改文档或输入焦点。`app/services/canvas_viewport.py` 的 `request_viewport/receive/invalidate_project` 承载候选、单 pending、3000ms unknown 和项目失效；校验中握手同样参与退役 | `tests/canvas_module_units/test-agent-viewport-485.mjs`、`tests/test_canvas_viewport_485.py` |
-| `canvas-agent-tui.js` | Agent TUI 会话节点：WebSocket 事件、每宿主设置/只读历史、输入框工具条、消息导航与卡片渲染 | `tests/agent_tui_polish_browser.py`、`tests/agent_node_settings_browser.py`、`tests/agent_fork_browser.py` |
+| `canvas-agent-tui.js` | Agent TUI 会话节点：WebSocket 事件、每宿主设置/只读历史、输入框工具条、消息导航与卡片渲染 | `tests/canvas_module_units/test-canvas-agent-tui.mjs`、`tests/agent_node_settings_browser.py` |
 | `canvas-search.js` | #324 跨项目搜索面板（ADR-0026）：顶栏按钮开合、输入防抖 250ms 调 `GET /api/search/projects`、结果按项目分组；当前项目命中就地 `focusAndSelectNode`，其他项目跳转其画布 | `tests/test_cross_project_search.py`（后端 API） |
 | `static/css/studio-foundation.css` | 三页共用的基础样式表（只它被所有页面 link）。#346：全局 `[hidden]{display:none !important}`——作者样式的 `display:flex/grid` 会赢掉浏览器 UA 的 `[hidden]`，这条把 hidden 语义钉回来 | `tests/test_canvas_hidden_attribute_semantics.py`（纯文本，走 unit-contract 分片与全量 pytest） |
 | `canvas-chat-capture.js` | #515 普通 AI 对话标签页的手动采集接收层：同窗消息校验、提示词撤销、原图上传及视口落点；宿主能力显式注入 | `extensions/chat-dock/tests/`（扩展协议与浏览器中继） |

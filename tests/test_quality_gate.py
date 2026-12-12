@@ -416,7 +416,6 @@ class GateWiringTests(unittest.TestCase):
         default_runners = {
             "excel_import_browser.py",
             "conversation_browser.py",
-            "layers_panel_browser.py",
             *self.canvas_runners,
         }
         for name in sorted(artifact_runners | default_runners):

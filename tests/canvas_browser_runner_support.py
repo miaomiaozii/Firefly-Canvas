@@ -5,7 +5,6 @@ report per viewport from the injected browser client, and then decides its own
 exit code. The report shapes differ per runner:
 
 - ``tests/canvas_boundaries_browser_client.js``: ``assertions`` (``ok`` per item), ``total``, ``ok``
-- ``tests/canvas_interactions_browser_client.js``: ``assertions`` (``pass`` per item), ``errors``, ``pass``
 - ``tests/video_failure_browser_client.js``: ``assertions`` (``pass`` per item), ``errors``, ``pass``
 
 Keeping the verdict in one place is what stops a runner from exiting 0 after its

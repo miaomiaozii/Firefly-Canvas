@@ -21,7 +21,6 @@ import canvas_browser_runner_support as runner_support  # noqa: E402
 
 BROWSER_RUNNERS = [
     REPO_ROOT / "tests" / "canvas_boundaries_browser.py",
-    REPO_ROOT / "tests" / "canvas_interactions_browser.py",
     REPO_ROOT / "tests" / "video_failure_browser.py",
 ]
 
@@ -32,7 +31,7 @@ BOUNDARIES_OK = {
     "ok": True,
 }
 
-# tests/video_failure_browser_client.js / canvas_interactions_browser_client.js shape.
+# tests/video_failure_browser_client.js shape.
 VIDEO_OK = {
     "pass": True,
     "assertions": [{"name": f"a{i}", "pass": True, "detail": ""} for i in range(8)],
