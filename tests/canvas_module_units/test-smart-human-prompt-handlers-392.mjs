@@ -453,6 +453,34 @@ test('loop number clamping is T-only; showPrompt protects only when it adds prom
     toggle.onclick(event(toggle));assert.equal(e.stored()[0].promptEditedByUser,true,'default text inserted by explicit show action');
 });
 
+for(const [selector, field] of [
+    ['.prompt-llm-instruction','llmInstruction'], ['.prompt-llm-system','llmSystemPrompt'],
+    ['.prompt-node-separator','promptSeparator'], ['.loop-smart-text','variablePrompt'],
+]){
+    test(`#763 ${field} saves the IME result without ever storing preedit`, () => {
+        const loop = field === 'variablePrompt';
+        const e = editor([{id:'p', type:loop ? 'smart-loop' : 'smart-prompt', ...identity, [field]:'原'}]);
+        const input = e.harness.makeElement(loop ? 'div' : 'textarea');
+        const change = value => {
+            if(loop) input.childNodes = [{nodeType:3, nodeValue:value}];
+            else input.value = value;
+        };
+        change('原');
+        if(loop){
+            e.ctx.Node = {TEXT_NODE:3, ELEMENT_NODE:1};
+            input.dataset.loopPromptIndex = '0';
+            e.ctx.bindLoopNodeControls(e.form({[selector]:[input], '[data-loop-prompt-index]':[input]}), e.node());
+        }else e.ctx.bindPromptNodeControls(e.form({[selector]:[input]}), e.node());
+        input.dispatchEvent(event(input, {type:'compositionstart'}));
+        change('原ni');
+        input.oninput(event(input, {isComposing:true}));
+        assert.equal(e.stored()[0][field], '原');
+        change('原你');
+        input.dispatchEvent(event(input, {type:'compositionend'}));
+        assert.equal(e.stored()[0][field], '原你');
+    });
+}
+
 test('loop add/delete blank fields and Range paste preserve durable prompt structure; defaults remain automatic',()=>{
     const e=editor([{id:'loop',type:'smart-loop',...identity,variablePrompts:[''],variablePrompt:''}]);
     const input=e.harness.makeElement();input.dataset.loopPromptIndex='0';input.nodeType=1;input.childNodes=[];

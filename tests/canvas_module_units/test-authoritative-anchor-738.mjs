@@ -577,8 +577,10 @@ test('#738 an authoritative redraw keeps the focused text only for the surviving
     assert.equal(redraw({before:makeControl({editor:true}), after:makeControl({editor:true, text:'remote edit'})}).active, doc.body);
 });
 
-async function mountComposingPrompt(){
-    const prompt = {id:'P', type:'smart-prompt', text:'开头', x:100, y:100, created_at:now};
+async function mountComposingPrompt(type='smart-prompt'){
+    const local = type === 'local-edit';
+    const key = local ? 'prompt' : 'text';
+    const prompt = {id:'P', type, [key]:'开头', x:100, y:100, created_at:now};
     const f = fixture('autosave', [], [prompt]);
     await f.load();
     f.releaseReads();
@@ -590,8 +592,9 @@ async function mountComposingPrompt(){
         const shell = harness.makeElement('div');
         shell.dataset = {id:'P', nodeCreatedAt:String(now)};
         const field = harness.makeElement('textarea');
-        field.classList.add('prompt-node-text');
-        Object.assign(field, {value:node.text, isConnected:true, selectionStart:2, selectionEnd:2,
+        if(local) field.matches = selector => selector === '[data-local-edit-role="prompt"]';
+        else field.classList.add('prompt-node-text');
+        Object.assign(field, {value:node[key], isConnected:true, selectionStart:2, selectionEnd:2,
             selectionDirection:'none', closest:selector => selector === '.image-node' ? shell : null,
             focus:() => { doc.activeElement = field; }, setSelectionRange:(start, end, direction) => {
                 Object.assign(field, {selectionStart:start, selectionEnd:end, selectionDirection:direction});
@@ -600,7 +603,8 @@ async function mountComposingPrompt(){
         shell.appendChild(field);
         world.appendChild(shell);
         editor = field;
-        ctx.bindPromptNodeControls(shell, node);
+        if(local) ctx.bindLocalEditNodeControls(shell, node);
+        else ctx.bindPromptNodeControls(shell, node);
     }
     world.querySelector = () => editor?.closest('.image-node') || null;
     function detach(){
@@ -628,7 +632,7 @@ async function mountComposingPrompt(){
     function compose(type, value=field.value){
         field.value = value;
         const event = {type, target:field, isComposing:type !== 'compositionend'};
-        if(type === 'input') field.oninput(event);
+        if(type === 'input' && !local) field.oninput(event);
         else field.dispatchEvent(event);
     }
     function input(value){
@@ -638,6 +642,20 @@ async function mountComposingPrompt(){
     return {f, ctx, doc, field, publish, compose, input, detach, flush:() => harness.flushRafs(),
         renderCount:() => renders, editor:() => editor};
 }
+
+test('#763 a Local Edit prompt survives authority redraw during IME', async () => {
+    const p = await mountComposingPrompt('local-edit');
+    p.compose('compositionstart');
+    p.compose('input', '开头ni');
+    p.publish();
+    const during = p.f.live('P').prompt;
+    p.compose('compositionend', '开头你');
+    p.flush();
+    assert.equal(p.f.live('P').prompt, '开头你');
+    assert.equal(during, '开头');
+    assert.equal(p.editor().value, '开头你');
+    assert.equal(p.doc.activeElement, p.editor());
+});
 
 test('#760 authority reads coalesce while composing and render once after the committed text', async () => {
     const p = await mountComposingPrompt();
@@ -738,7 +756,12 @@ test('#760 a server text change or deletion wins over a stale composition', asyn
         assert.equal(p.renderCount(), 1);
         assert.equal(p.f.live('P')?.text, deleted ? undefined : '另一个标签页改过');
         assert.equal(p.editor()?.value, deleted ? undefined : '另一个标签页改过');
-        assert.equal(p.doc.activeElement, p.doc.body);
+        assert.equal(p.doc.activeElement === (deleted ? p.doc.body : p.editor()), true,
+            'a surviving editor must keep keyboard input away from canvas shortcuts');
+        if(!deleted){
+            const end = p.editor().value.length;
+            assert.deepEqual([p.editor().selectionStart, p.editor().selectionEnd], [end, end]);
+        }
     }
 });
 

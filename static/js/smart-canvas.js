@@ -205,7 +205,9 @@ const promptNodeFlowView = {
     scrollTop:0,
     selection:null,
     compositionActive:null,
-    deferredRender:false
+    deferredRender:false,
+    deferredComposition:null,
+    deferredReveal:null
 };
 const longContentSession = {
     mode:'idle',
@@ -7596,7 +7598,13 @@ function focusAndSelectNode(nodeId){
     canvasState.selectedIds = [];
     canvasState.selectedId = nodeId;
     canvasState.selectedImage = {nodeId:'', index:-1};
-    render();
+    if(render() === false){
+        promptNodeFlowView.deferredReveal = nodeId;
+        return;
+    }
+    revealSelectedSmartNode(nodeId);
+}
+function revealSelectedSmartNode(nodeId){
     const nodeEl = world.querySelector(`.image-node[data-id="${CSS.escape(nodeId)}"]`);
     if(!nodeEl) return;
     // #601: Use the rendered card bounds; compact layouts can place a card differently from its stored coordinates.
@@ -12077,7 +12085,7 @@ function latestGenerationByNode(history){
     }
     return latest;
 }
-function captureSmartCanvasNodeTextFocus(){
+function captureSmartCanvasNodeTextFocus(committedEditor=null){
     const active = document.activeElement;
     if(!active || !world.contains(active)) return null;
     const owner = active.closest?.('.image-node');
@@ -12114,8 +12122,22 @@ function captureSmartCanvasNodeTextFocus(){
         if(!current || current.dataset.nodeCreatedAt !== owner.dataset.nodeCreatedAt) return;
         const replacement = current.querySelector(selector);
         if(!replacement || replacement.closest?.('[hidden]') || replacement.disabled
-            || active.readOnly !== replacement.readOnly || contents(replacement) !== originalText) return;
+            || active.readOnly !== replacement.readOnly) return;
+        const changed = contents(replacement) !== originalText;
+        // Only the interrupted editor can resume on a different (winning) value.
+        // A stale message selection or focus on another control never follows it.
+        if(changed && active !== committedEditor) return;
         replacement.focus({preventScroll:true});
+        if(changed && fieldSelection){
+            const end = replacement.value.length;
+            replacement.setSelectionRange(end, end);
+            return;
+        }
+        if(changed && selection){
+            selection.selectAllChildren(replacement);
+            selection.collapseToEnd();
+            return;
+        }
         if(fieldSelection) replacement.setSelectionRange(...fieldRange);
         else if(anchor && focus){
             const at = path => path.reduce((el, index) => el?.childNodes[index], replacement);
@@ -12129,35 +12151,46 @@ function captureSmartCanvasNodeTextFocus(){
 }
 function activePromptNodeComposition(){
     const active = promptNodeFlowView.compositionActive;
-    if(active && (!active.editor.isConnected || document.activeElement !== active.editor || !world.contains(active.editor))){
+    if(active && (!active.editor.isConnected || document.activeElement !== active.editor || !world.contains(active.editor)
+        || !active.currentView())){
         promptNodeFlowView.compositionActive = null;
         return null;
     }
     return active;
 }
-function renderMergedSmartCanvas(remoteNodes, previousServer){
+function deferPromptNodeRender(remoteNodes, previousServer){
     const active = activePromptNodeComposition();
-    if(active){
-        if(remoteNodes){
-            const remote = remoteNodes.find(node => node.id === active.nodeId);
-            const previous = previousServer?.nodes?.find(node => node.id === active.nodeId);
-            // Judge text after replaying local edits: our own ACK can be older
-            // than a word committed while its PATCH was in flight.
-            active.obsolete ||= active.liveNode()?.text !== active.text || (!remote && Boolean(previous))
-                || Boolean(remote && (remote.created_at !== active.createdAt || remote.type !== active.nodeType));
-        }
-        promptNodeFlowView.deferredRender = true;
-        return;
+    if(!active) return false;
+    // An own ACK may predate a committed word; compare the field after local replay.
+    active.obsolete ||= active.conflicts();
+    if(remoteNodes){
+        const remote = remoteNodes.find(node => node.id === active.nodeId);
+        active.obsolete ||= remote ? remote.created_at !== active.createdAt || remote.type !== active.nodeType
+            : Boolean(previousServer?.nodes?.some(node => node.id === active.nodeId));
     }
+    promptNodeFlowView.deferredRender = true;
+    promptNodeFlowView.deferredComposition = active;
+    return true;
+}
+function takeSmartCanvasTextFocus(){
+    const deferred = promptNodeFlowView.deferredComposition;
+    const sameView = !deferred || deferred.currentView();
+    const restore = sameView ? captureSmartCanvasNodeTextFocus(deferred?.editor) : null;
+    if(!sameView) promptNodeFlowView.deferredReveal = null;
+    promptNodeFlowView.deferredComposition = null;
     promptNodeFlowView.deferredRender = false;
-    const restoreTextFocus = captureSmartCanvasNodeTextFocus();
+    return restore;
+}
+function renderMergedSmartCanvas(remoteNodes, previousServer){
+    if(deferPromptNodeRender(remoteNodes, previousServer)) return;
+    const restoreTextFocus = takeSmartCanvasTextFocus();
     render();
     restoreTextFocus?.();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
 }
 function finishPromptNodeComposition(composition){
     if(promptNodeFlowView.compositionActive === composition) promptNodeFlowView.compositionActive = null;
-    if(composition?.obsolete && promptNodeFlowView.textarea === composition.editor) exitPromptNodeFlow({restoreFocus:false});
+    if(composition.obsolete && promptNodeFlowView.element?.contains(composition.editor)) exitPromptNodeFlow({restoreFocus:false});
     if(!promptNodeFlowView.deferredRender) return;
     // Let the native final input land before replacing the textarea. This also
     // avoids stealing focus from a new control while handling blur.
@@ -12165,11 +12198,72 @@ function finishPromptNodeComposition(composition){
         if(promptNodeFlowView.deferredRender) renderMergedSmartCanvas();
     });
 }
+function smartNodeEditorOwner(node){
+    const view = smartCanvasPendingState.current, key = smartCanvasPendingKey();
+    const {id, created_at, type} = node;
+    const currentView = () => view ? projectCanvasSaveIsCurrent(view)
+        : smartCanvasPendingKey() === key && !canvasProjectGone && !canvas?.versionRestoreRequiresReload;
+    const liveNode = () => {
+        if(!currentView()) return null;
+        return canvasState.nodes.find(item => item.id === id && item.type === type && item.created_at === created_at);
+    };
+    return {nodeId:id, nodeType:type, createdAt:created_at, currentView, liveNode};
+}
+function bindSmartNodeComposition(editor, owner, read, commit, {start, end, blur, content=() => editor.value}={}){
+    let session = null, obsolete = false;
+    const input = event => {
+        if(session || event.isComposing || obsolete || editor.isConnected === false || editor.readOnly || editor.disabled) return;
+        const live = owner.liveNode();
+        if(live) commit(live);
+    };
+    editor.addEventListener('compositionstart', () => {
+        const live = owner.liveNode();
+        const initial = live && read(live);
+        const conflicts = () => {
+            const current = owner.liveNode();
+            return !current || read(current) !== initial;
+        };
+        session = {...owner, editor, conflicts, obsolete, initialContent:content()};
+        promptNodeFlowView.compositionActive = session;
+        start?.();
+    });
+    editor.addEventListener('compositionend', event => {
+        if(!session) return;
+        const completed = session;
+        session = null;
+        completed.obsolete ||= completed.conflicts();
+        obsolete = completed.obsolete;
+        // A cancelled composition must not write a displayed default into the document.
+        if(content() !== completed.initialContent) input(event);
+        end?.(completed.blurred);
+        finishPromptNodeComposition(completed);
+    });
+    editor.addEventListener('blur', () => {
+        if(!session){ blur?.(); return; }
+        const blurred = session;
+        blurred.blurred = true;
+        finishPromptNodeComposition(blurred);
+        // Some IMEs blur without sending an end. Do not strand that editor in
+        // preedit mode, but allow a trailing compositionend in this turn.
+        requestAnimationFrame(() => {
+            if(session !== blurred) return;
+            session = null;
+            blur?.();
+            if(editor.isConnected && owner.currentView()) renderMergedSmartCanvas();
+        });
+    });
+    return input;
+}
 function render(){
     window.dispatchEvent(new CustomEvent('studio-canvas-selection-sync', {detail:{locate:focusRevealNode}}));
-    // Async task updates may also redraw after an authority read deferred its DOM commit.
-    if(promptNodeFlowView.deferredRender && activePromptNodeComposition()) return;
-    promptNodeFlowView.deferredRender = false;
+    if(deferPromptNodeRender()){
+        // A retry can read the selected card's draft synchronously after render().
+        // Delay the destructive world redraw, not the selection's composer binding.
+        const subject = selectedNode();
+        if(subject !== canvasState.activeComposerSubject) updateComposer();
+        return false;
+    }
+    const restoreDeferredFocus = promptNodeFlowView.deferredRender && takeSmartCanvasTextFocus();
     window.canvasResultRetrieval?.sync();
     normalizeAgentDockNodes(canvasState.nodes); // #407：旧多 dock 必须在 world 过滤前取回其它节点
     syncCanvasEmptyState();
@@ -12358,6 +12452,13 @@ function render(){
     // World nodes are rebuilt while dock DOM survives; paint both from the accepted live view.
     smartCanvasAgentActivityBridge()?.sync();
     syncStateDotPopover();
+    if(restoreDeferredFocus) restoreDeferredFocus();
+    const reveal = promptNodeFlowView.deferredReveal;
+    if(reveal){
+        promptNodeFlowView.deferredReveal = null;
+        if(canvasState.selectedId === reveal) revealSelectedSmartNode(reveal);
+    }
+    return true;
 }
 function measureSmartNodeImages(){
     world.querySelectorAll('.image-node img,.image-node video').forEach(imgEl => {
@@ -12491,11 +12592,7 @@ function bindPromptNodeControls(el, node){
         const textFields = ['id', 'text', 'userTouchedAt', 'promptEditedByUser'];
         const textSnapshot = target => Object.fromEntries(textFields
             .filter(key => Object.prototype.hasOwnProperty.call(target, key)).map(key => [key, target[key]]));
-        const textProject = smartProjectId(), textCreatedAt = node.created_at;
-        const liveTextNode = () => {
-            const live = canvasState.nodes.find(item => item.id === node.id);
-            return smartProjectId() === textProject && live !== undefined && live.created_at === textCreatedAt ? live : null;
-        };
+        const owner = smartNodeEditorOwner(node);
         let textBefore = null, textAfter = null, textTimer = null;
         const finishTextEdit = () => {
             clearTimeout(textTimer);
@@ -12503,7 +12600,7 @@ function bindPromptNodeControls(el, node){
             const before = textBefore, after = textAfter;
             textBefore = null;
             textAfter = null;
-            if(!liveTextNode() || after.text === before.text) return;
+            if(!owner.liveNode() || after.text === before.text) return;
             pushUndo({actionDeltaVersion:1, actionDelta:canvasCore.smartCanvasActionDelta(
                 {nodes:[before]}, {nodes:[after]})});
         };
@@ -12511,28 +12608,10 @@ function bindPromptNodeControls(el, node){
             clearTimeout(textTimer);
             textTimer = setTimeout(finishTextEdit, 1000);
         };
-        let composition = null, textComposing = false, textBlurred = false;
-        textEl.addEventListener('blur', () => {
-            if(textComposing){
-                textBlurred = true;
-                finishPromptNodeComposition(composition);
-            }else finishTextEdit();
-        });
-        textEl.addEventListener('compositionstart', () => {
-            textComposing = true;
-            textBlurred = false;
-            composition = {editor:textEl, nodeId:node.id, nodeType:node.type, createdAt:textCreatedAt, liveNode:liveTextNode,
-                text:liveTextNode()?.text, obsolete:composition?.obsolete === true};
-            promptNodeFlowView.compositionActive = composition;
-            clearTimeout(textTimer);
-        });
-        textEl.addEventListener('compositionend', event => {
-            textComposing = false;
-            textEl.oninput(event);
-            if(textBlurred) finishTextEdit();
+        const resumeUndo = blurred => {
+            if(blurred) finishTextEdit();
             else if(textBefore !== null) waitForTextPause();
-            finishPromptNodeComposition(composition);
-        });
+        };
         textEl.addEventListener('keydown', event => {
             if(event.key === 'Escape' && promptNodeFlowView.mode === 'flow' && promptNodeFlowView.nodeId === node.id){
                 event.preventDefault();
@@ -12540,13 +12619,11 @@ function bindPromptNodeControls(el, node){
                 exitPromptNodeFlow();
             }
         });
-        textEl.oninput = e => {
-            const live = liveTextNode();
-            if(!live || textComposing || e.isComposing || composition?.obsolete
-                || textEl.isConnected === false || e.target.value === live.text) return;
+        textEl.oninput = bindSmartNodeComposition(textEl, owner, live => live.text, live => {
+            if(textEl.value === live.text) return;
             if(textBefore === null) textBefore = textSnapshot(live);
             const action = beginSmartNodeHumanEdit([live], ['text'], true);
-            live.text = e.target.value;
+            live.text = textEl.value;
             finishSmartNodeHumanEdit(action);
             if(live.text === textBefore.text){
                 for(const key of ['userTouchedAt', 'promptEditedByUser']){
@@ -12560,21 +12637,31 @@ function bindPromptNodeControls(el, node){
             autosizePromptNodeText(textEl);
             refreshPromptNodeSegmentsUi(el, live);
             scheduleSave();
-        };
+        }, {start:() => clearTimeout(textTimer), end:resumeUndo, blur:finishTextEdit});
     }
-    const separatorEl = el.querySelector('.prompt-node-separator');
-    if(separatorEl) {
-        separatorEl.oninput = e => {
-            const prevExtra = promptNodeSplitExtraHeight(node);
-            const action = beginSmartNodeHumanEdit([node], ['promptSeparator'], true);
-            node.promptSeparator = e.target.value || ';';
+    const bindField = (selector, field) => {
+        const input = el.querySelector(selector);
+        if(!input) return;
+        const separator = field === 'promptSeparator';
+        if(!separator) bindScrollableText(input);
+        input.oninput = bindSmartNodeComposition(input, smartNodeEditorOwner(node), live => live[field], live => {
+            const value = separator ? input.value || ';' : input.value;
+            if(live[field] === value) return;
+            const prevExtra = separator && promptNodeSplitExtraHeight(live);
+            const action = beginSmartNodeHumanEdit([live], [field], true);
+            live[field] = value;
             finishSmartNodeHumanEdit(action);
-            refreshPromptNodeSegmentsUi(el, node);
-            syncPromptNodeHeightForSplit(node, prevExtra);
-            updateNodeElementDuringResize(node);
+            if(separator){
+                refreshPromptNodeSegmentsUi(el, live);
+                syncPromptNodeHeightForSplit(live, prevExtra);
+                updateNodeElementDuringResize(live);
+            }
             scheduleSave();
-        };
-    }
+        });
+    };
+    bindField('.prompt-node-separator', 'promptSeparator');
+    bindField('.prompt-llm-system', 'llmSystemPrompt');
+    bindField('.prompt-llm-instruction', 'llmInstruction');
     const splitToggle = el.querySelector('.prompt-split-toggle');
     if(splitToggle) splitToggle.onclick = e => {
         e.preventDefault();
@@ -12639,10 +12726,7 @@ function bindPromptNodeControls(el, node){
         render();
         scheduleSave();
     };
-    const systemEl = el.querySelector('.prompt-llm-system');
-    if(systemEl) { bindScrollableText(systemEl); systemEl.oninput = e => { const action = beginSmartNodeHumanEdit([node], ['llmSystemPrompt'], true); node.llmSystemPrompt = e.target.value; finishSmartNodeHumanEdit(action); scheduleSave(); }; }
-    const instructionEl = el.querySelector('.prompt-llm-instruction');
-    if(instructionEl) { bindScrollableText(instructionEl); instructionEl.oninput = e => { const action = beginSmartNodeHumanEdit([node], ['llmInstruction'], true); node.llmInstruction = e.target.value; finishSmartNodeHumanEdit(action); scheduleSave(); }; }
+
     const instructionResizeEl = el.querySelector('[data-llm-instruction-resize]');
     if(instructionResizeEl) instructionResizeEl.addEventListener('mousedown', e => {
         if(e.button !== 0) return;
@@ -12664,7 +12748,13 @@ function bindPromptNodeControls(el, node){
         capturePendingUndo();
     });
     const runEl = el.querySelector('.prompt-node-run');
-    if(runEl) runEl.onclick = e => { e.preventDefault(); e.stopPropagation(); runPromptLLMNode(node.id); };
+    if(runEl) runEl.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        // The disabled button may not have been painted yet during IME.
+        const live = canvasState.nodes.find(item => item.id === node.id);
+        if(live && !live.running) runPromptLLMNode(node.id);
+    };
 }
 function bindLoopNodeControls(el, node){
     el.querySelectorAll('.loop-smart-control').forEach(control => {
@@ -12745,17 +12835,27 @@ function bindLoopNodeControls(el, node){
             scheduleSave();
         };
     });
-    const syncPromptFieldsFromDom = () => {
-        const values = [...el.querySelectorAll('[data-loop-prompt-index]')]
-            .sort((a, b) => Number(a.dataset.loopPromptIndex) - Number(b.dataset.loopPromptIndex))
-            .map(input => smartLoopEditorText(input));
-        setSmartLoopPromptFieldValues(node, values, {human:true});
-    };
+    const owner = smartNodeEditorOwner(node);
     let activePromptEditor = null;
     el.querySelectorAll('.loop-smart-text').forEach(text => {
         bindScrollableText(text);
         text.onfocus = () => { activePromptEditor = text; };
-        text.oninput = () => { syncPromptFieldsFromDom(); scheduleSave(); };
+        const index = Number(text.dataset.loopPromptIndex);
+        // A refresh can replace the node and change sibling rows while this row is composing.
+        // Loop fields have no stable row IDs; a changed count invalidates the positional edit.
+        const read = live => {
+            const values = smartLoopPromptFieldValues(live);
+            return JSON.stringify([values.length, values[index]]);
+        };
+        const content = () => smartLoopEditorText(text);
+        text.oninput = bindSmartNodeComposition(text, owner, read, live => {
+            const values = smartLoopPromptFieldValues(live);
+            const value = content().trim();
+            if(values[index] === value) return;
+            values[index] = value;
+            setSmartLoopPromptFieldValues(live, values, {human:true});
+            scheduleSave();
+        }, {content});
         text.addEventListener('paste', e => {
             e.preventDefault();
             const textContent = e.clipboardData?.getData('text/plain') || '';
@@ -12768,8 +12868,7 @@ function bindLoopNodeControls(el, node){
             range.collapse(false);
             sel.removeAllRanges();
             sel.addRange(range);
-            syncPromptFieldsFromDom();
-            scheduleSave();
+            text.oninput(e);
         });
         text.addEventListener('click', e => {
             const remove = e.target.closest?.('.loop-smart-token-chip button');
@@ -12777,18 +12876,18 @@ function bindLoopNodeControls(el, node){
             e.preventDefault();
             e.stopPropagation();
             remove.closest('.loop-smart-token-chip')?.remove();
-            syncPromptFieldsFromDom();
-            scheduleSave();
+            text.oninput(e);
         });
     });
     el.querySelectorAll('[data-loop-prompt-add]').forEach(btn => {
         btn.onclick = e => {
             e.preventDefault();
             e.stopPropagation();
-            syncPromptFieldsFromDom();
-            const values = smartLoopPromptFieldValues(node);
-            setSmartLoopPromptFieldValues(node, [...values, ''], {human:true});
-            fitSmartLoopNode(node);
+            const live = owner.liveNode();
+            if(!live) return;
+            const values = smartLoopPromptFieldValues(live);
+            setSmartLoopPromptFieldValues(live, values.length ? [...values, ''] : ['', ''], {human:true});
+            fitSmartLoopNode(live);
             render();
             scheduleSave();
         };
@@ -12797,13 +12896,14 @@ function bindLoopNodeControls(el, node){
         btn.onclick = e => {
             e.preventDefault();
             e.stopPropagation();
-            syncPromptFieldsFromDom();
+            const live = owner.liveNode();
+            if(!live) return;
             const removeIndex = Number(btn.dataset.loopPromptDelete);
-            const values = smartLoopPromptFieldValues(node);
+            const values = smartLoopPromptFieldValues(live);
             if(values.length <= 1) return;
             values.splice(removeIndex, 1);
-            setSmartLoopPromptFieldValues(node, values, {human:true});
-            fitSmartLoopNode(node);
+            setSmartLoopPromptFieldValues(live, values, {human:true});
+            fitSmartLoopNode(live);
             render();
             scheduleSave();
         };
@@ -12818,8 +12918,7 @@ function bindLoopNodeControls(el, node){
             if(!text) return;
             const token = btn.dataset.loopToken || '《计数》';
             insertSmartLoopToken(text, token);
-            syncPromptFieldsFromDom();
-            scheduleSave();
+            text.oninput(e);
         };
     });
     el.querySelectorAll('[data-loop-run]').forEach(btn => {
@@ -13991,7 +14090,9 @@ function bindLocalEditNodeControls(el, node){
         const promptNodeIds = Array.from(new Set([...(roleMap.promptNodes || []), roleMap.promptNode].filter(Boolean)));
         const promptTexts = promptNodeIds.map(id => canvasState.nodes.find(item => item.id === id))
             .map(item => String(item?.text || item?.prompt || '').trim()).filter(Boolean);
-        node.prompt = promptTexts.length ? promptTexts.join('\n\n') : String(prompt?.value || '');
+        // Other controls can sync the form mid-composition. Only the prompt's own
+        // committed input may copy editable DOM text back into the model.
+        if(promptNodeIds.length) node.prompt = promptTexts.join('\n\n');
         node.feather_radius = Math.max(0, Number(feather?.value || 0));
         node.aspect_ratio = String(ratio?.value || node.aspect_ratio || '1:1');
         node.generation_size = String(generationSize?.value || node.generation_size || '1024x1024');
@@ -14081,7 +14182,19 @@ function bindLocalEditNodeControls(el, node){
         if(input.disabled || input.readOnly || localEditSubmissionBusy(node)) return;
         sync([field]);
     };
-    [[prompt, 'prompt'], [feather, 'feather_radius'], [brush, 'maskBrushSize']].forEach(([input, field]) => input?.addEventListener('input', () => syncHumanInput(input, field)));
+    if(prompt){
+        const input = bindSmartNodeComposition(prompt, smartNodeEditorOwner(node), live => live.prompt, live => {
+            if(localEditSubmissionBusy(live) || live.prompt === prompt.value
+                || (canvas.connections || []).some(edge => edge.to === live.id && edge.kind === 'input' && edge.role === 'prompt')) return;
+            const action = beginSmartNodeHumanEdit([live], ['prompt'], true);
+            live.prompt = prompt.value;
+            finishSmartNodeHumanEdit(action);
+            if(live === node) updateSubmitState();
+            scheduleSave();
+        });
+        prompt.addEventListener('input', input);
+    }
+    [[feather, 'feather_radius'], [brush, 'maskBrushSize']].forEach(([input, field]) => input?.addEventListener('input', () => syncHumanInput(input, field)));
     [[ratio, 'aspect_ratio'], [shape, 'selectionType'], [generationSize, 'generation_size'], [generationResolution, 'generation_resolution'], [preserveOutside, 'maskPreserveOutside']].forEach(([input, field]) => input?.addEventListener('change', () => syncHumanInput(input, field)));
     [maskChannel, maskFit, maskInvert, maskOnly].forEach(input => input?.addEventListener('change', () => {
         if(input.disabled || localEditSubmissionBusy(node)) return;
