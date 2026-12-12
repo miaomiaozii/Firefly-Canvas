@@ -1802,6 +1802,13 @@ async def check_apimart_avatar_task(provider, task_id: str) -> Dict[str, Any]:
     return {'status': 'Processing', 'asset_uri': '', 'detail': '审核中'}
 
 async def save_ai_image_to_output(image_data, prefix='online_', category='output'):
+    def discard_unpublished(file: Path) -> None:
+        try:
+            file.unlink(missing_ok=True)
+        except OSError as exc:
+            # 清理失败不能把取消变成普通的生成失败。
+            logger.warning('删除未交付的图片文件失败：%s', exc)
+
     filename = f'{prefix}{uuid.uuid4().hex[:10]}.png'
     path = _svc.output_path_for(filename, category)
     if image_data['type'] == 'b64':
@@ -1828,7 +1835,7 @@ async def save_ai_image_to_output(image_data, prefix='online_', category='output
             # 不等的话可能删在建文件之前，留下没人引用的文件；Windows 上也删不掉线程还开着的文件。
             await run_blocking_to_completion(write)
         except BaseException:
-            Path(path).unlink(missing_ok=True)
+            discard_unpublished(Path(path))
             raise
         return _svc.output_url_for(filename, category)
     value = image_data['value']
@@ -1853,7 +1860,7 @@ async def save_ai_image_to_output(image_data, prefix='online_', category='output
         os.replace(temporary_path, path)
         return _svc.output_url_for(filename, category)
     finally:
-        temporary_path.unlink(missing_ok=True)
+        discard_unpublished(temporary_path)
 
 async def save_remote_video_to_output(url, prefix='video_', category='output'):
     if not url:
@@ -3944,7 +3951,7 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
             raise ProjectStoreError('在线模型返回了无效的视频数据') from exc
         if len(content) > _svc._main('PROJECT_GENERATED_VIDEO_MAX_BYTES'):
             raise ProjectStoreError('在线模型返回的视频超过 1GB 限制')
-        _width, _height, verified_mime = validate_generated_video(BytesIO(content))
+        _width, _height, verified_mime = await asyncio.to_thread(validate_generated_video, BytesIO(content))
         suffix = mimetypes.guess_extension(verified_mime) or '.mp4'
         filename = f'generated-{index + 1}{suffix}'
         source_info['name'] = filename
@@ -3953,7 +3960,7 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
         value = str(video_data.get('value') or '').strip()
         local_path = _svc._main('output_file_from_url')(value)
         if local_path:
-            _width, _height, verified_mime = validate_generated_video(local_path)
+            _width, _height, verified_mime = await asyncio.to_thread(validate_generated_video, local_path)
             suffix = mimetypes.guess_extension(verified_mime) or '.mp4'
             filename = f'generated-{index + 1}{suffix}'
             record = await store_io(_svc._main('project_store_call'), 'import_media_file', project_id, local_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': source_locator or value})
@@ -3987,7 +3994,8 @@ async def archive_project_generated_video(project_id: str, video_data: Dict[str,
                             break
                     else:
                         raise ProjectStoreError('在线模型返回的视频地址重定向过多')
-                _width, _height, verified_mime = validate_generated_video(temporary_path)
+                # 取消时也要等校验线程关掉文件，Windows 不能删除仍在读取的临时文件。
+                _width, _height, verified_mime = await run_blocking_to_completion(validate_generated_video, temporary_path)
                 suffix = mimetypes.guess_extension(verified_mime) or '.mp4'
                 filename = f'generated-{index + 1}{suffix}'
                 record = await store_io(_svc._main('project_store_call'), 'import_media_file', project_id, temporary_path, filename, verified_mime, {**source_info, 'name': filename, 'locator': value})
