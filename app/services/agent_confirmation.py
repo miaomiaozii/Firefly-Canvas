@@ -365,7 +365,7 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
     paid_edit = tool in ('canvas.edit_erase', *IMAGE_ACTION_TOOLS) or (
         tool == 'canvas.edit_outpaint' and params.get('fill') is True)
     paid = paid_edit or tool in ('generate.trigger', 'generate.retry', 'canvas.batch_edit')
-    if owned or (allow_automatic and not paid_edit and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):
+    if owned or (allow_automatic and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):
         return {'approved': True}
     if tool == 'canvas.delete_node':
         from app.services.agent_node_state import count_projected_group_images, project_group_member_ids

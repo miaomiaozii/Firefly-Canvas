@@ -89,12 +89,12 @@ class ConfirmEventReplay389Tests(unittest.TestCase):
     def _types(self, records):
         return [rec.get("event", {}).get("type") for rec in records]
 
-    def _gate(self, tool="canvas.delete_node", timeout_seconds=5, autonomy="cautious"):
+    def _gate(self, tool="canvas.delete_node", timeout_seconds=5, autonomy="cautious", **params):
         self.session.autonomy = autonomy
         return self.client.post(
             f"/api/projects/{self.pid}/agent/confirm",
             json={"node_id": self.node_id, "tool": tool,
-                  "params": {"node_id": "image-1"}, "message": "删除节点？",
+                  "params": {"node_id": "image-1", **params}, "message": "确认操作？",
                   "timeout_seconds": timeout_seconds},
         )
 
@@ -158,11 +158,13 @@ class ConfirmEventReplay389Tests(unittest.TestCase):
         resolved = [r['event'] for r in self._replay() if r['event']['type'] == 'confirm_resolved']
         self.assertEqual(resolved[-1]['reason'], 'rejected')
 
-    # ── ③ autonomous 自动放行：不发卡、不写回放 ─────────────────────────
     def test_autonomous_autoapprove_writes_nothing(self):
-        r = self._gate(tool="canvas.edit_crop", autonomy="autonomous")
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue(r.json().get("approved"))
+        for tool in ("edit_crop", "edit_erase", "edit_outpaint", "edit_matting", "edit_upscale", "edit_svg"):
+            with self.subTest(tool=tool):
+                params = {"fill": True} if tool == "edit_outpaint" else {}
+                r = self._gate(tool="canvas." + tool, autonomy="autonomous", timeout_seconds=0.1, **params)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertTrue(r.json().get("approved"), r.text)
         self.assertEqual(self._replay(), [], "自动放行不得留下待决卡记录")
 
     def test_frontend_consumes_resolution(self):
