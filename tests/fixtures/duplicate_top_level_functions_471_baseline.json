@@ -1160,13 +1160,8 @@
     },
     "launch": {
       "category": "逻辑已经分叉",
-      "basis": "存在 8 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 7 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
-        {
-          "module": "tests/agent_node_settings_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "970652bfd410fc317186b8e168ecf3d6c9a203b3e9dbb8a8ec042e1e1f79f17b"
-        },
         {
           "module": "tests/canvas_boundaries_browser.py",
           "ordinal": 1,
@@ -1211,7 +1206,7 @@
         {
           "module": "tests/agent_node_settings_browser.py",
           "ordinal": 1,
-          "ast_sha256": "0df4ef23b301c351c0dbb9b166992b0c8e26c3ed499597765bf4fa084c057c7d"
+          "ast_sha256": "9ae8fff97e184de24cce075a7281d1edac1fa29997fbeb2bd93c229b3a00d22f"
         },
         {
           "module": "tests/canvas_boundaries_browser.py",
@@ -1375,7 +1370,7 @@
         {
           "module": "tests/agent_node_settings_browser.py",
           "ordinal": 1,
-          "ast_sha256": "2ddd3f611176157f28fefee78d4d69b8b5593a6e0fdfa17d1754c1f3f3c3a148"
+          "ast_sha256": "33bfe9951d5b3862526e54298780e34973c95290e75d5b2698b439c555f00c68"
         },
         {
           "module": "tests/canvas_boundaries_browser.py",
@@ -1415,7 +1410,7 @@
         {
           "module": "tests/global_settings_browser.py",
           "ordinal": 1,
-          "ast_sha256": "e43110ec5b68306f53d72cfc52e9ef240ce75ee21728ffbac7cd8861dcd16152"
+          "ast_sha256": "ff443d19582e9cf28529547a123d8028cf3e912b29559f51879520c4b99824a0"
         },
         {
           "module": "tests/history_drawer_browser.py",
@@ -1430,7 +1425,7 @@
         {
           "module": "tests/settings_browser.py",
           "ordinal": 1,
-          "ast_sha256": "1ac3acdb2554bed093f28b6444759c5050ff3f8720344c59857c15da3ebcaf8e"
+          "ast_sha256": "3c830d012204ed59c028177f8e4c1fc90a6ec7b14ff4a867e2da8ea7ee4acf39"
         },
         {
           "module": "tests/stubs/fake_codex.py",
@@ -2495,7 +2490,7 @@
         {
           "module": "tests/agent_node_settings_browser.py",
           "ordinal": 1,
-          "ast_sha256": "a59400c9b6d8eac17b67ebe9e21b0806365886f73f3f5748c9ad974037fa9faf"
+          "ast_sha256": "2016164a76da859d4567f5b5853242241b512ed41ff2b7ade4c4909edc871bff"
         },
         {
           "module": "tests/canvas_boundaries_browser.py",
@@ -2845,22 +2840,6 @@
           "module": "tests/test_agent_ops_transform_393.py",
           "ordinal": 1,
           "ast_sha256": "24c135eeaa11a7b5fb9da6f861de8ac8a3af9c8c74c7c9c353f27a0c0885ab25"
-        }
-      ]
-    },
-    "tiny_png": {
-      "category": "逻辑已经分叉",
-      "basis": "存在 2 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
-      "members": [
-        {
-          "module": "tests/agent_node_settings_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "278c98e3c7e044008f7326fb9d4c9f8317185688d889025efc03ee4b13cd3ad9"
-        },
-        {
-          "module": "tests/eval/trajectory/stub.py",
-          "ordinal": 1,
-          "ast_sha256": "3052ad3edbb7c5d27bd11871a0d9cfbe7a2dac4efae32d1cbca33b36a3836908"
         }
       ]
     },

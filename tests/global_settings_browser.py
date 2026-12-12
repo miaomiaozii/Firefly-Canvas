@@ -17,6 +17,7 @@ from firefly_projects import ProjectStore
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 import tests.conversation_browser as harness
+from tests.browser_offline import go_offline
 
 HTML_PAGE_PATH = '/static/global-settings.html'
 CLIENT_SCRIPT = ROOT / 'tests' / 'global_settings_browser_client.js'
@@ -51,6 +52,7 @@ def launch(browser, server, viewport):
 
 def main():
     browser = harness.find_browser()
+    audit = go_offline(browser)
     results = []
     for viewport in VIEWPORTS:
         root = tempfile.mkdtemp(prefix='gs-')
@@ -80,6 +82,9 @@ def main():
         print(viewport, 'PASS:', result) if result and result.get('pass') else print(viewport, 'FAIL:', result)
         if not (result and result.get('pass')):
             ok = False
+    if audit.refused:
+        print('FAIL: refused outbound', audit.refused)
+        ok = False
     return 0 if ok else 1
 
 

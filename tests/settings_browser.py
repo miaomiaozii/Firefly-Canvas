@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 from firefly_projects import ProjectStore
 from tests import conversation_browser as harness
+from tests.browser_offline import go_offline
 
 
 CLIENT_SCRIPT = ROOT / "tests" / "settings_browser_client.js"
@@ -204,6 +205,7 @@ def _stored_env_secret(module, key: str) -> str:
 
 def main():
     browser = harness.find_browser()
+    audit = go_offline(browser)
     harness.CLIENT_SCRIPT = CLIENT_SCRIPT
     results = []
     with tempfile.TemporaryDirectory(prefix="firefly-settings-browser-library-") as root_text:
@@ -241,7 +243,8 @@ def main():
         "browser": str(browser),
         "viewports": VIEWPORTS,
         "runs": results,
-        "pass": len(results) == len(VIEWPORTS) and all(item.get("pass") for item in results),
+        "refused": audit.refused,
+        "pass": len(results) == len(VIEWPORTS) and all(item.get("pass") for item in results) and not audit.refused,
     }
     print(json.dumps(summary, ensure_ascii=True, indent=2))
     return 0 if summary["pass"] else 1

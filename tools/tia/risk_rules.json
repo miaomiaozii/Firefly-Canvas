@@ -35,6 +35,13 @@
    "suites": ["billing"]
   },
   {
+   "id": "settings-browser-persistence",
+   "level": "high",
+   "why": "#737：全局设置的前后端仍按 persistence 定级、跑 persistence 套件，另加设置页浏览器套件。排在 persistence 前，否则第一条命中的是它。",
+   "paths": ["app/routers/api_global_settings.py", "static/js/global-settings.js"],
+   "suites": ["persistence", "settings-browser"]
+  },
+  {
    "id": "persistence",
    "level": "high",
    "why": "全局设置、项目存储和保存、迁移、启动和关机保存、备份：出错会丢用户数据。",
@@ -44,10 +51,10 @@
              "app/services/secret_store.py", "app/services/project_history_settlement.py", "app/services/canvas.py",
              "app/services/agent_ops_store.py", "app/services/agent_ops_journal.py", "app/services/assets.py",
              "app/routers/startup.py", "app/routers/shutdown.py", "app/routers/api_service_restart.py",
-             "app/routers/api_global_settings.py", "app/routers/api_storage_settings.py",
+             "app/routers/api_storage_settings.py",
              "app/routers/api_storage_files.py", "app/routers/api_projects.py", "app/routers/api_project_library.py",
              "app/routers/api_canvases.py", "app/routers/api_project_undo.py", "app/routers/api_config.py",
-             "static/js/global-settings.js", "static/js/global-preferences.js", "static/js/project-canvas-mutations.js",
+             "static/js/global-preferences.js", "static/js/project-canvas-mutations.js",
              "tools/refresh_cache.py", "tools/restart-service.py", "tools/run-server.py"],
    "suites": ["persistence"]
   },
@@ -61,22 +68,64 @@
   {
    "id": "canvas-layout-browser-style",
    "level": "low",
-   "why": "#716：#638 浮层和 #641 历史卡片的几何检查是 Playwright 脚本，pytest 全量跑不了（node 守卫不让起浏览器），依赖图里没有边。这里列的是它们读的样式和文案，排在 low-style-copy 前，等级不变，只多一个套件。",
-   "paths": ["static/css/studio-foundation.css", "static/css/smart-canvas.css", "static/css/canvas-search.css",
-             "static/css/canvas-result-retrieval.css", "static/css/canvas-image-color.css",
-             "static/js/i18n/smart-canvas.js"],
-   "suites": ["screenshot", "canvas-layout-browser"]
+   "why": "#716：#638 浮层和 #641 历史卡片的几何检查是 Playwright 脚本，pytest 全量跑不了（node 守卫不让起浏览器），依赖图里没有边。下面三条样式规则排在 low-style-copy 前，等级不变，只多套件；每条只挂读到它的脚本（只改 641 读的文件不陪跑 638）。这一条是两个脚本都读的样式。",
+   "paths": ["static/css/studio-foundation.css", "static/css/smart-canvas.css", "static/css/canvas-result-retrieval.css"],
+   "suites": ["screenshot", "floating-panels-638", "history-partial-641"]
+  },
+  {
+   "id": "floating-panels-638-style",
+   "level": "low",
+   "why": "只有 #638 浮层脚本读的样式。",
+   "paths": ["static/css/canvas-search.css", "static/css/canvas-image-color.css"],
+   "suites": ["screenshot", "floating-panels-638"]
+  },
+  {
+   "id": "history-partial-641-style",
+   "level": "low",
+   "why": "只有 #641 历史卡片脚本读的文案。",
+   "paths": ["static/js/i18n/smart-canvas.js"],
+   "suites": ["screenshot", "history-partial-641"]
   },
   {
    "id": "canvas-layout-browser",
    "level": "medium",
-   "why": "同上一条：两个脚本读的页面结构、历史栏的渲染和折叠脚本、两个 body 浮层（Agent 阅读面板、调色面板）、共用的 vm 夹具，以及脚本本身。",
-   "paths": ["static/smart-canvas.html", "static/js/canvas-node-types.js", "static/js/canvas-core.js",
-             "static/js/canvas-state.js", "static/js/canvas-media-history.js",
-             "static/js/canvas-agent-chat.js", "static/js/canvas-image-color.js",
-             "tests/canvas_module_units/harness.mjs", "tests/canvas_floating_panels_browser_638.cjs",
-             "tests/history_partial_browser_641.mjs"],
-   "suites": ["canvas-layout-browser"]
+   "why": "两个脚本都读的历史栏渲染和折叠脚本。",
+   "paths": ["static/js/canvas-node-types.js", "static/js/canvas-core.js", "static/js/canvas-state.js",
+             "static/js/canvas-media-history.js"],
+   "suites": ["floating-panels-638", "history-partial-641"]
+  },
+  {
+   "id": "floating-panels-638",
+   "level": "medium",
+   "why": "#638 脚本读的页面结构、两个 body 浮层（Agent 阅读面板、调色面板），以及脚本本身。",
+   "paths": ["static/smart-canvas.html", "static/js/canvas-agent-chat.js", "static/js/canvas-image-color.js",
+             "tests/canvas_floating_panels_browser_638.cjs"],
+   "suites": ["floating-panels-638"]
+  },
+  {
+   "id": "history-partial-641",
+   "level": "medium",
+   "why": "#641 脚本用的 vm 夹具和脚本本身。",
+   "paths": ["tests/canvas_module_units/harness.mjs", "tests/history_partial_browser_641.mjs"],
+   "suites": ["history-partial-641"]
+  },
+  {
+   "id": "settings-browser-style",
+   "level": "low",
+   "why": "#737：全局设置页的样式，等级不变，加设置页浏览器套件。",
+   "paths": ["static/css/global-settings.css"],
+   "suites": ["screenshot", "settings-browser"]
+  },
+  {
+   "id": "settings-browser",
+   "level": "medium",
+   "why": "#737：三个设置页浏览器 runner 要起浏览器和进程内应用，pytest 全量跑不了，依赖图里也没有边。只在设置相关改动时进 L1：全局设置页、Agent 节点的自主档和模型设置（前端 TUI 与后端接口），以及 runner 本身。",
+   "paths": ["static/global-settings.html", "static/js/canvas-agent-tui.js", "app/routers/api_agent_nodes.py",
+             "tests/settings_browser.py", "tests/settings_browser_client.js",
+             "tests/global_settings_browser.py", "tests/global_settings_browser_client.js",
+             "tests/agent_node_settings_browser.py", "tests/agent_node_settings_browser_client.js",
+             "tests/browser_offline.py"],
+   "suites": ["settings-browser"]
   },
   {
    "id": "low-style-copy",
@@ -142,10 +191,20 @@
                  "extensions/chat-dock/tests/dock-canvas-ws-browser.test.cjs",
                  "extensions/chat-dock/tests/framing-browser.test.cjs"]]
   },
-  "canvas-layout-browser": {
+  "floating-panels-638": {
    "why": "要起浏览器，只进 L1。第一条在工作树没有 node_modules 时从 packages/npm 解出锁定的 Playwright，已有就跳过。",
    "commands": [["python", "-c", "from tests.test_javascript_types import _ensure_typescript; _ensure_typescript()"],
-                ["node", "--test", "tests/canvas_floating_panels_browser_638.cjs", "tests/history_partial_browser_641.mjs"]]
+                ["node", "--test", "tests/canvas_floating_panels_browser_638.cjs"]]
+  },
+  "history-partial-641": {
+   "why": "同 floating-panels-638。",
+   "commands": [["python", "-c", "from tests.test_javascript_types import _ensure_typescript; _ensure_typescript()"],
+                ["node", "--test", "tests/history_partial_browser_641.mjs"]]
+  },
+  "settings-browser": {
+   "why": "#737：设置页、全局设置页、Agent 节点设置三个 runner，进程内起应用、起无头浏览器，只进 L1。runner 先去掉像密钥的环境变量，再拒绝一切非回环连接和非浏览器子进程（tests/browser_offline.py），Agent 节点用假 pi。",
+   "commands": [["python", "tests/settings_browser.py"], ["python", "tests/global_settings_browser.py"],
+                ["python", "tests/agent_node_settings_browser.py"]]
   },
   "screenshot": {
    "why": "受影响页面的浏览器截图冒烟：CSS 渲染结果没有任何断言读得到，只能看图",

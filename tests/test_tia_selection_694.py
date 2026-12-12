@@ -676,10 +676,11 @@ class ChatDockSuiteTests(unittest.TestCase):
 
 
 class CanvasLayoutBrowserSuiteTests(unittest.TestCase):
-    """#716：#638/#641 的 Playwright 几何脚本只能按路径选进 L1；规则里的路径要真被脚本读到。"""
+    """#716：#638/#641 的 Playwright 几何脚本只能按路径选进 L1。每条规则只挂读到它路径的脚本的套件，
+    只改 641 读的文件时不陪跑 638（A37 P3-4：38 次提交只碰 641 读的文件）。"""
 
-    SCRIPTS = ("tests/canvas_floating_panels_browser_638.cjs", "tests/history_partial_browser_641.mjs")
-    RULES = ("canvas-layout-browser-style", "canvas-layout-browser")
+    SUITES = {"floating-panels-638": "tests/canvas_floating_panels_browser_638.cjs",
+              "history-partial-641": "tests/history_partial_browser_641.mjs"}
 
     def plan_for(self, path):
         selected = {"full": [], "alarms": [], "notes": [], "nodeids": [], "new_test_files": [], "node_mjs": [],
@@ -689,32 +690,90 @@ class CanvasLayoutBrowserSuiteTests(unittest.TestCase):
                 mock.patch.object(RS.planner, "comment_only", return_value=False):
             return RS.planner.plan(mock.Mock(tests={}, commit="0" * 40), "HEAD", "HEAD", durations={})
 
-    def test_rule_paths_exist_and_are_read_by_the_scripts(self):
-        rules = {rule["id"]: rule for rule in RS.planner.load_rules()["rules"]}
-        sources = "".join((ROOT / script).read_text(encoding="utf-8") for script in self.SCRIPTS)
-        for path in (path for rule in self.RULES for path in rules[rule]["paths"]):
+    @staticmethod
+    def spelling(path):
+        """The scripts name CSS by stem and JS relative to static/js/."""
+        if path.startswith("static/css/"):
+            return PurePosixPath(path).stem
+        if path.startswith("static/js/"):
+            return path[len("static/js/"):]
+        return PurePosixPath(path).name
+
+    def scripts_run(self, result, layer):
+        parts = [part for command in result[layer]["commands"] for part in command]
+        return {suite for suite, script in self.SUITES.items() if script in parts}
+
+    def test_each_rule_path_is_read_by_exactly_the_scripts_it_triggers(self):
+        rules = RS.planner.load_rules()
+        sources = {suite: (ROOT / script).read_text(encoding="utf-8") for suite, script in self.SUITES.items()}
+        browser_rules = [rule for rule in rules["rules"] if set(rule["suites"]) & set(self.SUITES)]
+        self.assertEqual(len(browser_rules), 6)
+        for rule in browser_rules:
+            for path in rule["paths"]:
+                with self.subTest(rule=rule["id"], path=path):
+                    self.assertTrue((ROOT / path).is_file())
+                    self.assertEqual(RS.planner.classify(path, rules)[0], rule["id"])
+                    readers = {suite for suite, source in sources.items()
+                               if self.SUITES[suite] == path or self.spelling(path) in source}
+                    self.assertEqual(readers, set(rule["suites"]) & set(self.SUITES))
+
+    def test_style_changes_stay_low_and_add_only_their_readers_to_l1(self):
+        cases = {"static/css/canvas-result-retrieval.css": set(self.SUITES),
+                 "static/css/canvas-search.css": {"floating-panels-638"},
+                 "static/js/i18n/smart-canvas.js": {"history-partial-641"}}
+        for path, suites in cases.items():
             with self.subTest(path=path):
-                self.assertTrue((ROOT / path).is_file())
-                self.assertIn(RS.planner.classify(path, {"rules": list(rules.values())})[0], self.RULES)
-                if path not in self.SCRIPTS:
-                    stem = PurePosixPath(path).stem if path.startswith("static/css/") else PurePosixPath(path).name
-                    self.assertIn(stem, sources)
+                result = self.plan_for(path)
+                self.assertEqual(result["level"], "low")
+                self.assertIn("screenshot", result["forced_suites"])
+                self.assertEqual(self.scripts_run(result, "L1"), suites)
+                self.assertEqual(self.scripts_run(result, "L0"), set())
 
-    def test_style_changes_stay_low_and_add_the_browser_suite_to_l1_only(self):
-        result = self.plan_for("static/css/canvas-result-retrieval.css")
-        self.assertEqual(result["level"], "low")
-        self.assertEqual({"screenshot", "canvas-layout-browser"} - set(result["forced_suites"]), set())
-        l0 = [part for command in result["L0"]["commands"] for part in command]
-        l1 = [part for command in result["L1"]["commands"] for part in command]
-        self.assertEqual([part for part in l1 if part in self.SCRIPTS], list(self.SCRIPTS))
-        self.assertEqual([part for part in l0 if part in self.SCRIPTS], [])
-
-    def test_editing_a_script_runs_it(self):
-        for script in self.SCRIPTS:
+    def test_editing_a_script_runs_only_it(self):
+        for suite, script in self.SUITES.items():
             with self.subTest(script=script):
                 result = self.plan_for(script)
-                self.assertEqual(result["files"][script]["rule"], "canvas-layout-browser")
-                self.assertIn("canvas-layout-browser", result["forced_suites"])
+                self.assertEqual(result["files"][script]["rule"], suite)
+                self.assertEqual(self.scripts_run(result, "L1"), {suite})
+
+
+class SettingsBrowserSuiteTests(unittest.TestCase):
+    """#737：三个设置页浏览器 runner 合成 settings-browser 套件，只在设置相关改动时进 L1，不进 L0、L2。"""
+
+    RUNNERS = ("tests/settings_browser.py", "tests/global_settings_browser.py", "tests/agent_node_settings_browser.py")
+    plan_for = CanvasLayoutBrowserSuiteTests.plan_for
+
+    def runners_in(self, result, layer):
+        parts = [part for command in result[layer]["commands"] for part in command]
+        return [part for part in parts if part in self.RUNNERS]
+
+    def test_suite_runs_the_three_runners_offline(self):
+        suite = RS.planner.load_rules()["suites"]["settings-browser"]
+        self.assertEqual([command[1] for command in suite["commands"]], list(self.RUNNERS))
+        self.assertNotIn("l0_commands", suite)
+        for runner in self.RUNNERS:
+            with self.subTest(runner=runner):
+                self.assertIn("go_offline(browser)", (ROOT / runner).read_text(encoding="utf-8"))
+        self.assertIn("install_fake_pi(", (ROOT / "tests/agent_node_settings_browser.py").read_text(encoding="utf-8"))
+
+    def test_settings_changes_keep_their_level_and_add_the_suite_to_l1_only(self):
+        cases = {"static/js/global-settings.js": ("high", {"persistence", "settings-browser"}),
+                 "app/routers/api_global_settings.py": ("high", {"persistence", "settings-browser"}),
+                 "static/css/global-settings.css": ("low", {"screenshot", "settings-browser"}),
+                 "static/js/canvas-agent-tui.js": ("medium", {"settings-browser"}),
+                 "tests/agent_node_settings_browser_client.js": ("medium", {"settings-browser"})}
+        for path, (level, suites) in cases.items():
+            with self.subTest(path=path):
+                result = self.plan_for(path)
+                self.assertEqual(result["level"], level)
+                self.assertEqual(suites - set(result["forced_suites"]), set())
+                self.assertEqual(self.runners_in(result, "L1"), list(self.RUNNERS))
+                self.assertEqual(self.runners_in(result, "L0"), [])
+
+    def test_unrelated_canvas_changes_do_not_run_it(self):
+        for path in ("static/js/smart-canvas.js", "static/css/smart-canvas.css", "app/routers/api_projects.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self.runners_in(self.plan_for(path), "L1"), [])
 
 
 class FaultMatrixSuiteTests(unittest.TestCase):

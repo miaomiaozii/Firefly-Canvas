@@ -83,16 +83,23 @@
         selectCategory('libraryPanel');
         setValue(setting('#libraryPath'), switchPath);
         selectCategory('preferencesPanel');
-        setValue(setting('#themeSelect'), 'light', 'change');
+        // #737: the page applies the browser's current theme up front, so picking that same value is
+        // not an edit and leaves Save disabled. Always pick the other theme.
+        const appliedTheme = frameDoc.documentElement.classList.contains('studio-theme-dark') ? 'dark' : 'light';
+        const chosenTheme = appliedTheme === 'dark' ? 'light' : 'dark';
+        setValue(setting('#themeSelect'), chosenTheme, 'change');
         setting('#savePreferences').click();
         const preferencesSaved = await waitFor(() => setting('#pageStatus')?.dataset.kind === 'success' && setting('#pageStatus')?.dataset.resting === 'false');
         const savedSettings = await fetchSettings();
-        assertion('valid theme preference saves from the iframe with Chinese as the only language', preferencesSaved && savedSettings.preferences?.theme === 'light' && savedSettings.preferences?.language === 'zh', {
+        assertion('valid theme preference saves from the iframe with Chinese as the only language', preferencesSaved && savedSettings.preferences?.theme === chosenTheme && savedSettings.preferences?.language === 'zh', {
+            applied:appliedTheme,
+            chosen:chosenTheme,
             status:setting('#pageStatus')?.textContent || '',
             preferences:savedSettings.preferences,
             languageSelect:setting('#languageSelect') ? 'present' : 'missing'
         });
-        assertion('preference change reaches the hosting canvas', document.documentElement.classList.contains('studio-theme-dark') === false, document.documentElement.className);
+        const hostThemed = await waitFor(() => document.documentElement.classList.contains('studio-theme-dark') === (chosenTheme === 'dark'));
+        assertion('preference change reaches the hosting canvas', hostThemed, document.documentElement.className);
 
         selectCategory('providersPanel');
         assertion('section switches and preference save preserve hidden provider and library drafts', setting('#providerList .provider-card') === card && key.value === 'browser-key-rotated' && setting('#libraryPath').value === switchPath && !card.querySelector('.provider-editor').hidden, frameDoc.activeElement?.id);
@@ -171,10 +178,11 @@
         assertion('Escape inside settings closes the overlay', escaped && document.activeElement === link, document.activeElement?.id);
         link.focus();
         link.click();
-        await waitFor(() => document.querySelector('#smartSettingsModal')?.classList.contains('open'));
+        // Opening finishes when the overlay moves focus to its close button on the next frame; a
+        // back click before that frame races the overlay's own focus move.
+        await waitFor(() => document.querySelector('#smartSettingsModal')?.classList.contains('open') && document.activeElement?.id === 'smartSettingsClose');
         setting('#backButton')?.click();
-        const closed = await waitFor(() => !document.querySelector('#smartSettingsModal')?.classList.contains('open'));
-        await sleep(150);
+        const closed = await waitFor(() => !document.querySelector('#smartSettingsModal')?.classList.contains('open') && document.activeElement === link);
         assertion('embedded settings back action closes the overlay and returns focus', closed && document.querySelector('#smartSettingsLink')?.getAttribute('aria-expanded') === 'false' && document.activeElement === link, {
             closed,
             expanded:document.querySelector('#smartSettingsLink')?.getAttribute('aria-expanded'),

@@ -75,7 +75,9 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 
 ## 不进门禁的测试代码
 
-L0–L2 都不跑的测试代码只有下面两类，都靠手动跑（#716 盘点后登记）。新写的测试脚本要么进门禁（被 pytest 收集、列进 `tests/test_browser_runner_journeys.py` 的 `CASES` 或 `tests/browser_manifest_journeys.py` 的 `MANIFEST_CASES`、或者由收集到的测试拉起），要么登记到这里并写明理由，否则删掉。
+L0–L2 都不跑的测试代码只有下面两类，都靠手动跑（#716 盘点后登记）。新写的测试脚本要么进门禁（被 pytest 收集、列进 `tests/test_browser_runner_journeys.py` 的 `CASES` 或 `tests/browser_manifest_journeys.py` 的 `MANIFEST_CASES`、由收集到的测试拉起、或者挂进 `tools/tia/risk_rules.json` 的路径套件），要么登记到这里并写明理由，否则删掉。
+
+路径套件只在 L1 跑，而且只在改到套件规则列出的路径时跑，L2 不跑：`floating-panels-638`、`history-partial-641`（Playwright 无头）和 `settings-browser`（三个设置页 runner，离线、假 pi）。规则路径要和脚本实际读的文件一致，`tests/test_tia_selection_694.py` 会核对。#716 删掉的浏览器 runner 从 git 历史取回：`git show 85b9af51:tests/<文件名>`。
 
 - `tools/e2e/*.sh`、`tools/e2e/scenario_preamble.js`、`tools/e2e_qa.sh`、`tools/e2e_shot_diff.py`：#360 的真浏览器验收，起隔离的 31xx 实例，用 Tabbit 发真实指针事件。只在 L3 或改到对应交互时手动跑：`python tests/tabbit_e2e_evidence.py --suite tools/e2e_qa.sh`（场景脚本同理），截图对比用 `python tools/e2e_shot_diff.py`。驱动 `tests/tabbit_e2e_evidence.py` 和夹具 `tools/e2e/e2e_harness.py` 本身由 `tests/test_tabbit_e2e_runner.py` 覆盖。
 - `tests/eval/agent_plan/tool_cases.py`：真实附件 → 对话 → REST/MCP 工具评测，要库外夹具，文件名不带 `test_`，默认不收集。用法见 `tests/eval/agent_plan/README.md`。
