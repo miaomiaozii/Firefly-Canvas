@@ -54,7 +54,7 @@ from app.services.generation import (
     snapshot_reference_preparation as _snapshot_reference_preparation,
 )
 from app.services.image_request_budget import report_note as _report_note
-from app.services.image_transport import shared_tls_context
+from app.services.image_transport import CandidateTransport, shared_tls_context
 from app.services.generation_failures import AGENT_IMAGE_ACCEPTED, AGENT_IMAGE_ATTEMPT, ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure, describe_failure, provider_failure, redact_failure_detail, sensitive_provider_values
 from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.core import SAME_ORIGIN_DETAIL, _reserve_project_video_under_lifecycle_lock, is_registered_conversation_user_message
@@ -903,6 +903,16 @@ class _CandidateWriteFailure(Exception):
         self.cause = cause
 
 
+def _candidate_log_id(slot):
+    key = str(slot.get('task_id') or '-')
+    if not re.fullmatch(r'[\w.-]{1,128}', key, re.ASCII):
+        return '-'
+    # Runware's locally minted UUID is not an opaque provider credential.
+    if slot.get('soon_runware') and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', key):
+        return key
+    return key if not key.lower().startswith('sk-') and redact_failure_detail(key) == key else '-'
+
+
 def _candidate_failure_http_status(exc):
     """只取状态码用于日志；异常正文可能带提示词或服务商原文，不能进日志。"""
     for failure in (getattr(exc, 'cause', None), exc, getattr(exc, '__cause__', None)):
@@ -1219,6 +1229,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         return '服务商生成失败', raw
 
     prior_history = (restart or {}).get('history') or {}
+    costs = soon_runware.RunwareCosts(prior_history, payload.n)
     gemini_config = prior_history.get('gemini_image_config')
     recovered_via = prior_history.get('recovered_via')
     h3_usage = (soon_h3_usage.merge_history_usage(prior_history, soon_h3_usage.history_fields(
@@ -1571,6 +1582,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     recovered_via = soon_native_recovery.RECOVERED_VIA
                 provider_elapsed = _app_main.now_ms() - candidate_start
                 poll_slot = receipt['slots'].get(str(candidate_index), {})
+                costs.observe(candidate_index, poll_slot, raw)
                 task_ids = soon_native_recovery.output_task_ids(poll_slot, raw)
                 if isinstance(raw, dict) and (restart or poll_slot.get('soon_native')):
                     # 过期链接只用已绑定的查询号刷新，不信任响应里的对账号。
@@ -1594,6 +1606,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     checkpoint_history['gemini_image_config'] = gemini_config
                 if recovered_via:
                     checkpoint_history['recovered_via'] = recovered_via
+                checkpoint_history.update(costs.fields())
                 store_reference_reports(checkpoint_history)
                 if layer_batch:
                     candidates = layer_split_results.ordered_layers(candidates)
@@ -1688,6 +1701,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     partial_start = _app_main.now_ms()
                     partial_timestamp = partial_start
                     partial_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'running', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'updated_at': partial_timestamp, 'completed_at': partial_timestamp, 'runMs': max(0, partial_timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries([item], 'image'), 'result_node_id': payload.result_node_id, **h3_usage}
+                    partial_record.update(costs.fields())
                     if gemini_config:
                         partial_record['gemini_image_config'] = gemini_config
                     if recovered_via:
@@ -1760,21 +1774,37 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     if timer.expired():
                         raise ImageGenerationTaskTimeout(f'生成任务执行超时（{timeout_seconds:g}s），已终止') from None
 
+            async def observed_candidate(index):
+                metrics = CandidateTransport(task_id, index)
+                started = time.monotonic()
+                status, reason, http = 'success', 'success', None
+                try:
+                    with metrics.observe():
+                        return await bounded_candidate(index)
+                except BaseException as exc:
+                    status = 'cancelled' if isinstance(exc, asyncio.CancelledError) else 'failed'
+                    reason = type(exc).__name__
+                    http = _candidate_failure_http_status(exc)
+                    raise
+                finally:
+                    # #726: 任务终态会盖掉每个候选自己的结局；逐格记下来，并带上该格回执里的上游任务号，
+                    # 排查时才能和取回日志、服务商用量对上。
+                    upstream = _candidate_log_id(receipt['slots'].get(str(index)) or {})
+                    if metrics.rows and http is None:
+                        http = metrics.rows[-1]['http']
+                    log = logger.info if status == 'success' else logger.warning
+                    log('[gen-task %s] candidate %d (upstream task %s) slot=%d status=%s http=%s '
+                        'elapsed=%dms bytes_up=%s bytes_down=%s upstream_id=%s ended by %s at phase %s, HTTP %s',
+                        task_id, index, upstream, index, status, http or '-', (time.monotonic() - started) * 1000,
+                        metrics.total('bytes_up'), metrics.total('bytes_down'), upstream, reason,
+                        candidate_phases[index], http or '-')
+                    await metrics.persist()
+
             with multipart_edit_budget_scope():
                 candidate_results = await asyncio.gather(
-                    *(bounded_candidate(index) for index in range(payload.n)), return_exceptions=True,
+                    *(observed_candidate(index) for index in range(payload.n)), return_exceptions=True,
                 )
             timeouts = [result for result in candidate_results if isinstance(result, ImageGenerationTaskTimeout)]
-            if timeouts or any(isinstance(result, BaseException) for result in candidate_results):
-                # #726: 任务终态会盖掉每个候选自己的结局；逐格记下来，并带上该格回执里的上游任务号，
-                # 排查时才能和取回日志、服务商用量对上。
-                for index, result in enumerate(candidate_results):
-                    failed = isinstance(result, BaseException)
-                    status = _candidate_failure_http_status(result) if failed else None
-                    upstream = (receipt['slots'].get(str(index)) or {}).get('task_id') or '-'
-                    logger.warning('[gen-task %s] candidate %d (upstream task %s) ended by %s at phase %s, HTTP %s',
-                                   task_id, index, upstream, type(result).__name__ if failed else 'success',
-                                   candidate_phases[index], status if status is not None else '-')
             if timeouts:
                 raise timeouts[0]
             # #490 (review-batch-ui:3721,3732): archive failure never authorizes another paid POST.
@@ -1842,6 +1872,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         history_record = {'id': progress_history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': 'succeeded', 'prompt': payload.prompt, 'executed_prompt': executed_prompt, 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': timestamp, 'runMs': max(0, timestamp - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'outputs': _history_output_entries(generated_items, 'image'), 'result_node_id': payload.result_node_id}
         history_record.update(metadata)
         history_record.update(h3_usage)
+        history_record.update(costs.fields())
         if gemini_config:
             history_record['gemini_image_config'] = gemini_config
         if recovered_via:
@@ -2041,6 +2072,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         failure_record = {'id': history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
         failure_record.update(h3_usage)
+        failure_record.update(costs.fields())
         if gemini_config:
             failure_record['gemini_image_config'] = gemini_config
         if unknown or bound_poll or isinstance(cause, (ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected)):
@@ -2828,6 +2860,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
         except (OSError, ProjectStoreError, ValueError):
             pass  # A broken checkpoint cannot authorize a different retrieval or a new submission.
 
+        from app.services.soon_runware import RunwareCosts
+        costs = RunwareCosts(prior, total)
         retained = []
         h3_usage = {}
         published = {item.get('output_id'): item for item in prior.get('outputs') or []}
@@ -2879,6 +2913,7 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                             if queued:
                                 slots[index]['provider_confirmed_failure'] = True
                         elif outcome == 'completed':
+                            costs.observe(index, slot, raw)
                             observed = _h3_usage_observation(project_id, task_id, index, slot, raw, total)
                             if observed:
                                 await asyncio.to_thread(write, 'merge_image_generation_usage', project_id,
@@ -2950,6 +2985,7 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                   'replay_safe': False, 'automatic_retry': False,
                   'image_poll': {**receipt, 'slots': {**_image_slot_outcomes(slots), **outstanding}} if outstanding else None}
 
+        record.update(costs.fields())
         if h3_usage:
             record.update(soon_h3_usage.merge_history_usage(prior, h3_usage))
 
@@ -3056,6 +3092,8 @@ async def _recover_bound_image_once(project_id, task_id, task):
         retired = set(slots) - set(remaining)
         outcomes = _image_slot_outcomes(slots)
         total = int(snapshot['request_payload'].get('n') or 1)
+        from app.services.soon_runware import RunwareCosts
+        costs = RunwareCosts(prior, total)
         # Older receipts pruned settled slots. Only matching output IDs prove which missing slots wrote an image.
         prior_outputs = prior.get('outputs') or []
         output_ids = {item.get('output_id') for item in prior_outputs}
@@ -3088,6 +3126,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 if outcome == 'completed':
                     if not isinstance(raw, dict):
                         raise _ImageOutcomeUnknown(_IMAGE_UNKNOWN)
+                    costs.observe(index, slot, raw)
                     observed = _h3_usage_observation(project_id, task_id, index, slot, raw, total)
                     if observed:
                         await asyncio.to_thread(_app_main.project_store_call, 'merge_image_generation_usage',
@@ -3156,6 +3195,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
                 if charge_code and not outstanding:
                     # #720: 已扣费或可能扣费，前端据此不配「未产生结果」和重试建议。
                     record['failure'] = {'code': charge_code, 'message': error, 'hint': ''}
+                record.update(costs.fields())
                 if observed:
                     record.update(soon_h3_usage.merge_history_usage(prior, observed))
                 if recovered:

@@ -70,6 +70,45 @@ def _capture_image_transport(sink):
         _IMAGE_OBSERVATION_SINK.reset(sink_token)
 
 
+class CandidateTransport:
+    """Count physical attempts once; decode updates repeat the same wire counters."""
+
+    def __init__(self, task_id, slot):
+        self.task_id, self.slot = task_id, slot
+        self.rows = []
+        self.outer = _IMAGE_OBSERVATION_SINK.get()
+
+    def observe(self):
+        return _capture_image_transport(self._receive)
+
+    def _receive(self, record):
+        if record["event"] == "transport":
+            self.rows.append(dict(
+                ts=time.time_ns() // 1_000_000, task_id=self.task_id, slot=self.slot,
+                phase=record["phase_tag"], attempt=record["attempt"], http=record["http"],
+                elapsed_ms=round(record["elapsed_ms"], 2),
+                bytes_up=record["request_body_yielded_bytes"], bytes_down=record["response_raw_entity_bytes"],
+                retry=record["retry_scheduled"], cancelled=record["cancelled"], error=record["failure_class"],
+            ))
+        if self.outer is not None:
+            self.outer(record)
+
+    def total(self, field):
+        counts = [row[field] for row in self.rows if row[field] is not None]
+        return sum(counts) if counts else "-"
+
+    async def persist(self):
+        if not self.rows:
+            return
+        try:
+            import firefly_diagnostics as diagnostics
+            if diagnostics.enabled():
+                await asyncio.to_thread(diagnostics.write_image_transport, self.rows)
+        except Exception:
+            # Observability must not turn a paid success into a retry.
+            pass
+
+
 def _record_current_image_decode(kind, elapsed_ms, output_bytes):
     record_image_decode(_IMAGE_OBSERVATION_RESPONSE.get(), kind, elapsed_ms, output_bytes)
 
@@ -107,7 +146,7 @@ class _Record:
         self.active_phase = "connect"
         self.operations = {}
         self.data = dict(
-            event="transport", phase_tag=phase, attempt=attempt,
+            event="transport", phase_tag=phase, attempt=attempt, http=None,
             request_build_including_serialization_ms=build_ms,
             request_body_yielded_bytes=None, request_write_complete_ms=None,
             response_headers_complete_ms=None, first_raw_body_yield_ms=None,
@@ -425,6 +464,7 @@ class ImageTransportClient(_OriginalAsyncClient):
             retry = False
             try:
                 response = await super()._send_single_request(request)
+                record.data["http"] = response.status_code
                 if record.data["response_headers_complete_ms"] is None:
                     record.data["response_headers_complete_ms"] = record.ms()
                 _observe_response(response, record)

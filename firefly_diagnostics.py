@@ -1,7 +1,7 @@
 """Local structured diagnostic log for Firefly Canvas.
 
-Writes one JSONL stream to ``<FIREFLY_RUNTIME_ROOT>/logs/diagnostics.jsonl``
-and never touches the network: file I/O only.  When ``FIREFLY_RUNTIME_ROOT``
+Writes diagnostics.jsonl and daily image-transport.YYYYMMDD.jsonl streams
+under <FIREFLY_RUNTIME_ROOT>/logs, never touching the network.  When ``FIREFLY_RUNTIME_ROOT``
 is unset the emitter is a no-op so embedded or legacy callers are unaffected.
 
 Guarantees (issue #37 contract):
@@ -25,6 +25,7 @@ import os
 import re
 import threading
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -32,6 +33,9 @@ DEFAULT_MAX_BYTES = 100 * 1024 * 1024  # 100 MB rotation cap
 DEFAULT_MAX_AGE_DAYS = 7
 ACTIVE_NAME = "diagnostics.jsonl"
 ARCHIVE_GLOB = "diagnostics.*.jsonl"
+IMAGE_TRANSPORT_GLOB = "image-transport." + "[0-9]" * 8 + ".jsonl"
+IMAGE_TRANSPORT_DAY_BYTES = 10 * 1024 * 1024
+_today = date.today
 
 REDACTED = "<redacted>"
 MAX_FIELD_LENGTH = 200
@@ -276,13 +280,42 @@ def _rotate(directory: Path) -> None:
         pass
 
 
+def write_image_transport(rows) -> None:
+    """Only accepts projected, request-free transport metrics from image_transport."""
+    directory = log_dir()
+    if directory is None or not rows:
+        return
+    with _lock:
+        directory.mkdir(parents=True, exist_ok=True)
+        today = _today()
+        oldest = (today - timedelta(days=6)).strftime("%Y%m%d")
+        for path in directory.glob(IMAGE_TRANSPORT_GLOB):
+            if path.name.split(".")[1] < oldest:
+                path.unlink(missing_ok=True)
+        # A candidate can span midnight; charge each attempt to the day it ended.
+        batches = {}
+        for row in rows:
+            day = date.fromtimestamp(row["ts"] / 1000).strftime("%Y%m%d")
+            if day >= oldest:
+                batches.setdefault(day, []).append(row)
+        for day, batch in batches.items():
+            with (directory / f"image-transport.{day}.jsonl").open("ab") as handle:
+                remaining = IMAGE_TRANSPORT_DAY_BYTES - handle.tell()
+                for row in batch:
+                    line = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+                    if len(line) > remaining:
+                        break
+                    handle.write(line)
+                    remaining -= len(line)
+
+
 def clear() -> None:
     """Explicitly delete every diagnostic stream in the runtime log dir."""
     directory = log_dir()
     if directory is None:
         return
     with _lock:
-        for path in directory.glob(ARCHIVE_GLOB):
+        for path in (*directory.glob(ARCHIVE_GLOB), *directory.glob(IMAGE_TRANSPORT_GLOB)):
             try:
                 path.unlink(missing_ok=True)
             except OSError:

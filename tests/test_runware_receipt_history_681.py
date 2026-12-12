@@ -45,4 +45,5 @@ def test_681_receipt_recovery_lands_on_the_failed_history_row(nb3_680, monkeypat
         ids = [record['id'] for record in reader.canvas(h.pid)['history']]
     assert row['id'] == failed['id'] and failed['image_poll']['history_id'] not in ids
     assert row['status'] == 'succeeded' and row['recovered'] and not row.get('image_poll'), row
+    assert row['cost'] == 0.0336 and row['cost_channel'] == 'soon_runware' and 'cost_unit' not in row
     _assert_cutouts(h, matting, [(255, 0, 0)])

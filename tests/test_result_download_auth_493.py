@@ -26,6 +26,7 @@ from app.services.generation_failures import (
     ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure,
     describe_failure, provider_failure, redact_failure_detail,
 )
+from app.services.image_transport import CandidateTransport
 from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
 from firefly_generation import requested_image_action
@@ -185,7 +186,7 @@ def auth(runtime, monkeypatch, tmp_path):
         assert preserve_url_slots is False
         return [raw['image']]
 
-    ns.update(_app_main=app, downloads=lambda a: queue, get_api_provider=lambda pid: current[0],
+    ns.update(CandidateTransport=CandidateTransport, _app_main=app, downloads=lambda a: queue, get_api_provider=lambda pid: current[0],
         CANVAS_TASKS={'local-task': {}}, CANVAS_TASK_LOCK=threading.RLock(),
         PROJECT_MEDIA_ADAPTER_PROJECT=ContextVar('auth493_project', default=None),
         AGENT_IMAGE_ACCEPTED=ContextVar('auth493_accepted', default=False), project_image_references=lambda *a: [],
@@ -196,7 +197,7 @@ def auth(runtime, monkeypatch, tmp_path):
     bind_result_auth_ast('app/routers/api_project_library.py', {
         '_IMAGE_RECEIPT_KIND', '_image_slot_unresolved', 'run_project_image_task', '_recover_project_image_result_link',
         'project_image_task_cancel_requested', 'raise_if_project_image_task_cancelled', 'ImageGenerationTaskTimeout',
-        '_requested_transparent', '_CANDIDATE_SCOPED_PHASES', '_candidate_failure_http_status',
+        '_requested_transparent', '_CANDIDATE_SCOPED_PHASES', '_candidate_failure_http_status', '_candidate_log_id',
     }, ns)
     async def submit(provider=None):
         saved = copy.deepcopy(PROVIDER if provider is None else provider)

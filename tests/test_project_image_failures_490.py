@@ -88,6 +88,8 @@ def worker(tmp_path, monkeypatch):
             outcome = outcomes[index] if index < len(outcomes) else 'unexpected-paid-replay'
             if isinstance(outcome, BaseException):
                 raise outcome
+            if callable(outcome):
+                return await outcome(index, image)
             content = io.BytesIO()
             Image.new('RGB', (3, 2), (40 + index, 100, 180)).save(content, format='PNG')
             if index in archive_failures:

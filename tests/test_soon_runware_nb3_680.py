@@ -186,7 +186,9 @@ def test_680_text_to_image_wire_and_task_uuid_is_durable_before_post(nb3_680):
     assert h.calls == _wire(h, gets=2, archived=True)
     h.assert_archived(task)
     with h.reopen() as reader:
-        output, = h.history_entry(reader)['outputs']
+        history = h.history_entry(reader)
+        assert history['cost'] == 0.0336 and history['cost_channel'] == 'soon_runware' and 'cost_unit' not in history
+        output, = history['outputs']
         assert output['client_task_id'] == task_uuid
 
 

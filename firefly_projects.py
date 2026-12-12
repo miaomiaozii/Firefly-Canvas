@@ -271,6 +271,11 @@ def image_result_detachment_reason(history) -> str:
     return reason if isinstance(reason, str) and reason in _IMAGE_RESULT_DETACHMENT_NOTES else ""
 
 
+def _generation_diagnostic_provider(record, pending=None):
+    return str(record.get("actual_provider_id") or record.get("provider_id") or record.get("providerId")
+               or (pending or {}).get("providerId") or record.get("requested_provider_id") or "unknown")
+
+
 def _generation_history_run_id(record: Dict[str, Any], pending_tasks: List[Dict[str, Any]], task_id: str) -> str:
     # #441：分组由请求明确指定，不按结果节点猜测；旧无分组请求维持原语义。
     pending = next((item for item in pending_tasks if str(item.get("taskId") or "") == task_id), {})
@@ -4246,7 +4251,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 prior = copy.deepcopy(history)
                 records.append(prior)
             soon_h3_usage.replace_history_usage(prior, usage)
-            # Later slots can contribute sending-copy reports without changing the download owner.
+            # Later slots can contribute sending-copy reports and costs without changing the download owner.
+            if len(history.get("cost_by_slot") or {}) > len(prior.get("cost_by_slot") or {}):
+                prior.update({key: history[key] for key in ("cost_by_slot", "cost_channel", "cost") if key in history})
             for key in ("reference_preparation", "reference_note"):
                 if key in history:
                     prior[key] = copy.deepcopy(history[key])
@@ -4715,22 +4722,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             soon_h3_usage.replace_history_usage(history_record, usage)
             result = self._commit_generation_canvas(project_id, canvas)
             status = str(clean_history.get("status") or "") if isinstance(clean_history, dict) else ""
-            if status == "succeeded":
-                _diag_emit(
-                    "generation.succeeded",
-                    project_id=project_id,
-                    task_id=clean_task_id,
-                    node_id=node_id,
-                    state="succeeded",
-                )
-            else:
-                _diag_emit(
-                    "generation.failed",
-                    project_id=project_id,
-                    task_id=clean_task_id,
-                    node_id=node_id,
-                    state=status or "failed",
-                )
+            _diag_emit(
+                "generation.succeeded" if status == "succeeded" else "generation.failed",
+                project_id=project_id,
+                task_id=clean_task_id,
+                node_id=node_id,
+                provider_id=_generation_diagnostic_provider(clean_history),
+                state=status or "failed",
+            )
             return result
 
     def fail_media_generation(
@@ -5380,13 +5379,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 generated_asset_ids,
                 "succeeded",
             )
+            if partial:
+                return result
             failed = clean_history.get("partial_generation") is True
             _diag_emit(
                 "generation.failed" if failed else "generation.succeeded",
                 project_id=project_id,
                 task_id=completed_task_id,
                 node_id=node_id,
-                provider_id=str(clean_history.get("provider_id") or clean_history.get("providerId") or "") if isinstance(clean_history, dict) else "",
+                provider_id=_generation_diagnostic_provider(clean_history, owner),
                 model=str(clean_history.get("model") or "") if isinstance(clean_history, dict) else "",
                 state=clean_history["status"] if failed else "succeeded",
             )

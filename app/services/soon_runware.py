@@ -13,6 +13,7 @@ import re
 import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from decimal import Decimal
 
 import httpx
 from fastapi import HTTPException
@@ -39,6 +40,34 @@ _CHANNEL = {'x-studio-channel-group': 'runware'}
 _OUTPUT_FORMATS = {'png': 'PNG', 'jpeg': 'JPG', 'webp': 'WEBP'}
 # 提交结果不确定时上游可能晚几拍才建好任务；连续查不到这么多次才停，停了仍可手动取回。
 _MISSING_LIMIT = 6
+
+
+class RunwareCosts:
+    """#689: one billed request per slot, even across repeated GETs and multiple images."""
+
+    def __init__(self, prior, count):
+        self.count = count
+        saved = prior.get('cost_by_slot') if prior.get('cost_channel') == 'soon_runware' else None
+        self.costs = {str(i): saved[str(i)] for i in range(count)
+                      if isinstance(saved, dict) and self._valid(saved.get(str(i)))}
+
+    @staticmethod
+    def _valid(value):
+        return type(value) in (int, float) and 0 <= value <= 2**53 - 1
+
+    def observe(self, index, slot, raw):
+        if (slot.get('soon_runware') and slot.get('task_id') and isinstance(raw, dict)
+                and raw.get('request_id') == slot['task_id'] and self._valid(raw.get('cost'))):
+            self.costs[str(index)] = raw['cost']
+
+    def fields(self):
+        if not self.costs:
+            return {}
+        # The response does not establish a currency. A partial amount isn't the task total.
+        fields = {'cost_channel': 'soon_runware', 'cost_by_slot': self.costs.copy()}
+        if len(self.costs) == self.count:
+            fields['cost'] = float(sum(Decimal(str(value)) for value in self.costs.values()))
+        return fields
 
 
 class SoonRunwareSubmitRejected(SoonH3SubmitRejected):
