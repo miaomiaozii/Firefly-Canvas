@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from app.constants import NODE_TYPE_AGENT, NODE_TYPE_GROUP
 from app.services.agent_errors import agent_error, translate_detail
 from app.services.agent_ops_context import current_agent_ops_context
+from app.services.agent_tools_manifest import IMAGE_ACTION_TOOLS
 
 _current = contextvars.ContextVar('agent_confirmation', default=None)
 _transport_hosted = contextvars.ContextVar('agent_confirmation_hosted', default=True)
@@ -361,7 +362,7 @@ async def request(project, actor, tool, params, message, timeout, *, allow_autom
         state.origin = origin
     owned = _owned_entity(project, actor, tool, params, canvas, session._current_turn_id) if tool in (
         'canvas.delete_node', 'canvas.delete_edge', 'canvas.disconnect') else False
-    paid_edit = tool in ('canvas.edit_erase', 'canvas.edit_matting', 'canvas.edit_upscale') or (
+    paid_edit = tool in ('canvas.edit_erase', *IMAGE_ACTION_TOOLS) or (
         tool == 'canvas.edit_outpaint' and params.get('fill') is True)
     paid = paid_edit or tool in ('generate.trigger', 'generate.retry', 'canvas.batch_edit')
     if owned or (allow_automatic and not paid_edit and autonomy == 'autonomous' and tool not in SAFETY_FLOOR_TOOLS):

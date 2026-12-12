@@ -77,7 +77,7 @@ class SourceSameOriginTests(unittest.TestCase):
         descriptions = {tool['name']: tool['description'] for tool in agent_tools_manifest.TOOLS}
         for name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.delete_node', 'canvas.disconnect', 'canvas.edit_crop',
                      'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
-                     'canvas.edit_erase', 'canvas.edit_matting', 'canvas.edit_upscale', 'canvas.batch_edit', 'generate.trigger',
+                     'canvas.edit_erase', 'canvas.edit_matting', 'canvas.edit_upscale', 'canvas.edit_svg', 'canvas.batch_edit', 'generate.trigger',
                      'generate.retry', 'generate.request_batch', 'media.delete', 'media.star', 'media.export'):
             with self.subTest(tool=name):
                 self.assertNotIn('阻塞最长 90s', descriptions[name])
@@ -891,6 +891,7 @@ class DualPathEquivalenceTests(unittest.TestCase):
             "canvas.edit_erase": lambda: paid_edit_pin_only("edit_erase"),
             "canvas.edit_matting": lambda: paid_edit_pin_only("edit_matting"),
             "canvas.edit_upscale": lambda: paid_edit_pin_only("edit_upscale"),
+            "canvas.edit_svg": lambda: paid_edit_pin_only("edit_svg"),
             "generate.trigger": gated("generate.trigger", {"node_id": "prompt-1"}, "POST", "/generate/trigger"),
             "generate.retry": pair("generate.retry", {"task_id": "nope"}, "POST", "/generate/retry",
                                    {"task_id": "nope"}, expected_error="TASK_NOT_FOUND"),

@@ -846,6 +846,22 @@
             <button class="asset-dialog-btn primary" type="button" data-submit disabled aria-describedby="upscaleBilling" data-i18n="smart.upscaleSubmit">确认并付费放大</button>
         </div>
     </dialog>
+    <dialog id="smartSvgDialog" class="asset-dialog layer-export paid-image-dialog" aria-labelledby="svgTitle" aria-describedby="svgHint">
+        <div class="asset-dialog-title">
+            <svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>
+            <span id="svgTitle" data-i18n="smart.svgTitle">分层 SVG</span>
+            <span data-group></span>
+        </div>
+        <div id="svgHint" data-i18n="smart.svgHint">新节点显示 PNG 预览。选中新节点，在「更多」中下载分层 SVG 附件。</div>
+        <div id="svgBilling" class="image-billing">
+            <div data-route></div>
+            <div data-cost data-i18n="smart.svgCost">原生 2K 一次计费，以服务商实际扣费为准</div>
+        </div>
+        <div class="asset-dialog-actions">
+            <button class="asset-dialog-btn secondary" type="button" data-cancel autofocus data-i18n="common.cancel">取消</button>
+            <button class="asset-dialog-btn primary" type="button" data-submit aria-describedby="svgBilling" data-i18n="smart.svgSubmit">确认并付费生成</button>
+        </div>
+    </dialog>
     <dialog id="smartLayerExportDialog" class="asset-dialog layer-export" aria-labelledby="layerExportTitle">
         <div class="asset-dialog-title">
             <svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>

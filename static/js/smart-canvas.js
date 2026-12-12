@@ -11848,7 +11848,17 @@ function smartImageExtractionRoutes(node){
     const providerLabel = providerName === providerId ? providerId : `${providerName} (${providerId})`;
     return {providerId, providerName, providerLabel, single:matting('single'), multi:matting('multi'),
         targets, upscale:targets.length && !smartNodeInFlight(node) ? selectedModel : '',
+        svg:selectedModel && caps?.[selectedModel]?.svg_layering === true && !smartNodeInFlight(node) ? selectedModel : '',
         split:selectedModel && caps?.[selectedModel]?.layer_split === true ? selectedModel : ''};
+}
+function smartSvgAttachment(node){
+    const image = node.images?.[0];
+    const attachment = image?.svg_attachment;
+    if(!attachment || node.images.length !== 1 || !isProjectCanvasData() || !smartProjectId()
+        || !isLocalEditOriginalItem(image) || attachment.name !== 'layers.svg'
+        || typeof attachment.asset_id !== 'string' || !/^[0-9a-f]{64}$/.test(attachment.asset_id)
+        || attachment.asset_id === image.asset_id) return null;
+    return attachment;
 }
 function smartImageToolbarActions(node, media, multi){
     const {source, item, kind} = media;
@@ -11876,12 +11886,14 @@ function smartImageToolbarActions(node, media, multi){
             status:!matting && oneImage && projectImage && node.images?.length === 1 ? tr('smart.mattingUnavailable') : ''},
         {key:'ai-upscale', icon:'maximize-2', label:tr('smart.upscaleAction'), enabled:Boolean(routes.upscale),
             status:!routes.upscale && oneImage && projectImage && node.images?.length === 1 ? tr('smart.upscaleUnavailable') : ''},
+        ...(routes.svg ? [{key:'svg-layering', icon:'layers', label:tr('smart.svgAction')}] : []),
         {key:'outpaint', icon:'expand', label:tr('smart.nodeToolbarOutpaint'), enabled:oneImage},
         {key:'brush', icon:'paintbrush', label:tr('smart.nodeToolbarBrush'), enabled:oneImage},
         {key:'grid', icon:'grid-3x3', label:tr(imageCount > 1 ? 'smart.nodeToolbarGridJoin' : 'smart.nodeToolbarGridSplit'), enabled:oneImage},
         {key:'flip-vertical', icon:'flip-vertical', label:vertical, title:`${vertical} (Shift+V)`, enabled:projectImage},
         {key:'restore', icon:'undo-2', label:tr('imageToolbar.restore'), enabled:projectImage && !multi && Boolean(imageToolColorProvenance(source))},
         {key:'download', icon:'download', label:tr('smart.nodeDownload'), enabled:!multi},
+        ...(!multi && smartSvgAttachment(node) ? [{key:'download-svg', icon:'download', label:tr('smart.svgDownload')}] : []),
         {key:'send-ps', icon:'send', label:tr('smart.nodeToolbarSendPs'), enabled:image && Boolean(source?.asset_id) && !multi && smartImageToolbarPsConnected === true, status}
     ];
 }
@@ -11946,10 +11958,20 @@ function mountSmartImageToolbar(){
     return host;
 }
 function patchSmartImageToolbar(menu, fresh){
-    // Keep the renderer's session and roving stops, but update live state without replacing controls.
     const focused = document.activeElement;
     const controls = menu.querySelectorAll('[data-image-toolbar-control]');
     const next = fresh.querySelectorAll('[data-image-toolbar-control]');
+    // A capability or attachment can appear while More is open. Never patch a different action by index.
+    if(controls.length !== next.length || [...controls].some((control,i) => control.dataset.imageToolbarControl !== next[i].dataset.imageToolbarControl)){
+        const section = menu.contains(focused) && focused.closest('[data-image-toolbar-popup], [role="toolbar"]');
+        menu.replaceChildren(...fresh.firstElementChild.childNodes);
+        if(section){
+            const popup = section.dataset.imageToolbarPopup;
+            menu.querySelector(popup ? `[data-image-toolbar-popup="${popup}"]` : '[role="toolbar"]')
+                ?.querySelector('[tabindex="0"]')?.focus({preventScroll:true});
+        }
+        return;
+    }
     controls.forEach((control, index) => {
         const update = next[index];
         control.disabled = update.disabled;
@@ -12077,6 +12099,11 @@ function runSmartNodeToolbarAction(nodeId, action){
     canvasState.selectedId = nodeId;
     canvasState.selectedIds = [];
     canvasState.selectedImage = {nodeId, index};
+    if(action === 'download-svg'){
+        const attachment = smartSvgAttachment(node);
+        if(attachment) return downloadCanvasSvg(attachment);
+        return;
+    }
     if(action === 'download'){
         downloadPreviewFile(node.images?.[index] || item);
         return;
@@ -12089,7 +12116,7 @@ function runSmartNodeToolbarAction(nodeId, action){
         if(smartImageToolbarPsConnected === true) void sendSmartNodeImageToPhotoshop(node, index);
         return;
     }
-    if(['layer-split','matting','ai-upscale'].includes(action)) return openSmartImageExtraction(node, action);
+    if(['layer-split','matting','ai-upscale','svg-layering'].includes(action)) return openSmartImageExtraction(node, action);
     if(action === 'local-edit'){
         createLocalEditNodeFromImage(nodeId, index);
         return;
@@ -12212,25 +12239,32 @@ function prepareSmartUpscale(dialog, routes, submit, sourceId){
         clear(){ target.onchange = null; }
     };
 }
+function prepareSmartSvg(dialog, routes){
+    dialog.querySelector('[data-route]').textContent = `${routes.providerLabel} · ${routes.svg}`;
+    return {read:() => ({line:'svg', image_parameters:{svg_layering:{}}})};
+}
 function openSmartImageExtraction(node, action){
     const routes = smartImageExtractionRoutes(node);
-    const matting = action === 'matting';
-    const upscale = action === 'ai-upscale';
-    if(upscale ? !routes.upscale : matting ? !routes.single && !routes.multi : !routes.split) return;
-    const dialog = document.getElementById(upscale ? 'smartUpscaleDialog' : matting ? 'smartMattingDialog' : 'smartLayerSplitDialog');
+    const [available, dialogId, changedKey, prepare] = {
+        'layer-split':[routes.split, 'smartLayerSplitDialog', 'smart.layerSplitChanged', prepareSmartLayerSplit],
+        matting:[routes.single || routes.multi, 'smartMattingDialog', 'smart.mattingChanged', prepareSmartMatting],
+        'ai-upscale':[routes.upscale, 'smartUpscaleDialog', 'smart.upscaleChanged', prepareSmartUpscale],
+        'svg-layering':[routes.svg, 'smartSvgDialog', 'smart.svgChanged', prepareSmartSvg]
+    }[action];
+    if(!available) return;
+    const dialog = document.getElementById(dialogId);
     if(!dialog || dialog.open) return;
     const scope = imageToolScope();
     const sourceId = node.images[0].asset_id;
     const cancel = dialog.querySelector('[data-cancel]');
     const submit = dialog.querySelector('[data-submit]');
-    const form = upscale ? prepareSmartUpscale(dialog, routes, submit, sourceId)
-        : matting ? prepareSmartMatting(dialog, routes, submit) : prepareSmartLayerSplit(dialog);
+    const form = prepare(dialog, routes, submit, sourceId);
     dialog.querySelector('[data-group]').textContent = node.title || tr('smart.nodeTitleImage');
     dialog.onkeydown = event => event.stopPropagation();
     dialog.addEventListener('close', () => {
         if(dialog.open) return;
         submit.onclick = cancel.onclick = dialog.onkeydown = null;
-        form.clear();
+        form.clear?.();
     }, {once:true});
     cancel.onclick = () => dialog.close();
     submit.onclick = function confirmExtraction(){
@@ -12238,7 +12272,7 @@ function openSmartImageExtraction(node, action){
         const options = form.read();
         if(!options) return;
         dialog.close();
-        const changed = () => toast(tr(upscale ? 'smart.upscaleChanged' : matting ? 'smart.mattingChanged' : 'smart.layerSplitChanged'));
+        const changed = () => toast(tr(changedKey));
         if(!imageToolScopeIsCurrent(scope)) return changed();
         // 保存时正常合并也会替换 canvas 对象。跨步骤须核对项目保存会话和回滚代次。
         const state = smartCanvasPendingState();
@@ -12250,7 +12284,7 @@ function openSmartImageExtraction(node, action){
             if(projectCanvasSaveIsCurrent(state) && state.authorityEpoch === epoch && ids.length === 1 && ids[0] === node.id
                 && source?.images?.[0]?.asset_id === sourceId && current.providerId === routes.providerId
                 && current[options.line] === routes[options.line] && current.providerName === routes.providerName
-                && (!upscale || options.steps.every(tier => current.targets.includes(tier)))) return source;
+                && (!options.steps || options.steps.every(tier => current.targets.includes(tier)))) return source;
             changed();
             return null;
         };
@@ -12261,6 +12295,8 @@ function openSmartImageExtraction(node, action){
 async function submitSmartImageExtraction(currentSource, routes, {line, image_parameters, steps}){
     const upscale = line === 'upscale';
     const matting = line === 'single' || line === 'multi';
+    const svg = line === 'svg';
+    const connected = upscale || svg;
     let intermediate;
     const currentInput = () => {
         const source = currentSource();
@@ -12282,14 +12318,14 @@ async function submitSmartImageExtraction(currentSource, routes, {line, image_pa
         const {boxW:w, boxH:h} = getSingleImageLayoutSize({w:1,h:1});
         const spot = CanvasPlacement.findFreeSpot({x:rect.x + rect.width + 80, y:rect.y}, {w,h}, boxes);
         const title = upscale ? `${tr('smart.upscaleTitle')} · ${resolution.toUpperCase()}`
-            : `${tr(matting ? 'smart.mattingTitle' : 'smart.layerSplitTitle')} · ${input.title || tr('smart.nodeTitleImage')}`;
+            : `${tr(svg ? 'smart.svgTitle' : matting ? 'smart.mattingTitle' : 'smart.layerSplitTitle')} · ${input.title || tr('smart.nodeTitleImage')}`;
         const target = createNode(spot.x, spot.y, [], {select:false, deferCommit:true, title});
-        if(upscale && !connectInputNode(input.id, target.id)) return;
+        if(connected && !connectInputNode(input.id, target.id)) return;
         const side = parseInt(resolution, 10) * 1024;
         // #703 的 background 是 Runware 协议枚举。原生通道由服务端决定是否透明。
         const runwareAlphaMode = 'transparent';
         const requestPayload = {
-            prompt:upscale ? `AI 放大 · ${resolution.toUpperCase()}` : matting ? '抠出物体' : '图层拆分',
+            prompt:upscale ? `AI 放大 · ${resolution.toUpperCase()}` : svg ? '分层 SVG' : matting ? '抠出物体' : '图层拆分',
             routing_mode:'manual', provider_id:routes.providerId, model:routes[line],
             reference_asset_ids:[input.images[0].asset_id], n:1, aspect_ratio:'1:1', result_node_id:target.id,
             image_parameters:upscale ? {upscale:{target:resolution}} : image_parameters,
@@ -12297,7 +12333,7 @@ async function submitSmartImageExtraction(currentSource, routes, {line, image_pa
             ...(line === 'single' ? {background:runwareAlphaMode, output_format:'png'} : {})
         };
         const outcome = await submitApprovedImageGeneration(target, {count:1, prompt:requestPayload.prompt, requestPayload},
-            upscale ? latest => currentInput() && !latest.images?.length
+            connected ? latest => currentInput() && !latest.images?.length
                 && canvas.connections.some(edge => edge.kind === 'input' && edge.from === input.id && edge.to === latest.id) : null);
         // 两步授权只在本次前台确认的闭包中有效。断线取回、刷新和手动重试都只能结算各自的单步。
         if(steps?.length !== 2 || intermediate || !outcome?.succeeded) return;

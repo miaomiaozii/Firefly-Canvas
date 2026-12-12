@@ -5090,11 +5090,22 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             # Deleted media may already be in trash; validate only retained outputs.
             generated_asset_ids = self._collect_asset_ids(clean_media)
             history_asset_ids = self._collect_asset_ids(clean_history) - generated_asset_ids
+            # SVG 附件跟随预览保留，但不能让普通文件通过主图的媒体类型检查。
+            attachments = set()
+            if media_kind == "image":
+                for item in clean_media:
+                    if isinstance(item, dict) and isinstance(item.get("svg_attachment"), dict):
+                        attachment = item["svg_attachment"]
+                        if attachment.get("name") == "layers.svg" and isinstance(attachment.get("asset_id"), str):
+                            attachments.add(attachment["asset_id"])
+                attachments.difference_update(item.get("asset_id") for item in clean_media if isinstance(item, dict))
             for asset_id in generated_asset_ids:
                 try:
                     record = self.media_record(project_id, asset_id)
                 except ProjectStoreError as exc:
                     raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
+                if asset_id in attachments and record.get("kind") == "file" and record.get("mime_type") == "application/octet-stream":
+                    continue
                 if record.get("kind") != media_kind:
                     raise InvalidMutation(f"生成结果媒体类型不是 {media_kind}")
             for asset_id in history_asset_ids:

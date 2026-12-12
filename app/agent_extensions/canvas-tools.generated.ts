@@ -227,6 +227,11 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         parameters: Type.Object({ node_id: Type.String({minLength: 1}), provider_id: Type.String({minLength: 1}), target: Type.Union([Type.Literal("2k"), Type.Literal("4k"), Type.Literal("8k")]) }),
     },
     {
+        name: "canvas.edit_svg",
+        description: "仅限已启用 svg_layering 的服务商。将一张已归档图片转为分层 SVG，保留原图并连接新节点。画布显示 PNG 预览；SVG 附件仅供下载，不要内联。经确认门付费：原生 2K 一次计费，以服务商实际扣费为准。撤销只还原画布，不退款。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Object({ node_id: Type.String({minLength: 1}), provider_id: Type.String({minLength: 1}) }),
+    },
+    {
         name: "generate.trigger",
         description: "按节点保存的 runSettings 和画布参考图生图，返回 task_id。参考图必须已归档到当前项目。按本次请求图片张数确认和计入会话额度（无需确认档自动放行）；结果写入项目历史。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ node_id: Type.String() }),

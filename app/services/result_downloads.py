@@ -976,6 +976,9 @@ class ResultDownloads:
         # One sidecar write, so recovery can see either all normalized outputs or none.
         with self.guard:
             latest = self._live_queue(history_id, project_id, queue['generation'])
+            if len(outputs) == 1 and outputs[0].get('svg_attachment'):
+                # 两个传输槽只对应一次成图。原始槽仍留在历史中，归档后只发布第一个输出身份。
+                latest['items'] = latest['items'][:1]
             for item, output in zip(latest['items'], outputs, strict=True):
                 if item['output_id'] != output['output_id']:
                     raise InvalidMutation('原图层结果槽已失效')
@@ -1052,7 +1055,10 @@ class ResultDownloads:
                     try:
                         started = time.perf_counter()
                         try:
-                            width, height, mime = await run_blocking_to_completion(validate_generated_image, path)
+                            params = (queue['history'].get('request_payload') or {}).get('image_parameters') or {}
+                            # SVG 含非图片文件，整对校验必须在所有字节落盘之后、首次入库之前完成。
+                            if not (queue.get('layer_split') and params.get('svg_layering') is not None):
+                                width, height, mime = await run_blocking_to_completion(validate_generated_image, path)
                         finally:
                             record_image_decode(response, 'image', (time.perf_counter() - started) * 1000, path.stat().st_size)
                         digest = await run_blocking_to_completion(self._digest, path)

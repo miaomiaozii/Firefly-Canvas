@@ -114,9 +114,6 @@ CONFIRM_TIMEOUT_SECONDS = 90.0
 #: api/bot_turns.py:26 (_PERSIST_INTERVAL_S=3.0) parity (issue #243 追加细节 3).
 PERSIST_INTERVAL_S = 3.0
 
-#: Destructive MCP tools that must pass the materialized confirmation gate.
-CONFIRMATION_GATED_TOOLS = frozenset({"canvas.delete_node", "canvas.disconnect", "media.delete", "canvas.edit_crop", "canvas.edit_rotate", "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.edit_matting", "canvas.edit_upscale"})
-
 #: #266 慢操作独立超时契约（ComfyArt SLOW_S=90s 模式）：慢视图工具与
 #: generate.wait 的 600s 契约分开，单独 90s 超时；超时返回 isError 带下一步建议。
 SLOW_TOOL_TIMEOUTS = {"canvas.view": VIEW_SLOW_TIMEOUT_S, "canvas.view_media": VIEW_SLOW_TIMEOUT_S}
@@ -345,10 +342,14 @@ mcp_event_recorder = McpEventRecorder()
 
 from app.services import agent_layout  # noqa: E402
 from app.services.agent_tools_manifest import (  # noqa: E402
-    LAYOUT_MEMBERSHIP_TOOLS, LAYOUT_TOOLS, NODE_CREATE_EXTRAS, PLAN_TOOLS, TOOLS, WRITE_TOOLS,
+    IMAGE_ACTION_TOOLS, LAYOUT_MEMBERSHIP_TOOLS, LAYOUT_TOOLS, NODE_CREATE_EXTRAS, PLAN_TOOLS, TOOLS, WRITE_TOOLS,
 )
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
+CONFIRMATION_GATED_TOOLS = frozenset({
+    "canvas.delete_node", "canvas.disconnect", "media.delete", "canvas.edit_crop", "canvas.edit_rotate",
+    "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", *IMAGE_ACTION_TOOLS,
+})
 
 # #538: WRITE_TOOLS only classifies carrier/turn handling, not all side effects.
 # Mixed-mode previews issue capabilities; even generate.status/wait can settle durable tasks.
@@ -729,8 +730,7 @@ TOOL_IMPLS = {
     "canvas.edit_flip": _impl_edit_flip,
     "canvas.edit_outpaint": _impl_edit_outpaint,
     "canvas.edit_erase": _impl_edit_erase,
-    "canvas.edit_matting": _image_action_tool("canvas.edit_matting"),
-    "canvas.edit_upscale": _image_action_tool("canvas.edit_upscale"),
+    **{name: _image_action_tool(name) for name in IMAGE_ACTION_TOOLS},
     "canvas.batch_prompt_edit": _impl_batch_prompt_edit,
     "canvas.batch_edit": _impl_batch_edit,
 }
@@ -740,7 +740,7 @@ from app.services.agent_confirmation import confirmation_transport, resumable
 for _name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.duplicate', 'canvas.delete_node', 'canvas.disconnect',
               'media.star', 'media.export', 'media.delete', 'generate.trigger', 'generate.retry',
               'canvas.edit_crop', 'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
-              'canvas.edit_erase', 'canvas.edit_matting', 'canvas.edit_upscale', 'canvas.batch_edit', 'canvas.batch_prompt_edit', *LAYOUT_TOOLS):
+              'canvas.edit_erase', *IMAGE_ACTION_TOOLS, 'canvas.batch_edit', 'canvas.batch_prompt_edit', *LAYOUT_TOOLS):
     TOOL_IMPLS[_name] = resumable(TOOL_IMPLS[_name])
 
 TOOL_IMPLS.update({name: partial(plan_core, tool=name) for name in PLAN_TOOLS})
@@ -921,7 +921,7 @@ async def _tools_call(payload: dict, msg_id, sid: str, request: Request) -> Resp
         # #350: explicit node binds attribution; reads must not materialize external nodes.
         if node_param:
             node_id = node_param
-        elif name in LAYOUT_MEMBERSHIP_TOOLS | {"canvas.update_nodes", "canvas.duplicate", "media.star", "media.export", "canvas.edit_matting", "canvas.edit_upscale"} or (
+        elif name in LAYOUT_MEMBERSHIP_TOOLS | {"canvas.update_nodes", "canvas.duplicate", "media.star", "media.export", *IMAGE_ACTION_TOOLS} or (
                 name == "canvas.create_node" and NODE_CREATE_EXTRAS.intersection(_mcp_create_node_arguments(args))):
             # Batches have a single-CAS contract, including rejection. Never create or rebind a carrier first.
             canvas = await asyncio.to_thread(_app_main.FIREFLY_PROJECT_STORE.canvas, project_id)

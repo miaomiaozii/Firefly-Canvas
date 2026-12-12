@@ -234,7 +234,10 @@ function hydrateProjectMediaReferences(value){
     if(Array.isArray(value)) return value.map(hydrateProjectMediaReferences);
     if(!value || typeof value !== 'object') return value;
     const hydrated = {...value};
-    Object.keys(hydrated).forEach(key => { hydrated[key] = hydrateProjectMediaReferences(hydrated[key]); });
+    // #681: a companion SVG has no display URL, even in a hydrated history record.
+    Object.keys(hydrated).forEach(key => {
+        if(key !== 'svg_attachment') hydrated[key] = hydrateProjectMediaReferences(hydrated[key]);
+    });
     if(hydrated.asset_id && !hydrated.url){
         hydrated.url = projectMediaUrl(hydrated.asset_id);
         hydrated.preview_url = '';

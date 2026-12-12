@@ -152,6 +152,10 @@ def project_image_request(payload: ProjectImageGenerationRequest) -> ImageGenera
             if (payload.background or payload.output_format or payload.resolution != upscale.target
                     or payload.size != f'{side}x{side}' or payload.aspect_ratio != '1:1' or payload.quality != 'auto'):
                 raise HTTPException(status_code=400, detail='AI 放大仅指定目标档位，不能修改画幅或输出格式。')
+        elif payload.image_parameters.svg_layering:
+            if (payload.background or payload.output_format or payload.resolution != '2k'
+                    or payload.size != '2048x2048' or payload.aspect_ratio != '1:1' or payload.quality != 'auto'):
+                raise HTTPException(status_code=400, detail='分层 SVG 仅支持原生 2K，画幅跟随原图。')
         elif single:
             if (payload.background, payload.output_format, payload.resolution) != ('transparent', 'png', '1k'):
                 raise HTTPException(status_code=400, detail='单物体抠图需要 1K 透明 PNG')
@@ -598,6 +602,8 @@ def _history_output_entries(generated_items: Any, kind: str = '') -> List[Dict[s
             if item.get(key) is not None:
                 entry[key] = item[key]
         if entry['kind'] == 'image':
+            if item.get('svg_attachment'):
+                entry['svg_attachment'] = dict(item['svg_attachment'])
             if item.get('client_task_id'):
                 for key in ('client_task_id', 'upstream_task_id'):
                     if item.get(key):
@@ -911,6 +917,9 @@ def project_image_executed_prompt(payload):
     if payload.image_parameters:
         if payload.image_parameters.upscale:
             return ''
+        if payload.image_parameters.svg_layering:
+            return ('Recreate the reference image as a self-contained layered SVG. Preserve the layout, colors '
+                    'and wording. Use named groups, editable text and vector paths. Include a flat PNG preview.')
         if payload.image_parameters.matting:
             return image_actions.matting_prompt(payload.image_parameters.matting)
         split = payload.image_parameters.layer_split
@@ -2855,7 +2864,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
             else:
                 await asyncio.gather(*(retrieve_original(ordinal, item) for ordinal, item in items.items()
                                        if ordinal not in recovered and item.get('url')))
-            expected = set(items)
+            # 一个 SVG 结果横跨两个下载槽，成功后只有预览图占据输出序号。
+            expected = {0} if items and parameters and parameters.get('svg_layering') is not None else set(items)
             if not (expected and expected <= recovered.keys()) and slot.get('task_id') and (manual or time.time() < slot['deadline']):
                 try:
                     async with asyncio.timeout(min(10, _app_main.AI_REQUEST_TIMEOUT)):
@@ -4106,7 +4116,9 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         action = payload.image_parameters
         matting = action and action.matting
         upscale = action and action.upscale
-        tool = 'canvas.edit_matting' if matting else 'canvas.edit_upscale' if upscale else None
+        svg = action and action.svg_layering
+        tool = ('canvas.edit_matting' if matting else 'canvas.edit_upscale' if upscale
+                else 'canvas.edit_svg' if svg else None)
         if action and (prepared or (hooks and hooks.context.tool != tool)):
             raise HTTPException(status_code=400, detail='此图片操作不支持该提交方式')
         request_snapshot = prepared[0] if prepared else project_image_request(payload)
@@ -4139,10 +4151,14 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
     _require_background_route(payload, route, hooks)
     if action:
         provider = hooks.approved_provider if hooks else get_api_provider(route.provider_id)
-        if matting or upscale:
+        if matting or upscale or svg:
             try:
-                model = (image_actions.upscale_model(provider, upscale.target) if upscale
-                         else image_actions.matting_model(provider, len(matting.objects)))
+                if svg:
+                    model = image_actions.svg_model(provider)
+                elif upscale:
+                    model = image_actions.upscale_model(provider, upscale.target)
+                else:
+                    model = image_actions.matting_model(provider, len(matting.objects))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if model != route.model:

@@ -1374,7 +1374,12 @@ class UpscaleOptions(BaseModel, extra='forbid'):
     target: Literal['2k', '4k', '8k']
 
 
+class SvgLayeringOptions(BaseModel, extra='forbid'):
+    pass
+
+
 class ProjectImageParameters(BaseModel, extra='forbid'):
+    svg_layering: Optional[SvgLayeringOptions] = Field(default=None, exclude_if=lambda value: value is None)
     upscale: Optional[UpscaleOptions] = Field(default=None, exclude_if=lambda value: value is None)
     layer_split: Optional[LayerSplitOptions] = Field(default=None, exclude_if=lambda value: value is None)
     matting: Optional[MattingOptions] = Field(default=None, exclude_if=lambda value: value is None)

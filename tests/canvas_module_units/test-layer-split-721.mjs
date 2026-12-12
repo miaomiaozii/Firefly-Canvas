@@ -3,6 +3,7 @@ import test from 'node:test';
 import {readFileSync} from 'node:fs';
 import {evaluate, loadModules} from './harness.mjs';
 import {editor} from './smart-human-handlers-harness-392.mjs';
+import {Element} from './history-dom-493.mjs';
 
 const model = 'gemini-nano-banana-3';
 const source = {asset_id:'art', url:'/api/project-library/unit-392/media/art', kind:'image', width:320, height:240};
@@ -27,7 +28,7 @@ function setup(action='layer-split'){
     ctx.providers = [provider];
     ctx.smartImageToolbarPsConnected = null;
     evaluate(ctx, "apiProviders=providers; canvasState.selectedId='src'; canvasState.lastComposerNodeId='src:node'; settings={...settings,...canvas.nodes[0].runSettings}");
-    const dialogId = {matting:'smartMattingDialog','ai-upscale':'smartUpscaleDialog'}[action] || 'smartLayerSplitDialog';
+    const dialogId = {matting:'smartMattingDialog','ai-upscale':'smartUpscaleDialog','svg-layering':'smartSvgDialog'}[action] || 'smartLayerSplitDialog';
     const dialog = harness.element(dialogId, 'dialog');
     const controls = {};
     const names = Array.from({length:6}, () => harness.makeElement('input'));
@@ -162,7 +163,8 @@ test('#721 and #681 confirm a tier and count, never an amount', () => {
     assert.equal(zh['smart.layerSplitCost'], '按一次 2K 出图计费，以服务商实际扣费为准');
     assert.ok(html.includes(zh['smart.layerSplitCost']));
     assert.match(en['smart.upscaleTwoCharges'], /2K.*8K.*two charges.*provider/i);
-    for(const key of ['smart.upscaleCost','smart.upscaleTwoCharges']){
+    assert.match(en['smart.svgCost'], /one native 2K.*provider/i);
+    for(const key of ['smart.upscaleCost','smart.upscaleTwoCharges','smart.svgCost']){
         assert.match(zh[key], /以服务商实际扣费为准/);
         for(const copy of [zh[key],en[key]]) assert.doesNotMatch(copy, /积分|credits?|\$|\d+\.\d+/i);
     }
@@ -418,6 +420,107 @@ test('#681 only a live, owned and large enough first result permits the second c
         assert.deepEqual(e.ctx.canvasForStorage().connections.map(({from,to})=>[from,to]).join(),
             ['src',first.result_node_id,first.result_node_id,last.result_node_id].join());
     }
+});
+
+const svg = {asset_id:'a'.repeat(64), name:'layers.svg'};
+
+test('#681 SVG uses the actual paid dialog, rechecks the explicit model and connects exactly one new preview', async () => {
+    const e = setup('svg-layering');
+    const key = '[data-image-toolbar-action="svg-layering"]';
+    const toolbar = new Element();
+    const button = multi => { toolbar.innerHTML = e.menu(multi); return toolbar.querySelector(key); };
+    for(const invalid of [undefined, 'true']){
+        e.capability.svg_layering = invalid;
+        assert.equal(button(false), null);
+        e.open();
+        assert.equal(e.dialog.open, false);
+    }
+    e.capability.svg_layering = true;
+    assert.equal(button(true), null);
+    assert.match(button(false).getAttribute('aria-label'), /分层 SVG.*AI 收费/);
+    const html = readFileSync(new URL('../../static/smart-canvas.html', import.meta.url), 'utf8');
+    const tree = new Element();
+    tree.innerHTML = html.match(/<dialog id="smartSvgDialog"[^]*?<\/dialog>/)[0];
+    e.dialog.querySelector = selector => tree.querySelector(selector);
+    const calls = lostReply(e);
+    e.open();
+    assert.equal(e.dialog.open, true);
+    assert.equal(e.part('group').textContent, '海报');
+    assert.match(e.part('route').textContent, /示例线路.*gemini-nano-banana-3/);
+    assert.equal(e.part('cost').textContent, '原生 2K 一次计费，以服务商实际扣费为准');
+    assert.match(e.part('submit').textContent, /付费/);
+    e.part('cancel').onclick();
+    e.open();
+    evaluate(e.ctx, "settings.model='fixture-alpha'");
+    await e.part('submit').onclick();
+    assert.equal(button(false), null);
+    assert.equal(calls.length, 0);
+    evaluate(e.ctx, "settings.model='gemini-nano-banana-3'");
+    e.open();
+    const {target,key:idempotency_key,payload} = await confirmOnce(e,calls,'分层 SVG · 海报');
+    assert.deepEqual(target.inputNodeIds, ['src']);
+    assert.deepEqual(payload, {prompt:'分层 SVG', routing_mode:'manual', provider_id:'fixture', model, reference_asset_ids:['art'],
+        result_node_id:target.id, idempotency_key, n:1, aspect_ratio:'1:1', resolution:'2k', size:'2048x2048', image_parameters:{svg_layering:{}}});
+});
+
+test('#681 archived PNG and history retain the download-only attachment after recovery and reload, not pixel edits', async () => {
+    const {ctx,node,stored} = setup();
+    const taskId = 'project_img_svg';
+    const image = {asset_id:'preview',kind:'image',name:'preview.png',svg_attachment:svg};
+    Object.assign(node(), {images:[], failedGenerationTasks:[{taskId,error:'timeout'}]});
+    const result = {history_recorded:true,result_node_id:'src',final_node:{...node(),images:[image]},
+        history_record:{id:'h-svg',status:'succeeded',task_id:taskId,result_node_id:'src',outputs:[image]}};
+    const requests = [];
+    ctx.fetch = async (url, options) => {
+        requests.push([url, options?.method || 'GET']);
+        return {ok:true,json:async()=>({status:'succeeded',result})};
+    };
+    await ctx.retryFailedGeneration('src',taskId);
+    assert.deepEqual(requests,[['/api/project-library/unit-392/image-generation-tasks/project_img_svg?recover=0','GET']]);
+    assert.deepEqual(stored()[0].images[0].svg_attachment,svg);
+    const saved = ctx.hydrateProjectMediaReferences(ctx.canvasForStorage());
+    const preview = ctx.smartHistoryImageOutputs(saved.history[0])[0];
+    assert.deepEqual({...preview.svg_attachment},svg);
+    assert.equal(preview.url, '/api/project-library/unit-392/media/preview');
+    assert.doesNotMatch(ctx.nodeBodyHtml(node(), {}), new RegExp(svg.asset_id));
+    const file = {asset_id:'edited',name:'crop.png',url:'/api/project-library/unit-392/media/edited'};
+    assert.equal(ctx.imageToolReplacement(ctx.imageToolScope(),node().images[0],file).svg_attachment,undefined);
+    assert.ok(ctx.replaceEditedImage(ctx.imageEditTarget(node(),0),file));
+    assert.equal(stored()[0].images[0].svg_attachment,undefined);
+});
+
+test('#681 Download SVG is independent of generation capability and only saves a verified project blob', async () => {
+    const {ctx,menu,node,harness} = setup('download-svg');
+    loadModules(ctx,['canvas-download.js']);
+    const button = /data-image-toolbar-action="download-svg"/;
+    const calls = [], downloads = [];
+    const download = () => ctx.runSmartNodeToolbarAction('src','download-svg');
+    ctx.URL = {createObjectURL(blob){ downloads.push(blob); return 'blob:unit'; }};
+    const create = ctx.document.createElement;
+    ctx.document.createElement = tag => Object.assign(create(tag),{click(){ downloads.push([this.href,this.download]); }});
+    let type = 'application/octet-stream';
+    ctx.fetch = async (url, options) => {
+        calls.push([url,options?.method || 'GET',options?.redirect]);
+        return new Response('bytes',{headers:{'Content-Type':type,'Content-Disposition':'attachment'}});
+    };
+    for(const bad of [null,{...svg,asset_id:'../bad'},{...svg,asset_id:svg.asset_id.toUpperCase()},{...svg,name:'bad.html'}]){
+        node().images[0].svg_attachment = bad;
+        assert.doesNotMatch(menu(false),button);
+        await download();
+    }
+    assert.equal(calls.length,0);
+    node().images[0].svg_attachment = svg;
+    assert.doesNotMatch(menu(true),button);
+    assert.match(menu(false),button);
+    await download();
+    assert.deepEqual(calls,[['/api/project-library/unit-392/media/'+svg.asset_id,'GET','error']]);
+    assert.ok(downloads[0] instanceof Blob);
+    assert.equal(await downloads[0].text(),'bytes');
+    assert.deepEqual(downloads[1],['blob:unit','layers.svg']);
+    type = 'text/html';
+    await download();
+    assert.equal(downloads.length,2);
+    assert.match(harness.toasts.at(-1),/下载失败/);
 });
 
 test('terminal receipt loads the complete group from the authoritative canvas without replacing local edits', async () => {

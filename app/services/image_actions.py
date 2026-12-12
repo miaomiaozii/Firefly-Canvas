@@ -19,6 +19,13 @@ def _action_models(provider):
             yield model, capabilities.get(model, {})
 
 
+def svg_model(provider):
+    for model, capability in _action_models(provider):
+        if capability.get('svg_layering') is True:
+            return model
+    raise ValueError('所选服务商未启用原生 2K 分层 SVG。')
+
+
 def upscale_model(provider, target):
     for model, capability in _action_models(provider):
         if target in capability.get('upscale', ()):
@@ -73,7 +80,8 @@ def matting_model(provider, count):
 
 
 def grouped_image_action(parameters):
-    return bool(parameters and (parameters.get('layer_split') or
+    # 空对象也代表已选中 SVG；预览和附件只能一起入库。
+    return bool(parameters and (parameters.get('svg_layering') is not None or parameters.get('layer_split') or
                 len((parameters.get('matting') or {}).get('objects', ())) > 1))
 
 

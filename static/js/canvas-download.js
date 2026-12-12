@@ -269,6 +269,19 @@ function canvasDownloadRecordsHtml({ limit = 8 } = {}){
     }).join('');
 }
 
+async function downloadCanvasSvg(attachment){
+    try{
+        // #681：只接收本项目的二进制附件，绝不把 SVG 当作可显示的预览或跳转地址。
+        const response = await fetch(projectMediaUrl(attachment.asset_id), {redirect:'error'});
+        if(!response.ok || response.headers.get('Content-Type') !== 'application/octet-stream'
+            || response.headers.get('Content-Disposition')?.split(';')[0] !== 'attachment') throw new Error();
+        const {blob} = await canvasReceiveBlob(response);
+        canvasSaveBlobAsFile(blob, 'layers.svg');
+    }catch{
+        toast(tr('smart.previewDownloadFailed'));
+    }
+}
+
 async function downloadCanvasLayerPsd(projectId, groupId, filename, layers){
     const requested = layers.map(layer => layer.name);
     const report = {total:layers.length, packed:0};

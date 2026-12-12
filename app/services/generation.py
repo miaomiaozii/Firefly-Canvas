@@ -1946,7 +1946,7 @@ def _require_action_source(references, action):
 
 
 def _require_image_action(action, parameters, references, provider, model, *, runware=False):
-    label = {'matting': '抠出物体', 'layer_split': '图层拆分', 'upscale': 'AI 放大'}[action]
+    label = {'matting': '抠出物体', 'layer_split': '图层拆分', 'upscale': 'AI 放大', 'svg_layering': '分层 SVG'}[action]
     # 传输层拿到的是合并了尺寸和输出格式的字典，动作约束仍以项目入口的定义为准。
     try:
         options = ProjectImageParameters.model_validate(
@@ -2028,11 +2028,13 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
         image_config = gemini_image_config(size, image_parameters, model=model_name)
         generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
         if action:
-            # #721 的首层是背景，#681 的首层也是物体；两者都不强制统一输出格式。
+            # #721 / #681：拆层、透明抠图和 SVG+PNG 配对都不能套用普通生图的统一输出格式。
             image_config['imageSize'] = '2K'
             if action == 'matting':
                 image_config['background'] = 'TRANSPARENT'
-            generation_config['thinkingConfig'] = {'thinkingLevel': 'HIGH'}
+            elif action == 'svg_layering':
+                image_config['task'] = 'SVG_LAYERING'
+            generation_config['thinkingConfig'] = {'thinkingLevel': 'MEDIUM' if action == 'svg_layering' else 'HIGH'}
         elif model_name.casefold() == GEMINI_NATIVE_NB3_MODEL:
             requested_format = _native_nb3_requested_format(image_parameters)
             gemini_mime, vertex_mime = _NATIVE_NB3_OUTPUT_FORMATS[requested_format]

@@ -231,10 +231,11 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #718: layer exports must share original media lookup, download verification and receipts.
         # #721: reuse project scope, placeholder geometry and the approved one-POST path.
         # #681: each upscale step checks the original asset and links its own result.
-        self.assertEqual(rev["reverse_names"], 300)
-        self.assertEqual(rev["reverse_core_refs"], 1118)
-        self.assertEqual(rev["core_dominant_names"], 198)
-        self.assertEqual(rev["core_dominant_core_refs"], 910)
+        # #681: only the download owner may turn a companion file into a download.
+        self.assertEqual(rev["reverse_names"], 301)
+        self.assertEqual(rev["reverse_core_refs"], 1119)
+        self.assertEqual(rev["core_dominant_names"], 197)
+        self.assertEqual(rev["core_dominant_core_refs"], 905)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):
@@ -244,8 +245,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
         self.assertEqual((approved["core_refs"], approved["owner_refs"]), (1, 1))
         current = rows[("canvas-image-editor.js", "imageToolScopeIsCurrent")]
         self.assertEqual((current["core_refs"], current["owner_refs"]), (1, 2))
-        psd = rows[("canvas-download.js", "downloadCanvasLayerPsd")]
-        self.assertEqual((psd["core_refs"], psd["owner_refs"]), (1, 0))
+        for name in ("downloadCanvasLayerPsd", "downloadCanvasSvg"):
+            download = rows[("canvas-download.js", name)]
+            self.assertEqual((download["core_refs"], download["owner_refs"]), (1, 0))
         warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]
         self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (5, 1, "hub"))
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)

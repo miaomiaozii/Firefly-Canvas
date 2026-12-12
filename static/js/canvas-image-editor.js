@@ -2694,7 +2694,7 @@ function imageToolReplacement(scope, old, file, edit){
     if(old.asset_id === file.asset_id && edit) return {...old, edit};
     const next = mediaItemForStorage({...old, asset_id:file.asset_id});
     // Locators and provider asset registrations belong to the old bytes, not the occurrence.
-    for(const key of ['marked','edit','size','type','mime','mime_type','filename','asset_uris','originalLocalUrl','localUrl','sourceUrl','local_url','source_url']) delete next[key];
+    for(const key of ['marked','edit','svg_attachment','size','type','mime','mime_type','filename','asset_uris','originalLocalUrl','localUrl','sourceUrl','local_url','source_url']) delete next[key];
     const url = imageToolMediaUrl(scope, file.asset_id);
     Object.assign(next, {url, preview_url:`${url}/preview`, name:file.name, kind:'image', natural_w:0, natural_h:0});
     if(file.mime_type) next.mime_type = file.mime_type;
@@ -2920,6 +2920,7 @@ function replaceEditedImage(target, file, extra={}){
     const next = {...(node.images[index] || {}), url:file.url, name:file.name, kind:file.kind || imageEditorMediaKind(file), natural_w:0, natural_h:0, asset_id:assetId, ...extra};
     delete next.marked;
     delete next.edit;
+    delete next.svg_attachment;
     const action = beginMediaHumanEdit([node], ['images', 'curated', 'w', 'h']);
     pushUndo();
     node.images[index] = next;

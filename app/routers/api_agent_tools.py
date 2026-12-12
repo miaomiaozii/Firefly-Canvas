@@ -38,7 +38,7 @@ from app.services.agent_legacy_image_refs import LegacyImage, archive_legacy_ima
 from firefly_withdrawn_refs import AUTO_ARCHIVED_REFS
 from app.services.agent_errors import agent_error
 from app.services.agent_tools_manifest import (
-    LAYOUT_MEMBERSHIP_TOOLS, LAYOUT_TOOLS, NODE_CREATE_EXTRAS,
+    IMAGE_ACTION_TOOLS, LAYOUT_MEMBERSHIP_TOOLS, LAYOUT_TOOLS, NODE_CREATE_EXTRAS,
     UPDATABLE_NODE_FIELDS as _UPDATABLE_NODE_FIELDS,
 )
 from app.core import ONLINE_IMAGE_REFERENCE_MAX, PROJECT_IMAGE_GENERATION_FUTURES, ProjectImageGenerationRequest
@@ -2686,7 +2686,7 @@ def recovered_generation_writer(project_id, durable):
         root = next((record for record in family if record['op_id'] == op_id and not record['undone']), None)
         if root is None or root['tool'] not in {
                 'generate.trigger', 'generate.retry', 'canvas.batch_edit', 'generate.request_batch',
-                'canvas.edit_matting', 'canvas.edit_upscale'}:
+                *IMAGE_ACTION_TOOLS}:
             return None
         if not any(change['id'] == result_id and change['path'] == ['pendingTasks']
                    and any(item.get('taskId') == task_id
@@ -4211,19 +4211,21 @@ class _ImageActionPlan:
 
 
 def prepare_image_action(project_id, tool, args):
-    from app.core import MattingOptions, UpscaleOptions
+    from app.core import MattingOptions, SvgLayeringOptions, UpscaleOptions
     from app.services import image_actions
 
-    upscale = tool == 'canvas.edit_upscale'
-    fields = ('target',) if upscale else ('objects', 'placement')
+    schema, fields, hint = {
+        'canvas.edit_matting': (MattingOptions, ('objects', 'placement'),
+                                '请填写 1 至 6 个物体名（每个最多 120 字），位置选择 original 或 center。'),
+        'canvas.edit_upscale': (UpscaleOptions, ('target',), 'AI 放大请选择 2k、4k 或 8k。'),
+        'canvas.edit_svg': (SvgLayeringOptions, (), '分层 SVG 只接受原图节点和服务商。'),
+    }[tool]
     agent_refs.require_object(args, tool, required=('node_id', 'provider_id', *fields))
     node_id = agent_refs.identifier(args['node_id'], 'node_id')
     provider_id = agent_refs.identifier(args['provider_id'], 'provider_id')
     try:
-        schema = UpscaleOptions if upscale else MattingOptions
         options = schema(**{key: args[key] for key in fields})
     except ValueError as exc:
-        hint = 'AI 放大请选择 2k、4k 或 8k。' if upscale else '请填写 1 至 6 个物体名（每个最多 120 字），位置选择 original 或 center。'
         raise agent_refs.invalid(hint) from exc
     store = _app_main.FIREFLY_PROJECT_STORE
     _validate_project(project_id)
@@ -4242,7 +4244,14 @@ def prepare_image_action(project_id, tool, args):
     steps = ()
     extra = {}
     try:
-        if upscale:
+        if isinstance(options, SvgLayeringOptions):
+            model = image_actions.svg_model(provider)
+            title = prompt = '分层 SVG'
+            resolution = '2k'
+            parameters = {'svg_layering': options}
+            fee = f'模型 {model}，原生 2K 一次计费'
+            detail = '保留原图，新节点显示 PNG 预览，SVG 附件仅供下载。'
+        elif isinstance(options, UpscaleOptions):
             steps = image_actions.upscale_steps(store.media_record(project_id, asset)['path'], options.target)
             resolution = steps[0]
             models = [image_actions.upscale_model(provider, step) for step in steps]
@@ -4419,7 +4428,7 @@ async def _run_image_step(project_id, context, plan):
     node_id, payload = plan.source['id'], plan.payload
     result_id, task_id = payload.result_node_id, payload.idempotency_key
     edge = None
-    if plan.tool == 'canvas.edit_upscale':
+    if plan.tool in ('canvas.edit_upscale', 'canvas.edit_svg'):
         edge = {'id': f'edge-{uuid.uuid4().hex[:12]}', 'from': node_id, 'to': result_id, 'kind': 'input'}
     build_result = _generation_result_builder(node_id, result_id, context.agent_node_id, payload.prompt, edge=edge)
     hooks = _AgentImageAction(project_id, task_id, node_id, result_id, context, build_result,
@@ -4442,6 +4451,7 @@ async def _run_image_step(project_id, context, plan):
             'touched_node_ids': _operation_touched(hooks.store, project_id, hooks.guarded)}, hooks
 
 
+@router.post('/edit_svg', dependencies=_AGENT_WRITE)
 @router.post('/edit_upscale', dependencies=_AGENT_WRITE)
 @router.post('/edit_matting', dependencies=_AGENT_WRITE)
 @resumable

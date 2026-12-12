@@ -255,7 +255,9 @@ def redact_failure_detail(value, *, sensitive=()):
     raw = str(value)
     for secret in sorted({s for s in sensitive if isinstance(s, str) and s}, key=len, reverse=True):
         raw = raw.replace(secret, '[redacted]')
-    return _SECRET.sub(_redact_match, raw[:16000])[:500]
+    # 上游错误可能回显整个图层文件；保留前面的错误原因，不把 SVG 正文写进失败历史。
+    raw = re.sub(r'<(?:[\w.-]+:)?svg\b.*', '[redacted]', raw[:16000], flags=re.I | re.S)
+    return _SECRET.sub(_redact_match, raw)[:500]
 
 
 def video_submit_failure(status, reason, *, sensitive=()):

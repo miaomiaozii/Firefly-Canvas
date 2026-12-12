@@ -51,6 +51,23 @@ def read_layer(path):
 
 def archive_layers(store_call, project_id, request, images, slots, task_id, recovered_via):
     params = request['image_parameters']
+    if params.get('svg_layering') is not None:
+        from app.core import generated_image_has_alpha
+        from app.services.svg_layers import svg_pair
+        from io import BytesIO
+        png, svg, width, height = svg_pair(images)
+        origin = {'type': 'online_generation', 'lifecycle': 'transient'}
+        file = store_call('import_media', project_id, svg, 'layers.svg', 'application/octet-stream', origin)
+        preview = store_call('import_media', project_id, png, 'preview.png', 'image/png', origin)
+        output = {'asset_id': preview['asset_id'], 'kind': 'image', 'name': 'preview.png',
+                  'natural_w': width, 'natural_h': height, 'output_id': slots[0]['output_id'], 'output_order': 0,
+                  'svg_attachment': {'asset_id': file['asset_id'], 'name': 'layers.svg'}}
+        if generated_image_has_alpha(BytesIO(png)):
+            output['has_alpha'] = True
+        if recovered_via:
+            output['recovered_via'] = recovered_via
+        record_archived_task_ids(output, slots[0].get('soon_task_ids'), task_id, 0)
+        return [output]
     objects = (params.get('matting') or {}).get('objects')
     options = params.get('layer_split') or {}
     source = b''
@@ -86,6 +103,9 @@ def archive_layers(store_call, project_id, request, images, slots, task_id, reco
 async def archive_direct_layers(store_call, project_id, request, candidates, slots, task_id, recovered_via):
     """Inline completion or an explicit GET on a terminal receipt without a live queue owner."""
     from app.services.generation import _download_generation_asset
+    if request['image_parameters'].get('svg_layering') is not None and candidates[0].get('type') == 'b64':
+        if {part.get('mime_type') for part in candidates} != {'image/svg+xml', 'image/png'}:
+            raise ProjectStoreError('分层 SVG 需要 PNG 预览和 SVG 附件')
     images = []
     for candidate in candidates:
         value = candidate['value']
@@ -102,6 +122,8 @@ async def archive_direct_layers(store_call, project_id, request, candidates, slo
                 content = await run_blocking_to_completion(read_layer, path)
         else:
             raise ProjectStoreError('不支持的图层图片来源')
+        if len(content) > MAX_IMAGE_BYTES:
+            raise ProjectStoreError('图层图片过大')
         images.append(content)
         if sum(map(len, images)) > MAX_BATCH_BYTES:
             raise ProjectStoreError('图层图片总量过大')

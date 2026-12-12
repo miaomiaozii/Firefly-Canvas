@@ -1773,14 +1773,21 @@ async function retryFailedGenerationInner(node, expectedTaskId){
                     return;
                 }
                 if((task.status === 'succeeded' || task.status === 'failed') && outputs.length){
-                    const base = `/api/project-library/${encodeURIComponent(projectId)}/media/`;
-                    const images = outputs.map(item => ({url: base + encodeURIComponent(item.asset_id || ''), kind: item.kind || 'image'}));
                     clearSmartFailedGenerationTasks(node);
                     if(task.status === 'succeeded') projectImageFailureScope().byNode.get(node.id)?.delete(failedTask.taskId);
-                    finalizeSmartPendingTask(node, failedTask.taskId, images, 'image', images.length);
+                    // The legacy URL-only fallback loses the companion attachment and history identity.
+                    const svg = outputs[0]?.svg_attachment && task.result.history_recorded
+                        && task.result.result_node_id === node.id && task.result.final_node;
+                    if(svg){
+                        absorbProjectGenerationResult(task.result, failedTask.taskId);
+                    }else{
+                        const base = `/api/project-library/${encodeURIComponent(projectId)}/media/`;
+                        const images = outputs.map(item => ({url: base + encodeURIComponent(item.asset_id || ''), kind: item.kind || 'image'}));
+                        finalizeSmartPendingTask(node, failedTask.taskId, images, 'image', images.length);
+                    }
                     canvasCore.render();
-                    canvasCore.scheduleSave();
-                    toast(canvasCore.trf('smart.recoveredResults', {n: images.length}));
+                    if(!svg) canvasCore.scheduleSave();
+                    toast(canvasCore.trf('smart.recoveredResults', {n:outputs.length}));
                     return;
                 }
                 const payload = task.request_payload;
