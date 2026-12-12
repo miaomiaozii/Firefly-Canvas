@@ -78,6 +78,7 @@ def _install_manifest_browser_fence(root: Path, case: str) -> None:
     temp = Path(tempfile.gettempdir()).resolve()
     assert temp == root / "temp"
     expect_edge = case == "edge-compatibility"
+    listen = native_browser.bind_browser_loopback_socket
     launch = native_browser.browser_popen
     start = native_browser.NativeBrowser.launch
     close = native_browser.NativeBrowser.close
@@ -95,12 +96,9 @@ def _install_manifest_browser_fence(root: Path, case: str) -> None:
                 raise PermissionError("browser journeys may not use port 3000")
 
     def private_listen():
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener = listen(exclusive=True)
         try:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            listener.bind(("127.0.0.1", 0))
             record("asgi", listener.getsockname()[1])
-            listener.listen(2048)
             return listener
         except BaseException:
             listener.close()

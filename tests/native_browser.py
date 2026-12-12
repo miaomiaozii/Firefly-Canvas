@@ -63,12 +63,19 @@ def browser_process_environment() -> dict[str, str]:
     return environment
 
 
-def bind_browser_loopback_socket() -> socket.socket:
+def bind_browser_loopback_socket(*, exclusive: bool = False, listen: bool = True) -> socket.socket:
+    # 浏览器要连的端口都从这里取：Chrome 受限端口最高到 10080，49152 以上一个都没有。
+    # 不能用 bind 0，本机动态端口从 1024 起，会分到 6669 这类受限端口，Chrome 报 ERR_UNSAFE_PORT（#767）。
+    # exclusive：Windows 上不让带 SO_REUSEADDR 的别的 socket 共用这个端口。
+    # listen=False：只占住端口不接受连接，比如连不上的代理。
     for port in BROWSER_PORT_RANGE:
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
+            if exclusive:
+                server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             server_socket.bind(("127.0.0.1", port))
-            server_socket.listen(2048)
+            if listen:
+                server_socket.listen(2048)
             return server_socket
         except OSError:
             server_socket.close()

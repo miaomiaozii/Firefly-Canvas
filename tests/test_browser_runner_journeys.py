@@ -257,6 +257,25 @@ def _busy_ports(ports):
     return sorted(pending)
 
 
+def _dead_proxy_socket(case):
+    # The caller holds this non-listening socket exclusively until the runner
+    # and any native descendants have been checked and reaped.
+    if case in MANIFEST_CASES:
+        # Chrome refuses a restricted proxy port with an error of its own, and the
+        # case would no longer test an unreachable proxy (#767).
+        from tests.native_browser import bind_browser_loopback_socket
+
+        return bind_browser_loopback_socket(exclusive=True, listen=False)
+    dead_socket = socket.socket()
+    try:
+        dead_socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        _exclusive_port(dead_socket.bind, _case_ports(case))
+    except BaseException:
+        dead_socket.close()
+        raise
+    return dead_socket
+
+
 def _private_child_environment(root, dead_proxy, inherited_guard):
     if inherited_guard is None:
         env = quality_gate.isolated_environment(root, ROOT, dead_proxy)
@@ -287,17 +306,10 @@ def test_browser_runner_journey(case, tmp_path):
     cleanup = {}
     stdout_path, stderr_path = tmp_path / "stdout.log", tmp_path / "stderr.log"
     try:
-        with socket.socket() as dead_socket:
+        with _dead_proxy_socket(case) if inherited_guard is None else socket.socket() as dead_socket:
             dead_proxy = ""
             if inherited_guard is None:
-                # Hold a non-listening socket exclusively until the runner and
-                # any native descendants have been checked and reaped.
-                dead_socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                if case in MANIFEST_CASES:
-                    dead_socket.bind(("127.0.0.1", 0))
-                    proxy_port = dead_socket.getsockname()[1]
-                else:
-                    proxy_port = _exclusive_port(dead_socket.bind, _case_ports(case))
+                proxy_port = dead_socket.getsockname()[1]
                 dead_proxy = f"http://127.0.0.1:{proxy_port}"
             env = _private_child_environment(tmp_path, dead_proxy, inherited_guard)
             with ProcessJob() as job, stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
