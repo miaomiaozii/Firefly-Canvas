@@ -158,6 +158,7 @@ test('editor starts with keep-current choices and saves only changes using the c
         assert.doesNotMatch(options, /\bselected\b/);
     }
     assert.match(editor.dialog.innerHTML, populated);
+    assert.match(editor.dialog.innerHTML, /任务正文（参考图前缀由预检生成）<textarea name="prompt"[^>]*>user text<\/textarea>[^]*?<button class="agent-tui-confirm-btn" type="submit">保存并重新预检<\/button><\/form>/);
     assert.doesNotMatch(editor.dialog.innerHTML, /name="(?:size|customSize|anglePreset|width|height)"/);
     editor.submit();
     assert.equal(h.calls.length, 0, 'saving with untouched spec choices must not send an edit');

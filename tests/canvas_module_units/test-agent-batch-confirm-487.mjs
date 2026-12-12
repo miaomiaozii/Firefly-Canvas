@@ -213,7 +213,7 @@ test('authenticated replay watches approved REST and MCP batches; quota copy fol
     assert.match(html, /data-agent-batch-notice="rest-quota"[^]*quota-rest：遇到服务商额度限制/);
     assert.match(html, /模型暂不可用；自动重试后已生成[^]*data-agent-batch-status="mcp-batch"[^]*整个批次已暂停/);
     assert.equal(html.match(/整个批次已暂停/g)?.length, 1);
-    assert.match(html, /data-agent-recovery-action="resume"/);
+    assert.match(html, /data-agent-recovery-action="resume">恢复批次<\/button>/);
     assert.doesNotMatch(html, /data-agent-recovery-action="(?:skip|retry)"|已继续后续/);
 });
 
@@ -314,6 +314,74 @@ test('live batch retry resolution does not abort the scoped HTTP receipt', async
     await sent;
     assert.equal(h.state.confirm.confirm_id, 'confirm-independent');
     assert.equal(h.calls.length, 1);
+});
+
+const preparedGate = (batch, items) => ({ type: 'confirm', confirm_id: `batch-confirm-${batch}`, tool: 'generate.request_batch',
+    params: { batch_id: batch, approval_stage: 'pay_batch', preflight: { preview_revision: 1, snapshot_sha256: HASH, items } } });
+const preparedRow = (patch = {}) => ({ item_id: 'row', node_id: 'asset', user_prompt: 'task', final_prompt: 'final',
+    provider: 'route', model: 'primary', count: 1, ...patch });
+
+test('prepared batch rows show only same-origin reference thumbnails', () => {
+    const h = setup();
+    h.event(preparedGate('refs', [preparedRow({ refs: [
+        { n: 1, role: 'product', thumb: '/assets/ref-487.png?v=2' },
+        { n: 2, role: 'style', thumb: '//elsewhere.test/x.png' },
+        { n: 3, role: 'pose', thumb: '/api/agent/secret' },
+    ] })]));
+    const html = h.html();
+    assert.match(html, /<span class="agent-batch-ref" title="参考图 1 · product" aria-label="参考图 1 · product"><img src="\/assets\/ref-487\.png\?v=2"/);
+    assert.match(html, /aria-label="参考图 2 · style"><b>2<\/b>/);
+    assert.match(html, /aria-label="参考图 3 · pose"><b>3<\/b>/);
+    assert.doesNotMatch(html, /elsewhere\.test|\/api\/agent\/secret/);
+});
+
+test('a prepared-batch decision without a valid receipt warns once and stays retryable', async () => {
+    const h = setup();
+    h.event(preparedGate('receipt', [preparedRow()]));
+    const warnings = () => h.html().match(/确认未获接受回执/g)?.length ?? 0;
+    const failures = [
+        [{ detail: { code: 'PROJECT_MISMATCH', message: 'X-Agent-Project must match the requested project' } }, 403,
+            /确认未获接受回执：X-Agent-Project must match the requested project/],
+        [undefined, 503, /确认未获接受回执：HTTP 503/],
+        [{ ok: true, confirm_id: 'another-gate', approved: false }, 200, /确认未获接受回执：确认响应无效/],
+    ];
+    for (const [i, [body, status, expected]] of failures.entries()) {
+        const sent = h.ctx.sendAgentConfirm(h.node.id, 'project/487', false);
+        assert.match(h.calls.at(-1).url, /\/agent-nodes\/actor%2F487\/confirm$/);
+        h.calls.at(-1).resolve({ ok: status < 400, status, json: async () => {
+            if (body === undefined) throw new SyntaxError('not json');
+            return body;
+        } });
+        await sent;
+        assert.match(h.html(), expected);
+        assert.equal(warnings(), i + 1);
+        assert.match(h.html(), /data-agent-confirm="actor\/487"/);
+        assert.doesNotMatch(h.html(), /已拒绝/);
+    }
+    const retry = h.ctx.sendAgentConfirm(h.node.id, 'project/487', false);
+    assert.deepEqual(JSON.parse(h.calls.at(-1).options.body),
+        { confirm_id: 'batch-confirm-receipt', approved: false, snapshot_sha256: HASH });
+    reply(h.calls.at(-1), { ok: true, confirm_id: 'batch-confirm-receipt', approved: false });
+    await retry;
+    assert.equal(warnings(), failures.length);
+    assert.doesNotMatch(h.html(), /data-agent-confirm="/);
+});
+
+test('a row recovered on a fallback model names the model it switched to', async () => {
+    const h = setup();
+    h.event(preparedGate('fallback', [preparedRow({ node_id: 'first' }), preparedRow({ item_id: 'same', node_id: 'second' })]));
+    const sent = h.ctx.sendAgentConfirm(h.node.id, 'project/487', true);
+    reply(h.calls[0], { ok: true, confirm_id: 'batch-confirm-fallback', approved: true });
+    await sent;
+    checkScoped(h.calls[1], 'fallback', 'status');
+    const recovered = (item, model) => ({ item_id: item, status: 'succeeded', attempts: 2, model,
+        last_failure: { message: '模型暂不可用' } });
+    reply(h.calls[1], statusOf('fallback', 'done', [recovered('row', 'fallback'), recovered('same', 'primary')]));
+    await settle();
+    const html = h.html();
+    assert.match(html, /first：模型暂不可用；切换至 fallback 后已生成。/);
+    assert.match(html, /second：模型暂不可用；自动重试后已生成。/);
+    assert.doesNotMatch(html, /切换至 primary/);
 });
 
 test('an early generic retry resolution does not leave a late receipt stuck waiting', async () => {
