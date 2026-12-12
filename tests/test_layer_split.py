@@ -101,6 +101,29 @@ def test_invalid_image_batches_fail_as_a_whole(case):
         normalize_layers(images, source)
 
 
+def test_faint_alpha_noise_expands_neither_the_foreground_bounds_nor_the_repair_mask():
+    size = (192, 192)
+    background = _encoded_layer(Image.new("RGB", size, "black"))
+    source = _encoded_layer(Image.new("RGB", size, "white"))
+    subject = Image.new("RGBA", size)
+    subject.paste((70, 80, 90, 255), (80, 80, 112, 112))
+    subject.putpixel((79, 90), (11, 22, 33, 3))
+    subject.putpixel((112, 90), (33, 22, 11, 129))
+    noisy = subject.copy()
+    noisy.putpixel((3, 3), (0, 0, 0, 1))
+    noisy.putpixel((188, 188), (0, 0, 0, 2))
+
+    repaired, layer = normalize_layers([background, _encoded_layer(noisy)], source)
+
+    with Image.open(BytesIO(layer.content)) as result:
+        assert result.getchannel("A").getbbox() == (79, 80, 113, 112)
+        assert result.tobytes() == subject.tobytes()
+    clean, _ = normalize_layers([background, _encoded_layer(subject)], source)
+    assert repaired.content == clean.content
+    with Image.open(BytesIO(repaired.content)) as result:
+        assert result.getpixel((79, 90)) == (0, 0, 0, 255)
+
+
 def test_feather_does_not_put_a_thin_foreground_back_into_the_background():
     source = Image.new("RGB", (100, 100), "white")
     source.putpixel((50, 50), (255, 0, 0))

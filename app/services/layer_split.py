@@ -17,6 +17,8 @@ _MAX_LAYER_PIXELS = 2 * 2048**2
 _MAX_BATCH_PIXELS = 12 * 2048**2
 _MAX_SOURCE_PIXELS = 24_000_000
 _COVERED = (0,) + (255,) * 255
+# #721：实测远离主体的噪点只有 1–2。前景导出和背景修复要共用清理后的轮廓，保留从 3 开始的软边。
+_FOREGROUND_ALPHA = (0, 0, 0, *range(3, 256))
 
 
 @dataclass(frozen=True)
@@ -111,8 +113,10 @@ def normalize_layers(
         image = _decode_split_image(raw)
         if image.size != background.size:
             image = resize_rgba(image, background.size)
+        foreground = image.getchannel("A").point(_FOREGROUND_ALPHA)
+        image.putalpha(foreground)
         if alpha is not None:
-            alpha = ImageChops.lighter(alpha, image.getchannel("A"))
+            alpha = ImageChops.lighter(alpha, foreground)
         layers.append(_layer(index, names, image))
 
     if alpha is not None:
