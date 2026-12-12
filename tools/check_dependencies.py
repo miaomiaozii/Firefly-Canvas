@@ -38,6 +38,8 @@ DEPENDENCIES: list[tuple[str, tuple[str, ...], bool]] = [
     ("httpx[socks]", ("socks",), False),
     ("truststore", ("truststore",), True),
     ("pillow", ("PIL",), True),
+    # #718：PSD 编码器按需加载；旧环境仍能启动并导出 PNG 图层包。
+    ("psd-tools", ("psd_tools",), False),
     ("websockets", ("websockets",), True),
     # #256 OCR：缺了服务能起，但 OCR 功能会红；按必需算，装依赖时就该带上。
     ("rapidocr-onnxruntime", ("rapidocr_onnxruntime",), True),
@@ -106,7 +108,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if missing_required else 0
 
     for dist, modules in missing_optional:
-        print(f"[可选依赖未安装] {dist}（导入名：{'、'.join(modules)}） —— 只有走 SOCKS 代理等场景才需要，不影响启动。")
+        impact = "仅影响 PSD 导出" if dist == "psd-tools" else "只有走 SOCKS 代理等场景才需要"
+        print(f"[可选依赖未安装] {dist}（导入名：{'、'.join(modules)}） —— {impact}，不影响启动。")
     for name in extra_missing:
         print(f"[可选依赖未安装] {name} —— 追加检查项，不影响启动。")
 

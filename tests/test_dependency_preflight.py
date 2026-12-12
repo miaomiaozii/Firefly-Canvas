@@ -115,6 +115,8 @@ class CheckDependenciesBehaviorTests(unittest.TestCase):
         self.assertIn("[缺少依赖]", text)
         self.assertIn("pillow", text)
         self.assertIn("PIL", text)
+        self.assertIn("[可选依赖未安装] psd-tools", text)
+        self.assertIn("仅影响 PSD 导出", text)
         self.assertIn("安装依赖.bat", text)
 
     @pytest.mark.allow_child('python', reason='Run the local dependency checker with -S to verify the missing-package ASCII output')

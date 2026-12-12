@@ -15,12 +15,14 @@ import base64
 import shutil
 import uuid
 import hashlib
+from contextlib import ExitStack
 from dataclasses import replace
 from firefly_json_io import write_json_atomic
 import mimetypes
 from typing import Any, Optional
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from PIL import ImageOps
 from pydantic import BaseModel, Field, ValidationError
 from python_multipart.exceptions import MultipartParseError
 from starlette.concurrency import run_in_threadpool
@@ -6286,6 +6288,122 @@ async def encode_project_image_colors(project_id: str, request: Request):
         return {'file': files[0]}
     finally:
         await form.close()
+
+
+_LAYER_EXPORT_LOCK = Lock()
+_LAYER_EXPORT_BUSY = '正在导出图层，请稍后重试'
+
+
+class ProjectExportLayer(BaseModel, extra='forbid'):
+    asset_id: str = Field(pattern=r'^[A-Za-z0-9._-]{1,200}$')
+    name: str = Field(max_length=255)
+
+
+class ProjectLayerExportRequest(BaseModel, extra='forbid'):
+    group_node_id: str = Field(min_length=1, max_length=200)
+    layers: list[ProjectExportLayer] = Field(min_length=1)
+    filename: str = Field(default='layers.psd', max_length=255)
+
+
+def _layer_export_sources(project_id: str, layers: list[ProjectExportLayer], stack: ExitStack):
+    # 固定同一个项目库，直接调用 store；project_store_call 会重入不可重入的切库锁。
+    with project_lifecycle_lock(project_id), PROJECT_LIBRARY_SWITCH_LOCK:
+        store = _app_main.FIREFLY_PROJECT_STORE
+        asset_ids = dict.fromkeys(item.asset_id for item in layers)
+        # media_record 会打开项目，须先排除会触发整项目回放的未完成原图事务。
+        store.image_tool_sources(project_id, asset_ids)
+        files = {}
+        for asset_id in asset_ids:
+            media = store.media_record(project_id, asset_id)
+            if media.get('kind') != 'image':
+                raise ProjectImageReferenceError('图层必须是项目图片')
+            files[asset_id] = stack.enter_context(open(media['path'], 'rb'))
+    return files
+
+
+def _render_project_psd(project_id: str, payload: ProjectLayerExportRequest) -> bytes:
+    # 未安装 PSD 依赖的环境也必须能启动主应用，且首次导入不能阻塞事件循环。
+    try:
+        from app.services.layer_export import ExportLayer, MAX_LAYERS, MAX_TOTAL_PIXELS, build_layered_psd
+    except ImportError as exc:
+        raise HTTPException(503, detail='无法加载 PSD 导出组件 psd-tools，请运行「安装依赖.bat」或改用 PNG 图层包') from exc
+
+    if len(payload.layers) > MAX_LAYERS:
+        raise HTTPException(413, detail=f'PSD 最多支持 {MAX_LAYERS} 个图层')
+    with ExitStack() as stack:
+        files = _layer_export_sources(project_id, payload.layers, stack)
+        images = {}
+        try:
+            for asset_id, source in files.items():
+                image = Image.open(source)
+                stack.callback(image.close)
+                images[asset_id] = image
+            # 同一素材可多次入栈；像素预算按图层计，全部通过才允许解码任何一张。
+            ordered = [images[item.asset_id] for item in payload.layers]
+            if sum(image.width * image.height for image in ordered) > MAX_TOTAL_PIXELS:
+                raise HTTPException(413, detail='图层总像素过大，请改用 PNG 图层包')
+            if max(ordered[0].size) > 30000:
+                raise HTTPException(413, detail='PSD 画布单边不能超过 30000 像素')
+            for asset_id, image in images.items():
+                ImageOps.exif_transpose(image, in_place=True)
+                if image.mode != 'RGBA':
+                    images[asset_id] = image.convert('RGBA')
+                    stack.callback(images[asset_id].close)
+                    image.close()
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+            raise HTTPException(413, detail='图层像素过大，请改用 PNG 图层包') from exc
+        except (OSError, ValueError, SyntaxError, EOFError) as exc:
+            raise HTTPException(415, detail='图层图片无法解码') from exc
+
+        width, height = images[payload.layers[0].asset_id].size
+        layers = []
+        for index, item in enumerate(payload.layers, 1):
+            image = images[item.asset_id]
+            layers.append(ExportLayer(
+                name=item.name if item.name.strip() else f'图层 {index}', image=image,
+                left=(width - image.width) // 2, top=(height - image.height) // 2,
+            ))
+        return build_layered_psd(layers, (width, height))
+
+
+def _export_project_psd(project_id: str, payload: ProjectLayerExportRequest) -> bytes:
+    # 请求取消不会停止 to_thread，互斥锁与项目导出登记必须由实际执行的线程持有和释放。
+    if not _LAYER_EXPORT_LOCK.acquire(blocking=False):
+        raise HTTPException(409, detail=_LAYER_EXPORT_BUSY)
+    try:
+        _begin_project_export(project_id)
+        try:
+            return _render_project_psd(project_id, payload)
+        finally:
+            _finish_project_export(project_id)
+    except (ProjectNotFound, FileNotFoundError) as exc:
+        raise HTTPException(404, detail='项目或图层媒体不存在') from exc
+    except ProjectImageReferenceError as exc:
+        raise HTTPException(415, detail='图层必须是项目图片') from exc
+    except ProjectDocumentUnavailable:
+        raise
+    except (ProjectStoreError, ProjectCleanupActive) as exc:
+        raise HTTPException(409, detail='项目媒体当前不可用，请重新打开项目后重试') from exc
+    finally:
+        _LAYER_EXPORT_LOCK.release()
+
+
+@router.post('/api/project-library/{project_id}/layer-exports/psd')
+async def export_project_psd(project_id: str, payload: ProjectLayerExportRequest, request: Request):
+    _require_image_tool_origin(request)
+    # 线程池已满时也要立即返回忙，不能排队等上一个导出结束。
+    if _LAYER_EXPORT_LOCK.locked():
+        raise HTTPException(409, detail=_LAYER_EXPORT_BUSY)
+    content = await asyncio.to_thread(_export_project_psd, project_id, payload)
+    filename = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', '_', payload.filename).strip() or 'layers.psd'
+    if not filename.lower().endswith('.psd'):
+        filename += '.psd'
+    disposition = 'attachment; filename="layers.psd"; filename*=UTF-8\'\'' + urllib.parse.quote(filename, safe='')
+    return Response(content, media_type='image/vnd.adobe.photoshop', headers={
+        'Content-Disposition': disposition,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+    })
 
 
 @router.get('/api/project-library/{project_id}/media/{asset_id}')

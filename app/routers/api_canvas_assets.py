@@ -9,7 +9,11 @@ import json
 import time
 import re
 import hashlib
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
+
+from PIL import Image, ImageOps
+from starlette.background import BackgroundTask
 from fastapi.responses import StreamingResponse
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -196,16 +200,31 @@ def _entry_date_time(path):
         return time.localtime()[:6]
 
 
+def _prepare_png_layers(entries, scratch):
+    # #718 不能只把 JPEG/WebP 改名为 PNG。逐张转临时文件，才能在首字节前
+    # 给出 #223 的准确长度，同时不把解码后的整组图常驻内存（#229）。
+    for index, entry in enumerate(entries):
+        source = entry['path'] if entry['kind'] == 'file' else BytesIO(entry['data'])
+        try:
+            with Image.open(source) as image:
+                if image.format == 'PNG' and image.getexif().get(274, 1) == 1:
+                    continue
+                ImageOps.exif_transpose(image, in_place=True)
+                path = os.path.join(scratch.name, f'{index}.png')
+                with image.convert('RGBA') as rgba:
+                    rgba.save(path, format='PNG')
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise HTTPException(415, detail='无法转换为 PNG 图层') from exc
+        entry.pop('data', None)
+        entry.update(kind='file', path=path, size=os.path.getsize(path))
+
+
 @router.post('/api/canvas-assets/download')
 async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
-    """打包画布素材。#229：先把条目解析出来，再把 zip 流出去。
-
-    旧实现把整包攒在 BytesIO 里一次性返回，峰值内存约等于整个包体积
-    （48MB 的星标批量下载就是 48MB 常驻）。现在只有远程媒体那一张会短暂驻留
-    （仍受单文件上限保护），本地文件是一块一块流过管道的。
-    """
+    """#229：先确定打包清单和回执，再按块读取本地文件，不能在内存里拼整包。"""
     used_names = set()
     entries = []
+    png_layers = []
     # #225：每一张跳过都记下「是哪一张 + 为什么」，通过 X-Download-Report 回传。
     skipped = []
     raw_items = payload.items or [{'url': url} for url in payload.urls]
@@ -216,7 +235,7 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
             label = filename_from_media_url(text, '') or os.path.basename(str(text).split('?')[0])
         skipped.append({'name': str(label or text or ''), 'reason': reason})
 
-    def _add_entry(kind: str, archive_base: str, *, path: str = '', data: bytes = b'') -> None:
+    def _add_entry(raw, kind: str, archive_base: str, *, path: str = '', data: bytes = b'') -> None:
         stem, ext = os.path.splitext(archive_base)
         archive_name = archive_base
         suffix = 2
@@ -235,6 +254,9 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
         else:
             entries.append({'name': archive_name, 'kind': 'bytes', 'data': data, 'size': len(data),
                             'date_time': time.localtime()[:6]})
+
+        if isinstance(raw, dict) and raw.get('layer_png') is True:
+            png_layers.append(entries[-1])
 
     for raw in raw_items[:1000]:
         if isinstance(raw, dict):
@@ -259,7 +281,7 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
             _record_skip(raw, text, 'trashed')
             continue
         if path and os.path.isfile(path):
-            _add_entry('file',
+            _add_entry(raw, 'file',
                        sanitize_export_filename(requested_name or os.path.basename(path),
                                                 os.path.basename(path) or f'image-{len(entries) + 1}.png'),
                        path=path)
@@ -270,7 +292,7 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
             if _media_path_is_trashed(local_by_name):
                 _record_skip(raw, text, 'trashed')
                 continue
-            _add_entry('file',
+            _add_entry(raw, 'file',
                        sanitize_export_filename(requested_name or os.path.basename(local_by_name),
                                                 os.path.basename(local_by_name) or f'image-{len(entries) + 1}.png'),
                        path=local_by_name)
@@ -284,7 +306,7 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
             _record_skip(raw, text, 'missing_file' if saw_path else 'unresolved_url')
             continue
         content, _content_type = remote
-        _add_entry('bytes',
+        _add_entry(raw, 'bytes',
                    sanitize_export_filename(requested_name or filename_from_media_url(text, f'image-{len(entries) + 1}.bin'),
                                             f'image-{len(entries) + 1}.bin'),
                    data=content)
@@ -296,6 +318,12 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
     if not filename.lower().endswith('.zip'):
         filename += '.zip'
     encoded = urllib.parse.quote(filename)
+    cleanup = None
+    if png_layers:
+        scratch = TemporaryDirectory(prefix='firefly-layers-')
+        # 请求中断时转换线程仍可能在写文件，必须由线程持有目录对象而不仅是路径。
+        await asyncio.to_thread(_prepare_png_layers, png_layers, scratch)
+        cleanup = BackgroundTask(scratch.cleanup)
     known_sizes = [entry['size'] for entry in entries if entry['size'] is not None]
     report = {
         'total': len(raw_items[:1000]),
@@ -313,4 +341,5 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
     wire_bytes = _zip_wire_bytes(entries)
     if wire_bytes is not None:
         headers['Content-Length'] = str(wire_bytes)
-    return StreamingResponse(_stream_zip_entries(entries), media_type='application/zip', headers=headers)
+    return StreamingResponse(_stream_zip_entries(entries), media_type='application/zip',
+                             headers=headers, background=cleanup)

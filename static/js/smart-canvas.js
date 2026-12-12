@@ -12062,8 +12062,116 @@ function runSmartNodeToolbarAction(nodeId, action){
         setGridOperationMode('join');
     }
 }
-// 智能分组顶部小菜单：整理排列 / 预览（整组左右切换）/ 宫格拼接 / 批量下载 / 解散分组。
-// 与多图节点的 smart-node-floating-menu 同款样式与定位（选中分组时浮在卡片上方）。
+function smartGroupExportLayers(group, refs){
+    const members = smartGroupMembers(group);
+    const titles = new Map([group, ...members].map(node => [node.id, node.title]));
+    const images = refs.filter(ref => mediaKindForItem(ref.item) === 'image');
+    const skipped = refs.length - images.length + members.filter(node => !isSmartImageNode(node)).length;
+    // #718 同一素材可以出现多次。只排序副本；没有显式层号时保留分组的阅读顺序。
+    const index = ({item}) => Number.isInteger(item.layer_index) ? item.layer_index : Infinity;
+    images.sort((a, b) => index(a) - index(b));
+    const layers = images.map(({nodeId, item}, i) => ({
+        asset_id:item.asset_id,
+        url:item.asset_id ? projectMediaUrl(item.asset_id) : smartOriginalMediaUrl(item),
+        name:[item.name, item.label, titles.get(nodeId)].map(s => String(s || '').trim()).find(Boolean)
+            || trf('smart.layerExportName', {n:i + 1}),
+        w:Number(item.natural_w || item.width), h:Number(item.natural_h || item.height)
+    }));
+    return {layers, skipped};
+}
+function smartLayerPsdBlockReason(layers){
+    if(layers.length > 32) return tr('smart.layerExportCountLimit');
+    if(layers.some(layer => Array.from(layer.name).length > 255)) return tr('smart.layerExportNameLimit');
+    const pixels = layers.reduce((sum, layer) => sum + layer.w * layer.h, 0);
+    if(pixels > 6 * 4096 * 4096) return trf('smart.layerExportPixelLimit', {n:Math.ceil(pixels / 10000)});
+    if(Math.max(layers[0].w, layers[0].h) > 30000) return tr('smart.layerExportSideLimit');
+    if(layers.some(layer => !layer.asset_id || !(layer.w > 0 && layer.h > 0))) return tr('smart.layerExportMissing');
+    return '';
+}
+async function openSmartLayerExport(group, refs){
+    const {layers, skipped} = smartGroupExportLayers(group, refs);
+    if(!layers.length){ toast(tr('smart.groupNoImages')); return; }
+    const dialog = document.getElementById('smartLayerExportDialog');
+    if(dialog.open) return;
+    const part = name => dialog.querySelector(`[${name}]`);
+    const psd = part('value="psd"'), png = part('value="png"');
+    const submit = part('data-export'), reverse = part('data-reverse'), cancel = part('data-cancel');
+    const title = String(group.title || '').trim() || 'layers';
+    const basename = Array.from(title).slice(0, 251).join('');
+    const projectId = smartProjectId();
+    const number = i => String(i + 1).padStart(2, '0');
+    const size = layer => layer.w && layer.h ? `${layer.w} × ${layer.h} px` : '—';
+    const missing = layers.filter(layer => !(layer.w > 0 && layer.h > 0));
+    let reading = missing.length > 0;
+    let busy = false;
+    function display(){
+        const base = layers[0];
+        const blocked = reading ? '' : smartLayerPsdBlockReason(layers);
+        if(blocked){ psd.checked = false; png.checked = true; }
+        psd.disabled = busy || !!blocked;
+        png.disabled = busy;
+        submit.disabled = busy || reading;
+        cancel.disabled = busy;
+        reverse.disabled = busy || layers.length === 1;
+        submit.textContent = tr(busy ? 'smart.layerExportBusy' : 'smart.layerExportSubmit');
+        part('data-size').textContent = reading ? tr('smart.layerExportReading') : psd.checked
+            ? `${tr('smart.layerExportCanvas')} · ${size(base)}` : tr('smart.layerExportOriginals');
+        // 向 Photoshop 和 PNG 提交时都以底层为 01，只有列表按面板习惯顶层在上。
+        part('data-rows').innerHTML = layers.map((layer, i) =>
+            `<li>${number(i)}<span title="${escapeAttr(layer.name)}">${escapeHtml(layer.name)}</span>${size(layer)}</li>`
+        ).reverse().join('');
+        const mismatch = layers.filter(layer => layer.w !== base.w || layer.h !== base.h).length;
+        part('data-warning').textContent = [
+            blocked,
+            !reading && psd.checked && mismatch ? trf('smart.layerExportMismatch', {n:mismatch}) : '',
+            skipped ? trf('smart.layerExportSkipped', {n:skipped}) : ''
+        ].filter(Boolean).join('\n');
+    }
+    part('data-group').textContent = title;
+    part('data-count').textContent = layers.length;
+    part('data-error').textContent = '';
+    png.checked = false;
+    psd.checked = true;
+    dialog.onkeydown = event => event.stopPropagation();
+    dialog.oncancel = event => { if(busy) event.preventDefault(); };
+    dialog.onchange = display;
+    cancel.onclick = () => dialog.close();
+    reverse.onclick = () => { layers.reverse(); display(); };
+    submit.onclick = async () => {
+        if(busy || reading) return;
+        busy = true;
+        part('data-error').textContent = '';
+        display();
+        try{
+            if(psd.checked){
+                const filename = safeExportFileName(`${basename}.psd`, 'layers.psd');
+                await downloadCanvasLayerPsd(projectId, group.id, filename, layers.map(({asset_id, name}) => ({asset_id, name})));
+            }else{
+                const result = await downloadCanvasArchive({
+                    filename:safeExportFileName(`${basename}.zip`, 'layers.zip'),
+                    items:layers.map(({name, url}, i) => ({url, layer_png:true, name:safeExportFileName(`${number(i)}_${name}.png`)}))
+                });
+                const note = canvasDownloadSkipSummary(result.report);
+                if(note) toast(note);
+            }
+            dialog.close();
+        }catch(error){
+            busy = false;
+            part('data-error').textContent = error.status === 409 ? tr('smart.layerExportConflict')
+                : error.message || tr('smart.batchDownloadFailed');
+            display();
+        }
+    };
+    display();
+    dialog.showModal();
+    // 旧项目可能缺尺寸。逐张读取，不同时解码整组原图，不回写节点或触发保存。
+    for(const layer of missing){
+        const dimensions = await loadSmartOriginalImageDimensions(layer.url);
+        if(!dialog.open || dialog.onchange !== display) return;
+        if(dimensions) Object.assign(layer, dimensions);
+    }
+    if(reading){ reading = false; display(); }
+}
 function smartGroupToolbarHtml(node){
     if(!isSmartGroupNode(node) || isSmartLayoutFrame(node)) return '';
     const refs = smartGroupImageRefs(node);
@@ -12074,10 +12182,12 @@ function smartGroupToolbarHtml(node){
         {key:'preview', icon:'eye', label:tr('smart.modePreview'), enabled:refs.length > 0},
         {key:'grid', icon:'grid-3x3', label:tr('smart.nodeToolbarGridJoin'), enabled:gridCount > 1},
         {key:'download', icon:'download', label:tr('smart.groupToolbarDownload'), enabled:refs.length > 0},
+        {key:'export-layers', icon:'layers', label:tr('smart.groupExportLayers'), enabled:gridCount > 0,
+            title:gridCount ? '' : tr('smart.groupNoImages')},
         {key:'ungroup', icon:'ungroup', label:tr('smart.groupToolbarUngroup'), enabled:true}
     ];
     return `<div class="smart-node-floating-menu" data-smart-group-menu="1">${actions.map(action => `
-        <button type="button" data-smart-group-action="${escapeAttr(action.key)}" data-node-id="${escapeAttr(node.id)}" ${action.enabled ? '' : 'disabled'} title="${escapeAttr(action.label)}" aria-label="${escapeAttr(action.label)}">
+        <button type="button" data-smart-group-action="${escapeAttr(action.key)}" data-node-id="${escapeAttr(node.id)}" ${action.enabled ? '' : 'disabled'} title="${escapeAttr(action.title || action.label)}" aria-label="${escapeAttr(action.label)}">
             ${ico(escapeAttr(action.icon))}<span>${escapeHtml(action.label)}</span>
         </button>`).join('')}</div>`;
 }
@@ -12112,6 +12222,7 @@ function runSmartGroupToolbarAction(nodeId, action){
         return;
     }
     if(action === 'download'){ zipDownloadImageItems(group.title, refs.map(ref => ref.item)); return; }
+    if(action === 'export-layers') return openSmartLayerExport(group, refs);
     if(action === 'grid'){
         const gridRefs = refs.filter(ref => mediaKindForItem(ref.item) === 'image');
         if(gridRefs.length <= 1){ toast(tr('smart.groupNeedsTwoImages')); return; }

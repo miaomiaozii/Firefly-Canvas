@@ -1481,6 +1481,25 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .asset-dialog-btn { height:var(--height-utility); padding:0 12px; border-radius:999px; font-size:var(--font-caption); font-weight:700; }
 .asset-dialog-btn.secondary { background:var(--soft); color:var(--muted); border:1px solid var(--control-line); }
 .asset-dialog-btn.primary { background:var(--accent); color:var(--accent-text); }
+.layer-export { width:min(480px, calc(100vw - 32px)); max-height:calc(100dvh - 32px); margin:auto; padding:18px; color:var(--text); font-size:var(--font-caption); }
+.layer-export::backdrop { background:var(--modal-backdrop); }
+.layer-export .asset-dialog-title { font-size:14px; margin-bottom:16px; }
+.layer-export [data-group], .layer-export li span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.layer-export [data-group] { margin-left:auto; max-width:52%; font-size:var(--font-caption); font-weight:500; color:var(--muted); }
+.layer-export-formats, .layer-export-head { display:flex; align-items:center; gap:8px; }
+.layer-export-formats label { display:flex; align-items:center; gap:8px; flex:1; min-height:var(--height-input); padding:6px 10px; border:1px solid var(--control-line); border-radius:var(--radius-input); font-weight:650; cursor:pointer; }
+.layer-export-formats input { accent-color:var(--accent); }
+.layer-export-formats label:has(:checked) { border-color:var(--select); background:var(--soft); }
+.layer-export-formats label:has(:disabled), .layer-export button:disabled { cursor:not-allowed; opacity:.55; }
+.layer-export [data-size] { margin-top:8px; color:var(--muted); }
+.layer-export-head { justify-content:space-between; font-weight:700; margin:16px 0 8px; }
+.layer-export ol { margin:0; padding:0; max-height:min(32dvh, 280px); overflow:auto; background:var(--card); border:1px solid var(--line); border-radius:var(--radius-input); }
+.layer-export li { display:grid; grid-template-columns:3ch minmax(0,1fr) auto; align-items:center; gap:10px; padding:9px 12px; font-variant-numeric:tabular-nums; color:var(--muted); }
+.layer-export li + li { border-top:1px solid var(--line); }
+.layer-export li span { color:var(--text); font-weight:600; }
+.layer-export [data-warning]:not(:empty), .layer-export [data-error]:not(:empty) { margin-top:10px; line-height:1.6; white-space:pre-line; overflow-wrap:anywhere; }
+.layer-export [data-error] { color:var(--danger); }
+.layer-export .asset-dialog-actions { margin-top:16px; }
 .smart-batch-rename-field { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:10px; font-size:12px; font-weight:600; color:var(--muted); }
 .smart-batch-rename-field span { flex:0 0 auto; }
 .smart-batch-rename-field input, .smart-batch-rename-field select { flex:1; height:34px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--text); outline:none; padding:0 10px; font-size:12px; font-weight:600; }

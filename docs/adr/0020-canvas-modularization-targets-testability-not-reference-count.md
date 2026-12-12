@@ -754,3 +754,5 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 #727 正向不变，反向 **298 / 1105 / 195 / 894 → 298 / 1107 / 195 / 895**。核心布局复用 `smartPendingTasks`（核心／所有者 **36/24**）读活动批次的候选总数，复用 `smartHistoryTaskId`（**2/7**）确认终态批次的输出归属；不从旧的占位数猜任务身份。
 
 #738 将 `persistedCoreSnapshot` 收回保存所有者。终态模块只经 `canvasCore.requireSmartCanvasAuthority` 请求整份快照，不能再改保存基线；正向 **636 → 637（258 自由 + 379 接口）**。确认服务端回退时，旧的 `smartGenerationNodeRevisions` 也必须回收，避免遮蔽新锚点的节点数据；反向最终为 **297 / 1106 / 196 / 900**（之前 **298 / 1107 / 195 / 895**）。两类快照和回退的区分见 [ADR 0031](0031-canvas-authoritative-revision.md)。
+
+#718 正向仍为 **637（258 自由 + 379 接口）**，反向 **297 / 1106 / 196 / 900 → 298 / 1111 / 197 / 905**。智能分组只决定层序和导出参数。PSD 附件由 `canvas-download.js` 的 `downloadCanvasLayerPsd`（核心／所有者 **1/0**）校验和落盘，避免绕开截断检查和下载记录。PNG 包复用 `downloadCanvasArchive`、`canvasDownloadSkipSummary`，原图地址复用 `projectMediaUrl`、`smartOriginalMediaUrl`，各增加一处核心引用，不导出缩略图。

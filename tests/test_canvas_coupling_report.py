@@ -228,15 +228,18 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #717: let explicit mask selection share the connection and undo boundaries (ADR 0020).
         # #727: reuse both owners to size active and settled batches without inferring task identity.
         # #738: a proven rollback retires task projections along with the old save anchor.
-        self.assertEqual(rev["reverse_names"], 297)
-        self.assertEqual(rev["reverse_core_refs"], 1106)
-        self.assertEqual(rev["core_dominant_names"], 196)
-        self.assertEqual(rev["core_dominant_core_refs"], 900)
+        # #718: layer exports must share original media lookup, download verification and receipts.
+        self.assertEqual(rev["reverse_names"], 298)
+        self.assertEqual(rev["reverse_core_refs"], 1111)
+        self.assertEqual(rev["core_dominant_names"], 197)
+        self.assertEqual(rev["core_dominant_core_refs"], 905)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):
             row = rows[("canvas-connections.js", name)]
             self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
+        psd = rows[("canvas-download.js", "downloadCanvasLayerPsd")]
+        self.assertEqual((psd["core_refs"], psd["owner_refs"]), (1, 0))
         warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]
         self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (5, 1, "hub"))
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)

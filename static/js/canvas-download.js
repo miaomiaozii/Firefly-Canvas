@@ -269,6 +269,23 @@ function canvasDownloadRecordsHtml({ limit = 8 } = {}){
     }).join('');
 }
 
+async function downloadCanvasLayerPsd(projectId, groupId, filename, layers){
+    const requested = layers.map(layer => layer.name);
+    const report = {total:layers.length, packed:0};
+    try{
+        const response = await fetch(`/api/project-library/${encodeURIComponent(projectId)}/layer-exports/psd`, {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({group_node_id:groupId, filename, layers})
+        });
+        const {blob, bytes} = await canvasReceiveBlob(response);
+        canvasSaveBlobAsFile(blob, filename, canvasDownloadRevokeDelayMs(bytes));
+        canvasRecordDownload({filename, bytes, requested, report:{...report, packed:layers.length}});
+    }catch(error){
+        canvasRecordDownload({filename, requested, report, status:'failed', reason:error?.reason || 'failed'});
+        throw error;
+    }
+}
+
 // 主入口：POST /api/canvas-assets/download 并把 zip 落成文件。
 // 失败一律 throw（带可读原因），绝不静默产出空文件；返回值带 report 供上层提示。
 // 成功/部分成功/失败都要落一条本地记录（#228），否则回查是空的。

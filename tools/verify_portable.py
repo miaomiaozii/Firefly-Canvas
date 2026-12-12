@@ -89,6 +89,22 @@ def _offline_env(work: Path) -> dict[str, str]:
     return env
 
 
+# #718：开发机能写 PSD 不代表内嵌解释器带齐了原生编码器及应用服务。
+_PSD_ROUND_TRIP = r"""
+from io import BytesIO
+from PIL import Image
+from psd_tools import PSDImage
+from psd_tools.compression import _rle
+from app.services.layer_export import ExportLayer, build_layered_psd
+pixel = Image.new('RGBA', (1, 1), (9, 8, 7, 128))
+name = '\u56fe\u5c42'
+data = build_layered_psd([ExportLayer(name, pixel, 0, 0)], pixel.size)
+layer = PSDImage.open(BytesIO(data))[0]
+if layer.name != name or layer.topil().tobytes() != pixel.tobytes():
+    raise SystemExit('PSD round trip failed')
+"""
+
+
 _OFFLINE_SERVER = '''
 import os
 import uvicorn
@@ -217,6 +233,9 @@ def main() -> None:
     ver = subprocess.run([str(env_py), '-c', 'import sys;print(sys.version)'],
                          capture_output=True, text=True)
     log('自带解释器可运行', ver.returncode == 0, ver.stdout.strip().splitlines()[0])
+
+    psd = subprocess.run([str(env_py), '-B', '-c', _PSD_ROUND_TRIP], cwd=root, capture_output=True, timeout=30)
+    log('自带解释器可导出中文 PSD 图层', psd.returncode == 0, psd.stderr.decode(errors='replace')[-400:])
 
     # 路径自含性静态扫描（排除 site-packages 与 stdlib zip）
     offenders = []

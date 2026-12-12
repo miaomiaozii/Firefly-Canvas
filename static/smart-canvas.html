@@ -764,6 +764,30 @@
         <div id="toast" class="toast" role="status"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
     </div>
+    <!-- #718：确认框必须在画布外，否则点击会取消分组选中，滚轮也会传给画布。 -->
+    <dialog id="smartLayerExportDialog" class="asset-dialog layer-export" aria-labelledby="layerExportTitle">
+        <div class="asset-dialog-title">
+            <svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>
+            <span id="layerExportTitle" data-i18n="smart.layerExportTitle">导出图层</span>
+            <span data-group></span>
+        </div>
+        <div class="layer-export-formats">
+            <label><input type="radio" name="layerFormat" value="psd" checked>PSD</label>
+            <label><input type="radio" name="layerFormat" value="png"><span data-i18n="smart.layerExportPng">PNG 图层包</span></label>
+        </div>
+        <div data-size></div>
+        <div class="layer-export-head">
+            <span><span data-i18n="smart.layerExportLayers">图层</span> · <span data-count></span></span>
+            <button class="asset-dialog-btn secondary" type="button" data-reverse data-i18n="smart.layerExportReverse">反转顺序</button>
+        </div>
+        <ol data-rows></ol>
+        <div data-warning aria-live="polite"></div>
+        <div data-error role="alert"></div>
+        <div class="asset-dialog-actions">
+            <button class="asset-dialog-btn secondary" type="button" data-cancel data-i18n="common.cancel">取消</button>
+            <button class="asset-dialog-btn primary" type="button" data-export data-i18n="smart.layerExportSubmit">导出</button>
+        </div>
+    </dialog>
     <!-- Keep the charge dialog outside the canvas shell so its buttons cannot deselect the run target. -->
     <dialog id="projectVideoChargeDialog" class="smart-chat-dock-help" aria-labelledby="projectVideoChargeTitle" aria-describedby="projectVideoChargeText">
         <h2 id="projectVideoChargeTitle" data-i18n="smart.projectVideoChargeTitle">上一个视频的结果不明</h2>

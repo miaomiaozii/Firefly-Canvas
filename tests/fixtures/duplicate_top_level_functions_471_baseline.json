@@ -1480,7 +1480,7 @@
         {
           "module": "tools/check_dependencies.py",
           "ordinal": 1,
-          "ast_sha256": "3fde8d869fd1e7bc40f25fe426906cc31d60bba2125138758eea55127ab4fae1"
+          "ast_sha256": "87e5b3ed072e74ea583d521164cfd46b72c0d651848c6e2a254fd787322f553f"
         },
         {
           "module": "tools/composer_flow_evidence.py",
@@ -1550,7 +1550,7 @@
         {
           "module": "tools/verify_portable.py",
           "ordinal": 1,
-          "ast_sha256": "c7ee8f3d7207ad2a34861366f8bb98fbdc7be21fd00c47dd461ce33c4334193e"
+          "ast_sha256": "a54df99acdaeaa8b03c6127768a514907a823251d583db9668d6d3dcc078fdc9"
         }
       ]
     },

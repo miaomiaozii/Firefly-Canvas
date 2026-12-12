@@ -151,6 +151,25 @@ class CanvasAssetZipStreamingTests(unittest.TestCase):
             self.assertEqual(sorted(zf.namelist()), ['a.png', 'b.png'])
 
     # --- 3) 流式不能改坏数据 ---------------------------------------------
+    def test_png_layer_converts_jpeg_without_changing_batch_download(self):
+        from PIL import Image
+        source = io.BytesIO()
+        metadata = Image.Exif()
+        metadata[274] = 6
+        Image.new("RGB", (3, 5), "red").save(source, "JPEG", exif=metadata)
+        path = self._file('test.jpg', source.getvalue())
+        response = _download({'items': [
+            {'url': '/output/test.jpg', 'layer_png': True, 'name': '01_底.png'},
+            {'url': '/output/test.jpg', 'name': 'test.jpg'},
+        ]}, resolve=lambda url: path)
+        self.addCleanup(lambda: asyncio.run(response.background()))
+        body = _collect(response)
+        self.assertEqual(int(response.headers['Content-Length']), len(body))
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertEqual(source.getvalue(), archive.read("test.jpg"))
+            with Image.open(io.BytesIO(archive.read('01_底.png'))) as layer:
+                self.assertEqual((layer.format, layer.size), ('PNG', (5, 3)))
+
     def test_streamed_zip_content_matches_source_bytes(self):
         payloads = {f'img{i}.png': os.urandom(250 * 1024 + i * 7) for i in range(3)}
         paths = {name: self._file(name, data) for name, data in payloads.items()}
