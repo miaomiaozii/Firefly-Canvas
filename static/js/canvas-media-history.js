@@ -2187,6 +2187,19 @@ function shortHistoryTaskId(taskId){
     return value.length > head ? `${value.slice(0, head)}…` : value;
 }
 
+function smartHistoryWritebackWarning(log, imageCount = smartHistoryImageOutputs(log).length){
+    if(log?.type !== 'online-image' || log.status !== 'partial_failed' || log.originalDeleted || !log.error) return '';
+    const slots = log.candidate_outcomes;
+    if(!Array.isArray(slots) || !slots.length || imageCount < slots.length) return '';
+    const error = String(log.error);
+    const prefix = '图片写回失败：';
+    // #741: a lone archived output can lack a candidate index. In batches one slot may own several images.
+    const single = slots.length === 1 && slots[0]?.status === 'unknown' && error.startsWith(prefix);
+    if(!single && !slots.every(slot => slot?.status === 'succeeded')) return '';
+    const reason = error.startsWith(prefix) ? error.slice(prefix.length) : error;
+    return tr('smart.historyWritebackFailed').replace('{reason}', () => reason);
+}
+
 function smartHistoryPartialReasons(log){
     if(!Array.isArray(log.candidate_outcomes)) return [];
     return log.candidate_outcomes.filter(row => Number.isInteger(row?.candidate_index) && row.candidate_index >= 0
@@ -2253,7 +2266,8 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const failed = log.status === 'failed';
         const cancelled = log.status === 'cancelled';
         const cancelWarning = smartHistoryImageCancelWarning(log);
-        const errorMessage = log.status === 'partial_failed' || cancelWarning ? '' : smartHistoryFailureText(log);
+        const writebackWarning = smartHistoryWritebackWarning(log, imageOutputCount);
+        const errorMessage = log.status === 'partial_failed' || cancelWarning ? writebackWarning : smartHistoryFailureText(log);
         const errorLabel = tr('smart.generationErrorFull');
         const pending = log.status === 'pending';
         const partial = log.status === 'partial_failed' && !originalDeleted;
@@ -2264,7 +2278,10 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const partialReasons = partial ? smartHistoryPartialReasons(log) : [];
         const partialReasonTitle = partialReasons.length ? tr('smart.historyPartialReasonFull') : '';
         let statusClass, statusText;
-        if(partial){
+        if(writebackWarning){
+            statusClass = 'status-ok';
+            statusText = tr('smart.stSucceeded');
+        } else if(partial){
             // The retry only changes the badge. Each immutable history record still owns its outputs.
             const outcomes = Array.isArray(log.candidate_outcomes) ? log.candidate_outcomes : [];
             const total = outcomes.length;
@@ -2556,9 +2573,12 @@ function bindLongContentHistoryTriggers(){
             let title = isError ? 'smart.generationErrorFull' : 'smart.historyPromptFull';
             let text;
             if(isError && log?.status === 'partial_failed'){
-                // The partial contract exposes only per-slot, server-sanitized reasons in this reader.
-                title = 'smart.historyPartialReasonFull';
-                text = smartHistoryPartialReasons(log).map(({label, reason}) => reason ? `${label}\n${reason}` : label).join('\n\n');
+                text = smartHistoryWritebackWarning(log);
+                if(!text){
+                    // Missing slots may expose only server-sanitized per-slot reasons, never the batch error.
+                    title = 'smart.historyPartialReasonFull';
+                    text = smartHistoryPartialReasons(log).map(({label, reason}) => reason ? `${label}\n${reason}` : label).join('\n\n');
+                }
             } else if(isError){
                 const value = log?.type === 'online-image' && log.submission_unknown === true ? smartHistoryFailureText(log) : log?.error;
                 const message = String(value || '');

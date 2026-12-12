@@ -1150,7 +1150,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         if isinstance(cause, ImageSubmitNotSent):
             return '未发出', '部分图片请求未发出，请检查生成记录。' if has_archive else cause.detail
         if isinstance(cause, MultipartSizeFailure):
-            return '参考图太大', cause.detail
+            # #741: the size rejection proves nothing about charges for the archived siblings.
+            return '参考图太大', '请检查参考图或蒙版的文件大小。' if has_archive else cause.detail
         if isinstance(cause, SoonH3SubmitRejected):
             return '服务商拒绝提交', cause.detail
         raw = redact_failure_detail(getattr(cause, 'detail', None) or str(cause),

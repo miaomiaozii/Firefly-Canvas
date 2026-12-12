@@ -18,6 +18,7 @@ import pytest
 
 import main
 from app.routers import api_project_library as library
+from app.services.generation_failures import MultipartSizeFailure
 from firefly_projects import ProjectStore, ProjectStoreError
 
 
@@ -187,6 +188,20 @@ def test_mixed_http_and_archive_failures_keep_both_causes_and_real_success(worke
     assert_partial_failure_with_saved_output(state,
         '1 张图片服务商请求失败；1 张图片下载或归档失败（1/3 已写回画布）：'
         'HTTP 503：服务商暂时无法完成请求；upstream unavailable；archive disk unavailable')
+
+
+def test_741_size_rejection_proves_no_charge_only_for_the_rejected_slot(worker):
+    rejected = MultipartSizeFailure('参考图太大，服务商拒收（未扣费）：HTTP 413。请换小一点的参考图。')
+    state = asyncio.run(worker.run(['success', rejected]))
+    assert state.calls == 2
+    assert state.task['status'] == state.history['status'] == 'partial_failed'
+    saved, refused = state.history['candidate_outcomes']
+    assert saved['status'] == 'succeeded' and saved['output_ids'] == [state.node['images'][0]['output_id']]
+    assert refused['status'] == 'failed' and refused['possible_charge'] is False and refused['retry_eligible']
+    assert 'HTTP 413' in refused['reason']
+    message = state.task['error']
+    assert message == state.history['error'] and '1/2' in message and '参考图太大' in message
+    assert '未扣费' not in message and '不会扣费' not in message
 
 
 def test_final_store_retry_exhaustion_is_writeback_not_provider_failure(worker):

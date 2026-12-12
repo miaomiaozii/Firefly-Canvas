@@ -5804,7 +5804,10 @@ button.log-prompt-preview svg.log-prompt-charge-marker { color:var(--charged); }
 .log-error.long-content-trigger { flex: 0 0 auto; min-height: 0; max-height: none; align-items: flex-start; line-height: 1.35; white-space: normal; background: color-mix(in srgb, var(--danger) 6%, var(--card)); }
 .log-error.long-content-trigger span { display: block; position: relative; max-height: 2lh; overflow: hidden; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .log-error.long-content-trigger span::after { content: ""; position: absolute; left: 0; right: 0; top: calc(1lh); height: 1lh; background: linear-gradient(to bottom, var(--transparent), color-mix(in srgb, var(--danger) 6%, var(--card))); pointer-events: none; }
+/* #741 写回提示的「失败」可能换到第二行，不能随详情渐隐。 */
+.log-item.partial .log-error.long-content-trigger span::after { content: none; }
 .log-error.long-content-trigger svg { align-self: flex-start; margin-top: 1px; }
 .log-item.failed .log-error.long-content-trigger,
 .log-item.failed:hover .log-error.long-content-trigger,
-.log-item.failed:focus-within .log-error.long-content-trigger { display: flex; -webkit-line-clamp: none; }
+.log-item.failed:focus-within .log-error.long-content-trigger,
+.log-item.partial .log-error.long-content-trigger { display: flex; -webkit-line-clamp: none; }

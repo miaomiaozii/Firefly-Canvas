@@ -11,8 +11,9 @@ import pytest
 
 import main
 from firefly_projects import ProjectStore
+from tests.image_test_support import rgba_png
 from tests.test_project_paid_image_recovery_543 import (
-    PaidImageHarness, PROVIDER_TASK, paid_stub_output,
+    PaidImageHarness, PROVIDER, PROVIDER_TASK, paid_stub_output,
 )
 
 
@@ -156,6 +157,88 @@ def test_old_result_can_be_retrieved_after_acknowledged_retry(settlement_image_h
     assert old_output != new_output
     assert set(output_ids(h.node()['images'])) == {old_output, new_output}
     assert h.get_task(old, 1)['status'] == 'succeeded' and h.calls == prefix + [settlement_poll(FIRST)]
+
+
+def test_interleaved_image_peers_restart_matches_live_settlement_741(settlement_image_harness, tmp_path):
+    h = settlement_image_harness
+    old = h.store.import_media(h.project, rgba_png((0, 0, 255, 255)), 'prior.png', 'image/png')
+    old_id = 'output-' + 'a' * 32
+    h.store.apply_mutations(h.project, [{'op': 'upsert_node', 'node': {
+        'id': 'result-node', 'type': 'smart-image',
+        'images': [{'asset_id': old['asset_id'], 'kind': 'image', 'output_id': old_id}],
+    }}], base_revision=h.store.canvas(h.project)['revision'])
+
+    def publish_one(peer, held):
+        h.gate[held] = Event()
+        response = h.client.post(h.endpoint + '/image-generation-tasks', json={
+            'prompt': f'peer {peer}', 'provider_id': PROVIDER['id'], 'n': 2,
+            'result_node_id': 'result-node', 'base_revision': h.store.canvas(h.project)['revision'],
+            'idempotency_key': f'peer-741-{peer}',
+        })
+        assert response.status_code == 202, response.text
+        task_id = response.json()['task_id']
+        h.ids.append(task_id)
+
+        def checkpointed():
+            pending = next(row for row in h.node()['pendingTasks'] if row['taskId'] == task_id)
+            slots = (pending.get('provider_task') or {}).get('slots', {})
+            return settlement_poll(held) in h.calls and any(slot.get('settled') for slot in slots.values())
+
+        await_settlement_value(checkpointed)
+        record, = h.history(task_id)
+        assert record['status'] == 'running'
+        first, = output_ids(record['outputs'])
+        return task_id, first
+
+    a_tail, b_tail = SECOND, f'{PROVIDER_TASK}-4'
+    h.responses[a_tail] = [httpx.Response(200, json={'status': 'failed'}) for _ in range(2)]
+    task_a, a1 = publish_one('A', a_tail)
+    task_b, b1 = publish_one('B', b_tail)
+    mid = h.node()
+    assert {row['taskId'] for row in mid['pendingTasks']} == {task_a, task_b}
+    assert output_ids(mid['images']) == [old_id, a1, b1]
+    # Both branches must start from the same paid slots, before either terminal write.
+    h.store.flush(h.project)
+    checkpoint = shutil.copytree(h.root, tmp_path / 'overlapping-peers')
+
+    def finish():
+        h.gate[a_tail].set()
+        result_a = h.wait_terminal(task_a)
+        assert [row['taskId'] for row in h.node()['pendingTasks']] == [task_b]
+        h.gate[b_tail].set()
+        result_b = h.wait_terminal(task_b)
+        h.clear_workers()
+        record_a, = h.history(task_a)
+        record_b, = h.history(task_b)
+        assert result_a['status'] == record_a['status'] == 'partial_failed'
+        assert result_b['status'] == record_b['status'] == 'succeeded'
+        ids_a, ids_b = output_ids(record_a['outputs']), output_ids(record_b['outputs'])
+        assert ids_a == [a1]
+        assert len(ids_b) == 2 and b1 in ids_b
+        assert output_ids(result_a['result']['image_items']) == ids_a
+        assert output_ids(result_b['result']['image_items']) == ids_b
+        # The provider returns identical bytes; only output IDs distinguish paid occurrences.
+        expected = ids_a + ids_b
+        assert len(set(expected)) == 3 and old_id not in expected
+        node = h.node()
+        ids = output_ids(node['images'])
+        assert sorted(ids) == sorted(expected)
+        assert not node.get('pendingTasks') and not node.get('pending')
+        return ids, ids_a, ids_b
+
+    live = finish()
+    assert h.posts == 4, h.calls
+    before = len(h.calls)
+    h.restart(task_a)
+    h.root = checkpoint
+    h.restart(task_b)
+    assert h.node() == mid
+    for gate in h.gate.values():
+        gate.clear()
+    for task_id in (task_a, task_b):
+        assert h.get_task(task_id, recover=0)['status'] == 'running'
+    assert finish() == live
+    assert Counter(h.calls[before:]) == Counter([settlement_poll(a_tail), settlement_poll(b_tail)])
 
 
 def snapshot_running_slots(h, tmp_path, monkeypatch):

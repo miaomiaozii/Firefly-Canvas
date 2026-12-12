@@ -1417,6 +1417,7 @@
         "smart.partialRecover": { zh: "取回", en: "Retrieve" },
         "smart.partialNoRecovery": { zh: "没有可取回的原任务编号", en: "No original task ID available for retrieval" },
         "smart.partialRetryCount": { zh: "补生成 {n} 张", en: "Generate missing ({n})" },
+        "smart.historyWritebackFailed": { zh: "图片已保存，生成记录写回失败：{reason}", en: "Images saved, but the generation record could not be written: {reason}" },
         "smart.historyPartial": { zh: "部分完成 {done}/{total}", en: "Partially complete {done}/{total}" },
         "smart.historyPartialCompleted": { zh: "补生成完成 {done}/{total}", en: "Completed after retry {done}/{total}" },
         "smart.historyPartialSlot": { zh: "第 {n} 张：{status}", en: "Image {n}: {status}" },
