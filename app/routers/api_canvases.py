@@ -39,9 +39,9 @@ def save_canvas(canvas):
         # #345：同一个画布文件先被截断再写，中途死掉就是一个 0 字节的画布。
         firefly_json_io.write_json_atomic(canvas_path(canvas['id']), canvas)
 
-def load_canvas(canvas_id):
+def load_canvas(canvas_id, *, with_proof=False):
     try:
-        return _app_main.project_store_call('canvas', canvas_id)
+        return _app_main.project_store_call('canvas', canvas_id, with_proof=with_proof)
     except ProjectNotFound:
         pass
     path = canvas_path(canvas_id)
@@ -323,7 +323,7 @@ async def update_canvas_meta(canvas_id: str, payload: CanvasMetaUpdate):
 
 @router.get('/api/canvases/{canvas_id}')
 async def get_canvas(canvas_id: str):
-    return {'canvas': load_canvas(canvas_id)}
+    return {'canvas': load_canvas(canvas_id, with_proof=True)}
 
 class CanvasRecoveryRestoreRequest(BaseModel):
     file: str

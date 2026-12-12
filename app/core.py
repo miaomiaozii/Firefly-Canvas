@@ -1586,6 +1586,7 @@ class CanvasMutationBatch(BaseModel):
     mutations: List[Dict[str, Any]] = Field(default_factory=list)
     client_id: str = ''
     base_revision: int = Field(ge=0)
+    base_epoch: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
     force_empty: bool = False
 
 class ProjectLocalEditRequest(BaseModel):

@@ -1072,7 +1072,7 @@ class ProjectDeletionMixin:
                 )
                 _store._write_json_atomic(
                     self._safe_project_path(project_dir, "canvas.json"),
-                    self._project_canvas_for_persistence(canvas),
+                    self._revision_lines[project_id].document(self._project_canvas_for_persistence(canvas)),
                     keep_backup=True,
                 )
                 self._histories[project_id] = cleaned_history

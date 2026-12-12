@@ -378,6 +378,60 @@ def _late_image_write_keeps_live_outputs(
     return False
 
 
+class _CanvasRevisionLine:
+    """Only a cold load starts a new writer. Coalesced saves cover the whole interval (#754)."""
+
+    def __init__(self, start=0, history=None):
+        self.epoch = uuid.uuid4().hex
+        self.start = start
+        self.prefix = []
+        self.reset = None
+        if history is None:
+            return
+        if isinstance(history, dict) and history.get("v") == 1:
+            reset = history.get("reset")
+            segments = history.get("segments")
+            if (reset is None or self._valid_id(reset)) and self._valid_suffix(segments, start):
+                self.prefix = segments
+                self.reset = reset
+                return
+        # Invalid or discontinuous proof must never be filled from the snapshot's revision.
+        self.reset = uuid.uuid4().hex
+
+    @staticmethod
+    def _valid_id(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value)
+
+    @classmethod
+    def _valid_suffix(cls, segments, end):
+        if not isinstance(segments, list) or len(segments) > 8:
+            return False
+        seen = set()
+        for item in reversed(segments):
+            if not isinstance(item, dict) or set(item) != {"epoch", "first", "last"}:
+                return False
+            if not cls._valid_id(item["epoch"]) or item["epoch"] in seen:
+                return False
+            seen.add(item["epoch"])
+            if (type(item["last"]) is not int or item["last"] != end or
+                    type(item["first"]) is not int or not 1 <= item["first"] <= end):
+                return False
+            end = item["first"] - 1
+        return True
+
+    def history(self, revision):
+        segments = [dict(item) for item in self.prefix]
+        if revision > self.start:
+            segments.append({"epoch": self.epoch, "first": self.start + 1, "last": revision})
+        return {"v": 1, "segments": segments[-8:], **({"reset": self.reset} if self.reset else {})}
+
+    def document(self, content):
+        history = self.history(int(content.get("revision") or 0))
+        if history["segments"] or self.reset:
+            return {**content, "_revision_history": history}
+        return content
+
+
 class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMixin, ProjectUsageMixin, ProjectUndoStackMixin, ProjectAnnotationsMixin):
     _MEDIA_ASSET_ID_FIELDS = frozenset({
         "original_asset_id", "originalAssetId",
@@ -411,6 +465,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._timers: Dict[str, threading.Timer] = {}
         self._snapshot_workers: Dict[threading.Timer, str] = {}
         self._saved_revisions: Dict[str, int] = {}
+        self._revision_lines: Dict[str, _CanvasRevisionLine] = {}
         self._snapshot_failures: Dict[str, tuple[int, int]] = {}
         self._closing_snapshots = False
         self._shutdown_revisions: dict[str, int] | None = None
@@ -446,6 +501,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         persisted.pop("history", None)
         persisted.pop("_recovery", None)
         persisted.pop("history_unavailable", None)
+        persisted.pop("_revision_history", None)
+        persisted.pop("revision_proof", None)
         return persisted
 
     @staticmethod
@@ -630,6 +687,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._canvases.pop(project_id, None)
         self._histories.pop(project_id, None)
         self._saved_revisions.pop(project_id, None)
+        self._revision_lines.pop(project_id, None)
 
     def _ensure_original_media_transaction_recovered(self, project_id: str) -> None:
         # A pending journal can replay an old whole-project state; recover before
@@ -664,6 +722,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             "before": copy.deepcopy(before),
             "after": copy.deepcopy(after),
         }
+        # Freeze both outcomes in the journal. Crash recovery must not attribute either to the recovery process.
+        for side in ("before", "after"):
+            state = transaction[side]
+            state["canvas"] = self._revision_lines[project_id].document(state["canvas"])
         _write_json_atomic(transaction_path, transaction, keep_backup=False)
         self._original_transaction_checkpoint("after_journal")
         transaction["phase"] = "applying"
@@ -768,6 +830,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if checkpoints:
                 self._original_transaction_checkpoint("after_trash_index")
         persisted_canvas = self._project_canvas_for_persistence(canvas)
+        if "_revision_history" in canvas:
+            persisted_canvas["_revision_history"] = canvas["_revision_history"]
         _write_json_atomic(
             canvas_path,
             persisted_canvas,
@@ -992,7 +1056,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             self._canvases[project_id] = canvas
             self._histories[project_id] = []
             self._saved_revisions[project_id] = 0
-            # issue #257：创建即记录初始空画布版本（版本树 v1 基线）
+            self._revision_lines[project_id] = _CanvasRevisionLine()
+            # #257: the empty canvas is the initial version, before any edit.
             self._capture_version_snapshot_if_enabled(project_id, self._project_canvas_for_persistence(canvas))
             return self._project_record(metadata)
 
@@ -1059,6 +1124,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._canvases.pop(duplicate_id, None)
                 self._histories.pop(duplicate_id, None)
                 self._saved_revisions.pop(duplicate_id, None)
+                self._revision_lines.pop(duplicate_id, None)
                 shutil.rmtree(duplicate_dir, ignore_errors=True)
                 raise
 
@@ -1133,6 +1199,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 project_payload = _read_json(directory / "project.json")
                 canvas_payload = _read_project_document(directory / "canvas.json")
                 canvas_payload.pop("_excel_import_receipts", None)
+                canvas_payload.pop("_revision_history", None)
                 history_payload = {"records": self._load_history(project_id, repair=False)}
                 self._strip_paid_image_runtime(canvas_payload)
                 self._strip_portable_generation_history(history_payload["records"])
@@ -1349,6 +1416,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._canvases.pop(project_id, None)
                 self._histories.pop(project_id, None)
                 self._saved_revisions.pop(project_id, None)
+                self._revision_lines.pop(project_id, None)
                 self._detached_browser_image_tasks = {
                     key: reason for key, reason in self._detached_browser_image_tasks.items() if key[0] != project_id
                 }
@@ -1378,7 +1446,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     except (FileNotFoundError, ValueError):
                         canvas = None  # Opening can recover the original canvas without stale ownership.
                     if canvas is not None and self._drop_canvas_local_edit_markers(canvas):
-                        _write_json_atomic(canvas_path, self._project_canvas_for_persistence(canvas), keep_backup=False)
+                        document = self._project_canvas_for_persistence(canvas)
+                        if "_revision_history" in canvas:
+                            document["_revision_history"] = canvas["_revision_history"]
+                        _write_json_atomic(canvas_path, document, keep_backup=False)
                 os.replace(source, target)
                 try:
                     (target / marker.name).unlink()
@@ -1743,10 +1814,16 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._canvases.pop(project_id, None)
                 self._histories.pop(project_id, None)
                 self._saved_revisions.pop(project_id, None)
+                self._revision_lines.pop(project_id, None)
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
 
-    def open_project(self, project_id: str) -> Dict[str, Any]:
+    def _revision_proof(self, project_id, canvas):
+        line = self._revision_lines[project_id]
+        revision = int(canvas.get("revision") or 0)
+        return {**line.history(revision), "epoch": line.epoch, "saved_revision": self._saved_revisions[project_id]}
+
+    def open_project(self, project_id: str, *, with_proof=False) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         with self._lock:
             self._ensure_original_media_transaction_recovered(project_id)
@@ -1787,6 +1864,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._ensure_output_occurrence_ids(canvas, history)
             opened_canvas = copy.deepcopy(canvas)
             opened_canvas.pop("logs", None)
+            if with_proof:
+                opened_canvas["revision_proof"] = self._revision_proof(project_id, canvas)
             if history is None:
                 opened_canvas["history_unavailable"] = True
             opened_canvas["history"] = annotate_history(canvas, copy.deepcopy(history or []))
@@ -1795,8 +1874,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 opened_canvas["_recovery"] = dict(mark)
             return {"project": self._project_record(metadata), "canvas": opened_canvas}
 
-    def canvas(self, canvas_id: str) -> Dict[str, Any]:
-        return self.open_project(canvas_id)["canvas"]
+    def canvas(self, canvas_id: str, *, with_proof=False) -> Dict[str, Any]:
+        return self.open_project(canvas_id, with_proof=True)["canvas"] if with_proof else self.open_project(canvas_id)["canvas"]
 
     def agent_inverse_snapshot(self, project_id):
         """Undo must not repair documents or migrate nodes during conflict preflight."""
@@ -5262,11 +5341,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         *,
         base_revision: int,
         force_empty: bool = False,
+        base_epoch: str | None = None,
     ) -> Dict[str, Any]:
         """Apply untrusted canvas/tool mutations; JSON cannot grant binding writes."""
         return self._apply_mutations(
             project_id, mutations, base_revision=base_revision,
-            force_empty=force_empty, trusted_agent_bindings=False,
+            force_empty=force_empty, trusted_agent_bindings=False, base_epoch=base_epoch,
         )
 
     @staticmethod
@@ -5363,19 +5443,24 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         base_revision: int,
         force_empty: bool,
         trusted_agent_bindings: bool,
+        base_epoch: str | None = None,
         withdrawals=None,
     ) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         items = list(mutations)
-        if not items and not withdrawals:
+        if not items and not withdrawals and base_epoch is None:
             return {"project_id": project_id, "applied": 0, "revision": self.canvas(project_id)["revision"]}
         with self._lock:
             if self._shutdown_revisions is not None:
                 raise ProjectShutdownPending("Service is stopping; edits were not accepted")
             canvas = self.open_project(project_id)["canvas"]
             current_revision = int(canvas.get("revision") or 0)
-            if int(base_revision) != current_revision:
+            epoch = self._revision_lines[project_id].epoch
+            if int(base_revision) != current_revision or (base_epoch is not None and base_epoch != epoch):
+                canvas["revision_proof"] = self._revision_proof(project_id, canvas)
                 raise RevisionConflict(canvas)
+            if not items and not withdrawals:
+                return {"project_id": project_id, "applied": 0, "revision": current_revision, "epoch": epoch}
             # H39: a failed browser load must not silently wipe a nonempty canvas.
             original_node_count = len(canvas.get("nodes") or [])
             history_unavailable = canvas.get("history_unavailable", False)
@@ -5482,7 +5567,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._apply_mutation(canvas, normalized, trusted_agent_bindings=trusted_agent_bindings)
             if not force_empty and original_node_count and not (canvas.get("nodes") or []):
                 raise RevisionConflict(
-                    self.open_project(project_id)["canvas"],
+                    self.open_project(project_id, with_proof=True)["canvas"],
                     "检测到空画布覆盖，已拒绝以防数据丢失",
                 )
             if withdrawals:
@@ -5517,6 +5602,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 "project_id": project_id,
                 "canvas_id": canvas["id"],
                 "applied": len(items),
+                "epoch": epoch,
                 "revision": canvas["revision"],
                 "updated_at": canvas["updated_at"],
             }
@@ -5562,6 +5648,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     # Keep the last durable inline records until their sidecar can be written.
                     history_unavailable = True
             persisted_canvas = self._project_canvas_for_persistence(canvas)
+            line = self._revision_lines[project_id]
+            document = line.document(persisted_canvas)
             if self._persisted_canvas_listeners or _on_canvas_replaced is not None:
                 listeners = tuple(self._persisted_canvas_listeners)
 
@@ -5580,11 +5668,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         raise BaseExceptionGroup("persisted canvas listener failures", errors)
 
                 _write_json_atomic(
-                    self.root / project_id / "canvas.json", persisted_canvas,
+                    self.root / project_id / "canvas.json", document,
                     keep_backup=True, backup_count=3, on_replaced=notify_replaced,
                 )
             else:
-                _write_json_atomic(self.root / project_id / "canvas.json", persisted_canvas, keep_backup=True, backup_count=3)
+                _write_json_atomic(self.root / project_id / "canvas.json", document, keep_backup=True, backup_count=3)
             if self._recovery_marks.get(project_id, {}).get("file") == "canvas.json":
                 self._recovery_marks.pop(project_id, None)
             if not history_unavailable:
@@ -5599,9 +5687,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             metadata["updated_at"] = canvas["updated_at"]
             _write_json_atomic(metadata_path, metadata, keep_backup=True, backup_count=1)
             self._saved_revisions[project_id] = int(canvas.get("revision") or 0)
-            # issue #257 / ADR 0021：每次 flush 自动快照进 ops.db 版本树（non-strict，不阻塞保存）
+            # ADR 0021: version capture is non-strict; it cannot block saving the canvas.
             self._capture_version_snapshot_if_enabled(project_id, persisted_canvas)
-            result = {"project_id": project_id, "revision": canvas["revision"], "saved_at": canvas["updated_at"]}
+            result = {"project_id": project_id, "revision": canvas["revision"], "saved_at": canvas["updated_at"], "epoch": line.epoch}
             if history_unavailable:
                 result["history_unavailable"] = True
             return result
@@ -5729,10 +5817,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._detached_browser_image_tasks.update(detached_callbacks)
                 self._canvases.pop(project_id, None)
                 self._saved_revisions.pop(project_id, None)
+                self._revision_lines.pop(project_id, None)
 
             _write_json_atomic(
                 primary,
-                self._project_canvas_for_persistence(data) if file == "canvas.json" else data,
+                self._restored_canvas_document(data) if file == "canvas.json" else data,
                 keep_backup=False,
                 **({"on_replaced": canvas_replaced} if detached_callbacks else {}),
             )
@@ -5763,6 +5852,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 "project_id": project_id,
                 "revision": revision,
                 "saved_revision": saved_revision,
+                "epoch": self._revision_lines[project_id].epoch,
                 "saved": saved,
                 "save_state": "saved" if saved else "failed" if failed_revision > saved_revision else "saving",
             }
@@ -5941,6 +6031,11 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         result["updated_at"] = int(canvas.get("updated_at") or result.get("updated_at") or 0)
         return result
 
+    def _restored_canvas_document(self, canvas):
+        # A backup can rewind a formerly durable prefix. It is not a normal cold start.
+        return {**self._project_canvas_for_persistence(canvas),
+                "_revision_history": {"v": 1, "segments": [], "reset": uuid.uuid4().hex}}
+
     def _load_canvas_with_recovery(self, project_id: str) -> Dict[str, Any]:
         project_dir = self._project_directory(project_id)
         primary = self._safe_project_path(project_dir, "canvas.json")
@@ -5987,7 +6082,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if corrupt_saved is None:
                     raise ProjectDocumentUnavailable("canvas.json 损坏且无法隔离，原文件未覆盖") from recovery_error
             self._drop_canvas_local_edit_markers(canvas)
-            _write_json_atomic(primary, self._project_canvas_for_persistence(canvas), keep_backup=False)
+            canvas = self._restored_canvas_document(canvas)
+            _write_json_atomic(primary, canvas, keep_backup=False)
             # 记录自动回退（issue #94，ADR 0018）：前端据此打开恢复向导，
             # 让用户显式确认恢复目标，而不是静默使用旧状态。
             self._recovery_marks[project_id] = {
@@ -5996,10 +6092,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 "corrupt_saved": corrupt_saved.name if corrupt_saved is not None else None,
                 "at": _now_ms(),
             }
+        line = _CanvasRevisionLine(int(canvas.get("revision") or 0), canvas.pop("_revision_history", None))
+        canvas.pop("revision_proof", None)
+        self._revision_lines[project_id] = line
         if had_application_state and not legacy_history:
             # One-time migration for projects created before the persistence
             # boundary was tightened. Keep both recovery copies canonical.
-            canonical = self._project_canvas_for_persistence(canvas)
+            canonical = line.document(self._project_canvas_for_persistence(canvas))
             _write_json_atomic(primary, canonical, keep_backup=False)
             _write_json_atomic(
                 self._safe_project_path(project_dir, "canvas.json.bak"),
@@ -6071,7 +6170,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             disk = self._save_legacy_canvas_history(project_id, primary, disk, legacy)
             canonical = self._project_canvas_for_persistence(original)
             canonical.pop("logs", None)
-            _write_json_atomic(primary, canonical, keep_backup=False)
+            _write_json_atomic(primary, self._revision_lines[project_id].document(canonical), keep_backup=False)
             canvas.pop("logs")
         # A cache can contain pending local edits, but it is not proof the sidecar is readable.
         return self._histories.setdefault(project_id, disk)

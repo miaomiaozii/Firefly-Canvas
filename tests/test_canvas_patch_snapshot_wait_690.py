@@ -50,6 +50,7 @@ def test_patch_only_waits_for_a_snapshot_within_its_window(tmp_path, monkeypatch
             assert status.status_code == 200
             assert status.json() == {
                 'project_id': project_id,
+                'epoch': canvas['epoch'],
                 'revision': canvas['revision'],
                 'saved_revision': canvas['saved_revision'],
                 'saved': saved,

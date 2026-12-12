@@ -1060,6 +1060,9 @@
         "smart.conflictGenerationSubmissions": { zh: "生成提交记录", en: "generation submission records" },
         "smart.conflictDeletedOutputs": { zh: "输出删除记录", en: "output deletion records" },
         "smart.conflictDeletedInputs": { zh: "输入删除记录", en: "input deletion records" },
+        "smart.canvasUnknownSave": { zh: "无法确认这次改动是否已经保存。", en: "We can’t confirm whether these changes were saved." },
+        "smart.canvasKeepEdits": { zh: "保留我的改动", en: "Keep my changes" },
+        "smart.canvasUseServer": { zh: "使用服务器上的版本", en: "Use server version" },
         "smart.canvasConflict": { zh: "画布增量保存冲突", en: "Canvas incremental save conflict" }
     });
 

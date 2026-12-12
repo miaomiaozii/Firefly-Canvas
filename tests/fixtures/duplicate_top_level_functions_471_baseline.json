@@ -1237,7 +1237,7 @@
         {
           "module": "app/routers/api_canvases.py",
           "ordinal": 1,
-          "ast_sha256": "1d3f42325193b58cb37e91a8401e13f21c8ba867d9deb8168c6e2ac33c3c61f6"
+          "ast_sha256": "fef5e8be7c92af7cd25d68a82fe9bb65196626dc7303ff89f75ea2da5e505e23"
         },
         {
           "module": "app/services/canvas.py",

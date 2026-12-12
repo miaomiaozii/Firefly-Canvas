@@ -6092,17 +6092,95 @@ let pendingAgentMergeUndo = false;
 // #375：标志置位时刻的实时指纹。去抖窗口内用户若自己改过画布（指纹偏移且撤回栈
 // 多了一步），合并时就不再推陈旧快照，否则 Ctrl+Z 会连带撤掉用户改动。
 let pendingAgentMergeFingerprint = '';
+// Same-number edits can have different owners after restart. No timestamp or
+// content comparison distinguishes a lost write from a legitimate later edit.
+function classifyCanvasAcknowledgements(state, server, decision){
+    const proof = server.revision_proof;
+    const head = server.revision;
+    const saved = proof?.saved_revision;
+    const seen = new Set();
+    let next = head + 1;
+    const valid = proof?.v === 1 && typeof proof.epoch === 'string' && proof.epoch
+        && Number.isSafeInteger(head) && Number.isSafeInteger(saved) && saved >= 0 && saved <= head
+        && Array.isArray(proof.segments) && proof.segments.length <= 8
+        && proof.segments.slice().reverse().every(segment => {
+            if(typeof segment?.epoch !== 'string' || !segment.epoch || seen.has(segment.epoch) || segment.last !== next - 1
+                || !Number.isSafeInteger(segment.first) || segment.first < 1 || segment.first > segment.last) return false;
+            next = segment.first;
+            seen.add(segment.epoch);
+            return true;
+        });
+    const uncertain = !valid || saved < (state.disk?.savedRevision ?? -1) || proof.reset !== state.writerReset;
+    const replay = [], pending = [];
+    for(const write of state.unpersistedAcknowledgements || []){
+        if(decision === 'server') continue;
+        const owner = valid && proof.segments.find(segment => segment.first <= write.revision && write.revision <= segment.last);
+        if(uncertain || (!owner && write.revision <= head) || !write.epoch){
+            if(!decision) return null;
+            replay.push(write);
+        } else if(!owner || owner.epoch !== write.epoch){
+            replay.push(write);
+        } else if(write.revision > saved){
+            pending.push(write);
+        }
+    }
+    if(uncertain && !decision && (state.journal.hasPending() || state.writerReset !== proof?.reset)) return null;
+    return {replay, pending, saved:valid ? saved : -1};
+}
+
+async function resolveCanvasRevisionConflict(state){
+    if(!projectCanvasSaveIsCurrent(state) || state.decidingRevision) return false;
+    state.decidingRevision = true;
+    try {
+        // Dismissal (including a superseding dialog) is not consent to discard.
+        const keep = await ffDialog.askDecision({
+            title:tr('smart.canvasConflict'), message:tr('smart.canvasUnknownSave'),
+            confirmText:tr('smart.canvasKeepEdits'), cancelText:tr('smart.canvasUseServer'),
+        });
+        if(typeof keep !== 'boolean' || !projectCanvasSaveIsCurrent(state)) return false;
+        observeSmartCanvasPending();
+        const discardThrough = keep ? null : state.journal.checkpoint();
+        const response = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}`, {cache:'no-store'});
+        const latest = response.ok && (await response.json()).canvas;
+        if(!latest || !projectCanvasSaveIsCurrent(state) || !state.revisionConflict) return false;
+        if(!applyMergedServerCanvas(latest, {acknowledgedRevision:state.saveAcknowledgedRevision,
+            revisionDecision:keep ? 'keep' : 'server', discardThrough})) return false;
+        if(keep || state.journal.hasPending()) return await saveCanvas();
+        contentDirty = false;
+        if(!projectCanvasDiskPending(state)) markAutosaveSaved();
+        return true;
+    } catch(error){
+        toast(tr('smart.projectSaveFailed'));
+        return false;
+    } finally {
+        state.decidingRevision = false;
+    }
+}
+
 function applyMergedServerCanvas(serverCanvas, options={}){
     if(!serverCanvas || !canvas) return false;
     const state = smartCanvasPendingState();
     const serverRevision = Number(serverCanvas.revision || 0);
-    const belowAck = state.saveAcknowledgedRevision > serverRevision;
-    // A request started before the ACK cannot establish rollback.
-    const recovery = belowAck && options.acknowledgedRevision === state.saveAcknowledgedRevision;
-    if(belowAck && !recovery) return false;
-    if(!recovery && smartCanvasResponseIsStale(serverCanvas)) return false;
     if(canvas.versionRestoreRequiresReload || (serverCanvas.version_restore_revision && requireCanvasVersionReload(serverCanvas.version_restore_revision))) return false;
-    if(recovery && serverRevision < state.disk.savedRevision){
+    if(state.revisionConflict && !options.revisionDecision) return false;
+    const belowAck = state.saveAcknowledgedRevision > serverRevision;
+    const fullRead = Object.hasOwn(options, 'acknowledgedRevision');
+    const writer = serverCanvas.revision_proof?.epoch;
+    const switched = Boolean(options.revisionDecision || ((state.writer || state.unpersistedAcknowledgements?.length)
+        && (writer || fullRead) && writer !== state.writer));
+    // Neither an older in-flight GET nor a specialized response can decide an ACK's fate.
+    const recovery = (belowAck || switched) && fullRead && options.acknowledgedRevision === state.saveAcknowledgedRevision;
+    if((belowAck || switched) && !recovery) return false;
+    if(!recovery && smartCanvasResponseIsStale(serverCanvas)) return false;
+    const transition = switched && classifyCanvasAcknowledgements(state, serverCanvas, options.revisionDecision);
+    if(switched && !transition){
+        state.revisionConflict = true;
+        clearTimeout(state.disk.timer);
+        setProjectSaveState('error', tr('smart.canvasUnknownSave'));
+        void resolveCanvasRevisionConflict(state);
+        return false;
+    }
+    if(recovery && !switched && serverRevision < state.disk.savedRevision){
         if(!state.authorityRetryAt){
             console.warn('[smart-canvas] full canvas revision is below a disk-confirmed save', serverRevision, state.disk.savedRevision);
         }
@@ -6118,12 +6196,17 @@ function applyMergedServerCanvas(serverCanvas, options={}){
         // Replay only lost local writes, in acceptance order. Diffing the live
         // view would also resurrect unrelated rolled-back server writes.
         const writes = state.unpersistedAcknowledgements || [];
-        state.journal.restoreAcknowledged(writes.filter(write => write.revision > serverRevision));
-        state.unpersistedAcknowledgements = writes.filter(write => write.revision <= serverRevision);
+        // The server choice never covers edits made while its new GET was in flight.
+        if(options.discardThrough) state.journal.acknowledge(options.discardThrough);
+        state.journal.restoreAcknowledged(transition?.replay || writes.filter(write => write.revision > serverRevision));
+        state.unpersistedAcknowledgements = transition?.pending || writes.filter(write => write.revision <= serverRevision);
+        delete state.revisionConflict;
+        if(switched && !writer) delete state.writer;
         state.saveAcknowledgedRevision = serverRevision;
-        clearTimeout(state.disk.timer);
+        clearTimeout(state.disk?.timer);
         state.disk = {...state.disk, timer:null, polling:false, retrying:false, failed:false, delay:1000,
-            savedRevision:Math.min(state.disk.savedRevision, serverRevision), requiredRevision:serverRevision};
+            savedRevision:transition?.saved ?? Math.min(state.disk.savedRevision, serverRevision), requiredRevision:serverRevision};
+        if(switched) scheduleProjectCanvasDiskPoll(state);
         state.authorityEpoch = (state.authorityEpoch || 0) + 1;
         // In-memory task projections from the lost revision must not mask the new anchor.
         state.taskHistoryReceipts?.clear();
@@ -6261,7 +6344,7 @@ async function mergeReloadCanvasNow(expectedProjectId=canvasId, isCurrent=null){
     if(!canvasId || expectedProjectId !== canvasId || canvas?.versionRestoreRequiresReload || (isCurrent && !isCurrent())) return false;
     const projectId = canvasId;
     const state = isProjectCanvasData(canvas) ? smartCanvasPendingState() : null;
-    if(state?.authorityRetryAt > Date.now()) return false;
+    if(state?.revisionConflict || state?.authorityRetryAt > Date.now()) return false;
     const acknowledgedRevision = state?.saveAcknowledgedRevision;
     const epoch = state?.authorityEpoch;
     if(dragState || selectionState){
@@ -8400,10 +8483,11 @@ function renderProjectSaveState(){
     const indicator = document.getElementById('projectSaveState');
     if(!indicator) return;
     const workspace = smartCanvasPendingState.current;
-    const disk = projectCanvasDiskPending(workspace) ? workspace.disk : null;
+    const disk = !workspace?.revisionConflict && projectCanvasDiskPending(workspace) ? workspace.disk : null;
     const failed = disk?.failed === true;
-    const state = disk ? (failed ? 'disk-failed' : 'saving') : indicator.dataset.workspaceState;
-    const text = disk ? tr(failed ? 'smart.projectNotSavedToDisk' : 'smart.projectSaving') : indicator.dataset.workspaceText || '';
+    const state = workspace?.revisionConflict ? 'error' : disk ? (failed ? 'disk-failed' : 'saving') : indicator.dataset.workspaceState;
+    const text = workspace?.revisionConflict ? tr('smart.canvasUnknownSave')
+        : disk ? tr(failed ? 'smart.projectNotSavedToDisk' : 'smart.projectSaving') : indicator.dataset.workspaceText || '';
     indicator.hidden = canvas?.format !== 'firefly-canvas-v1';
     if(state) indicator.dataset.state = state;
     const message = document.getElementById('projectSaveMessage');
@@ -8479,6 +8563,7 @@ async function manualSaveCanvas(){
     if(!canvas || canvas.format !== 'firefly-canvas-v1' || !canvasId) return true;
     if(smartSaveButton?.dataset.busy === '1') return false;
     const state = smartCanvasPendingState();
+    if(state.revisionConflict) return resolveCanvasRevisionConflict(state);
     if(projectCanvasDiskPending(state) && !contentDirty && !hasDurableCanvasChanges()) return retryProjectCanvasDiskSave();
     if(smartSaveButton){
         smartSaveButton.dataset.busy = '1';
@@ -8579,6 +8664,12 @@ function observeProjectCanvasDiskReceipt(state, receipt, {projectStatus=false, f
     if(!projectCanvasSaveIsCurrent(state) || !state.disk || !receipt) return;
     if(receipt.project_id != null && receipt.project_id !== state.projectId) return;
     const disk = state.disk;
+    if(state.revisionConflict) return;
+    if((state.writer || state.unpersistedAcknowledgements?.length) && receipt.epoch !== state.writer){
+        // A foreign watermark can cover a reused number. Only a full read can retire these edits.
+        scheduleCanvasMergeReload();
+        return;
+    }
     if(projectStatus) requireProjectCanvasDiskRevision(state, receipt.revision);
     // Only the explicit disk watermark is proof. A legacy `saved: true`, an HTTP
     // success or an in-memory revision is not an acknowledgement of persistence.
@@ -8597,7 +8688,7 @@ function observeProjectCanvasDiskReceipt(state, receipt, {projectStatus=false, f
     else if((failed || receipt.save_state === 'failed') && receipt.revision >= disk.requiredRevision) disk.failed = true;
 }
 function scheduleProjectCanvasDiskPoll(state){
-    if(!projectCanvasDiskPending(state)) return;
+    if(state.revisionConflict || !projectCanvasDiskPending(state)) return;
     const disk = state.disk;
     if(disk.timer != null || disk.polling) return;
     disk.timer = setTimeout(() => {
@@ -8701,6 +8792,10 @@ function advanceSmartCanvasShadow(serverCanvas){
     state.server = smartCanvasDataClone(server);
     smartCanvasServerShadow = state.server;
     if(isProjectCanvasData(server)){
+        if(server.revision_proof?.epoch){
+            state.writer = server.revision_proof.epoch;
+            state.writerReset = server.revision_proof.reset;
+        }
         persistedCoreSnapshot = projectCanvasSnapshot(server);
         persistedDurableSnapshot = durableSnapshotForCanvas(server);
         const revision = Number(server.revision || 0);
@@ -8739,7 +8834,7 @@ function freezeSmartCanvasSave(){
         throw error;
     }
     const server = smartCanvasDataClone(state.server);
-    return {state, epoch:state.authorityEpoch, checkpoint:state.journal.checkpoint(),
+    return {state, epoch:state.authorityEpoch, writer:state.writer, checkpoint:state.journal.checkpoint(),
         baseline:isProjectCanvasData(server) ? projectCanvasSnapshot(server) : null, server, revision:Number(server?.revision || 0)};
 }
 function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false, acknowledgement=null){
@@ -8750,10 +8845,12 @@ function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=fal
     batch.state.excelMediaDeferredSeq = excelMediaOnly ? batch.checkpoint.seq : null;
     if(acknowledgement?.revision > 0){
         batch.state.saveAcknowledgedRevision = acknowledgement.revision;
-        if(acknowledgement.revision > Math.max(batch.state.disk?.savedRevision ?? -1, acknowledgement.saved_revision ?? -1)){
+        if((batch.writer && acknowledgement.epoch !== batch.writer)
+            || acknowledgement.revision > Math.max(batch.state.disk?.savedRevision ?? -1, acknowledgement.saved_revision ?? -1)){
             const delta = smartCanvasActionDelta(smartCanvasPendingData(serverCanvas),
                 smartCanvasPendingData(projectCanvasMutationClient().projectCanvasWithMutations(serverCanvas, acknowledgement.mutations)));
-            (batch.state.unpersistedAcknowledgements ??= []).push({revision:acknowledgement.revision, checkpoint:batch.checkpoint, delta});
+            (batch.state.unpersistedAcknowledgements ??= []).push({revision:acknowledgement.revision,
+                epoch:acknowledgement.epoch, checkpoint:batch.checkpoint, delta});
         }
     }
     if(acknowledgement?.revision > Number(batch.state.server?.revision || 0)){
@@ -8976,7 +9073,7 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
         maxConflictRetries:2,
         shouldRebase: latest => {
             if(!isCurrent() || (latest.version_restore_revision && requireCanvasVersionReload(latest.version_restore_revision))) return false;
-            if(acknowledgedRevision > Number(latest.revision || 0)){
+            if((batch.writer && latest.revision_proof?.epoch !== batch.writer) || acknowledgedRevision > Number(latest.revision || 0)){
                 // The frozen mutation list cannot include an earlier ACK lost in this restart.
                 restartCanvas = latest;
                 return false;
@@ -8985,7 +9082,7 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
             return true;
         },
         send:async (baseRevision, mutations) => {
-            if(!isCurrent()) return {status:409};
+            if(!isCurrent() || batch.state.revisionConflict) return {status:409};
             // Empty-canvas guard (H39 incident): declare force_empty only when the
             // canvas was authoritatively loaded and the user has (deliberately)
             // emptied it. A failed load leaves canvasLoadReady=false, so a bogus
@@ -8995,7 +9092,7 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
             const response = await fetch(`/api/project-library/${encodeURIComponent(batch.state.projectId)}/canvas`, {
                 method:'PATCH',
                 headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({mutations, client_id:smartClientId, base_revision:baseRevision, force_empty:forceEmpty}),
+                body:JSON.stringify({mutations, client_id:smartClientId, base_revision:baseRevision, base_epoch:batch.writer, force_empty:forceEmpty}),
             });
             if(response.status === 404){
                 // #377：project_id 不存在（多半在别的标签页被删）。返回标记，不能当普通
@@ -9020,8 +9117,11 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
         },
     });
     if(!isCurrent()) return {saved:false, hasLateChanges:false};
-    if(restartCanvas && applyMergedServerCanvas(restartCanvas, {acknowledgedRevision}) && rollbackRetries < 2){
-        return saveCoreCanvasIncrementally(canvasForStorage(), rollbackRetries + 1);
+    if(restartCanvas){
+        if(applyMergedServerCanvas(restartCanvas, {acknowledgedRevision}) && rollbackRetries < 2){
+            return saveCoreCanvasIncrementally(canvasForStorage(), rollbackRetries + 1);
+        }
+        if(batch.state.revisionConflict) return {saved:false, hasLateChanges:false};
     }
     if(flushResult.response?.projectGone){
         // #377：一次 404 就够。后续自动保存全部停掉，只弹一次提示。
@@ -9095,6 +9195,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
     if(!canvasId || !canvas) return;
     if(canvas?.versionRestoreRequiresReload) return false;
     if(canvasProjectGone) return false;  // #377：已经知道项目没了，一次 PATCH 都不再发
+    if(smartCanvasPendingState.current?.revisionConflict) return false;
     if(automatic && !contentDirty) return !projectCanvasDiskPending(smartCanvasPendingState.current);
     if(canvasSyncInFlight){
         markContentDirty();

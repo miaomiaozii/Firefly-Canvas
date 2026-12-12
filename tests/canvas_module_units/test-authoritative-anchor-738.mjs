@@ -56,6 +56,7 @@ function fixture(mode, pending = [], extraNodes = []) {
         ],
         history:historyRetry ? [failedLog] : [],
     };
+    if (mode === 'epochs') server.revision_proof = {v:1, epoch:'A', segments:[], saved_revision:oldRevision};
     const initial = structuredClone(server);
     const patches = [], posts = [], unexpected = [], confirmations = [];
     const heldReads = [], deliveredRevisions = [];
@@ -77,13 +78,22 @@ function fixture(mode, pending = [], extraNodes = []) {
     ctx.testClock = () => clock;
     evaluate(ctx, 'Date.now = testClock; Math.random = () => 0.12345;');
     loadModules(ctx, HTML_SCRIPT_ORDER);
+    if (mode === 'epochs') evaluate(ctx, readFileSync(path.join(ROOT,'static/js/i18n/smart-canvas.js'), 'utf8'));
     // The VM has no canvas layout or media elements. History markup and its event bindings stay real.
     ctx.render = () => {};
     const live = id => evaluate(ctx, `canvasState.nodes.find(node => node.id === ${JSON.stringify(id)})`);
     const authority = () => fromContext(evaluate(ctx, `({
         server:smartCanvasPendingState().server, baseline:persistedCoreSnapshot
     })`));
-    const nextRevision = () => { server.revision++; server.updated_at++; };
+    const nextRevision = () => {
+        server.revision++; server.updated_at++;
+        const proof = server.revision_proof;
+        if (!proof) return;
+        const last = proof.segments.at(-1);
+        if (last?.epoch === proof.epoch) last.last = server.revision;
+        else proof.segments.push({epoch:proof.epoch, first:server.revision, last:server.revision});
+        if (writesReachDisk) proof.saved_revision = server.revision;
+    };
     function register() {
         registrations++;
         const target = nodeIn(server, 'R');
@@ -174,7 +184,7 @@ function fixture(mode, pending = [], extraNodes = []) {
                 baselineOutputs:outputIds(snapshotN && JSON.parse(snapshotN)),
                 baselineMatchesAnchor:isDeepStrictEqual(anchor.baseline, fromContext(ctx.projectCanvasSnapshot(anchor.server))),
                 fullRead:deliveredRevisions.includes(receiptRevision),
-                status:body.base_revision === server.revision ? 200 : 409};
+                status:body.base_revision === server.revision && (!body.base_epoch || body.base_epoch === server.revision_proof?.epoch) ? 200 : 409};
             patches.push(entry);
             if (entry.status === 409) return response(409, {detail:{canvas:structuredClone(server)}});
             // CAS accepts whole-node replacement. Only the production client performs a three-way replay.
@@ -196,13 +206,13 @@ function fixture(mode, pending = [], extraNodes = []) {
                 diskSnapshot = structuredClone(server);
                 savedRevision = server.revision;
             }
-            const ack = response(200, {revision:server.revision, updated_at:server.updated_at,
+            const ack = response(200, {revision:server.revision, updated_at:server.updated_at, epoch:server.revision_proof?.epoch,
                 saved:writesReachDisk, saved_revision:savedRevision, save_state:writesReachDisk ? 'saved' : 'saving'});
             if (releasePatchResponse) await releasePatchResponse;
             return ack;
         }
         if (method === 'GET' && url === `${projectUrl}/save-status`) {
-            return response(200, {project_id:project, revision:server.revision, saved_revision:savedRevision});
+            return response(200, {project_id:project, revision:server.revision, saved_revision:savedRevision, epoch:server.revision_proof?.epoch});
         }
         if (method === 'GET' && url === `${projectUrl}/image-result-downloads`) return response(200, {groups:[]});
         if (method === 'GET' && (url === `${projectUrl}/undo-stack` || url === `${projectUrl}/annotations`)) {
@@ -300,7 +310,7 @@ function fixture(mode, pending = [], extraNodes = []) {
     const taskStatuses = ids => fromContext(evaluate(ctx, 'canvas.history'))
         .filter(row=>ids.includes(row.task_id ?? row.request?.task_id)).map(row=>[row.task_id ?? row.request.task_id, row.status]).sort();
     return {ctx, load, archiveFromPeer, clickHistoryRetry, fireTimer, assertSaved, live, posts, confirmations,
-        authority, settleR, releaseReads, drag, rename, patches, deliveredRevisions, list, harness, taskStatuses,
+        authority, settleR, releaseReads, drag, rename, patches, deliveredRevisions, list, harness, taskStatuses, unexpected,
         skipDiskWrites:() => { writesReachDisk = false; },
         deferNextRead:() => { deferRead = true; },
         holdPatchResponse:() => {
@@ -309,7 +319,106 @@ function fixture(mode, pending = [], extraNodes = []) {
             return () => { releasePatchResponse = null; release(); };
         },
         restartFrom:(snapshot=diskSnapshot) => { server = structuredClone(snapshot); writesReachDisk = true; },
+        reboot({retained, nextEpoch='B', overwritten=false, missing=false}={}) {
+            server = structuredClone(retained || diskSnapshot);
+            server.revision_proof.epoch = nextEpoch;
+            writesReachDisk = true;
+            server.title = 'Server-side write after restart';
+            if (overwritten) nodeIn(server, 'N').title = 'Newer server title';
+            nextRevision();
+            if (missing) server.revision_proof.segments = [];
+            savedRevision = server.revision;
+            diskSnapshot = structuredClone(server);
+        },
         persisted:() => structuredClone(diskSnapshot), initial};
+}
+
+for (const scenario of ['Z1 title', 'Z2 position', 'saved then overwritten', 'only second ACK lost', 'two reboots']) {
+    test(`#754 reused revision: ${scenario}`, async () => {
+        const f = fixture('epochs');
+        await f.load();
+        f.releaseReads();
+        f.skipDiskWrites();
+        const moved = scenario === 'Z2 position';
+        if (moved) f.drag('N', ...movedPosition);
+        else f.rename('N', 'Edited by user');
+        await f.ctx.saveCanvas();
+        f.fireTimer(200);
+        await tick();
+        const first = f.authority().server;
+        assert.equal(first.revision, 41);
+        const second = scenario === 'only second ACK lost';
+        if (second) {
+            f.rename('R', 'Second title');
+            await f.ctx.saveCanvas();
+            f.fireTimer(200);
+            await tick();
+            assert.equal(f.authority().server.revision, 42);
+        }
+        const overwritten = second || scenario === 'saved then overwritten';
+        f.reboot({retained:overwritten ? first : null, overwritten});
+        if (scenario === 'two reboots') f.reboot({nextEpoch:'C'});
+        f.drag('R', 744, 458);
+        await f.ctx.saveCanvas();
+        await tick();
+        assert.equal(await f.ctx.flushProjectCanvasBeforeGeneration(), true);
+        await f.ctx.refreshSmartCanvas();
+        for (const result of [f.persisted(), f.authority().server]) {
+            assert.equal(result.title, 'Server-side write after restart');
+            assert.equal(nodeIn(result,'N').title, overwritten ? 'Newer server title' : moved ? 'Peer output' : 'Edited by user');
+            assert.deepEqual(position(nodeIn(result,'N')), moved ? movedPosition : originalPosition);
+            if (second) assert.equal(nodeIn(result,'R').title, 'Second title');
+            assert.deepEqual(position(nodeIn(result,'R')), [744,458]);
+        }
+        assert.equal(f.live('N').title, nodeIn(f.persisted(), 'N').title);
+        assert.deepEqual(f.patches.slice(-2).map(p => [p.body.base_epoch, p.status]),
+            [['A',409],[scenario === 'two reboots' ? 'C' : 'B',200]], 'a stale anchor cannot write across a reboot');
+        assert.deepEqual(f.unexpected, []);
+    });
+}
+
+for (const keep of [true, false]) {
+    test(`#754 missing segment pauses idle autosave until an explicit decision: keep=${keep}`, async () => {
+        const f = fixture('epochs');
+        await f.load();
+        f.releaseReads();
+        let decide;
+        const prompts = [];
+        f.ctx.ffDialog.askDecision = details => {
+            prompts.push(details);
+            return new Promise(resolve => { decide = resolve; });
+        };
+        f.skipDiskWrites();
+        f.rename('N', 'My title');
+        await f.ctx.saveCanvas();
+        f.fireTimer(200);
+        await tick();
+        f.reboot({missing:true, overwritten:true});
+        f.fireTimer(1000);
+        await tick();
+        for (const timer of f.harness.timers.slice()) {
+            if (timer.ms === 200 && !timer.cancelled && !timer.fired) f.fireTimer(200);
+        }
+        await tick();
+        assert.equal(prompts.length, 1, 'a same-number save status is not durability proof');
+        assert.equal(prompts[0].message, '无法确认这次改动是否已经保存。');
+        assert.equal(prompts[0].confirmText, '保留我的改动');
+        assert.equal(prompts[0].cancelText, '使用服务器上的版本');
+        assert.equal(f.live('N').title, 'My title');
+        f.drag('R', 744, 458);
+        await f.ctx.saveCanvas({automatic:true});
+        assert.equal(f.patches.length, 1, 'do not write while waiting for a decision');
+        decide(keep);
+        await tick();
+        await f.ctx.saveCanvas({automatic:true});
+        await tick();
+        assert.equal(nodeIn(f.persisted(), 'N').title, keep ? 'My title' : 'Newer server title');
+        assert.equal(f.live('N').title, nodeIn(f.persisted(), 'N').title);
+        assert.equal(f.patches.length, keep ? 2 : 1);
+        assert.equal(f.persisted().title, 'Server-side write after restart');
+        assert.deepEqual(position(nodeIn(f.persisted(), 'R')), keep ? [744,458] : [700,400]);
+        assert.equal(prompts.length, 1);
+    });
 }
 
 test('#738 History retry receipt cannot authorize a stale N position PATCH', async () => {

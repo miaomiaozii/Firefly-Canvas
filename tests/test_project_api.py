@@ -135,7 +135,8 @@ class ProjectApiContractTests(unittest.TestCase):
             retry = self.client.post(url + "/flush")
             self.assertEqual(retry.status_code, 503, retry.text)
             self.assertEqual(retry.json()["detail"], {
-                "project_id": project_id, "save_state": "failed", "saved": False, "revision": 1, "saved_revision": 0,
+                "project_id": project_id, "epoch": accepted.json()["epoch"],
+                "save_state": "failed", "saved": False, "revision": 1, "saved_revision": 0,
             })
             self.assertEqual(primary.read_bytes(), before)
             self.assertEqual(self.client.get(url + "/save-status").json(), retry.json()["detail"])

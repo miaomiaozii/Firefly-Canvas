@@ -6358,7 +6358,7 @@ async def open_firefly_project(project_id: str):
         reaped = await asyncio.to_thread(reap_orphan_project_image_pending, project_id)
         if reaped is not None:
             await manager.broadcast_canvas_updated(project_id, int(reaped.get('updated_at') or _app_main.now_ms()))
-        opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
+        opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id, with_proof=True)
         opened['canvas'].pop('_excel_import_receipts', None)
         _project_agent_video_canvas(opened['canvas'])
         for record in opened['canvas'].get('history') or []:
@@ -6710,7 +6710,11 @@ async def get_project_conversation_message_task(request: Request, project_id: st
 @router.patch('/api/project-library/{project_id}/canvas')
 async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
     try:
-        result = await asyncio.to_thread(_app_main.project_store_call, 'apply_mutations', project_id, payload.mutations, base_revision=payload.base_revision, force_empty=bool(payload.force_empty))
+        result = await asyncio.to_thread(
+            _app_main.project_store_call, 'apply_mutations', project_id, payload.mutations,
+            base_revision=payload.base_revision, force_empty=bool(payload.force_empty),
+            **({'base_epoch': payload.base_epoch} if payload.base_epoch is not None else {}),
+        )
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InvalidMutation as exc:
@@ -6749,6 +6753,10 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
     deadline = time.monotonic() + 1.9
     while True:
         status, due_at = await asyncio.to_thread(_app_main.project_store_call, '_snapshot_wait_status', project_id)
+        if status.get('epoch') != result.get('epoch'):
+            # A library switch during the wait cannot certify this PATCH.
+            status = {'saved': False, 'saved_revision': 0, 'save_state': 'saving'}
+            break
         now = time.monotonic()
         # An unscheduled or later snapshot cannot acknowledge this PATCH within its wait budget.
         if status['save_state'] != 'saving' or due_at is None or max(now, due_at) >= deadline:
