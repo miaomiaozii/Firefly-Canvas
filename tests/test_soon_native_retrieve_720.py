@@ -8,6 +8,10 @@ import base64
 import io
 import json
 import re
+import sqlite3
+import threading
+import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -218,6 +222,12 @@ def _assert_layers(h, task, *, recovered):
 
 def _persisted_response_index(h):
     # 票面：response_index 只在内存里排序用，项目、历史和下载队列里都不能落盘。
+    # #762：任务先报成功，worker 之后还要 flush 一次（会写 ops.db）。扫描要等 worker 的 future 结束，
+    # 之后不再有写入者，读不了任何文件都是真问题，所以不跳过、不吞异常。
+    with main.CANVAS_TASK_LOCK:
+        worker = main.PROJECT_IMAGE_GENERATION_FUTURES.get(h.task_id)
+    if worker is not None:
+        worker.result(timeout=15)
     return [path.name for path in Path(h.store.root).rglob('*')
             if path.is_file() and b'response_index' in path.read_bytes()]
 
@@ -380,6 +390,32 @@ def test_720_gateway_timeout_retrieves_every_layer_by_client_task_id(nb3_720):
     assert _persisted_response_index(h) == []
     assert ('retrieving', ['retrieving']) in h.phases
     assert all(phase != 'uploading' for phase, _cells in h.phases[h.phases.index(('retrieving', ['retrieving'])):])
+
+
+def test_720_response_index_scan_waits_for_the_workers_last_write(nb3_720, monkeypatch):
+    # #762: the task reports succeeded before its worker's last flush. A full-load shard scanned during that
+    # flush's ops.db write; Windows locks ops.db-shm for the writer and read_bytes() raised PermissionError.
+    h = nb3_720
+    flush = h.store.flush
+    writing = threading.Event()
+
+    def flush_then_hold_a_write(project_id, **options):
+        result = flush(project_id, **options)
+        with main.CANVAS_TASK_LOCK:
+            settled = any(task.get('project_id') == project_id and task.get('status') == 'succeeded'
+                          for task in main.CANVAS_TASKS.values())
+        if settled and not writing.is_set():
+            with closing(sqlite3.connect(Path(h.store.root) / project_id / 'ops.db', isolation_level=None)) as db:
+                db.execute('BEGIN IMMEDIATE')
+                writing.set()
+                time.sleep(0.3)
+                db.execute('ROLLBACK')
+        return result
+
+    monkeypatch.setattr(h.store, 'flush', flush_then_hold_a_write)
+    assert _submit_698(h)['status'] == 'succeeded'
+    assert writing.wait(5), 'the worker wrote nothing after reporting success'
+    assert _persisted_response_index(h) == []
 
 
 @pytest.mark.parametrize('status', [409, 410])
