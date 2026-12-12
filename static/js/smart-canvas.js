@@ -10042,7 +10042,11 @@ function generationStageProgressHtml(progress={}, terminalRecord=null){
     const ariaLabel = elapsed ? `${label} · ${elapsed}` : label;
     const bytesDone = Number(progress?.bytes_done || 0);
     const bytesTotal = Number(progress?.bytes_total || 0);
-    const bytesText = bytesTotal > 0 ? `${generationProgressBytes(bytesDone)} / ${generationProgressBytes(bytesTotal)}` : '';
+    let bytesText = bytesTotal > 0 ? `${generationProgressBytes(bytesDone)} / ${generationProgressBytes(bytesTotal)}` : '';
+    if(phase === 'receiving' && progress?.native_response){
+        const percent = bytesTotal > 0 && bytesDone <= bytesTotal ? ` · ${Math.floor(100 * bytesDone / bytesTotal)}%` : '';
+        bytesText = generationProgressBytes(bytesDone) + percent;
+    }
     const current = Number(progress?.current || 0);
     const total = Number(progress?.total || 0);
     const stepText = current > 0 && total > 0 ? `${current} / ${total}` : '';

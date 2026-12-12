@@ -306,7 +306,10 @@ def update_project_image_task_progress(task_id: str, phase: str, **details):
             return
         previous = task.get('progress') if isinstance(task.get('progress'), dict) else {}
         previous_index = int(previous.get('phase_index') or 0)
-        if phase_index < previous_index:
+        # 接收中途断流后切到按号取回，不能把已经停止的传输继续显示为「接收结果」。
+        cut_to_retrieval = (phase_value == 'retrieving' and previous.get('native_response')
+                            and details.get('candidate_phases') == ['retrieving'])
+        if phase_index < previous_index and not cut_to_retrieval:
             # 单相前进只约束“阶段”本身；candidate_phases 是各候选的并发实时状态，
             # 一张已完成（completed=6）后其他候选仍在推进，若这里直接 return，
             # 后续候选的阶段更新会被全部丢弃，前端每格进度就不动了。
@@ -333,10 +336,12 @@ def update_project_image_task_progress(task_id: str, phase: str, **details):
         for key in ('bytes_done', 'bytes_total', 'current', 'total'):
             if details.get(key) is not None:
                 progress[key] = max(0, int(details[key]))
-            elif key in previous:
+            elif key in previous and not (previous.get('native_response') and phase_value != 'receiving'):
                 # 重建时继承上一版细节：不带 candidate_phases/字节的 update（如
                 # 参考图上传进度）不能把已写入的每格阶段抹掉。
                 progress[key] = previous[key]
+        if phase_value == 'receiving' and (details.get('native_response') or previous.get('native_response')):
+            progress['native_response'] = True
         if details.get('candidate_phases') is not None:
             progress['candidate_phases'] = [str(phase) for phase in details['candidate_phases']][:32]
         elif previous.get('candidate_phases') is not None:
@@ -1266,15 +1271,16 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             update_project_image_task_progress(task_id, phase, **details)
         candidate_phases = ['queued'] * payload.n
         candidate_lock = asyncio.Lock()
+        native_responses = {}
 
-        def mark_candidate_phase(index, phase):
+        def mark_candidate_phase(index, phase, **details):
             if not (isinstance(index, int) and 0 <= index < len(candidate_phases)):
                 return
             candidate_phases[index] = phase
             # Ignore completed siblings so the task cannot appear done while candidates still run.
             active_phases = [p for p in candidate_phases if p != 'completed'] or ['queued']
             top_phase = max(active_phases, key=lambda name: PROJECT_IMAGE_PROGRESS_PHASES.get(name, (0, ''))[0])
-            update_project_image_task_progress(task_id, top_phase, candidate_phases=list(candidate_phases))
+            update_project_image_task_progress(task_id, top_phase, candidate_phases=list(candidate_phases), **details)
 
         async def set_candidate_phase(index, phase):
             async with candidate_lock:
@@ -1282,7 +1288,15 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
 
         def candidate_progress(index):
             def report(phase, **details):
-                if phase in _CANDIDATE_SCOPED_PHASES and (receipt['slots'].get(str(index)) or {}).get('soon_native'):
+                if phase == 'receiving' and details.get('native_response'):
+                    # 并发分块相互交错，不能把单格进度当成整批；任一响应长度未知就只报已收量。
+                    native_responses[index] = (details['bytes_done'], details['bytes_total'])
+                    lengths = [total for _, total in native_responses.values()]
+                    mark_candidate_phase(index, phase, native_response=True,
+                                         bytes_done=sum(done for done, _ in native_responses.values()),
+                                         bytes_total=sum(lengths) if len(lengths) == payload.n and all(lengths) else 0)
+                elif phase in _CANDIDATE_SCOPED_PHASES and (
+                        details.get('native_response') or (receipt['slots'].get(str(index)) or {}).get('soon_native')):
                     mark_candidate_phase(index, phase)
                 else:
                     progress_callback(phase, **details)

@@ -112,18 +112,45 @@ class SoonResponseStalled(httpx.ReadTimeout):
     """请求体已送达，但响应迟迟不来或中途断流；连接已主动断开，结果只能按任务号取回。"""
 
 
-class _IdleWatch(httpx.AsyncByteStream):
-    def __init__(self, stream, touch):
+class _ObservedBody(httpx.AsyncByteStream):
+    def __init__(self, stream, touch, progress, total):
         self.stream, self.touch = stream, touch
+        self.progress, self.total = progress, total
 
     async def __aiter__(self):
+        received = 0
         async for chunk in self.stream:
             if chunk:
-                self.touch()
+                if self.touch is not None:
+                    self.touch()
+                if self.progress is not None:
+                    # Content-Length 是解压前的实体长度，不是 JSON 解码后的长度或图片大小。
+                    received += len(chunk)
+                    self.progress('receiving', native_response=True, bytes_done=received, bytes_total=self.total)
             yield chunk
 
     async def aclose(self):
         await self.stream.aclose()
+
+
+async def read_native_response(response, progress=None, *, idle=None):
+    try:
+        if idle is not None:
+            idle()
+        # 413/网关错误正文不是图片结果，仍由原来的重试和按号取回逻辑裁决。
+        total = 0
+        if progress is not None and 200 <= response.status_code < 300:
+            length = response.headers.get('content-length', '').strip()
+            if len(length) <= 18 and length.isascii() and length.isdecimal():
+                total = int(length)
+        else:
+            progress = None
+        response.stream = _ObservedBody(response.stream, idle, progress, total)
+        await response.aread()
+        return response
+    except BaseException:
+        await response.aclose()
+        raise
 
 
 def is_soon_native_endpoint(url):
@@ -383,7 +410,8 @@ class NativeSubmit:
     413 降档重提也走这里，每次都换号，旧号随即被新回执覆盖。
     """
 
-    def __init__(self, client, provider, model, progress_callback=None, *, soon_reference_edit=False):
+    def __init__(self, client, provider, model, progress_callback=None, *, soon_reference_edit=False, native_progress=False):
+        self.native_progress = native_progress
         self.soon_reference_edit = soon_reference_edit
         self.client = client
         self.provider = provider
@@ -466,13 +494,7 @@ class NativeSubmit:
                 async with watchdog:
                     response = await self.client.send(request, stream=True)
                     self.headers_received = True
-                    try:
-                        idle()
-                        response.stream = _IdleWatch(response.stream, idle)
-                        await response.aread()
-                    except BaseException:
-                        await response.aclose()
-                        raise
+                    await read_native_response(response, self.progress_callback if self.native_progress else None, idle=idle)
             except TimeoutError:
                 if not watchdog.expired():
                     raise

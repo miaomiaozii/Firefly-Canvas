@@ -31,6 +31,22 @@ test('retrieving shares the model-generating slot and only swaps the label', () 
     assert.equal(ctx.generationPhaseInfo('unknown-phase').index, -1);
 });
 
+test('#711: node and history show received bytes, but only a declared length gives a percentage', () => {
+    const {ctx} = editor([]);
+    for(const bytes_total of [0, 8 * 1024 * 1024]){
+        const progress = {phase:'receiving', label:'接收结果', native_response:true, bytes_done:2 * 1024 * 1024, bytes_total};
+        const node = ctx.generationPlaceholderHtml({}, 1, false, progress);
+        const card = ctx.smartHistoryLogCardHtml({id:'native', status:'pending', progress}, 0);
+        for(const html of [node, card]){
+            const copy = html.split('class="generation-stage-copy">')[1].split('</div>')[0];
+            assert.match(copy, /接收结果/);
+            assert.match(copy, /2\.0 MB/);
+            if(bytes_total) assert.match(copy, /25%/);
+            else assert.doesNotMatch(copy, /%| \/ /);
+        }
+    }
+});
+
 test('#733: the batch footer shows the unfinished upload even after another candidate was saved', () => {
     const ctx = fixture();
     loadModules(ctx, ['canvas-layout-utils.js']);

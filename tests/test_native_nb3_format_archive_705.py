@@ -1,9 +1,11 @@
 """#705: native NB3 archive provenance must describe validated, unchanged bytes."""
+import asyncio
 import base64
 import hashlib
 import io
 import json
 import os
+import threading
 from pathlib import Path
 
 import httpx
@@ -74,6 +76,64 @@ def _submit_nb3_format_705(h, requested=None, *, model=_NB3, count=1, reference=
     if count > 1:
         return _wait(h, statuses=('succeeded', 'partial_failed', 'failed', 'download_failed'))
     return _wait(h)
+
+
+@pytest.mark.parametrize('known_length,fmt,with_ref,other_gateway', [
+    (True, 'png', False, False), (False, 'webp', True, False), (True, 'png', True, True),
+])
+def test_711_native_progress_while_response_is_in_flight(soon_edits_590, known_length, fmt, with_ref, other_gateway):
+    h = soon_edits_590
+    if other_gateway:
+        h.provider['base_url'] = 'https://gemini-gateway.invalid/v1'
+    h.provider.update(image_models=[_NB3], image_model_capabilities={}, model_protocols={_NB3: 'gemini'})
+    # 用合法 JSON 空白撑大实体，不依赖大图解码时间或轮询恰好落在哪个分块。
+    mb = 1024 * 1024
+    payload = b' ' * (2 * mb) + json.dumps(_inline_body(_inline(_image(fmt), 'image/' + fmt))).encode()
+    arrived = [threading.Event() for _ in range(3)]
+    release = [threading.Event() for _ in arrived]
+
+    class NativeBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for i, gate in enumerate(release):
+                arrived[i].set()
+                assert await asyncio.to_thread(gate.wait, 10)
+                yield payload[i * mb:(i + 1) * mb]
+
+    async def receive(request):
+        h.posts.append(request)
+        if trace := request.extensions.get('trace'):
+            await trace('http11.send_request_body.complete', {})
+        headers = {'Content-Length': str(len(payload))} if known_length else {}
+        return httpx.Response(200, headers=headers, stream=NativeBody())
+
+    h.receive = receive
+    response = h.client.post(f'/api/project-library/{h.pid}/image-generation-tasks', json={
+        'prompt': _PROMPT, 'routing_mode': 'manual', 'provider_id': _PROVIDER, 'model': _NB3,
+        'size': '8192x8192', 'aspect_ratio': '1:1', 'resolution': '8k', 'output_format': fmt,
+        'reference_asset_ids': [h.reference['asset_id']] if with_ref else [],
+        'result_node_id': 'result', 'base_revision': h.revision, 'n': 1,
+    })
+    assert response.status_code == 202, response.text
+    h.task_id = response.json()['task_id']
+    samples = []
+    try:
+        for seen, gate in zip(arrived, release):
+            assert seen.wait(10), h.read_browser_task()
+            samples.append(h.read_browser_task()['progress'])
+            gate.set()
+    finally:
+        for gate in release:
+            gate.set()
+    task = h.wait_browser()
+    assert task['status'] == 'succeeded', task.get('error')
+    [post] = h.posts
+    assert post.method == 'POST' and post.url.path.endswith(':generateContent')
+    assert [p['phase'] for p in samples] == ['provider_generating', 'receiving', 'receiving']
+    assert samples[0]['candidate_phases'] == ['provider_generating']
+    assert [p['bytes_done'] for p in samples[1:]] == [mb, 2 * mb]
+    for p in samples[1:]:
+        assert p['candidate_phases'] == ['receiving']
+        assert p['bytes_total'] == (len(payload) if known_length else 0)
 
 
 def _assert_cold_archive(h, expected, *, requested, status='succeeded', evidence=None):

@@ -1968,12 +1968,32 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     recover_after = None
     async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
         # #720: soon 网关截断后只能凭客户端任务号取回；没有回执入口时只带头，不取回。
-        submit = (soon_native_recovery.NativeSubmit(client, provider, model, progress_callback=progress_callback)
+        submit = (soon_native_recovery.NativeSubmit(client, provider, model, progress_callback=progress_callback,
+                                                    native_progress=requested_format is not None)
                   if soon_native else None)
+
+        async def send_native(request):
+            if submit is not None:
+                return await submit.send(request)
+            if requested_format is None or progress_callback is None:
+                return await client.send(request)
+            # 非 Soon 也要等请求体写完再结束上传，但不接入 Soon 的回执、取回或超时逻辑。
+            inner = request.extensions.get('trace')
+
+            async def trace(name, info):
+                if name.endswith('.send_request_body.complete'):
+                    progress_callback('provider_generating', native_response=True)
+                if inner is not None:
+                    await inner(name, info)
+
+            request.extensions['trace'] = trace
+            response = await client.send(request, stream=True)
+            return await soon_native_recovery.read_native_response(response, progress_callback)
+
         try:
             response, _sent_request = await _budgeted_json_send(
                 client, build_gemini_request, prepared_refs, _lookup_known_body_limit(endpoint),
-                send_request=submit.send if submit is not None else None)
+                send_request=send_native)
             if submit is not None and submit.retrievable(response=response):
                 recover_after = f'HTTP {response.status_code}'
             else:
