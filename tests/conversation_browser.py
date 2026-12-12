@@ -39,7 +39,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from firefly_projects import ProjectStore
-from tests.quiet_server import QuietThreadingHTTPServer
+from tests.native_browser import BrowserLoopbackHTTPServer
+
+# 名字不改：test_browser_runner_journeys 按 harness.QuietThreadingHTTPServer 替换成自己的端口段，
+# 它的 server_bind 先改好非 0 端口再调到这里。
+QuietThreadingHTTPServer = BrowserLoopbackHTTPServer
 
 
 CLIENT_SCRIPT = ROOT / "tests" / "conversation_browser_client.js"

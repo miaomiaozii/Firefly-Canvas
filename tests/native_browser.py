@@ -24,6 +24,8 @@ from pathlib import Path
 import uvicorn
 from websockets.sync.client import connect
 
+from tests.quiet_server import QuietThreadingHTTPServer
+
 
 VIEWPORTS = ((1920, 1080), (1440, 900), (1280, 720), (1024, 768), (800, 600))
 BROWSER_PORT_RANGE = range(49152, 65536)
@@ -80,6 +82,19 @@ def bind_browser_loopback_socket(*, exclusive: bool = False, listen: bool = True
         except OSError:
             server_socket.close()
     raise RuntimeError("no Chrome-safe loopback port is available")
+
+
+class BrowserLoopbackHTTPServer(QuietThreadingHTTPServer):
+    """端口 0 不交给系统分配：本机动态端口从 1024 起，会分到 Chrome 拒绝访问的受限端口（#767）。"""
+
+    def server_bind(self):
+        if self.server_address[1] != 0:
+            return super().server_bind()
+        self.socket.close()
+        self.socket = bind_browser_loopback_socket()
+        self.server_address = self.socket.getsockname()
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
 
 
 class AsgiBrowserServer:
