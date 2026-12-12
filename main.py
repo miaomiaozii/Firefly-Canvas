@@ -170,7 +170,7 @@ async def project_local_edit_online_adapter(request: Dict[str, Any]) -> bytes:
         model=str(request.get("model") or ""),
     )
     with local_edit_attempt():
-        result = await project_agent_default_image_adapter({
+        result = await project_routed_image_candidates({
             "project_id": project_id,
             "task_id": request.get("task_id") or f"local-edit-{uuid.uuid4().hex}",
             "model_type": "image",
@@ -1320,8 +1320,8 @@ PROJECT_AGENT_MAX_PENDING = 32
 
 PROJECT_AGENT_MAX_PER_NODE = 8
 
-# 单条 agent（CLI）任务上限：15 分钟，自设上限（上游 CLI 无 SLA）；
-# 由 app/services/agents.py 经 _svc._main() 动态读取，asyncio.wait_for 超时即杀、任务转终态。
+# 单条 agent（CLI）任务的等待上限：15 分钟，自设上限（上游 CLI 无 SLA）；由 app/services/agents.py 经 _svc._main() 动态读取。
+# 默认生图适配器到点只停止等待、任务转 uncertain，不取消已发出的付费请求（#731）；其他适配器仍被 wait_for 取消。
 PROJECT_AGENT_TASK_TIMEOUT_SECONDS = 15 * 60
 
 agent_image_adapter = None

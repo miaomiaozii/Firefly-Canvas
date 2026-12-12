@@ -69,7 +69,7 @@ def test_model_bounds_582_local_edit_stops_before_dispatch(monkeypatch):
     async def never_dispatch(_request):
         pytest.fail('unsupported 4K reached the adapter')
 
-    monkeypatch.setattr(main, 'project_agent_default_image_adapter', never_dispatch)
+    monkeypatch.setattr(main, 'project_routed_image_candidates', never_dispatch)
     with pytest.raises(ModelRoutingError) as error:
         asyncio.run(main.project_local_edit_online_adapter({
             'project_id': 'synthetic', 'input_asset_id': 'reference', 'prompt': 'offline', 'resolution': '4k',

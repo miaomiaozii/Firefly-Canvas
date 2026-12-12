@@ -164,7 +164,7 @@ def local_edit_result(monkeypatch):
     monkeypatch.setattr(main, 'route_image_generation',
                         lambda *_args, **_kwargs: SimpleNamespace(provider_id='custom-api', model='image-model'))
     monkeypatch.setattr(main, 'load_api_providers', lambda: [])
-    monkeypatch.setattr(main, 'project_agent_default_image_adapter', agent)
+    monkeypatch.setattr(main, 'project_routed_image_candidates', agent)
     return result
 
 

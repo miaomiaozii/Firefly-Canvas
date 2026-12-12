@@ -4105,8 +4105,12 @@ async def _replay_project_image_receipt(project_id, payload, receipt, idempotenc
     })
 
 
-async def create_project_image_task_core(project_id: str, payload: ProjectImageGenerationRequest, *, prepared=None, hooks=None, partial_retry=False):
-    """Admit browser and Agent requests before any provider work. Internal hooks may journal the writes."""
+async def create_project_image_task_core(project_id: str, payload: ProjectImageGenerationRequest, *, prepared=None, hooks=None, partial_retry=False, schedule=None):
+    """Admit browser and Agent requests before any provider work. Internal hooks may journal the writes.
+
+    ``schedule`` lets an Agent plan worker run the image task in its own loop (#731): its thread already
+    occupies the shared generation executor, so queueing the paid work behind it could starve.
+    """
     try:
         require_canvas_image_provider(payload.provider_id)
         opened = await asyncio.to_thread(_app_main.project_store_call, 'open_project', project_id)
@@ -4307,6 +4311,9 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         current_loop = asyncio.get_running_loop()
         if hooks:
             future = hooks.schedule(functools.partial(run_project_image_task, task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'], hooks=hooks))
+        elif schedule is not None:
+            future = schedule(functools.partial(_run_executor_image_task, task_id, project_id, payload, request_snapshot,
+                                                route, registered_canvas['revision'], **retry_options))
         elif _app_main.GLOBAL_LOOP is current_loop:
             future = current_loop.create_task(run_project_image_task(
                 task_id, project_id, payload, request_snapshot, route, registered_canvas['revision'], **retry_options))

@@ -297,7 +297,7 @@ class LocalEditApiTests(unittest.TestCase):
 
         with patch.object(main, "route_image_generation", return_value=SimpleNamespace(provider_id="custom-api", model="image-model")), \
              patch.object(main, "load_api_providers", return_value=[]), \
-             patch.object(main, "project_agent_default_image_adapter", fake_agent):
+             patch.object(main, "project_routed_image_candidates", fake_agent):
             actual = asyncio.run(main.project_local_edit_online_adapter({
                 "project_id": "project-1", "input_asset_id": "asset-1",
                 "reference_asset_ids": ["asset-1"], "prompt": "online",

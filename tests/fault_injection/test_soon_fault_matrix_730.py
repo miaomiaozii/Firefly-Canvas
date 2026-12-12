@@ -5,7 +5,6 @@ xfail that names the owning ticket, and it only xfails on exactly those invarian
 or a listed gap that silently closes, fails the run.
 """
 import asyncio
-import base64
 import hashlib
 import io
 import json
@@ -88,11 +87,7 @@ AGENT_CELLS = [('d03-503-unbilled', 'C3', 'A1'), ('d04-503-billed', 'C3', 'A1'),
 
 # Invariant gaps main still has, keyed by cell id → {invariant: owning tickets}. Drop an entry when its ticket
 # lands; the strict xfail turns the first green run into a failure so the table cannot go stale.
-KNOWN = {
-    # The default Agent adapter keeps no receipt and reports its own timeout as "任务已安全失败" (#731).
-    'd04-503-billed-C3-A2': {'①': '#731', '⑤': '#734'},
-    'd07-hang-C1-A2': {'①': '#731', '④': '#731', '⑤': '#734'},
-}
+KNOWN = {}
 
 
 class KnownGap(Exception):
@@ -385,18 +380,28 @@ def _run_agent_batch(h):
 
 
 def _matrix_run_adapter(h):
-    run = TaskRun(f'agent_img_{uuid.uuid4().hex}', 1, time.monotonic())
-    request = {'project_id': h.pid, 'task_id': run.task_id, 'prompt': _PROMPT, 'count': 1,
-               'params': {'provider_id': _PROVIDER, 'model': h.model, 'size': '1024x1024',
-                          'reference_asset_ids': h.refs, **h.extra}}
-    try:
-        result = asyncio.run(agents._agent_call_adapter(request, 'image'))
-    except Exception as exc:  # the adapter's failure text is part of what is under test
-        run.status, run.payload, run.returned = 'failed', {'error': str(exc)}, []
-    else:
-        run.status, run.payload = 'succeeded', {'images': len(result['images'])}
-        run.returned = [base64.b64decode(item['value']) for item in result['images'] if item.get('type') == 'b64']
-    run.elapsed = time.monotonic() - run.started
+    # The adapter only admits a task-layer job; the Agent plan worker owns the deadline and the outcome
+    # copy (#731), so A2 runs a whole plan task.
+    task_id = f'agent-task-730-{uuid.uuid4().hex[:8]}'
+    task = {'task_id': task_id, 'plan_id': 'plan-730', 'index': 0, 'kind': 'image', 'model_type': 'online-image',
+            'count': 1, 'prompt': _PROMPT, 'references': [], 'dependencies': [], 'result_node_id': 'result',
+            'params': {'provider_id': _PROVIDER, 'model': h.model, 'size': '1024x1024',
+                       'reference_asset_ids': h.refs, **h.extra}}
+    actor = h.store.find_canvas_node(h.pid, 'actor')
+    plan = {'plan_id': 'plan-730', 'status': 'running', 'tasks': [{**task, 'status': 'queued'}],
+            'executions': [{'execution_id': 'exec-730', 'status': 'running', 'tasks': [{'task_id': task_id}]}]}
+    h.store.apply_mutations(h.pid, [
+        {'op': 'upsert_node', 'node': {**actor, 'agent_plan': plan}},
+        {'op': 'upsert_node', 'node': agents._agent_task_node(task, agent_id='actor', execution_id='exec-730')},
+    ], base_revision=h.store.canvas(h.pid)['revision'])
+    started = time.monotonic()
+    agents._agent_submit_task(task, h.pid, 'actor', 'exec-730').result(timeout=TASK_TIMEOUT + GRACE + 30)
+    elapsed = time.monotonic() - started
+    node = h.store.find_canvas_node(h.pid, task_id)
+    # The history record and the log tags carry the task-layer id, so the run is named by it.
+    run = TaskRun(str(node.get('image_task_id') or task_id), 1, started)
+    run.status, run.elapsed = node.get('status'), elapsed
+    run.payload = {key: node.get(key) for key in ('status', 'error', 'result')}
     return [run]
 
 
@@ -424,7 +429,6 @@ def _evaluate(h, runs, channel, *, interleave=False):
     assert all(path.endswith(_CHANNEL_PATHS[channel]) for path in paths), f'{channel} cell posted to {paths}'
     with h.reopen() as reader:
         canvas = reader.canvas(h.pid)
-        # A2 never touches the canvas, so the result node may not have been persisted yet.
         node = next((node for node in canvas['nodes'] if node['id'] == 'result'), {})
         delivered = {hashlib.sha256(Path(reader.media_record(h.pid, image['asset_id'])['path']).read_bytes()).hexdigest()
                      for image in node.get('images') or [] if image.get('asset_id')}

@@ -17,6 +17,22 @@ def _agent_result_node(task: Mapping[str, Any], *, agent_id: str, execution_id: 
         return {'id': result_node_id, 'type': NODE_TYPE_PROMPT, 'title': 'Agent 提示词结果', 'x': 0, 'y': 0, 'text': '', 'source_agent_task_id': str(task.get('task_id') or ''), 'outputKind': 'prompt', 'generationState': 'queued', 'agent_id': agent_id, 'agent_task_id': str(task.get('task_id') or ''), 'execution_id': execution_id, 'created_at': _svc._main('now_ms')(), 'x': float(x if x is not None else task.get('result_x') or 0), 'y': float(y if y is not None else task.get('result_y') or 0), 'w': int(w or task.get('result_w') or 300), 'h': int(h or task.get('result_h') or 236)}
     return {'id': result_node_id, 'type': NODE_TYPE_IMAGE, 'title': 'Agent 图片结果' if kind == 'image' else 'Agent 视频结果', 'x': 0, 'y': 0, 'images': [], 'outputKind': kind, 'pending': int(task.get('count') or 1), 'running': False, 'agent_id': agent_id, 'agent_task_id': str(task.get('task_id') or ''), 'execution_id': execution_id, 'created_at': _svc._main('now_ms')(), 'x': float(x if x is not None else task.get('result_x') or 0), 'y': float(y if y is not None else task.get('result_y') or 0), 'w': int(w or task.get('result_w') or 300), 'h': int(h or task.get('result_h') or 236)}
 
+class AgentOutcomeUnknown(RuntimeError):
+    """The online call may have been billed, so the task must end as uncertain, never as a safe failure."""
+
+
+_AGENT_ADAPTER_DEADLINE_COPY = ('Agent 等待在线适配器超时：服务商可能仍在生成，可能已扣费。'
+                                '系统不会自动重新提交；请先核对服务商账单和结果节点，再决定是否重新生成。')
+_AGENT_IMAGE_DEADLINE_COPY = ('已超过 Agent 等待时限，在线生图请求仍在进行，可能已扣费。'
+                              '系统没有取消该请求，也不会重新提交；结果会继续写入结果节点，未落地时可在结果节点取回。')
+_AGENT_IMAGE_UNSETTLED_COPY = ('在线生图请求结果未确认，可能已扣费。系统不会重新提交；'
+                               '请在结果节点取回，或核对服务商账单后再决定是否重新生成。')
+
+
+def _agent_task_timeout_seconds() -> float:
+    return max(1, float(_svc._main('PROJECT_AGENT_TASK_TIMEOUT_SECONDS')))
+
+
 async def _agent_call_adapter(task_request: Dict[str, Any], kind: str) -> Any:
     adapter = _svc._main('agent_image_adapter') if kind == 'image' else _svc._main('agent_video_adapter')
     if adapter is None:
@@ -24,9 +40,10 @@ async def _agent_call_adapter(task_request: Dict[str, Any], kind: str) -> Any:
     result = adapter(task_request)
     if inspect.isawaitable(result):
         try:
-            return await asyncio.wait_for(result, timeout=max(1, float(_svc._main('PROJECT_AGENT_TASK_TIMEOUT_SECONDS'))))
+            return await asyncio.wait_for(result, timeout=_agent_task_timeout_seconds())
         except asyncio.TimeoutError as exc:
-            raise RuntimeError('Agent 在线适配器超时，任务已安全失败') from exc
+            # wait_for has already cancelled the adapter; a request it sent may still be billed.
+            raise AgentOutcomeUnknown(_AGENT_ADAPTER_DEADLINE_COPY) from exc
     return result
 
 def _agent_dispatch_dependents(project_id: str, agent_id: str, execution_id: str) -> None:
@@ -322,15 +339,7 @@ def project_agent_connected_inputs(project_id: str, canvas: Mapping[str, Any], n
             media.append({'asset_id': asset_id, 'kind': actual_kind, 'name': str(record.get('name') or item.get('name') or asset_id)[:160]})
     return {'prompt': '\n\n'.join(prompts).strip(), 'prompts': prompts, 'prompt_node_ids': prompt_node_ids, 'media': media}
 
-async def project_agent_default_image_adapter(task_request: Dict[str, Any]) -> Dict[str, Any]:
-    """Route one Agent image task through the existing online image boundary.
-
-    This wrapper deliberately returns adapter candidates only.  The Agent
-    worker remains the single owner of project-media archiving, result-node
-    completion, and Agent history, so a provider failure cannot silently look
-    successful or create a second generation record.
-    """
-    project_id = str(task_request.get('project_id') or '')
+def _agent_image_route(task_request: Mapping[str, Any]) -> Tuple[Any, Any, List[str]]:
     params = task_request.get('params') if isinstance(task_request.get('params'), dict) else {}
     prompt = str(task_request.get('prompt') or '').strip()
     reference_ids = [str(value).strip() for value in params.get('reference_asset_ids') or [] if str(value).strip()]
@@ -340,6 +349,60 @@ async def project_agent_default_image_adapter(task_request: Dict[str, Any]) -> D
     if not model_hint and str(task_request.get('model_type') or '').strip() not in {'', 'online-image', 'image'}:
         model_hint = str(task_request.get('model_type') or '').strip()
     route = _svc._main('route_image_generation')(request_snapshot, providers, provider_id=str(params.get('provider_id') or ''), model=model_hint)
+    return request_snapshot, route, reference_ids
+
+
+async def project_agent_default_image_adapter(task_request: Dict[str, Any]) -> Dict[str, Any]:
+    """Admit one Agent plan image task into the project image task layer (#731).
+
+    The task layer owns the receipt, slot records, archiving, result node and history, so the Agent
+    worker can stop waiting at its deadline without cancelling a request that may already be billed.
+    Returns ``{'image_task': {'task_id', 'worker'}}``; the worker runs in the caller's loop.
+    """
+    from app.routers import api_project_library
+    project_id = str(task_request.get('project_id') or '')
+    task_id = str(task_request.get('task_id') or '')
+    request_snapshot, route, reference_ids = _agent_image_route(task_request)
+    # The route is resolved once here; manual mode keeps the task layer from re-routing to another channel.
+    fields = {'prompt': request_snapshot.prompt, 'routing_mode': 'manual', 'provider_id': route.provider_id, 'model': route.model, 'size': request_snapshot.size, 'width': request_snapshot.width, 'height': request_snapshot.height, 'aspect_ratio': request_snapshot.aspect_ratio, 'resolution': request_snapshot.resolution, 'quality': request_snapshot.quality, 'n': request_snapshot.count, 'reference_asset_ids': reference_ids, 'result_node_id': str(task_request.get('result_node_id') or f'{task_id}-result')}
+    workers: List[asyncio.Task] = []
+
+    def schedule(run):
+        worker = asyncio.get_running_loop().create_task(run())
+        workers.append(worker)
+        # Shutdown cancels and gathers PROJECT_IMAGE_GENERATION_FUTURES from its own loop; a running
+        # concurrent Future ignores cancel(), and the worker itself is drained via _EXECUTOR_IMAGE_WORKERS.
+        mirror: Future = Future()
+        mirror.set_running_or_notify_cancel()
+        worker.add_done_callback(lambda _done: mirror.set_result(None))
+        return mirror
+
+    for _attempt in range(8):
+        opened = await asyncio.to_thread(_svc._main('project_store_call'), 'open_project', project_id)
+        payload = ProjectImageGenerationRequest(**fields, base_revision=int(opened['canvas'].get('revision') or 0))
+        try:
+            response = await api_project_library.create_project_image_task_core(project_id, payload, schedule=schedule)
+        except HTTPException as exc:
+            if exc.status_code == 409 and isinstance(exc.detail, dict) and 'canvas' in exc.detail:
+                continue
+            raise
+        break
+    else:
+        raise ProjectStoreError('Agent 生图任务登记时画布持续变更，未调用在线模型')
+    image_task_id = str(json.loads(response.body).get('task_id') or '')
+    if not workers:
+        raise ProjectStoreError('Agent 生图任务没有开始执行')
+    return {'image_task': {'task_id': image_task_id, 'worker': workers[0]}, 'route': route.to_dict()}
+
+
+async def project_routed_image_candidates(task_request: Dict[str, Any]) -> Dict[str, Any]:
+    """Return raw candidates for one routed image call; the caller archives them (local edit).
+
+    No receipt is kept here, so receipt-only channels (Runware NB3, H3 queue) reject the call.
+    """
+    project_id = str(task_request.get('project_id') or '')
+    request_snapshot, route, reference_ids = _agent_image_route(task_request)
+    prompt = request_snapshot.prompt
     references = await asyncio.to_thread(_svc.project_image_references, project_id, reference_ids)
     image_parameters = {'width': request_snapshot.width, 'height': request_snapshot.height, 'aspect_ratio': request_snapshot.aspect_ratio, 'resolution': request_snapshot.resolution, 'media_type': 'image', 'agent_idempotency_key': str(task_request.get('idempotency_key') or task_request.get('task_id') or '')}
     candidates: List[Dict[str, Any]] = []
@@ -426,6 +489,57 @@ def _agent_update_plan(project_id: str, agent_id: str, plan_id: str, *, task_upd
             continue
     raise ProjectStoreError(f'Agent 计划 {plan_id} 状态保存冲突，状态需要恢复')
 
+def _agent_record_image_outcome(task_id: str, project_id: str, agent_id: str, task: Mapping[str, Any], execution_id: str, status: str, *, image_task_id: str, error: str='', media: List[Mapping[str, Any]]=(), history_id: str='') -> None:
+    at = _svc._main('now_ms')()
+    result = {'image_task_id': image_task_id, 'result_node_id': str(task.get('result_node_id') or f'{task_id}-result'), **({'media': copy.deepcopy(list(media))} if media else {}), **({'history_id': history_id} if history_id else {})}
+    _svc._main('_agent_set_task_node')(project_id, task_id, status=status, completed_at=at, result=result, error=error[:1000], image_task_id=image_task_id)
+    # error='' clears the deadline copy once a late result lands.
+    _agent_mark_task_terminal(project_id, agent_id, str(task.get('plan_id') or ''), execution_id, task_id, status, completed_at=at, error=error[:1000], image_task_id=image_task_id, **({'outputs': copy.deepcopy(list(media))} if media else {}))
+    with PROJECT_AGENT_TASKS_LOCK:
+        PROJECT_AGENT_TASKS[task_id].update({'status': status, 'result': {'status': status, 'task_id': task_id, **result}, 'error': error[:1000], 'updated_at': time.time()})
+
+
+async def _agent_settle_image_task(task_id: str, project_id: str, agent_id: str, task: Mapping[str, Any], execution_id: str, image_task: Mapping[str, Any], deadline: float) -> None:
+    """Mirror a task-layer image task onto the Agent task without ever cancelling it (#731)."""
+    from app.routers import api_project_library
+    image_task_id = str(image_task.get('task_id') or '')
+    record = functools.partial(_agent_record_image_outcome, task_id, project_id, agent_id, task, execution_id, image_task_id=image_task_id)
+    try:
+        worker = image_task['worker']
+        done, _pending = await asyncio.wait({worker}, timeout=max(0.0, deadline - time.monotonic()))
+        if not done:
+            record('uncertain', error=_AGENT_IMAGE_DEADLINE_COPY)
+            # Bounded by the task layer's own hard timeout; cancelling here could lose a billed image.
+            await asyncio.wait({worker})
+        with CANVAS_TASK_LOCK:
+            snapshot = copy.deepcopy(CANVAS_TASKS.get(image_task_id) or {})
+        status = str(snapshot.get('status') or '')
+        result = snapshot.get('result') if isinstance(snapshot.get('result'), dict) else {}
+        # Canvas nodes may only reference project media ids, so the API url of image_items stays out.
+        media = [{key: value for key, value in item.items() if key != 'url'}
+                 for item in result.get('image_items') or [] if isinstance(item, dict) and item.get('asset_id')]
+        history_id = str(result.get('history_id') or (result.get('history_record') or {}).get('id') or '')
+        error = str(snapshot.get('error') or '')
+        if status == 'succeeded':
+            record('succeeded', media=media, history_id=history_id)
+        elif status == 'cancelled':
+            record('cancelled', error=error or '任务已取消', media=media, history_id=history_id)
+        elif status in {'failed', 'timeout', 'partial_failed'} and not (
+                snapshot.get('submission_unknown') or api_project_library._public_image_task(snapshot).get('can_recover')):
+            record('failed', error=error or '在线生图失败', media=media, history_id=history_id)
+        else:
+            # Includes shutdown before the worker settled: the receipt stays on the result node for recovery.
+            record('uncertain', error=_AGENT_IMAGE_UNSETTLED_COPY + (f'（{error}）' if error else ''), media=media, history_id=history_id)
+        await asyncio.to_thread(_svc._main('project_store_call'), 'flush', project_id)
+    except Exception as exc:
+        logger.exception(f'[gen-task {image_task_id}] Agent task {task_id} could not mirror the image task outcome')
+        try:
+            record('uncertain', error=f'{_AGENT_IMAGE_UNSETTLED_COPY}（{exc}）')
+        except Exception:
+            with PROJECT_AGENT_TASKS_LOCK:
+                PROJECT_AGENT_TASKS[task_id].update({'status': 'uncertain', 'error': _AGENT_IMAGE_UNSETTLED_COPY, 'updated_at': time.time()})
+
+
 async def run_project_agent_task(task_id: str, project_id: str, agent_id: str, task: Dict[str, Any], execution_id: str) -> None:
     """Run one confirmed, persisted Agent task through its injected adapter."""
     task_id = str(task_id)
@@ -444,7 +558,7 @@ async def run_project_agent_task(task_id: str, project_id: str, agent_id: str, t
     if not task_prompt and isinstance(raw_params.get('prompt'), str):
         task_prompt = raw_params['prompt'].strip()
         task['prompt'] = task_prompt
-    request = {'project_id': project_id, 'agent_id': agent_id, 'plan_id': str(task.get('plan_id') or ''), 'execution_id': execution_id, 'task_id': task_id, 'kind': kind, 'model_type': str(task.get('model_type') or ''), 'prompt': task_prompt, 'params': raw_params, 'references': copy.deepcopy(task.get('references') or [])}
+    request = {'project_id': project_id, 'agent_id': agent_id, 'plan_id': str(task.get('plan_id') or ''), 'execution_id': execution_id, 'task_id': task_id, 'result_node_id': str(task.get('result_node_id') or f'{task_id}-result'), 'kind': kind, 'model_type': str(task.get('model_type') or ''), 'prompt': task_prompt, 'params': raw_params, 'references': copy.deepcopy(task.get('references') or [])}
     generated_items: List[Dict[str, Any]] = []
     history_record: Dict[str, Any]
     try:
@@ -484,7 +598,14 @@ async def run_project_agent_task(task_id: str, project_id: str, agent_id: str, t
             _svc._main('_agent_set_task_node')(project_id, task_id, status='cancelled', completed_at=_svc._main('now_ms')(), result=None, error='任务已取消')
             _agent_mark_task_terminal(project_id, agent_id, str(task.get('plan_id') or ''), execution_id, task_id, 'cancelled', completed_at=_svc._main('now_ms')())
             return
+        deadline = time.monotonic() + _agent_task_timeout_seconds()
         raw_result = await _agent_call_adapter(request, kind)
+        image_task = raw_result.get('image_task') if kind == 'image' and isinstance(raw_result, dict) else None
+        if isinstance(image_task, dict):
+            # From here the task layer owns the result node and history; the generic failure path below
+            # would overwrite them, so settlement never raises.
+            await _agent_settle_image_task(task_id, project_id, agent_id, task, execution_id, image_task, deadline)
+            return
         candidates = _agent_normalize_candidates(raw_result, kind)
         expected_count = int(task.get('count') or 1)
         if len(candidates) != expected_count:
@@ -526,6 +647,7 @@ async def run_project_agent_task(task_id: str, project_id: str, agent_id: str, t
             PROJECT_AGENT_TASKS[task_id].update({'status': 'succeeded', 'result': result, 'updated_at': time.time()})
     except Exception as exc:
         detail = str(getattr(exc, 'detail', None) or exc)
+        terminal_status = 'uncertain' if isinstance(exc, AgentOutcomeUnknown) else 'failed'
         failed_at = _svc._main('now_ms')()
         for generated in list(generated_items):
             asset_id = str(generated.get('asset_id') or '') if isinstance(generated, dict) else ''
@@ -537,7 +659,7 @@ async def run_project_agent_task(task_id: str, project_id: str, agent_id: str, t
         generated_items = []
         history_record = {'id': f'agent-generation-{task_id}', 'type': 'agent-prompt' if kind == 'prompt' else 'agent-image' if kind == 'image' else 'agent-video', 'status': 'failed', 'createdAt': started_at, 'completedAt': failed_at, 'runMs': max(0, failed_at - started_at), 'platform': 'Agent', 'model': str(task.get('model_type') or ''), 'parameters': copy.deepcopy(task.get('params') or {}), 'input_references': [_agent_history_output(project_id, item, str(item.get('kind') or 'image')) for item in task.get('references') or []], 'request': {'task_id': task_id, 'plan_id': str(task.get('plan_id') or ''), 'execution_id': execution_id}, 'agent_id': agent_id, 'task_id': task_id, 'plan_id': str(task.get('plan_id') or ''), 'execution_id': execution_id, 'prompt': str(task.get('prompt') or ''), 'created_at': started_at, 'completed_at': failed_at, 'model_type': str(task.get('model_type') or ''), 'params': copy.deepcopy(task.get('params') or {}), 'references': [{'asset_id': str(item.get('asset_id')), 'kind': str(item.get('kind') or '')} for item in task.get('references') or []], 'outputs': [], 'result_node_id': str(task.get('result_node_id') or f'{task_id}-result'), 'error': detail[:1000]}
         try:
-            _svc._main('_agent_set_task_node')(project_id, task_id, status='failed', completed_at=failed_at, result=None, error=detail[:1000])
+            _svc._main('_agent_set_task_node')(project_id, task_id, status=terminal_status, completed_at=failed_at, result=None, error=detail[:1000])
             for _attempt in range(8):
                 opened = _svc._main('project_store_call')('open_project', project_id)
                 result_node = next((node for node in opened['canvas'].get('nodes') or [] if str(node.get('id') or '') == str(task.get('result_node_id') or f'{task_id}-result')), None)
@@ -553,13 +675,13 @@ async def run_project_agent_task(task_id: str, project_id: str, agent_id: str, t
                     break
                 except RevisionConflict:
                     continue
-            _agent_mark_task_terminal(project_id, agent_id, str(task.get('plan_id') or ''), execution_id, task_id, 'failed', completed_at=failed_at, error=detail[:1000])
+            _agent_mark_task_terminal(project_id, agent_id, str(task.get('plan_id') or ''), execution_id, task_id, terminal_status, completed_at=failed_at, error=detail[:1000])
             _svc._main('project_store_call')('flush', project_id)
         except Exception:
             pass
-        result = {'status': 'failed', 'task_id': task_id, 'error': detail[:1000]}
+        result = {'status': terminal_status, 'task_id': task_id, 'error': detail[:1000]}
         with PROJECT_AGENT_TASKS_LOCK:
-            PROJECT_AGENT_TASKS[task_id].update({'status': 'failed', 'result': result, 'error': detail[:1000], 'updated_at': time.time()})
+            PROJECT_AGENT_TASKS[task_id].update({'status': terminal_status, 'result': result, 'error': detail[:1000], 'updated_at': time.time()})
 
 def _agent_active_counts(project_id: str, agent_id: str='') -> Tuple[int, int, int]:
     global_count = project_count = node_count = 0
