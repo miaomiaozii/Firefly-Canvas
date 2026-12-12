@@ -126,19 +126,6 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
         self.assertIn("if(failures.length){", self.source)
         self.assertNotIn("if(failures.length && !(node.images || []).length){", self.source)
 
-    def _assert_anchor_behavior(self, pattern):
-        result = subprocess.run(
-            ["node", "--test", "--test-reporter=tap", "--test-name-pattern", pattern,
-             "tests/canvas_module_units/test-authoritative-anchor-738.mjs"],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertRegex(result.stdout, r"(?m)^# pass 1$")
-        self.assertRegex(result.stdout, r"(?m)^# fail 0$")
-
-    def test_project_completion_projects_contiguous_receipt_until_complete_get_advances_cas(self):
-        self._assert_anchor_behavior("a contiguous terminal receipt")
-
     def test_project_submission_distinguishes_saved_intent_from_same_page_save_retry(self):
         self.assertIn("function upsertSmartGenerationSubmission(node, submission)", self.source)
         self.assertIn("requestPayload:{...payload}", self.source)
@@ -272,9 +259,6 @@ class ProjectImageGenerationUiContractTests(unittest.TestCase):
             ["positionUpdatedAt", "x", "y"],
             "位置守卫只能写 x/y/positionUpdatedAt，不得把本地媒体或 busy 形状写回",
         )
-
-    def test_project_merge_preserves_independent_pending_task_identities(self):
-        self._assert_anchor_behavior("independent terminal receipts survive an earlier complete GET")
 
     def test_loop_archives_old_output_before_task_registration(self):
         pattern = re.compile(
