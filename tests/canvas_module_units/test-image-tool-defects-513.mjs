@@ -77,7 +77,7 @@ test('Photoshop action stays in the toolbar but cannot send a video asset', asyn
         window:{}, canvas:{project_id:'project'},
         imageToolNodeEditable:()=>true, imageToolIsImage:item=>item?.kind === 'image',
         imageToolScope:()=>({}), imageToolItemAssetId:(_scope,item)=>item.asset_id,
-        imageToolColorProvenance:item=>item.edit, isLocalEditOriginalItem:()=>true,
+        imageToolColorProvenance:item=>item.edit, isLocalEditOriginalItem:()=>true, activeComposerNode:()=>null,
         psSendRoundTrip:async()=>calls.push('sent'),
     });
     const node={id:'node',type:'smart-image',images:[{asset_id:'owned',kind:'video'}]};

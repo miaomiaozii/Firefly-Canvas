@@ -229,15 +229,20 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #727: reuse both owners to size active and settled batches without inferring task identity.
         # #738: a proven rollback retires task projections along with the old save anchor.
         # #718: layer exports must share original media lookup, download verification and receipts.
-        self.assertEqual(rev["reverse_names"], 298)
-        self.assertEqual(rev["reverse_core_refs"], 1111)
-        self.assertEqual(rev["core_dominant_names"], 197)
-        self.assertEqual(rev["core_dominant_core_refs"], 905)
+        # #721: reuse project scope, placeholder geometry and the approved one-POST path.
+        self.assertEqual(rev["reverse_names"], 300)
+        self.assertEqual(rev["reverse_core_refs"], 1116)
+        self.assertEqual(rev["core_dominant_names"], 198)
+        self.assertEqual(rev["core_dominant_core_refs"], 908)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):
             row = rows[("canvas-connections.js", name)]
             self.assertEqual((row["core_refs"], row["owner_refs"], row["category"]), (core_refs, owner_refs, "hub"))
+        approved = rows[("canvas-generation-tasks.js", "submitApprovedImageGeneration")]
+        self.assertEqual((approved["core_refs"], approved["owner_refs"]), (1, 1))
+        current = rows[("canvas-image-editor.js", "imageToolScopeIsCurrent")]
+        self.assertEqual((current["core_refs"], current["owner_refs"]), (1, 2))
         psd = rows[("canvas-download.js", "downloadCanvasLayerPsd")]
         self.assertEqual((psd["core_refs"], psd["owner_refs"]), (1, 0))
         warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]

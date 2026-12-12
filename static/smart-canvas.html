@@ -764,7 +764,35 @@
         <div id="toast" class="toast" role="status"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
     </div>
-    <!-- #718：确认框必须在画布外，否则点击会取消分组选中，滚轮也会传给画布。 -->
+    <!-- #718、#721：确认框必须在画布外，否则点击会取消选中，滚轮也会传给画布。 -->
+    <dialog id="smartLayerSplitDialog" class="asset-dialog layer-export layer-split" aria-labelledby="layerSplitTitle" aria-describedby="layerSplitCost layerSplitTime">
+        <div class="asset-dialog-title">
+            <svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>
+            <span id="layerSplitTitle" data-i18n="smart.layerSplitTitle">图层拆分</span>
+            <span data-group></span>
+        </div>
+        <div class="layer-export-head">
+            <label><span data-i18n="smart.layerSplitCount">层数</span>
+                <select data-count class="asset-dialog-input"><option>3</option><option selected>4</option><option>5</option><option>6</option></select>
+            </label>
+            <span data-i18n="smart.layerSplitNames">层名（选填，从底层到顶层）</span>
+        </div>
+        <div class="layer-split-names">
+            <input class="asset-dialog-input" type="text" data-layer-name maxlength="80">
+            <input class="asset-dialog-input" type="text" data-layer-name maxlength="80">
+            <input class="asset-dialog-input" type="text" data-layer-name maxlength="80">
+            <input class="asset-dialog-input" type="text" data-layer-name maxlength="80">
+            <input class="asset-dialog-input" type="text" data-layer-name maxlength="80">
+            <input class="asset-dialog-input" type="text" data-layer-name maxlength="80">
+        </div>
+        <label class="layer-split-repair"><input type="checkbox" data-repair checked><span data-i18n="smart.layerSplitRepair">背景保留原图未遮挡像素</span></label>
+        <div id="layerSplitCost" data-i18n="smart.layerSplitCost">约 0.12 积分/次，以服务商实际扣费为准</div>
+        <div id="layerSplitTime" data-i18n="smart.layerSplitTime">通常需要 2–5 分钟。服务商网关大约 2 分钟会断开连接，之后会自动按任务号取回结果，不会重新提交，也不会重复扣费。</div>
+        <div class="asset-dialog-actions">
+            <button class="asset-dialog-btn secondary" type="button" data-cancel data-i18n="common.cancel">取消</button>
+            <button class="asset-dialog-btn primary" type="button" data-submit data-i18n="smart.layerSplitSubmit">确认并拆分</button>
+        </div>
+    </dialog>
     <dialog id="smartLayerExportDialog" class="asset-dialog layer-export" aria-labelledby="layerExportTitle">
         <div class="asset-dialog-title">
             <svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>

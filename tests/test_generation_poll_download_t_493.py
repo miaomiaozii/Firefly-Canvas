@@ -310,9 +310,14 @@ def test_recovery_uses_queue_model_preserves_stored_identity(ns, monkeypatch, gl
               'model_protocols':{'chosen':'openai'},'model_request_modes':{'chosen':'openai-json'}}
     app=types.SimpleNamespace(api_headers=ns['api_headers'],get_api_provider_required=lambda *a,**k:provider,
                               project_store_call=lambda *a:None)
+
+    def queue_images(raw, *, preserve_url_slots=False):
+        assert preserve_url_slots is False
+        return raw['images']
+
     ns.update(_app_main=app, recover_project_image_task=lambda *a,**k:({},{}), soon_native_recovery=soon_native_recovery,
               ResultLinkExpired=type('Expired',(RuntimeError,),{}), ResultRecoveryPending=type('Pending',(RuntimeError,),{}),
-              EXPIRED='expired', extract_images=lambda raw:raw['images'],
+              EXPIRED='expired', extract_images=queue_images,
               result_metadata=lambda candidate,raw,now: candidate)
     modules={'firefly_generation':{'is_soon_provider':ns['is_soon_provider']},
              'app':{'__path__':[]},'app.services':{'__path__':[], 'soon_h3_fal':soon_h3_fal},  # 隔离装配，但保留真实模型路由

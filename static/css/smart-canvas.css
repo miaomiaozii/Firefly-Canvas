@@ -1500,6 +1500,13 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .layer-export [data-warning]:not(:empty), .layer-export [data-error]:not(:empty) { margin-top:10px; line-height:1.6; white-space:pre-line; overflow-wrap:anywhere; }
 .layer-export [data-error] { color:var(--danger); }
 .layer-export .asset-dialog-actions { margin-top:16px; }
+.layer-split label { display:flex; align-items:center; gap:8px; }
+.layer-split select { width:auto; padding:0 8px; }
+.layer-split-names { display:grid; gap:6px; }
+.layer-split-names input { padding:4px 10px; }
+.layer-split-repair { margin:14px 0; accent-color:var(--accent); }
+#layerSplitCost { font-weight:700; }
+#layerSplitTime { margin-top:6px; color:var(--muted); line-height:1.6; }
 .smart-batch-rename-field { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:10px; font-size:12px; font-weight:600; color:var(--muted); }
 .smart-batch-rename-field span { flex:0 0 auto; }
 .smart-batch-rename-field input, .smart-batch-rename-field select { flex:1; height:34px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--text); outline:none; padding:0 10px; font-size:12px; font-weight:600; }
@@ -1712,6 +1719,11 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .smart-group-node .node-body > .image-wrap { align-self:center; }
 .smart-group-card { width:100%; height:100%; min-height:0; box-sizing:border-box; display:flex; flex-direction:column; gap:8px; }
 .smart-group-card.has-thumbs { overflow:hidden; }
+.smart-group-node:has(.layer-split-group) { padding-top:3px; }
+.layer-split-group { gap:1px; min-width:0; }
+.layer-split-group .smart-group-summary > [title] { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text); }
+.layer-split-group .image-recovered-notice { position:static; flex:none; margin-left:auto; height:18px; padding-inline:5px; font-size:var(--font-micro); }
+.layer-split-mismatch { font-size:var(--font-micro); color:var(--muted); line-height:1.2; }
 .smart-group-card .smart-group-thumb-grid { flex:0 1 auto; align-self:center; max-width:100%; min-height:0; gap:12px; padding-right:0; }
 .smart-group-card .smart-group-single-thumb { flex:0 1 auto; align-self:center; max-width:100%; min-height:0; }
 .smart-group-summary { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:var(--font-caption); font-weight:800; }

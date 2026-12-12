@@ -859,6 +859,7 @@ class ResultDownloads:
                          'invocation_identity': provider_identity(invocation_provider,
                              self.app.api_headers(provider=invocation_provider, model=model), model=model),
                          **({'soon_reference_edit': True} if soon_reference_edit else {}),
+                         **({'layer_split': True} if ((history.get('request_payload') or {}).get('image_parameters') or {}).get('layer_split') else {}),
                          'projects_identity': self._projects_identity(),
                          'upstream_task_id': (extract_task_id(raw) or '') if isinstance(raw, dict) else '',
                          'items': [], 'history': copy.deepcopy(history),
@@ -932,6 +933,54 @@ class ResultDownloads:
         # Cancellation must not let Store.close race a still-running retrieval write (#493).
         return await run_blocking_to_completion(write, *args, **kwargs)
 
+    async def archive_layer_batch(self, project_id, history_id, item_ids, *, refresh=None, generation=None):
+        from app.services.agent_ops_async import run_blocking_to_completion
+        with self._worker():
+            queue = self._live_queue(history_id, project_id, generation)
+            generation = queue['generation']
+            results = await asyncio.gather(*(self.archive(history_id, item_id, refresh=refresh,
+                project_id=project_id, generation=generation) for item_id in item_ids), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            queue = self._live_queue(history_id, project_id, generation)
+            if all(item.get('output') for item in queue['items']):
+                return [item['output'] for item in queue['items']]
+            if not all(item.get('staged_sha256') for item in queue['items']):
+                return []  # Only the requested subset was retrieved.
+            return await run_blocking_to_completion(self._import_layer_batch, queue)
+
+    def _import_layer_batch(self, queue):
+        from app.services.layer_split_results import archive_layers, read_layer, MAX_BATCH_BYTES
+        project_id, history_id = queue['project_id'], queue['history_id']
+        self.validate(queue, project_id)
+        paths, images = [], []
+        for item in queue['items']:
+            path = Path(self.store.image_result_download_path(project_id, queue['node_id'], queue['task_id'],
+                        history_id, queue['generation'], item['id']))
+            if sum(map(len, images)) + path.stat().st_size > MAX_BATCH_BYTES:
+                raise ProjectStoreError('图层图片总量过大')
+            data = read_layer(path)
+            if hashlib.sha256(data).hexdigest() != item['staged_sha256']:
+                raise InvalidMutation('图层 SHA256 校验失败')
+            images.append(data)
+            paths.append(path)
+        history = queue['history']
+        outputs = archive_layers(self.app.project_store_call, project_id, history['request_payload'], images,
+                                 queue['items'], queue['task_id'], history.get('recovered_via'))
+        self.validate(queue, project_id)
+        # One sidecar write, so recovery can see either all normalized outputs or none.
+        with self.guard:
+            latest = self._live_queue(history_id, project_id, queue['generation'])
+            for item, output in zip(latest['items'], outputs, strict=True):
+                if item['output_id'] != output['output_id']:
+                    raise InvalidMutation('原图层结果槽已失效')
+                item.update(output=output, status='succeeded', error='')
+            self.save(latest)
+        for path in paths:
+            path.unlink(missing_ok=True)
+        return outputs
+
     async def archive(self, history_id, item_id, *, refresh=None, agent_recovery=False,
                       project_id=None, generation=None):
         with self._worker():
@@ -964,6 +1013,12 @@ class ResultDownloads:
 
             path = Path(await self._mutate('image_result_download_path', queue['project_id'], queue['node_id'],
                                           queue['task_id'], history_id, queue['generation'], item_id, **scope))
+            from app.services.agent_ops_async import run_blocking_to_completion
+            if item.get('staged_sha256'):
+                if path.is_file() and await run_blocking_to_completion(self._digest, path) == item['staged_sha256']:
+                    return None
+                item.pop('staged_sha256')
+                _clear_result_prefix(path, item, save)
             from app.services.image_transport import _capture_image_transport, record_image_decode, _IMAGE_OBSERVATION_SINK
             outer_sink = _IMAGE_OBSERVATION_SINK.get()
             def observe(record):
@@ -988,7 +1043,6 @@ class ResultDownloads:
                     finally:
                         _PRIVATE_DOWNLOAD.reset(token)
                     from app.core import generated_image_filename, generated_image_has_alpha, validate_generated_image
-                    from app.services.agent_ops_async import run_blocking_to_completion
                     # #722：校验和透明检测都要解码整张图（4K 约 130-165 ms），哈希要读整个文件，都不能占着事件循环。
                     # 取消时要等线程放开文件再退出：一退出就释放结果槽锁，下一次取回会删这个文件，Windows 删不掉打开着的文件。
                     try:
@@ -1004,6 +1058,11 @@ class ResultDownloads:
                         _clear_segments(path, item)
                         _clear_result_prefix(path, item, save)
                         raise
+                    if queue.get('layer_split'):
+                        # #721: foreground alpha from every slot is needed before even Layer0 can be imported.
+                        item.update(staged_sha256=digest, status='succeeded', error='', downloaded_bytes=path.stat().st_size)
+                        save()
+                        return None
                     alpha = {'has_alpha': True} if await run_blocking_to_completion(generated_image_has_alpha, path) else {}
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
@@ -1159,11 +1218,14 @@ class ResultDownloads:
                     self.save(queue)
                 await self._mutate('update_image_result_download', project_id, queue['node_id'], queue['task_id'],
                                    history_id, queue['generation'], self.public(queue))
-            results = await asyncio.gather(*(self._retrieve_one(project_id, history_id, item_id, refresh, writer, generation)
-                                             for item_id in selected), return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            if queue.get('layer_split'):
+                await self.archive_layer_batch(project_id, history_id, selected, refresh=refresh, generation=generation)
+            else:
+                results = await asyncio.gather(*(self._retrieve_one(project_id, history_id, item_id, refresh, writer, generation)
+                                                 for item_id in selected), return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
             async with writer:
                 with self.guard:
                     queue = self._live_queue(history_id, project_id, generation)

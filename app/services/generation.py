@@ -15,7 +15,7 @@ from app.media_types import (MEDIA_EXTENSIONS as _MEDIA_EXTENSIONS, MEDIA_PROBE_
                              sniff_media_type as _sniff_media_type, validated_image_format_metadata)
 from firefly_diagnostics import emit as _diag_emit
 from firefly_generation import (GEMINI_NATIVE_NB3_MODEL, SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_gemini_nb3_native_route, is_soon_openrouter_video_model, is_soon_provider,
-                                match_bounded_image_model_spec, match_seedream_image_spec,
+                                is_soon_native_layer_split_route, match_bounded_image_model_spec, match_seedream_image_spec,
                                 soon_gemini_native_model, soon_image_size_alignment)
 from .generation_failures import (AGENT_IMAGE_ATTEMPT, GeminiImageMissing, UpstreamImageFailure, classify_generation_failure,
                                   has_image_acceptance_evidence, mark_accepted, openai_image_submit_boundary,
@@ -127,14 +127,16 @@ def _reference_report(prepared, body_bytes, *, policy, resubmits=0, rejected_bod
             'references': [_reference_projection(r) for r in prepared]}
 
 
-async def _budgeted_json_send(client, build_request, prepared_refs, known_limit, *, send_request=None):
-    """#493 裁定落地：已知上限按基准实际序列化判定、超限只压发送副本（每轮最大者、first-fit）；
-    已知上限仍 413 → 转换一步至多重提一次；未知上限 → floor(被拒正文×0.85) 临时上限、最多 4 次重发，
-    不写回登记；压到编码底线仍被拒才最终失败，错误附每次被拒体积。报告写 _REFERENCE_PREPARATION。"""
+async def _budgeted_json_send(client, build_request, prepared_refs, known_limit, *, send_request=None,
+                              allow_resubmit=True):
+    """#493：只压发送副本，按实际序列化字节数从最大者开始 first-fit。
+    允许重发时，413 已知上限最多重提一次，未知上限用 floor(被拒正文×0.85) 最多重提四次且不写回。
+    #721 的一次授权不能因 413 变成多次提交。
+    """
     send = client.send if send_request is None else send_request
     holder = _REFERENCE_PREPARATION.get()
     if isinstance(holder, dict) and holder.get('__box__'):
-        holder['report'] = None  # 同一 box 跨多次 send：每次发送重置，报告对应最后一次 send
+        holder['report'] = None  # 同一 box 可跨多次发送，报告必须对应最后一次。
     else:
         clear_reference_preparation()
     if known_limit is not None:
@@ -144,7 +146,7 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit,
         if response.status_code == 413:
             movers = [r for r in prepared_refs if r.has_next_stage()]
             rejected = [len(request.content)]
-            if movers:
+            if allow_resubmit and movers:
                 max(movers, key=lambda r: (r.current_bytes, -r.index)).advance()
                 request = build_request(prepared_refs)
                 response = await send(request)
@@ -157,14 +159,13 @@ async def _budgeted_json_send(client, build_request, prepared_refs, known_limit,
     request = build_request(prepared_refs)
     response = await send(request)
     rejected_bodies, resubmits = [], 0
-    while response.status_code == 413 and resubmits < 4 and any(r.has_next_stage() for r in prepared_refs):
+    while allow_resubmit and response.status_code == 413 and resubmits < 4 and any(r.has_next_stage() for r in prepared_refs):
         rejected_bodies.append(len(request.content))
         target = _temporary_413_target(len(request.content))
         try:
             outcome = _prepare_budgeted_request(prepared_refs, build_request=build_request, local_bytes=target - 1)
         except HTTPException as exc:
-            # 裁定：压到编码底线仍达不到 synthetic 目标时，阶梯已全量推进（refs 就地变更），
-            # 仍应发送当前最优副本让供应商裁决；只有连体积都无法推进才最终失败。
+            # 临时目标不是供应商硬限制；只要还有更小的副本，就交由供应商裁决。
             best = build_request(prepared_refs)
             if not (isinstance(exc.detail, dict) and exc.detail.get('code') == 'request_body_floor_exceeded') \
                     or len(best.content) >= len(request.content):
@@ -1935,9 +1936,27 @@ def _with_soon_reference_nb3_format(image, model, image_parameters, soon_referen
     return image
 
 
+def _layer_split_transport(provider, endpoint, *, verify, **options):
+    from app.services import soon_native_recovery
+    if not soon_native_recovery.is_soon_native_endpoint(endpoint):
+        raise HTTPException(status_code=400, detail='图层拆分只支持 soon 原生 Nano Banana 3。')
+    # #721：拆分只允许一次 POST，哪怕传输层能证明请求体未写完也不能重发。
+    return _create_image_transport_client(provider, target_url=endpoint, max_upload_retries=0, verify=verify, **options)
+
+
 async def generate_gemini_provider_image(prompt, size, model, reference_images=None, provider=None, image_parameters=None,
                                          progress_callback=None):
-    if any(is_explicit_image_mask(ref) for ref in reference_images or []):
+    layer_split = isinstance(image_parameters, dict) and isinstance(image_parameters.get('layer_split'), dict)
+    if layer_split:
+        if not is_soon_native_layer_split_route(provider, model):
+            raise HTTPException(status_code=400, detail='图层拆分只支持 soon 原生 Nano Banana 3。')
+        if len(reference_images or ()) != 1:
+            raise HTTPException(status_code=400, detail='图层拆分只允许一张源图，不能附加其他参考图。')
+        source = reference_images[0]
+        role = source.get('role') if isinstance(source, Mapping) else getattr(source, 'role', '')
+        if str(role or '').strip().casefold() == 'mask':
+            raise HTTPException(status_code=400, detail='图层拆分不能使用蒙版。')
+    elif any(is_explicit_image_mask(ref) for ref in reference_images or []):
         raise HTTPException(status_code=400, detail=MASK_NEEDS_RUNWARE)
     model_name = gemini_model_name(soon_gemini_native_model(provider, model))
     endpoint = _svc.gemini_endpoint_url(provider, model_name)
@@ -1947,7 +1966,11 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     image_config = gemini_image_config(size, image_parameters, model=model_name)
     generation_config = {'responseModalities': ['TEXT', 'IMAGE'], 'imageConfig': image_config}
     requested_format = None
-    if model_name.casefold() == GEMINI_NATIVE_NB3_MODEL:
+    if layer_split:
+        # #721：模型混返背景 JPEG 和前景 RGBA PNG，不向上游统一指定格式或背景。
+        image_config['imageSize'] = '2K'
+        generation_config['thinkingConfig'] = {'thinkingLevel': 'HIGH'}
+    elif model_name.casefold() == GEMINI_NATIVE_NB3_MODEL:
         requested_format = _native_nb3_requested_format(image_parameters)
         gemini_mime, vertex_mime = _NATIVE_NB3_OUTPUT_FORMATS[requested_format]
         if vertex_mime:
@@ -1966,10 +1989,16 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
     from app.services import soon_native_recovery
     soon_native = soon_native_recovery.is_soon_native_endpoint(endpoint)
     recover_after = None
-    async with _create_image_transport_client(provider, client_factory=httpx.AsyncClient, phase_tag='generate', max_upload_retries=2, timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0), target_url=endpoint, direct=load_upstream_direct(), verify=await shared_tls_context()) as client:
+    options = dict(client_factory=httpx.AsyncClient, phase_tag='generate',
+                   timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0),
+                   direct=load_upstream_direct())
+    verify = await shared_tls_context()
+    transport = (_layer_split_transport(provider, endpoint, verify=verify, **options) if layer_split else
+                 _create_image_transport_client(provider, target_url=endpoint, max_upload_retries=2, verify=verify, **options))
+    async with transport as client:
         # #720: soon 网关截断后只能凭客户端任务号取回；没有回执入口时只带头，不取回。
         submit = (soon_native_recovery.NativeSubmit(client, provider, model, progress_callback=progress_callback,
-                                                    native_progress=requested_format is not None)
+                                                    native_progress=layer_split or requested_format is not None)
                   if soon_native else None)
 
         async def send_native(request):
@@ -1993,7 +2022,7 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
         try:
             response, _sent_request = await _budgeted_json_send(
                 client, build_gemini_request, prepared_refs, _lookup_known_body_limit(endpoint),
-                send_request=send_native)
+                send_request=send_native, allow_resubmit=not layer_split)
             if submit is not None and submit.retrievable(response=response):
                 recover_after = f'HTTP {response.status_code}'
             else:
@@ -2609,8 +2638,10 @@ async def run_provider_generation_with_backoff(provider_id: str, generate_callab
                                                retry_budget: Optional[Image429RetryBudget] = None, **kwargs):
     """Retry explicit 429 admission rejection, never ambiguous or accepted submission."""
     semaphore = _provider_generation_semaphore(str(provider_id or 'default'))
-    # Agent approval owns its business budget; MiniMax never authorizes automatic replay.
+    # Agent 自管预算；图层拆分与 MiniMax 即使在 429 下也不允许自动重发。
+    parameters = kwargs.get('image_parameters')
     single = (AGENT_IMAGE_ATTEMPT.get() or kwargs.get('approved_provider') is not None
+              or (isinstance(parameters, dict) and isinstance(parameters.get('layer_split'), dict))
               or _provider_generation_no_retry(str(provider_id or '')))
     max_attempts = 1 + Image429RetryBudget.MAX_RETRIES
     try:
@@ -3152,10 +3183,11 @@ async def _generate_ai_image_impl(prompt, size, quality, model, reference_images
     # #381: An unavailable selected provider must not silently route to another account.
     provider = approved_provider if approved_provider is not None else (
         _svc._main('get_api_provider_exact')(provider_id) if preserve_model else _svc._main('get_api_provider_required')(provider_id))
-    if image_requests_8k(size, image_parameters):
-        if not is_gemini_nb3_native_route(provider, model):
+    layer_split = isinstance(image_parameters, dict) and isinstance(image_parameters.get('layer_split'), dict)
+    if layer_split or image_requests_8k(size, image_parameters):
+        if not layer_split and not is_gemini_nb3_native_route(provider, model):
             raise HTTPException(status_code=400, detail='只有原生 Nano Banana 3 支持 8K。')
-        # The legacy Soon multipart edit endpoint only sends 1K/2K/4K. Keep 8K on generateContent even with references.
+        # soon 的自动参考图 edits 路由无法传递 thinkingConfig，也不支持 8K。
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, image_parameters,
                                                     progress_callback=progress_callback)
     from app.services import soon_h3_fal as h3

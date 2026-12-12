@@ -176,6 +176,11 @@ def auth(runtime, monkeypatch, tmp_path):
         # Stop the real project runner before archive/UI effects, not before its durable checkpoint.
         raise Captured()
     queue.checkpoint = checkpoint
+
+    def checkpoint_images(raw, *, preserve_url_slots=False):
+        assert preserve_url_slots is False
+        return [raw['image']]
+
     ns.update(_app_main=app, downloads=lambda a: queue, get_api_provider=lambda pid: current[0],
         CANVAS_TASKS={'local-task': {}}, CANVAS_TASK_LOCK=threading.RLock(),
         PROJECT_MEDIA_ADAPTER_PROJECT=ContextVar('auth493_project', default=None),
@@ -183,7 +188,7 @@ def auth(runtime, monkeypatch, tmp_path):
         project_image_executed_prompt=lambda p: p.prompt, update_project_image_task_progress=lambda *a, **k: None,
         image_generation_task_timeout_seconds=lambda: 10,
         PROJECT_IMAGE_PROGRESS_PHASES={}, recover_project_image_task=lambda *a, **k: ({}, {'status': 'download_failed'}),
-        extract_images=lambda raw: [raw['image']], _CandidateWriteFailure=type('_CandidateWriteFailure', (Exception,), {}))
+        extract_images=checkpoint_images, _CandidateWriteFailure=type('_CandidateWriteFailure', (Exception,), {}))
     bind_result_auth_ast('app/routers/api_project_library.py', {
         '_IMAGE_RECEIPT_KIND', '_image_slot_unresolved', 'run_project_image_task', '_recover_project_image_result_link',
         'project_image_task_cancel_requested', 'raise_if_project_image_task_cancelled', 'ImageGenerationTaskTimeout',
@@ -194,6 +199,7 @@ def auth(runtime, monkeypatch, tmp_path):
         current[0] = copy.deepcopy(saved)
         ns['_provider'] = current[0]
         payload = types.SimpleNamespace(prompt='offline regression', reference_asset_ids=[], output_format='png', n=1,
+            image_parameters=None,
             size='1024x1024', quality='high', idempotency_key='', result_node_id='result', model_dump=lambda: {'model': MODEL})
         snapshot = types.SimpleNamespace(width=1024, height=1024, aspect_ratio='1:1', resolution='1k', media_type='image')
         route = types.SimpleNamespace(provider_id=saved['id'], model=MODEL,

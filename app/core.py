@@ -67,7 +67,7 @@ from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import HTTPConnection
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from firefly_projects import InvalidMutation, ProjectNotFound, ProjectStore, ProjectStoreError, RevisionConflict
 from firefly_generation import GEMINI_NATIVE_NB3_MODEL, ImageGenerationRequest, ModelRoutingError, VIDEO_EXECUTION_PROTOCOLS, VideoGenerationRequest, apply_angle_preset, is_gemini_nb3_native_route, is_soon_gemini_native_image_model, normalize_video_model_capabilities
 from firefly_generation import checked_image_model, checked_image_models, match_seedream_image_spec
@@ -1352,7 +1352,32 @@ class OnlineImageRequest(BaseModel):
     n: int = 1
     reference_images: List[AIReference] = []
 
+class LayerSplitOptions(BaseModel, extra='forbid'):
+    count: int = Field(ge=3, le=6, strict=True)
+    names: List[str] = Field(default_factory=list, max_length=6)
+    repair_background: bool = Field(default=True, strict=True)
+
+
+class ProjectImageParameters(BaseModel, extra='forbid'):
+    layer_split: LayerSplitOptions
+
+
 class ProjectImageGenerationRequest(BaseModel):
+    # #721：旧请求的序列化值参与幂等比较，不能补一个空参数。
+    image_parameters: Optional[ProjectImageParameters] = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode='before')
+    @classmethod
+    def _reject_extra_split_inputs(cls, data):
+        if isinstance(data, dict) and data.get('image_parameters') is not None:
+            extra = data.keys() - cls.model_fields.keys()
+            # 浏览器历史会带空的 loop_intent；重启后的通用任务模型没有该字段。
+            if data.get('loop_intent') is None:
+                extra.discard('loop_intent')
+            if extra:
+                raise ValueError('图层拆分只接受单张原图，不支持附加输入')
+        return data
+
     prompt: str = Field(min_length=1, max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
     routing_mode: str = 'auto'
     provider_id: str = ''
@@ -2204,7 +2229,7 @@ def _gemini_markdown_images(candidates):
                     yield {'type': 'url', 'value': 'https' + value[value.index(':'):], 'https_only': True}
 
 
-def extract_images(data):
+def extract_images(data, *, preserve_url_slots=False):
     found = []
     seen = set()
 
@@ -2216,7 +2241,8 @@ def extract_images(data):
         if not value:
             return
         key = (img_type, value)
-        if key in seen:
+        # #721：有层序的 URL 即使相同也各占一层。data.url 别名和通用遍历仍去重。
+        if key in seen and not (preserve_url_slots and 'response_index' in item):
             return
         seen.add(key)
         found.append(item)

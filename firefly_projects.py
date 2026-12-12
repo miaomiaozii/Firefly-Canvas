@@ -16,7 +16,7 @@ import math
 import mimetypes
 from app.media_types import MEDIA_EXTENSIONS, media_kind, sniff_media_path, sniff_media_type
 import os
-from app.constants import NODE_TYPE_AGENT, NODE_TYPE_IMAGE, NODE_TYPE_LOCAL_EDIT
+from app.constants import NODE_TYPE_AGENT, NODE_TYPE_GROUP, NODE_TYPE_IMAGE, NODE_TYPE_LOCAL_EDIT
 from app import soon_h3_usage
 import re
 import shutil
@@ -4950,6 +4950,48 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         if partial:
             publication["outputIds"] = sorted(written_ids)
 
+    @staticmethod
+    def _group_image_layers(nodes, node, title, record):
+        # #721: match occurrences, not asset hashes. Equal transparent layers must remain editable separately.
+        outputs = record["outputs"]
+        by_id = {o["output_id"]: o for o in outputs}
+        layers = {item["output_id"]: item for item in node["images"] if item.get("output_id") in by_id}
+        if len(layers) != len(outputs):
+            raise InvalidMutation("拆分图层与生成记录不匹配")
+        node["images"] = [item for item in node["images"] if item.get("output_id") not in layers]
+        # A concurrent edit or pending peer owns the placeholder now; keep it outside the group.
+        reuse = not node["images"] and not node.get("pendingTasks") and not any(
+            g.get("type") == NODE_TYPE_GROUP and node["id"] in (g.get("items") or []) for g in nodes
+        )
+        x, y = round(node.get("x") or 0), round(node.get("y") or 0)
+        if not reuse:
+            node["title"] = title
+            x += 360
+        split = record["request_payload"]["image_parameters"]["layer_split"]
+        group = {
+            "id": f"group-{uuid.uuid4().hex}", "type": NODE_TYPE_GROUP, "title": title or "图层拆分",
+            "x": x - 24, "y": y - 56, "images": [], "items": [], "created_at": _now_ms(),
+            "layerSplit": {"requested": split["count"], "returned": len(outputs),
+                           "recovered": bool(record.get("recovered_via"))},
+        }
+        for index, output in enumerate(outputs):
+            image = layers[output["output_id"]]
+            if index == 0 and reuse:
+                member = node
+            else:
+                member = {"id": f"image-{uuid.uuid4().hex}", "type": NODE_TYPE_IMAGE, "created_at": _now_ms()}
+                nodes.append(member)
+            width = max(48, min(160, round(200 * image["natural_w"] / image["natural_h"])))
+            height = max(48, min(200, round(160 * image["natural_h"] / image["natural_w"])))
+            member.update(title=image["name"], images=[image], outputKind="image", scale=1,
+                          x=x + index * 12, y=y, w=width, h=height)
+            y += height + 36
+            group["items"].append(member["id"])
+            output["layer_node_id"] = member["id"]
+        group.update(w=max(300, 208 + (len(outputs) - 1) * 12), h=y - group["y"] - 12)
+        record["layer_group_id"] = group["id"]
+        nodes.append(group)
+
     def complete_media_generation(
         self,
         project_id: str,
@@ -5154,6 +5196,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     for item in clean_media:
                         remember_output(item)
             result_count = len(node.get("images") or [])
+            original_title = node.get("title")
             node["title"] = (
                 "Videos" if result_count > 1 else "Video"
             ) if media_kind == "video" else ("Group" if result_count > 1 else "Image")
@@ -5257,6 +5300,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 if current_record.get("result_download_slots"):
                     self._order_image_result_download_outputs(node, current_record)
                 self._order_browser_partial_retry(node, history, current_record)
+                if (not partial and current_record.get("status") == "succeeded" and clean_media
+                        and all("layer_index" in image for image in clean_media)
+                        and ((current_record.get("request_payload") or {}).get("image_parameters") or {}).get("layer_split")):
+                    self._group_image_layers(nodes, node, original_title, current_record)
             self._persist_settlement_history(project_id, history)
             soon_h3_usage.replace_history_usage(history_record, usage)
             # 去重账本不能随已删除的历史无限增长。

@@ -1999,12 +1999,18 @@ async function resolveSavedImageSubmission(nodeId, key, action){
         if(!saved && savedImageSubmissions() === scope) toast(tr('smart.projectSaveFailed'));
         return;
     }
-    const request = current.marker.requestPayload;
+    retireSavedImageSubmission(current.node, key);
+    await submitApprovedImageGeneration(current.node, current.marker);
+}
+
+// #721：明确确认只授权一次 POST。未收到回执时，沿用已保存标记的只读核对流程。
+async function submitApprovedImageGeneration(node, intent){
+    const scope = savedImageSubmissions();
+    const nodeId = node.id;
     const freshKey = `browser:${scope.projectId}:${globalThis.crypto?.randomUUID?.() || uid('generation')}`;
     const newMarkerKey = savedImageSubmissionKey(nodeId, freshKey);
-    retireSavedImageSubmission(current.node, key);
-    upsertSmartGenerationSubmission(current.node, {...current.marker, createdAt:nowMs(),
-        idempotencyKey:freshKey, requestPayload:{...request, idempotency_key:freshKey}});
+    upsertSmartGenerationSubmission(node, {...intent, createdAt:nowMs(),
+        idempotencyKey:freshKey, requestPayload:{...intent.requestPayload, idempotency_key:freshKey}});
     scope.states.set(newMarkerKey, 'sending');
     canvasCore.render();
     try {

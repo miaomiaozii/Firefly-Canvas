@@ -4,8 +4,8 @@
     const storageKey = 'ff.imageToolbar.usage.v1';
     const halfLife = 7 * 24 * 60 * 60 * 1000;
     const capacity = 4;
-    const order = ['preview','crop','flip','color','local-edit','outpaint','brush','grid','flip-vertical','restore','download','send-ps'];
-    const paid = new Set(['local-edit','outpaint']);
+    const order = ['preview','crop','flip','color','local-edit','layer-split','outpaint','brush','grid','flip-vertical','restore','download','send-ps'];
+    const paid = new Set(['local-edit','layer-split','outpaint']);
     const rootSelector = '[data-image-toolbar]';
     const barSelector = '.ff-image-toolbar__bar';
     const popupSelector = '[data-image-toolbar-popup]';

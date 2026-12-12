@@ -3632,6 +3632,8 @@ function renderDynamicParams(){
     restoreOpenControl(keepOpen);
     restoreDynamicParamsScroll(scrollState);
     if(imageParams) syncImageParamRows();
+    // 模型选择不重绘画布，但图层拆分是否可用跟随当前路由。
+    if(document.getElementById('smartImageToolbarHost')) scheduleSmartNodeFloatingMenuPosition();
     updatePromptPlaceholder();
     if(!isApiLikeEngine(settings.engine) || settings.apiKind === 'video') persistActiveSmartSettings();
     if(activeComposerNode()?.id) requestAnimationFrame(() => positionComposerForNode(activeComposerNode()));
@@ -11030,6 +11032,17 @@ function smartGroupBodyHtml(node){
     const groupThumbLayout = smartGroupThumbLayout(node);
     const refThumbs = groupThumbLayout?.refs || [];
     const members = smartGroupMembers(node);
+    if(!refThumbs.length && Number.isInteger(node.layerSplit?.requested)){
+        // 调整分组成员或移除单层不能改变模型实际返回的层数。
+        const {requested, returned, recovered} = node.layerSplit;
+        const title = node.title || tr('smart.layerSplitTitle');
+        return `<div class="smart-group-card layer-split-group">
+            <div class="smart-group-summary">${ico('layers')}<span title="${escapeAttr(title)}">${escapeHtml(title)}</span>
+                ${recovered ? `<span class="image-recovered-notice" role="status">${escapeHtml(tr('smart.recoveredAfterTimeout'))}</span>` : ''}
+            </div>
+            ${returned !== requested ? `<span class="layer-split-mismatch" role="status">${escapeHtml(trf('smart.layerSplitMismatch', {returned,requested}))}</span>` : ''}
+        </div>`;
+    }
     const counts = members.reduce((acc, member) => {
         if(member.type === NODE_TYPE_PROMPT) acc.prompt += 1;
         else if(member.type === NODE_TYPE_LOOP) acc.loop += 1;
@@ -11818,6 +11831,16 @@ function smartImageToolbarAnchor({imageOnly=false, bounds=null}={}){
     }
     return null;
 }
+function smartLayerSplitRoute(node){
+    if(node?.images?.length !== 1 || !isLocalEditOriginalItem(node.images[0])) return null;
+    const media = smartImageToolbarMedia(node);
+    if(!media.item?.url || !smartImageToolbarCanEdit(node, media)) return null;
+    const current = activeComposerNode()?.id === node.id ? settings : node.runSettings;
+    if(current?.engine !== 'api' || current.apiKind === 'video' || current.routingMode !== 'manual') return null;
+    const {providerId, selectedModel:model} = imageProviderSelection(current);
+    if(!model || apiProviderById(providerId)?.image_model_capabilities?.[model]?.layer_split !== true) return null;
+    return {provider_id:providerId, model};
+}
 function smartImageToolbarActions(node, media, multi){
     const {source, item, kind} = media;
     const image = kind === 'image' && source?.role !== 'mask';
@@ -11837,6 +11860,7 @@ function smartImageToolbarActions(node, media, multi){
         {key:'flip', icon:'flip-horizontal', label:flip, title:`${flip} (Shift+H)`, enabled:projectImage},
         {key:'color', icon:'sliders-horizontal', label:tr('imageToolbar.color'), enabled:projectImage && Boolean(item?.url)},
         {key:'local-edit', icon:'inpaint', label:tr('smart.localEditTitle'), enabled:oneImage && isLocalEditOriginalItem(source)},
+        {key:'layer-split', icon:'layers', label:tr('smart.layerSplitAction'), enabled:oneImage && Boolean(smartLayerSplitRoute(node))},
         {key:'outpaint', icon:'expand', label:tr('smart.nodeToolbarOutpaint'), enabled:oneImage},
         {key:'brush', icon:'paintbrush', label:tr('smart.nodeToolbarBrush'), enabled:oneImage},
         {key:'grid', icon:'grid-3x3', label:tr(imageCount > 1 ? 'smart.nodeToolbarGridJoin' : 'smart.nodeToolbarGridSplit'), enabled:oneImage},
@@ -12050,6 +12074,7 @@ function runSmartNodeToolbarAction(nodeId, action){
         if(smartImageToolbarPsConnected === true) void sendSmartNodeImageToPhotoshop(node, index);
         return;
     }
+    if(action === 'layer-split') return openSmartLayerSplit(node);
     if(action === 'local-edit'){
         createLocalEditNodeFromImage(nodeId, index);
         return;
@@ -12065,6 +12090,58 @@ function runSmartNodeToolbarAction(nodeId, action){
     if(action === 'grid' && canGridJoinCurrentNode()){
         setGridOperationMode('join');
     }
+}
+function openSmartLayerSplit(node){
+    const route = smartLayerSplitRoute(node);
+    const dialog = document.getElementById('smartLayerSplitDialog');
+    if(!route || dialog.open) return;
+    const scope = imageToolScope();
+    const sourceId = node.images[0].asset_id;
+    const count = dialog.querySelector('[data-count]');
+    const fields = [...dialog.querySelectorAll('[data-layer-name]')];
+    const repair = dialog.querySelector('[data-repair]');
+    dialog.querySelector('[data-group]').textContent = node.title || tr('smart.nodeTitleImage');
+    count.value = '4';
+    repair.checked = true;
+    fields.forEach((field, i) => {
+        field.value = '';
+        field.placeholder = i ? trf('smart.layerExportName', {n:i}) : tr('smart.background');
+        field.setAttribute('aria-label', field.placeholder);
+    });
+    count.onchange = () => fields.forEach((field, i) => { field.hidden = i >= Number(count.value); });
+    count.onchange();
+    dialog.onkeydown = event => event.stopPropagation();
+    const cancel = dialog.querySelector('[data-cancel]');
+    const submit = dialog.querySelector('[data-submit]');
+    dialog.addEventListener('close', () => {
+        if(!dialog.open) submit.onclick = cancel.onclick = count.onchange = dialog.onkeydown = null;
+    }, {once:true});
+    cancel.onclick = () => dialog.close();
+    submit.onclick = () => {
+        if(!dialog.open) return;
+        dialog.close();
+        const source = canvasState.nodes.find(item => item.id === node.id);
+        const current = smartLayerSplitRoute(source);
+        if(!imageToolScopeIsCurrent(scope) || canvas.versionRestoreRequiresReload || current?.model !== route.model
+            || current.provider_id !== route.provider_id || source.images[0].asset_id !== sourceId){
+            toast(tr('smart.layerSplitChanged'));
+            return;
+        }
+        const names = fields.slice(0, Number(count.value)).map(field => field.value.trim() || field.placeholder);
+        const boxes = canvasState.nodes.map(nodeRect);
+        const rect = boxes[canvasState.nodes.indexOf(source)];
+        const {boxW:w, boxH:h} = getSingleImageLayoutSize({w:1,h:1});
+        const spot = CanvasPlacement.findFreeSpot({x:rect.x + rect.width + 80, y:rect.y}, {w,h}, boxes);
+        const target = createNode(spot.x, spot.y, [], {select:false, deferCommit:true,
+            title:`${tr('smart.layerSplitTitle')} · ${source.title || tr('smart.nodeTitleImage')}`});
+        const requestPayload = {
+            prompt:'图层拆分', routing_mode:'manual', ...route, reference_asset_ids:[sourceId],
+            n:1, size:'2048x2048', resolution:'2k', aspect_ratio:'1:1', result_node_id:target.id,
+            image_parameters:{layer_split:{count:names.length, names, repair_background:repair.checked}}
+        };
+        return submitApprovedImageGeneration(target, {count:1, prompt:requestPayload.prompt, requestPayload});
+    };
+    dialog.showModal();
 }
 function smartGroupExportLayers(group, refs){
     const members = smartGroupMembers(group);

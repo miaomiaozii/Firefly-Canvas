@@ -24,6 +24,21 @@ def validated_image_format_metadata(requested_format: object, mime_type: str) ->
     return {'requested_format': requested_format, 'actual_format': actual_format}
 
 
+def webp_canvas_dimensions(header: bytes) -> tuple[int, int] | None:
+    # Pillow 的动画解码器可能在 Image.open 时就分配整个画布，必须允许调用方提前限制尺寸。
+    if header[:4] != b'RIFF' or header[8:12] != b'WEBP':
+        return None
+    chunk = header[12:16]
+    if chunk == b'VP8X' and len(header) >= 30:
+        return 1 + int.from_bytes(header[24:27], 'little'), 1 + int.from_bytes(header[27:30], 'little')
+    if chunk == b'VP8L' and len(header) >= 25 and header[20] == 0x2f:
+        bits = int.from_bytes(header[21:25], 'little')
+        return 1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff)
+    if chunk == b'VP8 ' and len(header) >= 30 and header[23:26] == b'\x9d\x01\x2a':
+        return int.from_bytes(header[26:28], 'little') & 0x3fff, int.from_bytes(header[28:30], 'little') & 0x3fff
+    return None
+
+
 def _ebml_number(data: bytes, offset: int, *, keep_marker: bool = False) -> tuple[int, int]:
     if offset >= len(data) or not data[offset]:
         return 0, offset

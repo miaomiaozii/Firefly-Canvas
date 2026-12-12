@@ -368,8 +368,18 @@ class ProjectDeletionMixin:
                 if len(record_matches) != 1:
                     raise _store.InvalidMutation("生成记录身份已变化，请刷新后重试")
                 target_record = record_matches[0]
+                selected_output = self._pop_output_occurrence(
+                    target_record,
+                    "outputs",
+                    asset_id=asset_id,
+                    output_id=output_id,
+                    expected_index=output_index,
+                )
+                # #721：整组共用一条历史，但单次删除和撤销都属于这一层的图片节点。
+                layer_node_id = selected_output.get("layer_node_id") if target_record.get("layer_group_id") else None
                 result_node_id = str(
-                    target_record.get("result_node_id")
+                    layer_node_id
+                    or target_record.get("result_node_id")
                     or target_record.get("resultNodeId")
                     or target_record.get("nodeId")
                     or target_record.get("node_id")
@@ -398,13 +408,6 @@ class ProjectDeletionMixin:
                     for key in node_state_keys
                     if target_node is not None and key in target_node
                 }
-                selected_output = self._pop_output_occurrence(
-                    target_record,
-                    "outputs",
-                    asset_id=asset_id,
-                    output_id=output_id,
-                    expected_index=output_index,
-                )
                 selected_image = None
                 if target_node is not None:
                     try:
@@ -416,7 +419,7 @@ class ProjectDeletionMixin:
                             expected_index=None,
                         )
                     except _store.InvalidMutation:
-                        # target_node.images 可能没有该 output_id，忽略
+                        # 画布节点可能已被新一批覆盖；删除旧历史输出不能连带删除新图。
                         pass
 
                 deletion_id = f"deletion-{uuid.uuid4().hex}"

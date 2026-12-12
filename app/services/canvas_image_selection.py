@@ -42,6 +42,9 @@ def route_canvas_image(request, payload, providers, route_image_generation):
     # 通用路由允许从发现列表查找手动/变体模型；画布的自动和手动请求都只传本服务商已勾选目录。
     checked_provider = {key: value for key, value in provider.items() if key != 'available_models'}
     manual = payload.routing_mode == 'manual'
+    if manual and getattr(getattr(payload, 'image_parameters', None), 'layer_split', None):
+        # #721：拆分依赖原生模型的 HIGH 和任务号，不能自动换成同名的 -2k 变体。
+        checked_provider['image_models'] = [model]
     try:
         return route_image_generation(request, [checked_provider],
                                       provider_id=provider['id'] if manual else '', model=model if manual else '')

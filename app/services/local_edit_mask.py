@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from PIL import Image, ImageChops, ImageOps
 
+from app.media_types import webp_canvas_dimensions
 from firefly_generation import SOON_RUNWARE_NB3_MODEL
 from local_edit import encode_png, resize_rgba
 
@@ -59,20 +60,6 @@ def mask_channel(providers):
 def _check_user_mask_size(width, height):
     if max(width, height) > _USER_MASK_MAX_EDGE or width * height > _USER_MASK_MAX_PIXELS:
         raise _UserMaskValidationError(f'蒙版图片过大（{width}×{height}）；单边不能超过 16384 像素，总像素不能超过 1.5 亿。')
-
-
-def _check_webp_canvas(header):
-    # Pillow opens WebP with an animation decoder that can allocate the canvas at header time.
-    chunk = header[12:16]
-    if chunk == b'VP8X' and len(header) >= 30:
-        _check_user_mask_size(1 + int.from_bytes(header[24:27], 'little'),
-                              1 + int.from_bytes(header[27:30], 'little'))
-    elif chunk == b'VP8L' and len(header) >= 25 and header[20] == 0x2f:
-        bits = int.from_bytes(header[21:25], 'little')
-        _check_user_mask_size(1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff))
-    elif chunk == b'VP8 ' and len(header) >= 30 and header[23:26] == b'\x9d\x01\x2a':
-        width, height = struct.unpack_from('<HH', header, 26)
-        _check_user_mask_size(width & 0x3fff, height & 0x3fff)
 
 
 def _tiles(image):
@@ -211,8 +198,8 @@ def normalize_user_mask(raw: bytes, size: tuple[int, int], *, channel: str, inve
                 format_name = name
                 if isinstance(accepted, str):
                     raise OSError(accepted)
-                if name == 'WEBP':
-                    _check_webp_canvas(header)
+                if name == 'WEBP' and (dimensions := webp_canvas_dimensions(header)):
+                    _check_user_mask_size(*dimensions)
                 # Use the Pillow decoder selected by signature, but apply this entry point's own
                 # size limit before load; Pillow's global threshold can reject before exposing dimensions.
                 image = open_image(io.BytesIO(raw), '')

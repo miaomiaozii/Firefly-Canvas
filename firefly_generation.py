@@ -306,6 +306,25 @@ def is_gemini_nb3_native_route(provider: Mapping[str, Any] | None, model: str) -
             and is_soon_gemini_native_image_model(provider, model))
 
 
+def _is_standard_soon_image_target(provider: Mapping[str, Any]) -> bool:
+    if provider.get("image_generation_endpoint") or provider.get("image_edit_endpoint"):
+        return False
+    try:
+        url = urllib.parse.urlsplit(str(provider.get("base_url") or "").strip().rstrip("/"))
+        port = url.port
+    except ValueError:
+        return False
+    return (url.scheme == "https" and url.hostname == "api.soonstudio.ai" and port in (None, 443)
+            and url.path in ("", "/v1") and "@" not in url.netloc and not url.query and not url.fragment)
+
+
+def is_soon_native_layer_split_route(provider: Mapping[str, Any] | None, model: str) -> bool:
+    # #721 依赖 soon 客户端任务号取回，其他 Gemini 兼容站点即使能发 generateContent 也不能承诺交付。
+    if not provider or str(provider.get("id") or "").strip().lower() in FIXED_PROTOCOL_PROVIDER_IDS:
+        return False
+    return _is_standard_soon_image_target(provider) and is_gemini_nb3_native_route(provider, model)
+
+
 # #680：soon 上架自有 Nano Banana 3 前的过渡通道，只服务这一个模型，届时整块删除。
 SOON_RUNWARE_NB3_MODEL = "runware/google-gemini-nano-banana-3"
 
@@ -314,20 +333,11 @@ def is_soon_runware_nb3_route(provider: Mapping[str, Any] | None, model: str) ->
     """只认 soon 官方域名上的这一个模型；自定义端点或协议覆盖保持原路由 (#680)。"""
     provider = provider or {}
     model = str(model or "").strip()
-    if model.casefold() != SOON_RUNWARE_NB3_MODEL:
-        return False
-    if provider.get("image_generation_endpoint") or provider.get("image_edit_endpoint"):
-        return False
-    try:
-        url = urllib.parse.urlsplit(str(provider.get("base_url") or "").strip().rstrip("/"))
-        port = url.port
-    except ValueError:
+    if model.casefold() != SOON_RUNWARE_NB3_MODEL or not _is_standard_soon_image_target(provider):
         return False
     modes = provider.get("model_request_modes")
     mode = modes.get(model) if isinstance(modes, Mapping) else None
-    return (url.scheme == "https" and url.hostname == "api.soonstudio.ai" and port in (None, 443)
-            and url.path in ("", "/v1") and "@" not in url.netloc and not url.query and not url.fragment
-            and _effective_protocol(provider, model) == "openai"
+    return (_effective_protocol(provider, model) == "openai"
             and str(mode or provider.get("image_request_mode") or "openai").strip().lower() == "openai")
 
 
@@ -553,6 +563,8 @@ def normalize_image_model_capabilities(
             normalized.update(_soon_gemini_native_capabilities(model))
             normalized["resolutions"].append("8k")
             normalized["sizes"].extend(GEMINI_NATIVE_NB3_8K_SIZES)
+            if is_soon_native_layer_split_route(provider, model):
+                normalized["layer_split"] = True
         elif "resolutions" in normalized:
             normalized["resolutions"] = [tier for tier in normalized["resolutions"] if tier.strip().casefold() != "8k"]
         normalized.setdefault("media_types", ["image"])

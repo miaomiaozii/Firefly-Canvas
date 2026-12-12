@@ -756,3 +756,5 @@ fast 时整门 exit 1，恢复后通过，具体证据见本次 QA 记录。
 #738 将 `persistedCoreSnapshot` 收回保存所有者。终态模块只经 `canvasCore.requireSmartCanvasAuthority` 请求整份快照，不能再改保存基线；正向 **636 → 637（258 自由 + 379 接口）**。确认服务端回退时，旧的 `smartGenerationNodeRevisions` 也必须回收，避免遮蔽新锚点的节点数据；反向最终为 **297 / 1106 / 196 / 900**（之前 **298 / 1107 / 195 / 895**）。两类快照和回退的区分见 [ADR 0031](0031-canvas-authoritative-revision.md)。
 
 #718 正向仍为 **637（258 自由 + 379 接口）**，反向 **297 / 1106 / 196 / 900 → 298 / 1111 / 197 / 905**。智能分组只决定层序和导出参数。PSD 附件由 `canvas-download.js` 的 `downloadCanvasLayerPsd`（核心／所有者 **1/0**）校验和落盘，避免绕开截断检查和下载记录。PNG 包复用 `downloadCanvasArchive`、`canvasDownloadSkipSummary`，原图地址复用 `projectMediaUrl`、`smartOriginalMediaUrl`，各增加一处核心引用，不导出缩略图。
+
+#721 正向仍为 **637（258 自由 + 379 接口）**，反向 **298 / 1111 / 197 / 905 → 300 / 1116 / 198 / 908**。拆分确认和已核对的重新提交共用 `canvas-generation-tasks.js` 的 `submitApprovedImageGeneration`（核心／所有者 **1/1**），以同一条路径保存占位、限制为一次提交、失联后只读查证。对话框跨越项目切换时不能沿用旧授权，因此调用 `canvas-image-editor.js` 的 `imageToolScopeIsCurrent`（**1/2**）。`imageToolScope`、`getSingleImageLayoutSize`、`createNode` 各增加一处引用，不复制项目范围和节点布局逻辑。
