@@ -1,7 +1,7 @@
 """app.services.model_specs 的查询接口按 model_specs.json 返回结果。
 
-#716：从 tools/ 下的手写打印脚本迁来。get_api_type、get_image_sizes、
-get_model_list_by_category 和 is_vision_model 的这些断言在 tests/ 里没有别的覆盖。
+get_api_type、get_image_sizes、get_model_list_by_category 和 is_vision_model 只有这里测，
+删改前先在别处补上覆盖（#716）。
 """
 from app.services.model_specs import (
     get_api_type,

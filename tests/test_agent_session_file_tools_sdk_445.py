@@ -5,13 +5,15 @@ import os
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from app.services import agent_host as ah
 from tests.test_canvas_module_units import ROOT, _node_executable
 
 SCRIPT = 'tests/agent-session-file-tools-445.mjs'
 
 
-def _installed_sdk_entry() -> Path:
+def _installed_sdk() -> tuple[Path, str]:
     # Same resolution as the product spawn path, so this checks the SDK users actually run.
     cli = ah.resolve_pi_cli()
     assert cli, 'pi is not installed: #445 conformance must run against the real SDK'
@@ -21,9 +23,10 @@ def _installed_sdk_entry() -> Path:
     for folder in script.parents:
         manifest = folder / 'package.json'
         if manifest.is_file():
-            entry = folder / json.loads(manifest.read_text(encoding='utf-8'))['main']
+            package = json.loads(manifest.read_text(encoding='utf-8'))
+            entry = folder / package['main']
             assert entry.is_file(), entry
-            return entry
+            return entry, str(package.get('version', ''))
     raise AssertionError(f'no package.json above {script}')
 
 
@@ -59,11 +62,17 @@ def _case_sensitive_dir(path: Path) -> Path:
 
 
 def test_session_file_tools_conform_on_installed_sdk(tmp_path):
+    entry, version = _installed_sdk()
+    if version != ah.PI_REQUIRED_VERSION:
+        # The product refuses to launch a pi whose version differs from the pin (verify_pi_launch_version), so
+        # a local pi upgrade says nothing about the extension. Skip loudly rather than turn L2 red; the case
+        # runs again once the machine's pi matches the pin, or the pin moves and the script is re-reviewed.
+        pytest.skip(f'#445 conformance needs pi {ah.PI_REQUIRED_VERSION} (the product pin); installed {version}')
     # A host agent's PI_PACKAGE_DIR makes the SDK report that host's VERSION; the extension must see a clean SDK.
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith('PI_')}
     # The extension denies paths containing ~, and Windows hands out 8.3 TEMP names such as ADMINI~1.
     temp = os.path.realpath(tmp_path)
-    env.update(FIREFLY_PI_SDK_ENTRY=str(_installed_sdk_entry()), TEMP=temp, TMP=temp, TMPDIR=temp)
+    env.update(FIREFLY_PI_SDK_ENTRY=str(entry), TEMP=temp, TMP=temp, TMPDIR=temp)
     if os.name == 'nt':
         env['FIREFLY_445_CASE_SENSITIVE_DIR'] = str(_case_sensitive_dir(Path(temp) / 'case-agent-nodes'))
     result = subprocess.run([_node_executable(), SCRIPT], cwd=ROOT, env=env, capture_output=True, text=True,
