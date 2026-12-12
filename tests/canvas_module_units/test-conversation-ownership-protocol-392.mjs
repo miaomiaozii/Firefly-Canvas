@@ -352,8 +352,14 @@ test('legacy card displays messages, statuses, direct media references and colla
         assert.equal(/data-conversation-panel\s+hidden/.test(html),collapsed);
         assert.match(html,/data-role="user" data-status="pending"/);
         assert.match(html,/data-role="assistant" data-status="failed"/);
+        assert.match(html,/class="conversation-node-message-status" data-status="failed" role="status">smart\.failed</);
+        assert.doesNotMatch(html,/class="conversation-node-empty"/);
         assert.match(html,/data-message-id="assistant-1" tabindex="0" aria-haspopup="menu"[^>]*>&lt;prior reply&gt;/);
         for(const {kind} of references) assert.match(html,new RegExp(`data-reference-kind="${kind}"`));
         assert.doesNotMatch(html,/textarea|contenteditable|data-conversation-(?:input|send|retry)|duplicate\.png|indirect\.png/i);
     }
+    e.node().messages=[];
+    const empty=e.ctx.conversationNodeBodyHtml(e.node());
+    assert.match(empty,/<div class="conversation-node-empty">smart\.conversationEmpty<\/div>/);
+    assert.doesNotMatch(empty,/class="conversation-node-message"|textarea|contenteditable|data-conversation-(?:input|send|retry)/);
 });

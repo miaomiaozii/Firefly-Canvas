@@ -1233,7 +1233,7 @@
     },
     "launch": {
       "category": "逻辑已经分叉",
-      "basis": "存在 26 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 23 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/agent_fork_browser.py",
@@ -1276,11 +1276,6 @@
           "ast_sha256": "5d4427c35cf26b9d469b410da6c1c6330fc9b945ab3f6821be709e241852b4ac"
         },
         {
-          "module": "tests/generation_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "f9cc03dcacaf8ae82015b5820fce49f4e690d92578a48b1c85a33715be7f7199"
-        },
-        {
           "module": "tests/generation_failure_browser.py",
           "ordinal": 1,
           "ast_sha256": "01893dae2bfa769f6d38d5e7f8ec2748a202bcdba72069ab59b685b67d977a13"
@@ -1299,11 +1294,6 @@
           "module": "tests/history_time_browser.py",
           "ordinal": 1,
           "ast_sha256": "bf2f23f993a194bb301cc89194f8e1a2a08b7c5e7105cf0f8793bd1ca516c892"
-        },
-        {
-          "module": "tests/image_editor_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "40400249101d7bf9292e568cc4907da1a01b8e6c583e53bef0cfc469e8c9a1cc"
         },
         {
           "module": "tests/image_editor_func_browser.py",
@@ -1334,11 +1324,6 @@
           "module": "tests/node_replace_browser.py",
           "ordinal": 1,
           "ast_sha256": "70d14d8e6ac71089cdfdfb64a67ee3faa5f70d855362ab37d492419119775403"
-        },
-        {
-          "module": "tests/p0_regressions_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "8ce6fc3239e77904ef98f847f3ba0679c6103a04dc9a8e68ae96001734640fd1"
         },
         {
           "module": "tests/perf500_long_browser.py",
@@ -1395,7 +1380,7 @@
     },
     "load_app": {
       "category": "逻辑已经分叉",
-      "basis": "存在 19 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 17 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/agent_fork_browser.py",
@@ -1448,11 +1433,6 @@
           "ast_sha256": "f385e8b3fa07239844c05d7e3fc63c203bb5c6dc17e0c0467e941c411339844e"
         },
         {
-          "module": "tests/generation_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "f73f832656cf5cb6d110aa6b6c68efa5276125376f83d532fb9f786817807557"
-        },
-        {
           "module": "tests/generation_failure_browser.py",
           "ordinal": 1,
           "ast_sha256": "921de22a470c0fb248fbe939ed96576429d881c9a4e4fbf0f66d382f3818aeba"
@@ -1476,11 +1456,6 @@
           "module": "tests/node_replace_browser.py",
           "ordinal": 1,
           "ast_sha256": "5c1be0108be7913c2bdd633f72080b4d84d5744d15782f85c9da7a78ec7fd511"
-        },
-        {
-          "module": "tests/p0_regressions_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "f51c650dc078ce5c6235441c54279750b75d577034c395ab84f57731728a9ec6"
         },
         {
           "module": "tests/settings_browser.py",
@@ -1634,7 +1609,7 @@
     },
     "main": {
       "category": "逻辑已经分叉",
-      "basis": "存在 75 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 71 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/agent_fork_browser.py",
@@ -1707,11 +1682,6 @@
           "ast_sha256": "4818231b6d7bfd5dcb7036076fb8ef25e559c3e3d7912d35524e7bd40d8a4b5c"
         },
         {
-          "module": "tests/conversation_ui_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "693e5c85d7577f85effc6bb9345b1b9b41cdda9380c31c09ddfb5ec700caa77b"
-        },
-        {
           "module": "tests/core_surface_browser.py",
           "ordinal": 1,
           "ast_sha256": "b884521e07b7ee058ed049d44f0999ce30a44a27c406e01c35527a0408944e1a"
@@ -1747,11 +1717,6 @@
           "ast_sha256": "3f7ff2a06bb7db0259d3f9c2cadd1ea082698a0047b6d1e1e46309e7a9151e24"
         },
         {
-          "module": "tests/generation_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "244e01838941c9b783a2002070b22166c946ced75ed9bebd3707733125e98260"
-        },
-        {
           "module": "tests/generation_failure_browser.py",
           "ordinal": 1,
           "ast_sha256": "6192a2e54f3fe7913d65d6f7e1617d7bf8a067a528509a988483011d4427bdde"
@@ -1780,11 +1745,6 @@
           "module": "tests/history_time_browser.py",
           "ordinal": 1,
           "ast_sha256": "313bc3e84b82d1532cb4307a9ebb34dc4e5ba8770812bfae6766a82ddcfd10d7"
-        },
-        {
-          "module": "tests/image_editor_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "2374b759ab3119740df315198a55da5b4d97546d158c0ac4c83e34150f010488"
         },
         {
           "module": "tests/image_editor_func_browser.py",
@@ -1835,11 +1795,6 @@
           "module": "tests/node_replace_browser.py",
           "ordinal": 1,
           "ast_sha256": "e8fd2242db4fb0551d8050b6eec02afac085fa5e8556baeb4b1f46741ad684f6"
-        },
-        {
-          "module": "tests/p0_regressions_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "03f7fa32a1a9da0caeedcc08f1c30385b278092844e3653e755219a0e7a579aa"
         },
         {
           "module": "tests/perf500_long_browser.py",
@@ -2154,11 +2109,6 @@
       "category": "逻辑已经分叉",
       "basis": "存在 9 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
-        {
-          "module": "tests/image_editor_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "2b1454c7cd0b2b4201f3b7671072e563e4605b1434aefe9279ea2ee097f6f83f"
-        },
         {
           "module": "tests/image_editor_func_browser.py",
           "ordinal": 1,
@@ -3017,7 +2967,7 @@
     },
     "seed": {
       "category": "逻辑已经分叉",
-      "basis": "存在 13 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 12 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/candidate_pool_delete_native_browser.py",
@@ -3048,11 +2998,6 @@
           "module": "tests/history_delete_save_conflict_native_browser.py",
           "ordinal": 1,
           "ast_sha256": "64d9e5188e6c3aca498f6eb145959984367e70de3aae5d0983a169711312588f"
-        },
-        {
-          "module": "tests/image_editor_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "98b23ee5170c1488fde5192d1ddcfc0f2d138f302043f23169874cea7dc82327"
         },
         {
           "module": "tests/image_editor_func_browser.py",
@@ -3119,7 +3064,7 @@
     },
     "seed_store": {
       "category": "逻辑已经分叉",
-      "basis": "存在 31 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
+      "basis": "存在 28 种不同函数 AST；未证明差异仅为已知全局访问归一化，保守归为结构分叉，不断言运行时语义不同。",
       "members": [
         {
           "module": "tests/agent_fork_browser.py",
@@ -3172,11 +3117,6 @@
           "ast_sha256": "380616483c9812e6dee9f6379d4e0b886e16767b615c3256f71ccb0c734c92b5"
         },
         {
-          "module": "tests/conversation_ui_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "9f05f4d4fb107797666023e2ec879f5701b4c397f6670079c393e763e4022089"
-        },
-        {
           "module": "tests/core_surface_browser.py",
           "ordinal": 1,
           "ast_sha256": "2655f84576c753640d2f0145d20056048b9982e5e548a7044e3ed8424e73a503"
@@ -3195,11 +3135,6 @@
           "module": "tests/excel_import_browser.py",
           "ordinal": 1,
           "ast_sha256": "c1d1394eeb608bd867c4df92f11c6de3eecc6ddd622237b64ca5d0341f8a4f84"
-        },
-        {
-          "module": "tests/generation_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "5816407c74711b1e754a000062d81009473cb926288cb3856ebca2053df567a6"
         },
         {
           "module": "tests/generation_failure_browser.py",
@@ -3245,11 +3180,6 @@
           "module": "tests/node_replace_browser.py",
           "ordinal": 1,
           "ast_sha256": "397de94170edf6ae5185d8ba38e3f158e282b7b7c0aff75434b69e49025c15c1"
-        },
-        {
-          "module": "tests/p0_regressions_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "dca9de574976e54425f667d0714c7356dbea4c3e346e106e30293da04d5fc89c"
         },
         {
           "module": "tests/perf500_long_browser.py",
@@ -3704,11 +3634,6 @@
       "members": [
         {
           "module": "tests/canvas_experience_browser.py",
-          "ordinal": 1,
-          "ast_sha256": "cbd9733a2e2b4b350f58e19bb5613183d015e4337fb76c18e0afc1290514ca7f"
-        },
-        {
-          "module": "tests/generation_browser.py",
           "ordinal": 1,
           "ast_sha256": "cbd9733a2e2b4b350f58e19bb5613183d015e4337fb76c18e0afc1290514ca7f"
         },

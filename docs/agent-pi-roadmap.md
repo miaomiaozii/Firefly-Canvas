@@ -198,7 +198,7 @@
 | 执行前重验 | `main.py:14946 _agent_admit_execution_sync`、`:15144 execute_project_agent_plan` |
 | Agent 持久字段（canvas 内） | `agentGoal`、`agentTaskDraft`、`agent_plan`、`agent_plans`；项目默认 `D:\Firefly-Canvas-Projects` |
 | 历史 C# 领域资产 | `F:\Users\Administrator\Documents\Codex\2026-05-07\new-chat\ImagePlanDesignerP0`（`Program.cs`、`README.md`、`PRODUCT_QA.md`、`bin/excel-import-smoke.json`；`AddTasksFromRows` 在 `Program.cs:1615-1694`） |
-| 浏览器回归基建 | `tests/p0_regressions_browser.py` + `p0_regressions_browser_client.js`（4 mode × 桌面/移动）；`tests/conversation_browser.py`（`ConversationBrowserServer`、`load_production_app`、CLIENT_SCRIPT 注入） |
+| 浏览器回归基建 | `tests/test_browser_runner_journeys.py`（CASES 与 `tests/browser_manifest_journeys.py` 的 MANIFEST_CASES）；`tests/conversation_browser.py`（`ConversationBrowserServer`、`load_production_app`、CLIENT_SCRIPT 注入） |
 | pi Web UI 组件 | `@earendil-works/pi-web-ui@0.75.3`（`ChatPanel`、`AgentInterface`、`MessageList`、`ToolMessage`、`ThinkingBlock`、`StreamingMessageContainer`、`AttachmentTile`、`ModelSelector`） |
 | pi 能力边界 | `pi-agent-core`：有状态 loop、工具调用、事件流、`beforeToolCall` 阻断、abort、steer/followUp、图片输入；**无内建权限系统**（继承宿主进程权限） |
 

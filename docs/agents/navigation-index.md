@@ -173,7 +173,7 @@
 | `canvas-vector-path.js` | ComfyArt `vectorPath.ts` MIT 移植：`scalePath`（归一化路径→像素）与 `nodesToPath`（贝塞尔节点→0..1 路径） | `tests/canvas_module_units/test-canvas-vector-path.mjs` |
 | `canvas-image-toolbar.js` | 图片工具槽、常驻和键盘导航 | `tests/canvas_module_units/test-canvas-image-toolbar-514.mjs` |
 | `canvas-image-color.js` | 浏览器调色 LUT、采样和非破坏性预览 | `tests/canvas_module_units/test-canvas-image-color-514.mjs` |
-| `canvas-image-editor.js` | 图片编辑器：裁剪、旋转、预览导航与对比 | `tests/image_editor_browser.py`、`tests/image_editor_func_browser.py` |
+| `canvas-image-editor.js` | 图片编辑器：裁剪、旋转、预览导航与对比 | `tests/canvas_module_units/test-canvas-image-editor.mjs`、`tests/image_editor_func_browser.py` |
 | `canvas-layers.js` | 图像分层 + 图层面板：ComfyArt `layers.ts` 纯函数 MIT 移植（measure/overlap/crop/分区/掩膜合成）、图层 store、离屏 canvas 按层序合成导出 PNG | `tests/canvas_module_units/test-canvas-layers.mjs` |
 | `canvas-snap.js` | 拖拽对齐吸附纯函数（`computeSnap` center/edge 阈值吸附 + 参考线坐标）与参考线 overlay（`FireflySnapUI`，调用方传容器，随视口变换） | `tests/canvas_module_units/test-canvas-snap.mjs` |
 | `canvas-quick-edit.js` | 节点就地快速重命名（`openQuickEdit` 回调式 DOM 层）+ 右键操作卡可见性纯函数（`operationCardVisibility`/`quickEditRenameTarget`） | `tests/canvas_module_units/test-canvas-quick-edit.mjs` |
