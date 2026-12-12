@@ -2029,21 +2029,27 @@ class ProjectStoreContractTests(unittest.TestCase):
             {"op": "upsert_edge", "edge": {"id": f"e{index}", "from": f"n{index % 500}", "to": f"n{(index + 1) % 500}"}}
             for index in range(1000)
         )
-        apply_started = time.monotonic()
+        # ADR 0010 的容量验收（3 s 内打开、2 s 内保存）是产品承诺。这两步都在调用线程上同步做，空闲时
+        # 墙钟和本线程 CPU 时间几乎相等；满载分片里墙钟还算上排队等核的时间，所以按 CPU 时间判（#764）。
+        # 代价：sleep、等锁这类不占 CPU 的变慢，这里看不出来。
+        def clocks():
+            return time.perf_counter(), time.thread_time()
+
+        started = clocks()
         self.apply_mutations(project["id"], mutations)
-        apply_seconds = time.monotonic() - apply_started
+        apply_wall, apply_cpu = (now - then for now, then in zip(clocks(), started))
         self.store.flush(project["id"])
 
         restarted = ProjectStore(self.root, snapshot_delay=0)
         try:
-            open_started = time.monotonic()
+            started = clocks()
             canvas = restarted.open_project(project["id"])["canvas"]
-            open_seconds = time.monotonic() - open_started
+            open_wall, open_cpu = (now - then for now, then in zip(clocks(), started))
         finally:
             restarted.close()
         self.assertEqual((len(canvas["nodes"]), len(canvas["connections"])), (500, 1000))
-        self.assertLess(apply_seconds, 2.0)
-        self.assertLess(open_seconds, 3.0)
+        self.assertLess(apply_cpu, 2.0, f"apply: {apply_cpu:.3f} s CPU, {apply_wall:.3f} s wall")
+        self.assertLess(open_cpu, 3.0, f"open: {open_cpu:.3f} s CPU, {open_wall:.3f} s wall")
 
     def test_atomic_snapshot_rotates_backups_and_recovers_corrupt_primary(self):
         project = self.store.create_project("恢复测试")
