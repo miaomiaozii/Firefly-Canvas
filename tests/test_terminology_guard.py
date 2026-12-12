@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -300,12 +300,6 @@ SCOPED_EXCEPTIONS = {
         f"const end = source.indexOf('{REMOVED_RUNTIME_MARKER}', start);",
         f"const end = smart.indexOf('{REMOVED_RUNTIME_MARKER}', start);",
     },
-    # Fixtures and assertions refer to the named service and its provider contract.
-    ("tests/fixtures/provider_contracts/supported-image-request-families.json", "ComfyUI"): {
-        '"ComfyUI /prompt, /history/{prompt_id}, /view, /upload/image and /queue HTTP routes"',
-        '"request_shape": "ComfyUI API-format graph POSTed to /prompt, polled via /history/{prompt_id}, image fetched from /view; local references uploaded first to /upload/image",',
-        '"auth_header": "none (ComfyUI runs on 127.0.0.1)",',
-    },
     # 69111cf: named fake provider for the canvas size-payload contract.
     ("tests/test_comfyui_canvas_payload.py", "ComfyUI"): {
         '"""端到端（假 ComfyUI）：画布各种 payload 变体都要落到节点 4 的正确尺寸。"""',
@@ -524,6 +518,20 @@ def scan_repository(root=ROOT):
     return violations
 
 
+EXCLUDE_PREFIXES = (
+    ".git/", "node_modules/", "__pycache__/", ".pytest_cache/",
+    ".pipeline/", "data/", "assets/", "output/", "runtime/",
+    "tmp/", "reference/", "lessons/", "tests/baselines/",
+    "tests/fixtures/",
+)
+EXCLUDE_EXTENSIONS = {".md", ".log"}
+
+
+def is_excluded(rel_path):
+    # #759：前缀都是 posix 写法，Windows 上 str() 是反斜杠，必须按 as_posix() 比对，否则一条也不命中。
+    return rel_path.as_posix().startswith(EXCLUDE_PREFIXES) or rel_path.suffix in EXCLUDE_EXTENSIONS
+
+
 def scan_codebase(root=ROOT, cache=None, used=None):
     """Scan the codebase for forbidden terms and patterns.
 
@@ -542,23 +550,6 @@ def scan_codebase(root=ROOT, cache=None, used=None):
         "local_edit.py", "excel_importer.py", "plan_ir_builder.py",
     ]
 
-    # Exclusion patterns
-    exclude_prefixes = [
-        ".git/", "node_modules/", "__pycache__/", ".pytest_cache/",
-        ".pipeline/", "data/", "assets/", "output/", "runtime/",
-        "tmp/", "reference/", "lessons/", "tests/baselines/",
-        "tests/fixtures/",
-    ]
-    exclude_extensions = {".md", ".log"}
-
-    def should_exclude(rel_path):
-        rel_str = str(rel_path)
-        if any(rel_str.startswith(prefix) for prefix in exclude_prefixes):
-            return True
-        if rel_path.suffix in exclude_extensions:
-            return True
-        return False
-
     # Scan directories
     for scan_dir in scan_dirs:
         dir_path = root / scan_dir
@@ -568,7 +559,7 @@ def scan_codebase(root=ROOT, cache=None, used=None):
             if not file_path.is_file():
                 continue
             rel_path = file_path.relative_to(root)
-            if should_exclude(rel_path):
+            if is_excluded(rel_path):
                 continue
             violations.extend(scan_file_cached(file_path, rel_path, cache, used))
 
@@ -688,6 +679,29 @@ class TerminologyGuardTests(unittest.TestCase):
             self.assertEqual([(rel, line, term) for rel, line, term, _ in violations], [
                 (path, 1, "生成日志"), (path, 2, "生成日志"),
             ])
+
+    def test_exclusions_match_windows_separators_759(self):
+        for path in (PureWindowsPath(r"tests\fixtures\x.txt"), PureWindowsPath(r"tests\fixtures\sub\y.json"),
+                     PureWindowsPath(r"tests\baselines\z.json"), PurePosixPath("tests/fixtures/x.txt"),
+                     PureWindowsPath(r"app\notes.md"), PurePosixPath("tools/run.log")):
+            with self.subTest(path=str(path)):
+                self.assertTrue(is_excluded(path))
+        # 只排除整段目录：名字相近的兄弟目录和嵌套在别处的同名目录照常扫描。
+        for path in (PureWindowsPath(r"tests\fixtures_extra\x.txt"), PureWindowsPath(r"tests\fixtures.py"),
+                     PureWindowsPath(r"app\tests\fixtures\x.txt"), PurePosixPath("tests/fixtures_extra/x.txt"),
+                     PureWindowsPath(r"tests\test_fixtures.py")):
+            with self.subTest(path=str(path)):
+                self.assertFalse(is_excluded(path))
+
+    def test_fixtures_are_not_scanned_but_lookalike_dirs_are_759(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for rel in ("tests/fixtures/x.txt", "tests/fixtures_extra/x.txt"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("x = '生成日志'\n", encoding="utf-8")
+            violations = scan_codebase(root)
+            self.assertEqual([(rel.as_posix(), line, term) for rel, line, term, _ in violations],
+                             [("tests/fixtures_extra/x.txt", 1, "生成日志")])
 
 
 class TerminologyCacheTests(unittest.TestCase):
