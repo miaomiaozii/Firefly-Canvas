@@ -337,5 +337,24 @@ class AttributionFileTests(unittest.TestCase):
                 L2.load_attributed(path)
 
 
+class L2CommandTests(unittest.TestCase):
+    """validate_model_specs 只在 L1 跑，main 上红了 4 条，L2 全量 reds=0 照样换图（c447c823 的 L1 才发现）。"""
+
+    def test_only_opted_in_suite_commands_run_and_a_red_one_is_a_reason(self):
+        rules = {"suites": {
+            "static": {"l2": True, "commands": [["python", "-c", "raise SystemExit(3)"]] * 2},
+            "browser": {"commands": [["python", "-c", "raise SystemExit(4)"]]},
+        }}
+        with tempfile.TemporaryDirectory(prefix="tia694-l2-") as temp:
+            ran, reasons = L2.l2_commands(Path(temp), Path(temp) / "out", rules)
+        self.assertEqual([item["rc"] for item in ran], [3])
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("rc=3", reasons[0])
+
+    def test_l2_opt_in_keeps_browser_and_portable_suites_out(self):
+        suites = L2.run_selected.planner.load_rules()["suites"]
+        self.assertEqual({name for name, suite in suites.items() if suite.get("l2")}, {"billing"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,22 @@ def install_graph(graph: Path, store: Path) -> Path:
     return target
 
 
+def l2_commands(tree: Path, output: Path, rules: dict) -> tuple[list[dict], list[str]]:
+    """套件标了 "l2": true 的命令在 L2 也跑。validate_model_specs 只在 L1 跑时，main 上红了 L2 也拦不住。
+
+    要显式选入、不是全跑：路径套件的浏览器命令和便携版自检按 ADR 0031 不进 L2。
+    """
+    commands = []
+    for suite in rules["suites"].values():
+        for command in suite.get("commands", []) if suite.get("l2") else []:
+            if command not in commands:
+                commands.append(command)
+    folder = output / "commands"
+    folder.mkdir(parents=True, exist_ok=True)
+    ran = run_selected.run_commands(commands, tree, folder)
+    return ran, [f"命令红（rc={item['rc']}，见 {item['log']}）：{' '.join(item['command'])}" for item in ran if item["rc"]]
+
+
 def conclude(decision: dict, graph: Path | None, store: Path, install: bool) -> dict:
     if graph is not None and decision["install"]:
         if install:
@@ -334,6 +350,10 @@ def _l2_full_main(argv: list[str] | None = None) -> int:
         listed = known_red_report(tree, reports)
         decision = l2_decision(reports, {**listed["attributed"], **attributed}, alone)
         decision["known_red"] = {key: listed[key] for key in ("red", "went_green", "problems")}
+        decision["commands"], command_reds = l2_commands(tree, output, run_selected.planner.load_rules())
+        if command_reds:
+            progress("；".join(command_reds))
+            decision["install"], decision["reasons"] = False, [*decision["reasons"], *command_reds]
         decision["l2_only_suspects"] = l2_only_suspects(decision["reds"], run_selected.planner.load_rules(),
                                                         store / "graph.json.gz")
         if listed["went_green"] or listed["problems"]:

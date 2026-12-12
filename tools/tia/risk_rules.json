@@ -153,6 +153,7 @@
   "billing": {
    "why": "模型能力和参数映射、配置结构校验、扣费和退款、Agent 图像参数",
    "commands": [["python", "tools/validate_model_specs.py"]],
+   "l2": true,
    "l0_sandboxes": ["tests/test_*_493.py"],
    "l0_sandboxes_why": "493 系列 AST 沙箱测试：每个沙箱文件对每个改动函数取最便宜一条进 L0（裁定 5，c695 必须在 L0 变红）",
    "tests": ["tests/test_*model_capabilit*.py", "tests/test_capability_option_matching.py",

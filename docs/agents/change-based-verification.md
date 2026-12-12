@@ -56,6 +56,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <仓库外目录> -
 ```
 
 - 进度看 `<目录>/progress`，最后一行是 `end`。退出码 0 表示依赖图已替换；1 表示保留旧图，原因在 `decision.json`；75 表示磁盘余量不足、全量没有运行（#746），不算红也不算绿，腾出空间后重跑。
+- `risk_rules.json` 里标了 `"l2": true` 的套件命令 L2 也跑（目前只有计费套件的 `tools/validate_model_specs.py`），日志在 `<目录>/commands/`；红了保留旧图，原因写进 `decision.json` 的 `reasons`。路径套件和便携版自检不标。
 - 只有 loadonly（全量红、单独重跑通过）时不用归因：图照常替换，把用例记进稳定性票（如 #691）。脚本会把 fullpytest 判的 loadonly 逐条在新进程里再跑一次，仍红的列在 `decision.json` 的 `red_alone`，和 `.new` 一样要归因。重跑时回到 xfail 标记判出的失败也算通过（#750）：认的是标记的判定，写了 `raises` 时异常必须匹配，没写时任何异常都算，不要求 `strict`；用例体里调 `pytest.xfail()` 不算。分片里 XPASS、重跑回到缺口的也判 loadonly。重跑 XPASS、抛别的异常、skip、xfail 之后 teardown 报错或照旧失败仍是红。缺口真修好时重跑同样 XPASS、判 new，所以 #730「缺口修好后会变红」不受影响。
 - 有红时（`.new` 非空）：在最近 5 张票里二分（用 `run_selected.py --layer L1 --base <票前> --head <票后>` 看那条红用例有没有被选中），归因到票，写进归因文件 `{"<nodeid>": "#票号 说明"}`，然后：
 

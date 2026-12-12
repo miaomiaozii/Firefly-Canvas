@@ -56,6 +56,9 @@ def validate_structure(specs):
     
     required_fields = ['display_name', 'api_type', 'supports_vision']
     categories = ['chat_models', 'image_models', 'video_models']
+    # 视频按模型名和服务商协议路由（app/core.py 的 doubao-seedance 前缀、is_volcengine_seedance2_model），
+    # 运行时不读视频的 api_type；#236 删掉即梦 CLI 的 jimeng_video 后，三个 doubao-seedance 2.0 没有可填的真值。
+    optional = {'video_models': {'api_type'}}
     
     for category in categories:
         models = specs.get(category, {})
@@ -66,7 +69,7 @@ def validate_structure(specs):
         for model_id, spec in models.items():
             # Check required fields
             for field in required_fields:
-                if field not in spec:
+                if field not in spec and field not in optional.get(category, ()):
                     errors.append(f"{category}.{model_id}: missing field '{field}'")
             
             # Check parameters structure
@@ -106,14 +109,16 @@ def validate_aspect_ratios(specs):
     """Validate aspect ratios are complete for key models."""
     errors = []
     
-    # nano-banana-2 should have 14 aspect ratios (per provider docs)
     nano_banana_2 = specs.get('image_models', {}).get('nano-banana-2')
     if nano_banana_2:
         ratios = nano_banana_2.get('parameters', {}).get('aspect_ratio', {}).get('options', [])
-        expected_ratios = ['4:3', '3:4', '16:9', '9:16', '2:3', '3:2', '1:1', '4:5', '5:4', '21:9', '1:4', '4:1', '8:1', '1:8']
-        
-        if len(ratios) != 14:
-            errors.append(f"nano-banana-2: expected 14 aspect ratios, got {len(ratios)}")
+        # 9:21 是 21:9 的镜像档位（544x1280），1e036027 按服务商文档补入，那次提交没有票号；
+        # 依据见 docs/api-parameter-rules.md 与 tests/test_aspect_ratio_validation.py 的 Banana2DocumentedRatioTests。
+        expected_ratios = ['4:3', '3:4', '16:9', '9:16', '2:3', '3:2', '1:1', '4:5', '5:4', '21:9', '1:4', '4:1', '8:1',
+                           '1:8', '9:21']
+
+        if len(ratios) != len(expected_ratios):
+            errors.append(f"nano-banana-2: expected {len(expected_ratios)} aspect ratios, got {len(ratios)}")
         
         missing = [r for r in expected_ratios if r not in ratios]
         if missing:
