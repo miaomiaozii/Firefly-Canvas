@@ -484,7 +484,9 @@ def durable_project_image_task(canvas: Mapping[str, Any], task_id: str, *, for_p
             'request_payload': copy.deepcopy(record.get('request_payload') or {}),
             'idempotency_key': record.get('idempotency_key') or clean_task_id,
             'error': record.get('error') or '',
-            'upstream_task_id': record.get('upstream_task_id') or '',
+            # #758: keep the failed receipt for submission idempotency, not for another retrieval
+            # after the user deleted the success record. The original ID stays in history.
+            'upstream_task_id': '' if record.get('upstream_retrieved') else record.get('upstream_task_id') or '',
             'history_record': copy.deepcopy(record),
             **{key: record[key] for key in ('source_node_id', 'op_id', AUTO_ARCHIVED_REFS, 'submission_unknown', 'bound_image_poll',
                                             'candidate_outcomes', 'retry_missing_count', 'partial_generation',

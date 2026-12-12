@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import mimetypes
 from app.media_types import MEDIA_EXTENSIONS, media_kind, sniff_media_path, sniff_media_type
 import os
@@ -315,9 +316,9 @@ def _image_retry_preserves_recovered_outputs(
 def _history_epoch_ms(value: Any) -> Optional[float]:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if number <= 0:
+    if not math.isfinite(number) or number <= 0:
         return None
     return number * 1000 if number < 1e12 else number
 
@@ -339,9 +340,25 @@ def _late_image_write_keeps_live_outputs(
     bare_assets = {str(item.get("asset_id") or "") for item in images if not item.get("output_id")} - {""}
     if not assets and not output_ids:
         return False
+    task_rows = [
+        row for row in history if isinstance(row, dict)
+        and str(row.get("task_id") or row.get("taskId") or "") == task_id
+    ]
+    if record.get("recovered"):
+        # #757: an upload or a deleted history has no completion timestamp. Only the original
+        # ordered occurrences can authorize replacement; matching bytes cannot prove placement.
+        failed = next((row for row in reversed(task_rows) if row.get("result_node_id") == node.get("id")
+                       and row.get("status") in ("failed", "timeout")), None)
+        if not failed or _history_epoch_ms(failed.get("created_at") or failed.get("createdAt")) is None:
+            return True
+        upstream_id = str(failed.get("upstream_task_id") or "").strip()
+        if upstream_id and upstream_id != record.get("upstream_task_id"):
+            return True
+        current_ids = [item.get("output_id") for item in images]
+        if len(output_ids) != len(images) or failed.get("retrieval_prior_output_ids") != current_ids:
+            return True
     starts = [
-        _history_epoch_ms(row.get("created_at") or row.get("createdAt")) for row in (record, *history)
-        if isinstance(row, dict) and (row is record or str(row.get("task_id") or row.get("taskId") or "") == task_id)
+        _history_epoch_ms(row.get("created_at") or row.get("createdAt")) for row in (record, *task_rows)
     ]
     started = min((value for value in starts if value is not None), default=None)
     record_id = str(record.get("id") or "")
@@ -3840,6 +3857,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             retry = str(task.get("idempotencyKey") or "").startswith("retry:")
             task.pop("imageReplacementBoundary", None)
             task.pop("imageReplacementRecoveryTasks", None)
+            task.pop("retrievalPriorOutputIds", None)
             task["kind"] = media_kind
             source = self._image_replacement_carrier(existing_tasks)
             tasks = self._remaining_media_tasks(existing_tasks, task_id)
@@ -3856,6 +3874,15 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     if not existing_tasks and not retry and task_id.startswith("project_img_"):
                         if recoveries := self._image_replacement_recovery_tasks(opened.get("history") or [], node_id):
                             carrier["imageReplacementRecoveryTasks"] = recoveries
+                if task_id.startswith("project_img_") and not retry and node.get("images"):
+                    # #757: #738's shared boundary can be consumed or extended by a peer. Retrieval
+                    # needs this task's admission snapshot, never a later registration or settlement.
+                    if not existing_tasks:
+                        task["retrievalPriorOutputIds"] = carrier["imageReplacementBoundary"].copy()
+                    else:
+                        existing = next((item for item in existing_tasks if item.get("taskId") == task_id), None)
+                        task["retrievalPriorOutputIds"] = (existing.get("retrievalPriorOutputIds", []) if existing
+                                                           else self._capture_image_replacement_boundary(node))
                 if retry and node.get("images"):
                     # #441: an explicit retry only fills missing outputs.
                     carrier["imageReplacementBoundary"].clear()
@@ -4551,7 +4578,12 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 elif clean_task_id not in pending_ids:
                     raise InvalidMutation("生成任务已结束，无法写入终态")
             if node is not None:
-                tasks = self._remaining_media_tasks(node.get("pendingTasks") or [], clean_task_id)
+                pending = node.get("pendingTasks") or []
+                if clean_history.get("status") in ("failed", "timeout"):
+                    owner = next((item for item in pending if item.get("taskId") == clean_task_id), None)
+                    if priors := (owner or {}).get("retrievalPriorOutputIds"):
+                        clean_history["retrieval_prior_output_ids"] = priors
+                tasks = self._remaining_media_tasks(pending, clean_task_id)
                 if tasks:
                     node["pendingTasks"] = tasks
                     node["pending"] = max(len(tasks), sum(max(1, int(item.get("count") or 1)) for item in tasks))
@@ -4834,6 +4866,9 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             raise InvalidMutation("生成结果缺少画布节点标识")
         clean_media = copy.deepcopy(media)
         clean_history = copy.deepcopy(history_record)
+        # #543: bound retrieval merges into the original row, so there is no separate failure to retire.
+        legacy_retrieval = (media_kind == "image" and not append_recovered and clean_history.get("recovered")
+                            and clean_history.get("status") == "succeeded" and bool(clean_history.get("upstream_task_id")))
         # #543: an explicit null retires the bound receipt in the same commit as the last output.
         retire_image_poll = append_recovered and media_kind == "image" and (
             "image_poll" in clean_history and clean_history["image_poll"] is None
@@ -4987,6 +5022,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         node, opened.get("history") or [], completed_task_id, clean_history,
                     )
                 if should_append:
+                    if legacy_retrieval:
+                        # #757: a manually placed copy must not inherit the recovery's output_id
+                        # when legacy history alignment sees identical bytes on this node.
+                        self._capture_image_replacement_boundary(node)
                     merged_media = copy.deepcopy(node.get("images") or [])
                     for item in clean_media:
                         output_id = self._valid_output_id(item.get("output_id"))
@@ -5045,6 +5084,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     node["pending"] = 0
                     node.pop("_generationBatchApplied", None)
             history = copy.deepcopy(self._histories.get(project_id, []))
+            if legacy_retrieval and completed_task_id:
+                # #758: the success row is deletable. Retire its source in the same history write,
+                # without rejecting a parallel retrieval already in flight (#747).
+                for row in history:
+                    if (isinstance(row, dict) and row.get("task_id") == completed_task_id
+                            and row.get("result_node_id") == node_id and row.get("status") in ("failed", "timeout")
+                            and str(row.get("upstream_task_id") or "").strip() == clean_history["upstream_task_id"]):
+                        row["upstream_retrieved"] = True
             owned_usage = self._image_usage_history(history, node_id, completed_task_id) if media_kind == "image" else None
             usage = soon_h3_usage.merge_history_usage(owned_usage, clean_history) if media_kind == "image" else {}
             soon_h3_usage.replace_history_usage(clean_history, usage)
