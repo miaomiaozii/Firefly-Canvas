@@ -167,9 +167,12 @@ def soon_726(nb3_720, monkeypatch):
     def create(provider=None, **options):
         if not str(options.get('target_url') or '').endswith(':generateContent'):
             return routed(provider, **options)
-        transport = httpx.AsyncHTTPTransport(trust_env=False)
+        # 用产品传进来的共享 TLS 上下文（#699）。自己新建的话，每条用例要解析两次 CA 包，满载时共约 1.3 s，
+        # 全算进任务预算，2 s 预算的用例会因此变红（#764）。
+        transport = httpx.AsyncHTTPTransport(verify=options['verify'], trust_env=False)
         transport._pool = httpcore.AsyncConnectionPool(
-            network_backend=_Loopback(gateway.server_address), http1=True, http2=False)
+            ssl_context=transport._pool._ssl_context, network_backend=_Loopback(gateway.server_address),
+            http1=True, http2=False)
         options.update(transport=transport, trust_env=False)
         return _CREATE_CLIENT(provider, **options)
 
@@ -284,6 +287,9 @@ def test_726_task_deadline_comes_first_and_still_retrieves_once(soon_726, monkey
     assert post['closed_after'] is not None and 1.5 < post['closed_after'] < 5, post['closed_after']
 
 
+# 2 s 任务预算是产品按墙钟算的截止点，保存结果也算在内；和别的用例抢核时会超（#764：efb6a3a0 的全量里红在
+# saving 阶段，单跑 5/5 绿）。所以单独串行跑，不放宽预算：放宽了就测不到「预算比预留还短」这个场景。
+@pytest.mark.solo
 def test_726_short_task_budget_still_takes_a_fast_response(soon_726, monkeypatch):
     h = soon_726
     # 任务只有 2 s，比 3 s 的预留还短：截止点不能落在发送之前，把立刻就回来的响应断掉。
