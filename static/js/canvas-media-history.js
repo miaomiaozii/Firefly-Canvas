@@ -2913,8 +2913,14 @@ function scheduleSmartHistoryWindowRender(force=false){
 
 const historyFloatingSpace = {panels:[], autoCollapsed:false, manual:false};
 
+function isHistoryPanelPortal(node){
+    return node.dataset?.historyFit === 'mounted';
+}
+
 function openHistoryFloatingPanels(){
-    return historyFloatingSpace.panels.filter(({el, usesHidden}) => usesHidden ? !el.hidden : el.classList.contains('open'));
+    const open = historyFloatingSpace.panels.filter(el => el.dataset.historyFit === 'hidden' ? !el.hidden : el.classList.contains('open'));
+    // #761：阅读和调色面板随开关挂载、移除，不能在初始化时缓存，也不能把画布子树当成观察范围。
+    return open.concat([...document.body.children].filter(isHistoryPanelPortal));
 }
 
 function syncHistoryFloatingSpace(){
@@ -2926,7 +2932,7 @@ function syncHistoryFloatingSpace(){
     if(railOpen && panels.length && !historyFloatingSpace.manual && !canvasState.smartHistoryDrawerCollapsed){
         // Measure the expanded budget even while folded so the rail can't oscillate.
         const available = parseFloat(getComputedStyle(smartHistoryModal, '::before').height);
-        needsSpace = panels.some(({el}) => {
+        needsSpace = panels.some(el => {
             const style = getComputedStyle(el);
             const top = parseFloat(style.getPropertyValue('--floating-panel-leading'));
             const min = parseFloat(style.getPropertyValue('--floating-panel-min-height'));
@@ -3012,20 +3018,20 @@ function setupSmartHistoryDrawer(){
         smartHistoryList.addEventListener('wheel', handleSmartHistoryWheel, {passive:false});
         smartHistoryList.addEventListener('keydown', handleSmartHistoryKeydown);
     }
-    historyFloatingSpace.panels = [...document.querySelectorAll('[data-history-fit]')]
-        .map(el => ({el, usesHidden:el.dataset.historyFit === 'hidden'}));
-    if(historyFloatingSpace.panels.length){
-        const observer = new MutationObserver(records => {
-            const railOpen = smartHistoryModal.classList.contains('open');
-            if(records.some(({target, oldValue}) => target !== smartHistoryModal
-                || (oldValue?.split(/\s+/).includes('open') ?? false) !== railOpen)) syncHistoryFloatingSpace();
-        });
-        observer.observe(smartHistoryModal, {attributeFilter:['class'], attributeOldValue:true});
-        for(const {el, usesHidden} of historyFloatingSpace.panels){
-            observer.observe(el, {attributeFilter:usesHidden ? ['hidden'] : ['class']});
-        }
-        window.addEventListener('resize', syncHistoryFloatingSpace);
+    historyFloatingSpace.panels = [...document.querySelectorAll('[data-history-fit]')].filter(el => !isHistoryPanelPortal(el));
+    const observer = new MutationObserver(records => {
+        const railOpen = smartHistoryModal.classList.contains('open');
+        if(records.some(({target, oldValue, addedNodes, removedNodes}) => {
+            if(target === document.body) return [...addedNodes, ...removedNodes].some(isHistoryPanelPortal);
+            return target !== smartHistoryModal || (oldValue?.split(/\s+/).includes('open') ?? false) !== railOpen;
+        })) syncHistoryFloatingSpace();
+    });
+    observer.observe(document.body, {childList:true});
+    observer.observe(smartHistoryModal, {attributeFilter:['class'], attributeOldValue:true});
+    for(const el of historyFloatingSpace.panels){
+        observer.observe(el, {attributeFilter:el.dataset.historyFit === 'hidden' ? ['hidden'] : ['class']});
     }
+    window.addEventListener('resize', syncHistoryFloatingSpace);
     updateSmartHistoryDrawerCollapseUi();
     syncHistoryFloatingSpace();
 }

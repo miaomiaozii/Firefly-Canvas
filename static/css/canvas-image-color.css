@@ -23,8 +23,10 @@
 }
 
 :root:has(.log-modal.open) .canvas-image-color {
-  --image-color-top: clamp(var(--space-8), var(--image-color-anchor-top, var(--space-8)),
-    max(var(--space-8), calc(var(--floating-panel-end) - 156px)));
+  --floating-panel-leading: var(--space-8);
+  --floating-panel-min-height: 156px;
+  --image-color-top: clamp(var(--floating-panel-leading), var(--image-color-anchor-top, var(--floating-panel-leading)),
+    max(var(--floating-panel-leading), calc(var(--floating-panel-end) - var(--floating-panel-min-height))));
   --image-color-bottom: min(var(--image-color-visible-bottom, 100dvh), var(--floating-panel-end));
 }
 

@@ -179,7 +179,7 @@ body.smart-node-drag-settling .composer { pointer-events:none !important; }
 .node-actions .agent-chat-head-button { flex:0 0 auto; width:30px; min-width:30px; height:30px; padding:5px; border:0; }
 .node-actions .agent-chat-head-button svg { width:18px; height:18px; }
 /* The reader is a body portal: canvas transforms and live composer rebuilds must not own it. */
-.agent-chat-panel { position:fixed; z-index:200; top:76px; right:12px; bottom:16px; box-sizing:border-box; width:min(460px, calc(100vw - 24px)); max-height:calc(100dvh - 92px); display:flex; flex-direction:column; gap:10px; padding:14px; border:1px solid var(--line); border-radius:var(--agent-panel-radius, 16px); background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:var(--font-control, 12px)/1.5 var(--font-sans, sans-serif); overflow:hidden; }
+.agent-chat-panel { --floating-panel-leading:76px; position:fixed; z-index:200; top:var(--floating-panel-leading); right:12px; bottom:16px; box-sizing:border-box; width:min(460px, calc(100vw - 24px)); max-height:calc(100dvh - 92px); display:flex; flex-direction:column; gap:10px; padding:14px; border:1px solid var(--line); border-radius:var(--agent-panel-radius, 16px); background:var(--panel); color:var(--text); box-shadow:var(--shadow-overlay); font:var(--font-control, 12px)/1.5 var(--font-sans, sans-serif); overflow:hidden; }
 .agent-chat-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .agent-chat-heading h2, .agent-chat-content h3 { margin:0; font-size:var(--font-body, 14px); overflow-wrap:anywhere; }
 .agent-chat-panel button { min-height:30px; padding:5px 9px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--text); font:inherit; cursor:pointer; }
@@ -198,7 +198,7 @@ body.smart-node-drag-settling .composer { pointer-events:none !important; }
 .agent-chat-message { padding:10px; margin:8px 2px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
 .agent-chat-message > * + * { margin-top:6px; }
 .agent-chat-target { border-color:var(--accent); box-shadow:inset 3px 0 var(--accent); background:var(--accent-soft); }
-@media (max-width:600px) { .agent-chat-panel { top:64px; bottom:12px; max-height:calc(100dvh - 76px); padding:10px; } }
+@media (max-width:600px) { .agent-chat-panel { --floating-panel-leading:64px; bottom:12px; max-height:calc(100dvh - 76px); padding:10px; } }
 
 .image-node.agent-smart-node > .node-body { flex:1; width:100%; height:auto; min-width:0; min-height:0; padding:0; align-items:stretch; justify-content:stretch; cursor:default; }
 /* #316：死样式层已删（原 199-244：.agent-node-* 一代旧 Agent 草稿 UI 全家族 + .agent-plan-task-*，JS 零引用；现存 Agent UI 为 .agent-tui-*，任务节点为 .agent-task-* */
@@ -5346,7 +5346,11 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 :root:has(.log-modal.open) .prompt-template-panel {
     bottom:max(140px, calc(100dvh - var(--floating-panel-end)));
 }
-:root:has(.log-modal.open) .agent-chat-panel { bottom:calc(100dvh - var(--floating-panel-end)); }
+:root:has(.log-modal.open) .agent-chat-panel {
+    /* #761: reserve a readable result below the heading, search form and status. */
+    --floating-panel-min-height:256px;
+    bottom:calc(100dvh - var(--floating-panel-end));
+}
 :root:has(.log-modal.open) :where(.asset-panel, .smart-marked-panel, .prompt-preset-panel, .prompt-template-panel) {
     overflow:auto;
 }

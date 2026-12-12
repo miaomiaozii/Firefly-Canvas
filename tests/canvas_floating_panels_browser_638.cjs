@@ -23,7 +23,7 @@ const panels = [
   '.retrieval-panel', '#promptPresetPanel', '#promptTemplatePanel', '.agent-dock-node', '.agent-chat-panel',
   '.canvas-image-color',
 ];
-// #761: the rail does not yield to these body portals, so in the cramped viewport they lose their lane.
+// #761: these portals mount on body after the drawer's initial panel scan.
 const issue761 = {width: 730, panels: ['.agent-chat-panel', '.canvas-image-color']};
 const isIssue761 = (viewport, panel) => viewport.width === issue761.width && issue761.panels.includes(panel);
 
@@ -159,11 +159,7 @@ for (const theme of ['dark', 'light']) {
     assert.deepEqual(await failuresFor(theme, (viewport, panel) => !isIssue761(viewport, panel)), []);
   });
 
-  // todo keeps the known regression visible without failing the gate; once #761 lands this passes and asks
-  // for the marker to go, so the case starts guarding the fix.
-  test(`#761 Agent reader and colour panel stay clear of history in a cramped viewport (${theme})`,
-    {todo: '#761 Agent reader and colour panel are not registered with [data-history-fit]'}, async t => {
-      assert.deepEqual(await failuresFor(theme, isIssue761), []);
-      t.diagnostic('#761 looks fixed: remove the todo option from this case');
-    });
+  test(`#761 Agent reader and colour panel stay clear of history in a cramped viewport (${theme})`, async () => {
+    assert.deepEqual(await failuresFor(theme, isIssue761), []);
+  });
 }

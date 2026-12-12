@@ -249,6 +249,7 @@
         /** @param {string} name */
         const t = name => translate(`imageColor.${name}`);
         const panel = el('section', 'canvas-image-color');
+        panel.setAttribute('data-history-fit', 'mounted');
         panel.tabIndex = -1;
         panel.setAttribute('role', 'dialog');
         panel.setAttribute('aria-label', t('title'));

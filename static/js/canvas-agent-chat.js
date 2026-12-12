@@ -306,6 +306,7 @@ var canvasAgentChat = (function () {
         }
         close(false);
         const root = element('section', 'agent-chat-panel');
+        root.setAttribute('data-history-fit', 'mounted');
         root.setAttribute('role', 'dialog');
         root.setAttribute('aria-modal', 'false');
         root.setAttribute('aria-label', '本画布对话历史搜索');
