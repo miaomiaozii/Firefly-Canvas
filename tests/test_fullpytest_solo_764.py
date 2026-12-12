@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest import mock
@@ -39,7 +40,8 @@ def record(kind):
     nodeid = os.environ['PYTEST_CURRENT_TEST'].rsplit(' ', 1)[0]
     RAN.mkdir(exist_ok=True)
     with open(RAN / f'{kind}-{hashlib.sha256(nodeid.encode()).hexdigest()[:16]}', 'x', encoding='utf-8') as ledger:
-        ledger.write(json.dumps({'nodeid': nodeid, 'pid': os.getpid()}))
+        ledger.write(json.dumps({'nodeid': nodeid, 'pid': os.getpid(),
+                                 'solo_env': os.environ.get('FIREFLY_QUALITY_GATE_FULLPYTEST_SOLO')}))
     if kind == 'solo':
         assert len(list(RAN.glob('plain-*'))) == PLAIN, 'a solo test ran before every plain test had finished'
 '''
@@ -165,6 +167,8 @@ def test_shards_leave_solo_tests_to_one_process_after_them_and_none_is_lost(tmp_
     assert sorted(row['nodeid'] for row in ran) == sorted(collected), logs
     solo_pids = {row['pid'] for row in ran if row['nodeid'] in SOLO}
     assert len(solo_pids) == 1 and solo_pids.isdisjoint(row['pid'] for row in ran if row['nodeid'] in PLAIN)
+    # Only the solo process tells the dependency probe to skip its audit hook.
+    assert {row['nodeid']: row['solo_env'] for row in ran} == {**dict.fromkeys(PLAIN), **dict.fromkeys(SOLO, '1')}
     assert ' solo=8 ' in (output / 'cells.done').read_text(encoding='utf-8')
     assert (output / 'cells-solo.log').is_file()
 
@@ -214,22 +218,27 @@ def _solo764_receipt(root: Path, output: Path, name: str, collected: int, failed
                                         encoding='utf-8')
 
 
-def _solo764_suite(tmp_path: Path, monkeypatch, solo_end, **overrides):
-    """Shard s1 hands over two solo tests; `solo_end(root, output, name, ids)` decides how the solo worker ends."""
+def _solo764_suite(tmp_path: Path, monkeypatch, solo_end, shard_failed=(), **overrides):
+    """Shard s1 hands over two solo tests; `solo_end(root, output, name, ids)` decides how the solo worker ends.
+
+    Shard s0 fails `shard_failed`.
+    """
     output = tmp_path / 'out'
     output.mkdir(parents=True)
     calls = []
     handed = [f'{MIXED_PATH}::test_solo_cases[b]', f'{MIXED_PATH}::test_solo_function']
 
-    def run_workers(tree, output, scratch, proxy_url, groups, limit, *, rerun=False, bytecode=None, leave_solo=False):
-        calls.append({'groups': dict(groups), 'limit': limit, 'leave_solo': leave_solo, 'rerun': rerun})
+    def run_workers(tree, output, scratch, proxy_url, groups, limit, *, rerun=False, bytecode=None, leave_solo=False,
+                    solo=False):
+        calls.append({'groups': dict(groups), 'limit': limit, 'leave_solo': leave_solo, 'rerun': rerun, 'solo': solo})
         done = {}
         for name, targets in groups.items():
             if name.endswith('-solo'):
                 done[name] = solo_end(scratch / name, output, name, targets)
             else:
-                _solo764_receipt(scratch / name, output, name, 2, solo=handed if name.endswith('-s1') else ())
-                done[name] = {'rc': 0, 'seconds': 0.1, 'incomplete': None}
+                _solo764_receipt(scratch / name, output, name, 2, solo=handed if name.endswith('-s1') else (),
+                                 failed=shard_failed if name.endswith('-s0') else ())
+                done[name] = {'rc': int(bool(shard_failed) and name.endswith('-s0')), 'seconds': 0.1, 'incomplete': None}
         return done
 
     monkeypatch.setattr(fp, 'run_workers', run_workers)
@@ -248,6 +257,7 @@ def test_solo_phase_runs_the_handed_over_ids_after_the_shards_under_the_same_lim
     assert code == 0
     assert [sorted(call['groups']) for call in calls] == [['cells-s0', 'cells-s1'], ['cells-solo']]
     assert [call['leave_solo'] for call in calls] == [True, False]
+    assert [call['solo'] for call in calls] == [False, True]
     assert calls[1]['groups']['cells-solo'] == sorted([f'{MIXED_PATH}::test_solo_cases[b]',
                                                        f'{MIXED_PATH}::test_solo_function'])
     assert [call['limit'] for call in calls] == [37, 37]
@@ -264,6 +274,22 @@ def test_red_solo_test_counts_like_a_shard_failure(tmp_path, monkeypatch):
     red_id = f'{MIXED_PATH}::test_solo_cases[b]'
     assert code == 1 and report['failed'] == [red_id] and report['new'] == [red_id]
     assert (output / 'cells.new').read_text(encoding='utf-8') == red_id + '\n'
+
+
+def test_rerun_of_a_red_solo_test_is_also_marked_solo(tmp_path, monkeypatch):
+    # Under the dependency probe's audit hook, the 500-node test is red even alone; its rerun skips the hook too.
+    def red(root, output, name, ids):
+        _solo764_receipt(root, output, name, len(ids), failed=[ids[0]])
+        return {'rc': 1, 'seconds': 0.1, 'incomplete': None}
+
+    _, calls, _, _ = _solo764_suite(tmp_path / 'solo', monkeypatch, red)
+    assert [(sorted(call['groups']), call['rerun'], call['solo']) for call in calls][1:] == [
+        (['cells-solo'], False, True), (['cells-rerun'], True, True)]
+
+    plain_red = f'{MIXED_PATH}::test_plain_function'
+    _, calls, _, _ = _solo764_suite(tmp_path / 'plain', monkeypatch, _solo764_green, shard_failed=[plain_red])
+    assert [(sorted(call['groups']), call['rerun'], call['solo']) for call in calls][1:] == [
+        (['cells-solo'], False, True), (['cells-rerun'], True, False)]
 
 
 def test_solo_timeout_or_lost_solo_test_is_incomplete_not_green(tmp_path, monkeypatch):
@@ -315,7 +341,7 @@ def test_solo_marks_in_source_are_found_for_packing(tmp_path):
     assert not RS._under('tests/test_members.py::test_functional', found)
 
 
-def _solo764_selected(tmp_path: Path, workers: int, collected_solo=None):
+def _solo764_selected(tmp_path: Path, workers: int, collected_solo=None, instrument=False):
     """run_pytest with the worker processes replaced; w0 hands over one solo test when asked to."""
     solo_id = 'tests/test_store.py::StoreTests::test_budget'
     (tmp_path / 'tests').mkdir(parents=True, exist_ok=True)
@@ -329,8 +355,9 @@ def _solo764_selected(tmp_path: Path, workers: int, collected_solo=None):
                'tests/test_b.py::test_b': 1.0}
     calls, packed = [], {}
 
-    def run_workers(tree, output, scratch, proxy_url, groups, limit, *, rerun=False, bytecode=None, leave_solo=False):
-        calls.append({'names': sorted(groups), 'leave_solo': leave_solo, 'groups': dict(groups)})
+    def run_workers(tree, output, scratch, proxy_url, groups, limit, *, rerun=False, bytecode=None, leave_solo=False,
+                    solo=False):
+        calls.append({'names': sorted(groups), 'leave_solo': leave_solo, 'groups': dict(groups), 'solo': solo})
         for name in groups:
             (scratch / name).mkdir(parents=True, exist_ok=True)
             listed = next(arg.split('=', 1)[1] for arg in groups[name] if arg.startswith('--tia-select='))
@@ -352,7 +379,8 @@ def _solo764_selected(tmp_path: Path, workers: int, collected_solo=None):
             mock.patch.object(RS.fpp, 'worker_result', worker_result), \
             mock.patch.object(RS.fpp.gate, 'BrowserDenyProxy', _Solo764Proxy), \
             mock.patch.object(RS, 'slots_for', slots_for):
-        result = RS.run_pytest(tmp_path, tmp_path / 'out', nodeids, seconds, workers, tmp_path / 'pycache', 60.0)
+        result = RS.run_pytest(tmp_path, tmp_path / 'out', nodeids, seconds, workers, tmp_path / 'pycache', 60.0,
+                               instrument_run=instrument)
     return result, calls, packed, solo_id
 
 
@@ -361,6 +389,7 @@ def test_selected_solo_tests_run_after_the_parallel_workers(tmp_path):
     assert packed[solo_id] == 0.0 and packed['tests/test_a.py::test_a'] == 1.0
     assert len(calls) >= 2 and all(call['leave_solo'] for call in calls[:-1])
     assert calls[-1]['names'] == ['solo'] and not calls[-1]['leave_solo']
+    assert [call['solo'] for call in calls] == [False] * (len(calls) - 1) + [True]
     assert (tmp_path / 'out/select-solo.txt').read_text(encoding='utf-8') == solo_id + '\n'
     # The worker receipts are always "incomplete" here (tia_select deselects); that alone must not break the run.
     assert result['rc'] == 0 and result['broken'] == []
@@ -373,7 +402,122 @@ def test_single_slot_runs_solo_tests_in_place(tmp_path):
     assert [call['leave_solo'] for call in calls] == [False] and result['solo'] is None
 
 
+def test_instrumented_single_slot_still_runs_solo_tests_in_their_own_process(tmp_path):
+    # In place, the solo test would run under the probe's audit hook, which alone doubles its time.
+    result, calls, _, solo_id = _solo764_selected(tmp_path, 1, instrument=True)
+    assert [(call['names'], call['leave_solo'], call['solo']) for call in calls] == [
+        (['w0'], True, False), (['solo'], False, True)]
+    assert result['rc'] == 0 and result['solo']['nodeids'] == [solo_id]
+
+
 def test_selected_solo_test_lost_in_the_solo_phase_is_broken(tmp_path):
     result, _, _, _ = _solo764_selected(tmp_path, 3, collected_solo=0)
     assert result['rc'] == 1 and result['broken'] == ['solo']
     assert result['solo']['missing'] == 'collected 0 of 1 solo tests'
+
+
+# Project code inside the probed tree: every kind of read the probe records, plus writes it must not record.
+PROBED_READER = '''\
+import glob
+import io
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run():
+    data = Path(__file__).resolve().parent / 'data'
+    with open(data / 'a.txt', encoding='utf-8') as handle:
+        handle.read()
+    (data / 'b.json').read_text(encoding='utf-8')
+    with io.open(str(data / 'c.txt'), 'rb') as handle:
+        handle.read()
+    os.close(os.open(data / 'd.txt', os.O_RDONLY))
+    with open(file=data / 'e.txt', mode='r', encoding='utf-8') as handle:
+        handle.read()
+    with open(data / 'written.txt', 'w', encoding='utf-8') as handle:
+        handle.write('x')
+    os.close(os.open(data / 'created.txt', os.O_WRONLY | os.O_CREAT))
+    os.listdir(data / 'listed')
+    with os.scandir(data / 'scanned') as entries:
+        list(entries)
+    list((data / 'iterated').iterdir())
+    glob.glob(str(data / 'globbed' / '*.txt'))
+    list(os.walk(data / 'walked'))
+    os.path.exists(data / 'missing.txt')
+    sqlite3.connect(data / 'store.sqlite').close()
+    subprocess.run([sys.executable, '-S', '-c', 'pass', str(data / 'argument.txt')], check=True)
+'''
+# Outside the tree, so the probe never takes it for the reader. Installs the probe the way the guard
+# sitecustomize does, counting audit hooks on the way.
+PROBE_RUNNER = '''\
+import json
+import os
+import sys
+
+guard, tree, solo = sys.argv[1:4]
+os.environ['FIREFLY_QUALITY_GATE_FULLPYTEST_TREE'] = tree
+os.environ.pop('FIREFLY_QUALITY_GATE_FULLPYTEST_SOLO', None)
+if solo:
+    os.environ['FIREFLY_QUALITY_GATE_FULLPYTEST_SOLO'] = solo
+hooks = []
+install = sys.addaudithook
+
+
+def counting(hook):
+    hooks.append(hook)
+    install(hook)
+
+
+sys.addaudithook = counting
+sys.path[:0] = [guard, tree]
+import tia_probe  # noqa: E402
+import reader  # noqa: E402
+
+tia_probe.push('item:case')
+reader.run()
+tia_probe.pop()
+print(json.dumps({'hooks': len(hooks)}))
+'''
+
+
+def _solo764_probed(tmp_path: Path, solo: str) -> tuple[int, dict]:
+    tree, run = tmp_path / 'tree', tmp_path / solo
+    guard = run / 'guard'
+    guard.mkdir(parents=True)
+    (guard / 'tia_probe.py').write_bytes((TIA / 'probe.py').read_bytes())
+    (run / 'runner.py').write_text(PROBE_RUNNER, encoding='utf-8')
+    completed = subprocess.run([sys.executable, '-S', str(run / 'runner.py'), str(guard), str(tree), solo],
+                               capture_output=True, text=True, encoding='utf-8', timeout=60, cwd=tree)
+    assert completed.returncode == 0, completed.stderr
+    recorded: dict[str, set] = {}
+    for path in sorted((run / 'tia').glob('*.jsonl')):
+        for line in path.read_text(encoding='utf-8').splitlines():
+            row = json.loads(line)
+            if row.get('ctx') == 'item:case':
+                for kind, values in row.items():
+                    if kind not in ('t', 'ctx'):
+                        recorded.setdefault(kind, set()).update(map(json.dumps, values))
+    return json.loads(completed.stdout)['hooks'], {kind: sorted(values) for kind, values in recorded.items()}
+
+
+def test_solo_probe_records_the_same_dependencies_without_an_audit_hook(tmp_path):
+    tree = tmp_path / 'tree'
+    for name in ('a.txt', 'b.json', 'c.txt', 'd.txt', 'e.txt', 'argument.txt', 'listed/x.txt', 'scanned/x.txt',
+                 'iterated/x.txt', 'globbed/x.txt', 'walked/inner/x.txt'):
+        (tree / 'data' / name).parent.mkdir(parents=True, exist_ok=True)
+        (tree / 'data' / name).write_text('x', encoding='utf-8')
+    (tree / 'reader.py').write_text(PROBED_READER, encoding='utf-8')
+    hooks, audited = _solo764_probed(tmp_path, '')
+    solo_hooks, wrapped = _solo764_probed(tmp_path, '1')
+    assert (hooks, solo_hooks) == (1, 0)
+    assert wrapped == audited
+    read = {json.loads(value) for value in audited['r']}
+    assert {f'data/{name}' for name in ('a.txt', 'b.json', 'c.txt', 'd.txt', 'e.txt', 'store.sqlite')} <= read
+    assert not read & {'data/written.txt', 'data/created.txt'}
+    assert {json.loads(value) for value in audited['d']} >= {
+        f'data/{name}' for name in ('listed', 'scanned', 'iterated', 'globbed', 'walked', 'walked/inner')}
+    assert json.dumps('data/argument.txt') in audited['a']
+    assert json.dumps('data/a.txt\treader.py\trun') in audited['R']

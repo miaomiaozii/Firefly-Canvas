@@ -279,7 +279,8 @@ def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, flo
             slot_names[-1].append(name)
     started = time.monotonic()
     # 只有一个并发槽时没有自己人抢核，solo 用例就地跑，省一个进程的启动。
-    leave_solo = len(slot_names) > 1
+    # 插桩时不行：就地跑的 worker 带着探针的审计钩子，500 节点用例 apply 慢一倍（#764）。
+    leave_solo = len(slot_names) > 1 or instrument_run
     solo: list[str] = []
     fpp.gate.isolated_environment = with_selector
     try:
@@ -307,7 +308,7 @@ def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, flo
                     probe = ["-p", "tia_pytest"] if instrument_run else []
                     groups["solo"] = [*probe, "-p", "tia_select", f"--tia-select={listed}", "tests"]
                     executions.update(fpp.run_workers(tree, out, scratch, proxy.url, {"solo": groups["solo"]}, limit,
-                                                      bytecode=bytecode))
+                                                      bytecode=bytecode, solo=True))
             results = {name: fpp.worker_result(name, out, scratch, executions[name]) for name in groups}
             # tia_select 会 deselect，worker_result 的 incomplete 在这里总是有值，不能拿来判断。
             # 精确 node id 逐条选中：收集数不等于清单长度，就是有 solo 用例丢了或重复了。

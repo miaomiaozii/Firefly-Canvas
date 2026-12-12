@@ -222,6 +222,10 @@ class ShardFiles:
 SOLO_MARK = 'solo'
 LEAVE_SOLO = 'leave-solo'
 SOLO_LIST = 'solo.txt'
+# Set only in serial processes that run solo tests: the solo phase, and a rerun that retries one. The #694
+# dependency probe (tools/tia/probe.py) reads it and skips its audit hook there: any audit hook doubles the
+# 500-node test's apply time (#764), so under the probe a failed solo test could never recover on rerun.
+SOLO_ENV = 'FIREFLY_QUALITY_GATE_FULLPYTEST_SOLO'
 
 
 def _fullpytest_leave_solo(pytest, evidence: PytestEvidence, listed: Path):
@@ -371,6 +375,7 @@ def run_workers(
     rerun: bool = False,
     bytecode: Path | None = None,
     leave_solo: bool = False,
+    solo: bool = False,
 ) -> dict[str, dict]:
     results: dict[str, dict] = {}
     active: dict[str, tuple[subprocess.Popen, float]] = {}
@@ -383,6 +388,8 @@ def run_workers(
                 env.pop('PYTHONUTF8', None)
                 env.pop('PYTHONIOENCODING', None)
                 env.pop('PYTEST_CURRENT_TEST', None)
+                if solo:
+                    env[SOLO_ENV] = '1'
                 env['PYTHONPATH'] = str(root / 'guard')
                 env.update(PYTHONDONTWRITEBYTECODE='1', FIREFLY_QUALITY_GATE_PRIVATE_TEST_EVENTS='1',
                            FIREFLY_QUALITY_GATE_FULLPYTEST='1',
@@ -560,7 +567,7 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
             name = f'{label}-solo'
             solo_proxy_events = scratch / 'solo-proxy-events.jsonl'
             with gate.BrowserDenyProxy(solo_proxy_events) as proxy:
-                executions = run_workers(tree, output, scratch, proxy.url, {name: solo}, args.limit)
+                executions = run_workers(tree, output, scratch, proxy.url, {name: solo}, args.limit, solo=True)
             solo_run = worker_result(name, output, scratch,
                                      executions.get(name, {'rc': None, 'seconds': None, 'incomplete': 'worker not completed'}))
             solo_run.pop('passed', None)
@@ -590,7 +597,8 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
             # A proxy rejection during the diagnostic rerun cannot count as a recovery.
             rerun_proxy_events = scratch / 'rerun-proxy-events.jsonl'
             with gate.BrowserDenyProxy(rerun_proxy_events) as proxy:
-                executions = run_workers(tree, output, scratch, proxy.url, {name: targets}, args.limit, rerun=True)
+                executions = run_workers(tree, output, scratch, proxy.url, {name: targets}, args.limit, rerun=True,
+                                         solo=not candidates.isdisjoint(solo))
             rerun = worker_result(name, output, scratch, executions[name])
             rerun['blocking_proxy_events'] = gate.summarize_guard_events(
                 gate.blocking_guard_events(gate.read_guard_events(rerun_proxy_events, []))

@@ -11,6 +11,7 @@ _GuardedPopen 启动、强制带 guard PYTHONPATH 的 Python 子进程都会加�
   s  stat/exists 过的路径（包括不存在的，用来覆盖「某文件不该存在」类断言）
   a  子进程命令行里出现的仓库内路径（原生子进程读文件我们看不到，只能记参数）
   c  调用过的项目内 lru_cache 函数（cache:<file>::<qualname>，建图时并入该缓存上下文的依赖）
+solo 进程里 r/d/a 不靠审计钩子，由入口包装函数记（见 SOLO_ENV）。
 输出：<run_root>/tia/py-<pid>-<time_ns>.jsonl（pid 会被复用，文件名带启动时刻）。
 """
 import functools
@@ -399,20 +400,100 @@ def _wrap_stat(function):
     return wrapper
 
 
+def _replace_os_function(name, wrapped):
+    original = getattr(os, name)
+    # shutil/pathlib 会用「函数 in os.supports_*」判断能力，包装后要保持同样的成员关系。
+    for capability in ("supports_dir_fd", "supports_fd", "supports_follow_symlinks", "supports_effective_ids"):
+        members = getattr(os, capability, None)
+        if members is not None and original in members:
+            members.add(wrapped)
+    setattr(os, name, wrapped)
+
+
 def _install_stat_wrappers():
     for name in ("stat", "lstat"):
-        original = getattr(os, name)
-        wrapped = _wrap_stat(original)
-        # shutil/pathlib 会用「函数 in os.supports_*」判断能力，包装后要保持同样的成员关系。
-        for capability in ("supports_dir_fd", "supports_fd", "supports_follow_symlinks", "supports_effective_ids"):
-            members = getattr(os, capability, None)
-            if members is not None and original in members:
-                members.add(wrapped)
-        setattr(os, name, wrapped)
+        _replace_os_function(name, _wrap_stat(getattr(os, name)))
     for name in ("exists", "lexists", "isfile", "isdir", "islink"):
         original = getattr(os.path, name, None)
         if original is not None:
             setattr(os.path, name, _wrap_stat(original))
+
+
+# #764：审计钩子装上就卸不掉，每个审计事件都要调它，包括 deepcopy 记忆表里每次 id() 抛的 builtins.id
+# （500 节点用例约 590 万次）。空钩子就让这条用例的 apply 慢 1.5 倍，探针的钩子慢 2 倍多，
+# 墙钟预算必红。所以 solo 进程（只跑断言绝对墙钟预算的用例）不装钩子，改在 Python 层包住
+# 这五类事件的入口，调同一套处理函数。包装函数直接调处理函数，栈深和钩子一样（3 是调用方）。
+# 绕过这些入口的读取（直接 _io.FileIO(path)、探针启动前就绑走的 open）记不到，
+# 所以只在 solo 进程这样做；进程角色由 tools/fullpytest_par.py 的 SOLO_ENV 告诉探针。
+SOLO_ENV = "FIREFLY_QUALITY_GATE_FULLPYTEST_SOLO"
+
+
+def _open_arguments(args, kwargs):
+    return (args[0] if args else kwargs.get("file"), args[1] if len(args) > 1 else kwargs.get("mode", "r"), 0)
+
+
+def _os_open_arguments(args, kwargs):
+    return (args[0] if args else kwargs.get("path"), None, args[1] if len(args) > 1 else kwargs.get("flags", 0))
+
+
+def _path_arguments(args, kwargs):
+    return (args[0] if args else kwargs.get("path"),)
+
+
+def _database_arguments(args, kwargs):
+    return (args[0] if args else kwargs.get("database"),)
+
+
+def _wrap_call(function, event, arguments):
+    def wrapper(*args, _live=_live, _lookup=_handlers.get, **kwargs):
+        if _live[0]:
+            handler = _lookup(event)
+            if handler is not None:
+                try:
+                    handler(arguments(args, kwargs))
+                except Exception:
+                    pass
+        return function(*args, **kwargs)
+
+    wrapper.__name__ = getattr(function, "__name__", event)
+    wrapper.__qualname__ = getattr(function, "__qualname__", wrapper.__name__)
+    wrapper.__doc__ = getattr(function, "__doc__", None)
+    wrapper.__wrapped_tia__ = function
+    return wrapper
+
+
+def _wrap_audit(function):
+    # subprocess.Popen 的事件是 subprocess.py 里调 sys.audit 抛的，包住 sys.audit 就能收到。
+    def audit(event, *args, _live=_live, _lookup=_handlers.get):
+        if _live[0]:
+            handler = _lookup(event)
+            if handler is not None:
+                try:
+                    handler(args)
+                except Exception:
+                    pass
+        return function(event, *args)
+
+    audit.__name__ = audit.__qualname__ = "audit"
+    audit.__doc__ = function.__doc__
+    audit.__wrapped_tia__ = function
+    return audit
+
+
+def _install_call_wrappers():
+    import builtins
+    import io
+    # sqlite3.connect 的事件由 C 抛；先导入才包得住，sqlite3 在被测进程里迟早也会被导入。
+    import sqlite3
+    import sqlite3.dbapi2
+
+    opened = _wrap_call(builtins.open, "open", _open_arguments)
+    builtins.open = io.open = opened
+    _replace_os_function("open", _wrap_call(os.open, "open", _os_open_arguments))
+    _replace_os_function("listdir", _wrap_call(os.listdir, "os.listdir", _path_arguments))
+    _replace_os_function("scandir", _wrap_call(os.scandir, "os.scandir", _path_arguments))
+    sqlite3.connect = sqlite3.dbapi2.connect = _wrap_call(sqlite3.connect, "sqlite3.connect", _database_arguments)
+    sys.audit = _wrap_audit(sys.audit)
 
 
 _real_lru_cache = functools.lru_cache
@@ -516,7 +597,10 @@ def _start_probe():
     _monitoring.use_tool_id(_TOOL, "firefly-tia")
     _monitoring.register_callback(_TOOL, _monitoring.events.PY_START, _on_start)
     _monitoring.set_events(_TOOL, _monitoring.events.PY_START)
-    sys.addaudithook(_audit)
+    if os.environ.get(SOLO_ENV) == "1":
+        _install_call_wrappers()
+    else:
+        sys.addaudithook(_audit)
     _install_stat_wrappers()
     functools.lru_cache = _lru_cache
     _wrap_record_child()
