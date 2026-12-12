@@ -2,11 +2,13 @@
 
 import asyncio
 import hashlib
+import http.client
 import io
 import json
 import os
 import random
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -55,6 +57,12 @@ class _Live624Origin:
     def __init__(self, root, case, live_624_images):
         self.root, self.case = root, case
         self.original, self.replacement = live_624_images
+        # A port from bind(0) can be one another local client keeps calling: with the dynamic range at
+        # 1024-15000 and ports handed out in order, full load sweeps it within minutes (#765: a GET whose
+        # path carried a JWT, which nothing in the repository mints). Only the worker knows this token, so
+        # every request the product sends is traced; foreign ones get no index in the scripted replies.
+        self.path = f'/{secrets.token_urlsafe(16)}/synthetic.png'
+        self.foreign = []
         self.requests = []
         self.stop = threading.Event()
         self.stalled = threading.Event()
@@ -66,12 +74,18 @@ class _Live624Origin:
 
     def reply(self, handler):
         range_header = handler.headers.get('Range')
+        if not handler.path.startswith(self.path.rpartition('/')[0] + '/'):
+            with self.lock:
+                self.foreign.append({'method': handler.command, 'path': handler.path,
+                                     'agent': handler.headers.get('User-Agent'), 'peer': handler.client_address})
+            handler.send_error(404)
+            return
         with self.lock:
             index = len(self.requests)
             record = {'method': handler.command, 'path': handler.path, 'range': range_header,
                       'if_range': handler.headers.get('If-Range'), 'encoding': handler.headers.get('Accept-Encoding')}
             self.requests.append(record)
-        if handler.command != 'GET' or handler.path != '/synthetic.png' or index > 8:
+        if handler.command != 'GET' or handler.path != self.path or index > 8:
             handler.send_error(400)
             return
         match = re.fullmatch(r'bytes=([0-9]+)-', range_header or '')
@@ -135,7 +149,7 @@ class _Live624Origin:
                     for start, status in zip(offsets, statuses, strict=True)]
         assert self.requests
         assert all((r['method'], r['path'], r['if_range'], r['encoding']) ==
-                   ('GET', '/synthetic.png', None, 'identity') for r in self.requests), self.requests
+                   ('GET', self.path, None, 'identity') for r in self.requests), self.requests
         assert [(r['range'], r.get('status')) for r in self.requests] == expected
 
 
@@ -156,7 +170,8 @@ def _live_624_origin(root, case, live_624_images):
             pass
 
     with QuietThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
-        origin.url = f'http://127.0.0.1:{server.server_port}/synthetic.png'
+        origin.port = server.server_port
+        origin.url = f'http://127.0.0.1:{origin.port}{origin.path}'
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
         thread.start()
         try:
@@ -217,6 +232,24 @@ def _assert_live_624_saved(origin, outcome):
     assert outcome['sha256'] == _live_624_sha(origin.final)
     assert not Path(_live_624_prepared(origin.root)['part']).exists()
     assert not Path(_live_624_prepared(origin.root)['receipt']).exists()
+
+
+def test_foreign_requests_on_the_fixture_port_stay_out_of_the_trace(tmp_path, live_624_images):
+    jwt = '/session/eyJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE3OTcwNDM4ODh9.RIu94GJBvNJtkOqjBKTlifkaBJcfTQTrTNhux-hMunw'
+    with _live_624_origin(tmp_path, 'mutable', live_624_images) as origin:
+        statuses = []
+        product = [('POST', origin.path), ('GET', origin.path + '/v1/tasks')]
+        for method, path in (('GET', jwt), ('GET', '/synthetic.png'), *product):
+            connection = http.client.HTTPConnection('127.0.0.1', origin.port, timeout=5)
+            try:
+                connection.request(method, path)
+                statuses.append(connection.getresponse().status)
+            finally:
+                connection.close()
+        assert statuses == [404, 404, 400, 400]
+        assert [(r['method'], r['path']) for r in origin.foreign] == [('GET', jwt), ('GET', '/synthetic.png')]
+        # Wrong requests under the worker's own URL are still the product's and stay in the trace.
+        assert [(r['method'], r['path']) for r in origin.requests] == product
 
 
 @pytest.mark.allow_child('python', reason='Run the -I download worker with its own audit hook and temporary loopback origin')
