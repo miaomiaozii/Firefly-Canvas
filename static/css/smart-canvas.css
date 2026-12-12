@@ -3064,6 +3064,7 @@ body.prompt-flow-active #world > :not(#composer) { visibility:hidden; pointer-ev
 .log-buttons button.danger:focus-visible { border-color:color-mix(in srgb, var(--danger) 35%, var(--line)); background:color-mix(in srgb, var(--danger) 10%, transparent); color:var(--danger); }
 .log-buttons button.copied { color:#059669; border-color:rgba(5,150,105,.35); background:rgba(5,150,105,.1); }
 .log-buttons button:disabled { opacity:.42; cursor:not-allowed; }
+.log-buttons button[data-history-delete]:disabled { color:var(--muted); background:var(--transparent); border-color:var(--transparent); }
 .log-buttons button span { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; }
 .log-buttons button i,
 .log-buttons button svg { width:13px; height:13px; }

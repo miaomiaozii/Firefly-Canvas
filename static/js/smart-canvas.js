@@ -8930,10 +8930,15 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
     if(!isCurrent()) return {saved:false, hasLateChanges:false};
     const partial = deferred.changes.length > 0 || batch.state.mediaFailures.size > 0;
     const changeSet = buildCoreMutations(projectStorageCanvas, batch.baseline);
-    const baselineHistory = JSON.parse(batch.baseline?.meta || '{}').history || [];
-    if(JSON.stringify(projectStorageCanvas.history) === JSON.stringify(baselineHistory)){
-        for(const mutation of changeSet.mutations){
-            if(mutation.op === 'set_canvas_meta') delete mutation.history;
+    const meta = changeSet.mutations.find(mutation => mutation.op === 'set_canvas_meta');
+    if(meta){
+        const baseline = JSON.parse(batch.baseline?.meta || '{}');
+        // #732: a receipt may omit order zero. Compare only; never rewrite actual edits or the CAS snapshot.
+        const historyKey = rows => JSON.stringify((rows || []).map(row => !Array.isArray(row?.outputs) ? row :
+            {...row, outputs:row.outputs.map(item => item?.output_order === 0 ? {...item, output_order:undefined} : item)}));
+        if(historyKey(meta.history) === historyKey(baseline.history)){
+            delete meta.history;
+            if(meta.title === baseline.title && meta.icon === baseline.icon) changeSet.mutations = changeSet.mutations.filter(m => m !== meta);
         }
     }
     // Equality with a known accepted projection can avoid repeating that write;
@@ -8997,9 +9002,7 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
                 return {status:409, canvas:conflict?.detail?.canvas || null};
             }
             if(response.status === 400){
-                // #62 C-4: InvalidMutation 类 400（如「项目媒体不存在」——undo/redo 复活的
-                // 悬空引用）重试多少次都不会成功——返回标记让调用方触发自愈
-                // （rebase 服务端画布），而不是无限重试进入错误状态。
+                // #62 C-4：悬空媒体引用不会靠重试修复；调用方需先从服务端确认缺失项。
                 const errBody = await response.json().catch(() => ({}));
                 const detail = typeof errBody?.detail === 'string' ? errBody.detail : '';
                 if(/项目媒体不存在|project media not found/i.test(detail)){
@@ -10053,7 +10056,7 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
     const isCurrent = () => canvasId === viewId && canvas?.id === documentId && smartProjectId() === projectId
         && !canvasProjectGone && !canvas?.versionRestoreRequiresReload && smartCanvasPendingState() === view;
     const confirmText = deleteMedia ? tr('canvas.deleteLogMediaConfirm') : tr('canvas.deleteLogConfirm');
-    // #347: 原生 confirm 换应用内对话框（deleteMedia 时连带删媒体文件；#594 的撤销只恢复生成记录，不恢复媒体）
+    // #347、#594：连带删除媒体时确认必须说明，撤销只恢复生成记录，不恢复媒体。
     if(!(await window.ffDialog?.ask({
         title: tr('common.confirmTitle'),
         message: confirmText,
@@ -10086,11 +10089,13 @@ async function deleteCanvasLogEntry(historyId, deleteMedia=false){
             reset_referencing_nodes:deleteMedia,
             base_updated_at:Number(canvas.updated_at || 0)
         };
-        // #76 (C-3)：统一 helper——409 自动 rebase 到最新画布
         const result = await projectCanvasRequest(endpoint, {payload, isCurrent});
         if(!result.ok){
-            // #68: 409 = 画布版本冲突（revision 已被其他操作推进）——rebase 后停止本次删除，
-            // 不让过期状态继续连锁冲突。
+            // A newly running task is not a stale revision. Never retry a destructive action (#732, #68).
+            if(result.status === 409 && result.data?.detail?.code === 'history_task_in_progress'){
+                toast(tr('canvas.historyDeleteRunning'));
+                return;
+            }
             if(result.canvasSynced){
                 toast(result.message || tr('canvas.historyDeleteConflict'));
                 return;

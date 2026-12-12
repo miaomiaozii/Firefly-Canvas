@@ -1523,6 +1523,64 @@ class ProjectHistoryContractTests(unittest.TestCase):
         self.assertNotIn("generator", payload["reset_node_ids"])
         self.assertNotIn("needsRegeneration", deleted_node)
 
+    def test_running_history_cannot_be_deleted_then_resurrected_by_timeout(self):
+        for operation, detached in (("delete-with-media", False), ("delete", False),
+                                    ("delete-with-media", True), ("delete", True)):
+            with self.subTest(operation=operation, detached=detached):
+                project_id = self.store.create_project(operation)["id"]
+                endpoint = f"/api/project-library/{project_id}"
+                self.store.apply_mutations(project_id, [
+                    {"op": "upsert_node", "node": {"id": "result", "type": "smart-image"}},
+                ], base_revision=0)
+                task_id = f"project_img_{project_id}"
+                self.store.begin_image_generation(project_id, "result", {
+                    "taskId": task_id, "count": 2, "referenceAssetIds": [],
+                }, base_revision=1)
+                original = self.store.import_media(
+                    project_id, rgba_png((17, 61, 89, 255)), "partial.png", "image/png",
+                    {"type": "online_generation", "name": "partial.png"},
+                )
+                asset_id = original["asset_id"]
+                partial = self.store.complete_image_generation(
+                    project_id, "result", [{"asset_id": asset_id, "kind": "image"}],
+                    {"id": f"generation-{project_id}", "task_id": task_id, "status": "running",
+                     "result_node_id": "result", "outputs": [{"asset_id": asset_id, "kind": "image"}]},
+                    task_id=task_id, require_pending=True, partial=True,
+                )
+                record, = partial["history"]
+                if detached:
+                    self.store.apply_mutations(project_id, [{"op": "remove_node", "node_id": "result"}],
+                                               base_revision=partial["revision"], force_empty=True)
+                before = self.store.canvas(project_id)
+                response = self.client.post(f"{endpoint}/history/{operation}", json={
+                    "history_id": record["id"], "base_revision": before["revision"],
+                })
+                after_delete = self.store.canvas(project_id)
+                # #732: a late terminal callback owns a copy of the archived output even after a deletion.
+                settled = self.store.fail_image_generation(
+                    project_id, "result", task_id, {**record, "status": "timeout"}, require_pending=True,
+                )
+                self.assertFalse(not after_delete["history"] and settled["history"], "deleted history resurrected")
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["detail"], {
+                    "code": "history_task_in_progress", "message": "任务进行中，结束后可删除",
+                })
+                self.assertEqual(after_delete, before)
+                final, = settled["history"]
+                self.assertEqual((final["id"], final["status"], final["outputs"]),
+                                 (record["id"], "timeout", record["outputs"]))
+                self.assertEqual(self.client.get(f"{endpoint}/media/{asset_id}").status_code, 200)
+                self.assertEqual(self.client.get(f"{endpoint}/trash/media").json()["items"], [])
+
+                deleted = self.client.post(f"{endpoint}/history/{operation}", json={
+                    "history_id": record["id"], "base_revision": settled["revision"],
+                })
+                self.assertEqual(deleted.status_code, 200, deleted.text)
+                self.assertEqual(deleted.json()["canvas"]["history"], [])
+                trash = self.client.get(f"{endpoint}/trash/media").json()["items"]
+                self.assertEqual([item["asset_id"] for item in trash],
+                                 [asset_id] if operation == "delete-with-media" else [])
+
     def test_delete_is_blocked_while_an_active_generation_task_references_the_original(self):
         project, _other_project, original, _reference, downstream_media, _other_media = self._seed_projects()
         registered = self.store.begin_media_generation(

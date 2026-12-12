@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {ROOT} from './harness.mjs';
+import {Element} from './history-dom-493.mjs';
 import {editor, declarations} from './smart-human-handlers-harness-392.mjs';
 import {evaluate, fromContext, loadModules} from './harness.mjs';
 
@@ -85,6 +86,58 @@ function fixture(){
     const card=id=>e.ctx.smartHistoryLogCardHtml(evaluate(e.ctx,`canvas.history.find(r=>r.id==='${id}')`),0);
     return {...e,logs,card,html, fail:()=>{fail=true;}, server:()=>copy(server)};
 }
+
+test('#732 a terminal receipt omitting output_order zero does not trigger a history PATCH',async()=>{
+    async function save(edit=()=>{}){
+        const {ctx,node}=fixture();
+        const server=fromContext(ctx.canvasForStorage());
+        const output={asset_id:'archived',output_id:'first',kind:'image'};
+        const receipt={id:'history-732',task_id:'project_img_732',status:'timeout',outputs:[output]};
+        server.revision=8;
+        server.history=[{...receipt,outputs:[{...output,output_order:0}]}];
+        ctx.applyMergedServerCanvas(server);
+        const patches=[];
+        ctx.fetch=async(url,options={})=>{
+            if(options.method==='PATCH') patches.push(JSON.parse(options.body).mutations);
+            return isCanvasGet(url,options,ctx.canvasId) ? response({canvas:server}) : saveAck(server);
+        };
+        ctx.absorbProjectGenerationResult({history_recorded:true,history_record:receipt,project_revision:8},receipt.task_id);
+        edit(ctx,node('other-node'));
+        ctx.scheduleSave();
+        await ctx.saveCanvas({automatic:true});
+        if(!patches.length) assert.equal(ctx.contentDirty,false);
+        return patches;
+    }
+    assert.deepEqual(await save(),[]);
+    const moved=await save((ctx,node)=>{node.x=321;});
+    assert.deepEqual(moved.map(batch=>batch.map(m=>m.op)),[['upsert_node']]);
+    assert.equal(moved[0][0].node.x,321);
+    const ordered=await save(ctx=>evaluate(ctx,'canvas.history[0].outputs[0].output_order=1'));
+    assert.equal(ordered[0][0].history[0].outputs[0].output_order,1);
+});
+
+test('#732 running records disable both history deletions until settlement; a racing 409 never retries',async()=>{
+    const e=fixture();
+    const card=new Element();
+    const row={...record('one',[a]),task_id:'project_img_live'};
+    for(const status of ['running','timeout','generated_pending_download']){
+        card.innerHTML=e.ctx.smartHistoryLogCardHtml({...row,status},0);
+        for(const action of ['record','media']){
+            const button=card.querySelector(`[data-history-delete="${action}"]`);
+            assert.equal(button.disabled,status==='running',action);
+            if(button.disabled) assert.equal(button.getAttribute('title'),'canvas.historyDeleteRunning');
+        }
+    }
+    const calls=[];
+    e.ctx.fetch=async url=>{
+        calls.push(url);
+        return {ok:false,status:409,json:async()=>({detail:{code:'history_task_in_progress',message:'任务进行中，结束后可删除'}})};
+    };
+    await e.ctx.deleteCanvasLogEntry('one',true);
+    assert.deepEqual(calls,['/api/project-library/unit-392/history/delete-with-media']);
+    assert.deepEqual(e.harness.toasts,['canvas.historyDeleteRunning']);
+    assert.ok(e.logs().some(item=>item.id==='one'));
+});
 
 test('real store responses refresh a mounted list across broadcast-before-response and undo',async()=>{
     const run=spawnSync('python',['tests/history_delete_431_fixture.py'],{cwd:ROOT,encoding:'utf8'});

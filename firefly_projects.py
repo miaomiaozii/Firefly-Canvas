@@ -73,6 +73,14 @@ class InvalidMutation(ProjectStoreError):
     pass
 
 
+class MissingMutationMedia(InvalidMutation):
+    """Distinguish missing references without logging the untrusted asset ID."""
+
+
+class HistoryTaskInProgress(ProjectStoreError):
+    """A generation callback still owns the progress record and its outputs."""
+
+
 class RevisionConflict(ProjectStoreError):
     def __init__(self, canvas: Dict[str, Any], message: str = "画布已在其他窗口更新"):
         super().__init__(message)
@@ -3110,14 +3118,30 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             self._schedule_snapshot(project_id)
         return {**copy.deepcopy(canvas), "history": copy.deepcopy(remaining)}, undo_id
 
+    def _history_deletion_target(self, project_id, canvas, history, history_id):
+        target = next((row for row in history if str(row.get("id") or "") == history_id), None)
+        if target is None:
+            raise ProjectNotFound("生成历史不存在")
+        task_id = str(target.get("task_id") or target.get("taskId") or "")
+        if target.get("status") == "running" and task_id:
+            # #732: a callback can still publish after node removal. Retrieval queues instead
+            # retire their own lease on deletion and must remain undoable (#580).
+            pending = any(
+                (task.get("taskId") or task.get("task_id")) == task_id
+                for node in canvas.get("nodes") or [] if isinstance(node, dict)
+                for task in node.get("pendingTasks") or [] if isinstance(task, dict)
+            )
+            detached = (project_id, str(target.get("result_node_id") or ""), task_id)
+            if pending or detached in self._detached_browser_image_tasks:
+                raise HistoryTaskInProgress("任务进行中，结束后可删除")
+        return target
+
     def delete_history_record(self, project_id: str, history_id: str, *, base_revision: int) -> Dict[str, Any]:
         project_id = _clean_project_id(project_id)
         with self._project_operation_lock(project_id), self._lock:
             opened, revision = self._open_project_at_revision(project_id, base_revision)
             history = copy.deepcopy(self._history_for_update(project_id))
-            target = next((item for item in history if str(item.get("id") or "") == history_id), None)
-            if target is None:
-                raise ProjectNotFound("生成历史不存在")
+            target = self._history_deletion_target(project_id, opened["canvas"], history, history_id)
             result, undo_id = self._delete_history_without_moving_media(project_id, opened["canvas"], revision, history, target)
             if undo_id:
                 result["history_undo_id"] = undo_id
@@ -3144,9 +3168,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             with self._lock:
                 opened, current_revision = self._open_project_at_revision(project_id, base_revision)
                 history = copy.deepcopy(self._history_for_update(project_id))
-                target = next((item for item in history if str(item.get("id") or "") == history_id), None)
-                if not isinstance(target, dict):
-                    raise ProjectNotFound("生成历史不存在")
+                target = self._history_deletion_target(project_id, opened["canvas"], history, history_id)
 
                 output_asset_ids = sorted({
                     str(item.get("asset_id") or "").strip()
@@ -5336,7 +5358,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         except ProjectDocumentUnavailable:
                             raise
                         except ProjectStoreError as exc:
-                            raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
+                            raise MissingMutationMedia(f"项目媒体不存在: {asset_id}") from exc
                     # Top-level task_id records are server-owned generation terminal markers. A canvas save may
                     # round-trip an existing marker, but it may neither invent nor rewrite one; otherwise a client
                     # could forge success and erase a paid active task from pendingTasks/restart recovery.
@@ -6168,7 +6190,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 try:
                     self.media_record(str(canvas.get("project_id") or ""), asset_id)
                 except ProjectStoreError as exc:
-                    raise InvalidMutation(f"项目媒体不存在: {asset_id}") from exc
+                    raise MissingMutationMedia(f"项目媒体不存在: {asset_id}") from exc
             # Protect legacy Agent nodes too, so changing type twice cannot launder forged bindings.
             agent_node_types = (NODE_TYPE_AGENT, "agent")
             if not trusted_agent_bindings and (existing_type in agent_node_types or incoming_type in agent_node_types):

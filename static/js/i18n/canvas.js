@@ -109,6 +109,7 @@
         "canvas.deleteLogConfirm": { zh: "确认删除这条生成记录？原图会保留。", en: "Delete this generation record? Media files will be kept." },
         "canvas.deleteLogMediaConfirm": { zh: "确认删除这条记录和原图？结果节点会保留并回退到生成前状态，提示词、参考图、设置和连线不会删除。", en: "Delete this record and original media? The result node will be kept and reset to its pre-generation state, preserving prompts, references, settings, and links." },
         "canvas.historyDeleted": { zh: "生成记录已删除", en: "Generation record deleted" },
+        "canvas.historyDeleteRunning": { zh: "任务进行中，结束后可删除", en: "You can delete this record when the task finishes." },
         "canvas.historyDeleteFailed": { zh: "删除生成记录失败", en: "Failed to delete generation record" },
         "canvas.historyDeleteConflict": { zh: "画布已被其他操作更新，删除未执行；已同步到最新状态。", en: "The canvas changed from another action, so the deletion was skipped. Synced to the latest state." },
         "canvas.historyUndoKeepsMediaInTrash": { zh: "撤销只恢复生成记录，已移入回收区的原图不会恢复。", en: "Undo restores the generation record only. Media moved to the trash stays there." },

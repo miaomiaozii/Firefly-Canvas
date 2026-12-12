@@ -2361,6 +2361,8 @@ function smartHistoryLogCardHtml(log, historyIndex){
         // 会给记录写入 deletedOutputTombstones 并出现「恢复原图」按钮，此时不能连带隐藏彻底删除
         // （否则剩余原图无法从该卡片删除）；仅当全部原图已删（outputs 为空）时才隐藏。
         const destructiveRecordDelete = !(log.deletedOutputTombstones || []).length || outputs.length > 0;
+        const deleteHint = log.status === 'running' && canvas?.format === 'firefly-canvas-v1'
+            ? tr('canvas.historyDeleteRunning') : '';
         const deleteOriginalLabel = outputs.length > 1
             ? tr('canvas.deleteSelectedOriginal')
             : tr('canvas.deleteOriginal');
@@ -2390,8 +2392,8 @@ function smartHistoryLogCardHtml(log, historyIndex){
                   ${!pending && !originalDeleted && first?.asset_id && canvas?.format === 'firefly-canvas-v1' ? `<button type="button" class="danger" data-history-delete-original="${String(first.output_id || '').trim()}" data-history-delete-original-index="${first.outputIndex}" title="${escapeAttr(deleteOriginalLabel)}" aria-label="${escapeAttr(deleteOriginalLabel)}"><svg class="ico" aria-hidden="true"><use href="#i-unused"/></svg><span>${escapeHtml(deleteOriginalLabel)}</span></button>` : ''}
                   ${!pending && deletedOriginalAssetId ? `<button type="button" data-history-restore-original="${escapeAttr(deletedOriginalAssetId)}" data-deletion-id="${escapeAttr(deletedOriginalTombstone?.deletion_id || '')}" data-output-id="${escapeAttr(deletedOriginalTombstone?.deleted_output_id || '')}" title="${escapeAttr(tr('canvas.restoreOriginal'))}" aria-label="${escapeAttr(tr('canvas.restoreOriginal'))}"><svg class="ico" aria-hidden="true"><use href="#i-undo-2"/></svg><span>${escapeHtml(tr('canvas.restoreOriginal'))}</span></button>` : ''}
                   ${!pending ? `<button type="button" data-history-copy-prompt ${log.prompt ? '' : 'disabled'} title="${escapeAttr(tr('canvas.copyPrompt'))}" aria-label="${escapeAttr(tr('canvas.copyPrompt'))}"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg><span>${escapeHtml(tr('canvas.copyPrompt'))}</span></button>
-                  <button type="button" data-history-delete="record" title="${escapeAttr(tr('canvas.deleteLog'))}" aria-label="${escapeAttr(tr('canvas.deleteLog'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>${escapeHtml(tr('canvas.deleteLog'))}</span></button>
-                  ${destructiveRecordDelete ? `<button type="button" class="danger" data-history-delete="media" title="${escapeAttr(tr('canvas.deleteLogAndMedia'))}" aria-label="${escapeAttr(tr('canvas.deleteLogAndMedia'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>${escapeHtml(tr('canvas.deleteLogAndMedia'))}</span></button>` : ''}
+                  <button type="button" data-history-delete="record" ${deleteHint ? 'disabled' : ''} title="${escapeAttr(deleteHint || tr('canvas.deleteLog'))}" aria-label="${escapeAttr(tr('canvas.deleteLog'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>${escapeHtml(tr('canvas.deleteLog'))}</span></button>
+                  ${destructiveRecordDelete ? `<button type="button" class="danger" data-history-delete="media" ${deleteHint ? 'disabled' : ''} title="${escapeAttr(deleteHint || tr('canvas.deleteLogAndMedia'))}" aria-label="${escapeAttr(tr('canvas.deleteLogAndMedia'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>${escapeHtml(tr('canvas.deleteLogAndMedia'))}</span></button>` : ''}
                   <span class="log-duration">${escapeHtml(formatRunDuration(smartHistoryRunMs(log)))}</span>` : ''}
               </div>
          </div>`;

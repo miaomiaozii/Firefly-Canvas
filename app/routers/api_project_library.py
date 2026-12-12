@@ -67,7 +67,10 @@ from app.project_downloads import ProjectMediaFileResponse
 from app.services.result_downloads import downloads, provider_identity, result_metadata, ResultLinkExpired, ResultRecoveryPending, EXPIRED
 from app.project_sessions import project_has_open_session
 from firefly_generation import SOON_RUNWARE_NB3_MODEL
-from firefly_projects import CleanupDrift, ProjectDocumentUnavailable, ProjectImageReferenceError, _read_json, image_result_detachment_reason
+from firefly_projects import (
+    CleanupDrift, HistoryTaskInProgress, MissingMutationMedia, ProjectDocumentUnavailable,
+    ProjectImageReferenceError, _read_json, image_result_detachment_reason,
+)
 from app.services.agent_ops_async import run_blocking_to_completion
 from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
 from app.services import soon_native_recovery
@@ -6690,6 +6693,15 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InvalidMutation as exc:
+        # #732: even the operation name and exception text can contain client data.
+        known = {'upsert_node', 'remove_node', 'upsert_edge', 'remove_edge', 'set_viewport', 'set_canvas_meta'}
+        ops = set()
+        for mutation in payload.mutations:
+            op = mutation.get('op')
+            ops.add(op if isinstance(op, str) and op in known else 'unknown')
+        logger.warning('Canvas PATCH 400 error=%s ops=%s count=%d',
+                       'missing_media' if isinstance(exc, MissingMutationMedia) else 'invalid_mutation',
+                       ','.join(sorted(ops)), len(payload.mutations))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RevisionConflict as exc:
         # Recovery receipts stay server-owned even when the browser rebases its history.
@@ -7193,6 +7205,8 @@ async def firefly_project_save_status(project_id: str, response: Response):
 async def delete_project_history(project_id: str, payload: ProjectHistoryDeleteRequest):
     try:
         canvas = await asyncio.to_thread(_app_main.project_store_call, 'delete_history_record', project_id, payload.history_id, base_revision=payload.base_revision)
+    except HistoryTaskInProgress as exc:
+        raise HTTPException(status_code=409, detail={'code': 'history_task_in_progress', 'message': str(exc)}) from exc
     except RevisionConflict as exc:
         raise HTTPException(status_code=409, detail={'message': str(exc), 'canvas': exc.canvas}) from exc
     except ProjectNotFound as exc:
@@ -7212,6 +7226,8 @@ async def delete_project_history_with_media(project_id: str, payload: ProjectHis
             payload.history_id,
             base_revision=payload.base_revision,
         )
+    except HistoryTaskInProgress as exc:
+        raise HTTPException(status_code=409, detail={'code': 'history_task_in_progress', 'message': str(exc)}) from exc
     except RevisionConflict as exc:
         raise HTTPException(status_code=409, detail={'message': str(exc), 'canvas': exc.canvas}) from exc
     except ProjectNotFound as exc:
