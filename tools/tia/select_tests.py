@@ -185,9 +185,18 @@ def python_words(head: str) -> _WordIndex:
 
 # ---------------------------------------------------------------- 依赖图
 
+GRAPH_READ_ERRORS = (OSError, EOFError, ValueError, KeyError, TypeError, IndexError)
+# 每次装图在 graphs/<提交>.json.gz 另存一份，留最近这么多份（约 10 MB）：分支落后 main 几次合入，
+# 还能找到它基于的那份图，不必退成全量（#768）。
+GRAPH_HISTORY = 8
+
+
 class Graph:
     def __init__(self, path: Path) -> None:
-        data = json.loads(gzip.open(path).read())
+        # with 不能省：读失败时异常的 traceback 会拉住文件句柄，Windows 上装图的 os.replace 就替换不了它。
+        with gzip.open(path) as handle:
+            data = json.loads(handle.read())
+        self.path = path
         self.commit = data["commit"]
         self.meta = data.get("meta", {})
         self.not_passed = data.get("not_passed", {})
@@ -801,12 +810,64 @@ def test_file_change(graph: Graph, path: str, selection: Selection, reason: str,
 GRAPH_MAX_COMMITS = 50
 
 
-def graph_staleness(graph: Graph, head: str) -> str | None:
-    # 提交前 head 是 write-tree 得到的树，没有历史；新鲜度按它将要挂上的 HEAD 算。
+def history_commit(head: str) -> str:
+    # 提交前 head 是 write-tree 得到的树，没有历史；祖先和新鲜度按它将要挂上的 HEAD 算。
     if git_cached("cat-file", "-t", head).strip() == "tree":
-        head = tia_git("rev-parse", "HEAD").strip()
-    probe = subprocess.run(["git", "merge-base", "--is-ancestor", graph.commit, head], cwd=ROOT, capture_output=True)
-    if probe.returncode != 0:
+        return tia_git("rev-parse", "HEAD").strip()
+    return head
+
+
+def is_ancestor(commit: str, head: str) -> bool:
+    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, head], cwd=ROOT,
+                          capture_output=True).returncode == 0
+
+
+def history_stamps(store: Path) -> list[tuple[int, Path]]:
+    """graphs/ 下的图和它们的安装时刻，新的在前。"""
+    stamped = []
+    for path in (store / "graphs").glob("*.json.gz"):
+        try:
+            stamped.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue  # 并发装图刚清掉
+    return sorted(stamped, reverse=True)
+
+
+def history_graphs(store: Path) -> list[Path]:
+    return [path for _, path in history_stamps(store)]
+
+
+def load_graph(store: Path, head: str) -> Graph:
+    """先用当前图；它读不出或不是 head 的祖先，就换 graphs/ 里最新的、是祖先的那份（#768）。
+
+    换到的图只替换图本身：diff 起点、50 提交阈值、整图年龄和环境检查都照旧对它算。
+    一份都换不到就交回当前图（读不出则抛原异常），由 graph_staleness 和调用方照旧判全量。
+    """
+    target = history_commit(head)
+    try:
+        graph, failure = Graph(store / "graph.json.gz"), None
+    except GRAPH_READ_ERRORS as error:
+        graph, failure = None, error
+    if graph is not None and is_ancestor(graph.commit, target):
+        return graph
+    for path in history_graphs(store):
+        commit = path.name.removesuffix(".json.gz")
+        if not is_ancestor(commit, target):
+            continue
+        try:
+            candidate = Graph(path)
+        except GRAPH_READ_ERRORS:
+            continue
+        if candidate.commit == commit:
+            return candidate
+    if graph is None:
+        raise failure
+    return graph
+
+
+def graph_staleness(graph: Graph, head: str) -> str | None:
+    head = history_commit(head)
+    if not is_ancestor(graph.commit, head):
         return f"依赖图提交 {graph.commit[:10]} 不在 {head} 的历史上"
     behind = int(tia_git("rev-list", "--count", f"{graph.commit}..{head}").strip() or 0)
     if behind > GRAPH_MAX_COMMITS:

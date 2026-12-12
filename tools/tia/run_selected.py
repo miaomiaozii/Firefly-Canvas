@@ -6,6 +6,7 @@
                                         [--no-instrument]
 
 依赖图默认在 `git rev-parse --git-common-dir`/tia/graph.json.gz（裁定 3），.pyc 缓存在同目录的 pycache（裁定 5）。
+它不是 head 的祖先时改用同目录 graphs/ 里最新的祖先图（#768）。
 --head 可以是提交，也可以是 `git write-tree` 得到的暂存区树（提交前用）。--tree 是 head 检出所在的工作树。
 退出码：0 通过；1 有失败；3 本工具不选测，调用方退回旧门禁：pre-commit 跑 fast 档，合入前跑两套全量；
 75 磁盘余量不足，分片全量没有运行（#746），腾出空间后重跑。
@@ -506,8 +507,9 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
     graph_path = args.graph or store / "graph.json.gz"
     head = st.tia_git("rev-parse", args.head).strip()
     try:
-        graph = st.Graph(graph_path)
-    except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError) as error:
+        # 显式 --graph 和回放都是「就用这张图」，不换祖先图。
+        graph = st.Graph(graph_path) if args.graph or args.replay else st.load_graph(store, head)
+    except st.GRAPH_READ_ERRORS as error:
         summary = {"full": [f"依赖图 {graph_path} 读不出：{type(error).__name__}: {error}"]}
         if args.layer == "L1":
             print(json.dumps({"exit": EXIT_FULL, **summary}, ensure_ascii=False))
@@ -527,7 +529,8 @@ def _run_selected_main(argv: list[str] | None = None) -> int:
         return scan_then_fall_back(summary, scans, tree, args.out, workers, store / "pycache")
     summary = {"level": result["level"], "full": result["full"], "alarms": result["alarms"],
                "docs_only": result["docs_only"], "forced_suites": result["forced_suites"],
-               "l2_only_deferred": result.get("l2_only_deferred", [])}
+               "l2_only_deferred": result.get("l2_only_deferred", []),
+               "graph_commit": graph.commit, "graph": str(graph.path)}
     # L0 回退时不用图里记下的 fast 门禁测试凑数：图过期时那份清单本身就旧了，交给调用方跑真正的 fast 档。
     if result["full"] and args.layer == "L0":
         return scan_then_fall_back(summary, result["L0"]["repo_scan"], tree, args.out, workers, store / "pycache")

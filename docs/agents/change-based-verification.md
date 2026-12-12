@@ -71,6 +71,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 ## 依赖图
 
 - 位置：`git rev-parse --git-common-dir` 下的 `tia/graph.json.gz`，所有工作树共用，不入库；旧图 `graph.prev.json.gz`。
+- 每次装图（L2 或并图）还另存一份 `tia/graphs/<提交>.json.gz`，只留最近 8 份（约 10 MB，#768）。L0/L1 先用当前图；它读不出或不是 HEAD 的祖先（分支落后 main），就改用这些图里最新的、是祖先的那份，diff 从那份图的提交算，下一条的两个期限也对它算。输出里的 `graph_commit`、`graph` 写着用的是哪份。基于的图已被挤出 8 份（main 之后又装了 8 次以上）才退成全量，这时先变基到新 main。显式 `--graph` 和 `--replay` 不换图。按旧图跑的插桩 L1 合入后并图会被拒（见上节），不用补跑。
 - 图的提交落后超过 50 个提交，或距上次整图重建（L2 或回退全量）超过 50 个提交，即视为过期，L0/L1 都退回全量。增量并图不重置后一个期限，所以 L2 停摆时提交仍会变慢。
 - 成本档：`python -B tools/tia/cost_tiers.py` 打印每个测试文件的快/中/慢档，数据来自 `tools/fullpytest_durations.json`。刷新：用 L2 输出目录里的 `seed/durations.json` 替换后提交。改这张表不回退全量，会选 `tests/test_fullpytest_durations_694.py`（用 `fullpytest_par` 和 `cost_tiers` 各读一遍并校验）和图里读它的测试；改 `tools/fullpytest_par.py` 仍回退。
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
@@ -146,11 +147,13 @@ class InstallTests(unittest.TestCase):
         store.mkdir()
         (store / "graph.json.gz").write_bytes(b"old")
         fresh = self.dir / "graph.json.gz"
-        fresh.write_bytes(b"new")
+        new = gzip.compress(json.dumps({"commit": "a" * 40}).encode("utf-8"))
+        fresh.write_bytes(new)
         L2.install_graph(fresh, store)
-        self.assertEqual((store / "graph.json.gz").read_bytes(), b"new")
+        self.assertEqual((store / "graph.json.gz").read_bytes(), new)
         self.assertEqual((store / "graph.prev.json.gz").read_bytes(), b"old")
-        self.assertEqual(sorted(path.name for path in store.iterdir()), ["graph.json.gz", "graph.prev.json.gz"])
+        self.assertEqual(sorted(path.name for path in store.iterdir()), ["graph.json.gz", "graph.prev.json.gz", "graphs"])
+        self.assertEqual([path.name for path in (store / "graphs").iterdir()], ["a" * 40 + ".json.gz"])
 
     def test_tree_must_be_clean_and_lf(self):
         tree = self.dir / "tree"
@@ -204,9 +207,10 @@ class NoInstallTests(unittest.TestCase):
     def test_install_replaces_the_shared_graph(self):
         with tempfile.TemporaryDirectory(prefix="tia694-l2-") as temp:
             store, built = Path(temp) / "store", Path(temp) / "graph.json.gz"
-            built.write_bytes(b"new")
+            new = gzip.compress(json.dumps({"commit": "a" * 40}).encode("utf-8"))
+            built.write_bytes(new)
             decision = L2.conclude({"install": True, "reasons": []}, built, store, install=True)
-            self.assertEqual((store / "graph.json.gz").read_bytes(), b"new")
+            self.assertEqual((store / "graph.json.gz").read_bytes(), new)
             self.assertEqual(decision["installed"], str(store / "graph.json.gz"))
 
     def test_rejected_decision_never_installs(self):

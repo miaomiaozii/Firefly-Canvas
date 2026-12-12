@@ -16,7 +16,7 @@ DIR/graph.json.gz、DIR/seed/durations.json（本次分片实测耗时，供刷�
 
 替换规则（ADR 0031）：两套全量都给出结论（rc 0 或 1、没有坏分片、没有策略违规），
 复跑后仍红的用例全部在 --attributed 里，才把图装到 `git rev-parse --git-common-dir`/tia/graph.json.gz，
-旧图留作 graph.prev.json.gz。否则保留旧图，未归因清单写进 DIR/decision.json。
+旧图留作 graph.prev.json.gz，graphs/ 下另存最近 8 份（#768）。否则保留旧图，未归因清单写进 DIR/decision.json。
 fullpytest 判的 .loadonly 要再逐条在新进程里单独跑一次（结果在 DIR/alone.json）：
 仍红的算红、要归因；单独能过的才算 loadonly，只记进 decision.json，不挡换图。
 回到 xfail 标记判出的预期失败（写了 raises 时异常须匹配，不要求 strict）算能过：pytest 不把它记为失败，rc 是 0（#750）。
@@ -188,6 +188,8 @@ def not_run_decision(suite: str, console: Path) -> dict:
 
 def install_graph(graph: Path, store: Path) -> Path:
     store.mkdir(parents=True, exist_ok=True)
+    with gzip.open(graph) as handle:
+        commit = json.loads(handle.read())["commit"]
     target = store / "graph.json.gz"
     staged = store / f"graph.{os.getpid()}.tmp"
     shutil.copyfile(graph, staged)
@@ -195,7 +197,27 @@ def install_graph(graph: Path, store: Path) -> Path:
         shutil.copyfile(target, store / "graph.prev.json.gz")
     # 同目录 replace：并发的 L0 要么读到旧图要么读到新图，不会读到半张图。
     os.replace(staged, target)
+    keep_history(graph, commit, store)
     return target
+
+
+def keep_history(graph: Path, commit: str, store: Path) -> None:
+    """另存一份 graphs/<提交>.json.gz，只留最近 GRAPH_HISTORY 份，供落后 main 的分支找祖先图（#768）。"""
+    st = run_selected.st
+    history = store / "graphs"
+    history.mkdir(exist_ok=True)
+    staged = history / f"{commit}.{os.getpid()}.tmp"
+    shutil.copyfile(graph, staged)
+    # 新旧按 mtime 认。Windows 时钟粒度粗，连着装两张图可能落在同一时刻，强制比已有的都新。
+    stamps = st.history_stamps(store)
+    stamp = max(time.time_ns(), stamps[0][0] + 1 if stamps else 0)
+    os.utime(staged, ns=(stamp, stamp))
+    os.replace(staged, history / f"{commit}.json.gz")
+    for stale in st.history_graphs(store)[st.GRAPH_HISTORY:]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass  # Windows 上并发的 L0 正在读；当前图已经装好，多留的这份下次装图再清
 
 
 def l2_commands(tree: Path, output: Path, rules: dict) -> tuple[list[dict], list[str]]:
