@@ -64,14 +64,15 @@ test('the model floor does not make a naturally shorter model control wider', ()
     assert.deepEqual(compact, [false, true]);
 });
 
-test('pill title and keyboard-accessible name both preserve the selected label', () => {
+test('#687 pill title preserves the ID and its accessible name preserves the visible label', () => {
     const label = 'Long model <"variant">';
-    const ctx = imageLayoutContext({settings:{provider_id:'fixture', model:'model-id'},
-        apiProviders:[{id:'fixture', model_names:{'model-id':label}}], searchableModelOptions:() => '',
+    const id = 'model-"id"';
+    const ctx = imageLayoutContext({settings:{provider_id:'fixture', model:id},
+        apiProviders:[{id:'fixture', model_names:{[id]:label}}], searchableModelOptions:() => '',
         tr:value => value,
     });
-    const html = ctx.renderModelControl(['model-id']);
-    assert.match(html, /title="Long model &lt;&quot;variant&quot;&gt;" aria-label="Long model &lt;&quot;variant&quot;&gt;"/);
+    const html = ctx.renderModelControl([id]);
+    assert.match(html, /title="model-&quot;id&quot;" aria-label="Long model &lt;&quot;variant&quot;&gt;"/);
     assert.match(html, /<span class="sub">Long model &lt;&quot;variant&quot;&gt;<\/span>/);
     assert.match(html, /class="smart-popover compact-popover"/);
 });

@@ -3056,8 +3056,14 @@ function modelDisplayName(provider, model){
     }
     return raw;
 }
-function providerModelNameLookup(provider){
-    return (value) => modelDisplayName(provider, value);
+function imageModelNameLookup(provider){
+    return value => {
+        // #687: soon Fal 与国内站共用 H3 ID，渠道专名不能被通用规格覆盖。
+        const label = modelDisplayName(provider, value);
+        if(label !== value) return label;
+        const displayName = modelSpecs?.image_models?.[value]?.display_name;
+        return (typeof displayName === 'string' ? displayName.trim() : '') || label;
+    };
 }
 function resolveChatProviderId(providerId=''){
     const providers = chatApiProviders();
@@ -3200,7 +3206,8 @@ function searchableModelOptions(models, param, selected, emptyText, labelFor=(va
         const label = String(labelFor(value) ?? rawValue);
         const searchable = `${rawValue} ${label}`.toLocaleLowerCase();
         const hint = param === 'videoModel' ? videoAdapterHint(rawValue) : '';
-        return `<button type="button" class="direct-option ${rawValue === String(selected ?? '') ? 'active' : ''}" data-smart-param="${escapeHtml(param)}" data-smart-value="${escapeHtml(rawValue)}" data-model-option="${escapeHtml(rawValue)}" data-model-search-key="${escapeHtml(searchable)}" ${hint ? 'data-unadapted="1"' : ''}>${escapeHtml(label)}${hint ? `<span class="model-adapt-badge">${escapeHtml(hint)}</span>` : ''}</button>`;
+        const title = param === 'model' ? ` title="${escapeHtml(rawValue)}"` : '';
+        return `<button type="button" class="direct-option ${rawValue === String(selected ?? '') ? 'active' : ''}" data-smart-param="${escapeHtml(param)}" data-smart-value="${escapeHtml(rawValue)}" data-model-option="${escapeHtml(rawValue)}"${title} data-model-search-key="${escapeHtml(searchable)}" ${hint ? 'data-unadapted="1"' : ''}>${escapeHtml(label)}${hint ? `<span class="model-adapt-badge">${escapeHtml(hint)}</span>` : ''}</button>`;
     }).join('');
     return `${modelSearchInputHtml(param, list.length)}
         <div class="model-list" data-model-options="${escapeHtml(param)}">
@@ -3916,9 +3923,8 @@ function videoAspectIconClass(value){
     if(value === 'keep_ratio' || value === 'adaptive') return 'r-source';
     return '';
 }
-function imageParamNameAttributes(label){
-    const text = escapeHtml(label);
-    return `title="${text}" aria-label="${text}"`;
+function imageParamNameAttributes(label, title=label){
+    return `title="${escapeHtml(title)}" aria-label="${escapeHtml(label)}"`;
 }
 function renderProviderControl(providers, providerName){
     const label = providerName || tr('smart.platform');
@@ -3955,10 +3961,10 @@ function renderAnglePresetControl(){
     </div>`;
 }
 function renderModelControl(models){
-    const labelFor = providerModelNameLookup(apiProviderById(settings.provider_id));
+    const labelFor = imageModelNameLookup(apiProviderById(settings.provider_id));
     const label = labelFor(settings.model) || tr('smart.model');
     return `<div class="smart-control model-control">
-        <button class="smart-pill" type="button" ${imageParamNameAttributes(label)}><svg class="ico" aria-hidden="true"><use href="#i-generate"/></svg><span class="sub">${escapeHtml(label)}</span></button>
+        <button class="smart-pill" type="button" ${imageParamNameAttributes(label, settings.model || label)}><svg class="ico" aria-hidden="true"><use href="#i-generate"/></svg><span class="sub">${escapeHtml(label)}</span></button>
         <div class="smart-popover compact-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.imageModel'))}</div>
             ${searchableModelOptions(models, 'model', settings.model, tr('smart.noImageModel'), labelFor)}
@@ -4072,6 +4078,10 @@ function renderSizePickerControl(prefix='', includeSource=false){
             .map(([value, ratio, labelKey]) => [value, ratio, labelKey ? tr(labelKey) : '']),
         ...(includeSource ? [sourceSizePickerOption(prefix, capability)] : [])
     ];
+    const ratioOptions = ratios.map(([value, label, sub]) => {
+        const title = value === 'source' ? ` title="${escapeHtml(label)}"` : '';
+        return `<button type="button" class="size-picker-option ${value === currentRatio ? 'active' : ''}"${title} data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><small>${escapeHtml(sub)}</small></button>`;
+    }).join('');
     if(!prefix && !capability && !apiImageUsesExplicitResolution(settings)){
         return `<div class="smart-control size-picker-control resolution-free">
             <button class="smart-pill size-picker-pill" type="button"><svg class="ico" aria-hidden="true"><use href="#i-scan-line"/></svg><span class="size-picker-label"><span class="size-picker-type">${escapeHtml(tr('smart.sizeTypeAspect'))}</span><span class="size-picker-dot"></span><span class="size-picker-value">${escapeHtml(ratioLabel(prefix))}</span></span></button>
@@ -4079,7 +4089,7 @@ function renderSizePickerControl(prefix='', includeSource=false){
                 <div class="smart-popover-title">${escapeHtml(tr('smart.sizeTitleAspect'))}</div>
                 <div class="size-picker-pane size-picker-preset resolution-free">
                     <div class="size-picker-list">
-                        ${ratios.map(([value, label, sub]) => `<button type="button" class="size-picker-option ${value === currentRatio ? 'active' : ''}" data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><small>${escapeHtml(sub)}</small></button>`).join('')}
+                        ${ratioOptions}
                     </div>
                 </div>
             </div>
@@ -4102,7 +4112,7 @@ function renderSizePickerControl(prefix='', includeSource=false){
             ${scope === 'auto' ? `<div class="size-picker-pane size-picker-auto"><div class="size-picker-note"><strong>${escapeHtml(tr('smart.sizeAutoTitle'))}</strong><span>${escapeHtml(tr('smart.sizeAutoNote'))}</span></div></div>` : ''}
             ${scope === 'preset' ? `<div class="size-picker-pane size-picker-preset">
                 <div class="size-picker-list">
-                    ${ratios.map(([value, label, sub]) => `<button type="button" class="size-picker-option ${value === currentRatio ? 'active' : ''}" data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><small>${escapeHtml(sub)}</small></button>`).join('')}
+                    ${ratioOptions}
                 </div>
                 <div class="size-picker-list">
                     ${options.map(value => `<button type="button" class="size-picker-option ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}"><span>${value.toUpperCase()}</span>${value === '8k' && native8kNote ? `<small class="size-picker-8k-note">${native8kNote}</small>` : ''}</button>`).join('')}

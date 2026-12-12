@@ -75,6 +75,9 @@ test('picker offers the 14 schema ratios and 1K/2K/4K, without custom pixels or 
     assert.equal(ctx.apiImageOutputFormat(settings), 'webp');
     const picker = ctx.renderSizePickerControl();
     for(const tier of capability.resolutions) assert.match(picker, new RegExp(`data-smart-value="${tier}"`));
+    for(const [ratio, label] of [['1:4','极竖'], ['4:1','极横'], ['1:8','超长竖'], ['8:1','超长横']]){
+        assert.ok(picker.includes(`<span>${ratio}</span><small>${label}</small>`), ratio);
+    }
     assert.doesNotMatch(picker, /data-smart-value="8k"|20–40 MB/);
     assert.match(picker, /data-size-scope="custom"[^>]*disabled/);
 });
@@ -229,6 +232,18 @@ test('an exact source keeps its original option, a changed source shows its new 
     await run(0, ctx.smartSettingsForNode(resultNode));
     assert.deepEqual([calls.at(-1).aspect_ratio, calls.at(-1).size], ['1:1', spec.size_table['2k']['1:1']]);
     assert.equal(settings.ratio, 'source');
+});
+
+test('#687 fit input exposes the full source ratio with and without a resolution column', () => {
+    for(const resolutions of [[], ['1k','2k']]){
+        const {ctx, setSource} = fixture({model:'free-ratio'}, {resolutions});
+        setSource(3029, 2488);
+        const root = new Element();
+        root.innerHTML = ctx.renderSizePickerControl('', true);
+        const option = root.querySelector('[data-smart-value="source"]');
+        assert.equal(option.querySelector('span').textContent, '3029:2488');
+        assert.equal(option.getAttribute('title'), '3029:2488');
+    }
 });
 
 test('a fifteenth reference never submits', async () => {

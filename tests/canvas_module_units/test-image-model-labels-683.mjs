@@ -39,8 +39,8 @@ function renderedModels(markup){
     });
 }
 
-function assertPill(markup, label){
-    assert.ok(markup.includes(`title="${label}" aria-label="${label}"`));
+function assertPill(markup, id, label){
+    assert.ok(markup.includes(`title="${id}" aria-label="${label}"`));
     assert.ok(markup.includes(`<span class="sub">${label}</span>`));
 }
 
@@ -54,7 +54,7 @@ test('#683 canvas displays both Soon channels and clicks persist the exact provi
     assert.deepEqual(rows.map(({id, label, active}) => [id, label, active]), [
         [FAL, FAL_LABEL, true], [MEDIA, MEDIA_LABEL, false], [HIGHSPEED, '高速', false],
     ]);
-    assertPill(initialMarkup, FAL_LABEL);
+    assertPill(initialMarkup, FAL, FAL_LABEL);
     assert.deepEqual(fromContext(e.node().runSettings), before);
 
     for(const [id, label] of [[MEDIA, MEDIA_LABEL], [FAL, FAL_LABEL]]){
@@ -70,7 +70,7 @@ test('#683 canvas displays both Soon channels and clicks persist the exact provi
         assert.equal(e.node().runSettings.routingMode, 'manual');
         ctx.dynamicParams = dynamicParams;
         ctx.renderDynamicParams();
-        assertPill(dynamicParams.innerHTML, label);
+        assertPill(dynamicParams.innerHTML, id, label);
         assert.equal(renderedModels(dynamicParams.innerHTML).find(model => model.active)?.id, id);
     }
 });
@@ -105,8 +105,25 @@ test('#683 canvas reads only the active provider’s own labels, not its ID or o
         ctx.renderDynamicParams();
         const markup = ctx.dynamicParams.innerHTML;
         assert.deepEqual(renderedModels(markup).map(({id, label}) => [id, label]), [[FAL, label]]);
-        assertPill(markup, label);
+        assertPill(markup, FAL, label);
         assert.doesNotMatch(markup, /fal 渠道|media 渠道/);
+    }
+});
+
+test('#687 image picker prefers provider aliases over spec names and keeps the full ID in both titles', () => {
+    const spec = JSON.parse(readFileSync(new URL('../../app/data/model_specs.json', import.meta.url), 'utf8'));
+    const domestic = spec.image_models[FAL].display_name;
+    for(const [provider, expected] of [['soon', domestic], ['team-relay', FAL_LABEL]]){
+        const e = canvasPicker(provider, FAL);
+        e.ctx.modelSpecs = spec;
+        const before = fromContext(e.node().runSettings);
+        e.ctx.renderDynamicParams();
+        const markup = e.ctx.dynamicParams.innerHTML;
+        const row = renderedModels(markup).find(row => row.active);
+        assert.deepEqual([row.id, row.label, row.attrs.title], [FAL, expected, FAL]);
+        assert.ok(row.attrs['data-model-search-key'].includes(expected.toLowerCase()));
+        assertPill(markup, FAL, expected);
+        assert.deepEqual(fromContext(e.node().runSettings), before);
     }
 });
 
