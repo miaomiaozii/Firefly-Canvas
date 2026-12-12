@@ -28,7 +28,7 @@ const outputIds = node => node?.images && Array.from(node.images, output => outp
 const pendingIds = node => Array.from(node?.pendingTasks || [], task => task.taskId);
 const position = node => [node?.x, node?.y];
 
-function fixture(mode, pending = [], extraNodes = []) {
+function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
     const historyRetry = mode === 'history';
     const registeredTask = historyRetry ? 'project_img_retry_738' : 'project_img_original_738';
     const key = historyRetry ? `retry:${failedTask}` : submissionKey;
@@ -56,7 +56,7 @@ function fixture(mode, pending = [], extraNodes = []) {
         ],
         history:historyRetry ? [failedLog] : [],
     };
-    if (mode === 'epochs') server.revision_proof = {v:1, epoch:'A', segments:[], saved_revision:oldRevision};
+    if (mode === 'epochs' || proofCase) server.revision_proof = {v:1, epoch:'A', segments:[], saved_revision:oldRevision};
     const initial = structuredClone(server);
     const patches = [], posts = [], unexpected = [], confirmations = [];
     const heldReads = [], deliveredRevisions = [];
@@ -206,7 +206,16 @@ function fixture(mode, pending = [], extraNodes = []) {
                 diskSnapshot = structuredClone(server);
                 savedRevision = server.revision;
             }
-            const ack = response(200, {revision:server.revision, updated_at:server.updated_at, epoch:server.revision_proof?.epoch,
+            const proof = proofCase && proofCase !== 'missing' && {
+                project_id:project, canvas_id:project, applied:body.mutations.length,
+                exact_batch:{v:1, first:body.base_revision + 1, last:server.revision},
+                revision_proof:structuredClone(server.revision_proof),
+            };
+            if (proofCase === 'gap') proof.exact_batch.first--;
+            if (proofCase === 'writer') proof.revision_proof.epoch = 'B';
+            if (proofCase === 'reset') proof.revision_proof.reset = 'restored';
+            if (proofCase === 'partial') proof.applied--;
+            const ack = response(200, {...proof, revision:server.revision, updated_at:server.updated_at, epoch:server.revision_proof?.epoch,
                 saved:writesReachDisk, saved_revision:savedRevision, save_state:writesReachDisk ? 'saved' : 'saving'});
             if (releasePatchResponse) await releasePatchResponse;
             return ack;
@@ -418,6 +427,60 @@ for (const keep of [true, false]) {
         assert.equal(f.persisted().title, 'Server-side write after restart');
         assert.deepEqual(position(nodeIn(f.persisted(), 'R')), keep ? [744,458] : [700,400]);
         assert.equal(prompts.length, 1);
+    });
+}
+
+for (const scenario of ['successor', 'undo-in-flight', 'other-tab', 'history-retry', 'gap', 'writer', 'reset', 'partial', 'missing']) {
+    test(`#749 core PATCH proof: ${scenario}`, async () => {
+        const f = fixture(scenario === 'history-retry' ? 'history' : 'epochs', [], [], scenario);
+        await f.load();
+        if (scenario === 'history-retry') {
+            f.archiveFromPeer();
+            f.clickHistoryRetry();
+            await f.assertSaved();
+            assert.equal(f.posts.length, 1);
+            assert.ok(f.deliveredRevisions.some(revision => revision >= receiptRevision));
+            return;
+        }
+        if (scenario === 'other-tab') f.archiveFromPeer();
+        const fast = scenario === 'successor' || scenario === 'undo-in-flight';
+        const release = f.holdPatchResponse();
+        f.drag('N', ...movedPosition);
+        const saving = f.ctx.saveCanvas();
+        await tick();
+        const latePosition = scenario === 'undo-in-flight' ? originalPosition : [310, 332];
+        if (fast) f.drag('N', ...latePosition);
+        release();
+        assert.equal(await saving, true, f.harness.element('toast').textContent);
+        if (fast) {
+            const {server, baseline} = f.authority();
+            assert.equal(server.revision, oldRevision + 1);
+            assert.deepEqual(position(JSON.parse(baseline.nodes.N)), movedPosition);
+            assert.deepEqual(position(f.live('N')), latePosition);
+            assert.equal(await f.ctx.saveCanvas(), true);
+            assert.deepEqual(f.patches.map(p => [p.body.base_revision, p.baselineMatchesAnchor]), [[40, true], [41, true]]);
+            assert.equal(f.authority().server.revision, oldRevision + 2);
+            assert.deepEqual(position(nodeIn(f.persisted(), 'N')), latePosition);
+            f.releaseReads();
+            const timers = f.harness.timers.filter(t => t.ms === 200 && !t.cancelled && !t.fired);
+            for(const timer of timers) timer.fn(...timer.args);
+            await tick();
+            assert.deepEqual(f.deliveredRevisions, [oldRevision]);
+        } else {
+            const head = f.persisted();
+            assert.ok(f.authority().server.revision < head.revision);
+            f.releaseReads();
+            f.fireTimer(200);
+            await tick();
+            assert.equal(f.deliveredRevisions.at(-1), head.revision);
+            assert.equal(f.authority().server.revision, head.revision);
+            assert.deepEqual(position(f.live('N')), movedPosition);
+            if (scenario === 'other-tab') {
+                assert.deepEqual(f.patches.map(p => p.status), [409, 200]);
+                assert.deepEqual(outputIds(f.live('N')), [olderOutput.output_id, paidOutput.output_id]);
+            }
+        }
+        assert.deepEqual(f.unexpected, []);
     });
 }
 

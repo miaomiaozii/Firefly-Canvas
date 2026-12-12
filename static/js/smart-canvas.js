@@ -6095,13 +6095,11 @@ let pendingAgentMergeUndo = false;
 let pendingAgentMergeFingerprint = '';
 // Same-number edits can have different owners after restart. No timestamp or
 // content comparison distinguishes a lost write from a legitimate later edit.
-function classifyCanvasAcknowledgements(state, server, decision){
-    const proof = server.revision_proof;
-    const head = server.revision;
+function validCanvasRevisionProof(proof, head){
     const saved = proof?.saved_revision;
     const seen = new Set();
     let next = head + 1;
-    const valid = proof?.v === 1 && typeof proof.epoch === 'string' && proof.epoch
+    return proof?.v === 1 && typeof proof.epoch === 'string' && proof.epoch
         && Number.isSafeInteger(head) && Number.isSafeInteger(saved) && saved >= 0 && saved <= head
         && Array.isArray(proof.segments) && proof.segments.length <= 8
         && proof.segments.slice().reverse().every(segment => {
@@ -6111,6 +6109,13 @@ function classifyCanvasAcknowledgements(state, server, decision){
             seen.add(segment.epoch);
             return true;
         });
+}
+
+function classifyCanvasAcknowledgements(state, server, decision){
+    const proof = server.revision_proof;
+    const head = server.revision;
+    const saved = proof?.saved_revision;
+    const valid = validCanvasRevisionProof(proof, head);
     const uncertain = !valid || saved < (state.disk?.savedRevision ?? -1) || proof.reset !== state.writerReset;
     const replay = [], pending = [];
     for(const write of state.unpersistedAcknowledgements || []){
@@ -6155,6 +6160,14 @@ async function resolveCanvasRevisionConflict(state){
         return false;
     } finally {
         state.decidingRevision = false;
+    }
+}
+
+function advanceSmartGenerationWatermarks(nodes, revision){
+    if(!(revision > 0)) return;
+    for(const node of nodes){
+        const id = String(node?.id || '');
+        if(id) smartGenerationNodeRevisions.set(id, Math.max(revision, Number(smartGenerationNodeRevisions.get(id) || 0)));
     }
 }
 
@@ -6234,12 +6247,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     if(isProjectCanvasData(serverCanvas) && serverRevision > Number(previousServer?.revision || 0)){
         rememberRemovedImageSubmissions(previousServer, remoteNodes);
     }
-    if(serverRevision > 0){
-        remoteNodes.forEach(node => {
-            const nodeId = String(node?.id || '');
-            if(nodeId) smartGenerationNodeRevisions.set(nodeId, Math.max(serverRevision, Number(smartGenerationNodeRevisions.get(nodeId) || 0)));
-        });
-    }
+    advanceSmartGenerationWatermarks(remoteNodes, serverRevision);
     // Persisted history is authoritative; pending local edits are replayed below.
     // Unioning the old list resurrects records removed by a server mutation.
     const projectedHistory = [];
@@ -8792,16 +8800,18 @@ function projectCanvasServerShadow(serverCanvas){
 }
 function advanceSmartCanvasShadow(serverCanvas){
     const server = projectCanvasServerShadow(serverCanvas);
-    const state = smartCanvasPendingState();
-    state.server = smartCanvasDataClone(server);
+    installSmartCanvasShadow(smartCanvasPendingState(), smartCanvasDataClone(server));
+}
+function installSmartCanvasShadow(state, server, baseline, durable){
+    state.server = server;
     smartCanvasServerShadow = state.server;
     if(isProjectCanvasData(server)){
         if(server.revision_proof?.epoch){
             state.writer = server.revision_proof.epoch;
             state.writerReset = server.revision_proof.reset;
         }
-        persistedCoreSnapshot = projectCanvasSnapshot(server);
-        persistedDurableSnapshot = durableSnapshotForCanvas(server);
+        persistedCoreSnapshot = baseline ?? projectCanvasSnapshot(server);
+        persistedDurableSnapshot = durable ?? durableSnapshotForCanvas(server);
         const revision = Number(server.revision || 0);
         canvas.revision = revision;
         if(revision >= state.authorityNeededRevision) delete state.authorityNeededRevision;
@@ -8838,8 +8848,41 @@ function freezeSmartCanvasSave(){
         throw error;
     }
     const server = smartCanvasDataClone(state.server);
-    return {state, epoch:state.authorityEpoch, writer:state.writer, checkpoint:state.journal.checkpoint(),
+    return {state, anchor:state.server, epoch:state.authorityEpoch, writer:state.writer, checkpoint:state.journal.checkpoint(),
         baseline:isProjectCanvasData(server) ? projectCanvasSnapshot(server) : null, server, revision:Number(server?.revision || 0)};
+}
+function advanceExactSmartCanvasSave(batch, ack){
+    const {state, server, writer} = batch;
+    const {revision, exact_batch:exact, mutations, revision_proof:proof} = ack;
+    if(exact?.v !== 1 || !writer || !persistedDurableSnapshot || state.server !== batch.anchor || state.writer !== writer
+        || state.revisionConflict || state.authorityNeededRevision || state.saveAwaitingAuthorityRevision
+        || state.authorityRetryAt || state.taskHistoryReceipts?.size || server.revision_proof?.epoch !== writer
+        || ack.project_id !== state.projectId || ack.canvas_id !== server.id || ack.epoch !== writer
+        || !Number.isSafeInteger(ack.updated_at) || ack.updated_at <= server.updated_at
+        || revision !== batch.revision + 1 || exact.first !== revision || exact.last !== revision
+        || !validCanvasRevisionProof(proof, revision) || proof.epoch !== writer || proof.reset !== state.writerReset
+        || proof.segments.at(-1)?.epoch !== writer || !mutations.length || mutations.length !== ack.applied) return false;
+
+    // ADR 0031: only the frozen anchor plus the entire certified batch can become the new baseline.
+    if(mutations.some(({op, node}) => op !== 'upsert_node' || typeof node?.id !== 'string' || !node.id)) return false;
+    const delta = projectCanvasServerShadow({nodes:mutations.map(m => m.node)});
+    const nodes = server.nodes.slice();
+    const positions = new Map(nodes.map((node, index) => [node.id, index]));
+    if(positions.size !== nodes.length) return false;
+    for(const node of delta.nodes){
+        const index = positions.get(node.id);
+        if(index === undefined || nodes[index].type !== node.type) return false;
+        positions.delete(node.id);
+        nodes[index] = node;
+    }
+    const next = {...server, nodes, revision, updated_at:ack.updated_at, revision_proof:proof};
+    // Unchanged history can be megabytes. Only the replaced nodes need new comparison strings.
+    const patch = (base, diff) => ({...base, nodes:{...base.nodes, ...diff.nodes}});
+    installSmartCanvasShadow(state, next, patch(batch.baseline, projectCanvasSnapshot(delta)),
+        patch(persistedDurableSnapshot, durableSnapshotForCanvas(delta)));
+    canvas.updated_at = Math.max(Number(canvas.updated_at || 0), ack.updated_at);
+    advanceSmartGenerationWatermarks(nodes, revision);
+    return true;
 }
 function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=false, acknowledgement=null){
     observeSmartCanvasPending();
@@ -8858,15 +8901,17 @@ function acceptSmartCanvasSave(batch, serverCanvas, deferred, excelMediaOnly=fal
         }
     }
     if(acknowledgement?.revision > Number(batch.state.server?.revision || 0)){
-        canvas.history = sortSmartHistoryLogs(canvas.history || []);
-        // #192: this timestamp accounts for our own write without granting a CAS base.
-        canvas.updated_at = Math.max(Number(canvas.updated_at || 0), Number(acknowledgement.updated_at || 0));
-        settleSmartCanvasPendingView();
-        batch.state.saveAwaitingAuthorityRevision = acknowledgement.revision;
-        // This view can settle dirty UI, but the ACK does not grant a new PATCH base.
-        batch.state.acknowledgedView = !hasLateChanges && !deferred?.changes.length
-            ? durableSnapshotForCanvas(canvasForStorage()) : null;
-        requireSmartCanvasAuthority(acknowledgement.revision);
+        if(serverCanvas !== batch.server || !advanceExactSmartCanvasSave(batch, acknowledgement)){
+            canvas.history = sortSmartHistoryLogs(canvas.history || []);
+            // #192: this timestamp accounts for our own write without granting a CAS base.
+            canvas.updated_at = Math.max(Number(canvas.updated_at || 0), Number(acknowledgement.updated_at || 0));
+            settleSmartCanvasPendingView();
+            batch.state.saveAwaitingAuthorityRevision = acknowledgement.revision;
+            // A bare ACK settles dirty UI without granting a PATCH base.
+            batch.state.acknowledgedView = !hasLateChanges && !deferred?.changes.length
+                ? durableSnapshotForCanvas(canvasForStorage()) : null;
+            requireSmartCanvasAuthority(acknowledgement.revision);
+        }
     } else if(!batch.state.saveAwaitingAuthorityRevision){
         // No-write confirmation or a complete snapshot already won the race with the ACK.
         applyMergedServerCanvas(smartCanvasResponseIsStale(serverCanvas) ? batch.state.server : serverCanvas, {

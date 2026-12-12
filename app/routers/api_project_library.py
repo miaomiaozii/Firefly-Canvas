@@ -7105,6 +7105,10 @@ async def mutate_firefly_canvas(project_id: str, payload: CanvasMutationBatch):
     deadline = time.monotonic() + 1.9
     while True:
         status, due_at = await asyncio.to_thread(_app_main.project_store_call, '_snapshot_wait_status', project_id)
+        if status.get('epoch') != result.get('epoch') or status.get('revision') != result.get('revision'):
+            # #749: a peer write while waiting still needs a full read, even under the same writer.
+            result.pop('exact_batch', None)
+            result.pop('revision_proof', None)
         if status.get('epoch') != result.get('epoch'):
             # A library switch during the wait cannot certify this PATCH.
             status = {'saved': False, 'saved_revision': 0, 'save_state': 'saving'}

@@ -383,6 +383,32 @@ def _late_image_write_keeps_live_outputs(
     return False
 
 
+def _exact_canvas_batch(before, before_history, after, history, mutations) -> bool:
+    """ADR 0031: certify the entire post-normalization document, not just submitted nodes."""
+    if not mutations or "logs" in before or any(item.get("op") != "upsert_node" for item in mutations):
+        return False
+    nodes = list(before.get("nodes") or [])
+    positions = {}
+    for index, node in enumerate(nodes):
+        key = node.get("id") if isinstance(node, dict) else None
+        if not isinstance(key, str) or not key or key in positions:
+            return False
+        positions[key] = index
+    for item in mutations:
+        node = item["node"]
+        key = node.get("id")
+        index = positions.pop(key, None) if isinstance(key, str) else None
+        if index is None or node.get("type") != nodes[index].get("type"):
+            return False
+        nodes[index] = node
+    # Python equality accepts True == 1. JSON also catches key reordering that would dirty a JS snapshot.
+    try:
+        expected = json.dumps(({**before, "nodes": nodes}, before_history), ensure_ascii=False, allow_nan=False)
+        return expected == json.dumps((after, history), ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 class _CanvasRevisionLine:
     """Only a cold load starts a new writer. Coalesced saves cover the whole interval (#754)."""
 
@@ -5674,6 +5700,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if withdrawals:
                 preserve_withdrawals(canvas, {WITHDRAWN_REFS: withdrawals})
             self._ensure_output_occurrence_ids(canvas, history)
+            exact = (base_epoch == epoch and not trusted_agent_bindings and not withdrawals
+                     and not history_unavailable and project_id not in self._recovery_marks
+                     and _exact_canvas_batch(self._canvases[project_id], self._histories.get(project_id, []),
+                                             canvas, history, items))
             canvas["revision"] = int(canvas.get("revision") or 0) + 1
             canvas["updated_at"] = max(_now_ms(), int(canvas.get("updated_at") or 0) + 1)
             self._canvases[project_id] = canvas
@@ -5699,7 +5729,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     merged=True,
                     state="merged",
                 )
-            return {
+            receipt = {
                 "project_id": project_id,
                 "canvas_id": canvas["id"],
                 "applied": len(items),
@@ -5707,6 +5737,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 "revision": canvas["revision"],
                 "updated_at": canvas["updated_at"],
             }
+            if exact:
+                receipt["exact_batch"] = {"v": 1, "first": current_revision + 1, "last": canvas["revision"]}
+                receipt["revision_proof"] = self._revision_proof(project_id, canvas)
+            return receipt
 
     def add_persisted_canvas_listener(self, listener: Callable[[str, Dict[str, Any]], None]) -> None:
         """Subscribe once to future flush replacements, until explicitly removed.
