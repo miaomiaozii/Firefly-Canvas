@@ -4,8 +4,11 @@
     python -B tools/fullpytest_par.py <worktree> <label> --output-dir <directory>
     python -B tools/fullpytest_par.py --seed <log> [<log> ...] --output-dir <directory>
 
-Each run owns a new <directory>/<label>/, with <label>-s<N>.log, an optional
-<label>-rerun.log, and <label>.{failed,new,loadonly,json,done}. The .failed
+Each run owns a new <directory>/<label>/, with <label>-s<N>.log, optional
+<label>-solo.log and <label>-rerun.log, and <label>.{failed,new,loadonly,json,done}.
+Tests marked ``solo`` (absolute wall-clock budgets, #764) are left out of the
+shards and run after all of them in one process of their own, under the same
+--limit; their results count like any shard's. The .failed
 list is the raw first-pass failure IDs; .new holds non-baseline failures not
 shown to recover on the diagnostic serial rerun (or all candidates with --no-rerun).
 .loadonly holds candidates that passed on rerun, or failed there as their xfail
@@ -131,6 +134,7 @@ class PytestEvidence:
         self.failed: set[str] = set()
         self.not_passed: set[str] = set()
         self.xfailed: set[str] = set()
+        self.solo: list[str] = []
         self.duplicate_phase = False
 
     def pytest_collection_finish(self, session) -> None:
@@ -172,7 +176,8 @@ class PytestEvidence:
         }
         return {
             'rc': rc,
-            'complete': bool(collected) and len(collected) == len(self.collected)
+            # A worker whose every item is marked solo runs nothing here; the solo phase runs them.
+            'complete': bool(collected or self.solo) and len(collected) == len(self.collected)
             and collected == finished and not self.deselected and not self.duplicate_phase
             and rc == int(bool(self.failed)),
             'collected': len(self.collected),
@@ -181,6 +186,7 @@ class PytestEvidence:
             'failed': sorted(self.failed),
             'passed': sorted(finished - self.not_passed - self.failed),
             'xfailed': sorted((finished & self.xfailed) - self.failed),
+            'solo': list(self.solo),
         }
 
 
@@ -211,6 +217,39 @@ class ShardFiles:
         if name.endswith('.py') and (name.startswith('test_') or name.endswith('_test.py')) and path not in self.files:
             return True
         return None
+
+
+SOLO_MARK = 'solo'
+LEAVE_SOLO = 'leave-solo'
+SOLO_LIST = 'solo.txt'
+
+
+def _fullpytest_leave_solo(pytest, evidence: PytestEvidence, listed: Path):
+    """#764: a parallel worker leaves the tests marked solo to the serial phase after every worker has ended.
+
+    Their absolute wall-clock budgets mean something only without concurrency. They are taken out of the item
+    list, not deselected: the worker still attests complete execution of everything it kept. The list is written
+    when collection ends, so a worker killed later still hands its solo tests to the serial phase.
+    """
+    class LeaveSolo:
+        # Last, so the list holds only what the other plugins (tia_select, ShardFiles) left to run.
+        @pytest.hookimpl(trylast=True)
+        def pytest_collection_modifyitems(self, session, config, items):
+            evidence.solo = [item.nodeid for item in items if item.get_closest_marker(SOLO_MARK)]
+            if evidence.solo:
+                items[:] = [item for item in items if not item.get_closest_marker(SOLO_MARK)]
+            pending = listed.with_suffix('.pending')
+            pending.write_text(''.join(nodeid + '\n' for nodeid in evidence.solo), encoding='utf-8', newline='\n')
+            os.replace(pending, listed)
+
+    return LeaveSolo()
+
+
+def read_solo(path: Path) -> list[str]:
+    try:
+        return [line for line in path.read_text(encoding='utf-8').splitlines() if line]
+    except FileNotFoundError:
+        return []
 
 
 def _fullpytest_native_policy(pytest, scope, tree: Path, run_root: Path):
@@ -290,7 +329,11 @@ def _fullpytest_worker(receipt: Path, args: list[str]) -> int:
     listed = receipt.with_name('targets.txt')
     if listed.is_file():
         plugins.append(ShardFiles(Path.cwd(), listed.read_text(encoding='utf-8').splitlines()))
+    if receipt.with_name(LEAVE_SOLO).is_file():
+        plugins.append(_fullpytest_leave_solo(pytest, evidence, receipt.with_name(SOLO_LIST)))
     rc = int(pytest.main(args, plugins=plugins))
+    if rc == pytest.ExitCode.NO_TESTS_COLLECTED and evidence.solo and not evidence.collected:
+        rc = 0
     write_json_atomic(receipt, evidence.result(rc))
     return rc
 
@@ -327,6 +370,7 @@ def run_workers(
     *,
     rerun: bool = False,
     bytecode: Path | None = None,
+    leave_solo: bool = False,
 ) -> dict[str, dict]:
     results: dict[str, dict] = {}
     active: dict[str, tuple[subprocess.Popen, float]] = {}
@@ -354,6 +398,11 @@ def run_workers(
                 files = None if rerun else shard_files(tree, targets)
                 listed = root / 'targets.txt'
                 root.mkdir(parents=True, exist_ok=True)
+                (root / SOLO_LIST).unlink(missing_ok=True)
+                if leave_solo:
+                    (root / LEAVE_SOLO).write_bytes(b'')
+                else:
+                    (root / LEAVE_SOLO).unlink(missing_ok=True)
                 if files is None:
                     listed.unlink(missing_ok=True)
                 else:
@@ -436,8 +485,10 @@ def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> di
     xfailed = node_ids(receipt.get('xfailed'))
     collected = receipt.get('collected')
     finished = receipt.get('finished')
+    solo = read_solo(root / SOLO_LIST)
     complete = (receipt.get('complete') is True and receipt.get('rc') == execution['rc'] == int(bool(failed))
-                and type(collected) is int and collected > 0 and collected == finished
+                and type(collected) is int and (collected > 0 or bool(solo)) and collected == finished
+                and receipt.get('solo', []) == solo
                 and receipt.get('deselected') == 0 and valid_failure_log
                 and failed == reported_failures and not failed & (passed | xfailed))
     incomplete = execution['incomplete'] or (None if complete else 'pytest did not attest complete execution')
@@ -453,7 +504,7 @@ def worker_result(name: str, output: Path, scratch: Path, execution: dict) -> di
         **execution, 'incomplete': incomplete, 'summary': summary, 'counts': counts,
         'collected': collected, 'finished': finished, 'deselected': receipt.get('deselected'),
         'failed': sorted(failed | reported_failures), 'passed': sorted(passed) if complete else [],
-        'xfailed': sorted(xfailed) if complete else [],
+        'xfailed': sorted(xfailed) if complete else [], 'solo': solo,
         'guard_events': gate.summarize_guard_events(events),
         'marked_children': [{key: event[key] for key in ('nodeid', 'executable', 'reason') if key in event}
                             for event in events if event.get('kind') == 'pytest-marked-child'],
@@ -489,7 +540,7 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
         disk_guard.claim_work_dir(scratch, label=label, tree=str(tree))
         proxy_events = scratch / 'proxy-events.jsonl'
         with gate.BrowserDenyProxy(proxy_events) as proxy:
-            executions = run_workers(tree, output, scratch, proxy.url, groups, args.limit)
+            executions = run_workers(tree, output, scratch, proxy.url, groups, args.limit, leave_solo=True)
             parallel_seconds = round(time.monotonic() - started, 1)
         shards = []
         failed: set[str] = set()
@@ -502,12 +553,37 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
             result.pop('passed', None)
             result.pop('xfailed', None)
             shards.append({'shard': index, 'paths': group, 'planned': planned[index], **result})
+        # #764: what the shards left out runs here, in one process, after every shard has ended.
+        solo = sorted({nodeid for shard in shards for nodeid in shard['solo']})
+        solo_run = None
+        if solo:
+            name = f'{label}-solo'
+            solo_proxy_events = scratch / 'solo-proxy-events.jsonl'
+            with gate.BrowserDenyProxy(solo_proxy_events) as proxy:
+                executions = run_workers(tree, output, scratch, proxy.url, {name: solo}, args.limit)
+            solo_run = worker_result(name, output, scratch,
+                                     executions.get(name, {'rc': None, 'seconds': None, 'incomplete': 'worker not completed'}))
+            solo_run.pop('passed', None)
+            solo_run.pop('xfailed', None)
+            # Exact node IDs: anything collected but not this many means a solo test was lost or doubled.
+            if not solo_run['incomplete'] and solo_run['collected'] != len(solo):
+                solo_run['incomplete'] = f'collected {solo_run["collected"]} of {len(solo)} solo tests'
+            solo_run['blocking_proxy_events'] = gate.summarize_guard_events(
+                gate.blocking_guard_events(gate.read_guard_events(solo_proxy_events, []))
+            )
+            failed.update(solo_run['failed'])
+            totals.update(solo_run['counts'])
+            solo_run = {'nodeids': solo, **solo_run}
         broken = [shard['shard'] for shard in shards if shard['incomplete']]
+        if solo_run and solo_run['incomplete']:
+            broken.append('solo')
         candidates = failed - baseline
         loadonly: set[str] = set()
         proxy_blocked = Counter(gate.summarize_guard_events(
             gate.blocking_guard_events(gate.read_guard_events(proxy_events, []))
         ))
+        if solo_run:
+            proxy_blocked.update(solo_run['blocking_proxy_events'])
         if candidates and not args.no_rerun and not broken:
             name = f'{label}-rerun'
             targets = sorted({retry_target(nodeid) for nodeid in candidates})
@@ -528,7 +604,7 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
     new = candidates - loadonly
     for name, rows in (('failed', failed), ('new', new), ('loadonly', loadonly)):
         (output / f'{label}.{name}').write_text(''.join(row + '\n' for row in sorted(rows)), encoding='utf-8', newline='\n')
-    workers = [*shards, *([rerun] if rerun is not None else [])]
+    workers = [*shards, *([solo_run] if solo_run is not None else []), *([rerun] if rerun is not None else [])]
     policy = bool(proxy_blocked) or any(item.get('blocking_guard_events') or item.get('retry_events') for item in workers)
     incomplete = bool(broken) or bool(rerun and rerun['incomplete'])
     verdict = 2 if incomplete else int(bool(failed) or policy)
@@ -536,7 +612,7 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
     report = {
         'label': label, 'tree': str(tree), 'suite': args.suite, 'match': args.match,
         'shards': shards, 'files': len(files), 'totals': dict(totals), 'rerun': rerun,
-        'parallel_seconds': parallel_seconds, 'wall_seconds': wall,
+        'parallel_seconds': parallel_seconds, 'wall_seconds': wall, 'solo': solo_run,
         'baseline': str(args.baseline.resolve()) if args.baseline else None,
         'failed': sorted(failed), 'new': sorted(new), 'loadonly': sorted(loadonly),
         'broken_shards': broken, 'blocking_proxy_events': proxy_blocked, 'policy_violation': policy, 'rc': verdict,
@@ -544,7 +620,7 @@ def run_suite(args: argparse.Namespace, tree: Path, output: Path, files: list[st
     write_json_atomic(output / f'{label}.json', report, indent=1)
     counted = ' '.join(f'{key}={totals[key]}' for key in ('passed', 'failed', 'skipped', 'xfailed', 'xpassed', 'error', 'subtests passed') if totals[key])
     line = (f'rc={verdict} {wall}s parallel={parallel_seconds}s suite={args.suite} shards={len(bins)} files={len(files)} '
-            f'failed={len(failed)} new={len(new)} loadonly={len(loadonly)} broken={broken} policy_violation={policy} '
+            f'solo={len(solo)} failed={len(failed)} new={len(new)} loadonly={len(loadonly)} broken={broken} policy_violation={policy} '
             f'[{counted}] baseline={args.baseline.name if args.baseline else "none"}\n')
     done = output / f'{label}.done'
     pending = done.with_suffix('.pending')

@@ -245,7 +245,9 @@ def build_graph(output: Path, labels: list[str], commit: str) -> Path:
 
 
 def seed_durations(output: Path, labels: list[str]) -> None:
-    logs = sorted(log for label in labels for log in (output / label).glob(f"{label}-s*.log"))
+    # 只要分片日志：分片权重给分片装箱用，solo 用例（#764）不进分片，<label>-solo.log 也匹配 -s*。
+    logs = sorted(log for label in labels for log in (output / label).glob(f"{label}-s*.log")
+                  if log.stem[len(label) + 2:].isdigit())
     seed = output / "seed"
     if logs and not (seed / "durations.json").exists():
         subprocess.run([sys.executable, "-B", str(HERE.parent / "fullpytest_par.py"), "--seed", *map(str, logs),

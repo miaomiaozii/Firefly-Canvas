@@ -13,6 +13,7 @@
 L0 规划超过预算（先做完逐文件检查，有坏文件则直接返回 1）。
 L0 返回 3 之前先跑命中的整仓扫描守卫（risk_rules.json 的 repo_scan，fast 档不含它们），红了返回 1。
 pytest 走 fullpytest_par 的 worker：同一套网络守卫、子进程守卫、浏览器拒绝代理。
+选中的用例里标了 solo 的（断言绝对墙钟预算，#764），并行时由 worker 让出，所有 worker 结束后单开一个进程跑。
 --workers 默认 L0 为 3，L1 为全量分片数（8）。
 L1 默认装探针跑（开销约 2%），输出目录里的 tia/ 和 tia-run.json 合入后交给 merge_graph.py 并图。
 L1 选中的串行估计超过全量一半时，改跑 `l2_full.py <tree> --output-dir <out>/full --no-install`（两套插桩全量），
@@ -22,10 +23,12 @@ L1 选中的串行估计超过全量一半时，改跑 `l2_full.py <tree> --outp
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import platform
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
@@ -198,10 +201,61 @@ def slots_for(nodeids: list[str], seconds: dict[str, float], workers: int,
     return slots
 
 
+SOLO_DECORATOR = re.compile(r"(?:\w+\.)*mark\.solo")
+
+
+def _marks_solo(node: ast.expr) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return any(_marks_solo(item) for item in node.elts)
+    return bool(SOLO_DECORATOR.fullmatch(ast.unparse(node.func if isinstance(node, ast.Call) else node)))
+
+
+def solo_marked(tree: Path, nodeids: list[str]) -> list[str]:
+    """源码里标了 solo 的用例前缀（文件、文件::类、文件::类::方法、文件::函数）。
+
+    只用来装箱和估算：串行跑哪些，以 worker 里 pytest 解析出的标记为准（fullpytest_par 的 solo.txt）。
+    """
+    found = []
+    for file in sorted({nodeid.split("::", 1)[0] for nodeid in nodeids}):
+        try:
+            source = (tree / file).read_bytes()
+        except OSError:
+            continue
+        if b"solo" not in source:
+            continue
+        try:
+            module = ast.parse(source)
+        except (SyntaxError, ValueError):
+            continue
+        if any(isinstance(node, ast.Assign) and _marks_solo(node.value)
+               and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
+               for node in module.body):
+            found.append(file)
+            continue
+        for node in module.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if any(_marks_solo(decorator) for decorator in node.decorator_list):
+                found.append(f"{file}::{node.name}")
+            elif isinstance(node, ast.ClassDef):
+                found += [f"{file}::{node.name}::{member.name}" for member in node.body
+                          if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                          and any(_marks_solo(decorator) for decorator in member.decorator_list)]
+    return found
+
+
+def _under(nodeid: str, prefixes: list[str]) -> bool:
+    return any(nodeid == prefix or nodeid.startswith((prefix + "::", prefix + "[")) for prefix in prefixes)
+
+
 def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, float], workers: int,
                bytecode: Path, limit: float, instrument_run: bool = False, isolate=frozenset(), exclude=()) -> dict:
     if not nodeids:
-        return {"workers": 0, "rc": 0, "failed": [], "counts": {}, "seconds": 0.0}
+        return {"workers": 0, "rc": 0, "failed": [], "counts": {}, "seconds": 0.0, "solo": None}
+    # #764：标了 solo 的用例不占并行 worker 的时间，装箱时按 0 秒算；它们在所有 worker 结束后单独跑。
+    hinted = solo_marked(tree, nodeids)
+    if hinted:
+        seconds = {nodeid: 0.0 if _under(nodeid, hinted) else value for nodeid, value in seconds.items()}
     original = fpp.gate.isolated_environment
 
     def with_selector(run_root, repo_root, proxy_url):
@@ -224,25 +278,42 @@ def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, flo
             groups[name] = [*probe, "-p", "tia_select", f"--tia-select={listed}", "tests"]
             slot_names[-1].append(name)
     started = time.monotonic()
+    # 只有一个并发槽时没有自己人抢核，solo 用例就地跑，省一个进程的启动。
+    leave_solo = len(slot_names) > 1
+    solo: list[str] = []
     fpp.gate.isolated_environment = with_selector
     try:
         with tempfile.TemporaryDirectory(prefix="work-", dir=out, ignore_cleanup_errors=True) as temporary:
             scratch = Path(temporary).resolve()
             with fpp.gate.BrowserDenyProxy(scratch / "proxy-events.jsonl") as proxy:
                 if all(len(names) == 1 for names in slot_names):
-                    executions = fpp.run_workers(tree, out, scratch, proxy.url, groups, limit, bytecode=bytecode)
+                    executions = fpp.run_workers(tree, out, scratch, proxy.url, groups, limit, bytecode=bytecode,
+                                                 leave_solo=leave_solo)
                 else:
                     def run_slot(names: list[str]) -> dict[str, dict]:
                         done: dict[str, dict] = {}
                         for name in names:
                             done.update(fpp.run_workers(tree, out, scratch, proxy.url, {name: groups[name]}, limit,
-                                                        bytecode=bytecode))
+                                                        bytecode=bytecode, leave_solo=leave_solo))
                         return done
                     executions = {}
                     with ThreadPoolExecutor(max_workers=len(slot_names), thread_name_prefix="tia-slot") as pool:
                         for done in pool.map(run_slot, slot_names):
                             executions.update(done)
+                solo = sorted({nodeid for name in groups for nodeid in fpp.read_solo(scratch / name / fpp.SOLO_LIST)})
+                if solo:
+                    listed = out / "select-solo.txt"
+                    listed.write_text("".join(nodeid + "\n" for nodeid in solo), encoding="utf-8", newline="\n")
+                    probe = ["-p", "tia_pytest"] if instrument_run else []
+                    groups["solo"] = [*probe, "-p", "tia_select", f"--tia-select={listed}", "tests"]
+                    executions.update(fpp.run_workers(tree, out, scratch, proxy.url, {"solo": groups["solo"]}, limit,
+                                                      bytecode=bytecode))
             results = {name: fpp.worker_result(name, out, scratch, executions[name]) for name in groups}
+            # tia_select 会 deselect，worker_result 的 incomplete 在这里总是有值，不能拿来判断。
+            # 精确 node id 逐条选中：收集数不等于清单长度，就是有 solo 用例丢了或重复了。
+            missing = None
+            if solo and results["solo"]["collected"] != len(solo):
+                missing = f"collected {results['solo']['collected']} of {len(solo)} solo tests"
             # 探针写在 worker 的临时目录里，删之前拷出来给 merge_graph.py。
             for name in groups:
                 if instrument_run and (scratch / name / "tia").is_dir():
@@ -255,10 +326,14 @@ def run_pytest(tree: Path, out: Path, nodeids: list[str], seconds: dict[str, flo
         for key, value in result["counts"].items():
             counts[key] = counts.get(key, 0) + value
     broken = [name for name, result in results.items()
-              if result["rc"] not in (0, 1) or result.get("blocking_guard_events") or result.get("retry_events")]
+              if result["rc"] not in (0, 1) or result.get("blocking_guard_events") or result.get("retry_events")
+              or (name == "solo" and missing)]
+    solo_run = None if not solo else {
+        "nodeids": solo, "rc": results["solo"]["rc"], "failed": results["solo"]["failed"],
+        "seconds": executions["solo"]["seconds"], "missing": missing}
     return {"workers": len(groups), "rc": 1 if failed or broken else 0, "failed": failed, "counts": counts,
             "broken": broken, "seconds": round(time.monotonic() - started, 1),
-            "worker_seconds": {name: executions[name]["seconds"] for name in groups}}
+            "worker_seconds": {name: executions[name]["seconds"] for name in groups}, "solo": solo_run}
 
 
 def run_commands(commands: list[list[str] | str], tree: Path, out: Path) -> list[dict]:

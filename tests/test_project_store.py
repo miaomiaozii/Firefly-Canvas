@@ -15,6 +15,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -2019,6 +2021,7 @@ class ProjectStoreContractTests(unittest.TestCase):
         finally:
             restarted.close()
 
+    @pytest.mark.solo
     def test_500_nodes_and_1000_edges_reopen_under_capacity_contract(self):
         project = self.store.create_project("容量")
         mutations = [
@@ -2029,10 +2032,10 @@ class ProjectStoreContractTests(unittest.TestCase):
             {"op": "upsert_edge", "edge": {"id": f"e{index}", "from": f"n{index % 500}", "to": f"n{(index + 1) % 500}"}}
             for index in range(1000)
         )
-        # ADR 0010 的容量验收（3 s 内打开、2 s 内保存）是产品承诺。这两步都在调用线程上同步做，空闲时
-        # 墙钟和本线程 CPU 时间几乎相等；满载分片里墙钟还算上排队等核的时间，所以预算按 CPU 时间判（#764）。
-        # 墙钟上限取预算的 4 倍（满载分片实测 apply 墙钟 2.1–2.6 s），只兜不占 CPU 的严重变慢（sleep、等锁、
-        # 等盘，比如回归成每条操作单独 commit 或 fsync）；4 倍以内的这类变慢看不出来。
+        # ADR 0010 的容量验收（3 s 内打开、2 s 内保存）是产品承诺，按用户等待的墙钟判。不按 CPU 时间：
+        # 等锁、等盘、每条操作单独 fsync 这类变慢不占 CPU（#764 的变异：每条 upsert 多 2 ms 时 CPU 判法仍绿）。
+        # 墙钟只在没有并发时有意义，所以标 solo：全量和 L1/L0 把它挪出并行 worker，最后单独一个进程跑。
+        # 报错同时给 CPU 时间：墙钟远大于 CPU 是在等待或排队，接近 CPU 是代码本身变慢。
         def clocks():
             return time.perf_counter(), time.thread_time()
 
@@ -2051,10 +2054,8 @@ class ProjectStoreContractTests(unittest.TestCase):
         self.assertEqual((len(canvas["nodes"]), len(canvas["connections"])), (500, 1000))
         applied = f"apply: {apply_cpu:.3f} s CPU, {apply_wall:.3f} s wall"
         opened = f"open: {open_cpu:.3f} s CPU, {open_wall:.3f} s wall"
-        self.assertLess(apply_cpu, 2.0, applied)
-        self.assertLess(apply_wall, 4 * 2.0, applied)
-        self.assertLess(open_cpu, 3.0, opened)
-        self.assertLess(open_wall, 4 * 3.0, opened)
+        self.assertLess(apply_wall, 2.0, applied)
+        self.assertLess(open_wall, 3.0, opened)
 
     def test_atomic_snapshot_rotates_backups_and_recovers_corrupt_primary(self):
         project = self.store.create_project("恢复测试")
