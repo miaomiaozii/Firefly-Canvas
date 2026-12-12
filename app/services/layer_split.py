@@ -100,23 +100,27 @@ def _dilated_mask(mask: Image.Image) -> Image.Image:
 
 def normalize_layers(
     images: list[bytes], source_bytes: bytes, *, repair_background: bool = True, names: Sequence[str] = (),
+    objects_only: bool = False,
 ) -> list[SplitLayer]:
     if not 1 <= len(images) <= 32:
         raise ValueError("图层拆分结果必须包含 1 至 32 张图片")
     background = _decode_split_image(images[0])
     if background.width * background.height * len(images) > _MAX_BATCH_PIXELS:
         raise ValueError("图层拆分结果总像素过多")
-    background.putalpha(255)
-    alpha = Image.new("L", background.size) if repair_background else None
+    # 抠图的第一个结果也是前景；补背景或强制不透明都会丢失该物体的轮廓。
+    if not objects_only:
+        background.putalpha(255)
+    alpha = Image.new("L", background.size) if repair_background and not objects_only else None
     layers = []
     for index, raw in enumerate(images[1:], 1):
         image = _decode_split_image(raw)
         if image.size != background.size:
             image = resize_rgba(image, background.size)
-        foreground = image.getchannel("A").point(_FOREGROUND_ALPHA)
-        image.putalpha(foreground)
-        if alpha is not None:
-            alpha = ImageChops.lighter(alpha, foreground)
+        if not objects_only:
+            foreground = image.getchannel("A").point(_FOREGROUND_ALPHA)
+            image.putalpha(foreground)
+            if alpha is not None:
+                alpha = ImageChops.lighter(alpha, foreground)
         layers.append(_layer(index, names, image))
 
     if alpha is not None:

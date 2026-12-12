@@ -4453,7 +4453,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         self._persist_settlement_history(project_id, records)
         return self._commit_generation_canvas(project_id, self._project_canvas_for_persistence(opened))
 
-    def complete_image_result_download(self, project_id, node_id, task_id, history_id, generation, outputs, history):
+    def complete_image_result_download(self, project_id, node_id, task_id, history_id, generation, outputs, history,
+                                       *, layer_agent_node_id=""):
         with self._lock:
             opened, prior = self._image_result_download_owner(project_id, node_id, task_id, history_id, generation)
             merged = self._merge_generation_outputs(prior.get("outputs") or [], outputs)
@@ -4473,8 +4474,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 return result
             # Completion owns only this history's media; keep sibling occurrences, provenance and undo identities.
             record = {**prior, **terminal, "outputs": merged}
-            return self.complete_image_generation(project_id, node_id, merged, record,
-                                                  task_id=task_id, require_pending=True)
+            return self.complete_image_generation(project_id, node_id, merged, record, task_id=task_id,
+                                                  require_pending=True, layer_agent_node_id=layer_agent_node_id)
 
     def attach_media_generation_provider_task(
         self,
@@ -4951,7 +4952,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             publication["outputIds"] = sorted(written_ids)
 
     @staticmethod
-    def _group_image_layers(nodes, node, title, record):
+    def _group_image_layers(nodes, node, title, record, agent_node_id):
         # #721: match occurrences, not asset hashes. Equal transparent layers must remain editable separately.
         outputs = record["outputs"]
         by_id = {o["output_id"]: o for o in outputs}
@@ -4967,11 +4968,19 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         if not reuse:
             node["title"] = title
             x += 360
-        split = record["request_payload"]["image_parameters"]["layer_split"]
+        params = record["request_payload"]["image_parameters"]
+        objects = (params.get("matting") or {}).get("objects")
+        requested = len(objects) if objects else params["layer_split"]["count"]
+        owner = {}
+        if agent_node_id:
+            # 只有本次提交上下文或恢复时的操作日志能证明归属，不能从历史或占位节点推断。
+            from app.services.agent_node_state import ownership_fields
+            owner = ownership_fields(agent_node_id)
         group = {
+            **owner,
             "id": f"group-{uuid.uuid4().hex}", "type": NODE_TYPE_GROUP, "title": title or "图层拆分",
             "x": x - 24, "y": y - 56, "images": [], "items": [], "created_at": _now_ms(),
-            "layerSplit": {"requested": split["count"], "returned": len(outputs),
+            "layerSplit": {**({"kind": "matting"} if objects else {}), "requested": requested, "returned": len(outputs),
                            "recovered": bool(record.get("recovered_via"))},
         }
         for index, output in enumerate(outputs):
@@ -4979,7 +4988,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             if index == 0 and reuse:
                 member = node
             else:
-                member = {"id": f"image-{uuid.uuid4().hex}", "type": NODE_TYPE_IMAGE, "created_at": _now_ms()}
+                member = {**owner, "id": f"image-{uuid.uuid4().hex}", "type": NODE_TYPE_IMAGE, "created_at": _now_ms()}
                 nodes.append(member)
             width = max(48, min(160, round(200 * image["natural_w"] / image["natural_h"])))
             height = max(48, min(200, round(160 * image["natural_h"] / image["natural_w"])))
@@ -5004,6 +5013,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         require_pending: bool = False,
         partial: bool = False,
         append_recovered: bool = False,
+        layer_agent_node_id: str = "",
     ) -> Dict[str, Any]:
         """Atomically attach generated project originals to a visible node and history.
 
@@ -5302,8 +5312,8 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 self._order_browser_partial_retry(node, history, current_record)
                 if (not partial and current_record.get("status") == "succeeded" and clean_media
                         and all("layer_index" in image for image in clean_media)
-                        and ((current_record.get("request_payload") or {}).get("image_parameters") or {}).get("layer_split")):
-                    self._group_image_layers(nodes, node, original_title, current_record)
+                        and (current_record.get("request_payload") or {}).get("image_parameters")):
+                    self._group_image_layers(nodes, node, original_title, current_record, layer_agent_node_id)
             self._persist_settlement_history(project_id, history)
             soon_h3_usage.replace_history_usage(history_record, usage)
             # 去重账本不能随已删除的历史无限增长。
@@ -5397,6 +5407,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
         require_pending: bool = False,
         partial: bool = False,
         append_recovered: bool = False,
+        layer_agent_node_id: str = "",
     ) -> Dict[str, Any]:
         """Backward-compatible image specialization of complete_media_generation."""
         return self.complete_media_generation(
@@ -5409,6 +5420,7 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             require_pending=require_pending,
             partial=partial,
             append_recovered=append_recovered,
+            layer_agent_node_id=layer_agent_node_id,
         )
 
     def apply_mutations(

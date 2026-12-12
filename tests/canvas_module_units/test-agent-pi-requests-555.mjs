@@ -168,6 +168,9 @@ post('canvas.edit_outpaint', '/canvas/edit_outpaint', {
     node_id: NODE, outpaint_size: { width: 800, height: 600 }, offset: { x: 0, y: 100 }, fill: true,
 });
 post('canvas.edit_erase', '/canvas/edit_erase', { node_id: NODE, rect: RECT, prompt: 'Remove spot' });
+post('canvas.edit_matting', '/canvas/edit_matting', {
+    node_id: NODE, objects: ['狐狸', '树'], placement: 'original', provider_id: 'provider-555',
+});
 
 post('generate.trigger', '/generate/trigger', { node_id: NODE });
 post('generate.retry', '/generate/retry', { task_id: TASK, model: 'fixture-model', use_snapshot: false }, ACTOR_QUERY, 'retry by task');

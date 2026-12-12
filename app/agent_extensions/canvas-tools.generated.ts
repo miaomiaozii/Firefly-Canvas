@@ -217,6 +217,11 @@ export const CANVAS_TOOL_DEFS: CanvasToolDef[] = [
         parameters: Type.Object({ node_id: Type.String(), rect: Type.Object({ x: Type.Number(), y: Type.Number(), width: Type.Number(), height: Type.Number() }, {description: "选区（原图像素坐标，x/y 左上角 + width/height）"}), prompt: Type.String({description: "描述要擦除什么、如何填充该区域", minLength: 1}) }),
     },
     {
+        name: "canvas.edit_matting",
+        description: "从节点的一张已归档图片抠出物体，保留原图。经确认门付费：一个物体 Runware 1K 一次，多个物体原生 2K 一次并分组，以服务商实际扣费为准。撤销只还原画布，不退款。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
+        parameters: Type.Object({ node_id: Type.String({minLength: 1}), objects: Type.Array(Type.String({minLength: 1, maxLength: 120}), {minItems: 1, maxItems: 6}), placement: Type.Union([Type.Literal("original"), Type.Literal("center")], {description: "original 原位，center 居中"}), provider_id: Type.String({minLength: 1}) }),
+    },
+    {
         name: "generate.trigger",
         description: "按节点保存的 runSettings 和画布参考图生图，返回 task_id。参考图必须已归档到当前项目。按本次请求图片张数确认和计入会话额度（无需确认档自动放行）；结果写入项目历史。确认门由服务端按操作及档位判断；需确认时返回 CONFIRM_PENDING（或批次 awaiting_confirmation）待确认收据；等待窗结束不等于拒绝，批准后原操作续跑，勿重复提交。停止或宿主/用户轮次失效会取消待决操作。仅外部 MCP：可在 URL 查询参数中提供 turn_id（非 JSON 工具参数）；同一轮的写调用可共用该 ID，turn_id 不得复用到其他轮次。",
         parameters: Type.Object({ node_id: Type.String() }),

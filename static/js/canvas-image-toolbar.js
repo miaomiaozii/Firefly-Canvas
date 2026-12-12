@@ -4,8 +4,8 @@
     const storageKey = 'ff.imageToolbar.usage.v1';
     const halfLife = 7 * 24 * 60 * 60 * 1000;
     const capacity = 4;
-    const order = ['preview','crop','flip','color','local-edit','layer-split','outpaint','brush','grid','flip-vertical','restore','download','send-ps'];
-    const paid = new Set(['local-edit','layer-split','outpaint']);
+    const order = ['preview','crop','flip','color','local-edit','layer-split','matting','outpaint','brush','grid','flip-vertical','restore','download','send-ps'];
+    const paid = new Set(['local-edit','layer-split','matting','outpaint']);
     const rootSelector = '[data-image-toolbar]';
     const barSelector = '.ff-image-toolbar__bar';
     const popupSelector = '[data-image-toolbar-popup]';
@@ -142,10 +142,11 @@
             const barStop = tabStop(barControls, session.barStop);
             const button = ({control, label, title, extra = '', body, disabled = false, tab = false, classes = ''}) =>
                 `<button type="button" class="ff-image-toolbar__button${classes}" data-image-toolbar-control="${control}" ${extra} tabindex="${tab && !disabled ? 0 : -1}" title="${escape(title || label)}" aria-label="${escape(label)}"${disabled ? ' disabled' : ''}>${body}</button>`;
+            // Live toolbar updates patch text in place, so a status that can change needs a slot even when empty.
             const actionButton = (action, stop, withStatus = false) => button({
                 control:actionName(action.key), label:[action.label, paid.has(action.key) ? t('paid') : '', action.status].filter(Boolean).join(' · '), title:titleFor(action),
                 extra:`data-image-toolbar-action="${action.key}"`, disabled:!enabled(action), tab:stop === actionName(action.key),
-                body:`${iconHtml(action.icon)}<span class="ff-image-toolbar__label">${escape(action.label)}</span>${paid.has(action.key) ? '<span class="ff-image-toolbar__badge" aria-hidden="true">✦</span>' : ''}${withStatus && action.status ? `<span class="ff-image-toolbar__action-status" aria-hidden="true">${escape(action.status)}</span>` : ''}`,
+                body:`${iconHtml(action.icon)}<span class="ff-image-toolbar__label">${escape(action.label)}</span>${paid.has(action.key) ? '<span class="ff-image-toolbar__badge" aria-hidden="true">✦</span>' : ''}${withStatus && action.status != null ? `<span class="ff-image-toolbar__action-status" aria-hidden="true">${escape(action.status)}</span>` : ''}`,
             });
             const trigger = (kind, label, body, disabled = false) => button({
                 control:toggleName(kind), label, body, disabled, tab:barStop === toggleName(kind),

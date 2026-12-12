@@ -47,7 +47,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 
 logger = logging.getLogger(__name__)
-from typing import List, Dict, Any, Mapping, Optional, Tuple
+from typing import List, Dict, Any, Mapping, Optional, Tuple, Literal
 from threading import Lock, RLock, Thread
 from app.static_pages import html_response as _versioned_html_response
 from app.project_activity import (
@@ -1358,8 +1358,27 @@ class LayerSplitOptions(BaseModel, extra='forbid'):
     repair_background: bool = Field(default=True, strict=True)
 
 
+class MattingOptions(BaseModel, extra='forbid'):
+    objects: List[str] = Field(min_length=1, max_length=6)
+    placement: Literal['original', 'center']
+
+    @model_validator(mode='after')
+    def _normalize_objects(self):
+        self.objects = [name.strip() for name in self.objects]
+        if any(not name or len(name) > 120 or not name.isprintable() for name in self.objects):
+            raise ValueError('请填写物体名称，每个名称最多 120 个字符')
+        return self
+
+
 class ProjectImageParameters(BaseModel, extra='forbid'):
-    layer_split: LayerSplitOptions
+    layer_split: Optional[LayerSplitOptions] = Field(default=None, exclude_if=lambda value: value is None)
+    matting: Optional[MattingOptions] = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode='after')
+    def _one_action(self):
+        if sum(getattr(self, key) is not None for key in type(self).model_fields) != 1:
+            raise ValueError('一次只能执行一种图片操作')
+        return self
 
 
 class ProjectImageGenerationRequest(BaseModel):
@@ -1368,14 +1387,14 @@ class ProjectImageGenerationRequest(BaseModel):
 
     @model_validator(mode='before')
     @classmethod
-    def _reject_extra_split_inputs(cls, data):
+    def _reject_extra_image_inputs(cls, data):
         if isinstance(data, dict) and data.get('image_parameters') is not None:
             extra = data.keys() - cls.model_fields.keys()
             # 浏览器历史会带空的 loop_intent；重启后的通用任务模型没有该字段。
             if data.get('loop_intent') is None:
                 extra.discard('loop_intent')
             if extra:
-                raise ValueError('图层拆分只接受单张原图，不支持附加输入')
+                raise ValueError('图片操作只接受单张原图，不支持附加输入')
         return data
 
     prompt: str = Field(min_length=1, max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)

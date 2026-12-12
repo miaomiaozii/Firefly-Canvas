@@ -341,6 +341,15 @@ def is_soon_runware_nb3_route(provider: Mapping[str, Any] | None, model: str) ->
             and str(mode or provider.get("image_request_mode") or "openai").strip().lower() == "openai")
 
 
+def soon_matting_mode(provider: Mapping[str, Any] | None, model: str) -> str:
+    # #681：抠图的透明和取回能力取决于实际线路，不能由已保存的能力声明开启。
+    if is_soon_runware_nb3_route(provider, model):
+        return "single"
+    if is_soon_native_layer_split_route(provider, model):
+        return "multi"
+    return ""
+
+
 def is_soon_openrouter_video_model(provider: Mapping[str, Any] | None, model: str) -> bool:
     # soon 的 openrouter/* 视频模型只在 openrouter 渠道分组可用（默认分组回 model_group_unavailable），
     # 走 /openrouter/v1/videos，格式同 OpenRouter 视频 API。
@@ -555,7 +564,10 @@ def normalize_image_model_capabilities(
             normalized.update(_bounded_image_capability(*bounded, raw, legacy_minimax=provider.get("id") == "minimax"))
             if alignment:
                 normalized["size_alignment"] = alignment
-        if (runware := specs.get(SOON_RUNWARE_NB3_MODEL)) and is_soon_runware_nb3_route(provider, model):
+        matting = soon_matting_mode(provider, model)
+        if matting:
+            normalized["matting"] = matting
+        if matting == "single" and (runware := specs.get(SOON_RUNWARE_NB3_MODEL)):
             normalized.pop("sizes", None)
             normalized.update(_soon_runware_nb3_capability(runware, raw))
         if is_gemini_nb3_native_route(provider, model):

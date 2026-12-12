@@ -829,6 +829,7 @@ class ResultDownloads:
         if not remote:
             return {}
         from app.core import extract_task_id
+        from app.services.image_actions import grouped_image_action
         from app.services.providers import _soon_url_auto_provider
         history_id = history['id']
         model = history.get('actual_model') or (history.get('route') or {}).get('model') or history.get('model')
@@ -859,7 +860,7 @@ class ResultDownloads:
                          'invocation_identity': provider_identity(invocation_provider,
                              self.app.api_headers(provider=invocation_provider, model=model), model=model),
                          **({'soon_reference_edit': True} if soon_reference_edit else {}),
-                         **({'layer_split': True} if ((history.get('request_payload') or {}).get('image_parameters') or {}).get('layer_split') else {}),
+                         **({'layer_split': True} if grouped_image_action((history.get('request_payload') or {}).get('image_parameters')) else {}),
                          'projects_identity': self._projects_identity(),
                          'upstream_task_id': (extract_task_id(raw) or '') if isinstance(raw, dict) else '',
                          'items': [], 'history': copy.deepcopy(history),
@@ -930,16 +931,19 @@ class ResultDownloads:
             write = recovered_generation_writer(args[1], durable) if durable else None
             if write is None:
                 raise InvalidMutation('无法确认原 Agent 操作归属')
+            if args[0] == 'complete_image_result_download' and getattr(write, 'agent_node_id', None):
+                kwargs['layer_agent_node_id'] = write.agent_node_id
         # Cancellation must not let Store.close race a still-running retrieval write (#493).
         return await run_blocking_to_completion(write, *args, **kwargs)
 
-    async def archive_layer_batch(self, project_id, history_id, item_ids, *, refresh=None, generation=None):
+    async def archive_layer_batch(self, project_id, history_id, item_ids, *, refresh=None, generation=None,
+                                  agent_recovery=False):
         from app.services.agent_ops_async import run_blocking_to_completion
         with self._worker():
             queue = self._live_queue(history_id, project_id, generation)
             generation = queue['generation']
             results = await asyncio.gather(*(self.archive(history_id, item_id, refresh=refresh,
-                project_id=project_id, generation=generation) for item_id in item_ids), return_exceptions=True)
+                project_id=project_id, generation=generation, agent_recovery=agent_recovery) for item_id in item_ids), return_exceptions=True)
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
@@ -948,12 +952,12 @@ class ResultDownloads:
                 return [item['output'] for item in queue['items']]
             if not all(item.get('staged_sha256') for item in queue['items']):
                 return []  # Only the requested subset was retrieved.
-            return await run_blocking_to_completion(self._import_layer_batch, queue)
+            return await run_blocking_to_completion(self._import_layer_batch, queue, agent_recovery)
 
-    def _import_layer_batch(self, queue):
+    def _import_layer_batch(self, queue, agent_recovery):
         from app.services.layer_split_results import archive_layers, read_layer, MAX_BATCH_BYTES
         project_id, history_id = queue['project_id'], queue['history_id']
-        self.validate(queue, project_id)
+        self.validate(queue, project_id, agent_recovery=agent_recovery)
         paths, images = [], []
         for item in queue['items']:
             path = Path(self.store.image_result_download_path(project_id, queue['node_id'], queue['task_id'],
@@ -968,7 +972,7 @@ class ResultDownloads:
         history = queue['history']
         outputs = archive_layers(self.app.project_store_call, project_id, history['request_payload'], images,
                                  queue['items'], queue['task_id'], history.get('recovered_via'))
-        self.validate(queue, project_id)
+        self.validate(queue, project_id, agent_recovery=agent_recovery)
         # One sidecar write, so recovery can see either all normalized outputs or none.
         with self.guard:
             latest = self._live_queue(history_id, project_id, queue['generation'])
@@ -1064,6 +1068,9 @@ class ResultDownloads:
                         save()
                         return None
                     alpha = {'has_alpha': True} if await run_blocking_to_completion(generated_image_has_alpha, path) else {}
+                    request = queue['history'].get('request_payload') or {}
+                    if not alpha and request.get('background') == 'transparent':
+                        alpha['transparent_missing'] = True
                     record = await self._mutate('import_image_result_download', queue['project_id'], queue['node_id'],
                         queue['task_id'], history_id, queue['generation'], item_id,
                         generated_image_filename(item.get('index', queue['items'].index(item)), mime), mime, digest, **scope)

@@ -336,6 +336,16 @@ TOOLS = [
     {"name": "canvas.edit_flip", "description": "镜像节点图像（horizontal 左右 / vertical 上下）并覆写节点图（本地 PIL，不消耗外部生成；写操作按档位确认，原资源保留在资源库可恢复）", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "direction": {"type": "string", "enum": ["horizontal", "vertical"], "description": "horizontal=左右镜像，vertical=上下镜像"}}, "required": ["node_id", "direction"], "additionalProperties": False}},
     {"name": "canvas.edit_outpaint", "description": "扩图并覆写节点图，保留原资源。默认只做本地红底（#ff0044）预扩边，免费，可再用 generate.trigger。仅 fill=true 时经确认门付费调用一次局部编辑，替换品红色外区并逐像素贴回原图，无需再生成。", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "outpaint_size": {"type": "object", "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}}, "required": ["width", "height"], "additionalProperties": False, "description": "目标画布尺寸（像素；须大于原图像素）"}, "offset": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "additionalProperties": False, "description": "原图在新画布中的位置（像素，默认 0,0 左上角）"}, "fill": {"type": "boolean", "description": "显式 true 才付费填充；省略或 false 只做免费红底扩图"}}, "required": ["node_id", "outpaint_size"], "additionalProperties": False}},
     {"name": "canvas.edit_erase", "description": "按 prompt 擦除节点图选区内容：经确认门付费调用一次局部编辑，仅发送裁剪图和提示词，不发蒙版。合成回节点图，原资源保留在资源库可恢复。", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "rect": PARAM_RECT, "prompt": {"type": "string", "minLength": 1, "description": "描述要擦除什么、如何填充该区域"}}, "required": ["node_id", "rect", "prompt"], "additionalProperties": False}},
+    {"name": "canvas.edit_matting", "description": "从节点的一张已归档图片抠出物体，保留原图。经确认门付费：一个物体 Runware 1K 一次，多个物体原生 2K 一次并分组，以服务商实际扣费为准。撤销只还原画布，不退款。", "inputSchema": {
+        "type": "object", "additionalProperties": False, "required": ["node_id", "objects", "placement", "provider_id"],
+        "properties": {
+            "node_id": {"type": "string", "minLength": 1},
+            "objects": {"type": "array", "minItems": 1, "maxItems": 6,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+            "placement": {"type": "string", "enum": ["original", "center"], "description": "original 原位，center 居中"},
+            "provider_id": {"type": "string", "minLength": 1},
+        },
+    }},
     {"name": "generate.trigger", "description": "按节点保存的 runSettings 和画布参考图生图，返回 task_id。参考图必须已归档到当前项目。按本次请求图片张数确认和计入会话额度（无需确认档自动放行）；结果写入项目历史", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"], "additionalProperties": False}},
     {"name": "generate.retry", "description": "在同一项目和 Agent 作用域内，按 task_id 或 node_id 重试失败且无产物的生图（恰传一个）；默认使用服务端快照。每次均须用户重新确认并计入生成额度，最多两次；可指定已经批准的 model。不支持重放已撤回或自动归档的历史参考图。", "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}, "node_id": {"type": "string"}, "model": {"type": "string"}, "use_snapshot": {"type": "boolean", "default": True}}, "required": [], "oneOf": [{"required": ["task_id"]}, {"required": ["node_id"]}], "additionalProperties": False}},
     {"name": "generate.preflight", "description": "只读预检生图：提供 node_ids 或 group_id（恰一），查看最终提示词、参考图、模型、张数与阻断原因，不归档参考图", "inputSchema": {"type": "object", "properties": {"node_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 200}, "group_id": {"type": "string"}}, "required": [], "additionalProperties": False}},
@@ -374,7 +384,7 @@ TOOL_NAMES = {t["name"] for t in TOOLS}
 WRITE_TOOLS = frozenset({
     *LAYOUT_TOOLS,
     "canvas.attach_refs", "canvas.batch_edit", "canvas.batch_prompt_edit", "canvas.connect", "canvas.create_node", "canvas.duplicate",
-    "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_erase",
+    "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_erase", "canvas.edit_matting",
     "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_rotate", "canvas.place_media",
     "canvas.set_ref_order", "canvas.update_node", "canvas.update_nodes",
     "generate.trigger", "generate.retry", "media.delete", "media.star", "media.export", "media.upload", "plan.apply",
@@ -388,7 +398,7 @@ _EXTERNAL_MCP_TURN_NOTE = (
 _CONFIRMATION_RECEIPT_TOOLS = frozenset({
     *LAYOUT_MEMBERSHIP_TOOLS,
     "canvas.create_node", "canvas.update_node", "canvas.update_nodes", "canvas.delete_node", "canvas.disconnect", "canvas.edit_crop", "canvas.edit_rotate",
-    "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.batch_edit",
+    "canvas.edit_flip", "canvas.edit_outpaint", "canvas.edit_erase", "canvas.edit_matting", "canvas.batch_edit",
     "generate.trigger", "generate.retry", "generate.request_batch", "media.delete", "media.star", "media.export", "plan.apply",
 })
 _CONFIRMATION_RECEIPT_NOTE = (

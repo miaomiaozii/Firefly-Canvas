@@ -4121,8 +4121,7 @@ function renderSizePickerControl(prefix='', includeSource=false){
         </div>
     </div>`;
 }
-// #703: only the Runware NB3 spec declares background, and only boundedImageRunRequest carries it into the
-// request; without a bound capability the control is hidden so a choice can never be dropped silently.
+// #703: hide the control without a bound capability so a choice can never be dropped silently.
 function apiImageBackgroundParam(sourceSettings=settings){
     if(!apiImageBoundedCapability(sourceSettings)) return null;
     const param = apiImageModelSpec(sourceSettings)?.parameters?.background;
@@ -11033,14 +11032,15 @@ function smartGroupBodyHtml(node){
     const refThumbs = groupThumbLayout?.refs || [];
     const members = smartGroupMembers(node);
     if(!refThumbs.length && Number.isInteger(node.layerSplit?.requested)){
-        // 调整分组成员或移除单层不能改变模型实际返回的层数。
-        const {requested, returned, recovered} = node.layerSplit;
-        const title = node.title || tr('smart.layerSplitTitle');
+        // 调整分组成员不能改变模型实际返回的数量。
+        const {kind, requested, returned, recovered} = node.layerSplit;
+        const title = node.title || tr(kind === 'matting' ? 'smart.mattingTitle' : 'smart.layerSplitTitle');
+        const mismatch = kind === 'matting' ? 'smart.mattingMismatch' : 'smart.layerSplitMismatch';
         return `<div class="smart-group-card layer-split-group">
             <div class="smart-group-summary">${ico('layers')}<span title="${escapeAttr(title)}">${escapeHtml(title)}</span>
                 ${recovered ? `<span class="image-recovered-notice" role="status">${escapeHtml(tr('smart.recoveredAfterTimeout'))}</span>` : ''}
             </div>
-            ${returned !== requested ? `<span class="layer-split-mismatch" role="status">${escapeHtml(trf('smart.layerSplitMismatch', {returned,requested}))}</span>` : ''}
+            ${returned !== requested ? `<span class="layer-split-mismatch" role="status">${escapeHtml(trf(mismatch, {returned,requested}))}</span>` : ''}
         </div>`;
     }
     const counts = members.reduce((acc, member) => {
@@ -11831,21 +11831,28 @@ function smartImageToolbarAnchor({imageOnly=false, bounds=null}={}){
     }
     return null;
 }
-function smartLayerSplitRoute(node){
-    if(node?.images?.length !== 1 || !isLocalEditOriginalItem(node.images[0])) return null;
+function smartImageExtractionRoutes(node){
+    if(node?.images?.length !== 1 || !isLocalEditOriginalItem(node.images[0])) return {};
     const media = smartImageToolbarMedia(node);
-    if(!media.item?.url || !smartImageToolbarCanEdit(node, media)) return null;
+    if(!media.item?.url || !smartImageToolbarCanEdit(node, media)) return {};
     const current = activeComposerNode()?.id === node.id ? settings : node.runSettings;
-    if(current?.engine !== 'api' || current.apiKind === 'video' || current.routingMode !== 'manual') return null;
-    const {providerId, selectedModel:model} = imageProviderSelection(current);
-    if(!model || apiProviderById(providerId)?.image_model_capabilities?.[model]?.layer_split !== true) return null;
-    return {provider_id:providerId, model};
+    if(current?.engine !== 'api' || current.apiKind === 'video' || current.routingMode !== 'manual') return {};
+    const {providerId, providerName, selectedModel, models} = imageProviderSelection(current);
+    if(!providerId || !models.length) return {};
+    const provider = apiProviderById(providerId);
+    const caps = provider.image_model_capabilities;
+    // 拆层要求显式选中模型；抠图按物体数选线路，只能在当前服务商已启用的模型中查找。
+    const matting = kind => provider.image_models.find(model => caps?.[model]?.matting === kind);
+    return {providerId, providerName, single:matting('single'), multi:matting('multi'),
+        split:selectedModel && caps?.[selectedModel]?.layer_split === true ? selectedModel : ''};
 }
 function smartImageToolbarActions(node, media, multi){
     const {source, item, kind} = media;
     const image = kind === 'image' && source?.role !== 'mask';
     const projectImage = smartImageToolbarCanEdit(node, media);
     const oneImage = image && Boolean(item?.url) && !multi;
+    const routes = oneImage ? smartImageExtractionRoutes(node) : {};
+    const matting = Boolean(routes.single || routes.multi);
     const imageCount = (node.images || []).filter(img => {
         const display = imageForDisplay(img) || img;
         return display?.url && mediaKindForItem(display) === 'image' && img?.role !== 'mask';
@@ -11860,7 +11867,9 @@ function smartImageToolbarActions(node, media, multi){
         {key:'flip', icon:'flip-horizontal', label:flip, title:`${flip} (Shift+H)`, enabled:projectImage},
         {key:'color', icon:'sliders-horizontal', label:tr('imageToolbar.color'), enabled:projectImage && Boolean(item?.url)},
         {key:'local-edit', icon:'inpaint', label:tr('smart.localEditTitle'), enabled:oneImage && isLocalEditOriginalItem(source)},
-        {key:'layer-split', icon:'layers', label:tr('smart.layerSplitAction'), enabled:oneImage && Boolean(smartLayerSplitRoute(node))},
+        {key:'layer-split', icon:'layers', label:tr('smart.layerSplitAction'), enabled:Boolean(routes.split)},
+        {key:'matting', icon:'focus', label:tr('smart.mattingAction'), enabled:matting,
+            status:!matting && oneImage && projectImage && node.images?.length === 1 ? tr('smart.mattingUnavailable') : ''},
         {key:'outpaint', icon:'expand', label:tr('smart.nodeToolbarOutpaint'), enabled:oneImage},
         {key:'brush', icon:'paintbrush', label:tr('smart.nodeToolbarBrush'), enabled:oneImage},
         {key:'grid', icon:'grid-3x3', label:tr(imageCount > 1 ? 'smart.nodeToolbarGridJoin' : 'smart.nodeToolbarGridSplit'), enabled:oneImage},
@@ -12074,7 +12083,7 @@ function runSmartNodeToolbarAction(nodeId, action){
         if(smartImageToolbarPsConnected === true) void sendSmartNodeImageToPhotoshop(node, index);
         return;
     }
-    if(action === 'layer-split') return openSmartLayerSplit(node);
+    if(action === 'layer-split' || action === 'matting') return openSmartImageExtraction(node, action);
     if(action === 'local-edit'){
         createLocalEditNodeFromImage(nodeId, index);
         return;
@@ -12091,16 +12100,10 @@ function runSmartNodeToolbarAction(nodeId, action){
         setGridOperationMode('join');
     }
 }
-function openSmartLayerSplit(node){
-    const route = smartLayerSplitRoute(node);
-    const dialog = document.getElementById('smartLayerSplitDialog');
-    if(!route || dialog.open) return;
-    const scope = imageToolScope();
-    const sourceId = node.images[0].asset_id;
+function prepareSmartLayerSplit(dialog){
     const count = dialog.querySelector('[data-count]');
     const fields = [...dialog.querySelectorAll('[data-layer-name]')];
     const repair = dialog.querySelector('[data-repair]');
-    dialog.querySelector('[data-group]').textContent = node.title || tr('smart.nodeTitleImage');
     count.value = '4';
     repair.checked = true;
     fields.forEach((field, i) => {
@@ -12110,34 +12113,98 @@ function openSmartLayerSplit(node){
     });
     count.onchange = () => fields.forEach((field, i) => { field.hidden = i >= Number(count.value); });
     count.onchange();
-    dialog.onkeydown = event => event.stopPropagation();
+    return {
+        read(){
+            const names = fields.slice(0, Number(count.value)).map(field => field.value.trim() || field.placeholder);
+            return {line:'split', image_parameters:{layer_split:{count:names.length, names, repair_background:repair.checked}}};
+        },
+        clear(){ count.onchange = null; }
+    };
+}
+function prepareSmartMatting(dialog, routes, submit){
+    const input = dialog.querySelector('[data-objects]');
+    const placement = dialog.querySelector('[data-placement]');
+    const route = dialog.querySelector('[data-route]');
+    const cost = dialog.querySelector('[data-cost]');
+    const error = dialog.querySelector('[data-error]');
+    const provider = routes.providerName === routes.providerId ? routes.providerId : `${routes.providerName} (${routes.providerId})`;
+    input.value = '';
+    placement.value = 'original';
+    let preview;
+    input.oninput = placement.onchange = () => {
+        const objects = input.value.split(/[,，]/, 7).map(name => name.trim());
+        const single = objects.length === 1;
+        const line = single ? 'single' : 'multi';
+        const model = routes[line];
+        const valid = objects.length <= 6 && objects.every(name => name && [...name].length <= 120 && !/(?! )[\p{C}\p{Z}]/u.test(name));
+        submit.disabled = !valid || !model || !['original','center'].includes(placement.value);
+        error.textContent = !valid ? (input.value ? tr('smart.mattingInvalid') : '')
+            : !model ? tr(single ? 'smart.mattingMissingSingle' : 'smart.mattingMissingMulti') : '';
+        const description = trf(single ? 'smart.mattingSingle' : 'smart.mattingMulti', {n:objects.length});
+        route.textContent = submit.disabled ? '' : `${provider} · ${model}\n${description}`;
+        cost.textContent = submit.disabled ? '' : tr(single ? 'smart.mattingSingleCost' : 'smart.layerSplitCost');
+        preview = submit.disabled ? null : {value:input.value, line, objects, placement:placement.value};
+    };
+    input.oninput();
+    return {
+        read(){
+            // 未经预览的改值不能把已确认的 1K 变成 2K，也不能换掉对象或位置。
+            if(!preview || preview.value !== input.value || preview.placement !== placement.value){
+                input.oninput();
+                return null;
+            }
+            return {line:preview.line, image_parameters:{matting:{objects:preview.objects, placement:preview.placement}}};
+        },
+        clear(){ input.oninput = placement.onchange = null; }
+    };
+}
+function openSmartImageExtraction(node, action){
+    const routes = smartImageExtractionRoutes(node);
+    const matting = action === 'matting';
+    if(matting ? !routes.single && !routes.multi : !routes.split) return;
+    const dialog = document.getElementById(matting ? 'smartMattingDialog' : 'smartLayerSplitDialog');
+    if(!dialog || dialog.open) return;
+    const scope = imageToolScope();
+    const sourceId = node.images[0].asset_id;
     const cancel = dialog.querySelector('[data-cancel]');
     const submit = dialog.querySelector('[data-submit]');
+    const form = matting ? prepareSmartMatting(dialog, routes, submit) : prepareSmartLayerSplit(dialog);
+    dialog.querySelector('[data-group]').textContent = node.title || tr('smart.nodeTitleImage');
+    dialog.onkeydown = event => event.stopPropagation();
     dialog.addEventListener('close', () => {
-        if(!dialog.open) submit.onclick = cancel.onclick = count.onchange = dialog.onkeydown = null;
+        if(dialog.open) return;
+        submit.onclick = cancel.onclick = dialog.onkeydown = null;
+        form.clear();
     }, {once:true});
     cancel.onclick = () => dialog.close();
-    submit.onclick = () => {
-        if(!dialog.open) return;
+    submit.onclick = function confirmExtraction(){
+        if(!dialog.open || submit.onclick !== confirmExtraction) return;
+        const options = form.read();
+        if(!options) return;
         dialog.close();
+        const {line, image_parameters} = options;
         const source = canvasState.nodes.find(item => item.id === node.id);
-        const current = smartLayerSplitRoute(source);
-        if(!imageToolScopeIsCurrent(scope) || canvas.versionRestoreRequiresReload || current?.model !== route.model
-            || current.provider_id !== route.provider_id || source.images[0].asset_id !== sourceId){
-            toast(tr('smart.layerSplitChanged'));
+        const current = smartImageExtractionRoutes(source);
+        const ids = selectedNodeIds();
+        if(!imageToolScopeIsCurrent(scope) || canvas.versionRestoreRequiresReload || ids.length !== 1 || ids[0] !== node.id
+            || source?.images?.[0]?.asset_id !== sourceId || current.providerId !== routes.providerId || current[line] !== routes[line]
+            || (matting && current.providerName !== routes.providerName)){
+            toast(tr(matting ? 'smart.mattingChanged' : 'smart.layerSplitChanged'));
             return;
         }
-        const names = fields.slice(0, Number(count.value)).map(field => field.value.trim() || field.placeholder);
         const boxes = canvasState.nodes.map(nodeRect);
         const rect = boxes[canvasState.nodes.indexOf(source)];
         const {boxW:w, boxH:h} = getSingleImageLayoutSize({w:1,h:1});
         const spot = CanvasPlacement.findFreeSpot({x:rect.x + rect.width + 80, y:rect.y}, {w,h}, boxes);
         const target = createNode(spot.x, spot.y, [], {select:false, deferCommit:true,
-            title:`${tr('smart.layerSplitTitle')} · ${source.title || tr('smart.nodeTitleImage')}`});
+            title:`${tr(matting ? 'smart.mattingTitle' : 'smart.layerSplitTitle')} · ${source.title || tr('smart.nodeTitleImage')}`});
+        // #703 的 background 是 Runware 协议枚举。原生通道由服务端指定透明，不透传该字段。
+        const runwareAlphaMode = 'transparent';
         const requestPayload = {
-            prompt:'图层拆分', routing_mode:'manual', ...route, reference_asset_ids:[sourceId],
-            n:1, size:'2048x2048', resolution:'2k', aspect_ratio:'1:1', result_node_id:target.id,
-            image_parameters:{layer_split:{count:names.length, names, repair_background:repair.checked}}
+            prompt:matting ? '抠出物体' : '图层拆分', routing_mode:'manual', provider_id:routes.providerId, model:routes[line],
+            reference_asset_ids:[sourceId], n:1, aspect_ratio:'1:1', result_node_id:target.id, image_parameters,
+            ...(line === 'single' ? {size:'1024x1024', resolution:'1k', background:runwareAlphaMode, output_format:'png'}
+                : {size:'2048x2048', resolution:'2k'})
         };
         return submitApprovedImageGeneration(target, {count:1, prompt:requestPayload.prompt, requestPayload});
     };

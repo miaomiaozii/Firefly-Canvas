@@ -18,8 +18,13 @@ from firefly_generation import COMMON_IMAGE_SIZES
 from firefly_projects import ProjectStoreError
 
 
-def split_snapshot(snapshot, source):
+def split_snapshot(snapshot, source, *, runware=False):
     width, height = split_source_size(read_layer(source['path']))
+    if runware:
+        from app.services.local_edit_mask import mask_geometry
+        size, ratio, tier = mask_geometry((width, height), '1k')
+        width, height = map(int, size.split('x'))
+        return replace(snapshot, size=size, width=width, height=height, aspect_ratio=ratio, resolution=tier)
     ratio = gemini_supported_aspect_ratio(f'{width}x{height}')
     # The order of the pixel presets differs from the order of the aspect ratio enum.
     size = next(size for size in COMMON_IMAGE_SIZES['2k'] if gemini_supported_aspect_ratio(size) == ratio)
@@ -45,15 +50,18 @@ def read_layer(path):
 
 
 def archive_layers(store_call, project_id, request, images, slots, task_id, recovered_via):
-    options = request['image_parameters']['layer_split']
+    params = request['image_parameters']
+    objects = (params.get('matting') or {}).get('objects')
+    options = params.get('layer_split') or {}
     source = b''
-    if options['repair_background']:
+    if options.get('repair_background'):
         record = store_call('media_record', project_id, request['reference_asset_ids'][0])
         source = read_layer(record['path'])
     if sum(map(len, images)) > MAX_BATCH_BYTES:
         raise ProjectStoreError('图层图片总量过大')
     try:
-        layers = normalize_layers(images, source, repair_background=options['repair_background'], names=options['names'])
+        layers = normalize_layers(images, source, repair_background=bool(source), names=objects or options['names'],
+                                  objects_only=bool(objects))
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise ProjectStoreError('图层图片无法解码或对齐') from exc
     outputs = []
@@ -66,6 +74,8 @@ def archive_layers(store_call, project_id, request, images, slots, task_id, reco
                   'output_id': slot['output_id'], 'output_order': layer.layer_index}
         if layer.has_alpha:
             output['has_alpha'] = True
+        elif objects:
+            output['transparent_missing'] = True
         if recovered_via:
             output['recovered_via'] = recovered_via
         record_archived_task_ids(output, slot.get('soon_task_ids'), task_id, 0)

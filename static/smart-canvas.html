@@ -764,7 +764,7 @@
         <div id="toast" class="toast" role="status"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
     </div>
-    <!-- #718、#721：确认框必须在画布外，否则点击会取消选中，滚轮也会传给画布。 -->
+    <!-- 确认框必须在画布外，否则点击会取消选中，滚轮也会传给画布。 -->
     <dialog id="smartLayerSplitDialog" class="asset-dialog layer-export layer-split" aria-labelledby="layerSplitTitle" aria-describedby="layerSplitCost layerSplitTime">
         <div class="asset-dialog-title">
             <svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>
@@ -786,11 +786,38 @@
             <input class="asset-dialog-input" type="text" data-layer-name maxlength="80">
         </div>
         <label class="layer-split-repair"><input type="checkbox" data-repair checked><span data-i18n="smart.layerSplitRepair">背景保留原图未遮挡像素</span></label>
-        <div id="layerSplitCost" data-i18n="smart.layerSplitCost">约 0.12 积分/次，以服务商实际扣费为准</div>
+        <div id="layerSplitCost" data-i18n="smart.layerSplitCost">按一次 2K 出图计费，以服务商实际扣费为准</div>
         <div id="layerSplitTime" data-i18n="smart.layerSplitTime">通常需要 2–5 分钟。服务商网关大约 2 分钟会断开连接，之后会自动按任务号取回结果，不会重新提交，也不会重复扣费。</div>
         <div class="asset-dialog-actions">
             <button class="asset-dialog-btn secondary" type="button" data-cancel data-i18n="common.cancel">取消</button>
             <button class="asset-dialog-btn primary" type="button" data-submit data-i18n="smart.layerSplitSubmit">确认并拆分</button>
+        </div>
+    </dialog>
+    <dialog id="smartMattingDialog" class="asset-dialog layer-export matting-dialog" aria-labelledby="mattingTitle">
+        <div class="asset-dialog-title">
+            <svg class="ico" aria-hidden="true"><use href="#i-focus"/></svg>
+            <span id="mattingTitle" data-i18n="smart.mattingTitle">抠出物体</span>
+            <span data-group></span>
+        </div>
+        <label for="mattingObjects" data-i18n="smart.mattingObjects">物体名称</label>
+        <input class="asset-dialog-input" id="mattingObjects" type="text" data-objects required autofocus autocomplete="off"
+            aria-describedby="mattingHint mattingError" placeholder="例如：狐狸，松树" data-i18n-placeholder="smart.mattingExample">
+        <div id="mattingHint" data-i18n="smart.mattingHint">输入 1–6 个物体，用逗号分隔，每个名称最多 120 字。</div>
+        <label class="layer-export-head">
+            <span data-i18n="smart.mattingPlacement">物体位置</span>
+            <select class="asset-dialog-input" data-placement>
+                <option value="original" data-i18n="smart.mattingOriginal">原位</option>
+                <option value="center" data-i18n="smart.mattingCenter">居中</option>
+            </select>
+        </label>
+        <div id="mattingError" data-error role="status"></div>
+        <div id="mattingBilling" role="status" aria-atomic="true">
+            <div data-route></div>
+            <div data-cost></div>
+        </div>
+        <div class="asset-dialog-actions">
+            <button class="asset-dialog-btn secondary" type="button" data-cancel data-i18n="common.cancel">取消</button>
+            <button class="asset-dialog-btn primary" type="button" data-submit disabled aria-describedby="mattingBilling" data-i18n="smart.mattingSubmit">确认并付费抠图</button>
         </div>
     </dialog>
     <dialog id="smartLayerExportDialog" class="asset-dialog layer-export" aria-labelledby="layerExportTitle">

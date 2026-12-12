@@ -341,6 +341,9 @@ const EXECUTORS: Record<string, (toolCallId: string, params: any) => Promise<any
         }));
     },
 
+    "canvas.edit_matting": async (_toolCallId, params) =>
+        textResult(await callApi(`/api/projects/${PROJECT_ID}/canvas/edit_matting${gateQuery()}`, "POST", params), true),
+
     "generate.trigger": async (_toolCallId, params) =>
         textResult(await callApi(`/api/projects/${PROJECT_ID}/generate/trigger${gateQuery()}`, "POST", { node_id: params.node_id })),
 

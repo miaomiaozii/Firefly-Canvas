@@ -69,7 +69,7 @@ from app.project_downloads import ProjectMediaFileResponse
 from app.services.result_downloads import downloads, provider_identity, result_metadata, ResultLinkExpired, ResultRecoveryPending, EXPIRED
 from app.project_sessions import project_has_open_session
 from firefly_generation import SOON_RUNWARE_NB3_MODEL, is_soon_native_layer_split_route
-from app.services import layer_split_results
+from app.services import image_actions, layer_split_results
 from app.services.layer_split import build_layer_split_prompt
 from firefly_projects import (
     CleanupDrift, HistoryTaskInProgress, MissingMutationMedia, ProjectDocumentUnavailable,
@@ -140,11 +140,18 @@ def _normalize_generation_size_params(payload: Any, *, code: str, message: str) 
 def project_image_request(payload: ProjectImageGenerationRequest) -> ImageGenerationRequest:
     if payload.image_parameters:
         split = payload.image_parameters.layer_split
+        matting = payload.image_parameters.matting
+        single = matting and len(matting.objects) == 1
         if (payload.n != 1 or len(payload.reference_asset_ids) != 1 or any(payload.reference_roles)
                 or payload.routing_mode != 'manual' or not payload.model or payload.angle_preset not in ('none', '')
-                or payload.background not in ('', 'default') or payload.output_format or getattr(payload, 'loop_intent', None)):
-            raise HTTPException(status_code=400, detail='图层拆分只允许单张原图，不支持遮罩、附加参考图或其他生图选项')
-        if len(split.names) > split.count or any(len(name) > 120 or '\x00' in name for name in split.names):
+                or getattr(payload, 'loop_intent', None)):
+            raise HTTPException(status_code=400, detail='图片操作只允许单张原图，不支持遮罩、附加参考图或其他生图选项')
+        if single:
+            if (payload.background, payload.output_format, payload.resolution) != ('transparent', 'png', '1k'):
+                raise HTTPException(status_code=400, detail='单物体抠图需要 1K 透明 PNG')
+        elif payload.background not in ('', 'default') or payload.output_format or (matting and payload.resolution != '2k'):
+            raise HTTPException(status_code=400, detail='图层输出使用原生 2K，不支持指定背景或图片格式')
+        if split and (len(split.names) > split.count or any(len(name) > 120 or '\x00' in name for name in split.names)):
             raise HTTPException(status_code=400, detail='图层名不能多于请求层数，每个名称最多 120 个字符')
     if payload.media_type != 'image':
         raise HTTPException(status_code=400, detail={'code': 'unsupported_media_type', 'message': '图片生成任务的媒体类型必须是 image', 'incompatible_parameters': ['media_type']})
@@ -896,6 +903,8 @@ def _candidate_failure_http_status(exc):
 
 def project_image_executed_prompt(payload):
     if payload.image_parameters:
+        if payload.image_parameters.matting:
+            return image_actions.matting_prompt(payload.image_parameters.matting)
         split = payload.image_parameters.layer_split
         return build_layer_split_prompt(split.count, split.names)
     return apply_angle_preset(with_role_prefix(payload.prompt, payload.reference_roles), payload.angle_preset)
@@ -1128,14 +1137,16 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         h3_route = bool(selected and h3.matches(selected, route.model)) or any(slot.get('soon_h3') for slot in restored)
         queued_route = (h3_route or bool(selected and soon_runware.runware_nb3_matches(selected, route.model))
                         or any(slot.get('soon_runware') for slot in restored))
-    agent_poll = (batch_item or queued_route) and bool(metadata.get('op_id') and metadata.get('source_node_id'))
+    action = payload.image_parameters
+    matting = action and action.matting
+    layer_batch = bool(action and image_actions.grouped_image_action(action.model_dump()))
+    agent_poll = bool((batch_item or queued_route or matting) and metadata.get('op_id') and metadata.get('source_node_id'))
     provider_errors = {}
     received_output = False
     retry_missing_count = 0
     retry_download_slots = set()
     reference_reports = {}  # #493 §4.4：每个候选自己的压缩报告（按候选序号）；随生成记录落盘
     writing_outputs = False
-    layer_split = payload.image_parameters is not None
     browser_batch = not hooks and payload.n > 1
     browser_partial = None
     rejected_slots = {}
@@ -1278,8 +1289,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         executed_prompt = project_image_executed_prompt(payload)
         image_parameters = {'width': request_snapshot.width, 'height': request_snapshot.height, 'aspect_ratio': request_snapshot.aspect_ratio, 'resolution': request_snapshot.resolution, 'media_type': request_snapshot.media_type, 'output_format': payload.output_format,
                             **({'background': 'transparent'} if _requested_transparent(payload) else {})}
-        if layer_split:
-            image_parameters.update(payload.image_parameters.model_dump())
+        if action:
+            image_parameters.update(action.model_dump())
         if not references:
             update_project_image_task_progress(task_id, 'provider_generating')
         scope_token = PROJECT_MEDIA_ADAPTER_PROJECT.set(project_id)
@@ -1443,7 +1454,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                             # Crashing inside an adapter is not proof that its POST was never accepted.
                             await record_slot(candidate_index, {'dispatching': True})
                         image_data, raw = await run_routed_image_candidate(
-                            route.provider_id, route.model, executed_prompt, request_snapshot.size if layer_split else payload.size, payload.quality,
+                            route.provider_id, route.model, executed_prompt, request_snapshot.size if action else payload.size, payload.quality,
                             references, image_parameters, progress_callback=candidate_progress(candidate_index),
                             retry_budget=retry_budget,
                             **({'approved_provider': hooks.approved_provider}
@@ -1530,7 +1541,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     except _ImageOutcomeUnknown:
                         pass
                 try:
-                    candidates = extract_images(raw, preserve_url_slots=layer_split) if isinstance(raw, dict) else []
+                    candidates = extract_images(raw, preserve_url_slots=layer_batch) if isinstance(raw, dict) else []
                 except HTTPException:
                     candidates = []
                 if not candidates:
@@ -1568,7 +1579,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 if recovered_via:
                     checkpoint_history['recovered_via'] = recovered_via
                 store_reference_reports(checkpoint_history)
-                if layer_split:
+                if layer_batch:
                     candidates = layer_split_results.ordered_layers(candidates)
                 download_ids = {}
                 if any(str(candidate.get('value', '')).startswith(('https://', 'http://')) for candidate in candidates):
@@ -1590,17 +1601,18 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                         **({'soon_task_ids': task_ids} if task_ids else {}),
                         candidate_index=None if hooks and not classify and not h3_request else candidate_index,
                         **({'soon_reference_edit': True} if poll_slot.get('soon_reference_edit') else {}))
-                if layer_split:
+                if layer_batch:
                     # #721: recording 'settled' before the group commit would make restart skip every layer.
-                    try:
+                    async def archive_group():
                         if download_ids:
                             await set_candidate_phase(candidate_index, 'downloading')
-                            outputs = await result_queue.archive_layer_batch(project_id, progress_history_id,
+                            return await result_queue.archive_layer_batch(project_id, progress_history_id,
                                 list(download_ids.values()), refresh=_recover_project_image_result_link)
-                        else:
-                            await set_candidate_phase(candidate_index, 'saving')
-                            outputs = await _direct_split_outputs(project_id, payload.model_dump(), candidates,
-                                                                  task_id, task_ids, recovered_via)
+                        await set_candidate_phase(candidate_index, 'saving')
+                        return await _direct_split_outputs(project_id, payload.model_dump(), candidates,
+                                                           task_id, task_ids, recovered_via)
+                    try:
+                        outputs = await hooks.archive(archive_group) if hooks else await archive_group()
                     except Exception as exc:
                         raise _CandidateWriteFailure(exc) from exc
                     generated_items.extend(outputs)
@@ -1714,8 +1726,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 await set_candidate_phase(candidate_index, 'completed')
                 return len(candidates)
             retry_budget = _image_generation.Image429RetryBudget(timeout_seconds)
-            if retry_slots or layer_split:
-                # The user authorized one POST per missing slot or split, not a business retry budget.
+            if retry_slots or action:
+                # Consent covers one POST per missing slot or confirmed action, not a business retry budget.
                 retry_budget.remaining = 0
             candidate_deadline = asyncio.get_running_loop().time() + timeout_seconds
 
@@ -1827,7 +1839,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         # Final completion replays all outputs; the Store deduplicates by this history's identity.
         for complete_attempt in range(3):
             try:
-                canvas = await settle_with_readable_history(settle, 'complete_image_generation', project_id, payload.result_node_id, generated_items, history_record, task_id=task_id, require_pending=True)
+                owner = {'layer_agent_node_id': hooks.context.agent_node_id} if hooks and layer_batch else {}
+                canvas = await settle_with_readable_history(settle, 'complete_image_generation', project_id,
+                    payload.result_node_id, generated_items, history_record, task_id=task_id, require_pending=True, **owner)
                 break
             except Exception as exc:
                 last_complete_error = exc
@@ -1908,7 +1922,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 queued_result = None
         # A download queue only tracks outputs the provider returned, not rejected slots.
         provider_failure_with_downloads = batch_item and queued_result and exc in provider_errors
-        archived_downloads = (bool(browser_partial and queued_result)
+        # 已归档的付费动作遇到人工编辑只能保留历史；队列的自动完成会绕过冲突检查。
+        action_conflict = bool(action and hooks and getattr(hooks, 'conflict', False))
+        archived_downloads = (bool((browser_partial or action_conflict) and queued_result)
                               or provider_failure_with_downloads and all(item.get('output') for item in queued_result['items']))
         if queued_result and not archived_downloads and not (agent_poll and any(
                 slot.get('task_id') and _image_slot_unresolved(slot)
@@ -1966,6 +1982,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         browser_archived_failure = not hooks and bool(generated_items)
         # Terminal writeback includes fully archived slots even if their earlier publication failed.
         resolved_archives = {index: {'settled': True} for index in archived_slots} if browser_archived_failure else {}
+        if action_conflict:
+            resolved_archives = {index: {'settled': True} for index in accepted}
         unresolved = {index: slot for index, slot in receipt['slots'].items()
                       if index not in resolved_archives and _image_slot_unresolved(slot)
                       and (slot.get('task_id') or index in uncertain_dispatches or isinstance(exc, ImageGenerationTaskTimeout))}
@@ -1985,7 +2003,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                next((slot['task_id'] for slot in unresolved.values() if slot.get('task_id')),
                                     next((slot['task_id'] for slot in accepted.values()), '')))
         # Rejection diagnostics can echo an ID; that does not establish a provider receipt.
-        if browser_partial:
+        if browser_partial or action_conflict:
             upstream_task_id = ''
             unknown = bound_poll = False
         if (not upstream_task_id and not browser_batch and not classify and not bound_poll
@@ -2003,7 +2021,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         failed_outputs = _history_output_entries(archived, 'image')
         partial_generation = bool(browser_archived_failure or (batch_item and failed_outputs and resolved_status == 'failed'))
         # A published Browser sibling and its download queue keep the original history identity even if another slot is unknown.
-        history_id = progress_history_id if partial_generation or (agent_poll and bound_poll) or written_slots else f'generation-{uuid.uuid4().hex}'
+        history_id = progress_history_id if partial_generation or action_conflict or (agent_poll and bound_poll) or written_slots else f'generation-{uuid.uuid4().hex}'
         failure_record = {'id': history_id, 'task_id': task_id, 'idempotency_key': payload.idempotency_key or task_id, 'type': 'online-image', 'status': resolved_status, 'prompt': payload.prompt, 'executed_prompt': project_image_executed_prompt(payload), 'angle_preset': payload.angle_preset, 'created_at': started_at, 'createdAt': started_at, 'completed_at': failure_time, 'runMs': max(0, failure_time - started_at), 'routing_mode': payload.routing_mode, 'requested_provider_id': payload.provider_id, 'requested_model': payload.model, 'actual_provider_id': route.provider_id, 'actual_provider_name': route.provider_name, 'actual_model': route.model, 'model': route.model, 'route': route.to_dict(), 'route_reason': route.reason, 'params': request_snapshot.to_dict(), 'request_payload': payload.model_dump(), 'progress': failure_progress, 'outputs': failed_outputs, 'result_node_id': payload.result_node_id, 'error': str(detail), 'upstream_task_id': upstream_task_id}
         failure_record.update(metadata)
         failure_record.update(h3_usage)
@@ -2039,6 +2057,9 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                                                     for outcome in provider_errors.values())
             if unknown and agent_poll:
                 policy = {**policy, 'failure': {'code': 'IMAGE_SUBMISSION_UNKNOWN', 'message': unknown_detail},
+                          'replay_safe': False, 'automatic_retry': False}
+            if action_conflict:
+                policy = {'failure': {'code': 'CONFLICT', 'message': '图片已保存，节点已被编辑，未写回画布。'},
                           'replay_safe': False, 'automatic_retry': False}
             detail = policy['failure']['message']
             failure_record.update(policy, error=detail)
@@ -2794,6 +2815,8 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
         retained = []
         h3_usage = {}
         published = {item.get('output_id'): item for item in prior.get('outputs') or []}
+        parameters = task['request_payload'].get('image_parameters')
+        grouped = bool(parameters and image_actions.grouped_image_action(parameters))
         for index in map(str, range(total)):
             slot = slots.setdefault(index, {'dispatching': True})
             items = sidecar_items.get(index, {})
@@ -2813,8 +2836,18 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                             **({'refresh': _recover_project_image_result_link} if slot.get('soon_h3') else {}))
                 except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
                     pass
-            await asyncio.gather(*(retrieve_original(ordinal, item) for ordinal, item in items.items()
-                                   if ordinal not in recovered and item.get('url')))
+            if grouped and items:
+                # 物体共用一次调用；未拿齐前不能把未归档的分片标成成功。
+                try:
+                    async with asyncio.timeout(min(10, _app_main.AI_REQUEST_TIMEOUT)):
+                        batch = await result_queue.archive_layer_batch(project_id, history_id,
+                            [item['id'] for item in items.values()], agent_recovery=True, generation=download_generation)
+                        recovered = dict(enumerate(batch))
+                except (HTTPException, httpx.HTTPError, ProjectStoreError, OSError, ValueError, TimeoutError):
+                    recovered = {}
+            else:
+                await asyncio.gather(*(retrieve_original(ordinal, item) for ordinal, item in items.items()
+                                       if ordinal not in recovered and item.get('url')))
             expected = set(items)
             if not (expected and expected <= recovered.keys()) and slot.get('task_id') and (manual or time.time() < slot['deadline']):
                 try:
@@ -2834,7 +2867,17 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                                 await asyncio.to_thread(write, 'merge_image_generation_usage', project_id,
                                     task['result_node_id'], task_id, history_id, index, observed)
                                 h3_usage = soon_h3_usage.merge_history_usage(h3_usage, observed)
-                            for ordinal, candidate in enumerate(extract_images(raw) or [extract_image(raw)]):
+                            candidates = extract_images(raw, preserve_url_slots=grouped) or [extract_image(raw)]
+                            if grouped:
+                                candidates = layer_split_results.ordered_layers(candidates)
+                                if items and len(items) != len(candidates):
+                                    raise ProjectStoreError('取回的物体数量与原回执不符。')
+                                batch = await _direct_split_outputs(project_id, task['request_payload'], candidates,
+                                    task_id, soon_native_recovery.output_task_ids(slot, raw),
+                                    soon_native_recovery.RECOVERED_VIA, items)
+                                recovered = dict(enumerate(batch))
+                                expected = set(recovered)
+                            for ordinal, candidate in enumerate(() if grouped else candidates):
                                 expected.add(ordinal)
                                 if ordinal in recovered:
                                     continue
@@ -2847,6 +2890,7 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                                 candidate = _image_generation._with_soon_reference_nb3_format(
                                     candidate, slot['model'], task['request_payload'], slot.get('soon_reference_edit'))
                                 archived = await archive_project_generated_image(project_id, candidate, ordinal)
+                                _flag_missing_transparency(archived, task['request_payload'])
                                 soon_native_recovery.record_archived_task_ids(
                                     archived, soon_native_recovery.output_task_ids(slot, raw), task_id, index)
                                 if slot.get('soon_native'):
@@ -2924,8 +2968,9 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
                 if fresh:
                     if pending and not outstanding:
                         final.pop('image_poll')
+                    owner = {'layer_agent_node_id': write.agent_node_id} if grouped else {}
                     committed = write('complete_image_generation', project_id, task['result_node_id'], fresh,
-                                      final, task_id=task_id, require_pending=pending, append_recovered=not pending)
+                                      final, task_id=task_id, require_pending=pending, append_recovered=not pending, **owner)
                 else:
                     if not outstanding:
                         final.pop('image_poll')
@@ -2957,9 +3002,9 @@ async def recover_agent_image_slots(project_id, task_id, *, manual=False):
             _MANUAL_IMAGE_POLLS.discard(key)
 
 
-async def _direct_split_outputs(project_id, request, candidates, task_id, ids, recovered_via):
-    slots = [{'output_id': f'output-{_image_slot_output_key(task_id, 0, index)}', 'soon_task_ids': ids}
-             for index in range(len(candidates))]
+async def _direct_split_outputs(project_id, request, candidates, task_id, ids, recovered_via, items=None):
+    slots = [{'output_id': items[index]['output_id'] if items else f'output-{_image_slot_output_key(task_id, 0, index)}',
+              'soon_task_ids': ids} for index in range(len(candidates))]
     return await layer_split_results.archive_direct_layers(_app_main.project_store_call, project_id, request,
                                                             candidates, slots, task_id, recovered_via)
 
@@ -3030,7 +3075,7 @@ async def _recover_bound_image_once(project_id, task_id, task):
                     if observed:
                         await asyncio.to_thread(_app_main.project_store_call, 'merge_image_generation_usage',
                             project_id, snapshot['result_node_id'], task_id, receipt['history_id'], index, observed)
-                    split = (snapshot['request_payload'].get('image_parameters') or {}).get('layer_split')
+                    split = image_actions.grouped_image_action(snapshot['request_payload'].get('image_parameters'))
                     candidates = extract_images(raw, preserve_url_slots=bool(split)) or [extract_image(raw)]
                     if split:
                         recovered = await _direct_split_outputs(project_id, snapshot['request_payload'],
@@ -4051,17 +4096,22 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
         raise HTTPException(status_code=409, detail='Agent 生图请求不能通过浏览器重新提交')
     loop_intent = getattr(payload, 'loop_intent', None)
     try:
-        if payload.image_parameters and (hooks or prepared):
-            raise HTTPException(status_code=400, detail='图层拆分仅支持画布手动操作')
+        action = payload.image_parameters
+        matting = action and action.matting
+        if action and (prepared or (hooks and not (matting and hooks.context.tool == 'canvas.edit_matting'))):
+            raise HTTPException(status_code=400, detail='此图片操作不支持该提交方式')
         request_snapshot = prepared[0] if prepared else project_image_request(payload)
         planned = {image.asset_id for image in hooks.legacy_images} if hooks else set()
         for asset_id in payload.reference_asset_ids:
             if asset_id not in planned:
                 record = await asyncio.to_thread(_app_main.project_store_call, 'media_record', project_id, asset_id)
                 require_project_image_reference(record, asset_id)
-                if payload.image_parameters:
-                    request_snapshot = await asyncio.to_thread(layer_split_results.split_snapshot, request_snapshot, record)
+                if action:
+                    request_snapshot = await asyncio.to_thread(layer_split_results.split_snapshot, request_snapshot, record,
+                                                               runware=bool(matting and len(matting.objects) == 1))
         providers = [] if prepared else _app_main.load_api_providers()
+        if matting and hooks:
+            providers = [hooks.approved_provider]
         route = prepared[1] if prepared else route_canvas_image(
             request_snapshot, payload, providers, _app_main.route_image_generation,
         )
@@ -4073,12 +4123,22 @@ async def create_project_image_task_core(project_id: str, payload: ProjectImageG
     except (ProjectStoreError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _require_background_route(payload, route, hooks)
-    if payload.image_parameters:
-        if not is_soon_native_layer_split_route(get_api_provider(route.provider_id), route.model):
+    if action:
+        provider = hooks.approved_provider if hooks else get_api_provider(route.provider_id)
+        if matting:
+            try:
+                model = image_actions.matting_model(provider, len(matting.objects))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if model != route.model:
+                raise HTTPException(status_code=400, detail='抠图通道与物体数量不匹配，请重新确认。')
+        elif not is_soon_native_layer_split_route(provider, route.model):
             raise HTTPException(status_code=400, detail='图层拆分只支持 soon 原生 Nano Banana 3。')
-        node = next((item for item in opened['canvas']['nodes'] if item['id'] == payload.result_node_id), {})
-        if node.get('type') != 'smart-image' or node.get('images') or node.get('pendingTasks'):
-            raise HTTPException(status_code=409, detail='图层拆分需要独立的空结果节点。')
+        # Agent 的空结果节点在 register 的受保护事务中创建。
+        if not hooks:
+            node = next((item for item in opened['canvas']['nodes'] if item['id'] == payload.result_node_id), {})
+            if node.get('type') != 'smart-image' or node.get('images') or node.get('pendingTasks'):
+                raise HTTPException(status_code=409, detail='图片操作需要独立的空结果节点。')
     task_id = hooks.task_id if hooks else f'project_img_{uuid.uuid4().hex}'
     raced_existing = reserve_project_image_task(project_id, task_id, payload, route)
     if raced_existing is not None:

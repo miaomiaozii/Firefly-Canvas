@@ -8,11 +8,12 @@
    freshness（重跑 diff 必须为空）、名字集合三方一致、schema 不变量。
 2) 行为层：遍历清单工具，比对 MCP 与 REST 的返回值及完整画布终态。
    #456：写入走带 X-Agent-Project 的 hosted REST 与 hosted MCP；门控工具在两路均批准后比对。
-   canvas.edit_erase 消耗外部模型，只钉门与路由。
+   付费图像编辑消耗外部模型，只钉门与路由。
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import copy
+import inspect
 import json
 import re
 import subprocess
@@ -76,7 +77,7 @@ class SourceSameOriginTests(unittest.TestCase):
         descriptions = {tool['name']: tool['description'] for tool in agent_tools_manifest.TOOLS}
         for name in ('canvas.update_node', 'canvas.update_nodes', 'canvas.delete_node', 'canvas.disconnect', 'canvas.edit_crop',
                      'canvas.edit_rotate', 'canvas.edit_flip', 'canvas.edit_outpaint',
-                     'canvas.edit_erase', 'canvas.batch_edit', 'generate.trigger',
+                     'canvas.edit_erase', 'canvas.edit_matting', 'canvas.batch_edit', 'generate.trigger',
                      'generate.retry', 'generate.request_batch', 'media.delete', 'media.star', 'media.export'):
             with self.subTest(tool=name):
                 self.assertNotIn('阻塞最长 90s', descriptions[name])
@@ -801,14 +802,12 @@ class DualPathEquivalenceTests(unittest.TestCase):
                 records = self._rest(client, "GET", f"/api/projects/{pid}/ops")
                 self.assertTrue(json.loads(records["text"])["operations"][0]["undone"])
 
-        def edit_erase_pin_only():
-            # edit_erase 消耗外部模型（qwen-image-edit），不执行 core；
-            # 钉：清单存在 + MCP 侧走确认门 + REST 孪生路由存在。
-            src = (ROOT / "app" / "routers" / "api_mcp.py").read_text(encoding="utf-8")
-            gate_call = re.search(r'_impl_edit_erase.*?_confirm_gate', src, re.S)
-            self.assertTrue(gate_call, "MCP edit_erase 必须走确认门")
+        def paid_edit_pin_only(action):
+            # 不执行会触发外部模型的 core。
+            self.assertIn(f"canvas.{action}", api_mcp.CONFIRMATION_GATED_TOOLS)
+            self.assertIn("_confirm_gate", inspect.getsource(api_mcp.TOOL_IMPLS[f"canvas.{action}"]))
             client, _, _, _ = self._fixture()
-            resp = client.request("GET", "/api/projects/x/canvas/edit_erase")
+            resp = client.request("GET", f"/api/projects/x/canvas/{action}")
             self.assertNotEqual(resp.status_code, 404, "REST 孪生路由必须存在")
 
         def presentation_run():
@@ -889,7 +888,8 @@ class DualPathEquivalenceTests(unittest.TestCase):
             "canvas.edit_rotate": gated("canvas.edit_rotate", {"node_id": "image-1", "angle": 90}, "POST", "/canvas/edit_rotate", expected_error="ASSET_NOT_FOUND"),
             "canvas.edit_flip": gated("canvas.edit_flip", {"node_id": "image-1", "direction": "horizontal"}, "POST", "/canvas/edit_flip", expected_error="ASSET_NOT_FOUND"),
             "canvas.edit_outpaint": gated("canvas.edit_outpaint", {"node_id": "image-1", "outpaint_size": {"width": 40, "height": 40}}, "POST", "/canvas/edit_outpaint", expected_error="ASSET_NOT_FOUND"),
-            "canvas.edit_erase": edit_erase_pin_only,
+            "canvas.edit_erase": lambda: paid_edit_pin_only("edit_erase"),
+            "canvas.edit_matting": lambda: paid_edit_pin_only("edit_matting"),
             "generate.trigger": gated("generate.trigger", {"node_id": "prompt-1"}, "POST", "/generate/trigger"),
             "generate.retry": pair("generate.retry", {"task_id": "nope"}, "POST", "/generate/retry",
                                    {"task_id": "nope"}, expected_error="TASK_NOT_FOUND"),
