@@ -247,6 +247,8 @@ export function createCanvasContext({ locationSearch = '' } = {}) {
     ctx.URL = URL;
     ctx.URLSearchParams = URLSearchParams;
     ctx.AbortSignal = AbortSignal;
+    // #761：空页面也要订阅后挂载的浮窗。需要触发通知的用例自行注入可控观察器。
+    ctx.MutationObserver = class { observe() {} disconnect() {} };
     ctx.console = console;
     ctx.queueMicrotask = (fn) => { Promise.resolve().then(fn); };
     ctx.setTimeout = (fn, ms, ...args) => {
