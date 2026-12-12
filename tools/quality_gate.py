@@ -178,6 +178,8 @@ PROVIDER_EXECUTABLE_ENV_NAMES = (
 PASSTHROUGH_ENV_NAMES = {
     "CI",
     "COMSPEC",
+    # #745：关守卫缓存只会变慢、不改结论；怀疑缓存误判为绿时，要能在门禁和 L0 里直接对照。
+    "FIREFLY_GUARD_CACHE",
     "LANG",
     "LC_ALL",
     "NO_COLOR",

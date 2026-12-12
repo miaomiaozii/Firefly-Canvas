@@ -77,7 +77,7 @@ python -B tools/tia/l2_full.py <main 工作树> --output-dir <同一目录> --re
 
 - 新加的测试 helper、夹具文件、浏览器旅程，在下一次 L2 之前图里没有记录。改到的测试文件会被直接选中，但「被新文件读的旧文件」要等 L2 后才有边。
 - 先列目录再逐个读的守卫（`git ls-files`、`rglob`、`glob`、`os.walk`，如 #471 重名守卫）对新增文件是盲的，靠 `tools/tia/risk_rules.json` 的 `repo_scan` 名单按路径触发（来源：#730 eb525322）。新写这类守卫要加一条：nodeid、触发 glob、实测秒数、why、source；超过 15 秒的只在 L1 跑。
-- 重名守卫、术语守卫的缓存在 `<git-common-dir>/tia/dup-guard-ast-745.json` 和 `terminology-guard-745.json`，不进工作树。损坏、版本不符（Python 版本、守卫文件或 `tests/scan_guard_cache.py` 变了）时整体作废重扫。怀疑缓存时用 `FIREFLY_GUARD_CACHE=off` 跑一遍对照，或直接删这两个文件。
+- 重名守卫、术语守卫的缓存在 `<git-common-dir>/tia/dup-guard-ast-745.json` 和 `terminology-guard-745.json`，不进工作树。损坏、版本不符（Python 版本、守卫文件或 `tests/scan_guard_cache.py` 变了）时整体作废重扫。怀疑缓存时用 `FIREFLY_GUARD_CACHE=off` 跑一遍对照（直接跑 pytest、`quality_gate.py` 和 L0 都生效，门禁会把它透传给子进程），或直接删这两个文件。多个工作树共用同一个缓存文件，守卫版本不同的工作树轮流跑会互相作废，只影响速度。
 - 探针看不到原生脚本（`.ps1`、`.bat` 等）读了什么，改它们一律回退全量。
 - L0 的逐文件检查只拦这次带进来的问题。这次把 LF 改成 CRLF 会判红（6ba24d15 对 `tests/tabbit_e2e_evidence.py` 就是这样，fast 档不查换行，没拦住）。base 上已经是 CRLF 的文件再改，不判红。`static/` 以外的 js 过不了 `node --check` 时，会再按异步函数体编译一次，Tabbit 任务脚本（`tests/tabbit_quiet_exit.js`）靠这一步通过；`static/` 下的不放宽。
 - chat-dock 扩展的 `node --test` 脚本不在 pytest 里，图里没有它们。改 `extensions/chat-dock/`、`static/js/chat-dock-client.js`、`static/img/firefly-logo.*` 时由 `risk_rules.json` 的 `chat-dock` 规则强制跑：vm 脚本在 L0，Playwright 脚本在 L1。新增脚本要加进这个套件（`tests/test_tia_selection_694.py` 会核对套件和仓库里的 `*.test.cjs` 一致）。

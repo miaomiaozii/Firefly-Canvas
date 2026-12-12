@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import tests.scan_guard_cache as scan_guard_cache  # noqa: E402
 from tests.scan_guard_cache import (  # noqa: E402
     GUARD_CACHE_SWITCH, guard_cache_path, guard_cache_version, load_guard_cache, save_guard_cache,
 )
@@ -681,6 +682,36 @@ def test_duplicate_guard_damaged_cache_is_rebuilt_not_trusted(tmp_path, monkeypa
     errors = _dup_guard_violations(actual, {"schema_version": 1, "groups": {}}, ceiling)
     assert any(error.startswith("new duplicate group: debt") for error in errors)
     assert _dup_guard_load_cache(path, version) != {}
+
+
+def test_duplicate_guard_cache_version_follows_python_cache_module_and_guard_file(tmp_path, monkeypatch):
+    # 版本键漏掉任一部分，改规则、换解释器或改缓存模块后就会信过时的缓存，误判为绿（#745 审查 P2-1）。
+    guard = tmp_path / "guard.py"
+    guard.write_bytes(b"RULES = 1\n")
+    base = guard_cache_version(guard)
+    guard.write_bytes(b"RULES = 2\n")
+    assert guard_cache_version(guard) != base
+    guard.write_bytes(b"RULES = 1\n")
+    assert guard_cache_version(guard) == base
+    module = tmp_path / "scan_guard_cache.py"
+    module.write_bytes(Path(scan_guard_cache.__file__).read_bytes() + b"\n# changed\n")
+    monkeypatch.setattr(scan_guard_cache, "__file__", str(module))
+    assert guard_cache_version(guard) != base
+    monkeypatch.undo()
+    monkeypatch.setattr(sys, "version", sys.version + " (other build)")
+    assert guard_cache_version(guard) != base
+
+
+def test_duplicate_guard_rule_change_voids_the_whole_cache(tmp_path, monkeypatch):
+    path = _dup_guard_cache_repository(tmp_path, monkeypatch, _DUP_GUARD_CACHE_SOURCES)
+    _dup_guard_repository_inventories(tmp_path)
+    assert path.is_file()
+    edited = tmp_path / "guard.py"
+    edited.write_bytes(Path(__file__).read_bytes() + b"\n# rule changed\n")
+    monkeypatch.setitem(globals(), "__file__", str(edited))
+    parsed = _dup_guard_counting_parser(monkeypatch)
+    _dup_guard_repository_inventories(tmp_path)
+    assert sorted(parsed) == ["a.py", "b.py", "c.py"]
 
 
 def test_duplicate_guard_cache_write_failure_keeps_conclusion(tmp_path, monkeypatch):

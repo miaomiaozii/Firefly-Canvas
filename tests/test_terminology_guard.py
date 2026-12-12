@@ -747,12 +747,14 @@ class TerminologyCacheTests(unittest.TestCase):
         # 把有命中的条目改成「干净」：信了它守卫就会误报为绿。
         clean = json.dumps({key: [] for key in json.loads(body)}).encode("utf-8")
         signed = dict(meta, sha256=hashlib.sha256(clean).hexdigest())
+        bad_shape = json.dumps({key: [["1", "x", "x"]] for key in json.loads(body)}).encode("utf-8")
         damaged = {
             "checksum": header + b"\n" + clean,
             "other_version": json.dumps(dict(signed, version="0" * 64)).encode("utf-8") + b"\n" + clean,
             "other_schema": json.dumps(dict(signed, schema=0)).encode("utf-8") + b"\n" + clean,
-            "bad_shape": json.dumps(dict(meta, sha256=hashlib.sha256(b'{"k":[[1]]}').hexdigest())).encode("utf-8")
-                         + b'\n{"k":[[1]]}',
+            # 键必须是真实键：碍不到任何文件的键本来就不会被用到，测不出形状校验。
+            "bad_shape": json.dumps(dict(meta, sha256=hashlib.sha256(bad_shape).hexdigest())).encode("utf-8")
+                         + b"\n" + bad_shape,
             "truncated": header + b"\n" + body[: len(body) // 2],
             "not_json": b"\xff\xfe",
         }
@@ -767,6 +769,25 @@ class TerminologyCacheTests(unittest.TestCase):
         self.scanned.clear()
         self.assertEqual(scan_repository(self.root), [])
         self.assertEqual(self.scanned, [], "only a cache signed for this guard version is trusted")
+
+    def test_rule_change_in_guard_file_voids_the_whole_cache(self):
+        # 版本不含守卫文件时，改了规则仍会信过时的缓存，误判为绿（#745 审查 P2-1）。
+        scan_repository(self.root)
+        edited = self.root.parent / "guard.py"
+        edited.write_bytes(Path(__file__).read_bytes() + b"\n# rule changed\n")
+        with unittest.mock.patch.object(sys.modules[__name__], "__file__", str(edited)):
+            self.scanned.clear()
+            scan_repository(self.root)
+        self.assertEqual(len(self.scanned), 4)
+
+    def test_cache_keeps_only_files_still_in_the_repository(self):
+        scan_repository(self.root)
+        before = json.loads(self.cache_path.read_bytes().split(b"\n", 1)[1])
+        (self.root / "tools/clean.py").unlink()
+        scan_repository(self.root)
+        after = json.loads(self.cache_path.read_bytes().split(b"\n", 1)[1])
+        self.assertLessEqual(set(after), set(before))
+        self.assertEqual(len(set(before) - set(after)), 1)
 
 
 if __name__ == "__main__":

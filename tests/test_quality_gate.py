@@ -141,6 +141,19 @@ class GateTempPaths(unittest.TestCase):
         self.evidence_dir = Path(self.temp_dir.name) / "evidence"
 
 
+class GuardCacheSwitchPassthroughTests(GateTempPaths):
+    def test_guard_cache_switch_reaches_gate_children(self):
+        # #745：文档让怀疑缓存时用 FIREFLY_GUARD_CACHE=off 对照，门禁和 L0 的隔离环境不能把它丢掉。
+        from tests.scan_guard_cache import GUARD_CACHE_SWITCH
+
+        self.fixture_root.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {GUARD_CACHE_SWITCH: "off"}):
+            environment = quality_gate.isolated_environment(
+                Path(self.temp_dir.name) / "run", self.fixture_root, "http://127.0.0.1:9",
+            )
+        self.assertEqual(environment.get(GUARD_CACHE_SWITCH), "off")
+
+
 class GateFixture(GateTempPaths):
     def setUp(self):
         super().setUp()
