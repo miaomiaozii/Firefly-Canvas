@@ -345,7 +345,7 @@ def _runware_png_data_url(raw):
 
 async def runware_mask_local_edit(request):
     from . import generation, soon_runware
-    from .local_edit_provider import download_local_edit_result, local_edit_attempt, local_edit_error
+    from .local_edit_provider import local_edit_attempt
 
     with Image.open(io.BytesIO(request['image'])) as base:
         sent_size = base.size
@@ -362,6 +362,12 @@ async def runware_mask_local_edit(request):
                 {'aspect_ratio': ratio, 'resolution': tier}, None)
     finally:
         generation.IMAGE_POLL_RECEIPT.reset(token)
+    return await download_mask_result(image)
+
+
+async def download_mask_result(image):
+    from .local_edit_provider import download_local_edit_result, local_edit_error
+
     value = image.get('value') if isinstance(image, dict) else image
     if isinstance(value, str) and value.lower().startswith('https://'):
         return await download_local_edit_result(value)

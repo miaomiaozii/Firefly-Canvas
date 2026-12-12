@@ -398,7 +398,9 @@ async def startup_event():
     try:
         if not await _r_api_project_library.drain_project_local_edits():
             raise ProjectStoreError('仍有局部编辑未结算')
-        await asyncio.to_thread(project_store_call, 'recover_interrupted_local_edits')
+        resume_masks = []
+        await asyncio.to_thread(project_store_call, 'recover_interrupted_local_edits', resume_masks=resume_masks)
+        _r_api_project_library.resume_project_mask_edits(FIREFLY_PROJECT_STORE, resume_masks)
     except (OSError, ProjectStoreError):
         logger.warning('局部编辑任务对账失败，暂不接受新的在线局部编辑')
     else:

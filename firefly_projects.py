@@ -3623,11 +3623,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                 raise
             return {"admitted": True, "receipt": copy.deepcopy(receipt)}
 
-    def note_local_edit_upstream(self, project_id: str, key: str, upstream_task_id: str | None) -> None:
-        """#704：服务商任务号在付费 POST 之前落盘，重启后的「结果不明」记录才能拿去核对；None 表示撤回。
-
-        只记录，不改变 #545 的重启语义：运行中的回执重启后仍记为结果不明，不自动查询。
-        """
+    def note_local_edit_upstream(
+        self, project_id: str, key: str, upstream_task_id: str | None, *, recovery: dict | None = None,
+    ) -> None:
+        """付费 POST 前原子保存任务号和私有回拼依据；明确拒绝时一起撤回。"""
         with self._lock:
             path, receipts = self._local_edit_receipts(project_id)
             record = receipts.get(key)
@@ -3636,10 +3635,13 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                     return
                 raise InvalidMutation("局部编辑任务未在运行，未提交模型")
             history = record["receipt"]["history"]
+            record.pop("mask_recovery", None)
             if upstream_task_id is None:
                 history.pop("upstream_task_id", None)
             else:
                 history["upstream_task_id"] = str(upstream_task_id)
+                if recovery:
+                    record["mask_recovery"] = recovery
             _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
 
     def _local_edit_canvas_digest(self, canvas: Dict[str, Any]) -> str:
@@ -3743,7 +3745,16 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
             _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
             return self._apply_local_edit_intent(project_id, path, receipts, key)
 
-    def recover_interrupted_local_edits(self) -> int:
+    def settle_unknown_local_edit(self, project_id: str, key: str, history: dict) -> None:
+        completed = _now_ms()
+        detail = {"code": "local_edit_submission_unknown", "submission_unknown": True,
+                  "message": "服务重启后局部编辑结果不明，可能已扣费；请先核对服务商任务与用量"}
+        self.finish_local_edit(project_id, key, history={
+            "completed_at": completed, "runMs": max(0, completed - history["created_at"]),
+            "error": detail["message"], "code": detail["code"], "submission_unknown": True,
+        }, failure={"http_status": 409, "detail": detail})
+
+    def recover_interrupted_local_edits(self, *, resume_masks: list | None = None) -> int:
         recovered = 0
         with self._lock:
             for directory in self.root.iterdir() if self.root.exists() else ():
@@ -3767,16 +3778,14 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             del receipts[key]
                             _write_json_atomic(path, {"receipts": receipts}, keep_backup=False)
                         elif record["state"] == "running":
-                            completed = _now_ms()
-                            code = "local_edit_submission_unknown"
-                            message = "服务重启后局部编辑结果不明，可能已扣费；请先核对服务商任务与用量"
-                            self.finish_local_edit(project_id, key, history={
-                                "completed_at": completed,
-                                "runMs": max(0, completed - record["receipt"]["history"]["created_at"]),
-                                "error": message, "code": code, "submission_unknown": True,
-                            }, failure={"http_status": 409, "detail": {
-                                "code": code, "message": message, "submission_unknown": True,
-                            }})
+                            history = record["receipt"]["history"]
+                            recovery = record.get("mask_recovery")
+                            if (resume_masks is not None and history.get("mode") == "mask"
+                                    and history.get("upstream_task_id") and isinstance(recovery, dict)):
+                                # 仍持有 running 回执；网络等待必须在 Store 锁外，不阻塞服务就绪。
+                                resume_masks.append((project_id, key, history, recovery))
+                                continue
+                            self.settle_unknown_local_edit(project_id, key, history)
                             # finish reads from disk; retain its new state if this scan also discards an admission.
                             path, receipts = self._local_edit_receipts(project_id)
                             recovered += 1

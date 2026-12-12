@@ -7024,6 +7024,161 @@ def _local_edit_public_response(store, project_id, receipt, *, replayed):
             'assets': receipt.get('assets'), 'canvas': opened, 'task': {'id': history['id'], 'status': history['status']}}
 
 
+def _archive_local_edit_result(store, project_id, history, raw, source_image, region, soft_mask,
+                               model_input_asset, selection_asset):
+    selection = history['selection']
+    mode = history['mode']
+    feather = history['feather_radius']
+    model_image = as_rgba(raw)
+    if mode == 'modify':
+        result_image = composite_rect(source_image, model_image, region, feather)
+    elif mode == 'mask':
+        result_image = (composite_model_mask(source_image, model_image, region, feather, soft_mask=soft_mask)
+                        if selection['preserve_outside'] else resize_rgba(model_image, source_image.size))
+    else:
+        result_image = composite_preserve(source_image, model_image, region, feather)
+
+    try:
+        model_asset = store.import_media(project_id, encode_png(model_image), 'model-result.png', 'image/png',
+                                         {'type': 'local_edit_model_result', 'mode': mode})
+        history['model_result_asset_id'] = model_asset['asset_id']
+        output_asset = store.import_media(project_id, encode_png(result_image), 'local-edit-output.png', 'image/png',
+                                          {'type': 'local_edit_composite', 'mode': mode})
+    except (OSError, ValueError, TypeError) as exc:
+        raise ProjectStoreError('局部编辑结果存档失败') from exc
+    history['output_asset_id'] = output_asset['asset_id']
+    inputs = {'original': {'asset_id': history['original_asset_id']},
+              'references': [{'asset_id': item} for item in history['reference_asset_ids']],
+              'prompt': history['prompt']}
+    node_fields = {
+        'inputs': inputs, 'input_roles': inputs, 'outputKind': 'image',
+        'images': [{'asset_id': output_asset['asset_id'], 'kind': 'image', 'name': 'local-edit-output.png'}],
+        **{name: history[name] for name in (
+            'mode', 'feather_radius', 'generation_size', 'generation_resolution', 'original_asset_id',
+            'reference_asset_ids', 'model_input_asset_id', 'model_result_asset_id', 'selection_asset_id',
+            'mask_asset_id', 'output_asset_id')},
+    }
+    # 蒙版节点保留浏览器笔画供再次修改；实际发出的蒙版存为 mask_asset_id。
+    if mode != 'mask':
+        node_fields['selection'] = selection
+    assets = {'original': history['original_asset_id'], 'model_input': model_input_asset, 'model_result': model_asset,
+              'selection': selection_asset, 'output': output_asset}
+    return node_fields, assets
+
+
+async def _settle_project_local_edit(store, project_id, key, history, source_id, node_fields, assets, failure=None):
+    def compatible(latest, node):
+        nodes, role_edges, current_source = _local_edit_source_binding(latest, history['result_node_id'])
+        if source_id != current_source:
+            return False
+        _resolve_local_edit_original(store, project_id, node, nodes.get(current_source) or {}, history['original_asset_id'])
+        _local_edit_mask_binding(store, project_id, nodes, role_edges['mask'], history['mode'], history['selection'])
+        return True
+
+    completed_at = _app_main.now_ms()
+    history.update(status='failed' if failure else 'succeeded', completed_at=completed_at,
+                   runMs=max(0, completed_at - history['created_at']))
+    if failure:
+        detail = failure['detail']
+        history.update(error=detail['message'], code=detail['code'], submission_unknown=detail['submission_unknown'])
+    try:
+        receipt = await settle_with_readable_history(
+            run_blocking_to_completion, store.finish_local_edit, project_id, key, history=history, node_fields=node_fields,
+            assets=assets, failure=failure, compatible=compatible,
+        )
+    except (ProjectStoreError, OSError):
+        logger.warning('Cannot settle local edit %s in ProjectStore', history['id'])
+        raise HTTPException(status_code=503, detail={
+            'code': 'local_edit_settlement_unavailable', 'message': '局部编辑结果暂未写入历史，请勿重新提交；服务商可能已扣费',
+        }) from None
+    await manager.broadcast_canvas_updated(project_id, completed_at)
+    return receipt
+
+
+def _mask_recovery_weight(store, project_id, region, soft_mask, sent_mask_id, resized):
+    if soft_mask is None and not resized:
+        return sent_mask_id
+    # 缩小后的二值发送蒙版不能还原原图边界或 #717 合并笔刷后的灰度权重。
+    stream = BytesIO()
+    (soft_mask if soft_mask is not None else region).save(stream, 'PNG')
+    asset = store.import_media(project_id, stream.getvalue(), 'local-edit-weight.png', 'image/png',
+                               {'type': 'local_edit_mask', 'mode': 'mask'})
+    return asset['asset_id']
+
+
+def _restore_mask_result(store, project_id, history, recovery, raw):
+    original = store.media_record(project_id, history['original_asset_id'])
+    source_image = as_rgba(Path(original['path']).read_bytes())
+    weight = store.media_record(project_id, recovery['weight_asset_id'])
+    with Image.open(weight['path']) as image:
+        if image.size != source_image.size:
+            raise ValueError('回拼蒙版尺寸与原图不符')
+        region = image.convert('L')
+    model_input = store.media_record(project_id, recovery['model_input_asset_id'])
+    selection = store.media_record(project_id, recovery['mask_asset_id'])
+    model_input.pop('path', None)
+    selection.pop('path', None)
+    history.update(model_input_asset_id=model_input['asset_id'], mask_asset_id=selection['asset_id'],
+                   selection_asset_id='')
+    return _archive_local_edit_result(store, project_id, history, raw, source_image, region,
+                                      region if recovery['soft'] else None, model_input, selection)
+
+
+async def _resume_project_mask_edit(store, project_id, key, history, recovery):
+    from app.services import soon_runware
+    from app.services.local_edit_mask import download_mask_result
+
+    try:
+        task_uuid = history['upstream_task_id']
+        if (history['model'] != SOON_RUNWARE_NB3_MODEL or str(uuid.UUID(task_uuid)) != task_uuid
+                or not recovery['source_id']):
+            raise ValueError('回执不完整')
+        # 只从本地原账号取凭据，不能从回执指定地址，也不能换账号或重新提交。
+        profile = {'model': history['model'], 'task_id': task_uuid, 'soon_runware': True,
+                   'identity': recovery['identity']}
+        provider, headers, _ = await _bound_image_poll_profile(
+            project_id, history['provider_id'], history['id'], 0, profile)
+        image, _ = await soon_runware.runware_nb3_reopen(provider, task_uuid, headers)
+        raw = await download_mask_result(image)
+        node_fields, assets = await run_blocking_to_completion(
+            _restore_mask_result, store, project_id, history, recovery, raw)
+    except Exception as exc:
+        logger.warning('Cannot recover local edit %s (%s)', history['id'], type(exc).__name__)
+        await settle_with_readable_history(
+            run_blocking_to_completion, store.settle_unknown_local_edit, project_id, key, history)
+        await manager.broadcast_canvas_updated(project_id, _app_main.now_ms())
+        return
+    # 已有结果后的落账失败不能改判未知；#545 的 settling 意图会在重启时修复。
+    await _settle_project_local_edit(store, project_id, key, history, recovery['source_id'], node_fields, assets)
+
+
+def _track_local_edit(project_id, coroutine):
+    worker = asyncio.create_task(coroutine)
+    _LOCAL_EDIT_WORKERS[worker] = project_id
+
+    def finished(task):
+        with CANVAS_TASK_LOCK:
+            _LOCAL_EDIT_WORKERS.pop(task, None)
+        if not task.cancelled() and (error := task.exception()):
+            logger.warning('Local edit worker failed in %s (%s)', project_id, type(error).__name__)
+
+    worker.add_done_callback(finished)
+    return worker
+
+
+def resume_project_mask_edits(store, resume_masks):
+    # 同时解码多幅原图、权重和结果会耗尽内存；排队期间也须持有项目生命周期。
+    limit = asyncio.Semaphore(2)
+
+    async def resume_one(project_id, key, history, recovery):
+        async with limit:
+            await _resume_project_mask_edit(store, project_id, key, history, recovery)
+
+    with PROJECT_LIBRARY_SWITCH_LOCK, CANVAS_TASK_LOCK:
+        for project_id, key, history, recovery in resume_masks:
+            _track_local_edit(project_id, resume_one(project_id, key, history, recovery))
+
+
 async def _run_project_local_edit(store: ProjectStore, project_id: str, payload: ProjectLocalEditRequest):
     from app.services.local_edit_provider import local_edit_error, local_edit_failure
 
@@ -7107,9 +7262,15 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
         }
         adapter = _app_main.local_edit_adapter
         if mode == 'mask':
-            async def record_upstream(task_uuid, *_args, **_kwargs):
+            async def record_upstream(task_uuid, provider, model, *, headers, **_kwargs):
+                weight = await asyncio.to_thread(
+                    _mask_recovery_weight, store, project_id, region, soft_mask,
+                    history['mask_asset_id'], history['model_input_asset_id'] != history['original_asset_id'])
+                recovery = {'source_id': source_id, 'identity': provider_identity(provider, headers, model=model),
+                            'model_input_asset_id': history['model_input_asset_id'], 'mask_asset_id': history['mask_asset_id'],
+                            'weight_asset_id': weight, 'soft': soft_mask is not None}
                 # 落盘失败直接抛出，Runware 适配器不会发 POST。
-                await asyncio.to_thread(store.note_local_edit_upstream, project_id, key, task_uuid)
+                await asyncio.to_thread(store.note_local_edit_upstream, project_id, key, task_uuid, recovery=recovery)
                 upstream['task_id'] = task_uuid
 
                 async def retract():
@@ -7132,79 +7293,20 @@ async def _run_project_local_edit(store: ProjectStore, project_id: str, payload:
                        'submission_unknown': error.submission_unknown}}
         else:
             try:
-                model_image = as_rgba(raw)
-                if mode == 'modify':
-                    result_image = composite_rect(source_image, model_image, region, payload.feather_radius)
-                elif mode == 'mask':
-                    result_image = (composite_model_mask(source_image, model_image, region, payload.feather_radius, soft_mask=soft_mask)
-                                    if selection['preserve_outside'] else resize_rgba(model_image, source_image.size))
-                else:
-                    result_image = composite_preserve(source_image, model_image, region, payload.feather_radius)
+                node_fields, assets = await run_blocking_to_completion(
+                    _archive_local_edit_result, store, project_id, history, raw, source_image, region,
+                    soft_mask, model_input_asset, selection_asset)
+            except ProjectStoreError:
+                failure = {'http_status': 503, 'detail': {'code': 'local_edit_archive_failed',
+                           'message': '模型已返回局部编辑结果，但保存项目媒体失败', 'submission_unknown': False}}
             except (OSError, ValueError, TypeError, Image.DecompressionBombError):
                 error = local_edit_error('DAMAGED_IMAGE')
                 failure = {'http_status': error.status, 'detail': {'code': error.code, 'message': error.message,
                            'submission_unknown': error.submission_unknown}}
-            else:
-                try:
-                    model_asset = await asyncio.to_thread(store.import_media, project_id, encode_png(model_image),
-                        'model-result.png', 'image/png', {'type': 'local_edit_model_result', 'mode': mode})
-                    history['model_result_asset_id'] = model_asset['asset_id']
-                    output_asset = await asyncio.to_thread(store.import_media, project_id, encode_png(result_image),
-                        'local-edit-output.png', 'image/png', {'type': 'local_edit_composite', 'mode': mode})
-                    history['output_asset_id'] = output_asset['asset_id']
-                except (ProjectStoreError, OSError, ValueError, TypeError):
-                    failure = {'http_status': 503, 'detail': {'code': 'local_edit_archive_failed',
-                               'message': '模型已返回局部编辑结果，但保存项目媒体失败', 'submission_unknown': False}}
-                else:
-                    inputs = {'original': {'asset_id': payload.original_asset_id},
-                              'references': [{'asset_id': item} for item in payload.reference_asset_ids],
-                              'prompt': payload.prompt}
-                    node_fields = {
-                        'mode': mode, 'inputs': inputs, 'input_roles': inputs, 'selection': selection,
-                        'feather_radius': payload.feather_radius, 'generation_size': payload.size,
-                        'generation_resolution': payload.resolution, 'outputKind': 'image',
-                        'images': [{'asset_id': output_asset['asset_id'], 'kind': 'image', 'name': 'local-edit-output.png'}],
-                        **{name: history[name] for name in (
-                            'original_asset_id', 'reference_asset_ids', 'model_input_asset_id', 'model_result_asset_id',
-                            'selection_asset_id', 'mask_asset_id', 'output_asset_id')},
-                    }
-                    if mode == 'mask':
-                        # 节点上的是浏览器笔画，留着才能改了再提交；实际发出的蒙版已存为 mask_asset_id。
-                        del node_fields['selection']
-                    assets = {'original': payload.original_asset_id, 'model_input': model_input_asset, 'model_result': model_asset,
-                              'selection': selection_asset, 'output': output_asset}
 
     if upstream.get('task_id'):
         history['upstream_task_id'] = upstream['task_id']
-
-    def compatible(latest, node):
-        try:
-            nodes, role_edges, current_source = _local_edit_source_binding(latest, payload.result_node_id)
-            if source_id != current_source:
-                return False
-            _resolve_local_edit_original(store, project_id, node, nodes.get(current_source) or {}, payload.original_asset_id)
-            _local_edit_mask_binding(store, project_id, nodes, role_edges['mask'], mode, payload.selection)
-        except (ProjectStoreError, OSError, ValueError, TypeError):
-            return False
-        return True
-
-    completed_at = _app_main.now_ms()
-    history.update(status='failed' if failure else 'succeeded', completed_at=completed_at,
-                   runMs=max(0, completed_at - started_at))
-    if failure:
-        detail = failure['detail']
-        history.update(error=detail['message'], code=detail['code'], submission_unknown=detail['submission_unknown'])
-    try:
-        receipt = await settle_with_readable_history(
-            run_blocking_to_completion, store.finish_local_edit, project_id, key, history=history, node_fields=node_fields,
-            assets=assets, failure=failure, compatible=compatible,
-        )
-    except (ProjectStoreError, OSError):
-        logger.warning('Cannot settle local edit %s in ProjectStore', task_id)
-        raise HTTPException(status_code=503, detail={
-            'code': 'local_edit_settlement_unavailable', 'message': '局部编辑结果暂未写入历史，请勿重新提交；服务商可能已扣费',
-        }) from None
-    await manager.broadcast_canvas_updated(project_id, completed_at)
+    receipt = await _settle_project_local_edit(store, project_id, key, history, source_id, node_fields, assets, failure)
     return await asyncio.to_thread(_local_edit_public_response, store, project_id, receipt, replayed=False)
 
 
@@ -7217,16 +7319,8 @@ async def create_project_local_edit(project_id: str, payload: ProjectLocalEditRe
         store = _app_main.FIREFLY_PROJECT_STORE
         if store is None:
             raise HTTPException(status_code=503, detail='项目库不可用')
-        worker = asyncio.create_task(_run_project_local_edit(store, project_id, payload))
-        _LOCAL_EDIT_WORKERS[worker] = project_id
+        worker = _track_local_edit(project_id, _run_project_local_edit(store, project_id, payload))
 
-    def finished(task):
-        with CANVAS_TASK_LOCK:
-            _LOCAL_EDIT_WORKERS.pop(task, None)
-        if not task.cancelled():
-            task.exception()
-
-    worker.add_done_callback(finished)
     # Unplugging the browser does not cancel a possibly charged operation.
     return await asyncio.shield(worker)
 

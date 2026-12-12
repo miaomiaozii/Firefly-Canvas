@@ -2,12 +2,15 @@
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
 from os import stat_result
 from pathlib import Path
 import shutil
+import time
 from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -62,6 +65,7 @@ class RunwareStub:
 
     def __init__(self, monkeypatch, model_image=None):
         self.submits = []
+        self.request_bodies = []
         self.checkpoints = []
         self.status = 202
         self.entered = Event()
@@ -70,12 +74,14 @@ class RunwareStub:
         self.model_png = _png_704(model_image or Image.new('RGB', (1024, 1024), _MODEL_RGB))
         monkeypatch.setattr(soon_runware, '_nb3_client', lambda *_: httpx.AsyncClient(
             transport=httpx.MockTransport(self.serve), trust_env=False))
+        self.real_poll = soon_runware.runware_nb3_poll
         monkeypatch.setattr(soon_runware, 'runware_nb3_poll', self.poll)
 
     def serve(self, request):
         assert str(request.url) == _SUBMIT, request.url
         task = json.loads(request.content)[0]
         self.submits.append(task)
+        self.request_bodies.append(request.content)
         self.entered.set()
         assert self.release.wait(20), 'test did not release Runware'
         if self.status != 202:
@@ -416,12 +422,17 @@ def test_717_rejects_connected_mask_over_upload_limit_without_reading(mask_edit_
     assert response.json()['detail'] == '连入的蒙版文件过大，超过单个上传文件的大小上限'
 
 
-def test_704_mask_mode_settles_new_output_preserving_outside_and_upstream(mask_edit_704):
+def test_704_mask_mode_settles_new_output_preserving_outside_and_upstream(mask_edit_704, monkeypatch):
     h = mask_edit_704
+    monkeypatch.setattr(soon_runware, 'uuid', SimpleNamespace(uuid4=lambda: '12345678-1234-4123-8123-123456789abc'))
     response = h.submit()
 
     assert response.status_code == 200, response.text
     [task] = h.runware.submits
+    # #707：固定 UUID 后对照 8b1d2a88 的原始 POST，续取依据只能留在本地。
+    [body] = h.runware.request_bodies
+    assert len(body) == 5128
+    assert hashlib.sha256(body).hexdigest() == '570eaec808df640c88173d93f61a1717dcacb45feb2b431e10f1bef598a242ff'
     assert task['model'] == 'google:gemini-nano-banana@3' and (task['width'], task['height']) == (1024, 1024)
     assert len(task['inputs']['referenceImages']) == 1
     assert _decode_704(task['inputs']['maskImage']).convert('L').tobytes() == _mask().tobytes()
@@ -505,7 +516,8 @@ def test_704_mask_mode_rejects_before_admission(tmp_path, monkeypatch, case, mes
         h.store.close()
 
 
-def test_704_runware_task_is_durable_before_submit_and_restart_stays_unknown(mask_edit_704, tmp_path, monkeypatch):
+@pytest.mark.parametrize('scenario', ['ready', 'timeout', 'no-id'])
+def test_707_durable_runware_mask_restart(mask_edit_704, tmp_path, monkeypatch, scenario):
     h = mask_edit_704
     h.runware.release.clear()
     crash_root = tmp_path / 'crash-704'
@@ -522,18 +534,59 @@ def test_704_runware_task_is_durable_before_submit_and_restart_stays_unknown(mas
     [record] = receipts.values()
     assert record['state'] == 'running' and record['receipt']['history']['upstream_task_id'] == task['taskUUID']
 
+    assert set(record['mask_recovery']) == {
+        'source_id', 'identity', 'model_input_asset_id', 'mask_asset_id', 'weight_asset_id', 'soft'}
+    assert len(bytes.fromhex(record['mask_recovery']['identity'])) == 32
+    if scenario == 'no-id':
+        record['receipt']['history'].pop('upstream_task_id')
+        (crash_root / h.project / LOCAL_EDIT_RECEIPTS_NAME).write_text(
+            json.dumps({'receipts': receipts}), encoding='utf-8')
+
+    queries = []
+
+    def query(request):
+        queries.append((request.method, str(request.url)))
+        if scenario == 'timeout':
+            return httpx.Response(200, json={'status': 'processing'})
+        return httpx.Response(200, json={'data': [{'taskUUID': task['taskUUID'], 'imageURL': _RESULT_URL}]})
+
+    monkeypatch.setattr(soon_runware, '_nb3_client', lambda *_: httpx.AsyncClient(
+        transport=httpx.MockTransport(query), trust_env=False))
+    monkeypatch.setattr(soon_runware, 'runware_nb3_poll', h.runware.real_poll)
+    monkeypatch.setattr(generation, 'RESPONSES_POLL_INTERVAL', 0.01)
+    monkeypatch.setattr(generation, 'RESPONSES_POLL_MAX_SECONDS', 0.15)
     restarted_store = ProjectStore(crash_root, snapshot_delay=0)
     monkeypatch.setattr(main, 'FIREFLY_PROJECT_STORE', restarted_store)
     try:
         with TestClient(main.app, base_url='http://127.0.0.1', headers={'origin': 'http://127.0.0.1'}) as restarted:
+            deadline = time.monotonic() + 10
+            while True:
+                opened = restarted.get(h.endpoint).json()['canvas']
+                if not h.node(opened, 'local').get('pendingTasks') or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            [entry] = h.history(opened)
             replay = restarted.post(h.endpoint + '/local-edit', json=h.body())
             assert len(h.runware.submits) == 1
-            assert replay.status_code == 409 and replay.json()['detail']['code'] == 'local_edit_submission_unknown'
-            assert '可能已扣费' in replay.json()['detail']['message']
-            opened = restarted.get(h.endpoint).json()['canvas']
-            [unknown] = h.history(opened)
-            assert unknown['submission_unknown'] is True and unknown['upstream_task_id'] == task['taskUUID']
             assert not h.node(opened, 'local').get('pendingTasks')
+            expected_get = ('GET', 'https://api.soonstudio.ai/runware/requests/' + task['taskUUID'])
+            if scenario == 'ready':
+                assert entry['status'] == 'succeeded', entry
+                assert queries == [expected_get] and h.downloads == [_RESULT_URL] * 2
+                assert replay.status_code == 200 and replay.json()['replayed']
+                assert entry['upstream_task_id'] == task['taskUUID']
+                [direct] = h.history()
+                assert h.node(opened, 'local')['images'][0]['asset_id'] == entry['output_asset_id']
+                assert entry['output_asset_id'] == direct['output_asset_id']
+            else:
+                assert replay.status_code == 409 and replay.json()['detail']['code'] == 'local_edit_submission_unknown'
+                assert '可能已扣费' in replay.json()['detail']['message'] and entry['submission_unknown'] is True
+                assert h.downloads == [_RESULT_URL]
+                if scenario == 'timeout':
+                    assert queries and set(queries) == {expected_get}
+                    assert entry['upstream_task_id'] == task['taskUUID']
+                else:
+                    assert not queries and not entry.get('upstream_task_id')
     finally:
         restarted_store.close()
 
