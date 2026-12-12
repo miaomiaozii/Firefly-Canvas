@@ -503,6 +503,7 @@ def _solo764_probed(tmp_path: Path, solo: str) -> tuple[int, dict]:
     return json.loads(completed.stdout)['hooks'], {kind: sorted(values) for kind, values in recorded.items()}
 
 
+@pytest.mark.allow_child('python', reason='Run the copied probe with -S in a temporary tree, once with its audit hook and once in solo mode')
 def test_solo_probe_records_the_same_dependencies_without_an_audit_hook(tmp_path):
     tree = tmp_path / 'tree'
     for name in ('a.txt', 'b.json', 'c.txt', 'd.txt', 'e.txt', 'argument.txt', 'listed/x.txt', 'scanned/x.txt',
