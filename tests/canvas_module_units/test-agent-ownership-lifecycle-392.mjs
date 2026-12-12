@@ -34,6 +34,7 @@ function editor(initial=seed()){
     const timers = harness.timers;
     Object.assign(ctx, {
         canvasState:{nodes:[],selectedId:'prompt',selectedIds:[],selectedImage:{},annotations:[],projectMediaLibrary:{items:[]}},
+        promptNodeFlowView:{mode:'idle', compositionActive:null, deferredRender:false},
         canvasId:initial.id,sourceProjectId:initial.project_id,canvasUsesConnections:true,canvasLoadReady:true,
         persistedCoreSnapshot:null,persistedDurableSnapshot:null,smartClientId:'lifecycle-test',
         contentDirty:false,debouncedSaveTimer:null,canvasSyncTimer:null,canvasSyncInFlight:false,canvasProjectGone:false,dragState:null,selectionState:null,

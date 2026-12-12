@@ -36,6 +36,7 @@ function editor(nodes){
         updated_at:400, title:'Agent frame and dock', nodes, connections:[], history:[]};
     const effects = [];
     Object.assign(ctx, {
+        promptNodeFlowView:{mode:'idle', compositionActive:null, deferredRender:false},
         canvasId:initial.id, sourceProjectId:initial.id, canvasUsesConnections:true, canvasLoadReady:true,
         persistedCoreSnapshot:null, persistedDurableSnapshot:null, smartClientId:'frame-dock-test',
         contentDirty:false, debouncedSaveTimer:null, canvasSyncTimer:null, canvasSyncInFlight:false, canvasProjectGone:false,

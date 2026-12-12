@@ -50,6 +50,7 @@ function editor(initial=seed()){
         projectMediaImportWaiters:[],SMART_LOG_PREVIEW_NODE_ID:'__preview__',DEBOUNCED_SAVE_MS:3000,
         viewport:{x:0,y:0,scale:1},canvasDefaultSmartSettings:{},initialSmartSettings:{},smartSaveButton:null,
         smartHistoryModal:null,assetLibraryOpen:false,
+        promptNodeFlowView:{mode:'idle', compositionActive:null, deferredRender:false},
         render(){},applyViewport(){},setSmartTitleText(){},scheduleConnectionLayerRefresh(){},scheduleSmartHistoryWindowRender(){},
         rebuildMarkedAssetIdsFromNodes(){},updateSmartMarkedBadge(){},savePromptDraftForCurrent(){},
         toast(message){harness.toasts.push(String(message));},

@@ -34,7 +34,7 @@ class LongContentReaderUiContractTests(unittest.TestCase):
     def test_prompt_node_flow_keeps_the_original_textarea_dom(self):
         self.assertIn('class="prompt-node-flow-toggle prompt-node-control"', self.source)
         self.assertIn("function enterPromptNodeFlow(nodeId, trigger=null){", self.source)
-        self.assertIn("function exitPromptNodeFlow(){", self.source)
+        self.assertIn("function exitPromptNodeFlow(", self.source)
         self.assertIn("promptNodeFlowView.textarea = textarea;", self.source)
         self.assertIn("promptNodeFlowView.element = nodeElement;", self.source)
         self.assertIn("keepEls.add(promptNodeFlowView.element);", self.source)

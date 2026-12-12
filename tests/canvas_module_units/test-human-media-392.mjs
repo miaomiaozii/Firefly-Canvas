@@ -36,6 +36,7 @@ function mediaEditor(nodes){
         persistedCoreSnapshot:null,persistedDurableSnapshot:null,smartCanvasServerShadow:null,smartSaveButton:null,
         pendingRemoteUpdatedAt:0,pendingAgentMergeFingerprint:'',pendingAgentMergeUndo:false,smartClientId:'unit-392',projectMediaImportCache:new Map(),activeProjectMediaImports:0,projectMediaImportWaiters:[],assetLibraryOpen:false,
         promptNodeFlowView:{mode:'idle'},composerPromptView:{mode:'manual'},longContentSession:{mode:'idle'},smartLoopPromptVisiting:new Set(),smartLoopContext:null,
+        promptNodeFlowView:{mode:'idle', compositionActive:null, deferredRender:false},
         promptInput:harness.makeElement(),composer:harness.makeElement(),world:harness.makeElement(),dynamicParams:harness.makeElement(),
         transientSmartCloudLinks:[],rhConfigs:[],modelSpecs:{},smartRhRandomValues:{},
         render(){},renderDynamicParams(){},refreshIcons(){},updateNodeElementDuringResize(){},scheduleConnectionLayerRefresh(){},

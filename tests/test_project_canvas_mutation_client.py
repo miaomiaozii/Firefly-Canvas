@@ -238,6 +238,7 @@ for (const lateEdit of [false, true]) {
     debouncedSaveTimer:null, canvasSyncTimer:null, canvasSyncInFlight:false, canvasProjectGone:false,
     dragState:null, selectionState:null, pendingRemoteUpdatedAt:0, pendingAgentMergeFingerprint:'', pendingAgentMergeUndo:false,
     // Only function declarations are loaded above; module state they read must be seeded here.
+    promptNodeFlowView:{mode:'idle', compositionActive:null, deferredRender:false},
     savedImageSubmissionScope:null, smartProjectImageFailureScopes:new Map(),
     conversationCanvasLastAcceptedRevision:0, smartGenerationNodeRevisions:new Map(),
     smartNodeRunTokens:new Map(), smartRunTokens:new Map(), SMART_LOG_PREVIEW_NODE_ID:'__preview__',
