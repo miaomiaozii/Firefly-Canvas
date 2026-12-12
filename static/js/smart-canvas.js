@@ -12085,12 +12085,13 @@ function latestGenerationByNode(history){
     }
     return latest;
 }
-function captureSmartCanvasNodeTextFocus(committedEditor=null){
+function captureSmartCanvasNodeTextFocus(committedEditor=null, {editorsOnly=false}={}){
     const active = document.activeElement;
     if(!active || !world.contains(active)) return null;
     const owner = active.closest?.('.image-node');
     if(!owner?.dataset.id) return null;
     const message = active.matches('.conversation-node-message-text');
+    if(message && editorsOnly) return null;
     const stableMessageId = active.dataset.stableMessageId;
     const loopIndex = active.dataset.loopPromptIndex;
     // Positional fallback message IDs cannot prove that an old selection belongs to a new message.
@@ -12263,7 +12264,10 @@ function render(){
         if(subject !== canvasState.activeComposerSubject) updateComposer();
         return false;
     }
-    const restoreDeferredFocus = promptNodeFlowView.deferredRender && takeSmartCanvasTextFocus();
+    // Resuming a pending task can repaint immediately after the authority
+    // redraw restored focus, between two IME clauses (#763).
+    const restoreEditorFocus = promptNodeFlowView.deferredRender
+        ? takeSmartCanvasTextFocus() : captureSmartCanvasNodeTextFocus(null, {editorsOnly:true});
     window.canvasResultRetrieval?.sync();
     normalizeAgentDockNodes(canvasState.nodes); // #407：旧多 dock 必须在 world 过滤前取回其它节点
     syncCanvasEmptyState();
@@ -12452,7 +12456,7 @@ function render(){
     // World nodes are rebuilt while dock DOM survives; paint both from the accepted live view.
     smartCanvasAgentActivityBridge()?.sync();
     syncStateDotPopover();
-    if(restoreDeferredFocus) restoreDeferredFocus();
+    restoreEditorFocus?.();
     const reveal = promptNodeFlowView.deferredReveal;
     if(reveal){
         promptNodeFlowView.deferredReveal = null;
