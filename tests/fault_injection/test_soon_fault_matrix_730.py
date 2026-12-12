@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import socket
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +36,14 @@ TASK_TIMEOUT = 1.0
 # 2.5 s past it. The waits ② guards against are far longer (fixture poll timeout 5 s, production read
 # 1800 s / poll 1500 s), so this grace still separates them.
 GRACE = 2.0
+# Cells whose outcome the deadline does not decide run with this limit (#751): under host load a refused-then-
+# retried success outgrew 1 s and the deadline turned it into a timeout. Arming never precedes the submit, so
+# this deadline can only fire in a run that ② already reports as late.
+SELF_ENDING_TIMEOUT = TASK_TIMEOUT + GRACE
+# Between wake-ups the harness re-checks only this often (#751): status reads and project opens at 100 Hz ran
+# inside the very deadline windows the cells measure and starved the generation thread under load. The browser
+# polls every 2 s.
+_RECHECK = 0.25
 _NATIVE = 'gemini-nano-banana-3'
 _RUNWARE = 'runware/google-gemini-nano-banana-3'
 _TERMINAL = {'succeeded', 'failed', 'timeout', 'cancelled', 'download_failed', 'partial_failed'}
@@ -47,26 +56,30 @@ _REAL_CONNECT = socket.socket.connect
 _REAL_CONNECT_EX = socket.socket.connect_ex
 
 
+CHANNELS = ('C1', 'C2', 'C3', 'C4')
+# 'deadline' names the channels where the task deadline decides the outcome, so the cell runs with TASK_TIMEOUT:
+# a provider that never answers, or any failed POST on C1, whose native retrieval runs until a reserve before the
+# deadline. That reserve ends such a run before SELF_ENDING_TIMEOUT, so ② would not catch a missing tag: with a
+# 3 s limit d03-C1 ended at 2.4 s instead of 0.9 s, still `failed`.
 FAULTS = {
     'd01-refused': {'refuse': 1},
-    'd02-rst-upload': {'posts': ['rst_upload'], 'big_reference': True},
-    'd03-503-unbilled': {'posts': ['503_unbilled']},
-    'd04-503-billed': {'posts': ['503_billed']},
-    'd05-524-billed': {'posts': ['524_billed']},
-    'd05-524-refunded': {'posts': ['524_refunded']},
-    'd06-502': {'posts': ['502']},
-    'd07-hang': {'posts': ['hang']},
-    'd08-trickle-cut': {'posts': ['trickle_cut']},
+    'd02-rst-upload': {'posts': ['rst_upload'], 'big_reference': True, 'deadline': ('C1',)},
+    'd03-503-unbilled': {'posts': ['503_unbilled'], 'deadline': ('C1',)},
+    'd04-503-billed': {'posts': ['503_billed'], 'deadline': ('C1',)},
+    'd05-524-billed': {'posts': ['524_billed'], 'deadline': ('C1',)},
+    'd05-524-refunded': {'posts': ['524_refunded'], 'deadline': ('C1',)},
+    'd06-502': {'posts': ['502'], 'deadline': ('C1',)},
+    'd07-hang': {'posts': ['hang'], 'deadline': CHANNELS},
+    'd08-trickle-cut': {'posts': ['trickle_cut'], 'deadline': ('C1',)},
     'd09-poll-5xx': {'polls': [502, 503, 'pending', 504, 'success'], 'async_only': True},
-    'd10-poll-forever': {'polls': ['forever'], 'async_only': True},
-    'd11-download-stuck': {'downloads': ['hang'], 'async_only': True},
+    'd10-poll-forever': {'polls': ['forever'], 'async_only': True, 'deadline': CHANNELS},
+    'd11-download-stuck': {'downloads': ['hang'], 'async_only': True, 'deadline': CHANNELS},
     'd11-download-409': {'downloads': [409], 'async_only': True},
     'd11-download-410': {'downloads': [410], 'async_only': True},
     'd12-archive-fail': {'archive_fail': True},
-    'd13-1-of-4-timeout': {'posts': ['ok', 'ok', 'hang', 'ok'], 'n': 4},
-    'd14-same-node-interleave': {'posts': ['ok', 'hang', 'ok'], 'n': 2, 'interleave': True},
+    'd13-1-of-4-timeout': {'posts': ['ok', 'ok', 'hang', 'ok'], 'n': 4, 'deadline': CHANNELS},
+    'd14-same-node-interleave': {'posts': ['ok', 'hang', 'ok'], 'n': 2, 'interleave': True, 'deadline': CHANNELS},
 }
-CHANNELS = ('C1', 'C2', 'C3', 'C4')
 _CHANNEL_PATHS = {'C1': ':generateContent', 'C2': '/runware/v1', 'C3': '/v1/images/edits', 'C4': '/v1/images/generations'}
 # Sampled Agent entries (audit §5.6(b)): A1 = Agent tool batch, A2 = default online adapter.
 AGENT_CELLS = [('d03-503-unbilled', 'C3', 'A1'), ('d04-503-billed', 'C3', 'A1'), ('d07-hang', 'C3', 'A1'),
@@ -119,6 +132,14 @@ def _cells():
             marks = pytest.mark.xfail(strict=True, raises=KnownGap, reason=f'{tickets}: invariants {"".join(sorted(known))}')
         params.append(pytest.param(fault, channel, entry, known, id=cell_id, marks=marks))
     return params
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _shared_tls_context_built():
+    # The CA bundle is parsed once per process (#699), inside whichever cell runs first: under load that put
+    # 0.5 s or more into the deadline window of d01-refused-C1, the first cell of the file (#751).
+    asyncio.run(image_transport.shared_tls_context())
+    asyncio.run(image_transport.shared_tls_context(trust_env=False))
 
 
 @pytest.fixture(scope='module')
@@ -182,6 +203,17 @@ def matrix_730(soon_edits_590, fake_soon, monkeypatch, caplog):
     monkeypatch.setattr(result_downloads, 'STALL_SECONDS', 0.3)
     monkeypatch.setattr(result_downloads, '_READ_TIMEOUT', 0.5)
     monkeypatch.setattr(result_downloads, '_SEGMENT_RETRY_DELAY', 0)
+    h.wake, h.commits = threading.Condition(), 0
+    real_broadcast = type(main.manager).broadcast_canvas_updated
+
+    async def broadcast_canvas_updated(self, *args, **kwargs):
+        # Every canvas commit a task publishes is announced here, so the harness can sleep until one happens.
+        try:
+            return await real_broadcast(self, *args, **kwargs)
+        finally:
+            _wake(h)
+
+    monkeypatch.setattr(type(main.manager), 'broadcast_canvas_updated', broadcast_canvas_updated)
     caplog.set_level(logging.INFO)
     h.server, h.caplog, h.legacy_caps = server, caplog, dict(h.provider['image_model_capabilities'])
     try:
@@ -237,6 +269,24 @@ def _fail_generated_archives(h):
 
 # -- running one entry ----------------------------------------------------------------------------------
 
+def _wake(h):
+    with h.wake:
+        h.commits += 1
+        h.wake.notify_all()
+
+
+def _worker_ended(h, task_id):
+    """An event set when the task's worker returns; already set when it is gone."""
+    ended = threading.Event()
+    with main.CANVAS_TASK_LOCK:
+        worker = main.PROJECT_IMAGE_GENERATION_FUTURES.get(task_id)
+    if worker is None:
+        ended.set()
+    else:
+        worker.add_done_callback(lambda _future: (ended.set(), _wake(h)))
+    return ended
+
+
 class TaskRun:
     def __init__(self, task_id, n, started):
         self.task_id, self.n, self.started = task_id, n, started
@@ -258,20 +308,38 @@ def _matrix_submit(h, n):
     return TaskRun(response.json()['task_id'], n, started)
 
 
-def _matrix_wait(h, run):
-    # Observe one second past the grace so a ② failure reports how late the task ended, not just "running".
-    deadline = run.started + TASK_TIMEOUT + GRACE + 1.0
-    while True:
-        response = h.client.get(f'/api/project-library/{h.pid}/image-generation-tasks/{run.task_id}?recover=0')
-        assert response.status_code == 200, response.text
-        run.payload = response.json()
-        run.status = run.payload.get('status')
-        if run.status in _TERMINAL:
-            run.elapsed = time.monotonic() - run.started
-            return run
-        if time.monotonic() > deadline:
-            return run
-        time.sleep(0.01)
+def _matrix_wait(h, *runs):
+    """Watch the runs together: each elapsed is when that run's own terminal status was first seen."""
+    # Waiting for them one after another dated an interleaved task's end to the end of its sibling (#751).
+    ended = {run.task_id: _worker_ended(h, run.task_id) for run in runs}
+    looks = {run.task_id: 0.0 for run in runs}
+    watching, seen = list(runs), None
+    while watching:
+        with h.wake:
+            commits = h.commits
+        # A task publishes its terminal status with a canvas commit, so every commit is a moment to look.
+        committed, seen = commits != seen, commits
+        for run in list(watching):
+            now = time.monotonic()
+            if not committed and now < looks[run.task_id]:
+                continue
+            response = h.client.get(f'/api/project-library/{h.pid}/image-generation-tasks/{run.task_id}?recover=0')
+            assert response.status_code == 200, response.text
+            run.payload = response.json()
+            run.status = run.payload.get('status')
+            now = time.monotonic()
+            # Observe one second past the grace so a ② failure reports how late the task ended, not just "running".
+            if run.status in _TERMINAL or now > run.started + TASK_TIMEOUT + GRACE + 1.0:
+                run.elapsed = now - run.started if run.status in _TERMINAL else None
+                watching.remove(run)
+            # The worker publishes the terminal status before it returns, so its return is the moment to look.
+            looks[run.task_id] = now + (0.01 if ended[run.task_id].is_set() else _RECHECK)
+        if watching:
+            pause = min(looks[run.task_id] for run in watching) - time.monotonic()
+            with h.wake:
+                if h.commits == commits and pause > 0:
+                    h.wake.wait(pause)
+    return list(runs)
 
 
 def _drain(h, timeout=1.5):
@@ -285,11 +353,30 @@ def _drain(h, timeout=1.5):
         time.sleep(0.01)
 
 
-def _until(predicate, timeout):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, 'cell setup did not reach its interleaving point'
-        time.sleep(0.01)
+def _await_interleaving_point(h, first):
+    """Task A has both POSTs in flight and one archived sibling on the node before task B starts."""
+    # A's own deadline bounds this wait: the point comes while A runs or not at all. A wall clock started at
+    # the submit ran out under load before the product had even armed A's deadline (#751).
+    ended = _worker_ended(h, first.task_id)
+    give_up = first.started + TASK_TIMEOUT + GRACE + 1.0
+    looked, look_again, images = None, 0.0, []
+    while True:
+        with h.wake:
+            commits = h.commits
+        now = time.monotonic()
+        # The node only changes with a canvas commit, so the project is opened once per commit; the slow
+        # re-look covers a commit that is not announced.
+        if commits != looked or now >= look_again:
+            looked, look_again, images = commits, now + _RECHECK, _node_images(h)
+        # Seen only after A ended, B could no longer interleave with it.
+        assert not ended.is_set() and now < give_up, 'cell setup did not reach its interleaving point'
+        if images and len(h.server.snapshot()['attempts']) >= 2:
+            return
+        with h.wake:
+            if h.commits == commits:
+                # With the sibling on the node only the hung POST can still be missing. The fake does not
+                # announce POSTs, and counting them is a lock and a list copy.
+                h.wake.wait(0.02 if images else max(0.0, look_again - time.monotonic()))
 
 
 def _node_images(h):
@@ -300,12 +387,13 @@ def _node_images(h):
 def _run_browser(h, spec):
     n = spec.get('n', 1)
     if not spec.get('interleave'):
-        return [_matrix_wait(h, _matrix_submit(h, n))]
+        return _matrix_wait(h, _matrix_submit(h, n))
     first = _matrix_submit(h, n)
-    # Task A has both POSTs in flight and one archived sibling on the node before task B starts.
-    _until(lambda: len(h.server.snapshot()['attempts']) >= 2 and _node_images(h), TASK_TIMEOUT)
-    second = _matrix_wait(h, _matrix_submit(h, 1))
-    return [_matrix_wait(h, first), second]
+    _await_interleaving_point(h, first)
+    # B is one answered POST, so the deadline does not decide its outcome. A read its own limit before its
+    # POSTs went out and keeps the 1 s that kills its hung sibling.
+    h.monkeypatch.setenv('FIREFLY_IMAGE_GENERATION_TASK_TIMEOUT_SECONDS', str(SELF_ENDING_TIMEOUT))
+    return _matrix_wait(h, first, _matrix_submit(h, 1))
 
 
 def _run_agent_batch(h):
@@ -424,6 +512,9 @@ def _evaluate(h, runs, channel, *, interleave=False):
 @pytest.mark.parametrize(('fault', 'channel', 'entry', 'known'), _cells())
 def test_730_fault_cell(matrix_730, fault, channel, entry, known):
     h, spec = matrix_730, FAULTS[fault]
+    limit = TASK_TIMEOUT if channel in spec.get('deadline', ()) else SELF_ENDING_TIMEOUT
+    h.monkeypatch.setenv('FIREFLY_IMAGE_GENERATION_TASK_TIMEOUT_SECONDS', str(limit))
+    h.monkeypatch.setattr(main, 'PROJECT_AGENT_TASK_TIMEOUT_SECONDS', limit)
     _use_channel(h, channel)
     h.server.reset(**{key: spec[key] for key in ('posts', 'polls', 'downloads', 'refuse') if key in spec})
     if spec.get('big_reference') and channel != 'C4':
