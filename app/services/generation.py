@@ -4236,6 +4236,10 @@ def _video_poll_failure_detail(raw, task_data, status, provider, headers):
     return redact_failure_detail(humanize_video_task_failure(reason), sensitive=_video_poll_secrets(provider, headers))
 
 
+# Floor between video status rounds; IMAGE_POLL_INTERVAL can only raise it. Tests patch this attribute (#691).
+VIDEO_POLL_MIN_INTERVAL = 2.0
+
+
 async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_urls=None, headers=None,
                               single_round=False):
     if poll_urls is None:
@@ -4253,7 +4257,7 @@ async def wait_for_video_task(client, provider, task_id, submit_url='', *, poll_
     loop = asyncio.get_running_loop()
     deadline = loop.time() + VIDEO_POLL_TIMEOUT
     budget = asyncio.timeout_at(deadline)
-    backoff = max(2.0, IMAGE_POLL_INTERVAL)
+    backoff = max(VIDEO_POLL_MIN_INTERVAL, IMAGE_POLL_INTERVAL)
     delay = 0.0 if single_round else backoff
     unknown_streak = 0
     # #575: All candidate GETs and waits share one deadline; only GETs are retried.

@@ -1,8 +1,12 @@
 import asyncio
+import atexit
+import functools
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -19,6 +23,9 @@ MODEL = 'veo3-sibling-test'
 PROVIDER = 'video-siblings-579'
 SUBMIT = '/v2/videos/generations'
 NODE_ID = 'video'
+# #691: assertions cover request order, durable receipts and assets, never elapsed time. The stub parks on
+# the cut GET and siblings poll one after another, so a shorter interval adds no extra poll rounds.
+FAST_POLL_579 = 0.05
 
 
 def _job(index):
@@ -159,12 +166,16 @@ async def _wait_for_terminal(client, task_url, *, recover=False):
     return status
 
 
-async def _child(root, base, count, phase, *, park=True, assign=setattr):
+async def _child(root, base, count, phase, *, park=True, assign=setattr, poll_interval=FAST_POLL_579):
     import httpx
 
     import main
     from app.services import generation
     from firefly_projects import ProjectStore
+
+    if poll_interval is not None:
+        assign(generation, 'VIDEO_POLL_MIN_INTERVAL', poll_interval)
+        assign(generation, 'IMAGE_POLL_INTERVAL', poll_interval)
 
     config = root / 'providers.json'
     provider = {
@@ -233,7 +244,7 @@ async def _child(root, base, count, phase, *, park=True, assign=setattr):
                 project_url = f'/api/project-library/{project_id}'
 
             task_url = project_url + f'/video-generation-tasks/{task_id}'
-            report = {}
+            report = {'poll_floor': generation.VIDEO_POLL_MIN_INTERVAL}
             if phase == 'manual':
                 report['before'] = await _get_json(client, task_url)
             if phase == 'after-stop':
@@ -307,8 +318,20 @@ def _video_terminal_report_579(root, base, count, phase='submit'):
         return asyncio.run(_child(root, base, count, phase, park=False, assign=patch.setattr))
 
 
+@functools.cache
+def _child_pycache():
+    # #691: children share one bytecode cache outside the worktree, so only the first one compiles the app.
+    # Selected runs already pass such a cache (#694); full runs set none, so use one per test process.
+    inherited = os.environ.get('PYTHONPYCACHEPREFIX')
+    if inherited:
+        return inherited
+    path = tempfile.mkdtemp(prefix='firefly-579-pycache-')
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
 @contextmanager
-def _launch(root, base, count, phase='submit'):
+def _launch(root, base, count, phase='submit', *, poll_interval=FAST_POLL_579):
     env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'SYSTEMDRIVE')
            if key in os.environ}
     for key, folder in {
@@ -319,11 +342,13 @@ def _launch(root, base, count, phase='submit'):
     }.items():
         env[key] = str(root / folder)
         (root / folder).mkdir(exist_ok=True)
-    env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONPATH=str(Path.cwd()), FIREFLY_TEST_MODE='1')
+    env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONPATH=str(Path.cwd()), FIREFLY_TEST_MODE='1',
+               PYTHONPYCACHEPREFIX=_child_pycache())
     log = root / f'{phase}.log'
+    poll = 'default' if poll_interval is None else repr(poll_interval)
     with log.open('wb') as output:
         process = subprocess.Popen(
-            [sys.executable, '-B', str(Path(__file__).resolve()), str(root), base, str(count), phase],
+            [sys.executable, str(Path(__file__).resolve()), str(root), base, str(count), phase, poll],
             cwd=Path.cwd(), env=env, stdout=output, stderr=subprocess.STDOUT,
         )
         try:
@@ -350,8 +375,8 @@ def _wait_for_process(process, log, condition, *, early_report=None):
                 f'{log.read_text(encoding="utf-8")}')
 
 
-def _crash(root, base, count, cut, phase='submit'):
-    with _launch(root, base, count, phase) as (process, log):
+def _crash(root, base, count, cut, phase='submit', *, poll_interval=FAST_POLL_579):
+    with _launch(root, base, count, phase, poll_interval=poll_interval) as (process, log):
         _wait_for_process(process, log, lambda: cut.reached.is_set() and (root / 'identity.json').is_file(),
                           early_report=root / f'{phase}.json')
         assert cut.snapshot is not None
@@ -361,9 +386,9 @@ def _crash(root, base, count, cut, phase='submit'):
     return cut.snapshot
 
 
-def _video_run_report_579(root, base, count, phase):
+def _video_run_report_579(root, base, count, phase, *, poll_interval=FAST_POLL_579):
     path = root / f'{phase}.json'
-    with _launch(root, base, count, phase) as (process, log):
+    with _launch(root, base, count, phase, poll_interval=poll_interval) as (process, log):
         _wait_for_process(process, log, path.is_file)
         return _video_read_json_579(path)
 
@@ -436,12 +461,15 @@ def test_paid_video_sibling_receipts_are_durable_before_first_get(tmp_path, coun
 def test_restart_twice_only_gets_unarchived_original_siblings(tmp_path, count, first):
     second = min(first + 1, count)
     initial, restarted = _Cut(first), _Cut(second)
+    # #691: the middle-slot case L1 keeps runs every lifetime on the production poll interval.
+    poll = None if (count, first) == (3, 2) else FAST_POLL_579
     with _stub(tmp_path, initial, restarted) as (base, calls, _unavailable):
-        first_disk = _crash(tmp_path, base, count, initial)
+        first_disk = _crash(tmp_path, base, count, initial, poll_interval=poll)
         start_of_recovery = len(calls)
-        second_disk = _crash(tmp_path, base, count, restarted, phase='restart')
+        second_disk = _crash(tmp_path, base, count, restarted, phase='restart', poll_interval=poll)
         start_of_final_recovery = len(calls)
-        report = _video_run_report_579(tmp_path, base, count, 'finish')
+        report = _video_run_report_579(tmp_path, base, count, 'finish', poll_interval=poll)
+        assert report['poll_floor'] == (2.0 if poll is None else FAST_POLL_579)
 
         _assert_outputs(report, range(1, count + 1), 'succeeded')
         assert calls[:start_of_recovery] == (
@@ -462,7 +490,8 @@ def test_restart_twice_only_gets_unarchived_original_siblings(tmp_path, count, f
             receipts = [slot['task_id'] for slot in _nested_dicts(owner) if slot.get('binding') and slot.get('task_id')]
             assert receipts == [_job(index) for index in range(1, count + 1)]
 
-        replay = _video_run_report_579(tmp_path, base, count, 'reopen')
+        replay = _video_run_report_579(tmp_path, base, count, 'reopen', poll_interval=poll)
+        assert replay['poll_floor'] == report['poll_floor']
         _assert_outputs(replay, range(1, count + 1), 'succeeded')
         assert replay['assets'] == report['assets']
         assert calls[start_of_final_recovery:] == _expected_gets(range(second, count + 1))
@@ -557,5 +586,6 @@ def test_receipt_flush_failure_stops_before_original_get(tmp_path):
 
 
 if __name__ == '__main__':
-    root_arg, base_arg, count_arg, phase_arg = sys.argv[1:]
-    asyncio.run(_child(Path(root_arg), base_arg, int(count_arg), phase_arg))
+    root_arg, base_arg, count_arg, phase_arg, poll_arg = sys.argv[1:]
+    asyncio.run(_child(Path(root_arg), base_arg, int(count_arg), phase_arg,
+                       poll_interval=None if poll_arg == 'default' else float(poll_arg)))
