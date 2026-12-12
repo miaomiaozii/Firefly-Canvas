@@ -62,7 +62,20 @@ def test_canvas_conflict_hides_private_receipt_and_allows_history_save(project_l
     assert history_file.read_bytes() == stored_history
     assert receipt_key not in canvas['history'][0]
     expected_record = {key: value for key, value in before['history'][0].items() if key != receipt_key}
-    assert canvas == {**before, 'history': [expected_record]}
+    epoch = store.save_status(project_id)['epoch']
+    assert len(epoch) == 32 and all(c in '0123456789abcdef' for c in epoch)
+    proof = {
+        'v': 1, 'epoch': epoch, 'saved_revision': before['revision'],
+        'segments': [{'epoch': epoch, 'first': 1, 'last': before['revision']}],
+    }
+    assert canvas == {**before, 'history': [expected_record], 'revision_proof': proof}
+    assert stale.json() == {'detail': {'message': '画布已在其他窗口更新', 'canvas': canvas}}
+    assert f'private-{media_kind}-task' not in stale.text
+    assert store.root.as_posix() not in stale.text.replace('\\\\', '/')
+    for alias in ('project-library', 'canvases'):
+        read = client.get(f'/api/{alias}/{project_id}')
+        assert read.status_code == 200, read.text
+        assert read.json()['canvas']['revision_proof'] == proof
 
     browser_record = {'id': 'browser-log', 'prompt': 'New entry'}
     saved = client.patch(url, json={'base_revision': canvas['revision'], 'mutations': [

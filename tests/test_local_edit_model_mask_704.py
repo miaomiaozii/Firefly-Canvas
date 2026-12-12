@@ -353,11 +353,14 @@ def test_717_rejects_unowned_or_unready_mask_before_provider_or_receipt(mask_edi
             asset_id = h.store.import_media(other_project, _png_704(other_mask), 'mask.png', 'image/png')['asset_id']
         body['selection']['mask_source']['asset_id'] = asset_id
         open_project = h.store.open_project
+        proof_reads = []
 
         # Mutation guards reject these IDs; simulate an invalid saved binding to exercise submit-time validation.
-        def open_with_invalid_mask(project_id):
-            opened = open_project(project_id)
+        def open_with_invalid_mask(project_id, **kwargs):
+            opened = open_project(project_id, **kwargs)
             if project_id == h.project:
+                if kwargs.get('with_proof') is True:
+                    proof_reads.append(opened['canvas']['revision_proof']['epoch'])
                 h.node(opened['canvas'], 'mask-source')['images'] = [{'asset_id': asset_id}]
             return opened
 
@@ -379,6 +382,8 @@ def test_717_rejects_unowned_or_unready_mask_before_provider_or_receipt(mask_edi
     response = h.submit(**body)
     assert response.status_code == 400 and message in response.json()['detail'], response.text
     _assert_no_model_or_receipt(h)
+    if case in ('foreign-project', 'traversal'):
+        assert h.store.save_status(h.project)['epoch'] in proof_reads
 
 
 def test_717_rejects_connected_mask_over_upload_limit_without_reading(mask_edit_704, monkeypatch):

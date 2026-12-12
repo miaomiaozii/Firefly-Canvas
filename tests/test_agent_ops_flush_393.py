@@ -127,7 +127,10 @@ class FlushObservationTests(unittest.TestCase):
         self.store.add_persisted_canvas_listener(first)
         self.store.add_persisted_canvas_listener(second)
         result = self.store.flush(self.project_id)
-        self.assertEqual(result, {"project_id": self.project_id, "revision": self.expected["revision"], "saved_at": self.expected["updated_at"]})
+        self.assertEqual(result, {
+            "project_id": self.project_id, "revision": self.expected["revision"],
+            "saved_at": self.expected["updated_at"], "epoch": self.store.save_status(self.project_id)["epoch"],
+        })
         self.assertEqual(events, [self.project_id, (self.project_id, self.expected)])
         self.assertEqual(self.persisted(), self.expected)
         self.assertEqual(self.store._canvases[self.project_id]["title"], "new title")
