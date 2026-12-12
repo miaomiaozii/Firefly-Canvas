@@ -31,6 +31,41 @@ test('retrieving shares the model-generating slot and only swaps the label', () 
     assert.equal(ctx.generationPhaseInfo('unknown-phase').index, -1);
 });
 
+test('#733: the batch footer shows the unfinished upload even after another candidate was saved', () => {
+    const ctx = fixture();
+    loadModules(ctx, ['canvas-layout-utils.js']);
+    const phases = ['completed', 'uploading'];
+    const progress = Object.freeze({phase:'saving', label:'写入画布', phase_index:5, candidate_phases:phases});
+    const html = ctx.generationPlaceholderHtml({}, 2, false, progress, [], phases);
+    assert.match(html, /class="cell-stage-label">上传<\/span>/);
+    const footer = html.split('class="batch-statusbar-stage"')[1];
+    assert.equal(footer.match(/<strong>(.*?)<\/strong>/)[1], '上传');
+    assert.match(footer, /data-phase="uploading" data-phase-index="2" role="status" aria-label="上传/);
+    assert.match(footer, /class="generation-stage-segment active"[^>]+data-stage="uploading"/);
+});
+
+test('#733: the footer ranks active candidates by stage and falls back when no stage is available', () => {
+    const ctx = fixture();
+    loadModules(ctx, ['canvas-layout-utils.js']);
+    const render = (phases, total = 3) => {
+        const progress = {phase:'saving', label:'写入画布', phase_index:5, candidate_phases:phases};
+        const html = ctx.generationPlaceholderHtml({}, total, false, progress, [], phases);
+        const footer = html.split('class="batch-statusbar-stage"')[1];
+        return [footer.match(/data-phase="([^"]+)"/)[1], footer.match(/<strong>(.*?)<\/strong>/)[1],
+            footer.match(/class="generation-stage-segment active"[^>]+data-stage="([^"]+)"/)[1]];
+    };
+    for(const phases of [['retrieving', 'saving', 'uploading'], ['uploading', 'completed', 'receiving']]){
+        assert.deepEqual(render(phases), ['uploading', '上传', 'uploading']);
+    }
+    assert.deepEqual(render(['completed', 'uploading', 'queued']), ['queued', '排队', 'queued']);
+    assert.deepEqual(render(['receiving', 'retrieving', 'completed']),
+        ['retrieving', '按任务号取回中（不重发、不再扣费）', 'provider_generating']);
+    assert.deepEqual(render(['completed', 'downloading', 'saving']), ['downloading', '下载中', 'receiving']);
+    for(const phases of [undefined, [], ['completed', 'completed'], ['timeout', 'cancelled', 'unknown'], ['completed', 'completed', 'queued']]){
+        assert.deepEqual(render(phases, 2), ['saving', '写入画布', 'saving']);
+    }
+});
+
 test('only images recovered by client task id carry the notice', () => {
     const ctx = fixture();
     assert.match(ctx.imageRecoveredNoticeHtml({recovered_via:'soon_task'}), /class="image-recovered-notice" role="status"/);

@@ -11369,8 +11369,18 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
         // 状态面板只放底部整宽状态条，避免在每个格子里重复挤占图片区。
         return `<div class="loading-cell generation-placeholder${nodeId ? ' batch-cell-clickable' : ''}"${cellDetail} role="status" aria-label="${escapeAttr(label)}"><span class="generation-placeholder-idx">${index + 1}/${total}</span></div>`;
     }).join('');
+    // #733：任务级进度可能已经写入过别的候选。底栏只看仍在进行的最早阶段，同段按候选顺序取首个。
+    let slowest = null;
+    for(const phase of phases.slice(0, total)){
+        // 和服务端的六段定义一致：原图下载与接收结果共用一段。
+        const downloading = phase === 'downloading';
+        const {index, label} = generationPhaseInfo(downloading ? 'receiving' : phase);
+        if(index < 0 || (slowest && index >= slowest.phase_index)) continue;
+        slowest = {phase, phase_index:index, label:downloading ? tr('smart.retrievalStatusDownloading') : label};
+    }
+    const footerProgress = slowest ? {...normalizedProgress, ...slowest} : normalizedProgress;
     // 计时仅由节点右上角徽标显示；状态条重复计时会挤掉阶段名。
-    const statusbar = `<div class="batch-statusbar" role="status" aria-label="${escapeAttr(label)}"><span class="generation-placeholder-spinner" aria-hidden="true"></span><span class="batch-statusbar-label">${escapeHtml(label)}</span><span class="batch-statusbar-stage">${generationStageProgressHtml(normalizedProgress)}</span>${cancelBtnHtml}</div>`;
+    const statusbar = `<div class="batch-statusbar" role="status" aria-label="${escapeAttr(label)}"><span class="generation-placeholder-spinner" aria-hidden="true"></span><span class="batch-statusbar-label">${escapeHtml(label)}</span><span class="batch-statusbar-stage">${generationStageProgressHtml(footerProgress)}</span>${cancelBtnHtml}</div>`;
     // #637：内联保留 192×144 契约（Node 单测逐字断言），收放交给 CSS 的 --grid-* 上限。
     return `<div class="pending-batch-stack"><div class="loading-skeleton generation-placeholder-grid" style="grid-template-columns:repeat(${cols}, ${w}px);grid-template-rows:repeat(${rows}, ${h}px);gap:${layout.batchGap ?? BATCH_THUMB.GAP}px;width:100%;box-sizing:border-box;justify-content:center;align-content:center;--grid-cols:${cols};--grid-rows:${rows};--cell-max-w:${w}px;--cell-max-h:${h}px">${cells}</div>${statusbar}</div>`;
 }
