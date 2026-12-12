@@ -13,7 +13,7 @@
 L0 规划超过预算（先做完逐文件检查，有坏文件则直接返回 1）。
 L0 返回 3 之前先跑命中的整仓扫描守卫（risk_rules.json 的 repo_scan，fast 档不含它们），红了返回 1。
 pytest 走 fullpytest_par 的 worker：同一套网络守卫、子进程守卫、浏览器拒绝代理。
---workers 默认 L0 为 2，L1 为全量分片数（8）。
+--workers 默认 L0 为 3，L1 为全量分片数（8）。
 L1 默认装探针跑（开销约 2%），输出目录里的 tia/ 和 tia-run.json 合入后交给 merge_graph.py 并图。
 L1 选中的串行估计超过全量一半时，改跑 `l2_full.py <tree> --output-dir <out>/full --no-install`（两套插桩全量），
 合入后用 `merge_graph.py --commit <合入提交> --from <out>/full` 换上整图；它的退出码 2（前置条件不满足）按 3 交回，
@@ -55,7 +55,9 @@ EXIT_LOW_DISK = fpp.EXIT_LOW_DISK
 # 提交时等规划的上限（#694 裁定 2）。规划中位数不到 1 s，但满载机器上大改动测到过 80 s；
 # 超过就只做逐文件检查再交给 fast 档，提交最多比今天的 fast 门禁慢 5 s，不会升到全量。
 PLAN_BUDGET_SECONDS = 5.0
-L0_WORKERS = 2
+# #745：L0 墙钟取决于最慢的那个进程。r18 的 30 个提交估算，2 进程完全均衡中位 15.6 s，3 进程 12.8 s；
+# 每多一个进程要多付约 4 s 启动和收集，到 3 为止。
+L0_WORKERS = 3
 L1_WORKERS = fpp.DEFAULT_SHARDS
 
 
@@ -299,11 +301,18 @@ def apply_known_red(tests: dict, nodeids: list[str], tree: Path, graph_ids: set[
             "listed": len(valid)}
 
 
+def repo_scan_seconds() -> dict[str, float]:
+    return {entry["nodeid"]: float(entry["seconds"]) for entry in planner.load_rules().get("repo_scan", ())}
+
+
 def execute_layer(layer: str, result: dict, graph: st.Graph, tree: Path, out: Path, workers: int, bytecode: Path,
                   limit: float = 1800.0, instrument: bool = False, ticket_state=None) -> dict:
     started = time.monotonic()
     out.mkdir(parents=True, exist_ok=True)
     seconds = {nodeid: float(info["seconds"]) for nodeid, info in graph.tests.items() if info.get("seconds") is not None}
+    # #745：整仓扫描守卫按 risk_rules.json 的秒数装箱。图里的是建图时无缓存、满载测的（重名守卫 8.2 s，
+    # 热缓存约 2 s），照它装箱会让守卫各占一箱，其余测试挤进剩下的箱子。
+    seconds.update(repo_scan_seconds())
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     checks = run_checks(result["L0"]["checks"], tree, env)
     layer_plan = result["L0"] if layer == "L0" else result["L1"]
@@ -350,9 +359,8 @@ def scan_then_fall_back(summary: dict, scans: list[str], tree: Path, out: Path |
     """
     pending = [nodeid for nodeid in scans if not planner._entry_matches(nodeid, planner.FAST_GATE_TESTS)]
     if pending:
-        rules = {entry["nodeid"]: float(entry["seconds"]) for entry in planner.load_rules().get("repo_scan", ())}
         target = (out or Path(tempfile.mkdtemp(prefix="tia-scan-"))).resolve()
-        tests = run_pytest(tree, target, pending, rules, workers, bytecode, 600.0)
+        tests = run_pytest(tree, target, pending, repo_scan_seconds(), workers, bytecode, 600.0)
         listed = apply_known_red(tests, pending, tree)
         summary["repo_scan"] = {"tests": pending, "out": str(target), "failed": tests["failed"],
                                 "seconds": tests["seconds"], "known_red": listed}

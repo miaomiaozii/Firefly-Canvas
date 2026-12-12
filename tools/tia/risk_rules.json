@@ -179,7 +179,7 @@
    "why": "#471 重名守卫：git ls-files *.py 逐个解析顶层函数，和基线比对；删文件也会让基线过期。#745 按文件内容哈希缓存解析结果，秒数按热缓存记（冷 8.4 s）",
    "source": "#697（改 seed_store 基线指纹失配）；#730 eb525322（新增 _encode/_run_adapter/_submit/_wait）"},
   {"nodeid": "tests/test_browser_process.py::BrowserProcessTests::test_repository_browser_launches_use_helper",
-   "paths": ["*.py"], "seconds": 7.1, "why": "git ls-files *.py，找没走 browser_process 的浏览器启动", "source": "#694 盘点"},
+   "paths": ["*.py"], "seconds": 0.5, "why": "git ls-files *.py，找没走 browser_process 的浏览器启动。#745 按文件内容哈希缓存解析结果，秒数按热缓存记（冷 6.9 s）", "source": "#694 盘点"},
   {"nodeid": "tests/test_terminology_guard.py::TerminologyGuardTests::test_no_forbidden_terms_in_code",
    "paths": ["app/*", "tests/*", "static/*", "CLI/*", "API/*", "tools/*", "plan_ir/*", "*.py"], "seconds": 0.8,
    "why": "rglob app、tests、static、CLI、API、tools、plan_ir 和根目录 .py 里的全部文本。#745 按文件内容哈希缓存命中，秒数按热缓存记（冷 3.6 s）", "source": "#694 盘点"},

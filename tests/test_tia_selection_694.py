@@ -333,7 +333,7 @@ class ShardedFullTests(unittest.TestCase):
         self.assertIsNone(result["L1"]["sharded_full"])
         self.assertEqual(result["L1"]["tests"], [self.SELECTED])
 
-    def test_l1_uses_the_full_shard_count_and_l0_two_workers(self):
+    def test_l1_uses_the_full_shard_count_and_l0_three_workers(self):
         self.assertEqual(RS.L1_WORKERS, RS.fpp.DEFAULT_SHARDS)
         self.assertEqual(RS.L1_WORKERS, 8)
         seen = {}
@@ -347,7 +347,7 @@ class ShardedFullTests(unittest.TestCase):
                     mock.patch.object(RS, "write_merge_record"), contextlib.redirect_stdout(io.StringIO()):
                 RS._run_selected_main(["--layer", layer, "--graph", str(graph), "--base", "HEAD", "--head", "HEAD",
                                        "--tree", str(ROOT), "--out", str(self.dir / layer)])
-        self.assertEqual(seen, {"L0": 2, "L1": 8})
+        self.assertEqual(seen, {"L0": 3, "L1": 8})
 
     def sharded_result(self) -> dict:
         return {"base": "HEAD", "head": "HEAD", "level": "high", "full": [], "alarms": [], "docs_only": False,
@@ -817,6 +817,27 @@ class UnknownCostTierTests(unittest.TestCase):
         groups = RS.groups_for(whole + cases, seconds, 2)
         self.assertEqual(sorted(entry for group in groups for entry in group), sorted(whole + cases))
         self.assertLessEqual(max(sum(cost(entry) for entry in group) for group in groups), 12.0)
+
+    def test_repo_scan_guards_are_packed_by_rule_seconds_not_graph_seconds(self):
+        # #745：图里的守卫秒数是没有缓存时测的；照它装箱，两条守卫各占一箱，其余测试挤在一箱。
+        rules = {entry["nodeid"]: entry["seconds"] for entry in RS.planner.load_rules()["repo_scan"]}
+        browser = "tests/test_browser_process.py::BrowserProcessTests::test_repository_browser_launches_use_helper"
+        graph = mock.Mock(not_passed={}, tests={f"{DUPLICATE_GUARD_FILE}::test_inventory": {"seconds": 7.0},
+                                                f"{DUPLICATE_GUARD_FILE}::test_baseline": {"seconds": 1.17},
+                                                browser: {"seconds": 6.97}})
+        seen = {}
+
+        def run_pytest(tree, out, nodeids, seconds, *args, **kwargs):
+            seen.update(seconds)
+            return {"workers": 1, "rc": 0, "failed": [], "counts": {}, "seconds": 0.1}
+        out = Path(tempfile.mkdtemp(prefix="tia694-pack-"))
+        result = {"L0": {"checks": [], "tests": [DUPLICATE_GUARD_FILE, browser], "commands": []}}
+        with mock.patch.object(RS, "run_pytest", side_effect=run_pytest):
+            RS.execute_layer("L0", result, graph, ROOT, out, 3, out / "pycache")
+        self.assertEqual(seen[DUPLICATE_GUARD_FILE], rules[DUPLICATE_GUARD_FILE])
+        self.assertEqual(seen[browser], rules[browser])
+        # 整文件条目按规则秒数算，不再按图里各用例之和。
+        self.assertEqual(RS._entry_seconds(DUPLICATE_GUARD_FILE, seen, {}), rules[DUPLICATE_GUARD_FILE])
 
 
 class PerFileCheckTests(unittest.TestCase):
