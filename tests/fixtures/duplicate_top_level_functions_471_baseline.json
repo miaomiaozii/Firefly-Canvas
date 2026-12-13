@@ -1216,7 +1216,7 @@
         {
           "module": "tests/node_flow_browser.py",
           "ordinal": 1,
-          "ast_sha256": "923ea94cc1b1784b41baca477a758fa6ec68e4963a38999618739780988b41a9"
+          "ast_sha256": "02419e5a7570131d537198dc16accb49dabaf63153d074649c85a8940906df0e"
         },
         {
           "module": "tests/settings_browser.py",
@@ -1420,7 +1420,7 @@
         {
           "module": "tests/node_flow_browser.py",
           "ordinal": 1,
-          "ast_sha256": "6bae6e5e3d1c6a9434f42b6a66ea16aff17b444e345483fd47c26c35d70659cf"
+          "ast_sha256": "a43885f31a31f8af42c16fa1a779fcd6f3ae86c100cb0956dc046fabeb7f95c8"
         },
         {
           "module": "tests/settings_browser.py",

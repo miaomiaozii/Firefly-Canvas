@@ -57,6 +57,11 @@ function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
         history:historyRetry ? [failedLog] : [],
     };
     if (mode === 'epochs' || proofCase) server.revision_proof = {v:1, epoch:'A', segments:[], saved_revision:oldRevision};
+    if (mode === 'parallel') {
+        delete nodeIn(server, 'R').generationSubmissions;
+        server.history.push({id:'partial', type:'online-image', task_id:pending[0],
+            result_node_id:'R', status:'running', outputs:[paidOutput], created_at:now});
+    }
     const initial = structuredClone(server);
     const patches = [], posts = [], unexpected = [], confirmations = [];
     const heldReads = [], deliveredRevisions = [];
@@ -167,6 +172,7 @@ function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
         }
         if (method === 'POST' && url === submitUrl && !historyRetry) {
             posts.push({url, body:JSON.parse(options.body)});
+            if (mode === 'parallel') return new Promise(() => {});
             if (posts.length === 1) {
                 register();
                 throw new Error('registration committed but its response was lost');
@@ -217,6 +223,9 @@ function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
             if (proofCase === 'partial') proof.applied--;
             const ack = response(200, {...proof, revision:server.revision, updated_at:server.updated_at, epoch:server.revision_proof?.epoch,
                 saved:writesReachDisk, saved_revision:savedRevision, save_state:writesReachDisk ? 'saved' : 'saving'});
+            if (mode === 'parallel') ctx.applySmartTaskProgress(pending[0], {
+                phase:'receiving', bytes_done:patches.length * 65536, native_response:true,
+            });
             if (releasePatchResponse) await releasePatchResponse;
             return ack;
         }
@@ -340,6 +349,36 @@ function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
             diskSnapshot = structuredClone(server);
         },
         persisted:() => structuredClone(diskSnapshot), initial};
+}
+
+for (const [target, saved] of [['R', true], ['N', true], ['R', false]]) {
+    test(`#772 parallel submission on ${target} during partial progress, marker on disk: ${saved}`, async () => {
+        const f = fixture('parallel', [paidTask], [], 'missing');
+        await f.load();
+        f.releaseReads();
+        if (!saved) f.skipDiskWrites();
+        evaluate(f.ctx, "apiProviders = [{id:'fake', image_models:['m1']}]");
+        const settings = {engine:'api', apiKind:'image', provider_id:'fake', model:'m1', count:1};
+        let error;
+        void f.ctx.runApiGeneration('parallel', [], settings, f.live(target)).catch(e => { error = e; });
+        await tick();
+        assert.deepEqual(f.unexpected, []);
+        assert.deepEqual(pendingIds(f.live('R')), [paidTask]);
+        assert.ok(f.patches.length > 0);
+        if (!saved) {
+            assert.equal(f.posts.length, 0);
+            assert.equal(error?.smartSavePendingResume, true);
+            return;
+        }
+        assert.equal(f.posts.length, 1, String(error || 'no POST'));
+        const {body} = f.posts[0];
+        assert.equal(body.result_node_id, target);
+        assert.equal(nodeIn(f.persisted(), target).generationSubmissions[0].idempotencyKey, body.idempotency_key);
+        f.ctx.applySmartTaskProgress(paidTask, {phase:'receiving', bytes_done:999999});
+        assert.equal(f.ctx.hasDurableCanvasChanges(), false);
+        evaluate(f.ctx, "canvas.history.find(h => h.id === 'partial').outputs.push({output_id:'next'})");
+        assert.equal(f.ctx.hasDurableCanvasChanges(), true, 'new partial outputs remain durable');
+    });
 }
 
 for (const scenario of ['Z1 title', 'Z2 position', 'saved then overwritten', 'only second ACK lost', 'two reboots']) {

@@ -45,6 +45,56 @@
     function nodeIdsByPrefix(prefix){
         return [...document.querySelectorAll('.image-node')].map(el => el.dataset.id || '').filter(id => id.startsWith(prefix));
     }
+    async function parallelRegistrations(settings){
+        const node = id => evalCanvas().nodes.find(n => n.id === id);
+        for(const id of ['same', 'peer']){
+            evalCanvas().nodes.push({id, type:'smart-image', title:id, x:300, y:180, w:240, h:240,
+                images:[], promptDraftText:'parallel-test ' + id, runSettings:{...settings, count:1}});
+        }
+        render();
+        const posts = [];
+        let received = 0, clickedAt;
+        const original = window.fetch;
+        window.fetch = async (url, options) => {
+            const response = await original(url, options);
+            if(posts.length && options?.method === 'PATCH' && String(url).endsWith('/canvas') && response.ok){
+                // A poll result lands after the save froze its batch but before the client sees the ACK.
+                const log = evalCanvas().history.find(h => h.status === 'running');
+                if(log){
+                    received += 65536;
+                    applySmartTaskProgress(log.task_id, {phase:'receiving', bytes_done:received, native_response:true});
+                }
+            }
+            if(options?.method === 'POST' && String(url).endsWith('/image-generation-tasks')){
+                posts.push({target:JSON.parse(options.body).result_node_id, status:response.status,
+                    elapsed:Math.round(performance.now() - clickedAt)});
+            }
+            return response;
+        };
+        try {
+            for(const [id, count] of [['same',1], ['same',2], ['peer',1]]){
+                node(id).runSettings.count = !posts.length ? 4 : 1;
+                focusAndSelectNode(id);
+                assertion('ready to run: ' + id + count, await waitFor(() => !runSubmissionIsBusy(node(id)), 1500));
+                const index = posts.length;
+                clickedAt = performance.now();
+                document.querySelector('#runBtn').click();
+                const admitted = await waitFor(() => posts[index]?.target === id && posts[index].status === 202
+                    && posts[index].elapsed <= 4000, 4000);
+                assertion('parallel registration: ' + id + count, admitted, JSON.stringify({posts,
+                    received, dirty:hasDurableCanvasChanges(), deferred:smartPendingPersistenceKeys.size,
+                    toast:document.querySelector('#toast')?.textContent}));
+                if(!admitted) return;
+                if(index === 0){
+                    assertion('published partial', await waitFor(() => evalCanvas().history.some(h =>
+                        h.status === 'running' && h.outputs.length === 3), 5000));
+                }
+            }
+            assertion('parallel POSTs before provider release', received > 0 && posts.length === 3, posts);
+        } finally {
+            window.fetch = original;
+        }
+    }
     async function runInitial(){
         if(!await waitForLoaded()) return;
         // seed nodes: seed-prompt (text) -> seed-image (generated image)
@@ -177,6 +227,7 @@
         const savedSmartImage = canvasNode.find(n => n.id === smartImage?.id);
         result.diagnostics.push(`saved runSettings: ${JSON.stringify(savedSmartImage?.runSettings || null)}`);
         assertion('node settings persisted after save', savedSmartImage?.runSettings?.model === 'nano-banana-pro' && savedSmartImage?.runSettings?.provider_id === 'comfly', JSON.stringify(savedSmartImage?.runSettings));
+        await parallelRegistrations(seedImageNode.runSettings);
         await postResult();
     }
     window.addEventListener('error', event => {

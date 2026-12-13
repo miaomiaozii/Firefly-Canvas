@@ -279,6 +279,11 @@
     function durableSnapshotFromCanvas(canvas){
         const clean = clone(canvas || {});
         clean.nodes = (clean.nodes || []).map(durableNode);
+        // #772: a partial batch mirrors the pending task's progress in history.
+        // Polls during a save are not edits; outputs and submission markers still are.
+        for(const record of clean.history || []){
+            if(record?.status === 'running' && record.task_id) delete record.progress;
+        }
         return snapshotFromCanvas(clean);
     }
 

@@ -58,6 +58,10 @@ def seed_store(store: ProjectStore) -> str:
 
 
 def load_app(root: Path, store: ProjectStore):
+    import asyncio
+
+    parallel = asyncio.Event()
+    arrivals = 0
     app = harness.load_production_app(root, store)
     module = app.state.issue13_module
     # #185: 路由/生成代码在 router 模块自己的命名空间解析这些名字（_from_main 动态绑定），
@@ -70,11 +74,19 @@ def load_app(root: Path, store: ProjectStore):
         return str(kwargs.get('prompt') or (args[0] if args else '') or '')
 
     async def fake_image(*args, **kwargs):
+        nonlocal arrivals
         # 服务端以位置参数调用（prompt 在 args[0]），只捕 kwargs 会丢 prompt。
         record = dict(kwargs)
         if 'prompt' not in record:
             record['prompt'] = _prompt_of(args, kwargs)
         CAPTURED.append(record)
+        # Hold the last of four candidates until both later clicks reach the provider.
+        if 'parallel-test' in record['prompt']:
+            arrivals += 1
+            if arrivals == 6:
+                parallel.set()
+            if arrivals > 3:
+                await asyncio.wait_for(parallel.wait(), timeout=20)
         return {"type": "b64", "value": image_value, "mime_type": "image/png"}, {}
 
     providers = [
@@ -155,6 +167,8 @@ def main():
                 'errors': result.get('errors') or [],
                 'assertions': len(result.get('assertions') or []),
                 'captured_calls': len(CAPTURED),
+                'parallel_posts': next((row['actual'] for row in result.get('assertions', [])
+                                        if row['name'] == 'parallel POSTs before provider release'), []),
             }))
             for call in CAPTURED:
                 summary = {k: (v[:60] + '...' if isinstance(v, str) and len(v) > 60 else v) for k, v in call.items()}
