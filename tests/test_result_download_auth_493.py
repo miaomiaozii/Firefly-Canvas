@@ -1,5 +1,4 @@
 """Real submission → private checkpoint → original-task recovery, without app bootstrap."""
-import ast
 import asyncio
 import contextlib
 import copy
@@ -31,6 +30,7 @@ from app.services.multipart_edit_budget import multipart_edit_budget_scope
 from app.services.project_history_settlement import image_candidate_timeout, settle_with_readable_history
 from firefly_generation import requested_image_action
 from firefly_projects import ProjectStore
+from tests.source_definitions_support import exec_source_definitions
 
 BASE = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('_auth493_runtime', BASE / 'tests/test_soon_url_default_493.py')
@@ -44,21 +44,8 @@ PROVIDER = {'id': 'synthetic-auth-493', 'base_url': 'https://api.soonstudio.ai/v
 AMBIGUOUS = '无法核验原生成请求身份，不能安全取回；不会重新生成'
 
 
-def bind_result_auth_ast(path, names, ns):
-    tree = ast.parse((BASE / path).read_text(encoding='utf-8-sig'))
-    # Include explicitly named assignments so the isolated code uses the production binding without app bootstrap.
-    def binding(node):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return node.name
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            return node.targets[0].id
-        return None
-
-    bindings = [(binding(node), node) for node in tree.body]
-    chosen = [(name, node) for name, node in bindings if name in names]
-    assert len(chosen) == len(names) and {name for name, _ in chosen} == names
-    exec(compile(ast.Module(body=[node for _, node in chosen], type_ignores=[]), str(BASE / path), 'exec',
-                 dont_inherit=True, flags=__import__('__future__').annotations.compiler_flag), ns)
+bind_result_auth_ast = functools.partial(exec_source_definitions, encoding='utf-8-sig', require='once',
+                                         future_annotations=True)
 
 
 @pytest.fixture

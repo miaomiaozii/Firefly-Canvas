@@ -1,9 +1,9 @@
 """Evidence-bounded runtime routing; real function ASTs + installed HTTPX/httpcore, no main."""
-import ast
 import asyncio
 import base64
 import copy
 from contextvars import ContextVar
+import functools
 import gzip
 import hashlib
 import importlib.util
@@ -24,6 +24,8 @@ from fastapi import HTTPException
 from PIL import Image
 import pytest
 
+from tests.source_definitions_support import exec_source_definitions
+
 BASE = Path(__file__).parents[1]
 FIXTURES = BASE / 'tests/fixtures/soon-url-493'
 MODEL = 'gemini-3.1-flash-image-preview'
@@ -37,19 +39,8 @@ pipeline, no_outbound = previous.pipeline, previous.no_outbound
 transport = previous.transport
 
 
-def load_soon_runtime_ast(path, names, ns):
-    tree = ast.parse(Path(path).read_text(encoding='utf-8-sig'))
-    chosen = []
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            chosen.append(node)
-        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in node.targets):
-            chosen.append(node)
-    found = {n.name for n in chosen if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    found.update(t.id for n in chosen if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name))
-    assert names <= found, names - found
-    exec(compile(ast.Module(body=chosen, type_ignores=[]), str(path), 'exec'), ns)
-    return ns
+load_soon_runtime_ast = functools.partial(exec_source_definitions, encoding='utf-8-sig', classes=False,
+                                          multi_target_assignments=True, require='all')
 
 
 def soon_default_provider(**overrides):

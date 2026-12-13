@@ -41,22 +41,12 @@ from firefly_generation import (
     is_soon_provider, match_bounded_image_model_spec,
     match_seedream_image_spec, soon_image_size_alignment,
 )
+from tests.source_definitions_support import exec_source_definitions as bodies
 
 BASE = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location('_pipeline_transport493', BASE / 'app/services/image_transport.py')
 transport = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(transport)
-
-
-def bodies(path, names, ns):
-    tree = ast.parse((BASE / path).read_text(encoding='utf-8'))
-    chosen = [node for node in tree.body if (
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names
-        or isinstance(node, ast.Assign) and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names
-    )]
-    exec(compile(ast.Module(body=chosen, type_ignores=[]), path, 'exec'), ns)
-    return ns
 
 
 @pytest.fixture(autouse=True)

@@ -1,7 +1,7 @@
 """#493 audit P2: production AST bodies, installed SDK and MockTransport only."""
-import ast
 import asyncio
 from contextvars import ContextVar
+import functools
 import importlib.util
 import ipaddress
 import hashlib
@@ -28,6 +28,7 @@ from firefly_generation import (
     SOON_RUNWARE_NB3_MODEL, is_comfly_image_provider, is_gemini_nb3_native_route, is_soon_provider, match_bounded_image_model_spec,
     match_seedream_image_spec, soon_image_size_alignment,
 )
+from tests.source_definitions_support import exec_source_definitions
 
 BASE = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location('_t493_transport', BASE / 'app/services/image_transport.py')
@@ -35,20 +36,7 @@ SDK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SDK)
 
 
-def bind_poll_download_ast(path, names, ns):
-    tree = ast.parse((BASE / path).read_text(encoding='utf-8'))
-    # Keep production module bindings without importing an app that can read local configuration.
-    def binding(node):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return node.name
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            return node.targets[0].id
-        return None
-
-    bindings = [(binding(node), node) for node in tree.body]
-    selected = [(name, node) for name, node in bindings if name in names]
-    assert len(selected) == len(names) and {name for name, _ in selected} == set(names)
-    exec(compile(ast.Module(body=[node for _, node in selected], type_ignores=[]), path, 'exec'), ns)
+bind_poll_download_ast = functools.partial(exec_source_definitions, classes=False, require='once')
 
 
 @pytest.fixture
