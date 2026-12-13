@@ -24,8 +24,15 @@ def key(kind, provider_id, model, params):
     ratio = str(params.get('aspect_ratio') or '').strip()
     if not size and not (tier and ratio):
         return None
+    output_format = str(params.get('output_format') or '').lower()
+    action = params.get('image_parameters') or params
+    if isinstance(action, dict) and action.get('svg_layering') is not None:
+        # #681：原生 JSON 同含预览和附件；分开下载时无法凭顺序判断哪份是 SVG。
+        if kind == 'download':
+            return None
+        output_format = 'png+svg'
     # 白名单只包含接收路径和路由/规格，不落请求、URL、任务标识或凭据。
-    fields = [kind, provider_id, model, size, tier, ratio, str(params.get('output_format') or '').lower()]
+    fields = [kind, provider_id, model, size, tier, ratio, output_format]
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 

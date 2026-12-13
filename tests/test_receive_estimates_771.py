@@ -30,6 +30,11 @@ def test_recent_wire_sizes_are_private_and_partitioned_across_restarts_771(tmp_p
     assert sizes.lookup_bytes(reopened, native) == 50
     assert [sizes.lookup_bytes(reopened, k) for k in other] == [1, 2, 3, 4, 5]
     assert sizes.lookup_bytes(reopened, sizes.key('native', 'provider', 'model', {**params, 'prompt': ''})) == 50
+    default = {'size': '2048x2048', 'resolution': '2k', 'output_format': ''}
+    combined = sizes.key('native', 'provider', 'model', {**default, 'svg_layering': {}})
+    assert combined and combined != sizes.key('native', 'provider', 'model', default)
+    mixed = {**default, 'image_parameters': {'svg_layering': {}}}
+    assert sizes.key('download', 'provider', 'model', mixed) is None
     [file] = reopened.iterdir()
     rows = json.loads(file.read_text(encoding='utf-8'))
     assert rows[native] == [800, 10, 40, 50, 120]
