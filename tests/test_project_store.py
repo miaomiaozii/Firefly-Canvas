@@ -1317,6 +1317,22 @@ class ProjectStoreContractTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in history], ["generation-a", "generation-b"])
         self.assertEqual(history[-1]["prompt"], "乙（浏览器已同步）")
 
+    def test_missing_media_in_stale_browser_copy_does_not_override_trusted_history_773(self):
+        project_id = self.store.create_project("历史引用")["id"]
+        media = self.store.import_media(project_id, rgba_png((70, 130, 180, 255)), "output.png", "image/png")
+        self.store.complete_image_generation(
+            project_id, "result", [{"asset_id": media["asset_id"], "kind": "image"}],
+            {"id": "paid", "task_id": "task-1", "prompt": "server"},
+        )
+        trusted = self.store.open_project(project_id)["canvas"]["history"][0]
+        stale = {**trusted, "prompt": "client", "reference_asset_ids": ["missing"]}
+        self.apply_mutations(project_id, [{"op": "set_canvas_meta", "history": [stale]}])
+        self.assertEqual(self.store.open_project(project_id)["canvas"]["history"], [trusted])
+        with self.assertRaisesRegex(InvalidMutation, "项目媒体不存在: missing"):
+            self.apply_mutations(project_id, [{"op": "set_canvas_meta", "history": [
+                stale, {"id": "untrusted", "reference_asset_ids": ["missing"]},
+            ]}])
+
     def test_generation_result_cannot_overwrite_a_non_image_node(self):
         project = self.store.create_project("节点类型边界")
         media = self.store.import_media(project["id"], rgba_png((70, 130, 180, 255)), "image.png", "image/png")

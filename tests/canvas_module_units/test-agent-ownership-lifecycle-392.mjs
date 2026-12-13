@@ -1275,8 +1275,8 @@ test('classic PUT ack leaves a later compensating undo with explicit null and fa
     assert.equal(sent[1].nodes.find(node=>node.id==='prompt').promptEditedByUser,false);
 });
 
-test('R3b: invalid-media recovery drops only confirmed dangling references, never a late body or ownership',async()=>{
-    const e=editor();e.node().images=[{asset_id:'gone'},{asset_id:'live'}];e.edit('A',{userTouchedAt:1234,promptEditedByUser:true});
+test('#773 R3b: removal needs consent and preserves late body and ownership edits',async()=>{
+    const e=diskSaveEditor();e.node().images=[{asset_id:'gone'},{asset_id:'live'}];e.edit('A',{userTouchedAt:1234,promptEditedByUser:true});
     const remote=seed();remote.revision=5;remote.updated_at=500;
     e.ctx.fetch=async(url,options)=>{
         if(options?.method==='PATCH') return {ok:false,status:400,json:async()=>({detail:'项目媒体不存在：gone'})};
@@ -1287,12 +1287,110 @@ test('R3b: invalid-media recovery drops only confirmed dangling references, neve
     };
     assert.equal(await e.call('saveCanvas'),false);
     assert.equal(e.node().text,'B');assert.equal(e.node().userTouchedAt,2345);assert.equal(e.node().promptEditedByUser,true);
+    assert.deepEqual(Array.from(e.node().images,item=>item.asset_id),['gone','live']);
+    const sent=[];e.ctx.fetch=async(url,options)=>{
+        if(url.endsWith('/media')) return diskReply({items:[{asset_id:'live'}]});
+        sent.push(JSON.parse(options.body));
+        return diskReply(diskReceipt(6,6,'saved'));
+    };
+    assert.equal(await e.call('removeMissingProjectMedia'),true);
     assert.deepEqual(Array.from(e.node().images,item=>item.asset_id),['live']);
-    const sent=[];e.ctx.fetch=async(url,options)=>{sent.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({saved:true,revision:6, saved_revision:6,updated_at:600})};};
-    assert.equal(await e.call('saveCanvas'),true);
     const node=sent[0].mutations.find(item=>item.node?.id==='prompt').node;
     assert.equal(node.text,'B');assert.equal(node.userTouchedAt,2345);assert.deepEqual(node.images.map(item=>item.asset_id),['live']);
 });
+
+test('#773: a second rejection after explicit removal stops at the next asset',async()=>{
+    const e=diskSaveEditor();
+    let patches=0;
+    e.ctx.fetch=async(url,init)=>{
+        if(init?.method==='PATCH') return diskReply({detail:'项目媒体不存在: '+(++patches===1?'gone':'other')},400);
+        return diskReply(url.endsWith('/media')?{items:[]}:{canvas:seed()});
+    };
+    e.edit('keep',{images:[{asset_id:'gone'},{asset_id:'other'}]});
+    assert.equal(await e.call('saveCanvas'),false);
+    assert.equal(await e.call('removeMissingProjectMedia'),false);
+    assert.equal(await e.call('saveProjectCanvasUntilSettled'),false);
+    assert.equal(patches,2);
+    assert.deepEqual(e.state().nodes[0].images.map(item=>item.asset_id),['other']);
+    assert.equal(e.ctx.debouncedSaveTimer,null);
+    assert.equal(e.indicator.dataset.state,'missing-media');
+});
+
+test('#773: pending requests, originals, masks and paid outputs are diagnostic only',()=>{
+    const api=editor().ctx.FireflyProjectCanvasMutations;
+    for(const [node,path] of [
+        [{images:[{asset_id:'x',original_asset_id:'original'}]},'images[0].asset_id'],
+        [{images:[{asset_id:'x',output_id:'paid'}]},'images[0].asset_id'],
+        [{images:[{asset_id:'x'}],pendingTasks:[{taskId:'paid'}]},'images[0].asset_id'],
+        [{images:[{asset_id:'other',edit:{op:'color',algo_version:1,source_asset_id:'x'}}]},'images[0].edit.source_asset_id'],
+        [{generationSubmissions:[{imageReferenceAssetIds:['x']}]},'generationSubmissions[0].imageReferenceAssetIds[0]'],
+        [{maskAssetId:'x'},'maskAssetId'],
+        [{running:true,audio_reference_asset_ids:['x']},'audio_reference_asset_ids[0]'],
+    ]){
+        const sites=api.missingMediaReferences([{op:'upsert_node',node:{id:'node',...node}}],'x');
+        assert.equal(sites.length,1);
+        assert.equal(sites[0].path,path);
+        assert.equal(sites[0].field,null,path);
+    }
+});
+
+for(const scenario of ['references','paid','recovered','unconfirmed']){
+    test('#773: bounded missing media saves, persistent field and explicit recovery: '+scenario, async()=>{
+        const e=diskSaveEditor();
+        const retry=e.harness.element('projectSaveMediaRetry','button');
+        const remove=e.harness.element('projectSaveMediaRemove','button');
+        const hint=e.harness.element('projectSaveMediaHint');
+        const paid=scenario==='paid';
+        const sent=[];
+        let restored=false, healthy=false;
+        e.ctx.fetch=async(url,init)=>{
+            if(init?.method==='PATCH'){
+                sent.push(JSON.parse(init.body).mutations);
+                return healthy ? diskReply(diskReceipt(5,5,'saved')) : diskReply({detail:'项目媒体不存在: gone'},400);
+            }
+            if(url.endsWith('/media')) return diskReply({items:restored?[{asset_id:'gone'}]:[]},scenario==='unconfirmed'?503:200);
+            return diskReply({canvas:seed()});
+        };
+        e.live().history=[{id:'row',result_node_id:'prompt',...(paid ? {task_id:'paid',outputs:[{asset_id:'gone'}]} : {reference_asset_ids:['live','gone']})}];
+        e.edit('local',paid ? {images:[{asset_id:'gone',output_id:'output-1'}]} : {reference_asset_ids:['gone','live']});
+        const before=e.state();
+        assert.equal(await e.call('saveProjectCanvasUntilSettled'),false);
+        for(let n=0;n<4;n++){
+            e.call('scheduleSave');
+            await e.call('saveCanvas',{automatic:true});
+            e.call('setProjectSaveState','dirty','dirty');
+        }
+        assert.equal(sent.length,1);
+        assert.equal(e.ctx.debouncedSaveTimer,null);
+        assert.equal(e.ctx.contentDirty,true);
+        assert.equal(e.call('smartCanvasPendingState').journal.hasPending(),true);
+        assert.deepEqual(e.state(),before);
+        assert.match(e.message.textContent,/保存失败|Save failed/);
+        assert.equal(hint.hidden,false);
+        for(const part of ['gone','prompt','row',paid?'outputs[0].asset_id':'reference_asset_ids[1]']) assert.ok(hint.textContent.includes(part),hint.textContent);
+        assert.equal(retry.hidden,false);
+        assert.equal(remove.hidden,paid || scenario==='unconfirmed');
+        if(scenario==='references'){
+            healthy=true;
+            assert.equal(await e.call('removeMissingProjectMedia'),true);
+            assert.deepEqual(sent[1].find(m=>m.node).node.reference_asset_ids,['live']);
+            assert.deepEqual(sent[1].find(m=>m.history).history[0].reference_asset_ids,['live']);
+        }else{
+            restored=true;
+            assert.equal(await e.call('removeMissingProjectMedia'),false);
+            assert.deepEqual(e.state(),before);
+            assert.equal(await e.call('manualSaveCanvas'),false);
+            assert.equal(sent.length,2);
+            healthy=true;
+            e.edit('real edit');
+            assert.equal(await e.call('saveCanvas',{automatic:true}),true);
+            assert.equal(sent.at(-1).find(m=>m.node).node.text,'real edit');
+        }
+        assert.equal(hint.hidden,true);
+        assert.equal(retry.hidden,true);
+        assert.equal(remove.hidden,true);
+    });
+}
 
 test('R1c: acknowledged in-flight media content cannot mask a newer authoritative edit',async()=>{
     const initial=seed();Object.assign(initial.nodes[0],{type:'smart-image',images:[],generationSubmissions:[{idempotencyKey:'queued'}]});
@@ -1318,7 +1416,7 @@ test('R5c: ack retires local media rename so a newer remote rename or deletion r
     }
 });
 
-test('R3c: confirmed empty media library removes the last dangling reference without discarding body',async()=>{
+test('#773 R3c: consent with a confirmed empty library removes the last dangling reference without discarding body',async()=>{
     const e=editor();e.node().images=[{asset_id:'gone'}];e.edit('keep body');
     e.ctx.fetch=async(url,options)=>{
         if(options?.method==='PATCH') return {ok:false,status:400,json:async()=>({detail:'project media not found: gone'})};
@@ -1327,9 +1425,12 @@ test('R3c: confirmed empty media library removes the last dangling reference wit
         assert.equal(url, `/api/project-library/${remote.project_id}`);
         return {ok:true,status:200,json:async()=>({canvas:remote})};
     };
-    assert.equal(await e.call('saveCanvas'),false);assert.equal(e.node().text,'keep body');assert.equal(e.node().images.length,0);
-    e.ctx.fetch=async()=>({ok:true,status:200,json:async()=>({saved:true,revision:5, saved_revision:5,updated_at:500})});
-    assert.equal(await e.call('saveCanvas'),true);
+    assert.equal(await e.call('saveCanvas'),false);
+    assert.equal(e.node().images.length,1);
+    e.ctx.fetch=async url=>diskReply(url.endsWith('/media') ? {items:[]} : diskReceipt(5,5,'saved'));
+    assert.equal(await e.call('removeMissingProjectMedia'),true);
+    assert.equal(e.node().text,'keep body');
+    assert.equal(e.node().images.length,0);
 });
 
 test('R1d: first classic creation is journaled from the real loaded server anchor',async()=>{

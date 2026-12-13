@@ -254,6 +254,9 @@
             <button id="smartTitleEdit" class="smart-title-edit" type="button" title="重命名画布项目" aria-label="重命名画布项目"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>
             <div id="projectSaveState" class="project-save-state" hidden>
                 <span id="projectSaveMessage" role="status"></span>
+                <span id="projectSaveMediaHint" role="alert" hidden></span>
+                <button id="projectSaveMediaRetry" class="project-save-retry" type="button" aria-describedby="projectSaveMediaHint" data-i18n="smart.projectDiskSaveRetry" hidden>重试保存</button>
+                <button id="projectSaveMediaRemove" class="project-save-retry" type="button" aria-describedby="projectSaveMediaHint" data-i18n="smart.removeMissingMedia" hidden>移除失效引用</button>
                 <span id="projectSaveDiskHint" hidden></span>
                 <button id="projectSaveDiskRetry" class="project-save-retry" type="button" aria-describedby="projectSaveDiskHint" data-i18n="smart.projectDiskSaveRetry" hidden>重试保存</button>
             </div>

@@ -533,7 +533,59 @@
         }
     }
 
+    // Match ProjectStore._collect_asset_ids, not arbitrary strings (prompts can contain IDs).
+    // Only direct input fields are removable. Nested requests and result metadata are evidence.
+    function missingMediaReferences(mutations, assetId){
+        const sites = [];
+        if(!assetId) return sites;
+        const scalar = new Set(['asset_id','original_asset_id','originalAssetId','input_asset_id','inputAssetId',
+            'output_asset_id','outputAssetId','model_input_asset_id','modelInputAssetId','model_result_asset_id',
+            'modelResultAssetId','selection_asset_id','selectionAssetId','mask_asset_id','maskAssetId']);
+        const list = new Set(['asset_ids','assetIds','reference_asset_ids','referenceAssetIds',
+            'image_reference_asset_ids','imageReferenceAssetIds','video_reference_asset_ids','videoReferenceAssetIds',
+            'audio_reference_asset_ids','audioReferenceAssetIds']);
+        function inspect(record, scope){
+            if(!record || typeof record !== 'object') return;
+            const node = scope === 'nodes';
+            const active = record.running || record.pending || record.pendingTasks?.length || record.generationSubmissions?.length
+                || ['running','pending','queued','generated_pending_download'].includes(record.status);
+            const editable = record.id && !active && !record.task_id && !record.taskId;
+            function add(path, field){
+                sites.push({scope, id:record.id, nodeId:node ? record.id : record.result_node_id,
+                    path, field:editable && field || null});
+            }
+            function visit(value, prefix){
+                if(!value || typeof value !== 'object') return;
+                if(value.asset_id && value.edit?.op === 'color' && value.edit.algo_version === 1 && value.edit.source_asset_id === assetId){
+                    add((prefix ? prefix+'.' : '')+'edit.source_asset_id',null);
+                }
+                for(const [key,child] of Object.entries(value)){
+                    const path = Array.isArray(value) ? prefix+'['+key+']' : (prefix ? prefix+'.' : '')+key;
+                    if(typeof child === 'string' && child.trim() === assetId && scalar.has(key)){
+                        const input = node && /^images\[\d+\]\.asset_id$/.test(path) && child === assetId
+                            && !value.output_id && !value.outputId && !value.task_id && !value.taskId && !value.edit
+                            && !Object.keys(value).some(name => (name !== 'asset_id' && scalar.has(name)) || list.has(name));
+                        add(path, input ? 'images' : null);
+                    }
+                    if(Array.isArray(child) && list.has(key)){
+                        child.forEach((item,index)=>{
+                            if(typeof item === 'string' && item.trim() === assetId) add(path+'['+index+']', prefix ? null : key);
+                        });
+                    }
+                    if(child && typeof child === 'object') visit(child,path);
+                }
+            }
+            visit(record,'');
+        }
+        for(const mutation of mutations){
+            if(mutation.op === 'upsert_node') inspect(mutation.node,'nodes');
+            if(mutation.op === 'set_canvas_meta') for(const row of mutation.history || []) inspect(row,'history');
+        }
+        return sites;
+    }
+
     return {
+        missingMediaReferences,
         mergeCanvasValue:mergeThreeWay,
         originalDeletionReadSet,
         projectCanvasWithMutations,

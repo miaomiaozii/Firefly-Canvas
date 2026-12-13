@@ -5611,13 +5611,6 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         raise InvalidMutation("生成历史必须是数组")
                     if self._contains_external_media_reference(incoming_history):
                         raise InvalidMutation("生成历史只能引用项目媒体资源 ID")
-                    for asset_id in self._collect_asset_ids(incoming_history):
-                        try:
-                            self.media_record(project_id, asset_id)
-                        except ProjectDocumentUnavailable:
-                            raise
-                        except ProjectStoreError as exc:
-                            raise MissingMutationMedia(f"项目媒体不存在: {asset_id}") from exc
                     # Top-level task_id records are server-owned generation terminal markers. A canvas save may
                     # round-trip an existing marker, but it may neither invent nor rewrite one; otherwise a client
                     # could forge success and erase a paid active task from pendingTasks/restart recovery.
@@ -5642,8 +5635,10 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                         if isinstance(task, dict) and str(task.get("taskId") or task.get("task_id") or "")
                     }
                     incoming = []
+                    client_records = []
                     for item in copy.deepcopy(incoming_history[-5000:]):
                         if not isinstance(item, dict):
+                            client_records.append(item)
                             incoming.append(item)
                             continue
                         item_id = str(item.get("id") or "")
@@ -5660,7 +5655,17 @@ class ProjectStore(ProjectDeletionMixin, ProjectCleanupMixin, ProjectVersionsMix
                             item.pop(WITHDRAWN_HISTORY_REFS, None)
                             item.pop("result_detached_reason", None)
                             soon_h3_usage.replace_history_usage(item, {})
+                            client_records.append(item)
                             incoming.append(item)
+                    # #773: stale references in a discarded browser copy must not veto an
+                    # unrelated edit. Server-owned task records are never rewritten here.
+                    for asset_id in self._collect_asset_ids(client_records):
+                        try:
+                            self.media_record(project_id, asset_id)
+                        except ProjectDocumentUnavailable:
+                            raise
+                        except ProjectStoreError as exc:
+                            raise MissingMutationMedia(f"项目媒体不存在: {asset_id}") from exc
                     incoming_by_id = {
                         str(item.get("id")): item
                         for item in incoming

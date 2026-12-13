@@ -8450,6 +8450,12 @@ function markContentDirty(){
     if(canvas?.format !== 'firefly-canvas-v1' || canvas.versionRestoreRequiresReload) return;
     if(canvasProjectGone) return;  // #377：项目已经没了，不再排新的自动保存
     contentDirty = true;
+    if(missingMediaBlocksSave(smartCanvasPendingState.current)){
+        clearTimeout(debouncedSaveTimer);
+        debouncedSaveTimer = null;
+        renderProjectSaveState();
+        return;
+    }
     scheduleDebouncedSave();
     if(canvas?.format === 'firefly-canvas-v1') setProjectSaveState('dirty', tr('smart.projectDirty'));
 }
@@ -8501,14 +8507,37 @@ function setProjectSaveState(state, text){
     indicator.dataset.workspaceText = text;
     renderProjectSaveState();
 }
+function missingMediaBlocksSave(state){
+    return Boolean(state?.missingMedia && state.missingMedia.seq === state.journal.checkpoint().seq);
+}
+function renderMissingProjectMedia(issue){
+    const hint = document.getElementById('projectSaveMediaHint');
+    if(hint){
+        hint.hidden = !issue;
+        const lines = issue ? [trf('smart.projectSaveMissingMedia',{id:issue.assetId || '?'}),
+            ...issue.sites.map(site => (site.scope === 'history' ? (site.nodeId || '')+' · history['+site.id+']' : site.id)+'.'+site.path)] : [];
+        const text = lines.join('\n');
+        if(hint.textContent !== text) hint.textContent = text;
+    }
+    const retry = document.getElementById('projectSaveMediaRetry');
+    const remove = document.getElementById('projectSaveMediaRemove');
+    if(retry) retry.hidden = !issue;
+    if(remove) remove.hidden = !issue?.removable;
+    for(const button of [retry,remove]){
+        if(button) button.disabled = Boolean(canvasSyncInFlight || issue?.checking);
+    }
+}
 function renderProjectSaveState(){
     const indicator = document.getElementById('projectSaveState');
     if(!indicator) return;
     const workspace = smartCanvasPendingState.current;
     const disk = !workspace?.revisionConflict && projectCanvasDiskPending(workspace) ? workspace.disk : null;
     const failed = disk?.failed === true;
-    const state = workspace?.revisionConflict ? 'error' : disk ? (failed ? 'disk-failed' : 'saving') : indicator.dataset.workspaceState;
-    const text = workspace?.revisionConflict ? tr('smart.canvasUnknownSave')
+    const missing = !workspace?.revisionConflict && workspace?.missingMedia;
+    renderMissingProjectMedia(missing);
+    const state = workspace?.revisionConflict ? 'error' : missing ? 'missing-media'
+        : disk ? (failed ? 'disk-failed' : 'saving') : indicator.dataset.workspaceState;
+    const text = workspace?.revisionConflict ? tr('smart.canvasUnknownSave') : missing ? tr('smart.projectSaveFailed')
         : disk ? tr(failed ? 'smart.projectNotSavedToDisk' : 'smart.projectSaving') : indicator.dataset.workspaceText || '';
     indicator.hidden = canvas?.format !== 'firefly-canvas-v1';
     if(state) indicator.dataset.state = state;
@@ -8593,6 +8622,7 @@ async function manualSaveCanvas(){
         smartSaveButton.disabled = true;
     }
     try {
+        if(state.missingMedia) state.missingMedia.seq = null;
         const saved = await saveProjectCanvasUntilSettled({retryMedia:true, allowPartial:true});
         if(!projectCanvasSaveIsCurrent(state)) return false;
         const failures = [...(state.mediaFailures?.values() || [])].flat().length;
@@ -8622,7 +8652,7 @@ async function saveProjectCanvasUntilSettled({maxAttempts=4, retryMedia=false, a
         const saved = await saveCanvas({automatic:false, allowPartial});
         if(!projectCanvasSaveIsCurrent(state)) return false;
         // The journal can be settled before the disk. Generation/undo must still wait for proof.
-        if(projectCanvasDiskPending(state)) return false;
+        if(projectCanvasDiskPending(state) || missingMediaBlocksSave(state)) return false;
         if(state.mediaFailures?.size && !contentDirty) return allowPartial && saved === true;
         if(saved === true && !hasDurableCanvasChanges()) return true;
     }
@@ -9080,9 +9110,66 @@ function scheduleProjectMediaRetry(state){
         }
     }, Math.max(100, due - Date.now()));
 }
+function missingMediaRemovable(issue, server){
+    if(!issue.sites.length || issue.sites.some(site => !site.field)) return false;
+    const paid = row => Array.isArray(row?.outputs) && row.outputs.some(item => item?.asset_id === issue.assetId);
+    if(server.history_unavailable || server.history?.some(paid) || canvas.history?.some(paid)) return false;
+    return !issue.sites.some(site => {
+        if(site.scope === 'history') return server.history?.some(row => row?.id === site.id && (row.task_id || row.taskId));
+        const node = server.nodes?.find(item => item.id === site.id);
+        return node?.running || node?.pending || node?.pendingTasks?.length || node?.generationSubmissions?.length;
+    });
+}
+async function confirmMissingProjectMedia(issue,server){
+    if(!missingMediaRemovable(issue,server) || !await refreshProjectMediaLibraryItems()) return false;
+    return canvasState.projectMediaLibrary.items.every(item => item?.asset_id && item.asset_id !== issue.assetId);
+}
+async function removeMissingProjectMedia(){
+    const state = smartCanvasPendingState();
+    const issue = state.missingMedia;
+    if(!issue?.removable || issue.checking || canvasSyncInFlight || !projectCanvasSaveIsCurrent(state)) return false;
+    issue.checking = true;
+    renderProjectSaveState();
+    try {
+        // #773: consent covers only the displayed occurrences. A restore or another edit
+        // while the catalog is in flight must never make a different reference disposable.
+        const confirmed = await confirmMissingProjectMedia(issue,state.server);
+        if(!projectCanvasSaveIsCurrent(state) || state.missingMedia !== issue || canvasSyncInFlight) return false;
+        issue.removable = false;
+        if(!confirmed || !missingMediaRemovable(issue,state.server)) return false;
+        const changes = new Map();
+        for(const site of issue.sites){
+            const records = site.scope === 'nodes' ? canvasState.nodes : canvas.history;
+            const matches = records?.filter(record => record.id === site.id);
+            if(matches?.length !== 1) return false;
+            const record = matches[0];
+            if(changes.has(record)) continue;
+            const mutation = site.scope === 'nodes' ? {op:'upsert_node',node:record} : {op:'set_canvas_meta',history:[record]};
+            const live = projectCanvasMutationClient().missingMediaReferences([mutation],issue.assetId);
+            const shown = issue.sites.filter(item => item.scope === site.scope && item.id === site.id);
+            if(JSON.stringify(live) !== JSON.stringify(shown)) return false;
+            changes.set(record,new Set(live.map(item => item.field)));
+        }
+        pushUndo();
+        for(const [record,fields] of changes){
+            for(const field of fields){
+                if(field === 'images'){
+                    Object.assign(record,filterDanglingProjectMediaImages([record],issue.assetId).nodes[0]);
+                } else record[field] = record[field].filter(item => typeof item !== 'string' || item.trim() !== issue.assetId);
+            }
+        }
+        scheduleSave();
+        render();
+        return await manualSaveCanvas();
+    } finally {
+        issue.checking = false;
+        if(projectCanvasSaveIsCurrent(state)) renderProjectSaveState();
+    }
+}
 async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
     // Freeze intent, server shadow and journal seq before the first await: archival can overlap edits and server updates.
     const batch = freezeSmartCanvasSave();
+    if(missingMediaBlocksSave(batch.state)) return {saved:false, hasLateChanges:false};
     const isCurrent = () => projectCanvasSaveIsCurrent(batch.state) && batch.epoch === batch.state.authorityEpoch;
     if(batch.state.saveAwaitingAuthorityRevision && !batch.state.journal.hasPending() && !hasDurableCanvasChanges()){
         return {accepted:true, saved:!projectCanvasDiskPending(batch.state), partial:Boolean(batch.state.mediaFailures?.size), hasLateChanges:false};
@@ -9167,8 +9254,8 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
                 const errBody = await response.json().catch(() => ({}));
                 const detail = typeof errBody?.detail === 'string' ? errBody.detail : '';
                 if(/项目媒体不存在|project media not found/i.test(detail)){
-                    return {status:400, invalidMutation:true, invalidMutationMessage:detail,
-                        invalidMediaId:detail.match(/[:：]\s*([A-Za-z0-9._-]{1,200})\s*$/)?.[1] || ''};
+                    const assetId = detail.match(/[:：]\s*([A-Za-z0-9._-]{1,200})\s*$/)?.[1] || '';
+                    return {status:400, invalidMutation:true, assetId, sites:mutationClient.missingMediaReferences(mutations,assetId)};
                 }
             }
             if(!response.ok) throw new Error(await responseErrorMessage(response, tr('smart.toastSaveFail')));
@@ -9187,41 +9274,23 @@ async function saveCoreCanvasIncrementally(storageCanvas, rollbackRetries=0){
         markCanvasProjectGone();
         return {saved:false, hasLateChanges:false};
     }
-    // #62 C-4 / #392: recover only confirmed dangling media. A rejected
-    // mutation is not an acknowledgement of unrelated body/ownership edits.
+    // #62 C-4 / #392 / #773: rejection attests only one ID, never other media or
+    // body/ownership edits. Only a new durable edit or explicit retry reopens this checkpoint.
     if(flushResult.response?.invalidMutation){
         const projectId = batch.state.projectId;
-        const current = () => projectCanvasSaveIsCurrent(batch.state);
+        const {assetId,sites} = flushResult.response;
+        const issue = {assetId,sites,seq:batch.checkpoint.seq,removable:false};
+        batch.state.missingMedia = issue;
+        renderProjectSaveState();
         try {
             const res = await fetch(`/api/project-library/${encodeURIComponent(projectId)}`);
-            const serverCanvas = res.ok ? (await res.json()).canvas : null;
-            if(!current()) return {saved:false, hasLateChanges:false};
-            if(serverCanvas?.project_id === projectId && Array.isArray(serverCanvas.nodes)){
-                applyMergedServerCanvas(serverCanvas);
-                if(!current()) return {saved:false, hasLateChanges:false};
-                const mediaId = flushResult.response.invalidMediaId;
-                // A rejection only attests one ID. Never sanitize unrelated
-                // local media or acknowledge any of the rejected edit batch.
-                if(mediaId && await refreshProjectMediaLibraryItems() && current()){
-                    const restoredNodes = filterDanglingProjectMediaImages(canvasState.nodes, mediaId);
-                    if(restoredNodes.dropped > 0){
-                        canvasState.nodes = restoredNodes.nodes;
-                        canvas.nodes = canvasState.nodes;
-                        observeSmartCanvasPending();
-                        scheduleStateSave();
-                        render();
-                        toast(tr('smart.projectSaveMissingMedia'));
-                        return {saved:false, hasLateChanges:true};
-                    }
-                }
+            const server = res.ok ? (await res.json()).canvas : null;
+            if(isCurrent() && server?.project_id === projectId && Array.isArray(server.nodes)){
+                issue.removable = await confirmMissingProjectMedia(issue,server) && isCurrent();
             }
-        } catch(error){
-            // #348: leave the rejected edit pending; the save error is shown below.
-            console.warn('[canvas] media repair unavailable', error);
+        } catch {
+            // #348: a failed GET cannot establish absence. Keep the rejected edit pending.
         }
-        if(!current()) return {saved:false, hasLateChanges:false};
-        setProjectSaveState('error', tr('smart.projectConflict'));
-        toast(flushResult.response?.invalidMutationMessage || tr('smart.toastSaveFail'));
         return {saved:false, hasLateChanges:false};
     }
     if(!flushResult.accepted){
@@ -9287,6 +9356,7 @@ async function saveCanvas({automatic=false, allowPartial=false}={}){
             result = await saveCoreCanvasIncrementally(storageCanvas);
             if(!projectCanvasSaveIsCurrent(state)) return false;
             if(result.accepted){
+                delete state.missingMedia;
                 result.saved = !projectCanvasDiskPending(state);
                 contentDirty = false;
                 clearTimeout(debouncedSaveTimer);
@@ -21686,6 +21756,8 @@ smartSaveButton?.addEventListener('click', event => {
     event.preventDefault();
     void manualSaveCanvas();
 });
+document.getElementById('projectSaveMediaRetry')?.addEventListener('click', () => { void manualSaveCanvas(); });
+document.getElementById('projectSaveMediaRemove')?.addEventListener('click', () => { void removeMissingProjectMedia(); });
 document.getElementById('projectSaveDiskRetry')?.addEventListener('click', () => {
     void retryProjectCanvasDiskSave();
 });

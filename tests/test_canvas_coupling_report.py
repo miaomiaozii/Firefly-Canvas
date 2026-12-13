@@ -233,9 +233,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #681: each upscale step checks the original asset and links its own result.
         # #681: only the download owner may turn a companion file into a download.
         self.assertEqual(rev["reverse_names"], 301)
-        self.assertEqual(rev["reverse_core_refs"], 1119)
+        self.assertEqual(rev["reverse_core_refs"], 1120)
         self.assertEqual(rev["core_dominant_names"], 197)
-        self.assertEqual(rev["core_dominant_core_refs"], 905)
+        self.assertEqual(rev["core_dominant_core_refs"], 906)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):
@@ -255,7 +255,8 @@ class CanvasCouplingReportTests(unittest.TestCase):
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))
         self.assertEqual(rows[("canvas-generation-tasks.js", "smartPendingTasks")]["core_refs"], 36)
         self.assertEqual(rows[("canvas-media-history.js", "smartHistoryTaskId")]["core_refs"], 2)
-        self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 35)
+        # #773: removing a confirmed set of stale references is one user undo action.
+        self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 36)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),
                                            ("clearSmartFailedGenerationTasks", 2, 2),
