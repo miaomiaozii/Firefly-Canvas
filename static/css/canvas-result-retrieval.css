@@ -34,6 +34,8 @@
 .retrieval-single > .thumb-grid { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr); width:100%; padding:0; max-height:none; }
 .retrieval-single .retrieval-slot { position:relative; min-width:0; min-height:0; gap:4px; border-radius:12px; }
 .retrieval-single .retrieval-slot > * { flex-shrink:0; }
+/* #771：节点槽按内容收高时，细条和同色底框之间仍要有空隙。 */
+.image-node .retrieval-slot:has(> .receive-estimate) { padding-block:6px; }
 /* Only explicitly opened error details may cover the compact information block. */
 /* #645：标题占顶部 24px、正文的滚动区从它下面开始，长说明滚到哪里都不叠字；
    两者都脱离排版流，details 用 min-height 占住收起时那一行，展开不改格子高度。批量槽位同此写法。 */
