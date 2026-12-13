@@ -247,6 +247,45 @@ def test_midstream_disconnect_resume_or_restart(fixture, range_supported):
     assert Path(f.store.media_record(f.project, record['outputs'][0]['asset_id'])['path']).read_bytes() == content
 
 
+def test_771_only_unknown_download_length_uses_previous_complete_file(fixture):
+    f = fixture
+    f.history['request_payload'] = {'size': '1024x1024', 'resolution': '1k', 'aspect_ratio': '1:1', 'output_format': 'png'}
+    seed, content = retrieval_result_png(), retrieval_result_png(large=True)
+    seen = []
+
+    class Probe(Body):
+        async def __aiter__(self):
+            yield self.content[:16]
+            items = f.queue.public(f.queue.load(f.history['id']))['items']
+            seen.append(next(i for i in items if i['status'] == 'downloading'))
+            yield self.content[16:]
+
+    def respond(request):
+        slot = request.url.params['slot']
+        if slot == 'seed':
+            if 'Range' not in request.headers:
+                return httpx.Response(200, headers={'ETag': '"v1"'}, stream=Body(seed[:16], fail=True))
+            assert request.headers['Range'] == 'bytes=16-'
+            headers = {'ETag': '"v1"', 'Content-Range': f'bytes 16-{len(seed)-1}/{len(seed)}'}
+            return httpx.Response(206, headers=headers, stream=Body(seed[16:]))
+        headers = {'Content-Length': str(len(content))} if slot == 'known' else {}
+        return httpx.Response(200, headers=headers, stream=Probe(content))
+
+    network(f, respond)
+
+    async def run():
+        candidates = [{'type': 'url', 'value': URL + '&slot=' + slot} for slot in ('seed', 'unknown', 'known')]
+        await f.queue.checkpoint(f.project, f.history, candidates, {'task_id': 'upstream-original'}, PROVIDER)
+        for item in f.queue.load(f.history['id'])['items']:
+            await f.queue.archive(f.history['id'], item['id'])
+
+    asyncio.run(run())
+    unknown, known = seen
+    assert known['total_bytes'] == len(content) and 'estimated_bytes' not in known
+    assert unknown['total_bytes'] is None
+    assert unknown['estimated_bytes'] == len(seed)
+
+
 def test_corrupt_image_never_committed_and_exact_retry_budget(fixture):
     f = fixture
     network(f, lambda request: httpx.Response(200, headers={'Content-Length': '9', 'ETag': '"bad"'}, stream=Body(b'not image')))

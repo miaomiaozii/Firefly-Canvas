@@ -2313,6 +2313,9 @@ function smartHistoryLogCardHtml(log, historyIndex){
             statusClass = '';
             statusText = tr('smart.stUnknown');
         }
+        // #771：已有候选占用缩略区时，仍在接收的同批结果不能挤掉预览。
+        const remainingEstimate = !originalDeleted && !retrievalSummary && ((pending && first) || log.status === 'running')
+            ? nativeReceiveEstimateHtml(log.progress) : '';
         let thumbHtml = '';
         if(originalDeleted){
             thumbHtml = `<div class="log-thumb-square log-thumb-deleted"><div class="log-deleted-media"><svg class="ico" aria-hidden="true"><use href="#i-image-off"/></svg><span>${escapeHtml(tr('canvas.originalDeleted'))}</span></div></div>`;
@@ -2391,6 +2394,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
             ${thumbHtml}
             <div class="log-prompt-data" hidden data-prompt="${escapeAttr(log.prompt || '')}"></div>
             <div class="log-main"${subLineTitle}>
+                ${remainingEstimate}
                 ${!retrievalRow || log._retrievalFirst ? retrievalSummary : ''}
                 <div class="log-meta">
                     <span class="log-chip ${statusClass}">${escapeHtml(statusText)}</span>

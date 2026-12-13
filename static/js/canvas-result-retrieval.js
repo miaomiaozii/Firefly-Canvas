@@ -106,9 +106,11 @@ var canvasResultRetrieval = (function () {
         const status = `<span>${ordinal ? `<span aria-hidden="true">${esc(ordinal)} · </span>` : ''}<span role="status">${esc(phase(group,item))}</span></span>`;
         const mb = value => `${(Number(value) / (1024 * 1024)).toFixed(1)} MB`;
         const bytes = Number.isFinite(item.downloaded_bytes) ? `${mb(item.downloaded_bytes)}${Number.isFinite(item.total_bytes) ? ` / ${mb(item.total_bytes)}` : ''}` : '';
+        const estimate = item.total_bytes == null && item.estimated_bytes && (item.status === 'downloading' || item.status === 'retrying')
+            ? receiveEstimateHtml(item.downloaded_bytes, item.estimated_bytes) : '';
         const settled = terminal(item) || item.status === 'succeeded';
         const actions = settled ? '' : `${button(group,item)}<small>${esc(ttl(item)).replace(/\d+ 小时 \d+ 分$/, segment('$&'))}</small>`;
-        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" data-retrieval-slot-history="${esc(group.history_id)}" role="group" aria-label="${esc(label)}">${status}${actions}${bytes ? `<small>${esc(bytes)}</small>` : ''}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
+        return `<div class="retrieval-slot" style="${esc(style)}" data-retrieval-slot="${esc(item.id)}" data-retrieval-slot-history="${esc(group.history_id)}" role="group" aria-label="${esc(label)}">${status}${actions}${estimate || (bytes ? `<small>${esc(bytes)}</small>` : '')}${item.error ? `<details><summary>${text('失败说明','Error details')}</summary><span>${esc(item.error)}</span></details>` : ''}</div>`;
     }
     function batchHtml(group, offerSingle) {
         const n = remaining(group).length;

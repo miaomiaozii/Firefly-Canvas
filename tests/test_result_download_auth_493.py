@@ -21,7 +21,7 @@ from weakref import WeakValueDictionary
 import pytest
 
 from app.media_types import TRACKED_IMAGE_OUTPUT_FORMATS, validated_image_format_metadata
-from app.services import soon_h3_fal, soon_native_recovery, soon_runware
+from app.services import receive_estimates, soon_h3_fal, soon_native_recovery, soon_runware
 from app.services.generation_failures import (
     ImageSubmitNotSent, MultipartSizeFailure, SoonH3SubmitRejected, UpstreamImageFailure,
     describe_failure, provider_failure, redact_failure_detail,
@@ -65,6 +65,7 @@ def bind_result_auth_ast(path, names, ns):
 def auth(runtime, monkeypatch, tmp_path):
     ns = runtime
     ns['ContextVar'] = ContextVar
+    ns['receive_estimates'] = receive_estimates
     bind_result_auth_ast('app/core.py', {'strip_auth_scheme', 'bearer_auth_value', 'extract_task_id_from_text'}, ns)
     bind_result_auth_ast('app/services/providers.py', {'_AGENT_BATCH_QUOTA_AUTH', 'api_headers'}, ns)
     bind_result_auth_ast('app/services/generation.py', {'IMAGE_POLL_RECEIPT', '_REFERENCE_PREPARATION',

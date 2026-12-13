@@ -26,7 +26,7 @@ import httpx
 from firefly_json_io import write_json_atomic
 from firefly_projects import InvalidMutation, ProjectHistoryUnavailable, ProjectNotFound, ProjectStoreError
 from app.media_types import TRACKED_IMAGE_OUTPUT_FORMATS, validated_image_format_metadata
-from app.services import download_route
+from app.services import download_route, receive_estimates
 from app.services.project_history_settlement import settle_with_readable_history
 
 MAX_BYTES = 1024 * 1024 * 1024
@@ -761,6 +761,9 @@ class ResultDownloads:
                 'can_retrieve': bool(item.get('url')) and status in {'pending', 'failed', 'expired'},
                 'downloaded_bytes': item.get('downloaded_bytes'), 'total_bytes': item.get('total_bytes', item.get('expected_bytes')),
                 'transport_metrics': copy.deepcopy(item.get('transport_metrics'))})
+            if (status in {'downloading', 'retrying'} and item.get('estimated_bytes')
+                    and not items[-1]['total_bytes'] and not item.get('expected_bytes')):
+                items[-1]['estimated_bytes'] = item['estimated_bytes']
             # #581: index orders the settled list; it does not identify the generating candidate.
             if 'candidate_index' in item:
                 items[-1]['candidate_index'] = item['candidate_index']
@@ -954,6 +957,11 @@ class ResultDownloads:
                 return []  # Only the requested subset was retrieved.
             return await run_blocking_to_completion(self._import_layer_batch, queue, agent_recovery)
 
+    @staticmethod
+    def _receive_key(queue):
+        return receive_estimates.key('download', queue.get('provider_id'), queue.get('model'),
+                                     queue['history'].get('request_payload'))
+
     def _import_layer_batch(self, queue, agent_recovery):
         from app.services.layer_split_results import archive_layers, read_layer, MAX_BATCH_BYTES
         project_id, history_id = queue['project_id'], queue['history_id']
@@ -986,6 +994,10 @@ class ResultDownloads:
             self.save(latest)
         for path in paths:
             path.unlink(missing_ok=True)
+        # 成组校验、归档通过前，单个暂存文件还不能当成一次成功下载。
+        sample_key = self._receive_key(queue)
+        for data in images:
+            receive_estimates.record_success(getattr(self.app, 'DATA_DIR', None), sample_key, len(data))
         return outputs
 
     async def archive(self, history_id, item_id, *, refresh=None, agent_recovery=False,
@@ -1036,6 +1048,12 @@ class ResultDownloads:
                         pass
                 item.setdefault('transport_metrics', []).append(record)
                 item['transport_metrics'] = item['transport_metrics'][-128:]
+            sample_key = self._receive_key(queue)
+            data_dir = getattr(self.app, 'DATA_DIR', None)
+            estimate = await asyncio.to_thread(receive_estimates.lookup_bytes, data_dir, sample_key)
+            item.pop('estimated_bytes', None)
+            if estimate:
+                item['estimated_bytes'] = estimate
             for attempt in range(4):
                 await settle_with_readable_history(asyncio.to_thread, self.validate, queue, queue['project_id'], **scope)
                 item.update(status='downloading' if attempt == 0 else 'retrying', error='')
@@ -1091,7 +1109,7 @@ class ResultDownloads:
                     item.update(actual_sha256=digest, status='succeeded', error='', downloaded_bytes=path.stat().st_size)
                     save()
                     path.unlink(missing_ok=True)
-                    return item['output']
+                    break
                 except ResultLinkExpired:
                     item.update(status='recovering', error=EXPIRED)
                     save()
@@ -1124,7 +1142,11 @@ class ResultDownloads:
                         raise ProjectStoreError(item['error']) from None
                 if attempt < 3:
                     await retry_delay(BACKOFF[attempt])
-            raise ResultLinkExpired(EXPIRED)
+            else:
+                raise ResultLinkExpired(EXPIRED)
+            # #771：统计放在重试循环外。续传和分片只能记完整文件，不能记最后一个响应。
+            await asyncio.to_thread(receive_estimates.record_success, data_dir, sample_key, item['downloaded_bytes'])
+            return item['output']
 
     @staticmethod
     def _digest(path):

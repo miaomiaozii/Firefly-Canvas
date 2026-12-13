@@ -81,8 +81,13 @@ def _submit_nb3_format_705(h, requested=None, *, model=_NB3, count=1, reference=
 @pytest.mark.parametrize('known_length,fmt,with_ref,other_gateway', [
     (True, 'png', False, False), (False, 'webp', True, False), (True, 'png', True, True),
 ])
-def test_711_native_progress_while_response_is_in_flight(soon_edits_590, known_length, fmt, with_ref, other_gateway):
+def test_711_native_progress_while_response_is_in_flight(
+        soon_edits_590, tmp_path, known_length, fmt, with_ref, other_gateway):
+    import main
+    from app.services import receive_estimates
+
     h = soon_edits_590
+    h.monkeypatch.setattr(main, 'DATA_DIR', str(tmp_path))
     if other_gateway:
         h.provider['base_url'] = 'https://gemini-gateway.invalid/v1'
     h.provider.update(image_models=[_NB3], image_model_capabilities={}, model_protocols={_NB3: 'gemini'})
@@ -107,12 +112,17 @@ def test_711_native_progress_while_response_is_in_flight(soon_edits_590, known_l
         return httpx.Response(200, headers=headers, stream=NativeBody())
 
     h.receive = receive
-    response = h.client.post(f'/api/project-library/{h.pid}/image-generation-tasks', json={
+    request = {
         'prompt': _PROMPT, 'routing_mode': 'manual', 'provider_id': _PROVIDER, 'model': _NB3,
         'size': '8192x8192', 'aspect_ratio': '1:1', 'resolution': '8k', 'output_format': fmt,
         'reference_asset_ids': [h.reference['asset_id']] if with_ref else [],
         'result_node_id': 'result', 'base_revision': h.revision, 'n': 1,
-    })
+    }
+    key = receive_estimates.key('native', _PROVIDER, _NB3, main.ProjectImageGenerationRequest(**request).model_dump())
+    # #771：让两次实收相差偶数字节，精确区分原生 JSON、解码图片与重复采样的中位数。
+    previous = len(payload) + 2 * mb
+    receive_estimates.record_success(main.DATA_DIR, key, previous)
+    response = h.client.post(f'/api/project-library/{h.pid}/image-generation-tasks', json=request)
     assert response.status_code == 202, response.text
     h.task_id = response.json()['task_id']
     samples = []
@@ -130,10 +140,16 @@ def test_711_native_progress_while_response_is_in_flight(soon_edits_590, known_l
     assert post.method == 'POST' and post.url.path.endswith(':generateContent')
     assert [p['phase'] for p in samples] == ['provider_generating', 'receiving', 'receiving']
     assert samples[0]['candidate_phases'] == ['provider_generating']
+    assert 'estimated_bytes' not in samples[0]
     assert [p['bytes_done'] for p in samples[1:]] == [mb, 2 * mb]
     for p in samples[1:]:
         assert p['candidate_phases'] == ['receiving']
         assert p['bytes_total'] == (len(payload) if known_length else 0)
+        if known_length:
+            assert 'estimated_bytes' not in p
+        else:
+            assert p['estimated_bytes'] == previous
+    assert receive_estimates.lookup_bytes(main.DATA_DIR, key) == (previous + len(payload)) // 2
 
 
 def _assert_cold_archive(h, expected, *, requested, status='succeeded', evidence=None):

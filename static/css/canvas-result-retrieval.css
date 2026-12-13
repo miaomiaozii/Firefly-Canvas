@@ -71,6 +71,8 @@
    放得进去的办法按取舍顺序：收掉字节进度行（第二个 small）和汇总条里与按钮 title 重复的提示、格内不留间距、按钮 28px，
    最长状态离虚线框至少 4px（#665）。剩余时间（第一个 small）一直可见：它决定结果还能不能取回，不能只留在悬停提示里。 */
 .log-thumb-square .retrieval-slot small + small { display:none; }
+/* #771：下载中的短状态和序号可同排，为估算留一行，不挤掉有效期。 */
+.log-thumb-square .retrieval-slot:has(> .receive-estimate) > span:first-child > span[aria-hidden] { display:inline; }
 .log-main > .retrieval-summary > small { display:none; }
 /* 部分成功记录的每个取回格都单独成卡，文字区约 202px，318px 的卡里缩略图会被压到 103px 以下（review 1366）：
    非首格不重复「第 N 张：失败·未扣费」（首格那份保留），首格收掉「时间/输出数/ID」行（内容已并进 canvas-media-history.js 给 .log-main 加的 title）。 */

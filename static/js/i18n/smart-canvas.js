@@ -1155,6 +1155,8 @@
         "smart.phasePreparingReference": { zh: "准备参考图", en: "Preparing reference" },
         "smart.phaseUploading": { zh: "上传", en: "Uploading" },
         "smart.phaseReceiving": { zh: "接收结果", en: "Receiving result" },
+        "smart.receivedBytes": { zh: "已收 {received}", en: "Received {received}" },
+        "smart.receivedBytesEstimate": { zh: "已收 {received} / 约 {estimate}", en: "Received {received} / about {estimate}" },
         "smart.phaseSaving": { zh: "写入画布", en: "Saving to canvas" },
         "smart.phaseFailed": { zh: "失败 · {label}", en: "Failed · {label}" },
         "smart.sentFailedLogToCanvas": { zh: "已将失败记录发送到画布，可直接重新生成", en: "Failed record sent to canvas — you can regenerate directly" },

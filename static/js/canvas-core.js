@@ -98,6 +98,30 @@ function imageFailurePossiblyCharged(failure){
     return ['RESULT_EXPIRED', 'CHARGE_UNCERTAIN'].includes(failure?.code);
 }
 
+function generationProgressMB(bytes){
+    return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
+}
+
+function receiveEstimateHtml(done, estimate){
+    if(!Number.isSafeInteger(done) || done < 0 || !Number.isSafeInteger(estimate) || estimate <= 0) return '';
+    const received = generationProgressMB(done);
+    const text = done > estimate ? trf('smart.receivedBytes', {received})
+        : trf('smart.receivedBytesEstimate', {received, estimate:generationProgressMB(estimate)});
+    // #771：估算不是完成信号；超量时撤掉分母，细条仍留出最后 5%。
+    const width = Math.min(done / estimate, 0.95) * 100;
+    return `<span class="receive-estimate">${escapeHtml(text)}<i class="receive-estimate-track" aria-hidden="true"><i class="receive-estimate-fill" style="width:${width}%"></i></i></span>`;
+}
+
+function nativeReceiveEstimateHtml(progress){
+    if(!progress?.estimated_bytes || progress.bytes_total || progress.failed) return '';
+    // #733：先保存的候选会把任务推进到 saving，底栏仍投影为 receiving；此时只有逐格阶段能证明还有接收。
+    const {phase, candidate_phases:phases} = progress;
+    const receiving = Array.isArray(phases) && phases.length > 1
+        ? (phase === 'receiving' || phase === 'saving') && phases.includes('receiving')
+        : phase === 'receiving' && progress.native_response === true;
+    return receiving ? receiveEstimateHtml(progress.bytes_done, progress.estimated_bytes) : '';
+}
+
 // #683 wording: an estimate, never a bill. Amounts stay in US$ because soon's USD-to-credit rate changes; the
 // shared credit note matches the #704 mask-repaint hint. #712 Q3: the canvas background control and the Agent paid
 // confirmation both price from the model spec's estimated_usd through this one formatter.

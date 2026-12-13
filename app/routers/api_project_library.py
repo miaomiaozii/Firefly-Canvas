@@ -41,7 +41,7 @@ from app.services.media import is_explicit_image_mask
 from app.services.misc import run_routed_image_candidate
 from app.services.projects import is_persisted_local_edit_mask, project_image_references, require_project_image_reference
 from app.services.project_image_tools import ImageToolError, MAX_BATCH_BYTES, MAX_IMAGE_BYTES, render_image
-from app.services import generation as _image_generation
+from app.services import generation as _image_generation, receive_estimates
 from app.services.generation import (
     IMAGE_POLL_RECEIPT,
     _preflight_project_video_candidates,
@@ -336,15 +336,22 @@ def update_project_image_task_progress(task_id: str, phase: str, **details):
         # 接收中途断流后切到按号取回，不能把已经停止的传输继续显示为「接收结果」。
         cut_to_retrieval = (phase_value == 'retrieving' and previous.get('native_response')
                             and details.get('candidate_phases') == ['retrieving'])
+        # 同批先归档的候选能把任务推到 saving，剩余候选仍需显示原生接收量。
+        phases = details.get('candidate_phases', previous.get('candidate_phases')) or ()
+        estimate = details.get('estimated_bytes', previous.get('estimated_bytes'))
+        if phase_index >= 6 or 'receiving' not in phases or details.get('bytes_total'):
+            estimate = None
         if phase_index < previous_index and not cut_to_retrieval:
-            # 单相前进只约束“阶段”本身；candidate_phases 是各候选的并发实时状态，
-            # 一张已完成（completed=6）后其他候选仍在推进，若这里直接 return，
-            # 后续候选的阶段更新会被全部丢弃，前端每格进度就不动了。
+            # #733：任务阶段不能倒退，但其他候选仍在推进，必须保留它们实时的阶段和字节数。
             for key in ('bytes_done', 'bytes_total', 'current', 'total'):
                 if details.get(key) is not None:
                     previous[key] = max(0, int(details[key]))
             if details.get('candidate_phases') is not None:
                 previous['candidate_phases'] = [str(item) for item in details['candidate_phases']][:32]
+            if estimate:
+                previous['estimated_bytes'] = estimate
+            else:
+                previous.pop('estimated_bytes', None)
             if details.get('failed'):
                 previous['failed'] = True
             task['progress'] = previous
@@ -363,9 +370,8 @@ def update_project_image_task_progress(task_id: str, phase: str, **details):
         for key in ('bytes_done', 'bytes_total', 'current', 'total'):
             if details.get(key) is not None:
                 progress[key] = max(0, int(details[key]))
-            elif key in previous and not (previous.get('native_response') and phase_value != 'receiving'):
-                # 重建时继承上一版细节：不带 candidate_phases/字节的 update（如
-                # 参考图上传进度）不能把已写入的每格阶段抹掉。
+            elif key in previous and not (previous.get('native_response') and phase_value != 'receiving' and not estimate):
+                # 参考图上传等更新不能把已写入的每格进度抹掉。
                 progress[key] = previous[key]
         if phase_value == 'receiving' and (details.get('native_response') or previous.get('native_response')):
             progress['native_response'] = True
@@ -373,6 +379,8 @@ def update_project_image_task_progress(task_id: str, phase: str, **details):
             progress['candidate_phases'] = [str(phase) for phase in details['candidate_phases']][:32]
         elif previous.get('candidate_phases') is not None:
             progress['candidate_phases'] = list(previous['candidate_phases'])
+        if estimate:
+            progress['estimated_bytes'] = estimate
         if details.get('failed'):
             progress['failed'] = True
         elif previous.get('failed'):
@@ -388,6 +396,7 @@ def fail_project_image_task_progress(task_id: str):
             return
         progress = dict(task.get('progress') or {})
         started_at = int(progress.get('started_at') or round(float(task.get('created_at') or time.time()) * 1000))
+        progress.pop('estimated_bytes', None)
         progress.update({'failed': True, 'elapsed_ms': max(0, _app_main.now_ms() - started_at)})
         task['progress'] = progress
 
@@ -1320,6 +1329,10 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
             image_parameters.update(action.model_dump())
         if not references:
             update_project_image_task_progress(task_id, 'provider_generating')
+        # #771：同批候选共用开始前的样本，不让先完成的响应改变其余格子的分母。
+        native_key = receive_estimates.key('native', route.provider_id, route.model, image_parameters)
+        data_dir = getattr(_app_main, 'DATA_DIR', None)
+        native_size = await asyncio.to_thread(receive_estimates.lookup_bytes, data_dir, native_key)
         scope_token = PROJECT_MEDIA_ADAPTER_PROJECT.set(project_id)
         def progress_callback(phase, **details):
             update_project_image_task_progress(task_id, phase, **details)
@@ -1343,12 +1356,14 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         def candidate_progress(index):
             def report(phase, **details):
                 if phase == 'receiving' and details.get('native_response'):
-                    # 并发分块相互交错，不能把单格进度当成整批；任一响应长度未知就只报已收量。
+                    # 各响应长度都已知才能报真实总量；估算永远不能写入 bytes_total。
                     native_responses[index] = (details['bytes_done'], details['bytes_total'])
                     lengths = [total for _, total in native_responses.values()]
+                    total = sum(lengths) if len(lengths) == payload.n and all(lengths) else 0
                     mark_candidate_phase(index, phase, native_response=True,
                                          bytes_done=sum(done for done, _ in native_responses.values()),
-                                         bytes_total=sum(lengths) if len(lengths) == payload.n and all(lengths) else 0)
+                                         bytes_total=total,
+                                         estimated_bytes=native_size * payload.n if native_size and not all(lengths) else None)
                 elif phase in _CANDIDATE_SCOPED_PHASES and (
                         details.get('native_response') or (receipt['slots'].get(str(index)) or {}).get('soon_native')):
                     mark_candidate_phase(index, phase)
@@ -1579,6 +1594,8 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 if wire_config := image_data.get('gemini_image_config'):
                     gemini_config = wire_config
                 if image_data.get('recovered_via') == soon_native_recovery.RECOVERED_VIA:
+                    # 按号取回成功也不能把中断的原生响应前缀当作完整样本。
+                    native_responses.pop(candidate_index, None)
                     recovered_via = soon_native_recovery.RECOVERED_VIA
                 provider_elapsed = _app_main.now_ms() - candidate_start
                 poll_slot = receipt['slots'].get(str(candidate_index), {})
@@ -1780,7 +1797,11 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                 status, reason, http = 'success', 'success', None
                 try:
                     with metrics.observe():
-                        return await bounded_candidate(index)
+                        result = await bounded_candidate(index)
+                    if result and index in native_responses and not project_image_task_cancel_requested(task_id):
+                        await asyncio.to_thread(receive_estimates.record_success, data_dir, native_key,
+                                                native_responses[index][0])
+                    return result
                 except BaseException as exc:
                     status = 'cancelled' if isinstance(exc, asyncio.CancelledError) else 'failed'
                     reason = type(exc).__name__

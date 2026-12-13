@@ -10140,7 +10140,7 @@ function generationPhaseInfo(phaseKey){
 }
 function generationProgressBytes(value){
     const bytes = Math.max(0, Number(value) || 0);
-    if(bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
+    if(bytes >= 1024 * 1024) return generationProgressMB(bytes);
     if(bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
     return `${Math.round(bytes)} B`;
 }
@@ -10180,8 +10180,9 @@ function generationStageProgressHtml(progress={}, terminalRecord=null){
     const total = Number(progress?.total || 0);
     const stepText = current > 0 && total > 0 ? `${current} / ${total}` : '';
     const detailText = stepText || bytesText || elapsed;
+    const detailHtml = (!terminalRecord && nativeReceiveEstimateHtml(progress)) || (detailText ? `<span>${escapeHtml(detailText)}</span>` : '');
     const segments = GENERATION_PROGRESS_PHASES.map(([key, title], index) => `<span class="generation-stage-segment${index < phaseIndex ? ' done' : index === phaseIndex ? ' active' : ''}" title="${escapeAttr(title)}" aria-label="${escapeAttr(title)}" data-stage="${escapeAttr(key)}"></span>`).join('');
-    return `<div class="generation-stage-progress${failed ? ' is-failed' : ''}" data-phase="${escapeAttr(phase)}" data-phase-index="${phaseIndex}" role="status" aria-label="${escapeAttr(ariaLabel)}"><div class="generation-stage-copy"><strong>${escapeHtml(label)}</strong>${detailText ? `<span>${escapeHtml(detailText)}</span>` : ''}</div><div class="generation-stage-track" aria-hidden="true">${segments}</div><div class="generation-stage-labels" aria-hidden="true">${GENERATION_PROGRESS_PHASES.map(([, title]) => `<span>${escapeHtml(title)}</span>`).join('')}</div></div>`;
+    return `<div class="generation-stage-progress${failed ? ' is-failed' : ''}" data-phase="${escapeAttr(phase)}" data-phase-index="${phaseIndex}" role="status" aria-label="${escapeAttr(ariaLabel)}"><div class="generation-stage-copy"><strong>${escapeHtml(label)}</strong>${detailHtml}</div><div class="generation-stage-track" aria-hidden="true">${segments}</div><div class="generation-stage-labels" aria-hidden="true">${GENERATION_PROGRESS_PHASES.map(([, title]) => `<span>${escapeHtml(title)}</span>`).join('')}</div></div>`;
 }
 // #260 Upscale 菜单的重采样通道：长边贴齐 maxEdge（允许 >1 的插值放大）。
 // 注意：“增强放大”（走服务商真放大，ADR 0004）不在这条路径上，见 issue #260。

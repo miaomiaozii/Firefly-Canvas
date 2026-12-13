@@ -23,7 +23,8 @@ async function fixture({total=4, pending=total, registeredCount, items=[download
         tasks.push({taskId:other.task_id, download:{history_id:other.history_id}});
     }
     const e = editor([{id:nodeId,type:'smart-image',pending,_batchTotal:total,_generationAspect:{w:16,h:9},images,pendingTasks:tasks}]);
-    loadModules(e.ctx,['canvas-node-ops.js','canvas-agent-tui.js','canvas-result-retrieval.js']);
+    loadModules(e.ctx,['i18n-core.js','canvas-node-ops.js','canvas-agent-tui.js','canvas-result-retrieval.js']);
+    evaluate(e.ctx,readFileSync(new URL('../../static/js/i18n/smart-canvas.js',import.meta.url),'utf8'));
     const source = readFileSync(new URL('../../static/js/smart-canvas.js',import.meta.url),'utf8');
     evaluate(e.ctx,source.split(/\r?\n/).filter(line => /^const MEDIA_(NODE_DEFAULT_SCALE|GROUP_THUMB_BASE|GROUP_MAX_VISIBLE_ROWS) =/.test(line)).join('\n'));
     evaluate(e.ctx,`canvas.history=${JSON.stringify(logs)}`);
@@ -33,7 +34,7 @@ async function fixture({total=4, pending=total, registeredCount, items=[download
     await api.refresh();
     const node = e.node();
     const layout = e.ctx.imageLayout(node.images,1,node);
-    return {html:e.ctx.nodeBodyHtml(node,layout),layout};
+    return {html:e.ctx.nodeBodyHtml(node,layout),layout,card:()=>e.ctx.smartHistoryLogCardHtml(history,0)};
 }
 
 const count = (html, text) => html.split(text).length - 1;
@@ -49,6 +50,28 @@ test('#581: a checkpoint occupies its candidate cell without replacing batch geo
     assert.match(during.html,/data-node-cancel-task="project_img_current"/);
     assert.match(during.html,/0\.5 MB \/ 10\.0 MB/);
     assert.match(during.html,/data-retrieval-item="download"/);
+});
+
+test('#771: download slots in the active grid and history use only the file estimate while receiving', async () => {
+    const mb = 1024 * 1024;
+    for(const [overrides, bytes, width] of [
+        [{}, '0.5 MB / 10.0 MB', null],
+        [{total_bytes:null, estimated_bytes:undefined}, '0.5 MB', null],
+        [{total_bytes:null}, '已收 0.5 MB / 约 10 MB', 5],
+        [{total_bytes:null, status:'retrying', downloaded_bytes:11 * mb}, '已收 11 MB', 95],
+        [{total_bytes:null, status:'failed'}, '0.5 MB', null]
+    ]){
+        const item = {...download, estimated_bytes:10 * mb, ...overrides};
+        const {html, card} = await fixture({items:[item]});
+        for(const view of [html, card()]){
+            const slot = view.split('data-retrieval-slot="download"')[1].split('</div>')[0];
+            const copy = slot.replace(/<[^>]*>/g, '');
+            assert.ok(copy.endsWith(bytes), copy);
+            assert.doesNotMatch(copy, /%/);
+            if(width === null) assert.doesNotMatch(slot, /receive-estimate/);
+            else assert.equal(slot.match(/class="receive-estimate-fill"[^>]*style="width:([\d.]+)%/)?.[1], String(width));
+        }
+    }
 });
 
 test('#581: inline and download use their owning occurrence and candidate, not arrival order or another run', async () => {

@@ -724,6 +724,14 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .generation-stage-copy { min-width:0; display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .generation-stage-copy strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--font-caption); }
 .generation-stage-copy span { flex:none; color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap; }
+/* #771：估算细条只跟随字节文案，不覆盖或缩放六段阶段轨道。 */
+.receive-estimate { display:block; max-width:100%; font-size:var(--font-caption); line-height:var(--line-compact); font-variant-numeric:tabular-nums; text-align:center; text-wrap:balance; }
+.receive-estimate-track, .receive-estimate-fill { display:block; height:2px; border-radius:999px; }
+.receive-estimate-track { margin-top:3px; background:var(--line); }
+.receive-estimate-fill { background:var(--accent); }
+.generation-stage-copy:has(> .receive-estimate) { max-width:100%; flex-wrap:wrap; row-gap:1px; }
+.generation-stage-copy .receive-estimate { white-space:normal; }
+.log-main > .receive-estimate { align-self:center; color:var(--muted); }
 /* #720：取回阶段的「不重发、不再扣费」不能藏进省略号，宁可折成两行。 */
 .generation-stage-progress[data-phase="retrieving"] .generation-stage-copy strong { white-space:normal; overflow:visible; text-overflow:clip; }
 .generation-stage-track { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:4px; }
@@ -741,12 +749,11 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .batch-statusbar .generation-placeholder-spinner { flex:none; width:12px; height:12px; border-width:2px; }
 .batch-statusbar-label { flex:none; display:inline-flex; align-items:center; gap:6px; color:var(--text); font-size:var(--font-caption); font-weight:700; letter-spacing:.02em; white-space:nowrap; }
 .batch-statusbar-stage { flex:1 1 auto; min-width:0; display:flex; align-items:center; overflow:hidden; }
-/* #89 返工：2 列节点框宽仅约 295px，状态条只保留阶段名（ellipsis）；
-   耗时/6 段进度/阶段标签不再重复展示（各格 cell-stage 已有各自阶段）。 */
+/* #89、#771：两列时底栏很窄，不重复每格已有的阶段轨道和计时；接收估算仅在底栏显示。 */
 .batch-statusbar-stage .generation-stage-progress { display:flex; align-items:center; gap:6px; min-width:0; }
 .batch-statusbar-stage .generation-stage-copy { flex:none; display:inline-flex; align-items:center; min-width:0; }
 .batch-statusbar-stage .generation-stage-copy strong { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.batch-statusbar-stage .generation-stage-copy span,
+.batch-statusbar-stage .generation-stage-copy span:not(.receive-estimate),
 .batch-statusbar-stage .generation-stage-track,
 .batch-statusbar-stage .generation-stage-labels { display:none; }
 .batch-statusbar .generation-cancel-btn { flex:none; }

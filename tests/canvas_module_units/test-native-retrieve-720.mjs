@@ -47,6 +47,72 @@ test('#711: node and history show received bytes, but only a declared length giv
     }
 });
 
+function receivingEditor(){
+    const {ctx} = editor([]);
+    loadModules(ctx, ['i18n-core.js']);
+    evaluate(ctx, readFileSync(path.join(JS_DIR, 'i18n/smart-canvas.js'), 'utf8'));
+    return ctx;
+}
+
+test('#771: native estimates add a capped hint below the bytes, not a seventh stage or a percentage', () => {
+    const ctx = receivingEditor();
+    const mb = 1024 * 1024;
+    for(const [done, estimate, total, text, width] of [
+        [2, 0, 0, '2.0 MB', null],
+        [2, 35, 8, '2.0 MB · 25%', null],
+        [5.2, 35, 0, '已收 5.2 MB / 约 35 MB', 100 * 5.2 / 35],
+        [34, 35, 0, '已收 34 MB / 约 35 MB', 95],
+        [35, 35, 0, '已收 35 MB / 约 35 MB', 95],
+        [36, 35, 0, '已收 36 MB', 95]
+    ]){
+        const progress = {phase:'receiving', label:'接收结果', native_response:true, bytes_done:Math.round(done * mb),
+            bytes_total:total * mb, estimated_bytes:estimate ? estimate * mb : undefined};
+        const node = ctx.generationPlaceholderHtml({}, 1, false, progress);
+        const card = ctx.smartHistoryLogCardHtml({id:'native', status:'pending', progress}, 0);
+        for(const html of [node, card]){
+            assert.equal(html.match(/data-stage="/g).length, 6);
+            const copy = html.split('class="generation-stage-copy">')[1].split('</div>')[0];
+            assert.equal(copy.replace(/<[^>]*>/g, ''), '接收结果' + text);
+            const fill = copy.match(/class="receive-estimate-fill"[^>]*style="width:([\d.]+)%/);
+            if(width === null) assert.doesNotMatch(copy, /receive-estimate/);
+            else assert.ok(fill && Math.abs(Number(fill[1]) - width) < 0.001, copy);
+        }
+    }
+});
+
+test('#771: a saved sibling keeps the batch estimate visible without multiplying it again', () => {
+    const ctx = receivingEditor();
+    const phases = ['completed', 'receiving'];
+    const log = {id:'batch', status:'running', outputs:[{url:'/offline/first.png'}]};
+    const bytes = {bytes_done:5 * 1024 * 1024, bytes_total:0, estimated_bytes:20 * 1024 * 1024};
+    for(const task of [{phase:'receiving', native_response:true}, {phase:'saving', phase_index:5}]){
+        const progress = {...task, ...bytes, candidate_phases:phases};
+        const node = ctx.generationPlaceholderHtml({}, 2, false, progress, [], phases);
+        const footer = node.split('class="batch-statusbar-stage">')[1];
+        assert.match(footer, /data-phase="receiving"/);
+        const card = ctx.smartHistoryLogCardHtml({...log, progress}, 0);
+        assert.match(card, /log-output-gallery/);
+        for(const html of [footer, card]){
+            assert.match(html.replace(/<[^>]*>/g, ''), /已收 5\.0 MB \/ 约 20 MB/);
+            assert.match(html, /class="receive-estimate-fill"[^>]*style="width:25%/);
+        }
+        for(const status of ['failed', 'cancelled']){
+            const terminal = ctx.smartHistoryLogCardHtml({...log, progress, status, outputs:[]}, 0);
+            assert.doesNotMatch(terminal, /receive-estimate|已收/);
+        }
+    }
+    for(const task of [
+        {phase:'saving', candidate_phases:['completed', 'saving']},
+        {phase:'receiving', candidate_phases:['receiving']},
+        {phase:'retrieving', candidate_phases:phases},
+        {phase:'saving', candidate_phases:phases, bytes_total:10 * 1024 * 1024},
+        {phase:'saving', candidate_phases:phases, failed:true}
+    ]){
+        const card = ctx.smartHistoryLogCardHtml({...log, progress:{...bytes, ...task}}, 0);
+        assert.doesNotMatch(card, /receive-estimate|已收/);
+    }
+});
+
 test('#733: the batch footer shows the unfinished upload even after another candidate was saved', () => {
     const ctx = fixture();
     loadModules(ctx, ['canvas-layout-utils.js']);
