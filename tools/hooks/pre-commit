@@ -64,6 +64,9 @@ elif [ -f "$selector" ]; then
     fi
     rm -f "$temp_index"
     if [ -n "$tree" ]; then
+        # 只提醒不拦：规则误报率不低，见脚本说明。
+        # shellcheck disable=SC2086
+        $PYTHON -B tools/comment_narration_check.py "$tree"
         echo "pre-commit: 跑 L0（按改动选测，#694）…" >&2
         # shellcheck disable=SC2086  # $PYTHON 允许 "py -3" 这种带参数的形式
         $PYTHON -B "$selector" --layer L0 --head "$tree"

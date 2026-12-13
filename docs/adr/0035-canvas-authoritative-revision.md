@@ -1,4 +1,4 @@
-# ADR 0031：项目画布的 CAS revision 与权威快照成对推进
+# ADR 0035：项目画布的 CAS revision 与权威快照成对推进
 
 状态：接受（#738 第 2 部分、#753、#754、#749）。关联 [ADR 0017](0017-restart-recovery-repolls-paid-tasks.md)、[ADR 0020](0020-canvas-modularization-targets-testability-not-reference-count.md)。
 

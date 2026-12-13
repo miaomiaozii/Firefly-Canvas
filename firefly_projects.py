@@ -384,7 +384,7 @@ def _late_image_write_keeps_live_outputs(
 
 
 def _exact_canvas_batch(before, before_history, after, history, mutations) -> bool:
-    """ADR 0031: certify the entire post-normalization document, not just submitted nodes."""
+    """ADR 0035: certify the entire post-normalization document, not just submitted nodes."""
     if not mutations or "logs" in before or any(item.get("op") != "upsert_node" for item in mutations):
         return False
     nodes = list(before.get("nodes") or [])

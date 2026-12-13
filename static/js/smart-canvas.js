@@ -8903,7 +8903,7 @@ function advanceExactSmartCanvasSave(batch, ack){
         || !validCanvasRevisionProof(proof, revision) || proof.epoch !== writer || proof.reset !== state.writerReset
         || proof.segments.at(-1)?.epoch !== writer || !mutations.length || mutations.length !== ack.applied) return false;
 
-    // ADR 0031: only the frozen anchor plus the entire certified batch can become the new baseline.
+    // ADR 0035: only the frozen anchor plus the entire certified batch can become the new baseline.
     if(mutations.some(({op, node}) => op !== 'upsert_node' || typeof node?.id !== 'string' || !node.id)) return false;
     const delta = projectCanvasServerShadow({nodes:mutations.map(m => m.node)});
     const nodes = server.nodes.slice();
