@@ -271,6 +271,18 @@ def _child_571(source):
             raise PermissionError(f'offline test denied {event}: {target}')
 
     sys.addaudithook(audit)
+    if sys.platform == 'win32':
+        import platform
+        if hasattr(platform, '_syscmd_ver'):
+            # #781: -I skips the #655 guard. A WMI failure in truststore's platform.system()
+            # must not fall back to shell ver (which opens NUL before the Popen audit event).
+            def in_process_version(system='', release='', version='', supported_platforms=('win32', 'win16', 'dos')):
+                if sys.platform not in supported_platforms:
+                    return system, release, version
+                parts = sys.getwindowsversion()[:3]
+                return system or 'Windows', release or '.'.join(map(str, parts[:2])), '.'.join(map(str, parts))
+
+            platform._syscmd_ver = in_process_version
     sys.path.insert(0, str(source))
     import httpcore
     import httpx
@@ -389,7 +401,23 @@ def _child_571(source):
         runner.run(_exercise_571(backend, by_host, generation, agent_image_settings))
     # #589 also builds an unsent request per edit to measure Content-Length; the byte checks above cover the sends.
     assert len(boundary_calls) >= 4 and set(boundary_calls) == {WIRE_HOST}, boundary_calls
+    if sys.platform == 'win32':
+        # #781: exercise the WMI failure even on an idle machine, without relying on shard load.
+        with patch.object(platform, '_wmi_query', create=True, side_effect=OSError('WMI unavailable')):
+            assert platform.win32_ver()[1]
     assert not violations, violations
+
+    # Synthetic events test the installed hook without ever attempting an out-of-sandbox write.
+    denied = [private.parent / 'wire-571-denied.txt']
+    if sys.platform == 'win32':
+        denied.extend([os.devnull, r'\\.\NUL'])
+    for candidate in denied:
+        try:
+            sys.audit('open', str(candidate), 'w', os.O_WRONLY)
+        except PermissionError:
+            continue
+        raise AssertionError(f'wire probe permitted {candidate}')
+    assert violations == [('open', str(Path(candidate).resolve())) for candidate in denied]
 
 
 if __name__ == '__main__':
