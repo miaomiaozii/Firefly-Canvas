@@ -61,6 +61,8 @@ test('#780: long model shares one row with the status, channel, tier and note', 
         ['部分完成 1/2', 'soon', model, '8K']);
     assert.equal(row.querySelector('.model-chip').getAttribute('title'), model);
     assert.ok(row.querySelector('.log-state-dot'));
+    // #782: overflow clips any focus outline beyond the last button on this row.
+    assert.match(lastRule('.log-meta .log-state-dot:focus-visible'), /outline-offset:\s*-2px/);
     assert.match(lastRule('.log-meta'), /flex-wrap:\s*nowrap/);
     const modelRule = lastRule('.log-chip.model-chip');
     assert.match(modelRule, /white-space:\s*nowrap/);

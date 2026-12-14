@@ -1361,6 +1361,8 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .log-state-dot {
     flex:none; width:18px; height:18px; padding:0; border-radius:50%; display:grid; place-items:center;
 }
+/* 元信息行边缘会裁切外扩焦点环，内收后不会盖住相邻的分辨率。 */
+.log-meta .log-state-dot:focus-visible { outline-offset:-2px; }
 .log-state-dot::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--muted); }
 .log-state-dot[data-state-dot-tone="format"]::before { background:var(--warn); }
 .log-state-dot[data-state-dot-tone="charged"]::before { background:var(--charged); }
