@@ -3776,6 +3776,18 @@ button.prompt-flow-context-image { cursor:pointer; }
 @container history-image (max-height:71px) {
     .log-media-download-original { right:41px; }
 }
+/* #780：多图的星标随每张图滚动；下载键下方留不出 26px 按钮和预览轨时改成并排。 */
+.log-thumb-square:has(> .log-output-preview-list) { container:history-batch / size; }
+.log-media-card.is-image:not(:only-child) > .log-media-mark {
+    position:absolute; right:7px; top:41px; z-index:3;
+}
+@container history-batch (height < 101px) {
+    .log-media-card.is-image:not(:only-child) > .log-media-mark { top:8px; right:41px; }
+}
+/* 预览轨高 25px、离底 5px；极矮时让出两侧的计数与操作区，保留横向滚动。 */
+@container history-batch (height < 69px) {
+    .log-output-preview-list { left:42px; right:74px; }
+}
 .log-media-mark i, .log-media-mark svg { width:14px; height:14px; }
 
 /* ── 画布恢复向导（issue #94，ADR 0018） ───────────────────── */

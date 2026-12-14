@@ -46,8 +46,8 @@ function renderStatus(status, outputCount, overrides = {}) {
 }
 
 const historyCss = readFileSync(new URL('../../static/css/smart-canvas.css', import.meta.url), 'utf8');
-function lastRule(selector) {
-    const rules = [...historyCss.matchAll(/^([^{}\n]+)\s*\{([^{}]+)\}/gm)];
+function lastRule(selector, css = historyCss) {
+    const rules = [...css.matchAll(/^([^{}\n]+)\s*\{([^{}]+)\}/gm)];
     return rules.filter(([, name]) => name.trim() === selector).at(-1)?.[2] || '';
 }
 
@@ -101,6 +101,40 @@ test('#780: only a lone image floats its star at the bottom right', () => {
     assert.match(star, /right:\s*7px/);
     assert.match(star, /bottom:\s*7px/);
     assert.doesNotMatch(lastRule('.log-media-mark'), /position:\s*absolute/);
+});
+
+test('#780: multi-image stars stay with their slides above the preview strip', () => {
+    const selector = '.log-media-card.is-image:not(:only-child) > .log-media-mark';
+    const [normal, short, compact] = historyCss.split('@container history-batch');
+    const star = lastRule(selector, normal);
+    assert.match(star, /position:\s*absolute/);
+    assert.match(star, /right:\s*7px/);
+    assert.match(star, /top:\s*41px/);
+    assert.match(lastRule('.log-thumb-square:has(> .log-output-preview-list)'), /container:\s*history-batch \/ size/);
+    assert.match(short, /\(height < 101px\)/);
+    assert.match(lastRule(selector, short), /top:\s*8px/);
+    assert.match(lastRule(selector, short), /right:\s*41px/);
+    assert.match(compact, /\(height < 69px\)/);
+    const strip = lastRule('.log-output-preview-list', compact);
+    assert.match(strip, /left:\s*42px/);
+    assert.match(strip, /right:\s*74px/);
+});
+
+test('#780: marking and unmarking a slide updates its title and accessible name together', () => {
+    const outputs = [0, 1].map(i => ({
+        kind:'image', asset_id:'asset-' + i, output_id:'output-' + i, url:'/fixture/' + i + '.png',
+    }));
+    const {card, ctx} = renderStatus('succeeded', 2, {outputs});
+    ctx.document.querySelectorAll = selector => card.querySelectorAll(selector);
+    const stars = card.querySelectorAll('.log-media-mark');
+    assert.equal(stars.length, 2);
+    for (const star of stars) star.setAttribute('aria-label', star.getAttribute('title'));
+    for (const marked of [true, false]) {
+        ctx.setMarkedImage('asset-1', marked);
+        const expected = ['标记这张图', marked ? '取消标记' : '标记这张图'];
+        assert.deepEqual(stars.map(star => star.title), expected);
+        assert.deepEqual(stars.map(star => star.getAttribute('aria-label')), expected);
+    }
 });
 
 for (const count of [1, 2]) {

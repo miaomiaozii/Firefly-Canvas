@@ -698,7 +698,10 @@ function syncMarkedImageButtons(){
     document.querySelectorAll('[data-marked-asset]').forEach(el => {
         const marked = ids.includes(String(el.dataset.markedAsset || ''));
         el.classList.toggle('image-marked', marked);
-        if(el.dataset.markedTitle) el.title = marked ? tr('smart.unmarkImage') : tr('smart.markImage');
+        if(el.dataset.markedTitle){
+            el.title = marked ? tr('smart.unmarkImage') : tr('smart.markImage');
+            el.setAttribute('aria-label', el.title);
+        }
     });
 }
 function sameSmartHistoryDetailMedia(first, second){
