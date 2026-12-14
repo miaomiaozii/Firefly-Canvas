@@ -202,6 +202,12 @@ def run_image_organization(
     )
     if not multi_id:
         raise AssertionError("native import did not create the ordinary multi-image node")
+    # asset_id 先于权威回读落到本地。等首批图进入服务端快照，避免合并重绘在下一次双击中途换掉 .node-drop（#779）。
+    browser.wait_for(
+        f"smartCanvasPendingState().server?.nodes.some(node => node.id === {json.dumps(multi_id)} "
+        "&& node.images?.length === 2 && node.images.every(image => Boolean(image.asset_id)))",
+        timeout=30,
+    )
     multi_selector = f'.image-node[data-id={json.dumps(multi_id)}]'
     ordinary_ratios = browser.evaluate(
         f"""(() => {{
