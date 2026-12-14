@@ -22,7 +22,7 @@ Agent TUI「太多 bug、很难用」，彻查该区域，从用户角度出发�
 - 输入绑定：`static/js/canvas-agent-tui.js:1024-1060`（Enter 发送、IME #252 处理在 :1030）。
 
 ## 拆票计划（未提交）
-父票 + 子票方向：①框/卡尺寸不同步 ②textarea auto-grow（含去重双规则、突破 max-height:80px）③输入内容被重渲染吞（草稿保留 + 选择态触发链）④图标/视觉统一（含抄成熟 web TUI 样式参考；顺带清理死样式层 .agent-node-card）⑤研究员补充的其他用户可见缺陷。正文模板见 qa skill（What happened/expected/steps/blocked by），落 `.qa/issues/`，提交用 `gh issue create --repo miaomiaozii/Firefly-Canvas`（见 docs/agents/issue-tracker.md；gh 不可用时不得改用其他存储，须报告维护者）。gh 是否已安装未确认。复现截图存 `.qa/shots/` 并逐票引用（#301 教训：无实拍不关票）。
+父票 + 子票方向：①框/卡尺寸不同步 ②textarea auto-grow（含去重双规则、突破 max-height:80px）③输入内容被重渲染吞（草稿保留 + 选择态触发链）④图标/视觉统一（含抄成熟 web TUI 样式参考；顺带清理死样式层 .agent-node-card）⑤研究员补充的其他用户可见缺陷。正文模板见 qa skill（What happened/expected/steps/blocked by），落 `.qa/issues/`，提交用 `gh issue create --repo miaomiaozii/Firefly-Canvas`（gh 不可用时不得改用其他存储，须报告维护者）。gh 是否已安装未确认。复现截图存 `.qa/shots/` 并逐票引用（#301 教训：无实拍不关票）。
 
 ## 环境故障史（重要）
 - 本会话 bash 工具坏：报 "No bash shell found"，只搜 C:\ 默认路径；settings 里 `shellPath=F:\Program Files\Git\bin\bash.exe` 实际存在但工具没吃到（会话创建早于配置生效？）。
@@ -34,7 +34,7 @@ Agent TUI「太多 bug、很难用」，彻查该区域，从用户角度出发�
 1. 先跑环境探针：确认 powershell 工具可用；`Get-Command gh,git,pwsh`；gh 缺则装（winget install --id GitHub.cli）。
 2. 起 Firefly 应用（run.bat / main.py，端口看 server.stdout.log），tabbit 实操复现 4 症状 + 截图存 `.qa/shots/`。
 3. 重新派研究员做根因调查（写 `.qa/agent-tui-findings.md`；上文「已验证事实」可作起点）。
-4. 按拆票计划写 `.qa/issues/` 并 gh 提交，标签用 docs/agents/triage-labels.md 映射。
+4. 按拆票计划写 `.qa/issues/` 并 gh 提交，使用仓库已有标签。
 5. 全程在频道 `is-impl` post 阶段进展（双边阶段门，审计会话在另一侧）。
 
 ## 路径修正记录（2026-11-12 环境恢复后，shell 可用，直读复验）

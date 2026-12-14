@@ -49,9 +49,7 @@ class CanvasFrontendSourceListTests(unittest.TestCase):
         self.assertEqual(CANVAS_SCRIPTS[-1], "smart-canvas.js")
 
     def test_navigation_index_module_table_covers_every_canvas_script(self):
-        # #173 下沉时实际发生了文档漂移：navigation-index.md 的模块表里没有
-        # canvas-core.js，正文还写「跨模块可变状态集中在 canvas-state.js」。
-        # AGENTS.md 把这份索引当入口用，漏登记会让人按错的图景改代码。
+        # #173：导航索引漏掉 canvas-core.js 会让人误判跨模块状态的归属。
         doc = (ROOT / "docs" / "agents" / "navigation-index.md").read_text(encoding="utf-8")
         listed = re.findall(r"^\|\s*`([A-Za-z0-9_-]+\.js)`", doc, re.M)
         self.assertEqual(sorted(set(CANVAS_SCRIPTS)), sorted(set(listed)))

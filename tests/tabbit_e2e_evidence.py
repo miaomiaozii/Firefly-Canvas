@@ -1,4 +1,12 @@
-"""Run Tabbit QA against a runner-owned Firefly instance; never reuse a running app."""
+"""Run Tabbit QA against a runner-owned Firefly instance; never reuse a running app.
+
+## 验收留证（#360）
+
+- UI 类 issue 的验收必须附 tabbit 实测截图：真鼠标/真键盘事件操作（`page.mouse.*` / `page.keyboard.*`），`page.evaluate` 只用于读断言，不用来 `el.click()` 或塞值。截图落 `.qa/shots/`（工树产物，不入库），票面写清路径与场景名。
+- 门外运行 `python tests/tabbit_e2e_evidence.py`；单跑可加 `--suite tools/e2e/scenario_mouse.sh`。入口只启动自己的 loopback 31xx 实例，给 runtime 和 projects 各建独立临时目录，每个场景新建 `e2e-tabbit-` 项目，最后停止实例并删除临时目录。不接用户实例，不从 `/api/healthz` 找项目。
+- 日志、逐场景截图与 `summary.json` 落在 `.qa/artifacts/tabbit/` 的本次目录（可用 `--evidence-dir` 改根）。报告区分 PASS / FAIL / SKIP，`KNOWN-GAP` 不计入 PASS。离线夹具不发起外部生成/对话；没有本地服务商时必须报告缺口。源码检查单列。
+- `tools/e2e/scenario_*.sh` 自动注册到入口，每个套件有独立超时。不安装 Tabbit 的合成门环境只报 `NOT_RUN`（见 #310），不是浏览器通过。实际验收以门外的截图和报告为准。
+"""
 from __future__ import annotations
 
 import argparse

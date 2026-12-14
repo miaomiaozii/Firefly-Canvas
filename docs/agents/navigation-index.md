@@ -5,8 +5,8 @@
 
 ## 推荐调查顺序（按此顺序，最后才读整个大模块）
 
-1. **领域文档**：先读根目录 `CONTEXT.md`（领域术语与 _Avoid_ 同义词表）与 `docs/agents/domain.md`（术语规则：issue、测试名、代码设计必须使用 CONTEXT.md 术语）。
-2. **ADR**：`docs/adr/` 中与当前工作有关的架构决策；与已有 ADR 冲突必须显式指出并说明重新讨论理由，不得静默覆盖（见 `docs/agents/domain.md`「ADR 冲突」）。
+1. **领域文档**：根目录 `CONTEXT.md` 中的领域术语与 _Avoid_ 同义词表。
+2. **ADR**：`docs/adr/` 中与当前工作有关的架构决策。
 3. **工作树状态**：`git status` / `git diff`。共享脏工作树时，用精确 hunk 隔离本票改动，绝不 reset/clean/checkout。
 4. **符号搜索**：从本索引的「稳定公共符号」列出发 grep 符号名，或用 `Select-String -Path <dir>\* -Pattern ...` 限定子目录搜索。
 5. **邻近调用链**：`read` 符号周围上下文，沿调用链读，不整文件通读。
