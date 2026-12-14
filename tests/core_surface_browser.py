@@ -177,6 +177,16 @@ def run_image_organization(
     source_paths = tuple(source_root / source["name"] for source in sources)
     operation_start = len(browser.operations)
 
+    def wait_for_import_snapshot(node_id: str, image_count: int) -> None:
+        # 本地已有 asset_id 时，权威回读仍可能在下一次双击或选组时换掉指针下的 DOM（#779）。
+        browser.wait_for(
+            "(() => { const {server, saveAcknowledgedRevision, authorityNeededRevision} = smartCanvasPendingState(); "
+            "return !authorityNeededRevision && server?.revision >= saveAcknowledgedRevision "
+            f"&& server.nodes.some(node => node.id === {json.dumps(node_id)} && node.images?.length === {image_count} "
+            "&& node.images.every(image => Boolean(image.asset_id))); })()",
+            timeout=30,
+        )
+
     browser.navigate(
         f"{base_url}/static/smart-canvas.html?id={canvas_id}&project={project_id}&project_mode=1"
     )
@@ -202,12 +212,7 @@ def run_image_organization(
     )
     if not multi_id:
         raise AssertionError("native import did not create the ordinary multi-image node")
-    # asset_id 先于权威回读落到本地。等首批图进入服务端快照，避免合并重绘在下一次双击中途换掉 .node-drop（#779）。
-    browser.wait_for(
-        f"smartCanvasPendingState().server?.nodes.some(node => node.id === {json.dumps(multi_id)} "
-        "&& node.images?.length === 2 && node.images.every(image => Boolean(image.asset_id)))",
-        timeout=30,
-    )
+    wait_for_import_snapshot(multi_id, 2)
     multi_selector = f'.image-node[data-id={json.dumps(multi_id)}]'
     ordinary_ratios = browser.evaluate(
         f"""(() => {{
@@ -375,6 +380,7 @@ def run_image_organization(
         f"&& Boolean(canvasState.nodes.find(node => node.id === {json.dumps(square_id)})?.images?.[0]?.asset_id)",
         timeout=30,
     )
+    wait_for_import_snapshot(square_id, 1)
     square_drag_distance = 54
     square_drag_dy = 26
     square_drag_point = browser.evaluate(
