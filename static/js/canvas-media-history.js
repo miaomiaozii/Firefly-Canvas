@@ -3089,9 +3089,6 @@ function demoteHistoryGroupNode(group){
     }
     delete group.titleTouched;
 }
-// #85：候选池摆放位置——生图框右侧列（x = 右缘 + 80，顶边对齐），
-// 与现有节点碰撞时同列下移，仍放不下才回退到节点下方（旧版摆放）。
-// 新建时池内还没有图，调用方用 estW/estH 估计尺寸参与碰撞检测。
 
 function historyGroupForNode(node){
     if(!node?.id) return null;
@@ -3100,24 +3097,28 @@ function historyGroupForNode(node){
     return canvasState.nodes.find(n => isHistoryGroupNode(n) && n.historyFor === node.id) || null;
 }
 
-function positionHistoryGroupForNode(node, group){
-    if(!node || !group) return;
-    const r = canvasCore.nodeRect(node);
+function positionHistoryGroupForNode(node, group, r, previousBox){
     const gr = canvasCore.nodeRect(group);
+    // #777：只让未拖动、仍在默认锚点的池跟随框宽变化，不能重排手动布局。
+    if(previousBox && previousBox.width !== r.width && !group.positionUpdatedAt){
+        const anchor = candidatePoolAnchor(previousBox);
+        if(group.x === anchor.x && group.y === anchor.y && !canvasCore.smartGroupContainingNode(group.id)){
+            Object.assign(group, candidatePoolPosition(node, gr.width, gr.height));
+        }
+    }
     if(!Number.isFinite(Number(group.x))) group.x = Math.round(r.x + Math.max(0, (r.width - gr.width) / 2));
     if(!Number.isFinite(Number(group.y))) group.y = Math.round(r.y + r.height + 56);
 }
 
-function ensureHistoryGroupForNode(node){
+function ensureHistoryGroupForNode(node, previousBox=null){
     if(!node?.id) return null;
-    let group = historyGroupForNode(node);
+    const r = canvasCore.nodeRect(node);
+    const existing = historyGroupForNode(node);
+    let group = existing;
     if(!group){
-        const r = canvasCore.nodeRect(node);
-        // #85：候选池固定摆在生图框右侧列（碰撞时同列下移/回退下方）；
-        // 新建时池内还没图，用「至少一行缩略格」估计尺寸参与碰撞检测。
+        // #85/#246：池内还没放入旧图，按至少一行缩略格估算碰撞范围。
         const estW = Math.max(316, Math.round(r.width || 0));
-        const estH = 200;
-        const pos = candidatePoolPosition(node, estW, estH);
+        const pos = candidatePoolPosition(node, estW, 200);
         group = canvasCore.smartNewNodeOwnership({
             id:uid('smart'),
             type:NODE_TYPE_IMAGE,
@@ -3138,7 +3139,7 @@ function ensureHistoryGroupForNode(node){
     if(!Number.isFinite(Number(group.scale))) group.scale = MEDIA_GROUP_DEFAULT_SCALE;
     // #85：不再绘制 history 连线（含线上的 X 与端点圆点）；数据关联走 historyFor，
     // 删生图框级联删池、撤销/重做、保存恢复全部照旧。
-    positionHistoryGroupForNode(node, group);
+    positionHistoryGroupForNode(node, group, r, existing ? previousBox : null);
     return group;
 }
 

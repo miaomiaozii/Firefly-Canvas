@@ -18905,19 +18905,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
         const frameBox = layoutFrameContainingNode(pendingNode.id) ? nodeRect(pendingNode) : null;
         // 残留旧图会占满占位格并阻止新图写入；只有没有在途任务时才能归档清空。
         const leftoverImages = (pendingNode.images || []).filter(img => img?.url);
-        if(leftoverImages.length && !priorPendingTasks.length){
-            const history = ensureHistoryGroupForNode(pendingNode);
-            history.images = cleanHistoryImages([...leftoverImages.map(img => ({...img})), ...(history.images || [])]);
-            history.title = tr('smart.historyGroupTitle');
-            history.outputKind = mediaKindForUrls(history.images || [], 'image');
-            history.scale = MEDIA_GROUP_DEFAULT_SCALE;
-            delete history.w;
-            delete history.h;
-            pendingNode.images = [];
-            clearSmartFailedGenerationTasks(pendingNode);
-            pendingNode.recoveredGenerationTasks = [];
-            canvasState.selectedImage = {nodeId:'', index:-1};
-        }
+        const archiveBox = leftoverImages.length && !priorPendingTasks.length ? frameBox || nodeRect(pendingNode) : null;
         const priorPendingCount = priorPendingTasks.reduce((total, task) => total + Math.max(1, Number(task?.count || 1)), 0);
         pendingNode.pending = Math.max(1, priorPendingCount + Math.max(1, Number(expectedCount) || 1));
         // 布局不能随 pending 递减而跳变。
@@ -18928,7 +18916,7 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
         delete pendingNode.runElapsedMs;
         pendingNode.runTimerHidden = false;
         const outpaintForAspect = validOutpaintSize(node);
-        const aspectForRun = outpaintForAspect 
+        const aspectForRun = outpaintForAspect
             ? {w: outpaintForAspect.width, h: outpaintForAspect.height}
             : parseSizeAspect(String(sizeForRun(settings) || ''));
         pendingNode._generationAspect = aspectForRun || parseSizeAspect('1:1');
@@ -18939,6 +18927,20 @@ async function submitGeneration(node, runSettings, projectVideo, releaseSubmissi
             const pendingBox = pendingBoxSize(pendingNode.pending, {node:pendingNode, sourceNode:node, refs});
             pendingNode.w = pendingBox.w;
             pendingNode.h = pendingBox.h;
+        }
+        if(archiveBox){
+            // #777：落位按新占位框算，旧图（含部分成功的批次）不能参与新框测量。
+            const history = ensureHistoryGroupForNode({...pendingNode, images:[]}, archiveBox);
+            history.images = cleanHistoryImages([...leftoverImages.map(img => ({...img})), ...(history.images || [])]);
+            history.title = tr('smart.historyGroupTitle');
+            history.outputKind = mediaKindForUrls(history.images || [], 'image');
+            history.scale = MEDIA_GROUP_DEFAULT_SCALE;
+            delete history.w;
+            delete history.h;
+            pendingNode.images = [];
+            clearSmartFailedGenerationTasks(pendingNode);
+            pendingNode.recoveredGenerationTasks = [];
+            canvasState.selectedImage = {nodeId:'', index:-1};
         }
         attachRunMeta(pendingNode, pendingMeta);
     }

@@ -527,6 +527,10 @@ function nonPreviewOutputImages(images=[]){
     return (images || []).filter(img => img?.url && !img.loopInputPreview);
 }
 
+function candidatePoolAnchor(rect){
+    return {x:Math.round(rect.x + rect.width + 80), y:Math.round(rect.y)};
+}
+
 function candidatePoolPosition(node, estW, estH){
     const r = canvasCore.nodeRect(node);
     // #246 freeSpot 落点扫描（canvas-placement.js）：锚点 = 原右侧列位置；静态碰撞盒 =
@@ -537,7 +541,7 @@ function candidatePoolPosition(node, estW, estH){
         .map(n => canvasCore.nodeRect(n))
         .filter(Boolean);
     const spot = CanvasPlacement.findFreeSpot(
-        { x: Math.round(r.x + r.width + 80), y: Math.round(r.y) },
+        candidatePoolAnchor(r),
         { w: estW, h: estH }, boxes);
     if(!spot.exhausted) return { x: Math.round(spot.x), y: Math.round(spot.y) };
     return {x:Math.round(r.x + Math.max(0, (r.width - estW) / 2)), y:Math.round(r.y + r.height + 56)};
