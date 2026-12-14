@@ -83,43 +83,53 @@ test('#780: a shortened alias exposes both the friendly name and the recorded mo
     assert.equal(label.getAttribute('title'), alias + '\nfixture-model');
 });
 
-test('#780: only a lone image floats its star at the bottom right', () => {
+test('#780: single and multi-image slides own the same download and star controls', () => {
     const images = Array.from({length:2}, (_, i) => ({
         kind:'image', asset_id:`asset-${i}`, output_id:`output-${i}`, url:`/fixture/${i}.png`,
     }));
-    for (const count of [1, 2]) {
-        const {card} = renderStatus('succeeded', count, {outputs: images.slice(0, count)});
+    for (const [status, count] of [['succeeded', 1], ['failed', 1], ['succeeded', 2]]) {
+        const {card} = renderStatus(status, count, {outputs: images.slice(0, count)});
         const gallery = card.querySelector('.log-output-gallery');
         assert.equal(gallery.children.length, count);
         assert.equal(card.querySelectorAll('.log-output-preview').length, count === 1 ? 0 : count);
         gallery.children.forEach((cell, i) => {
             assert.ok(cell.matches('.log-media-card.is-image'));
-            assert.equal(cell.querySelector('.log-media-mark').dataset.historyMark, images[i].asset_id);
+            const star = cell.querySelector('.log-media-mark');
+            assert.equal(star.parentNode, cell);
+            assert.equal(star.dataset.historyMark, images[i].asset_id);
             assert.equal(cell.querySelector('.log-media-download-original').dataset.historyDownloadOriginal, String(i));
         });
     }
-    const star = lastRule('.log-media-card.is-image:only-child > .log-media-mark');
-    assert.match(star, /position:\s*absolute/);
-    assert.match(star, /right:\s*7px/);
-    assert.match(star, /bottom:\s*7px/);
+    assert.equal(historyCss.match(/\.log-media-card[^{\n]*:only-child[^{\n]*\.log-media-mark/g), null);
     assert.doesNotMatch(lastRule('.log-media-mark'), /position:\s*absolute/);
 });
 
-test('#780: multi-image stars stay with their slides above the preview strip', () => {
-    const selector = '.log-media-card.is-image:not(:only-child) > .log-media-mark';
-    const [normal, short, compact] = historyCss.split('@container history-batch');
-    const star = lastRule(selector, normal);
-    assert.match(star, /position:\s*absolute/);
-    assert.match(star, /right:\s*7px/);
-    assert.match(star, /top:\s*41px/);
-    assert.match(lastRule('.log-thumb-square:has(> .log-output-preview-list)'), /container:\s*history-batch \/ size/);
+test('#780: single and multi-image stars clear the download and preview strip at both height thresholds', () => {
+    const selector = '.log-media-card.is-image > .log-media-mark';
+    const [normal, short, compact] = historyCss.split('@container history-gallery');
+    const container = '.log-thumb-square:has(.log-media-card.is-image, > .log-output-preview-list)';
+    assert.match(lastRule(container), /container:\s*history-gallery \/ size/);
+    const px = rule => Object.fromEntries([...rule.matchAll(/\b(top|right|width|height):\s*(\d+)px/g)]
+        .map(([, key, value]) => [key, Number(value)]));
+    const buttons = historyCss.match(/\.log-media-download-original,\s*\.log-media-delete-original\s*\{([^}]+)}/);
+    const download = {...px(buttons[1]), ...px(lastRule('.log-media-download-original'))};
+    assert.deepEqual(download, {width:28, height:28, top:7, right:7});
+    const size = px(lastRule('.log-media-mark'));
+    assert.deepEqual(size, {width:26, height:26});
+    assert.match(lastRule(selector, normal), /position:\s*absolute/);
+    const stacked = px(lastRule(selector, normal));
+    assert.deepEqual(stacked, {right:download.right, top:download.top + download.height + 6});
+    assert.ok(stacked.top + size.height <= 101 - 5 - 25);
     assert.match(short, /\(height < 101px\)/);
-    assert.match(lastRule(selector, short), /top:\s*8px/);
-    assert.match(lastRule(selector, short), /right:\s*41px/);
+    const adjacent = px(lastRule(selector, short));
+    assert.deepEqual(adjacent, {right:download.right + download.width + 6, top:8});
+    assert.ok(adjacent.top + size.height <= 69 - 5 - 25);
     assert.match(compact, /\(height < 69px\)/);
     const strip = lastRule('.log-output-preview-list', compact);
     assert.match(strip, /left:\s*42px/);
-    assert.match(strip, /right:\s*74px/);
+    assert.equal(px(strip).right, 74);
+    assert.ok(adjacent.right + size.width <= px(strip).right);
+    assert.ok(Math.max(adjacent.top + size.height, download.top + download.height) <= 46);
 });
 
 test('#780: marking and unmarking a slide updates its title and accessible name together', () => {

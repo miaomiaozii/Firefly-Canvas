@@ -3766,25 +3766,16 @@ button.prompt-flow-context-image { cursor:pointer; }
 .smart-log-detail-mark i, .smart-log-detail-mark svg { width:15px; height:15px; }
 .log-media-mark { display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--muted); cursor:pointer; flex:0 0 auto; }
 .log-media-mark:hover { border-color:var(--strong); color:var(--strong); }
-/* #780：只有单图的右下角没有多图预览轨。 */
-.log-media-card.is-image:only-child { container:history-image / size; }
-.log-media-card.is-image:only-child > .log-media-mark {
-    position:absolute; right:7px; bottom:7px; z-index:3;
-}
-/* 缩略图能压到 48px，放不下上下两个按钮时让下载键向左让位。 */
-@container history-image (max-height:71px) {
-    .log-media-download-original { right:41px; }
-}
-/* #780：多图的星标随每张图滚动；下载键下方留不出 26px 按钮和预览轨时改成并排。 */
-.log-thumb-square:has(> .log-output-preview-list) { container:history-batch / size; }
-.log-media-card.is-image:not(:only-child) > .log-media-mark {
+/* #780：单图和多图共用操作位置；下载键下方放不下星标和预览轨时，两种卡片都改为并排。 */
+.log-thumb-square:has(.log-media-card.is-image, > .log-output-preview-list) { container:history-gallery / size; }
+.log-media-card.is-image > .log-media-mark {
     position:absolute; right:7px; top:41px; z-index:3;
 }
-@container history-batch (height < 101px) {
-    .log-media-card.is-image:not(:only-child) > .log-media-mark { top:8px; right:41px; }
+@container history-gallery (height < 101px) {
+    .log-media-card.is-image > .log-media-mark { top:8px; right:41px; }
 }
 /* 预览轨高 25px、离底 5px；极矮时让出两侧的计数与操作区，保留横向滚动。 */
-@container history-batch (height < 69px) {
+@container history-gallery (height < 69px) {
     .log-output-preview-list { left:42px; right:74px; }
 }
 .log-media-mark i, .log-media-mark svg { width:14px; height:14px; }
