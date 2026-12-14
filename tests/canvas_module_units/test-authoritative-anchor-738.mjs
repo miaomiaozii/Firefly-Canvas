@@ -28,6 +28,39 @@ const outputIds = node => node?.images && Array.from(node.images, output => outp
 const pendingIds = node => Array.from(node?.pendingTasks || [], task => task.taskId);
 const position = node => [node?.x, node?.y];
 
+test('#776 a redraw must not reparent an open parameter menu', async () => {
+    const f = fixture('history');
+    await f.load();
+    const {ctx, harness} = f;
+    evaluate(ctx, 'canvasState.nodes = []');
+    const world = harness.element('world');
+    const composer = evaluate(ctx, 'composer');
+    const params = evaluate(ctx, 'dynamicParams');
+    world.appendChild(composer);
+    let moves = 0;
+    world.appendChild = el => { if(el === composer) moves++; };
+    for(const state of ['pinned', 'interacting', 'closed']){
+        params.querySelector = selector => selector.includes('.smart-control.' + state) ? params : null;
+        f.redraw();
+        assert.equal(moves, state === 'closed' ? 1 : 0, state);
+    }
+});
+
+test('#776 reconstructing a pending card on authoritative read must not feed another autosave', async () => {
+    const f = fixture('history', [paidTask]);
+    await f.load();
+    let saves = 0;
+    f.ctx.scheduleSave = () => saves++;
+    for(let i = 1; i <= 2; i++){
+        f.ctx.applySmartTaskProgress(paidTask, {phase:'receiving', bytes_done:i * 65536});
+        const newer = f.authority().server;
+        newer.revision++;
+        assert.equal(f.ctx.applyMergedServerCanvas(newer), true);
+        assert.equal(evaluate(f.ctx, `canvas.history.filter(h => h.task_id === '${paidTask}' && h.status === 'pending').length`), 1);
+        assert.equal(saves, 0);
+    }
+});
+
 function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
     const historyRetry = mode === 'history';
     const registeredTask = historyRetry ? 'project_img_retry_738' : 'project_img_original_738';
@@ -85,6 +118,7 @@ function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
     loadModules(ctx, HTML_SCRIPT_ORDER);
     if (mode === 'epochs') evaluate(ctx, readFileSync(path.join(ROOT,'static/js/i18n/smart-canvas.js'), 'utf8'));
     // The VM has no canvas layout or media elements. History markup and its event bindings stay real.
+    const redraw = ctx.render;
     ctx.render = () => {};
     const live = id => evaluate(ctx, `canvasState.nodes.find(node => node.id === ${JSON.stringify(id)})`);
     const authority = () => fromContext(evaluate(ctx, `({
@@ -327,7 +361,7 @@ function fixture(mode, pending = [], extraNodes = [], proofCase = '') {
     }
     const taskStatuses = ids => fromContext(evaluate(ctx, 'canvas.history'))
         .filter(row=>ids.includes(row.task_id ?? row.request?.task_id)).map(row=>[row.task_id ?? row.request.task_id, row.status]).sort();
-    return {ctx, load, archiveFromPeer, clickHistoryRetry, fireTimer, assertSaved, live, posts, confirmations,
+    return {ctx, redraw, load, archiveFromPeer, clickHistoryRetry, fireTimer, assertSaved, live, posts, confirmations,
         authority, settleR, releaseReads, drag, rename, patches, deliveredRevisions, list, harness, taskStatuses, unexpected,
         skipDiskWrites:() => { writesReachDisk = false; },
         deferNextRead:() => { deferRead = true; },

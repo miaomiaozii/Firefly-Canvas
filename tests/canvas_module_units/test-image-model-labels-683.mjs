@@ -32,6 +32,47 @@ function canvasPicker(provider, model){
     return e;
 }
 
+test('#776 menu interaction and unchanged manual selection do not schedule a save', () => {
+    const e = canvasPicker('team-relay', FAL);
+    const {ctx,harness} = e;
+    const [pill,ctrl,option] = Array.from({length:3}, () => harness.makeElement());
+    let saves = 0;
+    ctx.scheduleSave = () => saves++;
+    pill.parentElement = ctrl;
+    ctx.document.querySelectorAll = () => [ctrl];
+    Object.assign(option.dataset, {smartParam:'model', smartValue:FAL});
+    ctx.dynamicParams = e.form({'.smart-control':[ctrl], '.smart-control > .smart-pill':[pill], '[data-smart-param]':[option]});
+    ctx.bindDynamicParams();
+    for(const open of [true, false]){
+        pill.onclick(event(pill));
+        assert.equal(ctrl.classList.contains('pinned'), open);
+        ctrl.onmouseleave();
+        assert.equal(saves, 0);
+    }
+    option.onclick(event(option));
+    assert.equal(e.node().runSettings.routingMode, 'manual');
+    const afterRouting = saves;
+    option.onclick(event(option));
+    assert.equal(saves, afterRouting);
+    option.dataset.smartValue = MEDIA;
+    option.onclick(event(option));
+    assert.equal(saves, afterRouting + 1);
+});
+
+test('#776 a progress redraw keeps the open picker DOM only for identical options', () => {
+    const {ctx} = canvasPicker('team-relay', FAL);
+    let replacements = 0;
+    Object.defineProperty(ctx.dynamicParams, 'innerHTML', {set(){ replacements++; }});
+    ctx.renderDynamicParams();
+    ctx.dynamicParams.querySelector = selector => selector.includes('.smart-control.pinned') ? ctx.dynamicParams : null;
+    ctx.dynamicParams.classList.add('pinned');
+    ctx.renderDynamicParams();
+    assert.equal(replacements, 1);
+    evaluate(ctx, "apiProviders[0].image_models.pop()");
+    ctx.renderDynamicParams();
+    assert.equal(replacements, 2);
+});
+
 function renderedModels(markup){
     return [...markup.matchAll(/<button\b([^>]*\bdata-smart-param="model"[^>]*)>([^<]*)<\/button>/g)].map(([, raw, label]) => {
         const attrs = Object.fromEntries([...raw.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => [name, value]));

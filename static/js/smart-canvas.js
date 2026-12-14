@@ -1094,6 +1094,7 @@ function persistActiveSmartSettings(){
     if(smartCanvasDataEqual(next, settingsForStorage(smartSettingsForNode(subject)))) return;
     subject.runSettings = next;
     rememberRecentSmartSettings(settings, subject);
+    return true;
 }
 function smartHumanSettingsEditable(){
     const subject = activeComposerNode();
@@ -3613,6 +3614,9 @@ function restoreDynamicParamsScroll(snapshot){
     apply();
     requestAnimationFrame(apply);
 }
+function dynamicParamMenuOpen(){
+    return dynamicParams?.querySelector('.smart-control.pinned, .smart-control.interacting, .smart-control:hover, .smart-control:focus-within');
+}
 function renderDynamicParams(){
     if(!dynamicParams) return;
     const keepOpen = openControlState();
@@ -3624,20 +3628,24 @@ function renderDynamicParams(){
     syncApiKindToggleVisibility();
     const imageParams = isApiLikeEngine(settings.engine) && settings.apiKind === 'image';
     composer?.classList.toggle('image-params-composer', imageParams);
-    if(settings.engine === 'api'){
-        if(settings.apiKind === 'video') renderApiVideoParams();
-        else renderApiParams();
+    let markup;
+    if(settings.engine === 'runninghub') markup = renderRunningHubParams();
+    else if(settings.engine === 'modelscope') markup = renderMsParams();
+    else if(settings.apiKind !== 'video') markup = renderApiParams();
+    else markup = settings.engine === 'volcengine' ? renderVolcengineVideoParams() : renderApiVideoParams();
+    // #776: task polling redraws the composer. Keep the live filter and scroll offsets,
+    // but never carry the search across nodes or a change of available options.
+    const owner = activeComposerNode()?.id;
+    const reuse = dynamicParams.renderedOwner === owner && dynamicParams.renderedMarkup === markup
+        && dynamicParamMenuOpen();
+    if(!reuse){
+        dynamicParams.innerHTML = markup;
+        dynamicParams.renderedOwner = owner;
+        dynamicParams.renderedMarkup = markup;
+        bindDynamicParams();
+        restoreOpenControl(keepOpen);
+        restoreDynamicParamsScroll(scrollState);
     }
-    else if(settings.engine === 'volcengine'){
-        if(settings.apiKind === 'video') renderVolcengineVideoParams();
-        else renderApiParams();
-    }
-    else if(settings.engine === 'modelscope') renderMsParams();
-    else if(settings.engine === 'runninghub') renderRunningHubParams();
-    else renderApiParams();
-    bindDynamicParams();
-    restoreOpenControl(keepOpen);
-    restoreDynamicParamsScroll(scrollState);
     if(imageParams) syncImageParamRows();
     // 模型选择不重绘画布，但图层拆分是否可用跟随当前路由。
     if(document.getElementById('smartImageToolbarHost')) scheduleSmartNodeFloatingMenuPosition();
@@ -3681,7 +3689,7 @@ function renderApiParams(){
     settings = {...settings, provider_id:selection.providerId, model:selection.selectedModel};
     try {
         normalizeApiSizeSettings('');
-        dynamicParams.innerHTML = `
+        return `
             ${renderImageRoutingControl()}
             <div class="image-param-controls">
                 <div class="image-param-group">
@@ -3709,7 +3717,7 @@ function renderApiVideoParams(){
     if(!settings.videoProvider || !providers.some(p => p.id === settings.videoProvider)) settings.videoProvider = providers[0]?.id || '';  // #349：末尾的 'comfly' 拿掉；没真平台就留空由后端按主平台走
     const models = providerVideoModels(settings.videoProvider);
     if(!settings.videoModel || !models.includes(settings.videoModel)) settings.videoModel = models[0] || '';
-    dynamicParams.innerHTML = `
+    return `
         ${renderVideoRoutingControl()}
         ${renderVideoProviderControl(providers)}
         ${renderVideoModelControl(models)}
@@ -3733,7 +3741,7 @@ function renderVolcengineVideoParams(){
     const models = volcengineVideoModels();
     settings.videoProvider = 'volcengine';
     if(!settings.videoModel || !models.includes(settings.videoModel)) settings.videoModel = models[0] || '';
-    dynamicParams.innerHTML = `
+    return `
         ${renderVideoProviderControl(providers)}
         ${renderVideoModelControl(models)}
         ${renderVideoResolutionControl()}
@@ -3756,14 +3764,13 @@ function renderRunningHubParams(){
     settings.rhParams = settings.rhParams || {};
     settings.rhRandomActive = settings.rhRandomActive || {};
     if(!ref){
-        dynamicParams.innerHTML = `<div class="muted-note">${escapeHtml(tr('smart.rhNeedConfig'))}</div>`;
-        return;
+        return `<div class="muted-note">${escapeHtml(tr('smart.rhNeedConfig'))}</div>`;
     }
     if(ref.kind === 'model'){
         settings.provider_id = 'runninghub';
         settings.model = ref.id;
         normalizeApiSizeSettings('');
-        dynamicParams.innerHTML = `
+        return `
             ${renderRhConfigControl(ref)}
             ${renderImageRoutingControl()}
             ${renderCountVisualControl()}
@@ -3771,11 +3778,10 @@ function renderRunningHubParams(){
             ${renderAnglePresetControl()}
             ${renderQualityControl()}
         `;
-        return;
     }
     const mediaFields = fields.filter(f => ['image','video','audio'].includes(rhFieldRole(f))).length;
     const promptFields = fields.filter(f => rhFieldRole(f) === 'prompt').length;
-    dynamicParams.innerHTML = `
+    return `
         ${renderRhConfigControl(ref)}
         ${renderRhPaymentControl()}
         ${renderRhMachineControl()}
@@ -3839,7 +3845,7 @@ function renderMsParams(){
     settings.msgenModel = 'custom';
     if(!settings.msCustomModel) settings.msCustomModel = modelscopeImageModels()[0] || '';
     normalizeApiSizeSettings('ms');
-    dynamicParams.innerHTML = `
+    return `
         ${renderMsFunctionControl()}
         ${renderMsCustomModelPill()}
         ${renderCountVisualControl()}
@@ -4668,12 +4674,13 @@ function setDynamicSetting(key, value, {human=false}={}){
         settings.videoProvider = normalized.videoProvider;
         settings.videoModel = normalized.videoModel;
     }
-    persistActiveSmartSettings();
+    const settingsChanged = persistActiveSmartSettings();
     rememberRecentSmartSettings(settings, activeSettingsSubject());
-    if(action) finishSmartNodeHumanEdit(action);
+    const edited = action && finishSmartNodeHumanEdit(action);
     if(layoutKeys.has(key)) renderDynamicParams();
     if(key === 'provider_id' || key === 'model' || key === 'apiKind' || key === 'engine') syncRunButtonState();
-    scheduleSave();
+    // Ownership covers only the fields explicitly edited, not all dependent settings.
+    if(settingsChanged || edited) scheduleSave();
 }
 function closeAllSmartPopovers(){
     document.querySelectorAll('.smart-control.pinned, .smart-control.interacting').forEach(c => c.classList.remove('pinned', 'interacting'));
@@ -4775,11 +4782,11 @@ function bindDynamicParams(){
                     settings[resKey] = sizePickerDefaultResolution(prefix);
                 }
             }
-            persistActiveSmartSettings();
+            const settingsChanged = persistActiveSmartSettings();
             rememberRecentSmartSettings(settings, activeSettingsSubject());
-            finishSmartNodeHumanEdit(action);
+            const edited = finishSmartNodeHumanEdit(action);
             renderDynamicParams();
-            scheduleSave();
+            if(settingsChanged || edited) scheduleSave();
         };
     });
     dynamicParams.querySelectorAll('[data-param]').forEach(input => {
@@ -6301,13 +6308,14 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     replaySmartCanvasPending();
     pruneRetired?.(canvas);
     canvas.history = sortSmartHistoryLogs(canvas.history || []);
-    let createdRemoteTaskCards = false;
     canvasState.nodes.forEach(node => {
         // A still-pending journal entry may contain the marker that preceded the receipt.
         pruneRegisteredSmartSubmissions(node, terminalTaskIds);
         pruneSettledSmartPendingTasks(node, terminalTaskIds);
         if(smartPendingTasks(node).length){
-            createdRemoteTaskCards = ensureSmartPendingHistoryLogs(node, smartPendingTasks(node)) || createdRemoteTaskCards;
+            // #776: pending cards are excluded from storage. Saving them on every read
+            // would send fresh poll progress, triggering another read and save.
+            ensureSmartPendingHistoryLogs(node, smartPendingTasks(node));
         }
     });
     const cleanedState = clearCompletedNodeBusyStates();
@@ -6325,7 +6333,7 @@ function applyMergedServerCanvas(serverCanvas, options={}){
     // #568: replayed flags own star UI; the asset index is not part of the receipt.
     if(isProjectCanvasData(serverCanvas)) syncProjectMarkedMediaView();
     renderMergedSmartCanvas(remoteNodes, previousServer);
-    if(recoveredLoopOutputs || createdRemoteTaskCards || (recovery && state.journal.hasPending())) scheduleSave();
+    if(recoveredLoopOutputs || (recovery && state.journal.hasPending())) scheduleSave();
     // #192: no-op 合并不替换 rail 的 DOM；回退快照虽更旧，仍可能撤掉历史行。
     if((recovery || remoteStateNewer) && smartHistoryModal?.classList.contains('open')) scheduleSmartHistoryWindowRender(true);
     resumeSmartPendingTasks();
@@ -13067,9 +13075,9 @@ function render(){
         if(!keepEls.has(child)) child.remove();
     });
     activePromptNodeComposition();
-    // 用户正在提示词框输入时不要移动 composer:移动 DOM 会打断输入法合成、中断输入。
+    // #776: even appending to the same parent interrupts IME composition and resets nested scroll offsets.
     // composer 已在 keepEls 中(未被移除),不重排也不影响显示(z-index 固定)。
-    if(composerEl && !promptHadFocus) world.appendChild(composerEl);
+    if(composerEl && !promptHadFocus && !dynamicParamMenuOpen()) world.appendChild(composerEl);
     world.insertAdjacentHTML('beforeend', renderConnections());
     nodeHtmlEntries.forEach(entry => {
         if(promptNodeFlowView.mode === 'flow' && promptNodeFlowView.nodeId === entry.node.id && promptNodeFlowView.element?.isConnected) return;
