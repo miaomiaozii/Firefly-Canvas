@@ -2476,32 +2476,52 @@ function nodeStateCardShown(state){
     if(!review) return false;
     return Boolean(review.abandoned) || (!state.reviewInBody && Boolean(review.waiting || review.unverified?.length));
 }
-// #643：圆点只给「有 charged / regen 状态、主体没有卡片说明、且没被收进分组」的节点；生成中与取回中不出圆点。
-function nodeStateDotVisible(state, inGroup){
+// #643：不为已有卡片的状态重复出点；#782：合并其他提示时，仍须说明紫色所代表的扣费风险。
+function nodeStateDotVisible(state, inGroup, hasDetails=false){
     const nodeState = state?.badge || '';
     if(nodeState !== 'charged' && nodeState !== 'regen') return false;
     if(inGroup) return false;
-    return !nodeStateCardShown(state);
+    return !nodeStateCardShown(state) || (nodeState === 'charged' && hasDetails);
 }
-// #643：分组聚合圆点的条目——成员里处于 charged / regen 且主体没有卡片说明的节点。
+function stateDotLabel(status, note, warning){
+    // #493 §4.4：发送副本压缩标注是后端预渲染数据；前端只转义渲染，不重复阶梯语义、不新增文案。
+    return [status, warning, String(note || '')].filter(Boolean).join('\n');
+}
 function groupStateDotEntries(memberEntries){
-    return (memberEntries || []).filter(entry => entry && (entry.state === 'charged' || entry.state === 'regen') && !entry.cardShown && entry.label);
+    // 组内每个成员只占一行；卡片已经解释了状态也不能吞掉独立的参考图说明。
+    const entries = [];
+    for(const entry of memberEntries || []){
+        if(!entry) continue;
+        const hasDetails = Boolean(entry.note || entry.warning);
+        const showState = entry.label && (entry.state === 'charged' && hasDetails
+            || !entry.cardShown && (entry.state === 'charged' || entry.state === 'regen'));
+        if(showState) entries.push(entry);
+        else if(hasDetails) entries.push({...entry, state: '', label: ''});
+    }
+    return entries;
 }
-// #643：分组聚合圆点的无障碍名称与浮层标题：「N 个节点：可能已扣费 / 原图已删除，可重新生成」。
 function groupStateDotLabel(entries){
     const list = entries || [];
-    const labels = [...new Set(list.map(entry => entry.label))];
-    return `${list.length} ${tr('smart.agentPresentDiffNodes')}：${labels.join(' / ')}`;
+    const labels = [...new Set(list.map(entry => entry.label).filter(Boolean))];
+    const count = `${list.length} ${tr('smart.agentPresentDiffNodes')}`;
+    return labels.length ? `${count}：${labels.join(' / ')}` : count;
 }
-// #643：组框聚合圆点的按钮。颜色跟成员里最需要处理的状态走：有「可能已扣费」就用 --charged，
-// 只有「原图已删除」才用中性色——涉及钱的状态不能被聚合成一个灰点（review 2026-12-08 裁定）。
+// #643：涉及钱的状态不能被聚合成低优先级的提示。
+function stateDotTone(charged, warning, regen){
+    return charged ? 'charged' : warning ? 'format' : regen ? 'regen' : 'reference';
+}
 function groupStateDotHtml(groupId, entries){
     const list = entries || [];
     if(!list.length) return '';
-    const label = groupStateDotLabel(list);
-    const items = list.map(item => ({id: item.id, text: `${item.title ? `${item.title} · ` : ''}${item.label}`}));
-    const tone = list.some(item => item.state === 'charged') ? 'charged' : 'regen';
-    return `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(groupId)}" data-state-dot-group="1" data-state-dot-items="${escapeAttr(JSON.stringify(items))}" data-state-dot-tone="${tone}" aria-label="${escapeAttr(label)}" title="${escapeAttr(label)}"></button>`;
+    const heading = groupStateDotLabel(list);
+    const describe = (item, status) => {
+        const text = stateDotLabel(status, item.note, item.warning);
+        return text && item.title ? `${item.title} · ${text}` : text;
+    };
+    const label = [heading, ...list.map(item => describe(item, ''))].filter(Boolean).join('\n');
+    const items = list.map(item => ({id:item.id, text:describe(item, item.label)}));
+    const tone = stateDotTone(list.some(item => item.state === 'charged'), list.some(item => item.warning), list.some(item => item.state === 'regen'));
+    return `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(groupId)}" data-state-dot-group="1" data-state-dot-items="${escapeAttr(JSON.stringify(items))}" data-state-dot-tone="${tone}" data-state-dot-heading="${escapeAttr(heading)}" aria-label="${escapeAttr(label)}" title="${escapeAttr(label)}"></button>`;
 }
 // 替换值必须是函数：字符串形式的替换值会展开 $& $' $` $$，条目文字里一旦带这些序列，节点自己的 HTML 会被塞进属性。
 function fillGroupStateDot(html, dot){
@@ -2520,10 +2540,11 @@ function stateDotPopoverContent(dotEl){
     const title = dotEl.getAttribute('aria-label') || '';
     const hint = dotEl.dataset.stateDotHint || '';
     if(hint) return {title, hint};
+    if(!dotEl.dataset.stateDotItems) return title ? {title} : null;
     let items = [];
     try{ items = JSON.parse(dotEl.dataset.stateDotItems || '[]'); }
     catch{ items = []; }
-    return items.length ? {title, items} : null;
+    return items.length ? {title, heading:dotEl.dataset.stateDotHeading, items} : null;
 }
 // 浮层贴在节点外侧（右 → 上 → 左 → 下），不压媒体；越界时夹回视口。
 function placeStateDotPopover(el, anchor){
@@ -2551,9 +2572,10 @@ function openStateDotPopover(dotEl){
     el.className = 'node-state-popover';
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-label', content.title);
-    el.innerHTML = `<b>${escapeHtml(content.title)}</b>` + (content.hint
-        ? `<span>${escapeHtml(content.hint)}</span>`
-        : `<ul>${content.items.map(item => `<li><button type="button" data-state-dot-locate="${escapeAttr(item.id)}">${escapeHtml(item.text)}</button></li>`).join('')}</ul>`);
+    const heading = `<b>${escapeHtml(content.heading || content.title)}</b>`;
+    const hint = content.hint ? `<span>${escapeHtml(content.hint)}</span>` : '';
+    const list = content.items ? `<ul>${content.items.map(item => `<li><button type="button" data-state-dot-locate="${escapeAttr(item.id)}">${escapeHtml(item.text)}</button></li>`).join('')}</ul>` : '';
+    el.innerHTML = heading + hint + list;
     document.body.appendChild(el);
     stateDotPopover = {nodeId, el};
     placeStateDotPopover(el, dotEl);
@@ -2563,6 +2585,11 @@ function syncStateDotPopover(){
     if(typeof stateDotPopover === 'undefined' || !stateDotPopover) return;
     const dot = world.querySelector(`.node-state-dot[data-state-dot="${CSS.escape(stateDotPopover.nodeId)}"]`);
     if(!dot){ closeStateDotPopover(); return; }
+    // 异步结果可能补齐格式或改变组内序号，不能让旧提示继续指向别的图片。
+    if(stateDotPopover.el.getAttribute('aria-label') !== dot.getAttribute('aria-label')){
+        openStateDotPopover(dot);
+        return;
+    }
     placeStateDotPopover(stateDotPopover.el, dot);
 }
 // #643：圆点不参与画布的选中 / 拖拽 / 快捷键——捕获阶段在 world 上拦掉，节点与 shell 的处理器都收不到。
@@ -11603,7 +11630,7 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
         const row = slot(0);
         if(row?.item) return downloadCell(row, 0, 'width:100%;height:100%');
         const first = row?.output ? imageForDisplay(row.output) : null;
-        if(first?.url) return `<div class="loading-cell single filled generation-filled-cell" style="width:100%;height:100%" data-image-index="${row.outputIndex}" data-output-id="${escapeAttr(first.output_id || '')}">${thumbMediaHtml(first)}${imageFormatWarningHtml(first)}</div>`;
+        if(first?.url) return `<div class="loading-cell single filled generation-filled-cell" style="width:100%;height:100%" data-image-index="${row.outputIndex}" data-output-id="${escapeAttr(first.output_id || '')}">${thumbMediaHtml(first)}</div>`;
         // node-body 已包含外边距；不能再用节点外框尺寸，否则占位框越界。
         return `<div class="loading-cell single generation-placeholder${queued ? ' queued' : ''}${nodeId ? ' batch-cell-clickable' : ''}" style="width:100%;height:100%" role="status" aria-label="${escapeAttr(label)}"${nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="0" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : ''}>${copy}</div>`;
     }
@@ -11618,9 +11645,7 @@ function generationPlaceholderHtml(layout, count=1, queued=false, progress={}, c
         if(row?.item) return downloadCell(row, index, `width:${w}px;height:${h}px`);
         const doneImg = row?.output ? imageForDisplay(row.output) : null;
         if(doneImg?.url){
-            // The image role flattens descendants; a mismatch needs its own accessible status.
-            const warning = imageFormatWarningHtml(doneImg);
-            return `<div class="loading-cell filled generation-filled-cell" data-image-index="${row.outputIndex}" data-output-id="${escapeAttr(doneImg.output_id || '')}" role="${warning ? 'group' : 'img'}" aria-label="${escapeAttr(`${index + 1}/${total}`)}">${thumbMediaHtml(doneImg)}${warning}</div>`;
+            return `<div class="loading-cell filled generation-filled-cell" data-image-index="${row.outputIndex}" data-output-id="${escapeAttr(doneImg.output_id || '')}" role="img" aria-label="${escapeAttr(`${index + 1}/${total}`)}">${thumbMediaHtml(doneImg)}</div>`;
         }
         // #90: unopened generation cells retain access to task details.
         const cellDetail = nodeId ? ` data-batch-cell-detail="${escapeAttr(nodeId)}" data-batch-cell-index="${index}" title="${escapeAttr(tr('smart.batchTaskCellHint'))}"` : '';
@@ -11774,7 +11799,8 @@ function unverifiedImageSubmissionsHtml(node, review, overlay){
     </div>`;
 }
 
-function nodeBodyHtml(node, layout, state=null){
+// #782：格式提示按实际格位编号，不能把返回顺序当成显示顺序，空位也占一个号。
+function nodeBodyHtml(node, layout, state=null, displaySlots=null){
     if(isSmartAgentTaskNode(node)) return agentTaskNodeBodyHtml(node);
     if(node.type === NODE_TYPE_GROUP) return smartGroupBodyHtml(node);
     if(isSmartConversationNode(node)) return conversationNodeBodyHtml(node);
@@ -11790,9 +11816,10 @@ function nodeBodyHtml(node, layout, state=null){
     const recoveryOverlay = videoCard + (recoveries.length ? projectImageRecoveryActionsHtml(node, recoveries, true) : '');
     if(body === 'review') return unverifiedImageSubmissionsHtml(node, state.review, false);
     if(body === 'video') return recoveryOverlay;
-    if(body === 'retrieval') return recoveryOverlay + window.canvasResultRetrieval.nodeHtml(node, layout, (source, index, style) => {
+    if(body === 'retrieval') return recoveryOverlay + window.canvasResultRetrieval.nodeHtml(node, layout, (source, index, style, position) => {
         const img = imageForDisplay(source);
-        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}${imageRecoveredNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
+        if(displaySlots) displaySlots[position] = img;
+        return `<div class="thumb-item has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === index ? 'image-selected' : ''}" data-image-index="${index}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${style}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageTransparencyNoticeHtml(img)}${imageRecoveredNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${index}" title="${escapeAttr(tr('smart.deleteImage'))}">${ico('trash-2')}</button>${imageMarkButtonHtml(img,index)}</div>`;
     }, retrieval.group);
     if(body === 'recover') return recoveryOverlay + imageTaskRecoverBodyHtml(node, recoverTask, layout);
     if(body === 'failure') return failedGenerationBodyHtml(node, failure, layout, recoveries);
@@ -11800,7 +11827,21 @@ function nodeBodyHtml(node, layout, state=null){
     if(body === 'generating'){
         const count = activeGenerationSlotCount(node);
         const activeBatch = taskInfo?.kind === 'image' ? window.canvasResultRetrieval?.activeSlots(node, taskInfo.taskId, count) : null;
+        if(displaySlots){
+            for(let i = 0; i < count; i++){
+                const img = activeBatch ? activeBatch.rows.get(i)?.output : imgs[i];
+                if(img?.url) displaySlots[i] = img;
+            }
+        }
         return recoveryOverlay + generationPlaceholderHtml(layout, count, false, progress, imgs, progress.candidate_phases, taskInfo, node.id, activeBatch);
+    }
+    if(displaySlots){
+        if(partialBatch){
+            for(const slot of partialBatch.slots) displaySlots.push(imgs[slot.imageIndex]);
+        }
+        imgs.forEach((img, i) => {
+            if(!partialBatch?.used.has(i)) displaySlots.push(img);
+        });
     }
     const batchTotal = layout.batchTotal ?? Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
     if(partialBatch || imgs.length > 1 || (imgs.length === 1 && batchTotal > 1)){
@@ -11814,19 +11855,18 @@ function nodeBodyHtml(node, layout, state=null){
         const thumbItemStyleFor = img => fixedCellH > 0 ? `--thumb-w:${layout.thumb}px;--thumb-h:${fixedCellH}px` : thumbItemStyle(img, layout.thumb);
         const gridGapStyle = (isBatchSpec || layout.batchGap) ? `; gap:${layout.batchGap ?? BATCH_THUMB.GAP}px` : '';
         const gridColStyle = (fixedCellH > 0 || !Array.isArray(layout.colWidths) || layout.colWidths.length !== layout.cols) ? '' : `grid-template-columns:${layout.colWidths.map(w => `${Math.round(w)}px`).join(' ')};`;
-        // 批量生图终态（未运行中）若只成功部分张数：补齐缺失的格子为虚线空位，
-        // 让网格几何与占位/生图阶段完全一致，避免 3/8 时只浮 3 张图、框内大片空白。
+        // 终态部分成功仍保留缺槽，避免与生成阶段的网格几何不一致。
         const batchSlots = !node.pending && batchTotal > 1 ? batchTotal : 0;
         const missingSlots = isBatchSpec && fixedCellH > 0 || layout.naturalBatch ? Math.max(0, batchSlots - imgs.length) : 0;
         const emptySlotHtml = Array.from({length:missingSlots}, () => `<div class="thumb-empty-slot" style="${thumbItemStyleFor(imgs[0])}" aria-hidden="true"></div>`).join('');
-        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageFormatWarningHtml(img)}${imageTransparencyNoticeHtml(img)}${imageRecoveredNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
+        const thumbHtml = (img, i, size = img) => `<div class="thumb-item has-outside-image-name ${partialBatch ? 'partial-batch-thumb' : ''} ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-output-id="${escapeAttr(img?.output_id || '')}" data-asset-id="${escapeAttr(img?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}" style="${thumbItemStyleFor(size)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${imageTransparencyNoticeHtml(img)}${imageRecoveredNoticeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(img, i)}</div>`;
         const slots = partialBatch ? partialBatch.slots.map(slot => slot.imageIndex >= 0
             ? thumbHtml(imgs[slot.imageIndex], slot.imageIndex, partialBatch.slotImages[slot.index])
             : smartPartialBatchSlotHtml(partialBatch, slot, thumbItemStyleFor(partialBatch.slotImages[slot.index]))).join('') : '';
         const otherImages = imgs.map((img, i) => partialBatch?.used.has(i) ? '' : thumbHtml(img, i)).join('');
         return `${recoveryOverlay}<div class="thumb-grid" data-thumb-scroll="1" style="${gridColStyle}--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px${gridGapStyle}">${slots}${otherImages}${partialBatch ? '' : emptySlotHtml}</div>`;
     }
-    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}${imageFormatWarningHtml(imgs[0])}${imageTransparencyNoticeHtml(imgs[0])}${imageRecoveredNoticeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
+    if(imgs[0]) return `${recoveryOverlay}<div class="image-wrap has-outside-image-name ${canvasState.selectedImage.nodeId === node.id && canvasState.selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-output-id="${escapeAttr(imgs[0]?.output_id || '')}" data-asset-id="${escapeAttr(imgs[0]?.asset_id || '')}" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}${imageTransparencyNoticeHtml(imgs[0])}${imageRecoveredNoticeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>${imageMarkButtonHtml(imgs[0], 0)}</div>`;
     if(body === 'regen'){
         const action = actions.regenerate
             ? `<button type="button" class="generation-failed-url" data-regenerate-node>${ico('refresh-cw')}<span>${escapeHtml(tr('smart.regenerate'))}</span></button>` : '';
@@ -12678,14 +12718,6 @@ function nodeRunClock(node){
     const elapsed = !start ? 0 : end ? Number(node.runElapsedMs) || end - start : nowMs() - start;
     return running || end && elapsed > 0 ? {elapsed, running} : null;
 }
-function nodeReferenceNoteHtml(node){
-    // #493 §4.4：发送副本压缩标注是后端预渲染数据；前端只转义渲染，不重复阶梯语义、不新增文案。
-    const note = String(node?.reference_note || '');
-    if(!note) return '';
-    // A text banner covered the previews; the dot keeps them visible and the history card keeps the full line.
-    const label = escapeHtml(note);
-    return `<div class="node-reference-prepared" role="img" aria-label="${label}" title="${label}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></div>`;
-}
 function runTimePillHtml(node, clock=nodeRunClock(node)){
     if(!clock) return '';
     const cls = clock.running ? '' : ' done';
@@ -13002,16 +13034,21 @@ function render(){
         const nodeStateLabel = state?.body === 'regen' || !state ? ''
             : nodeStateBadgeLabel(nodeState, state.retrievalItems, node, isPending || state.running);
         const nodeStateLabelAttr = nodeStateLabel ? ` data-state-label="${escapeHtml(nodeStateLabel)}"` : '';
-        const body = nodeBodyHtml(node, layout, state) + abandoned;
-        // #643：状态圆点。节点自己有状态、主体没有卡片说明、且没被收进分组时才出；分组的聚合圆点在 map 之后回填。
-        // 主体里有没有卡片直接读 state.body，挂在主体外的未确认提交卡读 state.review / state.reviewInBody。
+        const displaySlots = isImageNode && imgs.length ? [] : null;
+        const body = nodeBodyHtml(node, layout, state, displaySlots) + abandoned;
+        const warning = displaySlots ? imageFormatWarnings(displaySlots) : '';
+        // #643：主体已有状态卡时省掉重复的状态文案；参考图说明独立于卡片，不能一并丢掉。
         const stateGroup = smartGroupContainingNode(node.id);
-        const stateDotVisible = nodeStateDotVisible(state, Boolean(stateGroup));
-        stateDotEntryMap.set(node.id, {id: node.id, title, state: nodeState, label: nodeStateLabel, cardShown: nodeStateCardShown(state)});
+        const stateDotVisible = nodeStateDotVisible(state, Boolean(stateGroup), Boolean(warning || node.reference_note));
+        if(stateGroup || isSmartGroup){
+            stateDotEntryMap.set(node.id, {id: node.id, title, state: nodeState, label: nodeStateLabel, cardShown: nodeStateCardShown(state), note: node.reference_note, warning});
+        }
         const stateDotHint = stateDotVisible ? (nodeState === 'charged' ? tr('smart.submissionUnconfirmed') : tr('smart.regenerateNewCharge')) : '';
-        const stateDotHtml = stateDotVisible
-            ? `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(node.id)}" data-state-dot-hint="${escapeAttr(stateDotHint)}" aria-label="${escapeAttr(nodeStateLabel)}" title="${escapeAttr(nodeStateLabel)}"></button>`
-            : (isSmartGroup ? '<!--state-dot-group-->' : '');
+        const dotLabel = stateDotLabel(stateDotVisible ? nodeStateLabel : '', node.reference_note, warning);
+        const tone = stateDotTone(nodeState === 'charged', warning, nodeState === 'regen');
+        const stateDotHtml = isSmartGroup ? '<!--state-dot-group-->' : !stateGroup && dotLabel
+            ? `<button type="button" class="node-state-dot" data-state-dot="${escapeAttr(node.id)}" data-state-dot-tone="${tone}" data-state-dot-hint="${escapeAttr(stateDotHint)}" aria-label="${escapeAttr(dotLabel)}" title="${escapeAttr(dotLabel)}"></button>`
+            : '';
         const deleteBtn = `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg></button>`;
         const hint = isLayoutFrame || isOriginalResult ? '' : isSmartGroup ? escapeHtml(tr('smart.hintGroup')) : isAgentTask ? escapeHtml(tr('smart.hintAgentTask')) : isPending ? escapeHtml(tr('smart.hintPending')) : (hasImageGroup ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
         const deletedInputCount = Array.isArray(node.deletedInputTombstones) ? node.deletedInputTombstones.length : 0;
@@ -13034,7 +13071,6 @@ function render(){
             ${missingRestoreMedia.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(missingRestoreMedia.join('、'))}">${escapeHtml(tr('smart.versionRestoreMediaMissing').replace('{count}', String(missingRestoreMedia.length)))}</div>` : ''}
             ${Array.isArray(node.unavailableUndoMedia) && node.unavailableUndoMedia.length ? `<div class="node-media-save-warning" role="status">${escapeHtml(tr('smart.undoMediaMissingLabel'))}：${escapeHtml(node.unavailableUndoMedia.join('、'))}</div>` : ''}
             ${archiveReasons?.length ? `<div class="node-media-save-warning" role="status" title="${escapeHtml(archiveReasons.join('\n'))}">${escapeHtml(tr('smart.mediaNotSaved'))}：${escapeHtml(archiveReasons[0])}</div>` : ''}
-            ${nodeReferenceNoteHtml(node)}
             <div class="node-body">${body}</div>
             ${review}
             ${isCompactMember && (isPrompt || isLoop) ? '<div class="smart-group-member-grab" title="' + escapeHtml(tr('smart.dragToUngroup')) + '"></div>' : ''}
@@ -13049,7 +13085,7 @@ function render(){
     // 浮层列出各成员状态并可定位。分组节点排在成员前面渲染，所以成员条目在 map 里收集、组框圆点在这里回填。
     const groupStateDotMap = new Map();
     canvasState.nodes.filter(node => isSmartGroupNode(node)).forEach(group => {
-        const entries = groupStateDotEntries(smartGroupMembers(group).map(member => stateDotEntryMap.get(member.id)));
+        const entries = groupStateDotEntries([group, ...smartGroupMembers(group)].map(member => stateDotEntryMap.get(member.id)));
         if(entries.length) groupStateDotMap.set(group.id, entries);
     });
     nodeHtmlEntries.forEach(entry => {
@@ -16049,7 +16085,7 @@ function restoreLongContentTriggerFocus(identity, fallback){
             target = inputPromptPreview?.querySelector?.('[data-long-content-open="input-prompt"]') || null;
         }
     }
-    if(!target && (kind === 'history-prompt' || kind === 'history-error')){
+    if(!target && (kind === 'history-prompt' || kind === 'history-error' || kind === 'history-state')){
         const historyId = String(identity?.historyId || '');
         const cardSelector = `.log-item[data-canvas-history-id="${CSS.escape(historyId)}"]`;
         let card = smartHistoryList?.querySelector?.(cardSelector) || null;

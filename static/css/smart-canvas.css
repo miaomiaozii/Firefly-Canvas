@@ -589,11 +589,6 @@ video.node-img { object-fit:cover; background:var(--panel); }
     text-align:start;
     overflow-wrap:anywhere;
 }
-.image-format-warning { position:absolute; left:13px; top:13px; z-index:5; width:10px; height:10px; border-radius:50%; background:var(--warn); box-shadow:0 0 0 2px var(--bg); cursor:help; }
-.generation-filled-cell:has(.image-format-warning) { position:relative; }
-/* The top-right corner holds the favourite/delete actions; on hover the dot leads the resolution badge. */
-[data-output-id]:has(.image-format-warning) .image-resolution-badge,
-.image-node .node-body [data-output-id]:has(.image-format-warning) .image-resolution-badge { padding-inline-start:22px; }
 /* #703: :root lifts the checkerboard above every surface's own image background (node, history, lightbox, preview).
    #715: An original can lack alpha metadata. Its opaque pixels cover the CSS background, and the brush canvas stays clear. */
 :root img[data-local-edit-preview],
@@ -673,9 +668,7 @@ video.node-img { object-fit:cover; background:var(--panel); }
 .node-upstream-deleted-marker { position:absolute; left:8px; top:34px; z-index:9; max-width:calc(100% - 16px); min-height:24px; padding:4px 8px; border-radius:8px; display:flex; align-items:center; gap:5px; background:var(--warn-bg); color:var(--warn); box-shadow:none; font-size:var(--font-micro, 10px); font-weight:var(--weight-medium); pointer-events:none; border:1px solid color-mix(in srgb, var(--warn) 40%, var(--line)); }
 .node-upstream-deleted-marker svg { width:12px; height:12px; flex:none; }
 .node-media-save-warning { position:absolute; inset-inline:8px; bottom:8px; z-index:9; padding:4px 8px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:var(--text); font-size:var(--font-micro, 10px); text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
-/* #775：框外留出 12px，避开悬停放大的输入端口；短节点的星标可能向左溢出，角标仍在星标下方。 */
-.node-reference-prepared { position:absolute; left:-30px; top:34px; z-index:9; width:18px; height:18px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:var(--strong); color:var(--strong-text); box-shadow:0 0 0 2px var(--bg); cursor:help; }
-.node-reference-prepared svg { width:11px; height:11px; flex:none; }
+
 .run-time-pill.done { background:var(--soft); color:var(--muted); }
 .theme-dark .run-time-pill { box-shadow:0 8px 18px rgba(0,0,0,.32); }
 .loading-skeleton { display:grid; gap:8px; }
@@ -1277,7 +1270,7 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .agent-dock-node.dock-right { right:12px; }
 .agent-dock-node .node-head { flex:0 0 auto; }
 .agent-dock-node .node-body { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; }
-.agent-dock-node .node-hint, .agent-dock-node .node-port, .agent-dock-node .node-resize-handle, .agent-dock-node .floating-node-actions, .agent-dock-node .smart-node-toolbar, .agent-dock-node .node-upstream-deleted-marker, .agent-dock-node .node-reference-prepared { display:none; }
+.agent-dock-node .node-hint, .agent-dock-node .node-port, .agent-dock-node .node-resize-handle, .agent-dock-node .floating-node-actions, .agent-dock-node .smart-node-toolbar, .agent-dock-node .node-upstream-deleted-marker { display:none; }
 .agent-dock-resize { position:absolute; inset-block:0; width:12px; z-index:3; cursor:col-resize; touch-action:none; }
 .dock-left > .agent-dock-resize { right:0; }
 .dock-right > .agent-dock-resize { left:0; }
@@ -1365,8 +1358,12 @@ input[type=range].smart-range::-webkit-slider-thumb { -webkit-appearance:none; w
 .log-subline { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:5px; color:var(--faint); font-size:var(--font-caption); font-weight:800; }
 .log-reference-deleted { width:max-content; max-width:100%; display:flex; align-items:center; gap:5px; padding:4px 8px; border-radius:8px; background:rgba(239,68,68,.1); color:#b91c1c; border:1px solid rgba(239,68,68,.24); font-size:var(--font-caption); font-weight:800; }
 .log-reference-deleted svg { width:12px; height:12px; flex:none; }
-.log-reference-prepared { flex:none; width:18px; height:18px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; align-self:center; background:var(--strong); color:var(--strong-text); cursor:help; }
-.log-reference-prepared svg { width:11px; height:11px; flex:none; }
+.log-state-dot {
+    flex:none; width:18px; height:18px; padding:0; border-radius:50%; display:grid; place-items:center;
+}
+.log-state-dot::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--muted); }
+.log-state-dot[data-state-dot-tone="format"]::before { background:var(--warn); }
+.log-state-dot[data-state-dot-tone="charged"]::before { background:var(--charged); }
 .log-subline span { max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .log-error { margin:0 0 8px; padding:8px 8px; border-radius:10px; background:rgba(239,68,68,.1); border:1px solid rgba(239,68,68,.22); color:#dc2626; font-size:var(--font-caption); line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:copy; }
 .theme-dark .log-error { color:#fca5a5; }
@@ -5069,13 +5066,10 @@ button.agent-tui-more:hover,
 }
 /* #643 状态圆点（用户 2026-12-08 裁定：状态用小圆点表示，点开再展开信息）。
    圆点是真按钮而不是伪元素：#637 D 已经占用 ::before 做在飞节点的整框呼吸环，伪元素也拿不到焦点。
-   可见直径按 --canvas-scale 补偿，屏幕上恒为 8px（上限 32px，缩到 25% 仍是 8 屏幕 px）；
-   位置在节点框左上角的内边距或框线上：普通节点没有内边距，圆点落在框外左上角；分组节点有 16px 内边距，
-   圆点落在内边距带里。--state-dot-band 取 padding + --ring-px（环线宽按缩放补偿），25% 下带宽度自动变 20px。
+   直径按 --canvas-scale 补偿至 8 屏幕 px。普通节点没有内边距，圆点落在框外左上角；
+   #782 分组圆点和两侧光环须在 16px 内边距内，缩小时也不能越过组框或压住首张预览。
    媒体尺寸、位置与节点外框都不动。
-   颜色：可能已扣费用 --charged；原图已删除用中性 --muted（review 1054：低优先级提示不该比扣费更显眼）。
-   两种颜色对深/浅页面与卡片底色的对比度实测都 ≥ 5.9:1（浅 5.98 / 6.14，深 9.53 / 8.22），
-   再加一圈 --card 光环，保证压在同色状态环上时仍能辨认。 */
+   颜色优先级：可能已扣费 > 格式不符 > 参考说明或原图已删除。--card 光环保证在同色状态环上仍可辨认。 */
 .image-node {
   --state-dot-size: clamp(4px, calc(8px / var(--canvas-scale, 1)), 32px);
   --state-dot-halo: max(2px, calc(2px / var(--canvas-scale, 1)));
@@ -5086,7 +5080,9 @@ button.agent-tui-more:hover,
 .image-node.history-group-node,
 .image-node.smart-group-node {
   --state-dot-inset: 3px;
-  --state-dot-band: calc(16px + var(--ring-px, 1px));
+  --state-dot-band: 14px;
+  --state-dot-size: clamp(4px, calc(8px / var(--canvas-scale, 1)), 12px);
+  --state-dot-halo: 2px;
 }
 .image-node > .node-state-dot {
   position: absolute;
@@ -5105,6 +5101,7 @@ button.agent-tui-more:hover,
   left: min(var(--state-dot-inset), calc(var(--state-dot-band) - var(--state-dot-size)));
   top: min(var(--state-dot-inset), calc(var(--state-dot-band) - var(--state-dot-size)));
 }
+.image-node > .node-state-dot[data-state-dot-tone="format"] { background: var(--warn); }
 .image-node[data-state="charged"] > .node-state-dot { background: var(--charged); }
 .image-node > .node-state-dot[data-state-dot-tone="charged"] { background: var(--charged); }
 .image-node > .node-state-dot:focus-visible {
@@ -5112,13 +5109,17 @@ button.agent-tui-more:hover,
   outline-offset: max(1px, calc(1px / var(--canvas-scale, 1)));
 }
 /* 单图节点有框外文件名时，圆点与文件名同一行、垂直居中、放在文件名左边（间距 4px），不贴着文件名开头。 */
-.image-node:has(> .node-body > .image-wrap > .image-name-badge.image-name-badge-outside) > .node-state-dot {
+.image-node:not(.group-node, .history-group-node, .smart-group-node):has(> .node-body > .image-wrap > .image-name-badge.image-name-badge-outside) > .node-state-dot {
   left: calc(-1 * (var(--state-dot-size) + 4px));
   top: calc(-20px + (14px - var(--state-dot-size)) / 2);
 }
 /* 浮层挂 document.body（position:fixed），不会被节点或世界的 overflow 裁掉；层级高于节点与顶栏、低于 Agent 面板。 */
 .node-state-popover {
   position: fixed;
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
   z-index: 120;
   max-width: 260px;
   padding: var(--space-8) var(--space-12);

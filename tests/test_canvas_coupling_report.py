@@ -233,9 +233,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #681: each upscale step checks the original asset and links its own result.
         # #681: only the download owner may turn a companion file into a download.
         self.assertEqual(rev["reverse_names"], 301)
-        self.assertEqual(rev["reverse_core_refs"], 1119)
-        self.assertEqual(rev["core_dominant_names"], 197)
-        self.assertEqual(rev["core_dominant_core_refs"], 905)
+        self.assertEqual(rev["reverse_core_refs"], 1115)
+        self.assertEqual(rev["core_dominant_names"], 196)
+        self.assertEqual(rev["core_dominant_core_refs"], 900)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):
@@ -248,8 +248,8 @@ class CanvasCouplingReportTests(unittest.TestCase):
         for name in ("downloadCanvasLayerPsd", "downloadCanvasSvg"):
             download = rows[("canvas-download.js", name)]
             self.assertEqual((download["core_refs"], download["owner_refs"]), (1, 0))
-        warning = rows[("canvas-media-history.js", "imageFormatWarningHtml")]
-        self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (5, 1, "hub"))
+        warning = rows[("canvas-media-history.js", "imageFormatWarnings")]
+        self.assertEqual((warning["core_refs"], warning["owner_refs"], warning["category"]), (1, 1, "hub"))
         self.assertEqual(rows[("canvas-agent-tui.js", "focusAgentPanelInput")]["core_refs"], 1)
         star_view = rows[("canvas-media-history.js", "syncProjectMarkedMediaView")]
         self.assertEqual((star_view["core_refs"], star_view["owner_refs"], star_view["category"]), (1, 0, "hub"))

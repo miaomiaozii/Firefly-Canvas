@@ -5,8 +5,8 @@ import {evaluate, loadModules} from './harness.mjs';
 import {editor, event} from './smart-human-handlers-harness-392.mjs';
 import {Element} from './history-dom-493.mjs';
 
-function detailHarness(history, locale='zh'){
-    const {ctx, harness} = editor([]);
+function detailHarness(history, locale='zh', setupHarness){
+    const {ctx, harness} = editor([], setupHarness);
     const catalog = {};
     ctx.StudioI18n = {register: entries => Object.assign(catalog, entries), t: key => catalog[key]?.[locale] ?? key, lang: () => locale};
     evaluate(ctx, readFileSync(new URL('../../static/js/i18n/smart-canvas.js', import.meta.url), 'utf8'));
@@ -163,46 +163,56 @@ const formatLog = {
 };
 const warningCopy = '上游返回的是 JPEG（你选的是 PNG）。soon 原生通道目前通常返回 JPEG，需要 PNG 请改用 Nano Banana 3（Runware 通道）。';
 
-function formatWarningFrom(root, outputId){
-    const item = root.querySelector(`[data-output-id="${outputId}"]`);
-    assert.ok(item, outputId);
-    return item.querySelector('.image-format-warning');
-}
-
-// The image stays visible: the warning is a dot whose text lives in its tooltip and accessible name.
-function warningMessage(warning){
-    if(!warning) return warning;
-    assert.ok(!warning.textContent, 'the dot must not cover the image with text');
-    assert.equal(warning.getAttribute('title'), warning.getAttribute('aria-label'));
-    return warning.getAttribute('aria-label');
-}
-
-test('#705: result node and history card warn on that output only, not matching PNG or legacy JPEG', () => {
+test('#705 #782: single, active and batch previews report verified warnings to the node, not over its images', () => {
     const {ctx} = detailHarness([formatLog]);
     loadModules(ctx, ['canvas-node-ops.js','canvas-agent-tui.js']);
     ctx.MEDIA_GROUP_MAX_VISIBLE_ROWS = 2;
     const saved = evaluate(ctx, 'canvas.history[0]');
-    const single = new Element();
     const node = {id:'result',type:'smart-image',images:[saved.outputs[0]]};
-    const state = {body:'results',actions:{recoveries:[]}};
-    single.innerHTML = ctx.nodeBodyHtml(node, {width:260,height:260}, state);
-    assert.equal(warningMessage(formatWarningFrom(single, 'jpeg-returned')), warningCopy);
-
-    const active = new Element();
-    active.innerHTML = ctx.generationPlaceholderHtml({}, 2, false, {}, saved.outputs.slice(0, 1));
-    const warning = formatWarningFrom(active, 'jpeg-returned');
-    assert.equal(warningMessage(warning), warningCopy);
-    assert.equal(warning.getAttribute('role'), 'img');
-    assert.equal(warning.parentNode.getAttribute('role'), 'group', 'the preview does not hide the warning from assistive technology');
-
-    const batch = new Element(), history = new Element();
-    batch.innerHTML = ctx.nodeBodyHtml({...node,images:saved.outputs}, {cols:3,rows:1,thumb:192,gridHeight:144,naturalBatch:true}, state);
-    history.innerHTML = ctx.smartHistoryLogCardHtml(saved, 0);
-    for(const surface of [batch, history]){
-        assert.equal(warningMessage(formatWarningFrom(surface, 'jpeg-returned')), warningCopy);
-        assert.equal(formatWarningFrom(surface, 'png-returned'), null);
-        assert.equal(formatWarningFrom(surface, 'jpeg-legacy'), null);
+    const state = {body:'media',actions:{recoveries:[]}};
+    for(const [input, layout, view] of [
+        [node, {width:260,height:260}, state],
+        [{...node,pending:2}, {}, {...state,body:'generating',progress:{}}],
+        [{...node,images:saved.outputs}, {cols:3,rows:1,thumb:192,gridHeight:144,naturalBatch:true}, state],
+    ]){
+        const card = new Element(), slots = [];
+        card.innerHTML = ctx.nodeBodyHtml(input, layout, view, slots);
+        assert.ok(card.querySelector('[data-output-id="jpeg-returned"]'));
+        assert.equal(card.querySelector('.image-format-warning'), null);
+        assert.equal(ctx.imageFormatWarnings(slots), '第 1 张：' + warningCopy);
     }
+});
+
+test('#782: history count and media are clear; keyboard, click and hover share an ordinal warning and the reference note', () => {
+    const log = {...formatLog, reference_note:'Ref <caption> & "test"'};
+    const rail = new Element();
+    const {ctx} = detailHarness([log], 'zh', harness => harness.elementsById.set('smartHistoryList', rail));
+    const saved = evaluate(ctx, 'canvas.history[0]');
+    rail.innerHTML = ctx.smartHistoryLogCardHtml(saved, 0);
+    const meta = rail.querySelector('.log-meta');
+    assert.equal(rail.querySelectorAll('.log-state-dot').length, 1);
+    assert.equal(rail.querySelector('.image-format-warning'), null);
+    for(const id of ['jpeg-returned','png-returned','jpeg-legacy']){
+        assert.ok(rail.querySelector(`[data-output-id="${id}"]`));
+    }
+    const dot = meta.querySelector('button.log-state-dot');
+    const label = '第 1 张：' + warningCopy + '\n' + log.reference_note;
+    assert.equal(dot.getAttribute('aria-label'), label);
+    assert.equal(dot.getAttribute('title'), label);
+    assert.equal(dot.dataset.stateDotTone, 'format');
+    const opened = [];
+    ctx.openLongContentReader = options => opened.push(options);
+    ctx.bindLongContentHistoryTriggers();
+    dot.onclick(event(dot));
+    for(const key of ['Enter',' ']) dot.onkeydown({...event(dot),key});
+    assert.deepEqual(opened.map(entry=>entry.text), [label,label,label]);
+    const uncertain = {...saved,status:'failed',submission_unknown:true};
+    rail.innerHTML = ctx.smartHistoryLogCardHtml(uncertain, 0);
+    const charged = rail.querySelector('button.log-state-dot');
+    assert.equal(charged.dataset.stateDotTone, 'charged');
+    assert.equal(charged.getAttribute('title'), ctx.tr('smart.submissionUnconfirmed') + '\n' + label);
+    rail.innerHTML = ctx.smartHistoryLogCardHtml({...saved,reference_note:'',outputs:saved.outputs.slice(1)}, 0);
+    assert.equal(rail.querySelector('.log-state-dot'), null);
 });
 
 test('#705: history detail updates the localized mismatch warning as the selected output changes', () => {

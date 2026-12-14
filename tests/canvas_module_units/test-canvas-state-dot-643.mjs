@@ -43,7 +43,7 @@ test('#643 闲置 regen 节点的斜条纹与 #597 的药丸 / 色点都不再�
     assert.doesNotMatch(styles, /\.image-node\[data-state="regen"\]:not\(\[data-state-label\]\)::before/);
 });
 
-test('#643 圆点是真按钮，直径按 --canvas-scale 补偿到屏幕上恒为 8px', () => {
+test('#643 圆点是真按钮，按 --canvas-scale 补偿至 8px，组框受内边距约束', () => {
     assert.match(styles, /\.image-node \{\r?\n  --state-dot-size: clamp\(4px, calc\(8px \/ var\(--canvas-scale, 1\)\), 32px\);/);
     assert.match(styles, /--state-dot-halo: max\(2px, calc\(2px \/ var\(--canvas-scale, 1\)\)\);/);
     const dot = styles.match(/\.image-node > \.node-state-dot \{([^}]*)\}/);
@@ -54,11 +54,11 @@ test('#643 圆点是真按钮，直径按 --canvas-scale 补偿到屏幕上恒�
     assert.match(dot[1], /box-shadow: 0 0 0 var\(--state-dot-halo\) var\(--card\);/);
     assert.match(dot[1], /left: min\(var\(--state-dot-inset\), calc\(var\(--state-dot-band\) - var\(--state-dot-size\)\)\);/);
     assert.match(dot[1], /top: min\(var\(--state-dot-inset\), calc\(var\(--state-dot-band\) - var\(--state-dot-size\)\)\);/);
-    assert.match(styles, /\.image-node\.group-node,\r?\n\.image-node\.history-group-node,\r?\n\.image-node\.smart-group-node \{\r?\n  --state-dot-inset: 3px;\r?\n  --state-dot-band: calc\(16px \+ var\(--ring-px, 1px\)\);/);
+    assert.match(styles, /\.image-node\.group-node,\r?\n\.image-node\.history-group-node,\r?\n\.image-node\.smart-group-node \{\r?\n  --state-dot-inset: 3px;\r?\n  --state-dot-band: 14px;/);
     // 有框外文件名时圆点与文件名同一行、垂直居中、放在文件名左边（间距 4px）。
-    assert.match(styles, /\.image-node:has\(> \.node-body > \.image-wrap > \.image-name-badge\.image-name-badge-outside\) > \.node-state-dot \{\r?\n  left: calc\(-1 \* \(var\(--state-dot-size\) \+ 4px\)\);\r?\n  top: calc\(-20px \+ \(14px - var\(--state-dot-size\)\) \/ 2\);/);
+    assert.match(styles, /\.image-node:not\(\.group-node, \.history-group-node, \.smart-group-node\):has\(> \.node-body > \.image-wrap > \.image-name-badge\.image-name-badge-outside\) > \.node-state-dot \{\r?\n  left: calc\(-1 \* \(var\(--state-dot-size\) \+ 4px\)\);\r?\n  top: calc\(-20px \+ \(14px - var\(--state-dot-size\)\) \/ 2\);/);
     assert.match(smartCanvas, /<button type="button" class="node-state-dot" data-state-dot="\$\{escapeAttr\(node\.id\)\}"/);
-    assert.match(smartCanvas, /data-state-dot-hint="\$\{escapeAttr\(stateDotHint\)\}" aria-label="\$\{escapeAttr\(nodeStateLabel\)\}" title="\$\{escapeAttr\(nodeStateLabel\)\}"/);
+    assert.match(smartCanvas, /data-state-dot-hint="\$\{escapeAttr\(stateDotHint\)\}" aria-label="\$\{escapeAttr\(dotLabel\)\}" title="\$\{escapeAttr\(dotLabel\)\}"/);
 });
 
 test('#643 圆点与浮层只用设计 token，不新增颜色字面量', () => {
@@ -83,6 +83,7 @@ test('#643 主体里已有卡片说明该状态时，节点外不出圆点', () 
     for(const body of ['failure', 'review', 'regen', 'retrieval', 'recover', 'video', 'partial']){
         assert.equal(cardShown(state(body)), true, body);
         assert.equal(dotVisible(state(body, {badge: 'charged'}), false), false, body);
+        assert.equal(dotVisible(state(body, {badge: 'charged'}), false, true), true, body);
         assert.equal(dotVisible(state(body, {badge: 'regen'}), false), false, body);
     }
     // 未确认提交卡挂在主体外（reviewInBody 为假）时也算有卡片；挂进主体时由 body === 'review' 覆盖。
@@ -112,9 +113,9 @@ test('#643 分组聚合圆点只收 charged / regen 且无卡片的成员，标�
         null,
     ];
     const picked = groupEntries(members);
-    assert.deepEqual(picked.map(entry => entry.id), ['a', 'b']);
+    assert.deepEqual(Array.from(picked, entry => entry.id), ['a', 'b']);
     assert.equal(groupLabel(picked), `2 ${entries.zh['smart.agentPresentDiffNodes']}：${entries.zh['smart.stateCharged']} / ${entries.zh['smart.stateOriginalDeleted']}`);
-    assert.equal(groupLabel([]), `0 ${entries.zh['smart.agentPresentDiffNodes']}：`);
+    assert.equal(groupLabel([]), `0 ${entries.zh['smart.agentPresentDiffNodes']}`);
     setLang('en');
     const pickedEn = groupEntries(members.map(member => member ? {...member, label: entries.en[member.labelKey]} : member));
     assert.equal(groupLabel(pickedEn), `2 ${entries.en['smart.agentPresentDiffNodes']}：${entries.en['smart.stateCharged']} / ${entries.en['smart.stateOriginalDeleted']}`);
@@ -122,12 +123,12 @@ test('#643 分组聚合圆点只收 charged / regen 且无卡片的成员，标�
 
 test('#643 成员不出自己的圆点，组框出聚合圆点，条目可定位到成员节点', () => {
     assert.match(smartCanvas, /const stateGroup = smartGroupContainingNode\(node\.id\);/);
-    assert.match(smartCanvas, /const stateDotVisible = nodeStateDotVisible\(state, Boolean\(stateGroup\)\);/);
-    assert.match(smartCanvas, /stateDotEntryMap\.set\(node\.id, \{id: node\.id, title, state: nodeState, label: nodeStateLabel, cardShown: nodeStateCardShown\(state\)\}\);/);
+    assert.match(smartCanvas, /const stateDotVisible = nodeStateDotVisible\(state, Boolean\(stateGroup\), Boolean\(warning \|\| node\.reference_note\)\);/);
+    assert.match(smartCanvas, /stateDotEntryMap\.set\(node\.id, \{id: node\.id, title, state: nodeState, label: nodeStateLabel, cardShown: nodeStateCardShown\(state\), note: node\.reference_note, warning\}\);/);
     assert.match(smartCanvas, /function nodeStateCardShown\(state\)\{/);
-    assert.match(smartCanvas, /function nodeStateDotVisible\(state, inGroup\)\{/);
+    assert.match(smartCanvas, /function nodeStateDotVisible\(state, inGroup, hasDetails=false\)\{/);
     // 成员条目在 map 里收集，组框圆点在 map 之后回填（分组节点排在成员前面渲染）。
-    assert.match(smartCanvas, /const entries = groupStateDotEntries\(smartGroupMembers\(group\)\.map\(member => stateDotEntryMap\.get\(member\.id\)\)\);/);
+    assert.match(smartCanvas, /const entries = groupStateDotEntries\(\[group, \.\.\.smartGroupMembers\(group\)\]\.map\(member => stateDotEntryMap\.get\(member\.id\)\)\);/);
     assert.match(smartCanvas, /data-state-dot-group="1" data-state-dot-items="\$\{escapeAttr\(JSON\.stringify\(items\)\)\}"/);
     // 不重新推导成员状态：那条路会给核心新增跨模块引用，耦合守卫钉死了总数。
     assert.doesNotMatch(smartCanvas, /function memberStateEntry/);
@@ -149,14 +150,15 @@ test('#643 圆点不参与选中与拖拽，浮层挂 body、可关、可重新�
     assert.match(smartCanvas, /const stateDotHint = stateDotVisible \? \(nodeState === 'charged' \? tr\('smart\.submissionUnconfirmed'\) : tr\('smart\.regenerateNewCharge'\)\) : '';/);
     assert.match(smartCanvas, /const title = dotEl\.getAttribute\('aria-label'\) \|\| '';/);
     assert.match(smartCanvas, /items = JSON\.parse\(dotEl\.dataset\.stateDotItems \|\| '\[\]'\);/);
-    assert.match(smartCanvas, /return `\$\{list\.length\} \$\{tr\('smart\.agentPresentDiffNodes'\)\}：\$\{labels\.join\(' \/ '\)\}`;/);
+    assert.match(smartCanvas, /const count = `\$\{list\.length\} \$\{tr\('smart\.agentPresentDiffNodes'\)\}`;/);
 });
 
 test('#643 data-state-label 仍是浮层与 aria 的数据来源，但不再驱动可见元素', () => {
     // #639 起标签由一次推导的 state 决定（重新生成面板自带说明时不出标签）；圆点只把它当数据源。
     assert.match(smartCanvas, /const nodeStateLabel = state\?\.body === 'regen' \|\| !state \? ''\s*: nodeStateBadgeLabel\(/);
     assert.match(smartCanvas, /data-state-label="\$\{escapeHtml\(nodeStateLabel\)\}"/);
-    assert.match(smartCanvas, /aria-label="\$\{escapeAttr\(nodeStateLabel\)\}" title="\$\{escapeAttr\(nodeStateLabel\)\}"/);
+    assert.match(smartCanvas, /const dotLabel = stateDotLabel\(stateDotVisible \? nodeStateLabel : '', node\.reference_note, warning\);/);
+    assert.match(smartCanvas, /aria-label="\$\{escapeAttr\(dotLabel\)\}" title="\$\{escapeAttr\(dotLabel\)\}"/);
 });
 
 // #643（review 1091 / #639 的 13dc4524）：有图但原图已删除的节点由推导给出 badge=regen，

@@ -60,7 +60,7 @@ test('#780: long model shares one row with the status, channel, tier and note', 
     assert.deepEqual(row.querySelectorAll('.log-chip').map(el => el.textContent),
         ['部分完成 1/2', 'soon', model, '8K']);
     assert.equal(row.querySelector('.model-chip').getAttribute('title'), model);
-    assert.ok(row.querySelector('.log-reference-prepared'));
+    assert.ok(row.querySelector('.log-state-dot'));
     assert.match(lastRule('.log-meta'), /flex-wrap:\s*nowrap/);
     const modelRule = lastRule('.log-chip.model-chip');
     assert.match(modelRule, /white-space:\s*nowrap/);

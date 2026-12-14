@@ -196,7 +196,7 @@ var canvasResultRetrieval = (function () {
         const height = layout.batchThumbHeight || Math.round(width * 3 / 4);
         const style = layout.single ? 'width:100%;height:100%' : `--thumb-w:${width}px;--thumb-h:${height}px;width:${width}px;height:${height}px`;
         const batchCard = !layout.single || Boolean(layout.batchThumbHeight);
-        return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group, batchCard, batchCard).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map(row => row.output ? renderSaved(row.output,row.outputIndex,style) : slotHtml(group,row.item,style)).join('')}</div></div>`;
+        return `<div class="retrieval-node pending-batch-stack${layout.single ? ' retrieval-single' : ''}${layout.batchThumbHeight ? ' retrieval-frame' : ''}">${summaryHtml(group, batchCard, batchCard).replace('class="retrieval-summary"','class="retrieval-summary batch-statusbar"')}<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols};--thumb-size:${width}px;--thumb-max-height:${layout.gridHeight || height}px;gap:${layout.batchGap ?? 12}px">${rows.map((row, position) => row.output ? renderSaved(row.output,row.outputIndex,style,position) : slotHtml(group,row.item,style)).join('')}</div></div>`;
     }
     function batchHeight(node, grid) {
         const view = nodeView(node);

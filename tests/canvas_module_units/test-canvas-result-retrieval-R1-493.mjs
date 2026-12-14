@@ -91,6 +91,17 @@ test('R1 idle TTL polling never runs each second or repaints when only seconds c
     assert.equal(state.paints(),before+1,'visible minute change repaints');
 });
 
+test('#782 a mixed retrieval keeps warning positions even if a file is still missing before the saved image', async()=>{
+    const {ctx,node,layout}=await setup(2);
+    const slots=[];
+    const second=node.images[1];
+    node.images=[second];
+    const html=ctx.nodeBodyHtml(node,layout(),null,slots);
+    assert.ok(html.indexOf('data-retrieval-slot=') < html.indexOf(`data-output-id="${second.output_id}"`));
+    assert.equal(slots[0],undefined);
+    assert.equal(slots[1]?.output_id,second.output_id);
+});
+
 test('R1 single retrieval uses existing flex viewport and normal saved nodes keep original geometry',async()=>{
     const {ctx,api,node,group}=await setup(0,1), size=ctx.imageLayout(node.images,1,node);
     assert.equal(size.single,true);

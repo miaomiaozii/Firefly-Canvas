@@ -2520,9 +2520,6 @@ function bindFailedImageCard(ctx, harness, node){
         'projectImageRecoveryButtonHtml', 'projectImageRecoveryActionsHtml', 'imageTaskRecoverBodyHtml', 'bindNodeEvents',
         'deriveImageNodeState', 'imageNodeRetrieval', 'readImageNodeState', 'generationTimeMs', 'latestGenerationByNode',
         'projectGenerationTaskInfo', 'projectVideoFailure']);
-    loadHostFunctions(ctx, readFileSync('static/js/canvas-media-history.js', 'utf8'), [
-        'imageFormatWarningText', 'imageFormatWarningHtml',
-    ]);
     const el = harness.makeElement();
     el.dataset.id = node.id;
     Object.assign(ctx, {

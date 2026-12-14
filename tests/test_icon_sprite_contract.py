@@ -128,13 +128,16 @@ def source_files():
 
 
 def referenced_ids() -> dict[str, set[str]]:
-    """代码里出现的图标 key -> 出现位置。覆盖三种写法：<use href="#i-x">、ico('x')、agentIco('x')，
+    """代码里出现的图标 key -> 出现位置。覆盖 <use href="#i-x">、DOM setAttribute、ico('x')、agentIco('x')，
     以及三元里的第二个字面量（ico(c ? 'a' : 'b')）和 icon:'x' / const icon = ... 这类变量赋值。"""
     found: dict[str, set[str]] = {}
     for path in source_files():
         text = path.read_text(encoding="utf-8")
         name = path.name
         for key in re.findall(r'<use href="#i-([a-z0-9-]+)"', text):
+            found.setdefault(key, set()).add(name)
+        # Agent 活动标记用 createElementNS 构造 <use>，其 href 同样要校验 sprite 合同。
+        for key in re.findall(r"""\.setAttribute\(\s*['"]href['"]\s*,\s*['"]#i-([a-z0-9-]+)['"]\s*\)""", text):
             found.setdefault(key, set()).add(name)
         for call in re.findall(r"\b(?:agentIco|ico)\(([^()]*(?:\([^()]*\)[^()]*)*)\)", text):
             # 只看第一个参数（图标名，可能是三元）；第二个参数是 CSS 类，三元条件里的 'failed' 之类是比较值。

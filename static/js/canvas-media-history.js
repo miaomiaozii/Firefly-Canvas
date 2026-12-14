@@ -1212,12 +1212,23 @@ function imageFormatWarningText(item){
     return `${mismatch}${window.StudioI18n?.lang?.() === 'en' ? ' ' : ''}${hint}`;
 }
 
-function imageFormatWarningHtml(item){
-    const message = imageFormatWarningText(item);
-    if(!message) return '';
-    // A text banner covered the thumbnail; the dot keeps the image visible and the full text stays in the detail view.
-    const label = escapeAttr(message);
-    return `<span class="image-format-warning" role="img" aria-label="${label}" title="${label}"></span>`;
+function imageFormatWarnings(slots){
+    const warnings = [];
+    slots.forEach((item, index) => {
+        if(item?.kind === 'video') return;
+        const message = imageFormatWarningText(item);
+        if(message) warnings.push(canvasCore.trf('smart.historyPartialSlot', {n:index + 1, status:message}));
+    });
+    return warnings.join('\n');
+}
+
+function historyStateDotHtml(log, outputs, chargeHint){
+    const warning = imageFormatWarnings(outputs);
+    // #684：取消或提交异常本来就有完整说明，只有合并其他提示时才需要在圆点里保留其优先级。
+    if(!warning && !log.reference_note) return '';
+    const tone = chargeHint ? 'charged' : warning ? 'format' : 'reference';
+    const label = escapeAttr([chargeHint, warning, log.reference_note].filter(Boolean).join('\n'));
+    return `<button type="button" class="log-state-dot long-content-trigger" data-state-dot-tone="${tone}" data-long-content-open="history-state" aria-haspopup="dialog" title="${label}" aria-label="${label}"></button>`;
 }
 
 function smartHistoryEntryById(historyId){
@@ -2281,6 +2292,8 @@ function smartHistoryLogCardHtml(log, historyIndex, labels=null){
         const cancelWarning = smartHistoryImageCancelWarning(log);
         const writebackWarning = smartHistoryWritebackWarning(log, imageOutputCount);
         const errorMessage = log.status === 'partial_failed' || cancelWarning ? writebackWarning : smartHistoryFailureText(log);
+        const chargeHint = cancelWarning || (failed && log.type === 'online-image' && log.submission_unknown === true && !log.termination_reason
+            ? errorMessage : '');
         const errorLabel = tr('smart.generationErrorFull');
         const pending = log.status === 'pending';
         const partial = log.status === 'partial_failed' && !originalDeleted;
@@ -2353,7 +2366,7 @@ function smartHistoryLogCardHtml(log, historyIndex, labels=null){
                 const actionsHtml = item.asset_id && canvas?.format === 'firefly-canvas-v1'
                     ? `<button type="button" class="log-media-download-original" data-history-download-original="${outputIndex}" title="${escapeAttr(tr('smart.downloadOriginal'))}" aria-label="${escapeAttr(tr('smart.downloadOriginal'))}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span>${escapeHtml(tr('smart.downloadOriginal'))}</span></button><button type="button" class="log-media-mark image-mark${getMarkedAssetIds().includes(String(item.asset_id)) ? ' image-marked' : ''}" data-history-mark="${escapeAttr(String(item.asset_id))}" data-marked-asset="${escapeAttr(String(item.asset_id))}" data-marked-title="1" title="${escapeAttr(tr(getMarkedAssetIds().includes(String(item.asset_id)) ? 'smart.unmarkImage' : 'smart.markImage'))}"><svg class="ico" aria-hidden="true"><use href="#i-star"/></svg></button>`
                     : '';
-                return `<article class="log-media-card ${kind === 'image' ? 'is-image' : ''}${selected ? ' is-selected' : ''}" draggable="false" data-history-output-index="${outputIndex}" data-output-id="${escapeAttr(item.output_id || '')}" data-url="${safe}" data-asset-id="${escapeAttr(item.asset_id || '')}" data-kind="${escapeAttr(kind)}" data-name="${escapeAttr(name)}"${selected ? ' data-history-selected="true"' : ''}>${kind === 'video' ? `<button class="log-media-preview" type="button" data-history-preview title="${escapeAttr(label || tr('canvas.originalImage'))}">${preview}</button>` : preview}${kind === 'image' ? imageFormatWarningHtml(item) : ''}${actionsHtml}</article>`;
+                return `<article class="log-media-card ${kind === 'image' ? 'is-image' : ''}${selected ? ' is-selected' : ''}" draggable="false" data-history-output-index="${outputIndex}" data-output-id="${escapeAttr(item.output_id || '')}" data-url="${safe}" data-asset-id="${escapeAttr(item.asset_id || '')}" data-kind="${escapeAttr(kind)}" data-name="${escapeAttr(name)}"${selected ? ' data-history-selected="true"' : ''}>${kind === 'video' ? `<button class="log-media-preview" type="button" data-history-preview title="${escapeAttr(label || tr('canvas.originalImage'))}">${preview}</button>` : preview}${actionsHtml}</article>`;
             });
             const outputCards = outputCardRows.join('');
             const outputPreviews = outputs.length > 1 ? outputs.map((item, index) => {
@@ -2418,7 +2431,7 @@ function smartHistoryLogCardHtml(log, historyIndex, labels=null){
                     <span class="log-chip provider-chip" title="${escapeAttr(providerLabel)}">${escapeHtml(providerLabel)}</span>
                     ${modelMeta.label ? `<span class="log-chip model-chip" title="${escapeAttr(modelMeta.raw)}">${modelLabel}</span>` : ''}
                     ${resolutionTier ? `<span class="log-chip resolution-chip">${escapeHtml(resolutionTier)}</span>` : ''}
-                    ${log.reference_note ? `<span class="log-reference-prepared" role="img" aria-label="${escapeAttr(String(log.reference_note))}" title="${escapeAttr(String(log.reference_note))}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></span>` : ''}
+                    ${historyStateDotHtml(log, originalDeleted ? [] : outputs, chargeHint)}
                  </div>
                  <div class="log-subline">${labels ? '' : subLine}</div>
                  ${promptPreview}
@@ -2604,7 +2617,7 @@ function updateSmartHistorySpacerWidths(){
 }
 
 function bindLongContentHistoryTriggers(){
-    smartHistoryList?.querySelectorAll?.('[data-long-content-open="history-prompt"], [data-long-content-open="history-error"]').forEach(button => {
+    smartHistoryList?.querySelectorAll?.('[data-long-content-open="history-prompt"], [data-long-content-open="history-error"], [data-long-content-open="history-state"]').forEach(button => {
         const activate = event => {
             event.preventDefault();
             event.stopPropagation();
@@ -2614,7 +2627,10 @@ function bindLongContentHistoryTriggers(){
             const isError = kind === 'history-error';
             let title = isError ? 'smart.generationErrorFull' : 'smart.historyPromptFull';
             let text;
-            if(isError && log?.status === 'partial_failed'){
+            if(kind === 'history-state'){
+                title = 'smart.generationDetail';
+                text = button.getAttribute('aria-label');
+            } else if(isError && log?.status === 'partial_failed'){
                 text = smartHistoryWritebackWarning(log);
                 if(!text){
                     // Missing slots may expose only server-sanitized per-slot reasons, never the batch error.
