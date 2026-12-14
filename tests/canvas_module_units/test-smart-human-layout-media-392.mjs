@@ -721,13 +721,16 @@ function pointerEditor(nodes){
     Object.assign(e.ctx,{shell:e.harness.makeElement(),smartMinimapDrag:null,portDragState:null,promptResizeState:null,selectionState:null,previewCompareDrag:null,previewPanDrag:null,imageEditPanDrag:null,cropDrag:null,cropState:null,resizeState:null,llmInstructionResizeState:null,promptSplitResizeState:null,thumbDragState:null,panState:null,dragState:null,composerDragSettleTimer:0,interactionLayerRaf:0,suppressNodeClickUntil:0,imageClickTimer:null});
     evaluate(e.ctx,source.slice(source.indexOf('window.onmousemove ='),source.indexOf('function canvasWheelIsReserved')));
     const resize=e.harness.makeElement(),el=e.harness.makeElement();
+    const thumb=e.harness.makeElement();
+    thumb.dataset.imageIndex='0';
     el.dataset.id=nodes[0].id;
     el.querySelector=s=>s==='.node-resize-handle'?resize:null;
+    el.querySelectorAll=s=>s.includes('.thumb-item') && nodes[0].images?.length>1?[thumb]:[];
     e.ctx.world.querySelectorAll=s=>s==='.image-node'?[el]:[];
     e.ctx.document.elementFromPoint=()=>null;
     e.ctx.bindNodeEvents();
     const target={closest:()=>null};
-    return {...e,el,resize,pointer:extra=>event(target,{clientX:0,clientY:0,button:0,...extra})};
+    return {...e,el,resize,thumb,pointer:extra=>event(target,{clientX:0,clientY:0,button:0,...extra})};
 }
 
 test('pointer resize and drag touch geometry with same-action undo; click and rejected Alt drag stay negative',async()=>{
@@ -1034,6 +1037,119 @@ test('conversation reconciliation rejects malformed present outboxes even when a
             /Invalid (pendingActionResumes|pending action record|conversation intent payload)/);
         assert.equal(externalCalls,0);
     }
+});
+
+function generatedCard(count, extra={}){
+    const images=Array.from({length:count},(_,i)=>({url:`/image-${i}.png`,width:1024,height:768,output_id:`out-${i}`}));
+    return {id:'photo',type:'smart-image',...identity,x:18,y:23,w:count===2?436:640,h:count===2?272:428,
+        _batchTotal:count,_generationAspect:{w:4,h:3},scale:0.8,images,...extra};
+}
+function cardView(e){
+    const node=e.node('photo');
+    const layout=e.ctx.imageLayout(node.images,1,node);
+    const html=e.ctx.nodeBodyHtml(node,layout);
+    return {cells:(html.match(/class="(?:thumb-item|thumb-empty-slot|image-wrap)\b/g)||[]).length,
+        empty:html.includes('thumb-empty-slot'),bounds:[layout.width,layout.height]};
+}
+function dragFirstThumbnail(e){
+    e.thumb.dispatchEvent(e.pointer({type:'mousedown',detail:1}));
+    e.ctx.onmousemove(e.pointer({clientX:800,clientY:300}));
+    e.ctx.onmouseup(e.pointer({clientX:800,clientY:300}));
+}
+
+test('#775 dragging an output out and redoing it restore the same single card as canvas deletion',async()=>{
+    const e=pointerEditor([generatedCard(2)]);
+    evaluate(e.ctx,"canvas.history=[{id:'history',result_node_id:'photo',outputs:JSON.parse(JSON.stringify(canvas.nodes[0].images))}]");
+    const before=e.stored(), history=fromContext(evaluate(e.ctx,'canvas.history'));
+    const removing=editor([generatedCard(2)]);
+    await removing.ctx.deleteImage('photo',0);
+    const single=cardView(removing);
+    assert.deepEqual(single,{cells:1,empty:false,bounds:[520,390]});
+    dragFirstThumbnail(e);
+    const assertDetached=()=>{
+        const nodes=e.stored();
+        assert.deepEqual(nodes.find(node=>node.id==='photo').images,before[0].images.slice(1));
+        assert.deepEqual(nodes.find(node=>node.id!=='photo').images,before[0].images.slice(0,1));
+        assert.deepEqual(fromContext(evaluate(e.ctx,'canvas.history')),history);
+        assert.deepEqual(cardView(e),single);
+        assert.equal(e.node()._batchTotal,1);
+    };
+    assertDetached();
+    await e.ctx.performUndo();
+    assert.deepEqual(e.stored(),before);
+    await e.ctx.performRedo();
+    assertDetached();
+});
+
+test('#775 a multi-row generation reflows to the actual survivors, without an extra row',()=>{
+    const e=pointerEditor([generatedCard(3)]);
+    dragFirstThumbnail(e);
+    assert.deepEqual(cardView(e),{cells:2,empty:false,bounds:[436,224]});
+    assert.deepEqual(e.stored().find(node=>node.id==='photo').images.map(image=>image.output_id),['out-1','out-2']);
+});
+
+test('#775 a stale layout count alone is not evidence of outstanding candidates',()=>{
+    const e=pointerEditor([generatedCard(2,{_batchTotal:4})]);
+    dragFirstThumbnail(e);
+    assert.deepEqual(cardView(e),{cells:1,empty:false,bounds:[520,390]});
+});
+
+test('#775 active tasks and genuine missing candidates retain their slots when an image detaches',()=>{
+    for(const status of ['pending','partial_failed','timeout','download_failed']){
+        const card=generatedCard(2,{_batchTotal:3,pending:status==='pending'?1:0});
+        card.images.forEach((image,i)=>image.candidate_index=i);
+        const e=pointerEditor([card]);
+        const record={type:'online-image',task_id:'project_img_source',result_node_id:'photo',status,
+            request_payload:{n:3},outputs:card.images};
+        evaluate(e.ctx,`canvas.history=[${JSON.stringify(record)}]`);
+        if(status==='download_failed') e.ctx.canvasResultRetrieval={nodeView:()=>({hasMissing:true}),batchHeight:()=>0};
+        dragFirstThumbnail(e);
+        const source=e.node('photo');
+        assert.equal(source.images.length,1,status);
+        assert.deepEqual([source._batchTotal,source.w,source.h],[3,card.w,card.h],status);
+    }
+});
+
+test('#775 detaching a thumbnail reflows content inside user and layout-owned bounds',()=>{
+    for(const owner of ['manual','frame']){
+        const source=generatedCard(2,{w:318,h:231,_userSized:owner==='manual'});
+        const frame={id:'frame',type:'smart-group',layoutFrame:true,items:['photo'],w:600,h:500};
+        const e=pointerEditor(owner==='frame'?[source,frame]:[source]);
+        dragFirstThumbnail(e);
+        assert.deepEqual(cardView(e),{cells:1,empty:false,bounds:[318,231]},owner);
+        assert.equal(e.node().scale,source.scale);
+    }
+});
+
+test('#775 confirmed missing input reflows like deletion even when undo cannot restore the file',async()=>{
+    const e=editor([generatedCard(2,{images:[{asset_id:'gone'},{asset_id:'live',width:1024,height:768}]})]);
+    loadModules(e.ctx,['canvas-node-ops.js']);
+    const server=fromContext(e.ctx.canvasForStorage());
+    server.revision=1;
+    e.node().x+=20;
+    const response=data=>({ok:true,status:200,json:async()=>structuredClone(data)});
+    e.ctx.fetch=async(url,options={})=>{
+        if(url.endsWith('/trash/media'))return response({items:[]});
+        if(url.endsWith('/media'))return response({items:[{asset_id:'live'}]});
+        if(options.method==='PATCH'){
+            const node=JSON.parse(options.body).mutations.find(m=>m.op==='upsert_node').node;
+            if(node.images.some(image=>image.asset_id==='gone'))return {ok:false,status:400,json:async()=>({detail:'project media not found: gone'})};
+            server.nodes[0]=node;
+            server.revision++;
+        }
+        return response({canvas:server,saved:true,revision:server.revision,saved_revision:server.revision});
+    };
+    assert.equal(await e.ctx.saveCanvas(),false);
+    assert.equal(await e.ctx.removeMissingProjectMedia(),true);
+    assert.deepEqual(server.nodes[0].images.map(image=>image.asset_id),['live']);
+    const single={cells:1,empty:false,bounds:[520,390]};
+    assert.deepEqual(cardView(e),single);
+    await e.ctx.performUndo();
+    assert.equal(evaluate(e.ctx,'redoStack.length'),1);
+    assert.deepEqual(cardView(e),single);
+    await e.ctx.performRedo();
+    assert.equal(evaluate(e.ctx,'redoStack.length'),0);
+    assert.deepEqual(cardView(e),single);
 });
 
 test('thumb detach keeps a fresh user identity and includes source media T in the same undo',async()=>{

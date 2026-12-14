@@ -662,7 +662,7 @@ function announceCanvasUndoMedia(restored, direction){
     toast(tr(restored.dropped ? 'smart.undoMediaUnavailable' : direction === 'backward' ? 'smart.toastUndone' : 'smart.toastRedone'));
 }
 
-function repairUndoMediaImages(snapshotNodes, missing=new Set()){
+function repairUndoMediaImages(snapshotNodes, missing=new Set(), {inPlace=false}={}){
     let dropped = 0;
     const nodes = (snapshotNodes || []).map(node => {
         if(!Array.isArray(node?.images)) return node;
@@ -679,7 +679,13 @@ function repairUndoMediaImages(snapshotNodes, missing=new Set()){
         });
         dropped += names.length;
         if(names.length){
-            return {...node, images, unavailableUndoMedia:[...new Set([...(node.unavailableUndoMedia || []), ...names])]};
+            // #775: never rewrite an undo snapshot. A confirmed #773 edit instead
+            // keeps the live node identity and uses the full canvas for frame ownership.
+            const target = inPlace ? node : {...node};
+            if(Number(target._batchTotal) > 0) canvasCore.reflowImageRemoval(target, images.length, inPlace ? canvasState.nodes : snapshotNodes);
+            target.images = images;
+            target.unavailableUndoMedia = [...new Set([...(node.unavailableUndoMedia || []), ...names])];
+            return target;
         }
         return images.every((image, index) => image === node.images[index]) ? node : {...node, images};
     });
@@ -776,16 +782,15 @@ function filterDanglingProjectMediaImages(snapshotNodes, assetId){
     const library = canvasState.projectMediaLibrary;
     if(!assetId || !library?.loaded || library.projectId !== undoStackProjectId()
         || library.items.some(item => item.asset_id === assetId)) return {nodes:snapshotNodes, dropped:0};
-    return repairUndoMediaImages(snapshotNodes, new Set([assetId]));
+    return repairUndoMediaImages(snapshotNodes, new Set([assetId]), {inPlace:true});
 }
 
 // 页面加载后新生产的媒体不在内存库里；只按缓存判定会把存活媒体当成悬空剥离（复制→撤回丢光图片事故），
 // 所以判定前总是重新拉取。
 // An empty response is authoritative only after the current project's GET succeeds.
 async function refreshProjectMediaLibraryItems(){
-    // Keep the pre-existing sourceProjectId/canvasId lookup for legacy documents;
-    // the await guard must compare the same scope that selected the GET URL.
-    const currentProjectId = () => canvas?.project_id || canvas?.project || sourceProjectId || canvasId || '';
+    // A catalog can authorize removal only in the same project, including legacy documents.
+    const currentProjectId = canvasCore.smartProjectId;
     const projectId = currentProjectId();
     if(!projectId) return false;
     const activeCanvasId = canvas.id;

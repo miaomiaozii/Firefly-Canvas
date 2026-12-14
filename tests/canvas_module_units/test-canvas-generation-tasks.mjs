@@ -2518,7 +2518,7 @@ function bindFailedImageCard(ctx, harness, node){
     const source = readFileSync('static/js/smart-canvas.js', 'utf8');
     loadHostFunctions(ctx, source, ['nodeBodyHtml', 'failedGenerationBodyHtml', 'smartRecoverableImageTask',
         'projectImageRecoveryButtonHtml', 'projectImageRecoveryActionsHtml', 'imageTaskRecoverBodyHtml', 'bindNodeEvents',
-        'deriveImageNodeState', 'readImageNodeState', 'generationTimeMs', 'latestGenerationByNode',
+        'deriveImageNodeState', 'imageNodeRetrieval', 'readImageNodeState', 'generationTimeMs', 'latestGenerationByNode',
         'projectGenerationTaskInfo', 'projectVideoFailure']);
     loadHostFunctions(ctx, readFileSync('static/js/canvas-media-history.js', 'utf8'), [
         'imageFormatWarningText', 'imageFormatWarningHtml',

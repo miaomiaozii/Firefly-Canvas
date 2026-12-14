@@ -272,7 +272,7 @@ FREE_GLOBAL_REFERENCE_CEILINGS = {
     # #272 新建画布批注层：同 REVERSE_REFERENCE_CEILINGS 注释——3 处为字符串字面量误计，
     # 真实自由全局为 0；钉 3 防真·自由全局引用增长。
     "canvas-annotations.js": 3,
-    "canvas-undo.js": 9,  # #551 checks in-flight archive and save ownership.
+    "canvas-undo.js": 7,  # #775: use the project resolver shared with media edits.
     "canvas-agent-tui.js": 33,
     "canvas-agent-navigation.js": 0,  # #421 新模块，自由全局引用实测为 0。
     "canvas-agent-activity.js": 0,  # #410 no free canvas globals.

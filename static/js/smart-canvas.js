@@ -1402,10 +1402,9 @@ function addNodeToSmartGroup(group, child){
     scaleSmartGroupMemberToZoom(group, child, zoom);
     return true;
 }
-// 找到把某个节点作为成员的智能分组（用于双击组内图片时按整组左右切换）。
-function smartGroupContainingNode(nodeId){
+function smartGroupContainingNode(nodeId, nodes=canvasState.nodes){
     if(!nodeId) return null;
-    return canvasState.nodes.find(n => isSmartGroupNode(n) && Array.isArray(n.items) && n.items.includes(nodeId)) || null;
+    return nodes.find(n => isSmartGroupNode(n) && Array.isArray(n.items) && n.items.includes(nodeId)) || null;
 }
 function smartGroupOwnedImageRefs(group){
     return (group.images || []).flatMap((source, index) => {
@@ -1948,12 +1947,15 @@ function deriveImageNodeState({node, tasks=[], latest=null, failures=[], recover
         actions:{task:originalTask, failure, recoverTask, recoveries:partial ? recoveries.filter(task => task.taskId !== partial.taskId) : recoveries,
             regenerate:body === 'regen' && !active && !callsForReview && !recoveries.length}, editable};
 }
+function imageNodeRetrieval(node){
+    return window.canvasResultRetrieval?.nodeView?.(node);
+}
 function readImageNodeState(node, latest=undefined, partial=undefined, recoveries=undefined){
     return deriveImageNodeState({node, tasks:smartPendingTasks(node),
         latest:latest === undefined ? latestGenerationByNode(canvas?.history).get(node.id) : latest,
         failures:smartFailedGenerationTasks(node, {all:true}), recoveries:recoveries ?? smartProjectImageRecoveries(node),
         recoverTask:smartRecoverableImageTask(node), review:savedImageSubmissionReview(node),
-        retrieval:window.canvasResultRetrieval?.nodeView?.(node), partial:partial === undefined ? smartPartialBatch(node) : partial,
+        retrieval:imageNodeRetrieval(node), partial:partial === undefined ? smartPartialBatch(node) : partial,
         videoFailure:projectVideoFailure(node.id), editable:!canvas?.versionRestoreRequiresReload, now:nowMs()});
 }
 function activeGenerationSlotCount(node, fallback=1){
@@ -1965,8 +1967,7 @@ function activeGenerationSlotCount(node, fallback=1){
     if(String(task?.taskId || '').startsWith('project_img_') && Number.isInteger(count) && count >= 1 && count <= 8) return count;
     return Math.max(1, Math.min(8, Number(node?._batchTotal) || Number(node?.pending) || fallback));
 }
-function settledGenerationSlotCount(node){
-    const stored = Math.max(0, Math.min(8, Number(node?._batchTotal) || 0));
+function settledGenerationSlotCount(node, stored=Math.max(0, Math.min(8, Number(node?._batchTotal) || 0))){
     const images = node?.images || [];
     if(!images.length || images.length > 8 || smartNodeInFlight(node)
         || !images.every(image => Number.isInteger(image?.candidate_index) && image.output_id)) return stored;
@@ -9162,7 +9163,7 @@ async function removeMissingProjectMedia(){
         for(const [record,fields] of changes){
             for(const field of fields){
                 if(field === 'images'){
-                    Object.assign(record,filterDanglingProjectMediaImages([record],issue.assetId).nodes[0]);
+                    filterDanglingProjectMediaImages([record],issue.assetId);
                 } else record[field] = record[field].filter(item => typeof item !== 'string' || item.trim() !== issue.assetId);
             }
         }
@@ -15518,6 +15519,21 @@ function confirmCanvasImageDeleteScope(){
         document.body.appendChild(backdrop);
     });
 }
+function reflowImageRemoval(node, remaining, nodes=canvasState.nodes){
+    if(!isSmartImageNode(node) || node.pending || node.queued || smartNodeInFlight(node)) return;
+    const total = Number(node._batchTotal) || 0;
+    if(total < 1) return;
+    // #775: before detaching a matching output, check actual receipts, not a stale grid count.
+    if(smartPartialBatch(node) || settledGenerationSlotCount(node, 0) > node.images.length
+        || imageNodeRetrieval(node)?.hasMissing) return;
+    node._batchTotal = remaining;
+    if(!remaining) delete node._generationAspect;
+    // #710: only an automatic batch box belongs to the old grid, not the survivors.
+    if(!remaining || total <= 1 || node._userSized === true || smartGroupContainingNode(node.id, nodes)) return;
+    delete node.w;
+    delete node.h;
+    if(remaining === 1 && [MEDIA_GROUP_DEFAULT_SCALE, MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE].includes(Number(node.scale))) delete node.scale;
+}
 async function deleteImage(id, imageIndex){
     let node = canvasState.nodes.find(n => n.id === id);
     if(!node || imageIndex < 0 || !Array.isArray(node.images) || !node.images[imageIndex]) return;
@@ -15553,19 +15569,8 @@ async function deleteImage(id, imageIndex){
     if(alsoDeleteOriginal) finalizePendingCanvasUndo(); else pushUndo();
     const action = beginSmartNodeHumanEdit([node], ['images','title','_batchTotal','_generationAspect','w','h','scale']);
     const removedImage = node.images[imageIndex];
-    const batchTotal = Number(node._batchTotal) || 0;
-    const compactBatch = batchTotal > 1 && !smartPartialBatch(node);
+    reflowImageRemoval(node, node.images.length - 1);
     node.images = node.images.filter((_, index) => index !== imageIndex);
-    if(batchTotal > 0 && Number(node.pending || 0) === 0){
-        node._batchTotal = node.images.length;
-        if(!node.images.length) delete node._generationAspect;
-        // A settled automatic batch box belongs to the old grid, not the survivor.
-        if(compactBatch && node.images.length && node._userSized !== true && !smartGroupContainingNode(node.id)){
-            delete node.w;
-            delete node.h;
-            if(node.images.length === 1 && [MEDIA_GROUP_DEFAULT_SCALE, MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE].includes(Number(node.scale))) delete node.scale;
-        }
-    }
     if(node.images.length <= 1) node.title = tr('smart.nodeTitleImage');
     finishSmartNodeHumanEdit(action);
     if(canvasState.selectedImage.nodeId === id) canvasState.selectedImage = {nodeId:id, index:Math.min(canvasState.selectedImage.index, node.images.length - 1)};
@@ -19890,8 +19895,7 @@ window.onmousemove = e => {
             return;
         }
         if(node.type === NODE_TYPE_GROUP && smartGroupOwnedImageRefs(node).length){
-            // 图片分组：和普通节点一样直接改 w/h，缩略图网格按新尺寸实时重排。不要走下面的“成员缩放”那套，
-            // 否则拖动过程里会按成员包围盒/缩放比例收缩，松手才回到拖动宽度（用户反馈的“变宽时先缩小”）。
+            // 图片分组若走成员缩放，预览会先按包围盒收缩、松手才回到拖动宽度。
             node.w = Math.max(minW, Math.round(resizeState.startW + dx));
             node.h = Math.max(minH, Math.round(resizeState.startH + dy));
             if(smartGroupCompactMembers(node).length) arrangeSmartGroupMembers(node, {skipUndo:true, syncDom:true});
@@ -19899,8 +19903,7 @@ window.onmousemove = e => {
             return;
         }
         if(node.type === NODE_TYPE_GROUP){
-            // 分组当“画布中的画布”：拖手柄按宽度方向算出统一缩放比例，组内所有成员（图片+提示词）按相对手势
-            // 起点的快照整体缩放+重排，然后把分组框自动收紧到成员的包围盒——盒子始终贴合内容，右侧不会留空白。
+            // 从手势起点快照缩放成员，再用包围盒收紧组框，避免右侧留白。
             const startZoom = resizeState.startZoom || 1;
             // 目标框宽 = 手柄拖出的框宽；缩放映射以“贴合内容的框宽”为基准，保证两个阶段都线性跟随手柄、衔接连续。
             const targetW = resizeState.startW + dx;
@@ -19933,11 +19936,9 @@ window.onmousemove = e => {
                 updateNodeElementDuringResize(member);
             });
             if(capped || !hasMember){
-                // 成员已到上限（或空分组）：分组框随手柄继续扩大，成员不再放大。
                 node.w = Math.max(minW, Math.round(resizeState.startW + dx));
                 node.h = Math.max(minH, Math.round(resizeState.startH + dy));
             } else {
-                // 未到上限：分组框收紧到成员包围盒，贴合内容无空白。
                 node.w = Math.max(minW, Math.round(maxRight - gx + SMART_GROUP_PAD));
                 node.h = Math.max(minH, Math.round(maxBottom - gy + SMART_GROUP_PAD));
             }
@@ -19996,15 +19997,19 @@ window.onmousemove = e => {
                 const img = source.images[thumbDragState.imgIndex];
                 if(img){
                     commitPendingUndo();
-                    const action = beginSmartNodeHumanEdit(smartHumanGeometryTargets([source.id]), ['images','title','w','h','x','y']);
+                    const action = beginSmartNodeHumanEdit(smartHumanGeometryTargets([source.id]), ['images','title','_batchTotal','w','h','scale','x','y']);
                     undoSuppressed = true;
                     applyNodeMetaToImage(img, source);
+                    reflowImageRemoval(source, source.images.length - 1);
                     source.images.splice(thumbDragState.imgIndex, 1);
                     if(isSmartGroupNode(source)){
                         arrangeSmartGroupMembers(source, {skipUndo:true, syncDom:true});
                     } else if(source.images.length <= 1){
                         source.title = 'Image';
-                        delete source.w; delete source.h;
+                        if(!source._batchTotal && !source._userSized && !smartGroupContainingNode(source.id)){
+                            delete source.w;
+                            delete source.h;
+                        }
                         inheritNodeMetaFromImage(source);
                     }
                     finishSmartNodeHumanEdit(action);

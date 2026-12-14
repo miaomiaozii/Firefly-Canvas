@@ -11,8 +11,7 @@ function loadUndo(nodes) {
     ctx.initialNodes = structuredClone(nodes);
     evaluate(ctx, `canvas = {id:'cv', project_id:'proj', format:'firefly-canvas-v1', nodes:initialNodes, connections:[]};
         canvasState.nodes = canvas.nodes; canvasState.annotations = [];`);
-    ctx.sourceProjectId = 'proj';
-    ctx.canvasId = 'cv';
+    ctx.smartProjectId = () => evaluate(ctx, 'canvas.project_id');
     // This fixture contains only images; rendering and media probes are host seams.
     ctx.mediaKindForItem = () => 'image';
     const effects = { saves: [], archives: [], toasts: [] };
