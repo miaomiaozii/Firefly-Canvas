@@ -26,6 +26,7 @@ data/conversations/
 data/media_previews/
 data/projects.json
 data/prompt_libraries.json
+data/receive_estimates.json
 
 # 本地 Python 运行时增量文件
 python/Lib/
