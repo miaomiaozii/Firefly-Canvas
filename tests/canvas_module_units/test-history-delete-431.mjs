@@ -87,6 +87,54 @@ function fixture(){
     return {...e,logs,card,html, fail:()=>{fail=true;}, server:()=>copy(server)};
 }
 
+test('#779 a forced repaint across seconds keeps delete targets, even when a timestamp arrives late',()=>{
+    const rail=new Element();
+    const {ctx}=editor([],h=>h.elementsById.set('smartHistoryList',rail));
+    ctx.getComputedStyle=()=>({gap:'8px'});
+    ctx.StudioI18n={lang:()=>'zh',t:key=>key};
+    let now=1_790_000_000_000;
+    ctx.Date=class extends Date {static now(){return now;}};
+    const known=1_770_000_000;
+    const formatted=seconds=>new Date(seconds*1000).toLocaleString('zh-CN');
+    const logs=[record('legacy',[a]),{...record('dated',[b]),created_at:known}];
+    const render=()=>{
+        evaluate(ctx,`canvas.history=${JSON.stringify(logs)}`);
+        ctx.renderSmartHistoryWindow(true);
+    };
+    const buttons=()=>rail.querySelectorAll('[data-history-delete="record"]');
+    const labels=()=>rail.querySelectorAll('.log-subline').map(line=>line.children.map(span=>span.textContent));
+    render();
+    const owners=buttons();
+    assert.equal(owners.length,2);
+    const sameOwners=()=>owners.every((owner,index)=>buttons()[index]===owner);
+    now+=2000;
+    render();
+    assert.ok(sameOwners(),'a repaint must not disconnect the native click owner');
+    const [legacy,dated]=labels();
+    assert.deepEqual(legacy,dated.slice(1));
+    assert.equal(dated[0],formatted(known));
+    for(const created_at of [0,-1,'invalid',1e20]){
+        logs[0].created_at=created_at;
+        render();
+        assert.deepEqual(labels()[0],legacy);
+        assert.ok(sameOwners());
+    }
+    logs[0].created_at=known*1000;
+    logs[1].created_at=known+7;
+    logs[1].runMs=5000;
+    render();
+    assert.ok(sameOwners(),'time-only corrections must preserve both delete buttons');
+    assert.deepEqual(labels(),[dated,[formatted(known+7),...legacy]]);
+    assert.equal(rail.querySelectorAll('.log-duration')[1].textContent,'5s');
+    delete logs[0].created_at;
+    render();
+    assert.deepEqual(labels()[0],legacy);
+    assert.ok(sameOwners());
+    logs[0].status='pending';
+    render();
+    assert.equal(rail.querySelector('.log-item').querySelector('[data-history-delete="record"]'),null);
+});
+
 test('#732 a terminal receipt omitting output_order zero does not trigger a history PATCH',async()=>{
     async function save(edit=()=>{}){
         const {ctx,node}=fixture();

@@ -636,19 +636,35 @@ def run_image_organization(
         raise AssertionError(
             f"native group drag failed after stable layout {group_resize_layout!r}"
         ) from error
-    
+
+    # 拖动中重绘过的组要等合并刷新才能恢复命中；旧 DOM 引用可能已经失效（#779）。
+    released_at = time.perf_counter()
+    try:
+        browser.wait_for(
+            f"document.querySelector({json.dumps(group_selector + ':not(.dragging)')})",
+            timeout=1,
+        )
+    except TimeoutError as error:
+        final_class = browser.evaluate(f"document.querySelector({json.dumps(group_selector)})?.className")
+        raise AssertionError(
+            f"group {group_id} failed to leave dragging after {time.perf_counter() - released_at:.3f}s: "
+            f"class={final_class!r}"
+        ) from error
+
+    release_ms = round((time.perf_counter() - released_at) * 1000, 2)
     resize_handle_evidence = browser.evaluate(
         f"""(() => {{
           const group = document.querySelector({json.dumps(group_selector)});
           const handle = document.querySelector({json.dumps(f'{group_selector} .node-resize-handle')});
           const composer = document.querySelector('#composer');
           const rect = handle?.getBoundingClientRect();
-          if (!rect) return {{visible:false}};
+          if (!rect) return {{visible:false, groupClass:group?.className}};
           const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
           const box = element => {{ const value=element?.getBoundingClientRect(); return value ? {{left:value.left,top:value.top,right:value.right,bottom:value.bottom}} : null; }};
           return {{
             visible:hit === handle || handle.contains(hit),
             group:box(group),
+            groupClass:group?.className,
             handle:box(handle),
             composer:box(composer),
             viewport:{{width:window.innerWidth,height:window.innerHeight}},
@@ -658,7 +674,8 @@ def run_image_organization(
     )
     if resize_handle_evidence.get("visible") is not True:
         raise AssertionError(
-            f"group move did not expose its native resize handle: layout={group_resize_layout}, after={resize_handle_evidence}"
+            f"group move did not expose its native resize handle: wait={release_ms}ms, "
+            f"layout={group_resize_layout}, after={resize_handle_evidence}"
         )
     browser.native_drag(
         f"{group_selector} .node-resize-handle",
@@ -836,6 +853,7 @@ def run_image_organization(
                 {"asset_id": item["asset_id"], "display_ratio": item["display_ratio"]}
                 for item in ungrouped
             ],
+            "group_release_ms": release_ms,
             "group_size_before": group_size_before,
             "group_size_after": group_size_after,
             "ungrouped": ungrouped,

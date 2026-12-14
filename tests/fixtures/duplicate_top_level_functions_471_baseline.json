@@ -2479,7 +2479,7 @@
         {
           "module": "tests/generation_lifecycle_browser.py",
           "ordinal": 1,
-          "ast_sha256": "964e1f8195621ef0be3414c65c36a41711fe659e1720873b3aaa92870989beff"
+          "ast_sha256": "072e462ead5db35e6c1954c31879ddc8c4225bb3218e9e6f8fcc570b241faf1d"
         }
       ]
     },

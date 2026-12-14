@@ -149,9 +149,11 @@ def seed_project(store: ProjectStore, run_root: Path) -> dict:
             "text": "unrelated survives",
         },
     ]
+    created = time.time()
     logs = [
         {
             "id": RECORD_HISTORY_ID,
+            "created_at": created - 3,
             "kind": "image",
             "status": "succeeded",
             "prompt": "record-only delete",
@@ -161,6 +163,7 @@ def seed_project(store: ProjectStore, run_root: Path) -> dict:
         },
         {
             "id": ORIGINAL_HISTORY_ID,
+            "created_at": created - 2,
             "kind": "image",
             "status": "succeeded",
             "prompt": "original delete and restore",
@@ -170,6 +173,7 @@ def seed_project(store: ProjectStore, run_root: Path) -> dict:
         },
         {
             "id": "history-downstream",
+            "created_at": created - 1,
             "kind": "image",
             "status": "succeeded",
             "prompt": "completed downstream",
@@ -178,6 +182,7 @@ def seed_project(store: ProjectStore, run_root: Path) -> dict:
             "outputs": [downstream_ref],
         },
         {
+            # #779：保留一条缺少时间的旧记录，不能让同排其它卡片的操作目标失效。
             "id": UNRELATED_HISTORY_ID,
             "kind": "text",
             "status": "succeeded",

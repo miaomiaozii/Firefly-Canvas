@@ -23,6 +23,7 @@ const smartHistoryVirtualState = {
     gap:0,
     signature:'',
     markup:'',
+    labels:[],
     frame:0,
     force:false,
     focusCard:null,
@@ -2232,12 +2233,12 @@ function smartHistoryHasCompletedRetry(log){
     });
 }
 
-function smartHistoryLogCardHtml(log, historyIndex){
+function smartHistoryLogCardHtml(log, historyIndex, labels=null){
         const retrieval = window.canvasResultRetrieval;
         const retrievalGroup = retrieval?.historyGroup(log);
         const retrievalSummary = retrievalGroup ? retrieval.summaryHtml(retrievalGroup) : '';
         if(retrievalSummary && !log._retrievalRow && !log.originalDeleted && log.status !== 'original_deleted'){
-            return smartHistoryDisplayLogs([log]).map(entry => smartHistoryLogCardHtml(entry, historyIndex)).join('');
+            return smartHistoryDisplayLogs([log]).map(entry => smartHistoryLogCardHtml(entry, historyIndex, labels)).join('');
         }
         const retrievalRow = log._retrievalRow;
         const outputs = (log.outputs || []).map((output, outputIndex) => {
@@ -2245,7 +2246,9 @@ function smartHistoryLogCardHtml(log, historyIndex){
             return item?.url ? {...item, outputIndex} : null;
         }).filter(item => item && (!retrievalRow || retrievalRow.output && item.outputIndex === retrievalRow.output.outputIndex));
         const first = outputs[0] || null;
-        const date = new Date(smartHistoryLogTimestamp(log) || Date.now()).toLocaleString(window.StudioI18n?.lang() === 'en' ? 'en-US' : 'zh-CN');
+        // 无时间的旧记录不能跟随当前时钟，否则跨秒重绘会在按下前换掉删除按钮。
+        const created = new Date(smartHistoryLogTimestamp(log));
+        const date = created.getTime() ? created.toLocaleString(window.StudioI18n?.lang() === 'en' ? 'en-US' : 'zh-CN') : '';
         const req = log.request || {};
         const prompt = String(log.prompt || '').trim();
         const taskId = log.task_id || log.taskId || req.task_id || req.taskId || req.prompt_id || req.promptId || '';
@@ -2283,7 +2286,14 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const partial = log.status === 'partial_failed' && !originalDeleted;
         // #697：带汇总条的部分成功卡放不下「时间/输出数/ID」行，canvas-result-retrieval.css 把它收掉，内容并进文字区 title，悬停仍可见。
         const subLineTitle = partial && retrievalSummary && (!retrievalRow || log._retrievalFirst)
-            ? ` title="${escapeAttr(subParts.map(part => typeof part === 'string' ? part : part.title).join(' · '))}"` : '';
+            ? subParts.map(part => typeof part === 'string' ? part : part.title).join(' · ') : '';
+        const subLine = subParts.map(part => {
+            const {label, title} = typeof part === 'string' ? {label:part, title:part} : part;
+            return `<span title="${escapeAttr(title)}">${escapeHtml(label)}</span>`;
+        }).join('');
+        const duration = pending ? '' : formatRunDuration(smartHistoryRunMs(log));
+        // 虚拟轨道把只读文字与交互结构分开比较，补写时间、耗时不应重建整排按钮。
+        labels?.push({subLine, subLineTitle, duration});
         const repaired = partial && smartHistoryHasCompletedRetry(log);
         const partialReasons = partial ? smartHistoryPartialReasons(log) : [];
         const partialReasonTitle = partialReasons.length ? tr('smart.historyPartialReasonFull') : '';
@@ -2400,7 +2410,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
         return `<div class="log-item ${retrievalRow ? 'retrieval-history-cell ' : ''}${partial ? 'partial' : failed ? 'failed' : cancelled ? 'cancelled' : pending ? 'pending' : ''}" data-canvas-history-id="${escapeAttr(log.id || '')}" data-history-cell="${escapeAttr(cellId)}" data-history-index="${historyIndex}">
             ${thumbHtml}
             <div class="log-prompt-data" hidden data-prompt="${escapeAttr(log.prompt || '')}"></div>
-            <div class="log-main"${subLineTitle}>
+            <div class="log-main"${!labels && subLineTitle ? ` title="${escapeAttr(subLineTitle)}"` : ''}>
                 ${remainingEstimate}
                 ${!retrievalRow || log._retrievalFirst ? retrievalSummary : ''}
                 <div class="log-meta">
@@ -2410,7 +2420,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                     ${resolutionTier ? `<span class="log-chip resolution-chip">${escapeHtml(resolutionTier)}</span>` : ''}
                     ${log.reference_note ? `<span class="log-reference-prepared" role="img" aria-label="${escapeAttr(String(log.reference_note))}" title="${escapeAttr(String(log.reference_note))}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></span>` : ''}
                  </div>
-                 <div class="log-subline">${subParts.map(part => { const label = typeof part === 'string' ? part : part.label; const title = typeof part === 'string' ? part : part.title; return `<span title="${escapeAttr(title)}">${escapeHtml(label)}</span>`; }).join('')}</div>
+                 <div class="log-subline">${labels ? '' : subLine}</div>
                  ${promptPreview}
                  ${upstreamDeleted ? `<div class="log-reference-deleted" role="status"><svg class="ico" aria-hidden="true"><use href="#i-unlink"/></svg><span>${escapeHtml(tr('canvas.upstreamMediaDeleted'))}</span></div>` : ''}
                  ${errorMessage ? `<button class="log-error long-content-trigger" type="button" data-long-content-open="history-error" aria-haspopup="dialog" title="${escapeAttr(errorLabel)}" aria-label="${escapeAttr(errorLabel)}"><span>${escapeHtml(errorMessage)}</span><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg></button>` : ''}
@@ -2425,7 +2435,7 @@ function smartHistoryLogCardHtml(log, historyIndex){
                   ${!pending ? `<button type="button" data-history-copy-prompt ${log.prompt ? '' : 'disabled'} title="${escapeAttr(tr('canvas.copyPrompt'))}" aria-label="${escapeAttr(tr('canvas.copyPrompt'))}"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg><span>${escapeHtml(tr('canvas.copyPrompt'))}</span></button>
                   <button type="button" data-history-delete="record" ${deleteHint ? 'disabled' : ''} title="${escapeAttr(deleteHint || tr('canvas.deleteLog'))}" aria-label="${escapeAttr(tr('canvas.deleteLog'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>${escapeHtml(tr('canvas.deleteLog'))}</span></button>
                   ${destructiveRecordDelete ? `<button type="button" class="danger" data-history-delete="media" ${deleteHint ? 'disabled' : ''} title="${escapeAttr(deleteHint || tr('canvas.deleteLogAndMedia'))}" aria-label="${escapeAttr(tr('canvas.deleteLogAndMedia'))}"><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>${escapeHtml(tr('canvas.deleteLogAndMedia'))}</span></button>` : ''}
-                  <span class="log-duration">${escapeHtml(formatRunDuration(smartHistoryRunMs(log)))}</span>` : ''}
+                  <span class="log-duration">${labels ? '' : escapeHtml(duration)}</span>` : ''}
               </div>
          </div>`;
 }
@@ -2510,18 +2520,36 @@ function smartHistorySpacerHtml(position, omitted){
     return `<div data-history-spacer="${position}" data-history-omitted="${omitted}" aria-hidden="true"></div>`;
 }
 
-function smartHistoryRailHtml(logs, indexes){
+function smartHistoryRailHtml(logs, indexes, labels){
     let html = smartHistorySpacerHtml('before', indexes[0]);
     let previous = -1;
     indexes.forEach(index => {
         if(previous >= 0 && index > previous + 1){
             html += smartHistorySpacerHtml('gap', index - previous - 1);
         }
-        html += smartHistoryLogCardHtml(logs[index], index);
+        html += smartHistoryLogCardHtml(logs[index], index, labels);
         previous = index;
     });
     html += smartHistorySpacerHtml('after', logs.length - previous - 1);
     return html;
+}
+
+function syncSmartHistoryLabels(labels, previous){
+    let cards;
+    labels.forEach(({subLine, subLineTitle, duration}, index) => {
+        const before = previous[index];
+        if(before?.subLine === subLine && before.subLineTitle === subLineTitle && before.duration === duration) return;
+        cards ??= smartHistoryList.querySelectorAll('.log-item');
+        const card = cards[index];
+        if(!card) return;
+        if(before?.subLine !== subLine) card.querySelector('.log-subline').innerHTML = subLine;
+        const main = card.querySelector('.log-main');
+        if(subLineTitle) main.setAttribute('title', subLineTitle);
+        else main.removeAttribute('title');
+        const clock = card.querySelector('.log-duration');
+        if(clock) clock.textContent = duration;
+    });
+    smartHistoryVirtualState.labels = labels;
 }
 
 function replaceSmartHistoryRail(html, focused, preserveFocusedCard=true){
@@ -2868,6 +2896,7 @@ function renderSmartHistoryWindow(force=false){
         smartHistoryVirtualState.gap = 0;
         smartHistoryVirtualState.signature = 'empty';
         smartHistoryVirtualState.markup = '';
+        smartHistoryVirtualState.labels = [];
         smartHistoryVirtualState.focusCard = null;
         smartHistoryVirtualState.focusElement = null;
         canvasCore.refreshIcons();
@@ -2903,7 +2932,8 @@ function renderSmartHistoryWindow(force=false){
         smartHistoryVirtualState.focusElement = null;
         return;
     }
-    const markup = smartHistoryRailHtml(logs, indexes);
+    const labels = [];
+    const markup = smartHistoryRailHtml(logs, indexes, labels);
     // Comparing rendered cells also accounts for in-place status, selection and retrieval changes.
     const unchanged = markup === smartHistoryVirtualState.markup;
     const protectedFocusElement = focused.card?.contains(document.activeElement)
@@ -2912,8 +2942,9 @@ function renderSmartHistoryWindow(force=false){
     if(!unchanged){
         replaceSmartHistoryRail(markup, focused, !force);
         smartHistoryVirtualState.markup = markup;
-        if(!smartHistoryVirtualState.stride) measureSmartHistoryStride();
     }
+    syncSmartHistoryLabels(labels, unchanged ? smartHistoryVirtualState.labels : []);
+    if(!unchanged && !smartHistoryVirtualState.stride) measureSmartHistoryStride();
     if(!unchanged || previousStride !== smartHistoryVirtualState.stride || previousGap !== smartHistoryVirtualState.gap){
         updateSmartHistorySpacerWidths();
     }
