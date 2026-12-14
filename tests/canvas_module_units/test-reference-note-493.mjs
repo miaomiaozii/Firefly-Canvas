@@ -54,6 +54,37 @@ test('node reference note marker renders escaped data, stays empty without a not
     assert.ok(!('reference_note' in node));
 });
 
+test('#775 reference marker clears every media cell and control, including the legacy grid positions',()=>{
+    const css=readFileSync(new URL('../../static/css/smart-canvas.css',import.meta.url),'utf8');
+    const rule=css.match(/^\.node-reference-prepared\s*\{([^}]+)\}/m)[1];
+    const px=property=>Number(rule.match(new RegExp('\\b'+property+':\\s*(-?[\\d.]+)px'))[1]);
+    const x=px('left'), y=px('top'), w=px('width'), h=px('height');
+    assert.match(rule,/position:\s*absolute/);
+    assert.match(rule,/cursor:\s*help/);
+    assert.deepEqual([w,h],[18,18]);
+    // First four cases: Tabbit measurements relative to the positioning box (inside
+    // the group border). Zoom transforms all siblings together, preserving disjointness.
+    const boxes={
+        single:[[0,0,440,440]],
+        grid:[[19.5,40,129,129],[162.5,40,129,129]],
+        detached:[[21,1,190,190],[224,0,192,192]],
+        missing:[[20.5,1,129,129],[162.5,0,131,131]],
+        video:[[0,0,520,293]],
+        running:[[0,0,436,272]],
+        failed:[[0,0,260,180]],
+        controls:[[-7.1,36.9,12.2,12.2],[429,36.9,12.2,12.2],[13,13,10,10],[377,7,24,24],[-15,7,24,24]],
+    };
+    const overlaps={};
+    for(const [kind,rects] of Object.entries(boxes)){
+        for(const [i,[left,top,width,height]] of rects.entries()){
+            const area=Math.max(0,Math.min(x+w,left+width)-Math.max(x,left))
+                *Math.max(0,Math.min(y+h,top+height)-Math.max(y,top));
+            if(area!==0) overlaps[kind+i]=area;
+        }
+    }
+    assert.deepEqual(overlaps,{});
+});
+
 test('history log card shows the note as a dot in the meta row and omits it when absent',()=>{
     const fixture=JSON.parse(readFileSync(new URL('./fixtures/retrieval-canonical-case10-493.json',import.meta.url),'utf8'));
     const log=structuredClone(fixture.history[0]);
