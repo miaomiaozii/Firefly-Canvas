@@ -19996,7 +19996,6 @@ window.onmousemove = e => {
             if(canDetachThumb){
                 const img = source.images[thumbDragState.imgIndex];
                 if(img){
-                    commitPendingUndo();
                     const action = beginSmartNodeHumanEdit(smartHumanGeometryTargets([source.id]), ['images','title','_batchTotal','w','h','scale','x','y']);
                     undoSuppressed = true;
                     applyNodeMetaToImage(img, source);
@@ -20016,7 +20015,8 @@ window.onmousemove = e => {
                     const point = screenToWorld(e);
                     canvasState.selectedId = '';
                     canvasState.selectedImage = {nodeId:'', index:-1};
-                    const newNode = createImageNodeAt(point, [img], {select:false, skipUndo:true});
+                    // #778 脱离点只是预览；源组变化和新卡落点须在松手时封成同一步撤销。
+                    const newNode = createImageNodeAt(point, [img], {select:false, skipUndo:true, deferCommit:true});
                     undoSuppressed = false;
                     dragState = {id:newNode.id, startX:e.clientX, startY:e.clientY, ox:newNode.x, oy:newNode.y, thumbDetached:true,
                         createdIds:[newNode.id], geometryEdited:false, humanEdit:beginSmartNodeHumanEdit([], ['x','y'])};
@@ -20068,8 +20068,7 @@ window.onmousemove = e => {
         n.x = (item.frameRect?.x ?? item.ox) + moveDx;
         n.y = (item.frameRect?.y ?? item.oy) + moveDy;
     });
-    // #253：拖拽对齐吸附——对被拖主节点做 center/edge 阈值吸附（屏幕 8px 阈值换算世界坐标），
-    // 整组同步偏移并画参考线；ctrlGroup 连线拖拽时跳过并清线。
+    // #253 吸附距离按屏幕像素保持稳定，连线拖拽不能偏移到邻近对齐线。
     if(!dragState.ctrlGroup){
         const snapThreshold = Math.max(2, 8 / (viewport.scale || 1));
         const dragIds = new Set(dragState.groupIds || [dragState.id]);
@@ -20205,8 +20204,9 @@ window.onmouseup = e => {
         }
         dragState.committing = true;
         const draggedNode = canvasState.nodes.find(n => n.id === dragState.id);
-        let stateChanged = Boolean(dragState.altDuplicated);
-        let contentChanged = false;
+        const createdByDrag = Boolean(dragState.altDuplicated || dragState.thumbDetached);
+        let stateChanged = createdByDrag;
+        let contentChanged = Boolean(dragState.thumbDetached);
         const hit = document.elementFromPoint(e.clientX, e.clientY);
         const droppedOnAssetPanel = assetLibraryOpen && hit && assetPanel?.contains(hit);
         if(droppedOnAssetPanel && draggedNode && (draggedNode.images || []).length){
@@ -20214,9 +20214,10 @@ window.onmouseup = e => {
             imagesToSave.forEach(img => addUrlToAssetLibrary(img.url, img.name || draggedNode.title || 'image', img));
             restoreDraggedNodePosition();
             setAssetDragOver(false);
-            if(dragState.altDuplicated){ commitPendingUndo(); scheduleSave(); }
+            // 素材面板只还原拖动位置；复制或拆出的新节点仍在画布上。
+            if(createdByDrag){ commitPendingUndo(); scheduleSave(); }
             else discardPendingUndo();
-            if(dragState.altDuplicated || dragState.ctrlGroup) suppressNodeClickUntil = Date.now() + 180;
+            if(createdByDrag || dragState.ctrlGroup) suppressNodeClickUntil = Date.now() + 180;
             clearDropHighlight();
             dragState = null;
             document.body.classList.remove('smart-node-drag');
@@ -20340,10 +20341,6 @@ window.onmouseup = e => {
         }) || (draggedNode && (Math.abs((draggedNode.x || 0) - dragState.ox) > 1 || Math.abs((draggedNode.y || 0) - dragState.oy) > 1))){
             stateChanged = true;
         }
-        if(dragState.thumbDetached){
-            stateChanged = true;
-            contentChanged = true;
-        }
         if(draggedNode && !smartGroupTarget && !originalFrames.has(draggedNode.id) && pruneSmartGroupMembershipsForNode(draggedNode)){
             contentChanged = true;
         }
@@ -20354,7 +20351,8 @@ window.onmouseup = e => {
         if(finishSmartNodeHumanEdit(dropEdit)) stateChanged = true;
         if(finishSmartNodeHumanEdit(dragState.humanEdit)) stateChanged = true;
         const positioned = dragState.group || [{id:dragState.id, ox:dragState.ox, oy:dragState.oy}];
-        if(dragState.altDuplicated) markNodePositionsLocallyUpdated(positioned);
+        // 新节点整项进入撤销增量，位置戳必须随落点一起入栈；已有节点仍沿用独立的位置合并。
+        if(createdByDrag) markNodePositionsLocallyUpdated(positioned);
         if(stateChanged) commitPendingUndo();
         else discardPendingUndo();
         if(stateChanged && !contentChanged){
@@ -20362,8 +20360,8 @@ window.onmouseup = e => {
             // 必须进入自动保存队列，否则界面显示"已保存"而关页后位置静默丢失。
             scheduleSave();
         }
-        if(stateChanged || dragState.thumbDetached || dragState.ctrlGroup) suppressNodeClickUntil = Date.now() + 180;
-        if(stateChanged && !dragState.altDuplicated) markNodePositionsLocallyUpdated(positioned);
+        if(stateChanged || dragState.ctrlGroup) suppressNodeClickUntil = Date.now() + 180;
+        if(stateChanged && !createdByDrag) markNodePositionsLocallyUpdated(positioned);
         clearDropHighlight();
         loopInsertPreview = null;
         dragState = null;

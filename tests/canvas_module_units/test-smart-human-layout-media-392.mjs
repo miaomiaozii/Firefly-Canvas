@@ -1057,6 +1057,79 @@ function dragFirstThumbnail(e){
     e.ctx.onmouseup(e.pointer({clientX:800,clientY:300}));
 }
 
+test('#778 redo returns a detached thumbnail to the released position in one step',async()=>{
+    const e=pointerEditor([generatedCard(2)]);
+    const before=e.stored();
+    e.thumb.dispatchEvent(e.pointer({type:'mousedown',detail:1,clientX:120,clientY:140}));
+    e.ctx.onmousemove(e.pointer({clientX:132,clientY:140}));
+    e.ctx.scheduleSave();
+    const stepsDuringDrag=evaluate(e.ctx,'undoStack.length');
+    const drop=e.pointer({clientX:1120,clientY:610});
+    e.ctx.onmousemove(drop);
+    e.ctx.onmouseup(drop);
+    const after=e.stored(), detached=after.find(node=>node.id!=='photo');
+    const bounds=()=>fromContext(e.ctx.nodeRect(e.node(detached.id)));
+    const released=bounds();
+    assert.deepEqual([released.x+released.width/2,released.y+released.height/2],[1120,610]);
+    const overlap=()=>{
+        const a=e.ctx.nodeRect(e.node('photo')), b=bounds();
+        return Math.max(0,Math.min(a.x+a.width,b.x+b.width)-Math.max(a.x,b.x))
+            * Math.max(0,Math.min(a.y+a.height,b.y+b.height)-Math.max(a.y,b.y));
+    };
+    assert.equal(overlap(),0);
+    assert.equal(evaluate(e.ctx,'undoStack.length'),1);
+    for(let i=0;i<3;i++){
+        await e.ctx.performUndo();
+        assert.deepEqual(e.stored(),before);
+        assert.equal(evaluate(e.ctx,'undoStack.length'),0);
+        await e.ctx.performRedo();
+        assert.deepEqual({...bounds(),overlap:overlap()},{...released,overlap:0});
+        assert.deepEqual(e.stored(),after);
+        assert.equal(evaluate(e.ctx,'undoStack.length'),1);
+    }
+    assert.equal(stepsDuringDrag,0);
+});
+
+test('#778 dropping a detached thumbnail on the asset panel still leaves one undoable split',async()=>{
+    const e=pointerEditor([generatedCard(2)]);
+    const before=e.stored(), panel=e.harness.makeElement();
+    Object.assign(e.ctx,{assetLibraryOpen:true,assetPanel:panel,assetDropZone:null,
+        activeAssetLibraryId:'project',PROJECT_ASSET_LIBRARY_ID:'project'});
+    e.ctx.document.elementFromPoint=()=>panel;
+    panel.contains=hit=>hit===panel;
+    dragFirstThumbnail(e);
+    const split=e.stored();
+    assert.equal(split.length,2);
+    assert.equal(evaluate(e.ctx,'undoStack.length'),1);
+    await e.ctx.performUndo();
+    assert.deepEqual(e.stored(),before);
+    await e.ctx.performRedo();
+    assert.deepEqual(e.stored(),split);
+});
+
+test('#778 direct image creation and a port dropped on blank canvas remain separate undo steps',async()=>{
+    const e=pointerEditor([generatedCard(2)]);
+    const before=editGraph(e);
+    const created=e.ctx.createImageNodeAt({x:880,y:160});
+    const direct=editGraph(e);
+    assert.equal(direct.nodes.length,2);
+    assert.equal(evaluate(e.ctx,'undoStack.length'),1);
+    e.ctx.capturePendingUndo();
+    e.ctx.handlePortDrop({fromId:created.id,fromPort:'out',moved:true},e.pointer({clientX:1420,clientY:350}));
+    const connected=editGraph(e);
+    assert.equal(connected.nodes.length,3);
+    assert.equal(connected.connections.length,1);
+    assert.equal(evaluate(e.ctx,'undoStack.length'),2);
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),direct);
+    await e.ctx.performUndo();
+    assert.deepEqual(editGraph(e),before);
+    await e.ctx.performRedo();
+    assert.deepEqual(editGraph(e),direct);
+    await e.ctx.performRedo();
+    assert.deepEqual(editGraph(e),connected);
+});
+
 test('#775 dragging an output out and redoing it restore the same single card as canvas deletion',async()=>{
     const e=pointerEditor([generatedCard(2)]);
     evaluate(e.ctx,"canvas.history=[{id:'history',result_node_id:'photo',outputs:JSON.parse(JSON.stringify(canvas.nodes[0].images))}]");

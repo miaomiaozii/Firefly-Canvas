@@ -222,8 +222,7 @@ function finalizePendingCanvasUndo({afterRemote=false, materializedMedia=null}={
             delta.changes = delta.changes.filter(change => change.path.length !== 2 || change.beforePresent
                 || !['nodes', 'connections'].includes(change.path[0]) || createdPaths.has(JSON.stringify(change.path)));
         }
-        // thumb-detach 的 commit 发生在真正修改之前；尚无变化的 capture 必须
-        // 留给后续 scheduleSave/接收前封口，不能永久锁死成空动作。
+        // 首次修改前也可能触发保存；不能用空前缀挡住后续真正新增的节点或连线。
         if(snap === pendingUndoSnapshot && !delta.changes.length && !snap.actionDelta) return;
         if(JSON.stringify(snap.actionDelta) === JSON.stringify(delta)) return;
         snap.actionDelta = delta;

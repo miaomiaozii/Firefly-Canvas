@@ -233,9 +233,9 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #681: each upscale step checks the original asset and links its own result.
         # #681: only the download owner may turn a companion file into a download.
         self.assertEqual(rev["reverse_names"], 301)
-        self.assertEqual(rev["reverse_core_refs"], 1120)
+        self.assertEqual(rev["reverse_core_refs"], 1119)
         self.assertEqual(rev["core_dominant_names"], 197)
-        self.assertEqual(rev["core_dominant_core_refs"], 906)
+        self.assertEqual(rev["core_dominant_core_refs"], 905)
         rows = {(row["owner"], row["name"]): row for row in rev["reverse_rows"]}
         for name, core_refs, owner_refs in (("localEditConnectionRole", 1, 1), ("localEditConnectionImage", 1, 2),
                                             ("isLocalEditMaskConnection", 2, 4)):
@@ -258,6 +258,8 @@ class CanvasCouplingReportTests(unittest.TestCase):
         # #773: removing a confirmed set of stale references is one user undo action.
         self.assertEqual(rows[("canvas-undo.js", "pushUndo")]["core_refs"], 36)
         self.assertEqual(rows[("canvas-undo.js", "undoSuppressed")]["core_refs"], 6)
+        # #778: detaching and positioning a thumbnail share the release boundary.
+        self.assertEqual(rows[("canvas-undo.js", "commitPendingUndo")]["core_refs"], 7)
         for name, core_refs, owner_refs in (("smartFailedGenerationTasks", 1, 1),
                                            ("clearSmartFailedGenerationTasks", 2, 2),
                                            ("smartProjectImageRecoveries", 2, 0),

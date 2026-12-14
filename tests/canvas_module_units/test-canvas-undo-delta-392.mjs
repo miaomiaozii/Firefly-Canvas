@@ -340,10 +340,10 @@ test('undo waiting for media refresh aborts safely when a newer local action bec
     assert.deepEqual(h.nodes(), [{...original, text:'newer local edit', images:[]}], 'both actions retain coherent redo order');
 });
 
-test('capture committed before thumbnail detachment seals after the actual mutation, not as an empty action', async () => {
+test('capture committed before mutation seals at the next save, not as an empty action', async () => {
     const h = loadUndo([{id:'image', type:'smart-image', images:[{output_id:'o', asset_id:'a'}]}]);
     h.ctx.capturePendingUndo();
-    h.ctx.commitPendingUndo(); // actual thumb-detach entry commits before creating the detached node
+    h.ctx.commitPendingUndo();
     evaluate(h.ctx, `canvasState.nodes[0].images = []; canvasState.nodes.push({id:'detached', type:'smart-image', images:[{output_id:'o',asset_id:'a'}]});`);
     h.seal();
     await h.ctx.performUndo();
