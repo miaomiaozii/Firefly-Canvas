@@ -3765,9 +3765,17 @@ button.prompt-flow-context-image { cursor:pointer; }
 .smart-log-detail-mark:hover:not(:disabled) { border-color:var(--strong); color:var(--strong); }
 .smart-log-detail-mark:disabled { opacity:.45; cursor:not-allowed; }
 .smart-log-detail-mark i, .smart-log-detail-mark svg { width:15px; height:15px; }
-/* 生图历史卡片星标（与「下载原图」并排） */
 .log-media-mark { display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--muted); cursor:pointer; flex:0 0 auto; }
 .log-media-mark:hover { border-color:var(--strong); color:var(--strong); }
+/* #780：只有单图的右下角没有多图预览轨。 */
+.log-media-card.is-image:only-child { container:history-image / size; }
+.log-media-card.is-image:only-child > .log-media-mark {
+    position:absolute; right:7px; bottom:7px; z-index:3;
+}
+/* 缩略图能压到 48px，放不下上下两个按钮时让下载键向左让位。 */
+@container history-image (max-height:71px) {
+    .log-media-download-original { right:41px; }
+}
 .log-media-mark i, .log-media-mark svg { width:14px; height:14px; }
 
 /* ── 画布恢复向导（issue #94，ADR 0018） ───────────────────── */
@@ -5170,10 +5178,7 @@ button.agent-tui-more:hover,
 .log-chip.status-partial { color:var(--warn); background:var(--warn-bg); border-color:color-mix(in srgb, var(--warn) 30%, var(--line)); }
 /* Preserve the rail's fixed card geometry: media gives up space before the status, reason or actions. */
 .log-item.partial .log-meta { flex:none; align-items:center; min-height:20px; max-height:none; }
-.log-item.partial .log-meta > .log-chip:first-child {
-    flex:none; max-width:none; height:auto; padding:1px 4px; line-height:16px; overflow:visible;
-}
-.log-item.partial .log-chip:not(.resolution-chip) { min-width:0; }
+.log-item.partial .log-meta > .log-chip:first-child { padding:1px 4px; line-height:16px; }
 .log-partial-reason {
     flex:none; display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; gap:4px;
     min-width:0; width:100%; padding:3px 5px; border:1px solid var(--line); border-radius:6px;
@@ -5840,9 +5845,14 @@ html[data-studio-scale="off"].studio-scale-managed .asset-panel {
 .smart-marked-name-meta { color:var(--muted); font-size:var(--font-caption); white-space:normal; overflow-wrap:anywhere; }
 .smart-marked-export-file span { white-space:normal; overflow-wrap:anywhere; text-overflow:clip; }
 .log-list { overflow-y:auto; }
-.log-meta { max-height:none; flex-wrap:wrap; row-gap:2px; }
-.log-chip { max-width:none; height:auto; min-height:14px; line-height:1.35; white-space:normal; overflow:visible; text-overflow:clip; overflow-wrap:anywhere; }
-.log-chip.model-chip { display:block; flex:0 1 auto; min-width:0; max-width:none; height:auto; min-height:14px; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* #780：状态与档位留在原行；超长翻译只在状态内折行，不截断结果。 */
+.log-meta { flex:none; max-height:none; flex-wrap:nowrap; }
+.log-chip { max-width:none; height:auto; min-height:14px; line-height:1.35; }
+.log-meta > .log-chip:first-child {
+    flex:none; max-width:50%; white-space:normal; overflow:visible; text-overflow:clip; overflow-wrap:anywhere;
+}
+.log-chip.provider-chip { display:block; min-width:0; max-width:30%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.log-chip.model-chip { display:block; flex:1 1 38px; min-width:38px; max-width:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .log-subline { white-space:normal; max-height:none; min-height:0; line-height:1.4; overflow:visible; overflow-wrap:anywhere; }
 .log-subline span { display:inline; max-width:none; overflow:visible; text-overflow:clip; white-space:normal; }
 .log-prompt-preview { min-height:28px; max-height:none; align-items:center; }

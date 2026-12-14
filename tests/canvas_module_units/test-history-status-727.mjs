@@ -45,6 +45,64 @@ function renderStatus(status, outputCount, overrides = {}) {
     return {badge, card, ctx};
 }
 
+const historyCss = readFileSync(new URL('../../static/css/smart-canvas.css', import.meta.url), 'utf8');
+function lastRule(selector) {
+    const rules = [...historyCss.matchAll(/^([^{}\n]+)\s*\{([^{}]+)\}/gm)];
+    return rules.filter(([, name]) => name.trim() === selector).at(-1)?.[2] || '';
+}
+
+test('#780: long model shares one row with the status, channel, tier and note', () => {
+    const model = 'gemini-nano-banana-3-long-model-name';
+    const {card} = renderStatus('partial_failed', 1, {
+        model, platform:'soon', params:{resolution:'8K'}, reference_note:'Prepared',
+    });
+    const row = card.querySelector('.log-meta');
+    assert.deepEqual(row.querySelectorAll('.log-chip').map(el => el.textContent),
+        ['部分完成 1/2', 'soon', model, '8K']);
+    assert.equal(row.querySelector('.model-chip').getAttribute('title'), model);
+    assert.ok(row.querySelector('.log-reference-prepared'));
+    assert.match(lastRule('.log-meta'), /flex-wrap:\s*nowrap/);
+    const modelRule = lastRule('.log-chip.model-chip');
+    assert.match(modelRule, /white-space:\s*nowrap/);
+    assert.match(modelRule, /overflow:\s*hidden/);
+    assert.match(modelRule, /text-overflow:\s*ellipsis/);
+    assert.match(lastRule('.log-chip.resolution-chip'), /flex:\s*0 0 auto/);
+});
+
+test('#780: a shortened alias exposes both the friendly name and the recorded model ID', () => {
+    const {ctx, card} = renderStatus('succeeded', 1, {model:'fixture-model', platform:'soon'});
+    const alias = 'Long provider name "A" & <B>';
+    evaluate(ctx, `apiProviders = [{id:'soon', model_names:{'fixture-model':${JSON.stringify(alias)}}}]`);
+    card.innerHTML = evaluate(ctx, 'smartHistoryLogCardHtml(canvas.history[0], 0)');
+    const chip = card.querySelector('.model-chip');
+    assert.equal(chip.getAttribute('title'), 'fixture-model');
+    const label = chip.querySelector('span');
+    assert.equal(label.textContent, alias);
+    assert.equal(label.getAttribute('title'), alias + '\nfixture-model');
+});
+
+test('#780: only a lone image floats its star at the bottom right', () => {
+    const images = Array.from({length:2}, (_, i) => ({
+        kind:'image', asset_id:`asset-${i}`, output_id:`output-${i}`, url:`/fixture/${i}.png`,
+    }));
+    for (const count of [1, 2]) {
+        const {card} = renderStatus('succeeded', count, {outputs: images.slice(0, count)});
+        const gallery = card.querySelector('.log-output-gallery');
+        assert.equal(gallery.children.length, count);
+        assert.equal(card.querySelectorAll('.log-output-preview').length, count === 1 ? 0 : count);
+        gallery.children.forEach((cell, i) => {
+            assert.ok(cell.matches('.log-media-card.is-image'));
+            assert.equal(cell.querySelector('.log-media-mark').dataset.historyMark, images[i].asset_id);
+            assert.equal(cell.querySelector('.log-media-download-original').dataset.historyDownloadOriginal, String(i));
+        });
+    }
+    const star = lastRule('.log-media-card.is-image:only-child > .log-media-mark');
+    assert.match(star, /position:\s*absolute/);
+    assert.match(star, /right:\s*7px/);
+    assert.match(star, /bottom:\s*7px/);
+    assert.doesNotMatch(lastRule('.log-media-mark'), /position:\s*absolute/);
+});
+
 for (const count of [1, 2]) {
     test(`#741: ${count} archived image(s) with a failed final write keep the reason and the saved images`, () => {
         const {badge, card, ctx} = renderStatus('partial_failed', count, {

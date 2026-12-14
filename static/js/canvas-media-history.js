@@ -2252,6 +2252,10 @@ function smartHistoryLogCardHtml(log, historyIndex){
         const resolutionTier = smartHistoryResolutionTier(log, outputs);
         const imageOutputCount = smartHistoryImageOutputs(log).length;
         const modelMeta = historyLogModelMeta(log);
+        const providerLabel = log.platform || log.actual_provider_name || '-';
+        const modelLabel = modelMeta.label && modelMeta.label !== modelMeta.raw
+            ? `<span title="${escapeAttr([modelMeta.label, modelMeta.raw].join('\n'))}">${escapeHtml(modelMeta.label)}</span>`
+            : escapeHtml(modelMeta.label || '');
         const subParts = [
             date,
             tr('canvas.historyOutputsCount').replace('{n}', String(outputs.length)),
@@ -2398,8 +2402,8 @@ function smartHistoryLogCardHtml(log, historyIndex){
                 ${!retrievalRow || log._retrievalFirst ? retrievalSummary : ''}
                 <div class="log-meta">
                     <span class="log-chip ${statusClass}">${escapeHtml(statusText)}</span>
-                    <span class="log-chip">${escapeHtml(log.platform || log.actual_provider_name || '-')}</span>
-                    ${modelMeta.label ? `<span class="log-chip model-chip" title="${escapeAttr(modelMeta.raw)}">${escapeHtml(modelMeta.label)}</span>` : ''}
+                    <span class="log-chip provider-chip" title="${escapeAttr(providerLabel)}">${escapeHtml(providerLabel)}</span>
+                    ${modelMeta.label ? `<span class="log-chip model-chip" title="${escapeAttr(modelMeta.raw)}">${modelLabel}</span>` : ''}
                     ${resolutionTier ? `<span class="log-chip resolution-chip">${escapeHtml(resolutionTier)}</span>` : ''}
                     ${log.reference_note ? `<span class="log-reference-prepared" role="img" aria-label="${escapeAttr(String(log.reference_note))}" title="${escapeAttr(String(log.reference_note))}"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></span>` : ''}
                  </div>
