@@ -152,6 +152,40 @@ def test_711_native_progress_while_response_is_in_flight(
     assert receive_estimates.lookup_bytes(main.DATA_DIR, key) == (previous + len(payload)) // 2
 
 
+def test_783_native_batch_scales_other_size_before_rounding(soon_edits_590, tmp_path):
+    import main
+    from app.routers import api_project_library as library
+    from app.services import receive_estimates as sizes
+
+    h = soon_edits_590
+    h.monkeypatch.setattr(main, 'DATA_DIR', str(tmp_path))
+    previous = sizes.key('native', _PROVIDER, _NB3, {'size': '2048x2048', 'output_format': 'png'})
+    sizes.record_success(tmp_path, previous, 8_000_002)
+    seen = []
+    update = library.update_project_image_task_progress
+
+    def observe(task_id, phase, **details):
+        if details.get('native_response') and phase == 'receiving':
+            seen.append((details.get('bytes_total'), details.get('estimated_bytes')))
+        update(task_id, phase, **details)
+
+    h.monkeypatch.setattr(library, 'update_project_image_task_progress', observe)
+    payload = json.dumps(_inline_body(_inline(_image('png'), 'image/png'))).encode()
+    _install_nb3_format_provider_705(h)
+
+    def receive(request):
+        h.posts.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(payload))
+
+    h.receive = receive
+    task = _submit_nb3_format_705(h, 'png', count=2)
+    assert task['status'] == 'succeeded', task.get('error')
+    assert len(h.posts) == 2
+    assert set(seen) == {(0, 4_000_001)}
+    next_size = sizes.key('native', _PROVIDER, _NB3, {'size': '2048x1024', 'output_format': 'png'})
+    assert sizes.lookup_bytes(tmp_path, next_size) == 2 * len(payload)
+
+
 def _assert_cold_archive(h, expected, *, requested, status='succeeded', evidence=None):
     _restart(h)
     task = h.read_browser_task()

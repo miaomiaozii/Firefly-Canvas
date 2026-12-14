@@ -248,9 +248,14 @@ def test_midstream_disconnect_resume_or_restart(fixture, range_supported):
 
 
 def test_771_only_unknown_download_length_uses_previous_complete_file(fixture):
+    from app.services import receive_estimates as sizes
+
     f = fixture
     f.history['request_payload'] = {'size': '1024x1024', 'resolution': '1k', 'aspect_ratio': '1:1', 'output_format': 'png'}
     seed, content = retrieval_result_png(), retrieval_result_png(large=True)
+    previous = sizes.key('download', PROVIDER['id'], f.history['actual_model'],
+                         {'size': '2048x2048', 'output_format': 'png'})
+    sizes.record_success(f.main.DATA_DIR, previous, 8 * len(content))
     seen = []
 
     class Probe(Body):
@@ -264,6 +269,9 @@ def test_771_only_unknown_download_length_uses_previous_complete_file(fixture):
         slot = request.url.params['slot']
         if slot == 'seed':
             if 'Range' not in request.headers:
+                items = f.queue.public(f.queue.load(f.history['id']))['items']
+                active = next(i for i in items if i['status'] == 'downloading')
+                assert active['estimated_bytes'] == 2 * len(content) and active['total_bytes'] is None
                 return httpx.Response(200, headers={'ETag': '"v1"'}, stream=Body(seed[:16], fail=True))
             assert request.headers['Range'] == 'bytes=16-'
             headers = {'ETag': '"v1"', 'Content-Range': f'bytes 16-{len(seed)-1}/{len(seed)}'}
@@ -284,6 +292,10 @@ def test_771_only_unknown_download_length_uses_previous_complete_file(fixture):
     assert known['total_bytes'] == len(content) and 'estimated_bytes' not in known
     assert unknown['total_bytes'] is None
     assert unknown['estimated_bytes'] == len(seed)
+
+    next_size = sizes.key('download', PROVIDER['id'], f.history['actual_model'],
+                          {'size': '2048x1024', 'output_format': 'png'})
+    assert sizes.lookup_bytes(f.main.DATA_DIR, next_size) == 2 * len(content)
 
 
 def test_corrupt_image_never_committed_and_exact_retry_budget(fixture):

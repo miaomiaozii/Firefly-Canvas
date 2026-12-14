@@ -1332,7 +1332,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
         # #771：同批候选共用开始前的样本，不让先完成的响应改变其余格子的分母。
         native_key = receive_estimates.key('native', route.provider_id, route.model, image_parameters)
         data_dir = getattr(_app_main, 'DATA_DIR', None)
-        native_size = await asyncio.to_thread(receive_estimates.lookup_bytes, data_dir, native_key)
+        native_estimate = await asyncio.to_thread(receive_estimates.lookup_bytes, data_dir, native_key, count=payload.n)
         scope_token = PROJECT_MEDIA_ADAPTER_PROJECT.set(project_id)
         def progress_callback(phase, **details):
             update_project_image_task_progress(task_id, phase, **details)
@@ -1363,7 +1363,7 @@ async def run_project_image_task(task_id: str, project_id: str, payload: Project
                     mark_candidate_phase(index, phase, native_response=True,
                                          bytes_done=sum(done for done, _ in native_responses.values()),
                                          bytes_total=total,
-                                         estimated_bytes=native_size * payload.n if native_size and not all(lengths) else None)
+                                         estimated_bytes=native_estimate if not all(lengths) else None)
                 elif phase in _CANDIDATE_SCOPED_PHASES and (
                         details.get('native_response') or (receipt['slots'].get(str(index)) or {}).get('soon_native')):
                     mark_candidate_phase(index, phase)
